@@ -1,0 +1,479 @@
+/// The thread that writes to disk, and the one that reads the past back.
+namespace server
+
+/// What the disk threads and the others tell each other.
+pub struct Disk {
+    synced: std.sync.Atomic<u64>     // epochs up to here survive a power cut
+    written: std.sync.Atomic<u64>    // and up to here a crash of the process
+    bell: std.sync.Semaphore
+    rung: std.sync.Atomic<u64>
+    turn: std.sync.Mutex<u64>        // held while the functions are written down
+    asked: std.sync.Atomic<u64>      // how often somebody asked for a sync
+    answered: std.sync.Atomic<u64>   // and how many of those are done
+    want_snap: std.sync.Atomic<u64>  // snapshots asked for
+    snaps: std.sync.Atomic<u64>      // snapshots finished
+    snapping: std.sync.Atomic<u64>
+    last_snap: std.sync.Atomic<i64>  // seconds
+    snap_ok: std.sync.Atomic<u64>
+    on: std.sync.Atomic<u64>         // changes are being logged
+    broken: std.sync.Atomic<u64>
+    why: std.sync.Mutex<str>
+    log_bytes: std.sync.Atomic<u64>
+    snap_bytes: std.sync.Atomic<u64>
+    settled: std.sync.Atomic<u64>    // changes the last snapshot covers
+    syncs: std.sync.Atomic<u64>
+    errands: std.sync.Channel<Errand>
+}
+
+/// A question about the past, from a client that waits for the answer.
+pub struct Errand { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>> }
+
+pub fn Disk.new() -> Disk {
+    Disk {
+        synced: std.sync.Atomic.new(0), written: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0),
+        turn: std.sync.Mutex.new(0), asked: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), want_snap: std.sync.Atomic.new(0), snaps: std.sync.Atomic.new(0), snapping: std.sync.Atomic.new(0),
+        last_snap: std.sync.Atomic.new(0), snap_ok: std.sync.Atomic.new(1), on: std.sync.Atomic.new(0), broken: std.sync.Atomic.new(0), why: std.sync.Mutex.new(""),
+        log_bytes: std.sync.Atomic.new(0), snap_bytes: std.sync.Atomic.new(0), settled: std.sync.Atomic.new(0), syncs: std.sync.Atomic.new(0), errands: std.sync.Channel.unbounded()
+    }
+}
+
+pub fn Disk.close(move d: Disk) {
+    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, snapping, last_snap, snap_ok, on, broken, why, log_bytes, snap_bytes, settled, syncs, errands } = move d
+    let _ = std.sync.Mutex.into_inner(move why)
+    let _ = std.sync.Atomic.into_inner(move synced)
+    let _ = std.sync.Atomic.into_inner(move written)
+    let _ = std.sync.Atomic.into_inner(move rung)
+    let _ = std.sync.Mutex.into_inner(move turn)
+    let _ = std.sync.Atomic.into_inner(move asked)
+    let _ = std.sync.Atomic.into_inner(move answered)
+    let _ = std.sync.Atomic.into_inner(move want_snap)
+    let _ = std.sync.Atomic.into_inner(move snaps)
+    let _ = std.sync.Atomic.into_inner(move snapping)
+    let _ = std.sync.Atomic.into_inner(move last_snap)
+    let _ = std.sync.Atomic.into_inner(move snap_ok)
+    let _ = std.sync.Atomic.into_inner(move on)
+    let _ = std.sync.Atomic.into_inner(move broken)
+    let _ = std.sync.Atomic.into_inner(move log_bytes)
+    let _ = std.sync.Atomic.into_inner(move snap_bytes)
+    let _ = std.sync.Atomic.into_inner(move settled)
+    let _ = std.sync.Atomic.into_inner(move syncs)
+    std.sync.Channel.release(move errands)
+    let _ = bell
+}
+
+/// Wakes the writer.
+pub fn ring(srv: Server) {
+    if std.sync.Atomic.swap(srv.disk.rung, 1, .AcqRel) == 0 { std.sync.Semaphore.release(srv.disk.bell, 1) }
+}
+
+/// Notes the libraries of functions in the log. Whoever changed them last writes them down last.
+pub fn note_libs(srv: Server, mut cx: Cx, mut cn: Conn) {
+    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { return }
+    std.sync.Mutex.with(srv.disk.turn) { mut n =>
+        n += 1
+        srv.db.note(mut cx.c, book_note(srv))
+    }
+    if cx.c.epoch > cn.hold { cn.hold = cx.c.epoch }
+    ring(srv)
+}
+
+/// Functions as one note for the log and the snapshots.
+pub fn book_note(srv: Server) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    std.sync.Mutex.with(srv.book) { mut k =>
+        if k.libs.len() > 0 || std.sync.Atomic.load(srv.libs_ver, .Relaxed) > 1 {
+            engine.push_varint(mut b, k.libs.len() + 1)
+            engine.push_varint(mut b, 4)
+            b.push_bytes(b"libs")
+            for l in k.libs { engine.push_varint(mut b, l.code.len()); b.push_bytes(l.code) }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Brings functions back from the newest note.
+pub fn read_note(srv: Server, cx: Cx, note: [u8]) -> bool needs { std.sys.Clock } {
+    let v: Vec<engine.Span> = []
+    let at: u64 = 0
+    if !engine.read_args(note, mut at, mut v) { return false }
+    let a = engine.Args { d: note, v }
+    if !a.is(0, b"libs") { return true }
+    let libs: Vec<Lib> = []
+    for i in 1..a.n() { if (try add_lib(srv, cx, mut libs, a.get(i), true)).is_err() { return false } }
+    if a.n() > 1 { set_libs(srv, move libs) }
+    true
+}
+
+/// Opens the store and brings back what it holds. Answers whether a snapshot must come first.
+pub fn open_store(srv: Server, cx: Cx, dir: str, load: bool) -> store.Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.Damaged } {
+    let lock = store.claim(dir)?
+    let bad: Option<store.Damaged> = .None
+    let io: Option<std.sys.IoError> = .None
+    let f = store.Found { next: 1, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+    try {
+        if load {
+            f = store.recover(dir, srv.db, .None, true)?
+            if f.notes.len() > 0 && !read_note(srv, cx, f.notes[f.notes.len() - 1]) { bad = .Some(store.Damaged { msg: "the functions in the log cannot be loaded" }) }
+        } else { f.next = store.highest(dir, store.files_in(dir)?)? + 1; f.base = true }
+    } catch { store.Damaged { msg } => bad = .Some(store.Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    let st = store.Store.new(dir, move lock, f)
+    st.base = f.base
+    if bad is .Some(e) { st.close(); fail e }
+    if io is .Some(e) { st.close(); fail e }
+    st
+}
+
+/// Whether `save` points ask for a snapshot now.
+fn save_due(cx: Cx, changes: u64, since: i64) -> bool {
+    let w = words(cx.conf.save)
+    let i: u64 = 0
+    while i + 1 < w.len() {
+        let secs = engine.parse_int(w[i]) ?? std.i64.MAX
+        let n = engine.parse_uint(w[i + 1]) ?? std.u64.MAX
+        if changes >= n && since >= secs { return true }
+        i += 2
+    }
+    false
+}
+
+/// Writes the log and snapshots until the server stops.
+pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let cx = Cx.new(srv, id)
+    let st: Vec<store.Store> = Vec.new_linear()
+    std.sync.Mutex.with(srv.vault) { mut v => std.mem.swap(mut v, mut st) }
+    let ready = st.len() > 0
+    st.drain_with { move s => write_on(srv, mut cx, move s) }
+    if ready { return }
+    // Persistence is off: wait for the day it is turned on, or for a snapshot somebody asks for.
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 3 {
+        let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 50_000_000 })
+        std.sync.Atomic.store(srv.disk.rung, 0, .Release)
+        cx.refresh(srv)
+        if !cx.conf.persist && std.sync.Atomic.load(srv.disk.want_snap, .Acquire) == 0 { continue }
+        let got: Option<store.Store> = try open_store(srv, cx, cx.conf.dir, false)
+        match move got {
+            .Some(s) => { note_fault(srv, ""); write_on(srv, mut cx, move s); return }
+            .None => { note_fault(srv, "cannot use ${cx.conf.dir}"); std.sync.Atomic.store(srv.disk.snapping, 0, .Release) }
+        }
+    }
+}
+
+fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, std.sys.Clock } {
+    let seen: u64 = 0
+    let taken: u64 = 0
+    let synced_at = cx.clock.us()
+    let snap_from: u64 = 0    // changes when the running snapshot began
+    let snap_at = cx.clock.us()
+    let retry: i64 = 0
+    loop {
+        let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
+        if !last && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
+        std.sync.Atomic.store(srv.disk.rung, 0, .Release)
+        cx.tick()
+        cx.refresh(srv)
+        let us = cx.c.us
+        let want_snap = std.sync.Atomic.load(srv.disk.want_snap, .Acquire)
+        if cx.conf.persist && !s.logging { let base = s.base; s.base = false; s.start(srv.db, us, base); std.sync.Atomic.store(srv.disk.on, 1, .Release) }
+        if !cx.conf.persist && s.logging { s.stop(srv.db, us); s.base = true; std.sync.Atomic.store(srv.disk.on, 0, .Release) }
+        let changes = meter(srv, M_CHANGES)
+        let always = cx.conf.fsync == "always"
+        let asked = std.sync.Atomic.load(srv.disk.asked, .Acquire)
+        let need = asked != std.sync.Atomic.load(srv.disk.answered, .Relaxed)
+        let sync = last || always || need || (cx.conf.fsync == "everysec" && us - synced_at >= 1_000_000)
+        let snap = false
+        if !s.snapping() && !last {
+            if s.broken.len() > 0 { if us > retry { snap = true; retry = us + 1_000_000 } }
+            else if want_snap != taken || s.due() || save_due(cx, changes - std.sync.Atomic.load(srv.disk.settled, .Relaxed), (us - snap_at) / 1_000_000) { snap = true }
+            if snap { taken = want_snap; snap_from = changes }
+        }
+        let was = s.synced
+        if last || snap || changes != seen || always || need || (sync && s.synced < s.written) {
+            seen = changes
+            s.turn(srv.db, us, sync, snap)
+            if sync { synced_at = us }
+            if s.synced != was { let _ = std.sync.Atomic.fetch_add(srv.disk.syncs, 1, .Relaxed) }
+        }
+        if s.snapping() {
+            std.sync.Atomic.store(srv.disk.snapping, 1, .Release)
+            let note = book_note(srv)
+            let from = std.sys.Clock.now()
+            while s.snapping() && std.sys.Clock.now() - from < 3_000_000 {
+                if !s.snap_step(srv.db, us, note) { continue }
+                snap_at = us
+                std.sync.Atomic.store(srv.disk.settled, snap_from, .Relaxed)
+                std.sync.Atomic.store(srv.disk.last_snap, std.sys.Clock.wall().ns / 1_000_000_000, .Relaxed)
+                let _ = std.sync.Atomic.fetch_add(srv.disk.snaps, 1, .AcqRel)
+                let _ = try store.tidy(cx.conf.dir, us, cx.conf.retain_ms * 1000, cx.conf.retain_bytes)
+            }
+        }
+        std.sync.Atomic.store(srv.disk.snapping, if s.snapping() { 1 } else { 0 }, .Release)
+        std.sync.Atomic.store(srv.disk.snap_ok, if s.broken.len() == 0 { 1 } else { 0 }, .Relaxed)
+        std.sync.Atomic.store(srv.disk.log_bytes, s.log_bytes, .Relaxed)
+        std.sync.Atomic.store(srv.disk.snap_bytes, s.snap_bytes, .Relaxed)
+        std.sync.Atomic.store(srv.disk.written, s.written, .Release)
+        std.sync.Atomic.store(srv.disk.synced, s.synced, .Release)
+        if s.broken.len() == 0 { std.sync.Atomic.store(srv.disk.answered, asked, .Release) }
+        let bad = s.broken.len() > 0
+        if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, s.broken) }
+        let safe = if always && s.logging { s.synced } else { std.u64.MAX }
+        let before = std.sync.Atomic.swap(srv.durable, safe, .AcqRel)
+        if safe != before || s.synced != was { for i in 0..srv.boxes.len() { send_to(srv, i, Mail { kind: .Safe, to: 0, data: [] }) } }
+        // On the way out a snapshot under way is finished only if it is what holds the data.
+        if last && (bad || !s.snapping() || !s.fresh) { break }
+    }
+    s.close()
+}
+
+/// Writes trouble down where commands and INFO can see it, or takes it back.
+fn note_fault(srv: Server, why: str) {
+    std.sync.Mutex.with(srv.disk.why) { mut w => w = why.clone() }
+    std.sync.Atomic.store(srv.disk.broken, if why.len() > 0 { 1 } else { 0 }, .Release)
+}
+
+pub fn fault(srv: Server) -> str { let w = ""; std.sync.Mutex.with(srv.disk.why) { mut x => w = x.clone() }; w }
+
+// ---- commands ----
+
+/// Waits here until the snapshot asked for is done.
+pub fn cmd_save(srv: Server, sp: engine.Spec, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+    let busy = std.sync.Atomic.load(srv.disk.snapping, .Acquire) != 0
+    if sp.id == .Bgrewriteaof {
+        if busy { fail engine.Bad { msg: "ERR Background append only file rewriting already in progress" } }
+        let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
+        std.sync.Atomic.store(srv.disk.snapping, 1, .Release)
+        ring(srv)
+        o.simple("Background append only file rewriting started")
+        return
+    }
+    if sp.id == .Bgsave {
+        if a.n() > 2 || (a.n() == 2 && !a.is(1, b"schedule")) { fail engine.Bad { msg: engine.SYNTAX } }
+        if busy && a.n() == 1 { fail engine.Bad { msg: "ERR Background save already in progress" } }
+        let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
+        if !busy { std.sync.Atomic.store(srv.disk.snapping, 1, .Release) }
+        ring(srv)
+        o.simple(if busy { "Background saving scheduled" } else { "Background saving started" })
+        return
+    }
+    if busy { fail engine.Bad { msg: "ERR Background save already in progress" } }
+    let was = std.sync.Atomic.load(srv.disk.snaps, .Acquire)
+    let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
+    ring(srv)
+    while std.sync.Atomic.load(srv.disk.snaps, .Acquire) == was {
+        if std.sync.Atomic.load(srv.disk.broken, .Acquire) != 0 { fail engine.Bad { msg: "ERR ${fault(srv)}" } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+    }
+    o.ok()
+}
+
+/// Waits until everything so far is safely in the files.
+fn settle(srv: Server) needs { std.sys.Clock } {
+    let mine = std.sync.Atomic.fetch_add(srv.disk.asked, 1, .AcqRel) + 1
+    ring(srv)
+    while std.sync.Atomic.load(srv.disk.answered, .Acquire) < mine && std.sync.Atomic.load(srv.disk.on, .Acquire) != 0 && std.sync.Atomic.load(srv.disk.broken, .Acquire) == 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+    }
+}
+
+/// `DEBUG RELOAD` and `DEBUG LOADAOF`: throws the data away and brings it back, from a snapshot in
+/// memory or from the files.
+pub fn reload(srv: Server, cx: Cx, files: bool) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
+    let twin = engine.Db.new(srv.db.shards(), cx.conf.databases, srv.db.sk, 1)
+    let why = ""
+    if files && std.sync.Atomic.load(srv.disk.on, .Acquire) != 0 {
+        settle(srv)
+        try { let _ = store.recover(cx.conf.dir, twin, .None, false)? } catch { store.Damaged { msg } => why = msg.clone(), std.sys.IoError { path, .. } => why = "cannot read $path" }
+    } else {
+        let c = engine.Call.new(cx.c.us)
+        let b = srv.db.dump_all()
+        if twin.load(mut c, b, .None).is_none() { why = "the snapshot cannot be read" }
+    }
+    if why == "" { srv.db.trade(twin) }
+    twin.close()
+    if why != "" { fail engine.Bad { msg: "ERR $why" } }
+}
+
+/// Lets the thread that may read files do a command. The reply comes by mail.
+fn hand_over(srv: Server, mut cn: Conn, a: engine.Args) {
+    let v: Vec<Vec<u8>> = []
+    for i in 0..a.n() { v.push(engine.own(a.get(i))) }
+    cn.blocked = true
+    let _ = std.sync.Channel.send(srv.disk.errands, Errand { to: cn.to, v3: cn.o.v3, db: cn.db, args: move v })
+}
+
+/// `WAITAOF`: answers once everything written so far survives a power cut.
+pub fn cmd_waitaof(srv: Server, mut cn: Conn, a: engine.Args, held: bool, mut o: engine.Out) fails { engine.Bad } {
+    let local = a.int(1)?
+    let copies = a.int(2)?
+    let ms = a.int(3)?
+    if local < 0 || local > 1 || copies < 0 { fail engine.Bad { msg: "ERR value is out of range, must be positive" } }
+    if ms < 0 { fail engine.Bad { msg: "ERR timeout is negative" } }
+    let on = std.sync.Atomic.load(srv.disk.on, .Acquire) != 0
+    if local > 0 && !on { fail engine.Bad { msg: "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled." } }
+    if held || !on { o.arr(2); o.int(0); o.int(0); return }
+    hand_over(srv, mut cn, a)
+}
+
+/// Hands a question about the past to the thread for it.
+pub fn send_errand(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args) fails { engine.Bad } {
+    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail engine.Bad { msg: "ERR the past is only kept with appendonly yes" } }
+    if sp.id == .Asof {
+        let b = a.from(2)
+        let .Some(row) = srv.db.lookup(b.get(0)) else { fail engine.Bad { msg: "ERR unknown command '${std.text.from_utf8_lossy(b.get(0))}'" } }
+        let q = engine.spec(row)
+        if !engine.arity_ok(q, b.n()) { fail engine.Bad { msg: "ERR wrong number of arguments for '${engine.lower(b.get(0))}' command" } }
+        let at: Vec<u64> = []
+        engine.keys_of(q, b, mut at)?
+        if (q.flags & engine.R) == 0 || q.scope == .Server || at.len() == 0 { fail engine.Bad { msg: "ERR ASOF takes a command that reads keys, like ASOF -5m GET key" } }
+        if !cn.free { if cx.user(cn.user) is .Some(i) { if !(cx.users[i].may(row, b) is .No) { fail engine.Bad { msg: "NOPERM this user has no permissions to run that command" } } } }
+    }
+    if sp.id != .History { let _ = moment(a.get(if sp.id == .Asof { 1 } else { 2 }), cx.c.us)? }
+    hand_over(srv, mut cn, a)
+}
+
+/// Reads a point in time: seconds or milliseconds since 1970, `2026-01-31T12:00:00Z`, or how long
+/// ago, like `-90s`, `-5m`, `-2h`, `-1d`. Answers microseconds.
+pub fn moment(d: [u8], now: i64) -> i64 fails { engine.Bad } {
+    let bad: str = "ERR a time is seconds since 1970, 2026-01-31T12:00:00Z, or how long ago: -90s -5m -2h -1d"
+    if d.len() == 0 { fail engine.Bad { msg: move bad } }
+    if d[0] == '-' {
+        let unit: i64 = match d[d.len() - 1] { 's' => 1_000_000, 'm' => 60_000_000, 'h' => 3_600_000_000, 'd' => 86_400_000_000, _ => 0 }
+        let ms = d.len() > 3 && d[d.len() - 1] == 's' && d[d.len() - 2] == 'm'
+        let x = engine.parse_int(d[1..if ms { d.len() - 2 } else if unit > 0 { d.len() - 1 } else { d.len() }]) ?? fail engine.Bad { msg: move bad }
+        if ms { unit = 1000 } else if unit == 0 { unit = 1_000_000 }
+        if x < 0 || x > 4_000_000_000 { fail engine.Bad { msg: move bad } }
+        return now - x * unit
+    }
+    if engine.parse_int(d) is .Some(x) { return if x > 100_000_000_000 { x.wrapping_mul(1000) } else { x * 1_000_000 } }
+    if d.len() >= 19 && d[4] == '-' && d[7] == '-' && d[13] == ':' && d[16] == ':' {
+        let y = engine.parse_int(d[0..4]) ?? 0
+        let mo = two(d, 5)
+        let day = two(d, 8)
+        if mo < 1 || mo > 12 || day < 1 || day > 31 { fail engine.Bad { msg: move bad } }
+        // Days since 1970, counting years from March.
+        let yy = if mo <= 2 { y - 1 } else { y }
+        let era = yy / 400
+        let yoe = yy - era * 400
+        let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + day - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        return (days * 86_400 + two(d, 11) * 3600 + two(d, 14) * 60 + two(d, 17)) * 1_000_000
+    }
+    fail engine.Bad { msg: move bad }
+}
+
+fn two(d: [u8], at: u64) -> i64 {
+    if d[at] < '0' || d[at] > '9' || d[at + 1] < '0' || d[at + 1] > '9' { return 0 }
+    ((d[at] - '0') * 10 + (d[at + 1] - '0')).to_i64()
+}
+
+/// Answers questions about the past until the server stops.
+pub fn librarian(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let cx = Cx.new(srv, id)
+    loop {
+        let .Ok(e) = (try std.sync.Channel.recv(srv.disk.errands)) else { break }
+        cx.tick()
+        cx.refresh(srv)
+        settle(srv)
+        let o = engine.Out.new(e.v3)
+        try { answer(srv, mut cx, e, mut o)? } catch {
+            engine.Bad { msg } => { o.b.clear(); o.err(msg) }
+            store.NoPast { msg } => { o.b.clear(); o.err("ERR $msg") }
+            store.Damaged { msg } => { o.b.clear(); o.err("ERR $msg") }
+            std.sys.IoError { path, .. } => { o.b.clear(); o.err("ERR cannot read $path") }
+        }
+        post(srv, .Done, e.to, std.bytes.Bytes.into_vec(move o.b))
+    }
+}
+
+fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, store.NoPast, store.Damaged, std.sys.IoError } {
+    let dir = cx.conf.dir.clone()
+    let d: [Vec<u8>] = e.args
+    let word = engine.lower(d[0])
+    if word == "waitaof" { o.arr(2); o.int(1); o.int(0); return }
+    if word == "debug" { reload(srv, cx, engine.ieq(d[1], b"loadaof"))?; o.ok(); return }
+    if word == "history" {
+        let count: u64 = 10
+        let since: i64 = 0
+        let i: u64 = 2
+        while i < d.len() {
+            if i + 1 < d.len() && engine.ieq(d[i], b"count") { count = std.num.clamp(engine.parse_uint(d[i + 1]) ?? fail engine.Bad { msg: engine.NOT_INT }, 1, 100_000) }
+            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = moment(d[i + 1], cx.c.us)? }
+            else { fail engine.Bad { msg: engine.SYNTAX } }
+            i += 2
+        }
+        let v = store.history(dir, srv.db, e.db, d[1], count, since)?
+        o.arr(v.len())
+        for x in v { o.arr(2); o.int(x.us / 1000); o.arr(x.args.len()); for w in x.args { o.bulk(w) } }
+        return
+    }
+    let at = moment(d[if word == "asof" { 1 } else { 2 }], cx.c.us)?
+    let twin = engine.Db.new(1, cx.conf.databases, srv.db.sk, 1)
+    let bad: Option<engine.Bad> = .None
+    let past: Option<store.NoPast> = .None
+    let hurt: Option<store.Damaged> = .None
+    let io: Option<std.sys.IoError> = .None
+    try { visit(srv, mut cx, e, twin, dir, at, word == "asof", mut o)? } catch {
+        engine.Bad { msg } => bad = .Some(engine.Bad { msg })
+        store.NoPast { msg } => past = .Some(store.NoPast { msg })
+        store.Damaged { msg } => hurt = .Some(store.Damaged { msg })
+        std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path })
+    }
+    twin.close()
+    if bad is .Some(x) { fail x }
+    if past is .Some(x) { fail x }
+    if hurt is .Some(x) { fail x }
+    if io is .Some(x) { fail x }
+}
+
+/// Brings the keys of one question back into `twin`, then reads them or puts them in place.
+fn visit(srv: Server, mut cx: Cx, e: Errand, twin: engine.Db, dir: str, at: i64, look: bool, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, store.NoPast, store.Damaged, std.sys.IoError } {
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for i in (if look { 2u64 } else { 0u64 })..e.args.len() { engine.note_arg(mut d, mut v, e.args[i]) }
+    let a = engine.Args { d, v }
+    let row = srv.db.lookup(a.get(0)) ?? 0
+    let sp = engine.spec(row)
+    let keys: Vec<Vec<u8>> = []
+    if look {
+        let ks: Vec<u64> = []
+        engine.keys_of(sp, a, mut ks)?
+        for i in ks { keys.push(engine.scoped(e.db, a.get(i))) }
+    } else { keys.push(engine.scoped(e.db, a.get(1))) }
+    if at > cx.c.us { fail engine.Bad { msg: "ERR that time is still to come" } }
+    store.as_of(dir, twin, keys, at)?
+    let c = engine.Call.new(at)
+    c.db = e.db
+    c.v3 = e.v3
+    c.nested = true
+    if look { twin.run(mut c, sp, a, mut o); return }
+    // REVERT: what the key was then goes over what it is now, as an ordinary change.
+    let key = a.get(1)
+    let p = engine.Out.new(false)
+    let bytes: Vec<u8> = []
+    let exp: i64 = 0
+    twin.on(0) { mut s =>
+        if s.find(mut c, engine.hashed(s.sk, key)) is .Some(i) { exp = s.ks[c.db].ents[i].exp; bytes = s.payload(c.db, i) }
+    }
+    let dd = std.bytes.Bytes.new()
+    let vv: Vec<engine.Span> = []
+    if bytes.len() > 0 {
+        engine.note_arg(mut dd, mut vv, b"RESTORE")
+        engine.note_arg(mut dd, mut vv, key)
+        engine.note_arg(mut dd, mut vv, "$exp")
+        engine.note_arg(mut dd, mut vv, bytes)
+        engine.note_arg(mut dd, mut vv, b"REPLACE")
+        engine.note_arg(mut dd, mut vv, b"ABSTTL")
+    } else {
+        engine.note_arg(mut dd, mut vv, b"DEL")
+        engine.note_arg(mut dd, mut vv, key)
+    }
+    let b = engine.Args { d: dd, v: vv }
+    cx.tick()
+    cx.c.db = e.db
+    cx.c.client = 0
+    cx.c.nested = false
+    srv.db.run(mut cx.c, engine.spec(srv.db.lookup(b.get(0)) ?? 0), b, mut p)
+    if cx.c.changes != 0 { bump(srv.meters.view_linear()[cx.id], M_CHANGES, cx.c.changes); cx.c.changes = 0 }
+    if cx.c.ready.len() > 0 { serve(srv, mut cx.c, cx.conf.engine.notify) }
+    spread(srv, mut cx.c, cx.conf.engine.notify)
+    if p.b.len() > 0 && p.b.view_of()[0] == '-' { o.b.push_bytes(p.b) } else { o.ok() }
+}
