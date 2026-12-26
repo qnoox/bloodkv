@@ -1,0 +1,440 @@
+/// Places on a map, kept in a sorted set: the score is the position as a 52-bit geohash.
+///
+/// The search follows geohash_helper.c from Redis/Valkey (see NOTICE), including the order results
+/// come back in when no order is asked for.
+namespace engine
+
+const GEO_LAT: f64 = 85.05112878
+const EARTH: f64 = 6372797.560856
+const RAD: f64 = 0.017453292519943295
+
+fn spread(v: u64) -> u64 {
+    let x = v & 0xffff_ffff
+    x = (x | (x << 16)) & 0x0000_ffff_0000_ffff
+    x = (x | (x << 8)) & 0x00ff_00ff_00ff_00ff
+    x = (x | (x << 4)) & 0x0f0f_0f0f_0f0f_0f0f
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333
+    (x | (x << 1)) & 0x5555_5555_5555_5555
+}
+
+fn squash(v: u64) -> u64 {
+    let x = v & 0x5555_5555_5555_5555
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333
+    x = (x | (x >> 2)) & 0x0f0f_0f0f_0f0f_0f0f
+    x = (x | (x >> 4)) & 0x00ff_00ff_00ff_00ff
+    x = (x | (x >> 8)) & 0x0000_ffff_0000_ffff
+    (x | (x >> 16)) & 0xffff_ffff
+}
+
+/// Interleaves a position into `2 * step` bits, latitude in the even ones.
+fn geo_encode(lon: f64, lat: f64, edge: f64, step: u64) -> u64 {
+    let n = (1 << step).to_f64()
+    let y = ((lat + edge) / (edge + edge) * n).to_u64()
+    let x = ((lon + 180.0) / 360.0 * n).to_u64()
+    spread(y) | (spread(x) << 1)
+}
+
+@derive(Copy) struct Area { lon0: f64, lon1: f64, lat0: f64, lat1: f64 }
+
+fn geo_area(bits: u64, step: u64) -> Area {
+    let n = (1 << step).to_f64()
+    let y = squash(bits).to_f64()
+    let x = squash(bits >> 1).to_f64()
+    Area {
+        lon0: -180.0 + (x / n) * 360.0, lon1: -180.0 + ((x + 1.0) / n) * 360.0,
+        lat0: 0.0 - GEO_LAT + (y / n) * (GEO_LAT + GEO_LAT), lat1: 0.0 - GEO_LAT + ((y + 1.0) / n) * (GEO_LAT + GEO_LAT)
+    }
+}
+
+/// The middle of the cell a score stands for: (longitude, latitude).
+fn geo_decode(score: f64) -> (f64, f64) {
+    let a = geo_area(score.to_u64(), 26)
+    (((a.lon0 + a.lon1) / 2.0).clamp(-180.0, 180.0), ((a.lat0 + a.lat1) / 2.0).clamp(0.0 - GEO_LAT, GEO_LAT))
+}
+
+fn geo_lat_dist(a: f64, b: f64) -> f64 { EARTH * (b * RAD - a * RAD).abs() }
+
+fn geo_dist(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let v = ((lon2 * RAD - lon1 * RAD) / 2.0).sin()
+    if v == 0.0 { return geo_lat_dist(lat1, lat2) }
+    let a = lat1 * RAD
+    let b = lat2 * RAD
+    let u = ((b - a) / 2.0).sin()
+    2.0 * EARTH * (u * u + a.cos() * b.cos() * v * v).sqrt().asin()
+}
+
+fn geo_unit(d: [u8]) -> f64 fails { Bad } {
+    if ieq(d, b"m") { 1.0 } else if ieq(d, b"km") { 1000.0 } else if ieq(d, b"ft") { 0.3048 } else if ieq(d, b"mi") { 1609.34 }
+    else { fail Bad { msg: "ERR unsupported unit provided. please use M, KM, FT, MI" } }
+}
+
+fn geo_num(d: [u8], why: str) -> f64 fails { Bad } { parse_float(d) ?? fail Bad { msg: "ERR $why" } }
+
+fn geo_place(a: Args, i: u64) -> (f64, f64) fails { Bad } {
+    let lon = a.float(i)?
+    let lat = a.float(i + 1)?
+    if lon < -180.0 || lon > 180.0 || lat < 0.0 - GEO_LAT || lat > GEO_LAT {
+        let t = std.bytes.Bytes.new()
+        push_fixed(mut t, lon, 6, false)
+        t.push_byte(',')
+        push_fixed(mut t, lat, 6, false)
+        let at = std.bytes.Bytes.into_str_lossy(move t)
+        fail Bad { msg: "ERR invalid longitude,latitude pair $at" }
+    }
+    (lon, lat)
+}
+
+fn cmd_geoadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i: u64 = 2
+    let nx = false
+    let xx = false
+    while i < a.n() {
+        if a.is(i, b"nx") { nx = true } else if a.is(i, b"xx") { xx = true } else if !a.is(i, b"ch") { break }
+        i += 1
+    }
+    if (a.n() - i) % 3 != 0 || (nx && xx) { fail Bad { msg: SYNTAX } }
+    // The same as ZADD with the positions turned into scores.
+    let d = std.bytes.Bytes.new()
+    let v: Vec<Span> = []
+    for j in 0..i { note_arg(mut d, mut v, a.get(j)) }
+    while i < a.n() {
+        let (lon, lat) = geo_place(a, i)?
+        let t = std.bytes.Bytes.new()
+        t.push_u64(geo_encode(lon, lat, GEO_LAT, 26))
+        note_arg(mut d, mut v, t)
+        note_arg(mut d, mut v, a.get(i + 2))
+        i += 3
+    }
+    if v.len() < 4 { fail Bad { msg: SYNTAX } }
+    cmd_zadd(mut s, mut c, Args { d, v }, mut o)?
+}
+
+/// Adds an argument to a command under construction.
+pub fn note_arg(mut d: std.bytes.Bytes, mut v: Vec<Span>, x: [u8]) {
+    let at = d.len()
+    d.push_bytes(x)
+    v.push(Span { a: at.to_u32(), b: d.len().to_u32() })
+}
+
+fn emit_pos(p: (f64, f64), mut o: Out) {
+    o.arr(2)
+    for x in [p.0, p.1] {
+        let t = std.bytes.Bytes.new()
+        push_fixed(mut t, x, 17, true)
+        if o.v3 { o.b.push_byte(','); o.b.push_bytes(t); o.b.push_bytes(b"\r\n") } else { o.bulk(t) }
+    }
+}
+
+fn cmd_geopos(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
+    o.arr(a.n() - 2)
+    for j in 2..a.n() {
+        let x: Option<f64> = if found is .Some(i) { s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(j)) } else { .None }
+        if x is .Some(y) { emit_pos(geo_decode(y), mut o) } else { o.nil_arr() }
+    }
+}
+
+fn cmd_geohash(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
+    let abc = b"0123456789bcdefghjkmnpqrstuvwxyz"
+    o.arr(a.n() - 2)
+    for j in 2..a.n() {
+        let x: Option<f64> = if found is .Some(i) { s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(j)) } else { .None }
+        let .Some(y) = x else { o.nil(); continue }
+        // The usual geohash spans the whole range of latitudes.
+        let p = geo_decode(y)
+        let bits = geo_encode(p.0, p.1, 90.0, 26)
+        let t: [u8; 11] = ['0'; 11]
+        for q in 0..10 { t[q] = abc[(bits >> (52 - (q + 1) * 5)) & 31] }
+        o.bulk(t)
+    }
+}
+
+fn cmd_geodist(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let unit = 1.0
+    if a.n() == 5 { unit = geo_unit(a.get(4))? } else if a.n() > 5 { fail Bad { msg: SYNTAX } }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.nil(); return }
+    let id = s.hid(c.db, i)
+    let .Some(x) = s.zsets.items[id].score_of(s.sk, a.get(2)) else { o.nil(); return }
+    let .Some(y) = s.zsets.items[id].score_of(s.sk, a.get(3)) else { o.nil(); return }
+    let p = geo_decode(x)
+    let q = geo_decode(y)
+    emit_dist(geo_dist(p.0, p.1, q.0, q.1) / unit, mut o)
+}
+
+fn emit_dist(x: f64, mut o: Out) {
+    let t = std.bytes.Bytes.new()
+    push_fixed(mut t, x, 4, false)
+    o.bulk(t)
+}
+
+struct GeoQ {
+    lon: f64
+    lat: f64
+    box: bool
+    r: f64
+    wide: f64
+    high: f64
+    unit: f64
+    sort: u8 // 0 as found, 1 nearest first, 2 farthest first
+    count: u64
+    any: bool
+    dist: bool
+    hash: bool
+    coord: bool
+}
+
+@derive(Copy) struct Hit { id: u32, dist: f64, lon: f64, lat: f64, score: f64 }
+
+fn GeoQ.new() -> GeoQ {
+    GeoQ { lon: 0.0, lat: 0.0, box: false, r: 0.0, wide: 0.0, high: 0.0, unit: 1.0, sort: 0, count: 0, any: false, dist: false, hash: false, coord: false }
+}
+
+fn move_x(bits: u64, step: u64, d: i64) -> u64 {
+    let n: u64 = 1 << step
+    let x = (squash(bits >> 1) .wrapping_add(d.to_u64())) & (n - 1)
+    (bits & 0x5555_5555_5555_5555) | (spread(x) << 1)
+}
+
+fn move_y(bits: u64, step: u64, d: i64) -> u64 {
+    let n: u64 = 1 << step
+    let y = (squash(bits) .wrapping_add(d.to_u64())) & (n - 1)
+    (bits & 0xaaaa_aaaa_aaaa_aaaa) | spread(y)
+}
+
+/// Every member inside the shape: looks at the cell around the center and its neighbours, at the
+/// coarsest zoom that surely covers the shape.
+fn ZSet.near(z: ZSet, q: GeoQ) -> Vec<Hit> {
+    let high = q.unit * (if q.box { q.high / 2.0 } else { q.r })
+    let wide = q.unit * (if q.box { q.wide / 2.0 } else { q.r })
+    let dlat = high / EARTH / RAD
+    let top = wide / EARTH / ((q.lat + dlat) * RAD).cos() / RAD
+    let low = wide / EARTH / ((q.lat - dlat) * RAD).cos() / RAD
+    let dlon = if q.lat < 0.0 { low } else { top }
+    let lon0 = q.lon - dlon
+    let lon1 = q.lon + dlon
+    let lat0 = q.lat - dlat
+    let lat1 = q.lat + dlat
+    let r = q.unit * (if q.box { ((q.wide / 2.0) * (q.wide / 2.0) + (q.high / 2.0) * (q.high / 2.0)).sqrt() } else { q.r })
+    let step: i64 = 26
+    if r > 0.0 {
+        step = 1
+        let x = r
+        while x < 20037726.37 { x *= 2.0; step += 1 }
+        step -= 2
+        if q.lat > 66.0 || q.lat < -66.0 {
+            step -= 1
+            if q.lat > 80.0 || q.lat < -80.0 { step -= 1 }
+        }
+        step = std.num.clamp(step, 1, 26)
+    }
+    let st = step.to_u64()
+    let mid = geo_encode(q.lon, q.lat, GEO_LAT, st)
+    if st > 1 && (geo_area(move_y(mid, st, 1), st).lat1 < lat1 || geo_area(move_y(mid, st, -1), st).lat0 > lat0
+        || geo_area(move_x(mid, st, 1), st).lon1 < lon1 || geo_area(move_x(mid, st, -1), st).lon0 > lon0) {
+        st -= 1
+        mid = geo_encode(q.lon, q.lat, GEO_LAT, st)
+    }
+    let a = geo_area(mid, st)
+    let far = st >= 2
+    let south = !(far && a.lat0 < lat0)
+    let north = !(far && a.lat1 > lat1)
+    let west = !(far && a.lon0 < lon0)
+    let east = !(far && a.lon1 > lon1)
+    let cells: [(bool, i64, i64); 9] = [(true, 0, 0), (north, 0, 1), (south, 0, -1), (east, 1, 0), (west, -1, 0),
+        (north && east, 1, 1), (north && west, -1, 1), (south && east, 1, -1), (south && west, -1, -1)]
+    let hits: Vec<Hit> = []
+    let last: u64 = std.u64.MAX
+    for i in 0..9 {
+        if !cells[i].0 { continue }
+        let bits = move_y(move_x(mid, st, cells[i].1), st, cells[i].2)
+        if bits == last { continue }
+        if q.any && q.count > 0 && hits.len() >= q.count { break }
+        if i > 0 { last = bits }
+        let sh = 52 - st * 2
+        let from = (bits << sh).to_f64()
+        let to = ((bits + 1) << sh).to_f64()
+        let p = z.seek { x, _ => x < from }
+        while p.b < z.b.len() {
+            let x = z.score_at(p)
+            if x >= to { break }
+            let at = geo_decode(x)
+            let hit = false
+            let d = 0.0
+            if q.box {
+                if geo_lat_dist(at.1, q.lat) <= q.high * q.unit / 2.0 && geo_dist(at.0, at.1, q.lon, at.1) <= q.wide * q.unit / 2.0 {
+                    hit = true
+                    d = geo_dist(q.lon, q.lat, at.0, at.1)
+                }
+            } else {
+                d = geo_dist(q.lon, q.lat, at.0, at.1)
+                hit = d <= q.r * q.unit
+            }
+            if hit { hits.push(Hit { id: z.id_at(p).to_u32(), dist: d, lon: at.0, lat: at.1, score: x }) }
+            if q.any && q.count > 0 && hits.len() >= q.count { break }
+            p = z.next(p)
+        }
+    }
+    if q.sort == 1 { hits.sort_by { x, y => if x.dist < y.dist { .Less } else if x.dist > y.dist { .Greater } else { .Equal } } }
+    if q.sort == 2 { hits.sort_by { x, y => if x.dist > y.dist { .Less } else if x.dist < y.dist { .Greater } else { .Equal } } }
+    if q.count > 0 && hits.len() > q.count { hits.truncate(q.count) }
+    hits
+}
+
+fn ZSet.emit_hits(z: ZSet, hits: Vec<Hit>, q: GeoQ, mut o: Out) {
+    o.arr(hits.len())
+    let extra: u64 = 0
+    if q.dist { extra += 1 }
+    if q.hash { extra += 1 }
+    if q.coord { extra += 1 }
+    for h in hits {
+        if extra > 0 { o.arr(extra + 1) }
+        o.bulk(z.d.ents[h.id].m)
+        if q.dist { emit_dist(h.dist / q.unit, mut o) }
+        if q.hash { o.int(h.score.to_i64()) }
+        if q.coord { emit_pos((h.lon, h.lat), mut o) }
+    }
+}
+
+/// Parses GEOSEARCH's options. `member` is set to the place of FROMMEMBER's argument.
+fn geo_opts(a: Args, from: u64, mut q: GeoQ, mut member: u64, mut storedist: bool, store: bool) fails { Bad } {
+    let at = false
+    let round = false
+    let i = from
+    while i < a.n() {
+        let left = a.n() - i - 1
+        if a.is(i, b"withdist") { q.dist = true } else if a.is(i, b"withhash") { q.hash = true } else if a.is(i, b"withcoord") { q.coord = true }
+        else if a.is(i, b"any") { q.any = true } else if a.is(i, b"asc") { q.sort = 1 } else if a.is(i, b"desc") { q.sort = 2 }
+        else if a.is(i, b"count") && left >= 1 {
+            let n = a.int(i + 1)?
+            if n <= 0 { fail Bad { msg: "ERR COUNT must be > 0" } }
+            q.count = n.to_u64()
+            i += 1
+        } else if store && a.is(i, b"storedist") { storedist = true }
+        else if a.is(i, b"frommember") && left >= 1 && !at { member = i + 1; i += 1 }
+        else if a.is(i, b"fromlonlat") && left >= 2 && member == 0 {
+            let p = geo_place(a, i + 1)?
+            q.lon = p.0
+            q.lat = p.1
+            at = true
+            i += 2
+        } else if a.is(i, b"byradius") && left >= 2 && !q.box {
+            q.r = geo_num(a.get(i + 1), "need numeric radius")?
+            if q.r < 0.0 { fail Bad { msg: "ERR radius cannot be negative" } }
+            q.unit = geo_unit(a.get(i + 2))?
+            round = true
+            i += 2
+        } else if a.is(i, b"bybox") && left >= 3 && !round {
+            q.wide = geo_num(a.get(i + 1), "need numeric width")?
+            q.high = geo_num(a.get(i + 2), "need numeric height")?
+            if q.wide < 0.0 || q.high < 0.0 { fail Bad { msg: "ERR height or width cannot be negative" } }
+            q.unit = geo_unit(a.get(i + 3))?
+            q.box = true
+            i += 3
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let name = lower(a.get(0))
+    if store && (q.dist || q.hash || q.coord) { fail Bad { msg: "ERR $name is not compatible with WITHDIST, WITHHASH and WITHCOORD options" } }
+    if !at && member == 0 { fail Bad { msg: "ERR exactly one of FROMMEMBER or FROMLONLAT can be specified for $name" } }
+    if !round && !q.box { fail Bad { msg: "ERR exactly one of BYRADIUS and BYBOX can be specified for $name" } }
+    if q.any && q.count == 0 { fail Bad { msg: "ERR the ANY argument requires COUNT argument" } }
+    if q.count > 0 && q.sort == 0 && !q.any { q.sort = 1 }
+}
+
+fn Shard.center(s: Shard, id: u64, m: [u8], mut q: GeoQ) fails { Bad } {
+    let .Some(x) = s.zsets.items[id].score_of(s.sk, m) else { fail Bad { msg: "ERR could not decode requested zset member" } }
+    let p = geo_decode(x)
+    q.lon = p.0
+    q.lat = p.1
+}
+
+fn cmd_geosearch(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
+    let q = GeoQ.new()
+    let member: u64 = 0
+    let sd = false
+    geo_opts(a, 2, mut q, mut member, mut sd, false)?
+    let .Some(i) = found else { o.arr(0); return }
+    let id = s.hid(c.db, i)
+    if member > 0 { s.center(id, a.get(member), mut q)? }
+    let hits = s.zsets.items[id].near(q)
+    s.zsets.items[id].emit_hits(hits, q, mut o)
+}
+
+fn World.store_hits(mut w: World, mut c: Call, dst: [u8], src: Option<u64>, sid: u64, hits: Vec<Hit>, unit: f64, dist: bool, name: str, mut o: Out) {
+    let r = ZSet.new()
+    if src is .Some(j) {
+        for h in hits {
+            let m = w.held[j][0].zsets.items[sid].d.ents[h.id].m.clone()
+            r.add(w.sk, move m, if dist { h.dist / unit } else { h.score })
+        }
+    }
+    let n = r.len()
+    let k = hashed(w.sk, dst)
+    let t = w.pick(k.h)
+    w.held[t][0].store_zset(mut c, k, move r, name)
+    o.len(n)
+}
+
+fn cmd_geosearchstore(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = hashed(w.sk, a.get(2))
+    let j = w.pick(k.h)
+    let found = w.held[j][0].look(mut c, k, .ZSet)?
+    let q = GeoQ.new()
+    let member: u64 = 0
+    let sd = false
+    geo_opts(a, 3, mut q, mut member, mut sd, true)?
+    let .Some(i) = found else { w.store_hits(mut c, a.get(1), .None, 0, [], 1.0, false, "geosearchstore", mut o); return }
+    let id = w.held[j][0].hid(c.db, i)
+    if member > 0 { w.held[j][0].center(id, a.get(member), mut q)? }
+    let hits = w.held[j][0].zsets.items[id].near(q)
+    w.store_hits(mut c, a.get(1), .Some(j), id, hits, q.unit, sd, "geosearchstore", mut o)
+}
+
+/// GEORADIUS and GEORADIUSBYMEMBER, with their read-only twins.
+fn cmd_georadius(mut w: World, mut c: Call, a: Args, mut o: Out, by_member: bool) fails { Bad } {
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    let found = w.held[j][0].look(mut c, k, .ZSet)?
+    let q = GeoQ.new()
+    let i: u64 = if by_member { 3 } else { 4 }
+    if !by_member {
+        let p = geo_place(a, 2)?
+        q.lon = p.0
+        q.lat = p.1
+    } else if found is .Some(e) { let id = w.held[j][0].hid(c.db, e); w.held[j][0].center(id, a.get(2), mut q)? }
+    if !by_member || found.is_some() {
+        q.r = geo_num(a.get(i), "need numeric radius")?
+        if q.r < 0.0 { fail Bad { msg: "ERR radius cannot be negative" } }
+        q.unit = geo_unit(a.get(i + 1))?
+    }
+    i += 2
+    let ro = a.get(0).len() > 3 && ieq(a.get(0)[a.get(0).len() - 3..a.get(0).len()], b"_ro")
+    let store: u64 = 0
+    let sd = false
+    while i < a.n() {
+        let left = a.n() - i - 1
+        if a.is(i, b"withdist") { q.dist = true } else if a.is(i, b"withhash") { q.hash = true } else if a.is(i, b"withcoord") { q.coord = true }
+        else if a.is(i, b"any") { q.any = true } else if a.is(i, b"asc") { q.sort = 1 } else if a.is(i, b"desc") { q.sort = 2 }
+        else if a.is(i, b"count") && left >= 1 {
+            let n = a.int(i + 1)?
+            if n <= 0 { fail Bad { msg: "ERR COUNT must be > 0" } }
+            q.count = n.to_u64()
+            i += 1
+        } else if !ro && left >= 1 && (a.is(i, b"store") || a.is(i, b"storedist")) { sd = a.is(i, b"storedist"); store = i + 1; i += 1 }
+        else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    if store > 0 && (q.dist || q.hash || q.coord) { fail Bad { msg: "ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORD options" } }
+    if q.any && q.count == 0 { fail Bad { msg: "ERR the ANY argument requires COUNT argument" } }
+    if q.count > 0 && q.sort == 0 && !q.any { q.sort = 1 }
+    let .Some(e) = found else {
+        if store > 0 { w.store_hits(mut c, a.get(store), .None, 0, [], 1.0, false, "georadiusstore", mut o) } else { o.arr(0) }
+        return
+    }
+    let id = w.held[j][0].hid(c.db, e)
+    let hits = w.held[j][0].zsets.items[id].near(q)
+    if store > 0 { w.store_hits(mut c, a.get(store), .Some(j), id, hits, q.unit, sd, "georadiusstore", mut o); return }
+    w.held[j][0].zsets.items[id].emit_hits(hits, q, mut o)
+}

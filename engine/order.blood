@@ -1,0 +1,191 @@
+/// The order inside a sorted set: `(score, member)` pairs kept sorted in blocks of at most
+/// `BLOCK`, so a lookup is two binary searches, an insert moves at most one block, and a rank is
+/// a sum over block sizes. Members stay in the set's table; a block holds their index.
+namespace engine
+
+pub struct ZEnt { m: Vec<u8>, score: f64 }
+
+impl Keyed for ZEnt { @inline fn key(e: Self) -> [u8] { e.m } }
+
+pub struct Block { s: Vec<f64>, id: Vec<u32> }
+
+pub struct ZSet {
+    d: Dict<ZEnt>
+    b: Vec<Block>
+    bytes: u64
+}
+
+const BLOCK: u64 = 256
+
+/// A place in the order: block and offset. One past the end is `(blocks, 0)`.
+@derive(Copy, Eq)
+pub struct Pos { b: u64, i: u64 }
+
+pub fn ZSet.new() -> ZSet { ZSet { d: Dict.new(), b: [], bytes: 0 } }
+
+@inline
+pub fn ZSet.len(z: ZSet) -> u64 { z.d.ents.len() }
+
+pub fn ZSet.mem(z: ZSet) -> u64 { z.bytes + z.d.ents.len() * 32 + z.d.overhead() }
+
+@inline
+pub fn ZSet.score_of(z: ZSet, sk: std.crypto.SipKey, m: [u8]) -> Option<f64> {
+    let .Some(i) = z.d.find(sk, m) else { return .None }
+    .Some(z.d.ents[i].score)
+}
+
+@inline
+pub fn ZSet.end(z: ZSet) -> Pos { Pos { b: z.b.len(), i: 0 } }
+
+@inline
+pub fn ZSet.id_at(z: ZSet, p: Pos) -> u64 { z.b[p.b].id[p.i].to_u64() }
+
+@inline
+pub fn ZSet.score_at(z: ZSet, p: Pos) -> f64 { z.b[p.b].s[p.i] }
+
+@inline
+pub fn ZSet.member_at(z: ZSet, p: Pos) -> [u8] from { z } { z.d.ents[z.id_at(p)].m.view_of() }
+
+pub fn ZSet.next(z: ZSet, p: Pos) -> Pos {
+    if p.i + 1 < z.b[p.b].s.len() { Pos { b: p.b, i: p.i + 1 } } else { Pos { b: p.b + 1, i: 0 } }
+}
+
+/// The place before `p`, or nothing at the start.
+pub fn ZSet.prev(z: ZSet, p: Pos) -> Option<Pos> {
+    if p.i > 0 { return .Some(Pos { b: p.b, i: p.i - 1 }) }
+    if p.b == 0 { return .None }
+    .Some(Pos { b: p.b - 1, i: z.b[p.b - 1].s.len() - 1 })
+}
+
+/// The first place for which `below` is false. `below` must hold for a prefix of the order.
+pub fn ZSet.seek(z: ZSet, below: (f64, [u8]) -> bool from { below }) -> Pos {
+    let lo: u64 = 0
+    let hi = z.b.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let last = Pos { b: mid, i: z.b[mid].s.len() - 1 }
+        if below(z.score_at(last), z.member_at(last)) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == z.b.len() { return z.end() }
+    let a: u64 = 0
+    let c = z.b[lo].s.len() - 1
+    while a < c {
+        let mid = (a + c) / 2
+        let p = Pos { b: lo, i: mid }
+        if below(z.score_at(p), z.member_at(p)) { a = mid + 1 } else { c = mid }
+    }
+    Pos { b: lo, i: a }
+}
+
+/// Where `(score, m)` is, or would go.
+fn ZSet.place(z: ZSet, score: f64, m: [u8]) -> Pos {
+    z.seek { s, x => s < score || (s == score && cmp_bytes(x, m) < 0) }
+}
+
+pub fn ZSet.rank_of(z: ZSet, p: Pos) -> u64 {
+    let r = p.i
+    for i in 0..p.b { r += z.b[i].s.len() }
+    r
+}
+
+pub fn ZSet.at_rank(z: ZSet, rank: u64) -> Pos {
+    let n = z.len()
+    if rank >= n { return z.end() }
+    if rank * 2 > n {
+        let left = n - rank
+        let b = z.b.len()
+        while b > 0 {
+            b -= 1
+            let k = z.b[b].s.len()
+            if left <= k { return Pos { b, i: k - left } }
+            left -= k
+        }
+    }
+    let left = rank
+    let b: u64 = 0
+    while left >= z.b[b].s.len() { left -= z.b[b].s.len(); b += 1 }
+    Pos { b, i: left }
+}
+
+fn ZSet.link(mut z: ZSet, score: f64, id: u64) {
+    let p = z.place(score, z.d.ents[id].m)
+    if z.b.len() == 0 { z.b.push(Block { s: [], id: [] }) }
+    let b = p.b
+    let i = p.i
+    if b == z.b.len() {
+        b -= 1
+        i = z.b[b].s.len()
+    }
+    if z.b[b].s.len() == BLOCK {
+        // Appending in order leaves full blocks behind; anything else splits evenly.
+        let cut = if i == BLOCK && b + 1 == z.b.len() { BLOCK } else { BLOCK / 2 }
+        let hi = Block { s: Vec.with_capacity(BLOCK), id: Vec.with_capacity(BLOCK) }
+        for j in cut..BLOCK {
+            hi.s.push(z.b[b].s[j])
+            hi.id.push(z.b[b].id[j])
+        }
+        z.b[b].s.truncate(cut)
+        z.b[b].id.truncate(cut)
+        z.b.insert(b + 1, move hi) ?? ()
+        if i > cut || cut == BLOCK { b += 1; i -= cut }
+    }
+    z.b[b].s.insert_copy(i, score) ?? ()
+    z.b[b].id.insert_copy(i, id.to_u32()) ?? ()
+}
+
+fn ZSet.unlink(mut z: ZSet, p: Pos) {
+    let _ = z.b[p.b].s.remove_copy(p.i) ?? 0.0
+    let _ = z.b[p.b].id.remove_copy(p.i) ?? 0
+    let n = z.b[p.b].s.len()
+    if n == 0 {
+        let _ = z.b.try_remove(p.b)
+        return
+    }
+    // Two neighbours that fit in half a block become one.
+    if n < BLOCK / 4 && p.b + 1 < z.b.len() && n + z.b[p.b + 1].s.len() < BLOCK / 2 {
+        let .Some(more) = z.b.try_remove(p.b + 1) else { return }
+        for j in 0..more.s.len() {
+            z.b[p.b].s.push(more.s[j])
+            z.b[p.b].id.push(more.id[j])
+        }
+    }
+}
+
+/// Adds a member that is not there yet.
+pub fn ZSet.add(mut z: ZSet, sk: std.crypto.SipKey, move m: Vec<u8>, score: f64) {
+    z.bytes += m.len()
+    let id = z.d.add(sk, ZEnt { m: move m, score })
+    z.link(score, id)
+}
+
+pub fn ZSet.set_score(mut z: ZSet, id: u64, score: f64) {
+    let old = z.d.ents[id].score
+    if old == score { return }
+    let p = z.place(old, z.d.ents[id].m)
+    z.unlink(p)
+    z.d.ents[id].score = score
+    z.link(score, id)
+}
+
+/// Adds the member or moves it. True when it is new.
+pub fn ZSet.put(mut z: ZSet, sk: std.crypto.SipKey, m: [u8], score: f64) -> bool {
+    match z.d.find(sk, m) {
+        .Some(i) => { z.set_score(i, score); false }
+        .None => { z.add(sk, own(m), score); true }
+    }
+}
+
+pub fn ZSet.remove(mut z: ZSet, sk: std.crypto.SipKey, id: u64) -> Vec<u8> {
+    let p = z.place(z.d.ents[id].score, z.d.ents[id].m)
+    let last = z.d.ents.len() - 1
+    if last != id {
+        // The table moves its last entry into the gap, so its place in the order must follow.
+        let q = z.place(z.d.ents[last].score, z.d.ents[last].m)
+        z.b[q.b].id[q.i] = id.to_u32()
+    }
+    z.unlink(p)
+    let .Some(e) = z.d.remove(sk, id) else { return [] }
+    z.bytes -= e.m.len()
+    let ZEnt { m, .. } = move e
+    m
+}

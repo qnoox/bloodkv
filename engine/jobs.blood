@@ -1,0 +1,560 @@
+/// The pieces every backend ends up writing around a key-value store, built in: a job queue with
+/// retries, locks with fencing tokens, rate limits, and a cache fetch that lets one caller
+/// recompute while the rest wait.
+namespace engine
+
+// ---- job queue ----
+
+@derive(Copy, Eq) pub enum JState { Ready, Delayed, Active, Dead }
+
+pub struct Job {
+    id: Vec<u8>
+    body: Vec<u8>
+    pri: i64
+    seq: u64
+    due: i64   // when a delayed job turns ready, or an active one is given up on
+    tries: u64
+    max: u64   // attempts before it counts as dead
+    state: JState
+}
+
+/// Finds a job by its id.
+pub struct JRef { id: Vec<u8>, at: u32 }
+impl Keyed for JRef { fn key(e: Self) -> [u8] { e.id } }
+
+/// Order in the ready line: highest priority first, then oldest.
+@derive(Copy, Eq, Ord) pub struct Turn { low: i64, seq: u64 }
+
+pub struct Jobs {
+    ids: Dict<JRef>
+    slab: Pool<Job>
+    ready: std.BTreeMap<Turn, u32>
+    timed: std.BTreeMap<Turn, u32> // low is the due time
+    dead: std.BTreeMap<Turn, u32>
+    active: u64
+    done: u64
+    seq: u64
+    last: Sid
+    bytes: u64
+}
+
+pub fn Jobs.new() -> Jobs {
+    Jobs { ids: Dict.new(), slab: Pool.new(), ready: std.BTreeMap.new(), timed: std.BTreeMap.new(), dead: std.BTreeMap.new(),
+        active: 0, done: 0, seq: 0, last: SID_MIN, bytes: 0 }
+}
+
+pub fn Jobs.mem(q: Jobs) -> u64 { q.bytes + q.ids.len() * 200 }
+
+fn no_job() -> Job { Job { id: [], body: [], pri: 0, seq: 0, due: 0, tries: 0, max: 0, state: .Dead } }
+
+/// Files a job under its state.
+fn Jobs.enter(mut q: Jobs, at: u32) {
+    let j = q.slab.items[at]
+    let turn = Turn { low: if j.state == .Ready { 0 - j.pri } else if j.state == .Dead { 0 } else { j.due }, seq: j.seq }
+    let st = j.state
+    match st {
+        .Ready => q.ready.insert(turn, at)
+        .Delayed => q.timed.insert(turn, at)
+        .Active => { q.timed.insert(turn, at); q.active += 1 }
+        .Dead => q.dead.insert(turn, at)
+    }
+}
+
+fn Jobs.leave(mut q: Jobs, at: u32) {
+    let j = q.slab.items[at]
+    let turn = Turn { low: if j.state == .Ready { 0 - j.pri } else if j.state == .Dead { 0 } else { j.due }, seq: j.seq }
+    let st = j.state
+    match st {
+        .Ready => { let _ = q.ready.remove(turn) }
+        .Delayed => { let _ = q.timed.remove(turn) }
+        .Active => { let _ = q.timed.remove(turn); q.active -= 1 }
+        .Dead => { let _ = q.dead.remove(turn) }
+    }
+}
+
+fn Jobs.move_to(mut q: Jobs, at: u32, st: JState, due: i64) {
+    q.leave(at)
+    q.slab.items[at].state = st
+    q.slab.items[at].due = due
+    q.enter(at)
+}
+
+/// Lets time pass: delayed jobs come due, and jobs whose worker went silent go back in line, or
+/// to the dead letters once their attempts are used up.
+pub fn Jobs.advance(mut q: Jobs, now: i64) -> bool {
+    let any = false
+    loop {
+        let .Some(first) = q.timed.first_key_value_cloned() else { break }
+        if first.0.low > now { break }
+        let at = first.1
+        let lost = q.slab.items[at].state == .Active && q.slab.items[at].tries >= q.slab.items[at].max
+        q.move_to(at, if lost { .Dead } else { .Ready }, 0)
+        any = true
+    }
+    any
+}
+
+pub fn Jobs.next_due(q: Jobs) -> i64 {
+    if q.timed.first_key_value_cloned() is .Some(f) { f.0.low } else { 0 }
+}
+
+fn Jobs.find(q: Jobs, sk: std.crypto.SipKey, id: [u8]) -> Option<u32> {
+    let .Some(i) = q.ids.find(sk, id) else { return .None }
+    .Some(q.ids.ents[i].at)
+}
+
+pub fn Jobs.insert(mut q: Jobs, sk: std.crypto.SipKey, move j: Job) {
+    q.bytes += j.id.len() * 2 + j.body.len()
+    let id = j.id.clone()
+    let at = q.slab.put(move j)
+    let _ = q.ids.add(sk, JRef { id: move id, at })
+    q.enter(at)
+}
+
+fn Jobs.remove(mut q: Jobs, sk: std.crypto.SipKey, at: u32) {
+    q.leave(at)
+    let j = q.slab.take(at, no_job())
+    q.bytes -= j.id.len() * 2 + j.body.len()
+    if q.ids.find(sk, j.id) is .Some(i) { let _ = q.ids.remove(sk, i) }
+}
+
+fn Shard.jobs_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+    if s.edit(mut c, k, .Jobs)? is .Some(i) { return i }
+    let id = s.jobs.put(Jobs.new())
+    s.make(mut c, k, .Jobs, b"", id)
+}
+
+fn ms_arg(d: [u8], what: str) -> i64 fails { Bad } {
+    let v = parse_int(d) ?? -1
+    if v < 0 || v > 9_000_000_000_000 { fail Bad { msg: "ERR $what must be a number of milliseconds" } }
+    v
+}
+
+/// `QPUSH queue body [DELAY ms] [PRIORITY n] [ID id] [RETRIES n]`: answers the job's id, or nil when
+/// a job with this id is already there.
+fn cmd_qpush(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let delay: i64 = 0
+    let pri: i64 = 0
+    let retries: i64 = 3
+    let id_at: u64 = 0
+    let i: u64 = 3
+    while i < a.n() {
+        if i + 1 >= a.n() { fail Bad { msg: SYNTAX } }
+        if a.is(i, b"delay") { delay = ms_arg(a.get(i + 1), "DELAY")? }
+        else if a.is(i, b"priority") {
+            pri = a.int(i + 1)?
+            if pri < -1_000_000_000 || pri > 1_000_000_000 { fail Bad { msg: "ERR PRIORITY is out of range" } }
+        } else if a.is(i, b"id") { id_at = i + 1 }
+        else if a.is(i, b"retries") {
+            retries = a.int(i + 1)?
+            if retries < 0 || retries > 1_000_000 { fail Bad { msg: "ERR RETRIES is out of range" } }
+        } else { fail Bad { msg: SYNTAX } }
+        i += 2
+    }
+    let e = s.jobs_for(mut c, key_at(c.h, a, 1))?
+    let q = s.hid(c.db, e)
+    let id: Vec<u8> = []
+    if id_at > 0 {
+        id = own(a.get(id_at))
+        if s.jobs.items[q].find(s.sk, id).is_some() { o.nil(); return }
+    } else {
+        let ms = c.now.to_u64()
+        let last = s.jobs.items[q].last
+        let x = if ms > last.ms { Sid { ms, seq: 0 } } else { Sid { ms: last.ms, seq: last.seq + 1 } }
+        s.jobs.items[q].last = x
+        let t = std.bytes.Bytes.new()
+        push_sid(mut t, x)
+        id = std.bytes.Bytes.into_vec(move t)
+    }
+    o.bulk(id)
+    s.jobs.items[q].seq += 1
+    let seq = s.jobs.items[q].seq
+    s.jobs.items[q].insert(s.sk, Job {
+        id: move id, body: own(a.get(2)), pri, seq, due: c.now + delay, tries: 0, max: retries.to_u64() + 1,
+        state: if delay > 0 { .Delayed } else { .Ready }
+    })
+    s.changed(mut c, e, N_MODULE, "qpush")
+}
+
+/// `QPOP queue [COUNT n] [VISIBILITY ms] [BLOCK ms]`: takes jobs out of the line. A job that is not
+/// acknowledged within its visibility time goes back in line.
+fn cmd_qpop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let count: u64 = 1
+    let vis: i64 = 30_000
+    let block: i64 = -1
+    let i: u64 = 2
+    while i < a.n() {
+        if i + 1 >= a.n() { fail Bad { msg: SYNTAX } }
+        if a.is(i, b"count") {
+            let n = a.int(i + 1)?
+            if n < 1 || n > 1_000_000 { fail Bad { msg: "ERR COUNT is out of range" } }
+            count = n.to_u64()
+        } else if a.is(i, b"visibility") { vis = std.num.max(ms_arg(a.get(i + 1), "VISIBILITY")?, 1) }
+        else if a.is(i, b"block") { block = ms_arg(a.get(i + 1), "BLOCK")? }
+        else { fail Bad { msg: SYNTAX } }
+        i += 2
+    }
+    let found = s.edit(mut c, key_at(c.h, a, 1), .Jobs)?
+    let mark = o.b.len()
+    let n: u64 = 0
+    if found is .Some(e) {
+        let q = s.hid(c.db, e)
+        let _ = s.jobs.items[q].advance(c.now)
+        while n < count {
+            let .Some(first) = s.jobs.items[q].ready.first_key_value_cloned() else { break }
+            let at = first.1
+            s.jobs.items[q].move_to(at, .Active, c.now + vis)
+            s.jobs.items[q].slab.items[at].tries += 1
+            o.arr(3)
+            o.bulk(s.jobs.items[q].slab.items[at].id)
+            o.bulk(s.jobs.items[q].slab.items[at].body)
+            o.len(s.jobs.items[q].slab.items[at].tries)
+            n += 1
+        }
+        if n > 0 { s.changed(mut c, e, N_MODULE, "qpop") }
+    }
+    if n == 0 && block >= 0 { c.or_wait(mut o, block); return }
+    o.wrap(mark, '*', n)
+}
+
+/// `QACK queue id ...`: the work is done, forget these jobs.
+fn cmd_qack(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Jobs)? else { o.int(0); return }
+    let q = s.hid(c.db, e)
+    let _ = s.jobs.items[q].advance(c.now)
+    let n: u64 = 0
+    for i in 2..a.n() {
+        if s.jobs.items[q].find(s.sk, a.get(i)) is .Some(at) {
+            s.jobs.items[q].remove(s.sk, at)
+            s.jobs.items[q].done += 1
+            n += 1
+        }
+    }
+    if n > 0 { s.changed(mut c, e, N_MODULE, "qack") }
+    o.len(n)
+}
+
+/// `QNACK queue id [DELAY ms]`: the attempt failed. The job runs again later, or joins the dead
+/// letters when it has no attempts left.
+fn cmd_qnack(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let delay: i64 = 0
+    if a.n() == 5 && a.is(3, b"delay") { delay = ms_arg(a.get(4), "DELAY")? } else if a.n() != 3 { fail Bad { msg: SYNTAX } }
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Jobs)? else { o.int(0); return }
+    let q = s.hid(c.db, e)
+    let _ = s.jobs.items[q].advance(c.now)
+    let .Some(at) = s.jobs.items[q].find(s.sk, a.get(2)) else { o.int(0); return }
+    if s.jobs.items[q].slab.items[at].state != .Active { o.int(0); return }
+    let lost = s.jobs.items[q].slab.items[at].tries >= s.jobs.items[q].slab.items[at].max
+    s.jobs.items[q].move_to(at, if lost { .Dead } else if delay > 0 { .Delayed } else { .Ready }, c.now + delay)
+    s.changed(mut c, e, N_MODULE, if lost { "qdead" } else { "qnack" })
+    o.int(1)
+}
+
+/// `QEXTEND queue id ms`: still working on it, give me `ms` more from now.
+fn cmd_qextend(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let ms = ms_arg(a.get(3), "the extension")?
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Jobs)? else { o.int(0); return }
+    let q = s.hid(c.db, e)
+    let _ = s.jobs.items[q].advance(c.now)
+    let .Some(at) = s.jobs.items[q].find(s.sk, a.get(2)) else { o.int(0); return }
+    if s.jobs.items[q].slab.items[at].state != .Active { o.int(0); return }
+    s.jobs.items[q].move_to(at, .Active, c.now + ms)
+    s.changed(mut c, e, N_MODULE, "qextend")
+    o.int(1)
+}
+
+fn state_name(s: JState) -> str {
+    match s { .Ready => "ready", .Delayed => "delayed", .Active => "active", .Dead => "dead" }
+}
+
+/// `QINFO queue`: counts by state.
+fn cmd_qinfo(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.edit(mut c, key_at(c.h, a, 1), .Jobs)?
+    let r: [u64; 5] = [0; 5]
+    if found is .Some(e) {
+        let q = s.hid(c.db, e)
+        let _ = s.jobs.items[q].advance(c.now)
+        r = [s.jobs.items[q].ready.len(), s.jobs.items[q].timed.len() - s.jobs.items[q].active, s.jobs.items[q].active,
+            s.jobs.items[q].dead.len(), s.jobs.items[q].done]
+    }
+    o.map(5)
+    o.bulk(b"ready")
+    o.len(r[0])
+    o.bulk(b"delayed")
+    o.len(r[1])
+    o.bulk(b"active")
+    o.len(r[2])
+    o.bulk(b"dead")
+    o.len(r[3])
+    o.bulk(b"done")
+    o.len(r[4])
+}
+
+/// `QLIST queue READY|DELAYED|ACTIVE|DEAD [COUNT n]`: looks without taking.
+fn cmd_qlist(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let want: JState = if a.is(2, b"ready") { .Ready } else if a.is(2, b"delayed") { .Delayed } else if a.is(2, b"active") { .Active } else if a.is(2, b"dead") { .Dead } else { fail Bad { msg: SYNTAX } }
+    let count: u64 = 10
+    if a.n() == 5 && a.is(3, b"count") { count = std.num.max(a.int(4)?, 0).to_u64() } else if a.n() != 3 { fail Bad { msg: SYNTAX } }
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Jobs)? else { o.arr(0); return }
+    let q = s.hid(c.db, e)
+    let _ = s.jobs.items[q].advance(c.now)
+    let mark = o.b.len()
+    let n: u64 = 0
+    let ats: Vec<u32> = []
+    match want {
+        .Ready => s.jobs.items[q].ready.for_each { _, at => if ats.len() < count { ats.push(at) } }
+        .Dead => s.jobs.items[q].dead.for_each { _, at => if ats.len() < count { ats.push(at) } }
+        _ => s.jobs.items[q].timed.for_each { _, at => if ats.len() < count && s.jobs.items[q].slab.items[at].state == want { ats.push(at) } }
+    }
+    for at in ats {
+        o.map(6)
+        o.bulk(b"id")
+        o.bulk(s.jobs.items[q].slab.items[at].id)
+        o.bulk(b"body")
+        o.bulk(s.jobs.items[q].slab.items[at].body)
+        o.bulk(b"state")
+        o.bulk(state_name(want))
+        o.bulk(b"tries")
+        o.len(s.jobs.items[q].slab.items[at].tries)
+        o.bulk(b"priority")
+        o.int(s.jobs.items[q].slab.items[at].pri)
+        o.bulk(b"due-in")
+        o.int(if want == .Delayed || want == .Active { std.num.max(s.jobs.items[q].slab.items[at].due - c.now, 0) } else { 0 })
+        n += 1
+    }
+    o.wrap(mark, '*', n)
+}
+
+/// `QRETRY queue id ...|ALL`: puts dead jobs back in line with a clean slate.
+fn cmd_qretry(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Jobs)? else { o.int(0); return }
+    let q = s.hid(c.db, e)
+    let ats: Vec<u32> = []
+    if a.n() == 3 && a.is(2, b"all") { s.jobs.items[q].dead.for_each { _, at => ats.push(at) } }
+    else { for i in 2..a.n() { if s.jobs.items[q].find(s.sk, a.get(i)) is .Some(at) { if s.jobs.items[q].slab.items[at].state == .Dead { ats.push(at) } } } }
+    for at in ats {
+        s.jobs.items[q].move_to(at, .Ready, 0)
+        s.jobs.items[q].slab.items[at].tries = 0
+    }
+    if ats.len() > 0 { s.changed(mut c, e, N_MODULE, "qretry") }
+    o.len(ats.len())
+}
+
+// ---- locks ----
+
+/// `LOCK key owner ttl-ms [WAIT ms]`: answers a fencing token that grows with every grant, or nil
+/// when someone else holds the lock. The holder can call it again to extend.
+fn cmd_lock(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let ttl = ms_arg(a.get(3), "the lock's ttl")?
+    if ttl == 0 { fail Bad { msg: "ERR the lock's ttl must be positive" } }
+    let wait: i64 = -1
+    let token: u64 = 0
+    if a.n() == 6 && a.is(4, b"wait") { wait = ms_arg(a.get(5), "WAIT")? }
+    else if a.n() == 6 && a.is(4, b"token") && c.replay { token = parse_uint(a.get(5)) ?? 0 }
+    else if a.n() != 4 { fail Bad { msg: SYNTAX } }
+    let k = key_at(c.h, a, 1)
+    if s.edit(mut c, k, .Lock)? is .Some(i) {
+        let v = s.ks[c.db].ents[i].val()
+        if !v[8..v.len()].eq(a.get(2)) {
+            if wait >= 0 { c.or_wait(mut o, wait) } else { o.nil() }
+            return
+        }
+        let t = std.bytes.load_u64_le(v, 0)
+        s.set_exp(c.db, i, c.now + ttl)
+        s.changed(mut c, i, N_MODULE, "lock")
+        o.len(t)
+        return
+    }
+    // The clock keeps tokens growing even if the count is lost with the data directory.
+    if token == 0 { token = std.num.max(s.fence + 1, c.now.to_u64() * 1000) }
+    s.fence = token
+    let v: Vec<u8> = Vec.with_capacity(8 + a.get(2).len())
+    v.push_u64_le(token)
+    v.push_bytes(a.get(2))
+    let i = s.make(mut c, k, .Lock, v, 0)
+    s.set_exp(c.db, i, c.now + ttl)
+    s.changed(mut c, i, N_MODULE, "lock")
+    let t = std.bytes.Bytes.new()
+    t.push_u64(token)
+    c.fx_begin(6)
+    c.fx_arg(b"LOCK")
+    for j in 1..4 { c.fx_arg(a.get(j)) }
+    c.fx_arg(b"TOKEN")
+    c.fx_arg(t)
+    o.len(token)
+}
+
+fn cmd_unlock(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Lock)? else { o.int(0); return }
+    let v = s.ks[c.db].ents[i].val()
+    if !v[8..v.len()].eq(a.get(2)) { o.int(0); return }
+    s.drop_at(mut c, i, N_MODULE, "unlock")
+    o.int(1)
+}
+
+/// `RENEW key owner ttl-ms`: 1 when the lock is still ours and now lasts `ttl-ms` more.
+fn cmd_renew(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let ttl = ms_arg(a.get(3), "the lock's ttl")?
+    if ttl == 0 { fail Bad { msg: "ERR the lock's ttl must be positive" } }
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Lock)? else { o.int(0); return }
+    let v = s.ks[c.db].ents[i].val()
+    if !v[8..v.len()].eq(a.get(2)) { o.int(0); return }
+    s.set_exp(c.db, i, c.now + ttl)
+    s.changed(mut c, i, N_MODULE, "lock")
+    o.int(1)
+}
+
+// ---- rate limits ----
+
+/// The generic cell rate algorithm: one number per key, no windows to roll over, exact bursts.
+/// Answers (allowed, remaining, retry after µs, full again after µs).
+fn Shard.gcra(mut s: Shard, mut c: Call, k: K, burst: i64, count: i64, period_us: i64, cost: i64) -> (bool, i64, i64, i64) fails { Bad } {
+    let step = std.num.max(period_us / count, 1)
+    let span = step.checked_mul(burst) ?? fail Bad { msg: "ERR the limit is too large" }
+    let add = step.checked_mul(cost) ?? fail Bad { msg: "ERR the cost is too large" }
+    let tat = c.us
+    let found = s.edit(mut c, k, .Str)?
+    if found is .Some(i) { tat = std.num.max(int_arg(s.ks[c.db].ents[i].val())?, c.us) }
+    let next = tat.checked_add(add) ?? fail Bad { msg: "ERR the cost is too large" }
+    let slack = c.us - (next - span)
+    if slack < 0 {
+        return (false, std.num.max((span - (tat - c.us)) / step, 0), if add > span { -1 } else { 0 - slack }, tat - c.us)
+    }
+    if cost > 0 {
+        let buf: [u8; 24] = [0; 24]
+        let at = put_int(mut buf, next)
+        let i = s.put_str(mut c, k, buf[at..24])
+        s.set_exp(c.db, i, next / 1000 + 1)
+        s.changed(mut c, i, N_STRING, "throttle")
+    }
+    (true, slack / step, -1, next - c.us)
+}
+
+/// `THROTTLE key limit window-ms [COST n]` answers `[allowed, remaining, retry-after-ms, reset-ms]`.
+fn cmd_throttle(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let limit = a.int(2)?
+    let ms = ms_arg(a.get(3), "the window")?
+    let cost: i64 = 1
+    if a.n() == 6 && a.is(4, b"cost") { cost = a.int(5)? } else if a.n() != 4 { fail Bad { msg: SYNTAX } }
+    if limit < 1 || ms < 1 || cost < 0 { fail Bad { msg: "ERR limit and window must be positive" } }
+    let (ok, left, retry, reset) = s.gcra(mut c, key_at(c.h, a, 1), limit, limit, ms * 1000, cost)?
+    o.arr(4)
+    o.int(if ok { 1 } else { 0 })
+    o.int(left)
+    o.int(if retry < 0 { -1 } else { (retry + 999) / 1000 })
+    o.int((reset + 999) / 1000)
+}
+
+/// `CL.THROTTLE key max-burst count period-s [quantity]`, as the redis-cell module answers it.
+fn cmd_cl_throttle(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let burst = a.int(2)?
+    let count = a.int(3)?
+    let period = a.int(4)?
+    let cost = if a.n() > 5 { a.int(5)? } else { 1 }
+    if burst < 0 || burst > 1_000_000_000 || count < 1 || period < 1 || period > 1_000_000_000 || cost < 0 { fail Bad { msg: "ERR invalid arguments" } }
+    let (ok, left, retry, reset) = s.gcra(mut c, key_at(c.h, a, 1), burst + 1, count, period * 1_000_000, cost)?
+    o.arr(5)
+    o.int(if ok { 0 } else { 1 })
+    o.int(burst + 1)
+    o.int(left)
+    o.int(if retry < 0 { -1 } else { (retry + 999_999) / 1_000_000 })
+    o.int((reset + 999_999) / 1_000_000)
+}
+
+// ---- cache fetch ----
+
+/// The right to fill a missing key. Kept in memory only: after a restart someone else asks again.
+pub struct Lease { k: Vec<u8>, token: u64, until: i64 }
+impl Keyed for Lease { fn key(e: Self) -> [u8] { e.k } }
+
+/// `FETCH key [LEASE ms] [EARLY ms] [NOWAIT]` answers `[status, value, token]`.
+///
+/// `hit` has the value. `miss` makes this caller the one to compute it and `FILL` it with the token;
+/// everyone else who asks meanwhile waits for that, or gets `wait` with NOWAIT. With EARLY, one
+/// caller is told to `refresh` when the value has less than that long to live.
+fn cmd_fetch(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let lease: i64 = 10_000
+    let early: i64 = 0
+    let nowait = false
+    let i: u64 = 2
+    while i < a.n() {
+        if a.is(i, b"nowait") { nowait = true; i += 1; continue }
+        if i + 1 >= a.n() { fail Bad { msg: SYNTAX } }
+        if a.is(i, b"lease") { lease = std.num.max(ms_arg(a.get(i + 1), "LEASE")?, 1) }
+        else if a.is(i, b"early") { early = ms_arg(a.get(i + 1), "EARLY")? }
+        else { fail Bad { msg: SYNTAX } }
+        i += 2
+    }
+    let k = key_at(c.h, a, 1)
+    let name = scoped(c.db, k.k)
+    let held = false
+    if s.leases.find(s.sk, name) is .Some(l) {
+        if s.leases.ents[l].until > c.now { held = true } else { let _ = s.leases.remove(s.sk, l) }
+    }
+    let found = s.look(mut c, k, .Str)?
+    if found is .Some(e) {
+        let exp = s.ks[c.db].ents[e].exp
+        let soon = early > 0 && exp != 0 && exp - c.now < early && !held
+        o.arr(3)
+        o.bulk(if soon { b"refresh"[..] } else { b"hit"[..] })
+        o.bulk(s.ks[c.db].ents[e].val())
+        if soon { o.len(s.grant(c, move name, lease)) } else { o.nil() }
+        return
+    }
+    if held {
+        if nowait { o.arr(3); o.bulk(b"wait"); o.nil(); o.nil(); return }
+        c.or_wait(mut o, 0)
+        return
+    }
+    o.arr(3)
+    o.bulk(b"miss")
+    o.nil()
+    o.len(s.grant(c, move name, lease))
+}
+
+fn Shard.grant(mut s: Shard, c: Call, move name: Vec<u8>, ms: i64) -> u64 {
+    let token = s.rng.next() >> 11 // fits a double, so every client can hold it
+    let _ = s.leases.add(s.sk, Lease { k: move name, token, until: c.now + ms })
+    token
+}
+
+/// `FILL key token value ttl-ms`: stores the value if the lease is still ours. 1 or 0.
+fn cmd_fill(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let ttl = ms_arg(a.get(4), "the ttl")?
+    let k = key_at(c.h, a, 1)
+    let .Some(l) = s.leases.find(s.sk, scoped(c.db, k.k)) else { o.int(0); return }
+    if s.leases.ents[l].until <= c.now || parse_uint(a.get(2)) != .Some(s.leases.ents[l].token) { o.int(0); return }
+    let _ = s.leases.remove(s.sk, l)
+    let i = s.put_str(mut c, k, a.get(3))
+    s.set_exp(c.db, i, if ttl > 0 { c.now + ttl } else { 0 })
+    s.changed(mut c, i, N_STRING, "set")
+    let t = std.bytes.Bytes.new()
+    t.push_i64(ttl)
+    c.fx_begin(if ttl > 0 { 5 } else { 3 })
+    c.fx_arg(b"SET")
+    c.fx_arg(a.get(1))
+    c.fx_arg(a.get(3))
+    if ttl > 0 { c.fx_arg(b"PX"); c.fx_arg(t) }
+    o.int(1)
+}
+
+/// Finds waiting clients that time alone can serve: a delayed job came due, a lock or a lease ran
+/// out. Called on a timer while anyone waits.
+pub fn Shard.due(mut s: Shard, mut c: Call) {
+    if c.now > s.now { s.now = c.now } else { c.now = s.now }
+    let was = c.db
+    for i in 0..s.wait.len() {
+        let name = s.wait.ents[i].k.clone()
+        c.db = name[0].to_u64()
+        let k = hashed(s.sk, name.view_of()[1..name.len()])
+        let ready = false
+        if s.find(mut c, k) is .Some(e) {
+            if s.ks[c.db].ents[e].kind == .Jobs {
+                let t = s.jobs.items[s.hid(c.db, e)].next_due()
+                ready = t != 0 && t <= c.now
+            }
+        } else if s.leases.find(s.sk, name) is .Some(l) { ready = s.leases.ents[l].until <= c.now }
+        if ready && !c.ready.contains(name) { c.ready.push(move name) }
+    }
+    c.db = was
+}
