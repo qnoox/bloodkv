@@ -1,5 +1,23 @@
 # name arity flags first last step group [scope]   -- scope: o one, m many, a all, s server, k special keys
 import os
+# subcommand:arity, as for commands
+SUBS = """
+acl users:2 deluser:-3 setuser:-3 save:2 load:2 getuser:3 whoami:2 genpass:-2 log:-2 dryrun:-4 cat:-2 help:2 list:2
+client tracking:-3 kill:-3 pause:-3 unpause:2 reply:3 setinfo:4 unblock:-3 trackinginfo:2 id:2 caching:3 setname:3 no-touch:3 info:2 no-evict:3 getname:2 help:2 capa:-3 list:-2 getredir:2
+module load:-3 unload:3 help:2 list:2 loadex:-3
+script flush:-2 load:3 debug:3 exists:-3 show:3 kill:2 help:2
+cluster nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2 myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2
+function restore:-3 stats:2 flush:-2 load:-3 dump:2 delete:3 help:2 kill:2 list:-2
+slowlog len:2 reset:2 help:2 get:-2
+object freq:3 encoding:3 help:2 idletime:3 refcount:3
+xinfo help:2 consumers:4 stream:-3 groups:3
+config rewrite:2 set:-4 resetstat:2 get:-3 help:2
+latency history:3 graph:3 doctor:2 reset:-2 latest:2 help:2 histogram:-2
+memory purge:2 doctor:2 malloc-stats:2 help:2 usage:-3 stats:2
+xgroup setid:-5 createconsumer:5 create:-5 destroy:4 delconsumer:5 help:2
+command info:-2 getkeysandflags:-3 count:2 help:2 list:-2 docs:-2 getkeys:-3
+pubsub numpat:2 shardnumsub:-2 help:2 shardchannels:-2 channels:-2 numsub:-2
+"""
 T = """
 get 2 rF 1 1 1 string o
 set -3 wd 1 1 1 string o
@@ -84,11 +102,11 @@ lpos -3 r 1 1 1 list o
 lmove 5 wd 1 2 1 list m
 rpoplpush 3 wd 1 2 1 list m
 lmpop -4 wM 0 0 0 list k
-blpop -3 wbn 1 -2 1 list m
-brpop -3 wbn 1 -2 1 list m
-blmove 6 wdbn 1 2 1 list m
-brpoplpush 4 wdbn 1 2 1 list m
-blmpop -5 wbMn 0 0 0 list k
+blpop -3 wb 1 -2 1 list m
+brpop -3 wb 1 -2 1 list m
+blmove 6 wdb 1 2 1 list m
+brpoplpush 4 wdb 1 2 1 list m
+blmpop -5 wbM 0 0 0 list k
 hset -4 wdF 1 1 1 hash o
 hsetnx 4 wdF 1 1 1 hash o
 hmset -4 wdF 1 1 1 hash o
@@ -156,10 +174,10 @@ zremrangebyscore 4 w 1 1 1 sorted-set o
 zremrangebylex 4 w 1 1 1 sorted-set o
 zpopmin -2 wF 1 1 1 sorted-set o
 zpopmax -2 wF 1 1 1 sorted-set o
-bzpopmin -3 wbFn 1 -2 1 sorted-set m
-bzpopmax -3 wbFn 1 -2 1 sorted-set m
+bzpopmin -3 wbF 1 -2 1 sorted-set m
+bzpopmax -3 wbF 1 -2 1 sorted-set m
 zmpop -4 wM 0 0 0 sorted-set k
-bzmpop -5 wbMn 0 0 0 sorted-set k
+bzmpop -5 wbM 0 0 0 sorted-set k
 zrandmember -2 r 1 1 1 sorted-set o
 zscan -3 r 1 1 1 sorted-set o
 zunion -3 rM 0 0 0 sorted-set k
@@ -372,5 +390,11 @@ for n,v,ar,fs,a,b,c,g,s in rows:
     out.append(f'    // {n}')
     out.append(f'    Spec {{ id: .{v}, name: Name {{ a: {p[0]:#x}, b: {p[1]:#x}, c: {p[2]:#x} }}, arity: {ar}, flags: {fs}, first: {a}, last: {b}, step: {c}, topic: .{gv(g)}, scope: {scope[s]} }},')
 out.append(']')
+out+=['','/// The subcommands of a command, each with how many arguments it takes. Empty for commands without.',
+'pub fn subs_of(id: Cmd) -> str {','    match id {']
+for l in SUBS.strip().splitlines():
+    n,rest=l.split(' ',1)
+    out.append(f'        .{n.capitalize()} => "{rest}"')
+out+=['        _ => ""','    }','}']
 open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','engine','table.blood'),'w').write('\n'.join(out)+'\n')
 print(len(rows))
