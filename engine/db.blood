@@ -1,0 +1,490 @@
+/// The whole keyspace: shards behind locks, and the way in for commands.
+namespace engine
+
+pub struct Db {
+    cells: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Shard>>>>
+    mask: u64
+    sk: std.crypto.SipKey
+    names: Vec<u16> // open-addressed: hash of a command name to its row + 1
+}
+
+/// Builds an empty database. `shards` is rounded up to a power of two, at most 256.
+pub fn Db.new(shards: u64, dbs: u64, sk: std.crypto.SipKey, seed: u64) -> Db {
+    let n: u64 = 1
+    while n < shards && n < 256 { n *= 2 }
+    let names: Vec<u16> = Vec.filled(1024, 0)
+    for i in 0..COMMANDS {
+        let p = name_hash(spec(i).name) & 1023
+        while names[p] != 0 { p = (p + 1) & 1023 }
+        names[p] = (i + 1).to_u16()
+    }
+    let cells: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Shard>>>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v: Vec<Shard> = [Shard.new(i, sk, dbs, seed)]
+        cells.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move v)))
+    }
+    Db { cells: move cells, mask: n - 1, sk, names: move names }
+}
+
+pub fn Db.close(move db: Db) {
+    let Db { cells, .. } = move db
+    cells.drain_with { move c => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move c)) }
+}
+
+@inline
+@overflow(wrap)
+fn name_hash(n: Name) -> u64 {
+    let h = (n.a ^ (n.b * 0x9e37_79b9_7f4a_7c15) ^ (n.c * 0xc2b2_ae3d_27d4_eb4f)) * 0xd6e8_feb8_6659_fd93
+    h ^ (h >> 32)
+}
+
+/// Finds a command by name, in any case.
+@inline
+pub fn Db.lookup(db: Db, name: [u8]) -> Option<u64> {
+    let n = pack_name(name)
+    let p = name_hash(n) & 1023
+    loop {
+        let x = db.names[p]
+        if x == 0 { return .None }
+        if spec(x.to_u64() - 1).name == n { return .Some(x.to_u64() - 1) }
+        p = (p + 1) & 1023
+    }
+}
+
+@inline
+pub fn arity_ok(sp: Spec, n: u64) -> bool { if sp.arity >= 0 { n.to_i64() == sp.arity } else { n.to_i64() >= 0 - sp.arity } }
+
+pub fn Db.shards(db: Db) -> u64 { db.mask + 1 }
+
+/// Runs `f` on one shard, by number.
+pub fn Db.on(db: Db, i: u64, f: (mut Shard) -> ()) {
+    let cells = db.cells.view_linear()
+    std.sync.Mutex.with(cells[i].value) { mut v => f(mut v[0]) }
+}
+
+/// The argument places that hold keys. Fails when the arguments make no sense.
+pub fn keys_of(sp: Spec, a: Args, mut out: Vec<u64>) fails { Bad } {
+    out.clear()
+    let n = a.n()
+    if sp.first > 0 {
+        let last = if sp.last < 0 { n.to_i64() + sp.last } else { sp.last }
+        let i = sp.first
+        while i <= last && i.to_u64() < n { out.push(i.to_u64()); i += sp.step }
+    }
+    match sp.id {
+        .Eval | .Evalsha | .EvalRo | .EvalshaRo | .Fcall | .FcallRo => {
+            let k = parse_int(a.get(2)) ?? fail Bad { msg: NOT_INT }
+            if k < 0 { fail Bad { msg: "ERR Number of keys can't be negative" } }
+            if k.to_u64() > n - 3 { fail Bad { msg: "ERR Number of keys can't be greater than number of args" } }
+            for i in 0..k.to_u64() { out.push(3 + i) }
+        }
+        .Lmpop | .Zmpop | .Sintercard | .Zunion | .Zinter | .Zdiff | .Zintercard => counted(a, 1, mut out)
+        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore => counted(a, 2, mut out)
+        .Xread | .Xreadgroup => {
+            for i in 1..n {
+                if a.is(i, b"streams") {
+                    let k = (n - i - 1) / 2
+                    for j in 0..k { out.push(i + 1 + j) }
+                    break
+                }
+            }
+        }
+        .Georadius | .Georadiusbymember => {
+            for i in 5..n { if (a.is(i, b"store") || a.is(i, b"storedist")) && i + 1 < n { out.push(i + 1) } }
+        }
+        .Sort => { for i in 2..n { if a.is(i, b"store") && i + 1 < n { out.push(i + 1) } } }
+        .Memory => { if !a.is(1, b"usage") { out.clear() } }
+        .Asof => {}
+        _ => {}
+    }
+}
+
+fn counted(a: Args, at: u64, mut out: Vec<u64>) {
+    if at >= a.n() { return }
+    let k = parse_int(a.get(at)) ?? 0
+    if k <= 0 || k.to_u64() > a.n() - at - 1 { return }
+    for i in 0..k.to_u64() { out.push(at + 1 + i) }
+}
+
+/// Runs one command. `sp.scope` must not be `Server`. Replies, errors included, go to `o`; when the
+/// command wants to wait, `c.block` is set and nothing is written.
+@inline
+pub fn Db.run(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if sp.scope == .One {
+        let at = sp.first.to_u64()
+        if at >= a.n() { o.err(SYNTAX); return }
+        c.h = db.sk.hash13(a.get(at))
+        let cells = db.cells.view_linear()
+        std.sync.Mutex.with(cells[(c.h >> 48) & db.mask].value) { mut v => v[0].run(mut c, sp, a, mut o) }
+        return
+    }
+    db.run_wide(mut c, sp, a, mut o)
+}
+
+fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    let ids: Vec<u64> = []
+    if sp.scope != .All {
+        let at: Vec<u64> = []
+        try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
+        for i in at { note_shard(mut ids, (db.sk.hash13(a.get(i)) >> 48) & db.mask) }
+        if ids.len() == 0 { ids.push(0) }
+    } else { for i in 0..db.shards() { ids.push(i) } }
+    ids.sort()
+    db.hold(ids) { mut w =>
+        w.begin(mut c)
+        w.run(mut c, sp, a, mut o)
+    }
+}
+
+pub fn note_shard(mut ids: Vec<u64>, i: u64) { if !ids.contains(i) { ids.push(i) } }
+
+/// Locks the given shards, which must be in ascending order, and hands them out together.
+pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) {
+    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards() }
+    for i in 0..ids.len() { w.at[ids[i]] = i.to_u8() }
+    db.hold_rest(ids, 0, mut w, f)
+}
+
+pub fn Db.hold_all(db: Db, f: (mut World) -> ()) {
+    let ids: Vec<u64> = []
+    for i in 0..db.shards() { ids.push(i) }
+    db.hold(ids, f)
+}
+
+fn Db.hold_rest(db: Db, ids: [u64], at: u64, mut w: World, f: (mut World) -> ()) {
+    if at == ids.len() { f(mut w); return }
+    let cells = db.cells.view_linear()
+    let i = ids[at]
+    std.sync.Mutex.with(cells[i].value) { mut v =>
+        w.held.push(std.mem.take(mut v))
+        db.hold_rest(ids, at + 1, mut w, f)
+        v = w.held.pop() ?? []
+    }
+}
+
+/// `SCAN cursor [MATCH p] [COUNT n] [TYPE t]`. The cursor names a shard and a place in it, so each
+/// call locks one shard at a time.
+pub fn Db.scan(db: Db, mut c: Call, a: Args, mut o: Out) {
+    try {
+        let cur = cursor(a.get(1))?
+        let q = scan_opts(a, 2)?
+        let i = cur >> 40
+        let at = cur & 0xff_ffff_ffff
+        if i >= db.shards() { o.arr(2); o.bulk(b"0"); o.arr(0); return }
+        let left = q.count
+        let mark = o.b.len()
+        let n: u64 = 0
+        let next: u64 = 0
+        let fresh = cur == 0 || at == 0
+        while i < db.shards() {
+            let stop: u64 = 0
+            db.on(i) { mut s =>
+                let from = if fresh { s.keys(c.db) } else { at }
+                stop = s.scan_keys(c, a, q, from, mut left, mut n, mut o)
+            }
+            if stop > 0 { next = (i << 40) | stop; break }
+            i += 1
+            fresh = true
+            if left == 0 && i < db.shards() { next = i << 40; break }
+        }
+        o.wrap(mark, '*', n)
+        let mid = o.b.len()
+        o.arr(2)
+        put_cursor(mut o, next)
+        let end = o.b.len()
+        let d = o.b.slice_mut(mark, end)
+        std.slice.rotate(mut d, 0, mid - mark, end - mark)
+    } catch { Bad { msg } => o.err(msg) }
+}
+
+/// Runs a command whose key lives in this shard, and logs it.
+@inline
+pub fn Shard.run(mut s: Shard, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if c.now > s.now { s.now = c.now } else if c.now < s.now { c.now = s.now; c.us = s.now * 1000 }
+    c.dirty = 0
+    c.fx_on = false
+    let mark = o.b.len()
+    try { s.exec(mut c, sp.id, a, mut o)? } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    if c.dirty > 0 && s.logging {
+        s.clk += 1
+        let t = s.clk
+        s.record(mut c, t, a)
+    }
+}
+
+pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    c.dirty = 0
+    c.fx_on = false
+    let mark = o.b.len()
+    try {
+        if sp.scope == .One {
+            let at = sp.first.to_u64()
+            if at >= a.n() { fail Bad { msg: SYNTAX } }
+            c.h = w.sk.hash13(a.get(at))
+            let j = w.pick(c.h)
+            w.held[j][0].exec(mut c, sp.id, a, mut o)?
+        } else { w.exec(mut c, sp.id, a, mut o)? }
+    } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    if c.dirty > 0 && w.held[0][0].logging { w.record(mut c, a) }
+}
+
+/// Logs a command that may have touched every held shard. All of them move to one tick of the log
+/// clock, past everything they did before, so replay puts it after all of that.
+fn World.record(mut w: World, mut c: Call, a: Args) {
+    let t: u64 = 0
+    for v in w.held { t = std.num.max(t, v[0].clk) }
+    t += 1
+    for v in mut w.held { v[0].clk = t }
+    w.held[0][0].record(mut c, t, a)
+}
+
+/// Appends a log record: length, log clock, time, database, then the arguments.
+fn Shard.record(mut s: Shard, mut c: Call, t: u64, a: Args) {
+    c.epoch = s.epoch
+    let at = s.log.len()
+    s.log.push_u32_le(0)
+    s.log.push_u64_le(t)
+    s.log.push_u64_le(c.us.to_u64())
+    s.log.push_byte(c.db.to_u8())
+    if c.fx_on {
+        s.log.push_bytes(c.fx)
+        c.fx.clear()
+    } else {
+        push_varint(mut s.log, a.n())
+        for i in 0..a.n() { put_bytes(mut s.log, a.get(i)) }
+    }
+    let n = s.log.len() - at - 4
+    s.log.put_u32_le(at, n.to_u32())
+}
+
+@inline
+fn Shard.exec(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Get => cmd_get(mut s, mut c, a, mut o)?
+        .Set => cmd_set(mut s, mut c, a, mut o)?
+        .Incr => incr(mut s, mut c, key_at(c.h, a, 1), 1, mut o)?
+        .Lpush => cmd_push(mut s, mut c, a, mut o, true, false)?
+        .Rpush => cmd_push(mut s, mut c, a, mut o, false, false)?
+        .Lpop => cmd_pop(mut s, mut c, a, mut o, true)?
+        .Rpop => cmd_pop(mut s, mut c, a, mut o, false)?
+        .Hset => cmd_hset(mut s, mut c, a, mut o, false)?
+        .Hget => cmd_hget(mut s, mut c, a, mut o)?
+        .Sadd => cmd_sadd(mut s, mut c, a, mut o)?
+        .Zadd => cmd_zadd(mut s, mut c, a, mut o)?
+        _ => s.exec_more(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_more(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Setnx => cmd_setnx(mut s, mut c, a, mut o)?
+        .Setex => cmd_setex(mut s, mut c, a, mut o, b"ex", "setex")?
+        .Psetex => cmd_setex(mut s, mut c, a, mut o, b"px", "psetex")?
+        .Getset => cmd_getset(mut s, mut c, a, mut o)?
+        .Getdel => cmd_getdel(mut s, mut c, a, mut o)?
+        .Getex => cmd_getex(mut s, mut c, a, mut o)?
+        .Delifeq => cmd_delifeq(mut s, mut c, a, mut o)?
+        .Append => cmd_append(mut s, mut c, a, mut o)?
+        .Strlen => cmd_strlen(mut s, mut c, a, mut o)?
+        .Decr => incr(mut s, mut c, key_at(c.h, a, 1), -1, mut o)?
+        .Incrby => { let by = a.int(2)?; incr(mut s, mut c, key_at(c.h, a, 1), by, mut o)? }
+        .Decrby => cmd_decrby(mut s, mut c, a, mut o)?
+        .Incrbyfloat => cmd_incrbyfloat(mut s, mut c, a, mut o)?
+        .Getrange | .Substr => cmd_getrange(mut s, mut c, a, mut o)?
+        .Setrange => cmd_setrange(mut s, mut c, a, mut o)?
+        .Setbit => cmd_setbit(mut s, mut c, a, mut o)?
+        .Getbit => cmd_getbit(mut s, mut c, a, mut o)?
+        .Bitcount => cmd_bitcount(mut s, mut c, a, mut o)?
+        .Bitpos => cmd_bitpos(mut s, mut c, a, mut o)?
+        .Bitfield => cmd_bitfield(mut s, mut c, a, mut o, false)?
+        .BitfieldRo => cmd_bitfield(mut s, mut c, a, mut o, true)?
+        .Pfadd => cmd_pfadd(mut s, mut c, a, mut o)?
+        .Type => cmd_type(mut s, mut c, a, mut o)
+        .Expire => cmd_expire(mut s, mut c, a, mut o, true, false, "expire")?
+        .Pexpire => cmd_expire(mut s, mut c, a, mut o, false, false, "pexpire")?
+        .Expireat => cmd_expire(mut s, mut c, a, mut o, true, true, "expireat")?
+        .Pexpireat => cmd_expire(mut s, mut c, a, mut o, false, true, "pexpireat")?
+        .Ttl => cmd_ttl(mut s, mut c, a, mut o, true, false)
+        .Pttl => cmd_ttl(mut s, mut c, a, mut o, false, false)
+        .Expiretime => cmd_ttl(mut s, mut c, a, mut o, true, true)
+        .Pexpiretime => cmd_ttl(mut s, mut c, a, mut o, false, true)
+        .Persist => cmd_persist(mut s, mut c, a, mut o)
+        .Object => cmd_object(mut s, mut c, a, mut o)?
+        .Dump => cmd_dump(mut s, mut c, a, mut o)
+        .Restore => cmd_restore(mut s, mut c, a, mut o)?
+        .Lpushx => cmd_push(mut s, mut c, a, mut o, true, true)?
+        .Rpushx => cmd_push(mut s, mut c, a, mut o, false, true)?
+        .Llen => cmd_llen(mut s, mut c, a, mut o)?
+        .Lrange => cmd_lrange(mut s, mut c, a, mut o)?
+        .Lindex => cmd_lindex(mut s, mut c, a, mut o)?
+        .Lset => cmd_lset(mut s, mut c, a, mut o)?
+        .Linsert => cmd_linsert(mut s, mut c, a, mut o)?
+        .Lrem => cmd_lrem(mut s, mut c, a, mut o)?
+        .Ltrim => cmd_ltrim(mut s, mut c, a, mut o)?
+        .Lpos => cmd_lpos(mut s, mut c, a, mut o)?
+        .Hsetnx => cmd_hsetnx(mut s, mut c, a, mut o)?
+        .Hmset => cmd_hset(mut s, mut c, a, mut o, true)?
+        .Hmget => cmd_hmget(mut s, mut c, a, mut o)?
+        .Hgetall => cmd_hgetall(mut s, mut c, a, mut o, true, true)?
+        .Hkeys => cmd_hgetall(mut s, mut c, a, mut o, true, false)?
+        .Hvals => cmd_hgetall(mut s, mut c, a, mut o, false, true)?
+        .Hdel => cmd_hdel(mut s, mut c, a, mut o)?
+        .Hexists => cmd_hexists(mut s, mut c, a, mut o)?
+        .Hlen => cmd_hlen(mut s, mut c, a, mut o)?
+        .Hstrlen => cmd_hstrlen(mut s, mut c, a, mut o)?
+        .Hincrby => cmd_hincrby(mut s, mut c, a, mut o)?
+        .Hincrbyfloat => cmd_hincrbyfloat(mut s, mut c, a, mut o)?
+        .Hrandfield => cmd_hrandfield(mut s, mut c, a, mut o)?
+        .Hscan => cmd_hscan(mut s, mut c, a, mut o)?
+        .Hexpire => cmd_hexpire(mut s, mut c, a, mut o, true, false, "hexpire")?
+        .Hpexpire => cmd_hexpire(mut s, mut c, a, mut o, false, false, "hpexpire")?
+        .Hexpireat => cmd_hexpire(mut s, mut c, a, mut o, true, true, "hexpireat")?
+        .Hpexpireat => cmd_hexpire(mut s, mut c, a, mut o, false, true, "hpexpireat")?
+        .Httl => cmd_httl(mut s, mut c, a, mut o, true, false)?
+        .Hpttl => cmd_httl(mut s, mut c, a, mut o, false, false)?
+        .Hexpiretime => cmd_httl(mut s, mut c, a, mut o, true, true)?
+        .Hpexpiretime => cmd_httl(mut s, mut c, a, mut o, false, true)?
+        .Hpersist => cmd_hpersist(mut s, mut c, a, mut o)?
+        .Hgetdel => cmd_hgetdel(mut s, mut c, a, mut o)?
+        .Hgetex => cmd_hgetex(mut s, mut c, a, mut o)?
+        .Hsetex => cmd_hsetex(mut s, mut c, a, mut o)?
+        .Srem => cmd_srem(mut s, mut c, a, mut o)?
+        .Smembers => cmd_smembers(mut s, mut c, a, mut o)?
+        .Sismember => cmd_sismember(mut s, mut c, a, mut o)?
+        .Smismember => cmd_smismember(mut s, mut c, a, mut o)?
+        .Scard => cmd_scard(mut s, mut c, a, mut o)?
+        .Spop => cmd_spop(mut s, mut c, a, mut o)?
+        .Srandmember => cmd_srandmember(mut s, mut c, a, mut o)?
+        .Sscan => cmd_sscan(mut s, mut c, a, mut o)?
+        _ => s.exec_rest(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_rest(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Zincrby => cmd_zincrby(mut s, mut c, a, mut o)?
+        .Zrem => cmd_zrem(mut s, mut c, a, mut o)?
+        .Zscore => cmd_zscore(mut s, mut c, a, mut o)?
+        .Zmscore => cmd_zmscore(mut s, mut c, a, mut o)?
+        .Zcard => cmd_zcard(mut s, mut c, a, mut o)?
+        .Zcount => cmd_zcount(mut s, mut c, a, mut o, false)?
+        .Zlexcount => cmd_zcount(mut s, mut c, a, mut o, true)?
+        .Zrank => cmd_zrank(mut s, mut c, a, mut o, false)?
+        .Zrevrank => cmd_zrank(mut s, mut c, a, mut o, true)?
+        .Zrange => cmd_zrange(mut s, mut c, a, mut o, .Rank, false, true)?
+        .Zrevrange => cmd_zrange(mut s, mut c, a, mut o, .Rank, true, false)?
+        .Zrangebyscore => cmd_zrange(mut s, mut c, a, mut o, .Score, false, false)?
+        .Zrevrangebyscore => cmd_zrange(mut s, mut c, a, mut o, .Score, true, false)?
+        .Zrangebylex => cmd_zrange(mut s, mut c, a, mut o, .Lex, false, false)?
+        .Zrevrangebylex => cmd_zrange(mut s, mut c, a, mut o, .Lex, true, false)?
+        .Zremrangebyrank => cmd_zremrange(mut s, mut c, a, mut o, .Rank, "zremrangebyrank")?
+        .Zremrangebyscore => cmd_zremrange(mut s, mut c, a, mut o, .Score, "zremrangebyscore")?
+        .Zremrangebylex => cmd_zremrange(mut s, mut c, a, mut o, .Lex, "zremrangebylex")?
+        .Zpopmin => cmd_zpop(mut s, mut c, a, mut o, false)?
+        .Zpopmax => cmd_zpop(mut s, mut c, a, mut o, true)?
+        .Zrandmember => cmd_zrandmember(mut s, mut c, a, mut o)?
+        .Zscan => cmd_zscan(mut s, mut c, a, mut o)?
+        .Geoadd => cmd_geoadd(mut s, mut c, a, mut o)?
+        .Geopos => cmd_geopos(mut s, mut c, a, mut o)?
+        .Geodist => cmd_geodist(mut s, mut c, a, mut o)?
+        .Geohash => cmd_geohash(mut s, mut c, a, mut o)?
+        .Geosearch => cmd_geosearch(mut s, mut c, a, mut o)?
+        .Xadd => cmd_xadd(mut s, mut c, a, mut o)?
+        .Xlen => cmd_xlen(mut s, mut c, a, mut o)?
+        .Xrange => cmd_xrange(mut s, mut c, a, mut o, false)?
+        .Xrevrange => cmd_xrange(mut s, mut c, a, mut o, true)?
+        .Xgroup => cmd_xgroup(mut s, mut c, a, mut o)?
+        .Xack => cmd_xack(mut s, mut c, a, mut o)?
+        .Xpending => cmd_xpending(mut s, mut c, a, mut o)?
+        .Xclaim => cmd_xclaim(mut s, mut c, a, mut o)?
+        .Xautoclaim => cmd_xautoclaim(mut s, mut c, a, mut o)?
+        .Xinfo => cmd_xinfo(mut s, mut c, a, mut o)?
+        .Xdel => cmd_xdel(mut s, mut c, a, mut o)?
+        .Xtrim => cmd_xtrim(mut s, mut c, a, mut o)?
+        .Xsetid => cmd_xsetid(mut s, mut c, a, mut o)?
+        .Qpush => cmd_qpush(mut s, mut c, a, mut o)?
+        .Qpop => cmd_qpop(mut s, mut c, a, mut o)?
+        .Qack => cmd_qack(mut s, mut c, a, mut o)?
+        .Qnack => cmd_qnack(mut s, mut c, a, mut o)?
+        .Qextend => cmd_qextend(mut s, mut c, a, mut o)?
+        .Qretry => cmd_qretry(mut s, mut c, a, mut o)?
+        .Qinfo => cmd_qinfo(mut s, mut c, a, mut o)?
+        .Qlist => cmd_qlist(mut s, mut c, a, mut o)?
+        .Lock => cmd_lock(mut s, mut c, a, mut o)?
+        .Unlock => cmd_unlock(mut s, mut c, a, mut o)?
+        .Renew => cmd_renew(mut s, mut c, a, mut o)?
+        .Throttle => cmd_throttle(mut s, mut c, a, mut o)?
+        .ClThrottle => cmd_cl_throttle(mut s, mut c, a, mut o)?
+        .Fetch => cmd_fetch(mut s, mut c, a, mut o)?
+        .Fill => cmd_fill(mut s, mut c, a, mut o)?
+        _ => fail Bad { msg: "ERR command not available here" }
+    }
+}
+
+fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Mget => cmd_mget(mut w, mut c, a, mut o)
+        .Mset => cmd_mset(mut w, mut c, a, mut o, false)?
+        .Msetnx => cmd_mset(mut w, mut c, a, mut o, true)?
+        .Lcs => cmd_lcs(mut w, mut c, a, mut o)?
+        .Bitop => cmd_bitop(mut w, mut c, a, mut o)?
+        .Pfcount => cmd_pfcount(mut w, mut c, a, mut o)?
+        .Pfmerge => cmd_pfmerge(mut w, mut c, a, mut o)?
+        .Del | .Unlink => cmd_del(mut w, mut c, a, mut o)
+        .Exists => cmd_exists(mut w, mut c, a, mut o, false)
+        .Touch => cmd_exists(mut w, mut c, a, mut o, true)
+        .Rename => cmd_rename(mut w, mut c, a, mut o, false)?
+        .Renamenx => cmd_rename(mut w, mut c, a, mut o, true)?
+        .Copy => cmd_copy(mut w, mut c, a, mut o)?
+        .Move => cmd_move(mut w, mut c, a, mut o)?
+        .Keys => cmd_keys(mut w, mut c, a, mut o)
+        .Randomkey => cmd_randomkey(mut w, mut c, mut o)
+        .Dbsize => { let n: u64 = 0; for v in w.held { n += v[0].keys(c.db) }; o.len(n) }
+        .Sort => cmd_sort(mut w, mut c, a, mut o, false)?
+        .SortRo => cmd_sort(mut w, mut c, a, mut o, true)?
+        .Flushdb => cmd_flush(mut w, mut c, a, mut o, false)?
+        .Flushall => cmd_flush(mut w, mut c, a, mut o, true)?
+        .Swapdb => cmd_swapdb(mut w, mut c, a, mut o)?
+        .Memory => {
+            if !a.is(1, b"usage") || a.n() < 3 { fail Bad { msg: "ERR unknown subcommand. Try MEMORY HELP." } }
+            let j = w.pick(w.sk.hash13(a.get(2)))
+            cmd_memory_usage(mut w.held[j][0], mut c, a, mut o)
+        }
+        .Lmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .None)? }
+        .Rpoplpush => cmd_lmove(mut w, mut c, a, mut o, false, true, .None)?
+        .Blmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; let t = wait_time(a.get(5))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .Some(t))? }
+        .Brpoplpush => { let t = wait_time(a.get(3))?; cmd_lmove(mut w, mut c, a, mut o, false, true, .Some(t))? }
+        .Lmpop => cmd_lmpop(mut w, mut c, a, mut o, 1, .None)?
+        .Blmpop => { let t = wait_time(a.get(1))?; cmd_lmpop(mut w, mut c, a, mut o, 2, .Some(t))? }
+        .Blpop => cmd_bpop(mut w, mut c, a, mut o, true)?
+        .Brpop => cmd_bpop(mut w, mut c, a, mut o, false)?
+        .Smove => cmd_smove(mut w, mut c, a, mut o)?
+        .Sinter => cmd_setop(mut w, mut c, a, mut o, .Inter)?
+        .Sunion => cmd_setop(mut w, mut c, a, mut o, .Union)?
+        .Sdiff => cmd_setop(mut w, mut c, a, mut o, .Diff)?
+        .Sinterstore => cmd_setop_store(mut w, mut c, a, mut o, .Inter, "sinterstore")?
+        .Sunionstore => cmd_setop_store(mut w, mut c, a, mut o, .Union, "sunionstore")?
+        .Sdiffstore => cmd_setop_store(mut w, mut c, a, mut o, .Diff, "sdiffstore")?
+        .Sintercard => cmd_sintercard(mut w, mut c, a, mut o)?
+        .Zrangestore => cmd_zrangestore(mut w, mut c, a, mut o)?
+        .Bzpopmin => cmd_bzpop(mut w, mut c, a, mut o, false)?
+        .Bzpopmax => cmd_bzpop(mut w, mut c, a, mut o, true)?
+        .Zmpop => cmd_zmpop(mut w, mut c, a, mut o, 1, .None)?
+        .Bzmpop => { let t = wait_time(a.get(1))?; cmd_zmpop(mut w, mut c, a, mut o, 2, .Some(t))? }
+        .Zunion => cmd_zop(mut w, mut c, a, mut o, .Union, "zunion")?
+        .Zinter => cmd_zop(mut w, mut c, a, mut o, .Inter, "zinter")?
+        .Zdiff => cmd_zop(mut w, mut c, a, mut o, .Diff, "zdiff")?
+        .Zunionstore => cmd_zop_store(mut w, mut c, a, mut o, .Union, "zunionstore")?
+        .Zinterstore => cmd_zop_store(mut w, mut c, a, mut o, .Inter, "zinterstore")?
+        .Zdiffstore => cmd_zop_store(mut w, mut c, a, mut o, .Diff, "zdiffstore")?
+        .Zintercard => cmd_zintercard(mut w, mut c, a, mut o)?
+        .Geosearchstore => cmd_geosearchstore(mut w, mut c, a, mut o)?
+        .Georadius | .GeoradiusRo => cmd_georadius(mut w, mut c, a, mut o, false)?
+        .Georadiusbymember | .GeoradiusbymemberRo => cmd_georadius(mut w, mut c, a, mut o, true)?
+        .Xread => cmd_xread(mut w, mut c, a, mut o, false)?
+        .Xreadgroup => cmd_xread(mut w, mut c, a, mut o, true)?
+        _ => fail Bad { msg: "ERR command not available here" }
+    }
+}

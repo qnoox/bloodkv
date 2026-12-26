@@ -1,0 +1,242 @@
+/// Requests in, replies out. A reply is written straight in wire format, RESP2 or RESP3.
+namespace engine
+
+@derive(Copy) pub struct Span { a: u32, b: u32 }
+
+/// One command: the bytes it arrived in, and where each argument lies.
+@derive(Copy) pub struct Args { d: [u8], v: [Span] }
+
+@inline
+pub fn Args.get(a: Args, i: u64) -> [u8] from { a } {
+    let s = a.v[i]
+    a.d[s.a..s.b]
+}
+
+@inline
+pub fn Args.n(a: Args) -> u64 { a.v.len() }
+
+/// True when argument `i` is there and spells `word` (given in lower case).
+@inline
+pub fn Args.is(a: Args, i: u64, word: [u8]) -> bool { i < a.v.len() && ieq(a.get(i), word) }
+
+pub fn Args.int(a: Args, i: u64) -> i64 fails { Bad } {
+    if i >= a.n() { fail Bad { msg: SYNTAX } }
+    int_arg(a.get(i))?
+}
+
+pub fn Args.float(a: Args, i: u64) -> f64 fails { Bad } {
+    if i >= a.n() { fail Bad { msg: SYNTAX } }
+    float_arg(a.get(i))?
+}
+
+/// The arguments from `i` on.
+@inline
+pub fn Args.from(a: Args, i: u64) -> Args from { a } { Args { d: a.d, v: a.v[i..a.v.len()] } }
+
+pub struct Out { b: std.bytes.Bytes, v3: bool }
+
+pub fn Out.new(v3: bool) -> Out { Out { b: std.bytes.Bytes.new(), v3 } }
+
+@inline
+fn Out.head(mut o: Out, tag: u8, n: u64) {
+    o.b.push_byte(tag)
+    if n < 10 { o.b.push_byte('0' + n.to_u8()) } else { o.b.push_u64(n) }
+    o.b.push_bytes(b"\r\n")
+}
+
+@inline pub fn Out.ok(mut o: Out) { o.b.push_bytes(b"+OK\r\n") }
+
+@inline
+pub fn Out.nil(mut o: Out) { if o.v3 { o.b.push_bytes(b"_\r\n") } else { o.b.push_bytes(b"$-1\r\n") } }
+
+@inline
+pub fn Out.nil_arr(mut o: Out) { if o.v3 { o.b.push_bytes(b"_\r\n") } else { o.b.push_bytes(b"*-1\r\n") } }
+
+@inline
+pub fn Out.int(mut o: Out, x: i64) {
+    o.b.push_byte(':')
+    if x >= 0 && x < 10 { o.b.push_byte('0' + x.to_u8()) } else { o.b.push_i64(x) }
+    o.b.push_bytes(b"\r\n")
+}
+
+@inline pub fn Out.len(mut o: Out, x: u64) { o.int(x.to_i64()) }
+
+@inline
+pub fn Out.bulk(mut o: Out, d: [u8]) {
+    o.head('$', d.len())
+    o.b.push_bytes(d)
+    o.b.push_bytes(b"\r\n")
+}
+
+pub fn Out.bulk_int(mut o: Out, x: i64) {
+    let t = std.bytes.Bytes.with_capacity(24)
+    t.push_i64(x)
+    o.bulk(t)
+}
+
+pub fn Out.simple(mut o: Out, d: [u8]) {
+    o.b.push_byte('+')
+    o.b.push_bytes(d)
+    o.b.push_bytes(b"\r\n")
+}
+
+pub fn Out.err(mut o: Out, msg: [u8]) {
+    o.b.push_byte('-')
+    // One line on the wire, whatever a client put in the text.
+    for c in msg { o.b.push_byte(if c == '\r' || c == '\n' { ' ' } else { c }) }
+    o.b.push_bytes(b"\r\n")
+}
+
+@inline pub fn Out.arr(mut o: Out, n: u64) { o.head('*', n) }
+
+/// A map of `n` pairs; a flat array of `2n` for RESP2.
+pub fn Out.map(mut o: Out, n: u64) { if o.v3 { o.head('%', n) } else { o.head('*', n * 2) } }
+
+pub fn Out.set(mut o: Out, n: u64) { o.head(if o.v3 { '~' } else { '*' }, n) }
+
+pub fn Out.push(mut o: Out, n: u64) { o.head(if o.v3 { '>' } else { '*' }, n) }
+
+pub fn Out.flag(mut o: Out, x: bool) {
+    if o.v3 { o.b.push_bytes(if x { b"#t\r\n"[..] } else { b"#f\r\n"[..] }) } else { o.int(if x { 1 } else { 0 }) }
+}
+
+pub fn Out.float(mut o: Out, x: f64) {
+    if o.v3 {
+        o.b.push_byte(',')
+        push_float(mut o.b, x)
+        o.b.push_bytes(b"\r\n")
+        return
+    }
+    o.float_text(x)
+}
+
+/// A float as a bulk string in either protocol.
+pub fn Out.float_text(mut o: Out, x: f64) {
+    let t = std.bytes.Bytes.with_capacity(32)
+    push_float(mut t, x)
+    o.bulk(t)
+}
+
+pub fn Out.verbatim(mut o: Out, d: [u8]) {
+    if !o.v3 { o.bulk(d); return }
+    o.head('=', d.len() + 4)
+    o.b.push_bytes(b"txt:")
+    o.b.push_bytes(d)
+    o.b.push_bytes(b"\r\n")
+}
+
+/// Turns everything written since `at` into the body of an array, map or set of `n` parts.
+/// For replies whose length is only known at the end.
+pub fn Out.wrap(mut o: Out, at: u64, tag: u8, n: u64) {
+    let mid = o.b.len()
+    if tag == '%' { o.map(n) } else if tag == '~' { o.set(n) } else { o.head(tag, n) }
+    let end = o.b.len()
+    let d = o.b.slice_mut(at, end)
+    std.slice.rotate(mut d, 0, mid - at, end - at)
+}
+
+/// Splits a request into arguments. `at` moves past it when it is whole.
+@derive(Copy, Eq)
+pub enum Parsed { Whole, More, Refused }
+
+pub struct Limits { args: u64, bulk: u64, inline: u64 }
+
+pub fn Limits.new() -> Limits { Limits { args: 1_048_576, bulk: 536_870_912, inline: 65536 } }
+
+/// Reads digits up to CRLF. MAX when the line is not all there, MAX-1 when it is not a number.
+@inline
+fn line_num(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let from = at
+    while at < d.len() {
+        let c = d[at]
+        if c == '\r' {
+            if at == from { return std.u64.MAX - 1 }
+            if at + 1 >= d.len() { return std.u64.MAX }
+            if d[at + 1] != '\n' { return std.u64.MAX - 1 }
+            at += 2
+            return v
+        }
+        if c < '0' || c > '9' || at - from > 15 { return std.u64.MAX - 1 }
+        v = v * 10 + (c - '0').to_u64()
+        at += 1
+    }
+    std.u64.MAX
+}
+
+pub fn parse(d: [u8], mut at: u64, mut v: Vec<Span>, l: Limits, mut why: str) -> Parsed {
+    v.clear()
+    if at >= d.len() { return .More }
+    if d[at] != '*' { return parse_inline(d, mut at, mut v, l, mut why) }
+    let p = at + 1
+    if p < d.len() && d[p] == '-' {
+        // `*-1` is an empty command, as Redis treats it.
+        p += 1
+        let n = line_num(d, mut p)
+        if n == std.u64.MAX { return .More }
+        if n == std.u64.MAX - 1 { why = "ERR Protocol error: invalid multibulk length"; return .Refused }
+        at = p
+        return .Whole
+    }
+    let n = line_num(d, mut p)
+    if n == std.u64.MAX {
+        return .More
+    }
+    if n == std.u64.MAX - 1 || n > l.args { why = "ERR Protocol error: invalid multibulk length"; return .Refused }
+    for _ in 0..n {
+        if p >= d.len() { return .More }
+        if d[p] != '$' {
+            let c = d[p]
+            let t = std.bytes.Bytes.new()
+            t.push_bytes(b"ERR Protocol error: expected '$', got '")
+            t.push_byte(if c >= 32 && c < 127 { c } else { '?' })
+            t.push_byte('\'')
+            why = t.to_str() ?? "ERR Protocol error"
+            return .Refused
+        }
+        p += 1
+        let k = line_num(d, mut p)
+        if k == std.u64.MAX { return .More }
+        if k == std.u64.MAX - 1 || k > l.bulk { why = "ERR Protocol error: invalid bulk length"; return .Refused }
+        if p + k + 2 > d.len() { return .More }
+        v.push(Span { a: p.to_u32(), b: (p + k).to_u32() })
+        p += k + 2
+    }
+    at = p
+    .Whole
+}
+
+/// `SET key "a value"` typed into telnet. Quoted arguments are unescaped by the caller's copy, so
+/// only plain words are handled here in place; see `unquote`.
+fn parse_inline(d: [u8], mut at: u64, mut v: Vec<Span>, l: Limits, mut why: str) -> Parsed {
+    let e = at
+    while e < d.len() && d[e] != '\n' { e += 1 }
+    if e == d.len() {
+        if e - at > l.inline { why = "ERR Protocol error: too big inline request"; return .Refused }
+        return .More
+    }
+    let i = at
+    while i < e {
+        while i < e && (d[i] == ' ' || d[i] == '\t' || d[i] == '\r') { i += 1 }
+        if i >= e { break }
+        let q = d[i]
+        if q == '"' || q == '\'' {
+            let from = i + 1
+            i += 1
+            while i < e && d[i] != q { if d[i] == '\\' && q == '"' { i += 1 }; i += 1 }
+            if i >= e { why = "ERR Protocol error: unbalanced quotes in request"; return .Refused }
+            v.push(Span { a: from.to_u32(), b: i.to_u32() })
+            i += 1
+            if i < e && d[i] != ' ' && d[i] != '\t' && d[i] != '\r' {
+                why = "ERR Protocol error: unbalanced quotes in request"
+                return .Refused
+            }
+        } else {
+            let from = i
+            while i < e && d[i] != ' ' && d[i] != '\t' && d[i] != '\r' { i += 1 }
+            v.push(Span { a: from.to_u32(), b: i.to_u32() })
+        }
+    }
+    at = e + 1
+    .Whole
+}

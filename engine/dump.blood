@@ -1,0 +1,305 @@
+/// Values as bytes: what `DUMP` answers, and what a snapshot is made of.
+namespace engine
+
+const DUMP_VERSION: u16 = 0xB101
+
+fn put_bytes(mut b: std.bytes.Bytes, d: [u8]) {
+    push_varint(mut b, d.len())
+    b.push_bytes(d)
+}
+
+/// Reads bytes written by `put_bytes`; sets `at` to MAX when they are not all there.
+fn take_bytes(d: [u8], mut at: u64) -> [u8] from { d } {
+    let n = read_varint(d, mut at)
+    if at == std.u64.MAX || n > d.len() - at { at = std.u64.MAX; return d[0..0] }
+    let r = d[at..at + n]
+    at += n
+    r
+}
+
+fn take_u64(d: [u8], mut at: u64) -> u64 {
+    if at == std.u64.MAX || at + 8 > d.len() { at = std.u64.MAX; return 0 }
+    let x = std.bytes.load_u64_le(d, at)
+    at += 8
+    x
+}
+
+fn kind_tag(k: Kind) -> u8 {
+    match k { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Json => 6, .Vectors => 7, .Jobs => 8, .Lock => 9 }
+}
+
+fn tag_kind(t: u8) -> Option<Kind> {
+    match t {
+        0 => .Some(.Str)
+        1 => .Some(.List)
+        2 => .Some(.Hash)
+        3 => .Some(.Set)
+        4 => .Some(.ZSet)
+        5 => .Some(.Stream)
+        6 => .Some(.Json)
+        7 => .Some(.Vectors)
+        8 => .Some(.Jobs)
+        9 => .Some(.Lock)
+        _ => .None
+    }
+}
+
+fn put_sid(mut b: std.bytes.Bytes, x: Sid) { b.push_u64_le(x.ms); b.push_u64_le(x.seq) }
+fn take_sid(d: [u8], mut at: u64) -> Sid { let ms = take_u64(d, mut at); let seq = take_u64(d, mut at); Sid { ms, seq } }
+
+/// Appends the value at `i`, its kind first.
+pub fn Shard.dump_value(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
+    let kind = s.ks[db].ents[i].kind
+    let id = s.ks[db].ents[i].id.to_u64()
+    b.push_byte(kind_tag(kind))
+    b.push_byte(s.ks[db].ents[i].flags)
+    match kind {
+        .Str | .Lock => put_bytes(mut b, s.ks[db].ents[i].val())
+        .List => {
+            push_varint(mut b, s.lists.items[id].len())
+            for j in 0..s.lists.items[id].len() { put_bytes(mut b, s.lists.items[id].at(j)) }
+        }
+        .Hash => {
+            push_varint(mut b, s.hashes.items[id].d.len())
+            for e in s.hashes.items[id].d.ents {
+                put_bytes(mut b, Keyed.key(e))
+                put_bytes(mut b, e.val())
+                push_varint(mut b, e.exp.to_u64())
+            }
+        }
+        .Set => {
+            push_varint(mut b, s.sets.items[id].d.len())
+            for e in s.sets.items[id].d.ents { put_bytes(mut b, e.m) }
+        }
+        .ZSet => {
+            push_varint(mut b, s.zsets.items[id].len())
+            for e in s.zsets.items[id].d.ents { put_bytes(mut b, e.m); b.push_u64_le(e.score.to_bits()) }
+        }
+        .Stream => s.streams.items[id].dump(mut b)
+        .Json => s.docs.items[id].dump(mut b)
+        .Vectors => s.vecs.items[id].dump(mut b)
+        .Jobs => s.jobs.items[id].dump(mut b)
+    }
+}
+
+/// Creates `k`, which must be absent, from bytes `dump_value` wrote. Nothing when they are damaged.
+pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -> Option<u64> {
+    if at + 2 > d.len() { return .None }
+    let .Some(kind) = tag_kind(d[at]) else { return .None }
+    let flags = d[at + 1]
+    at += 2
+    let id: u32 = 0
+    let sk = s.sk
+    match kind {
+        .Str | .Lock => {
+            let v = take_bytes(d, mut at)
+            if at == std.u64.MAX || (kind == .Lock && v.len() < 8) { return .None }
+            let i = s.make(mut c, k, kind, v, 0)
+            s.ks[c.db].ents[i].flags = flags
+            return .Some(i)
+        }
+        .List => {
+            let r = Ring.new()
+            let n = read_varint(d, mut at)
+            if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            for _ in 0..n { let x = take_bytes(d, mut at); if at == std.u64.MAX { return .None }; r.push_back(own(x)) }
+            id = s.lists.put(move r)
+        }
+        .Hash => {
+            let h = Hash.new()
+            let n = read_varint(d, mut at)
+            if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            for _ in 0..n {
+                let f = take_bytes(d, mut at)
+                if at == std.u64.MAX { return .None }
+                let v = take_bytes(d, mut at)
+                if at == std.u64.MAX { return .None }
+                let exp = read_varint(d, mut at).to_i64()
+                if at == std.u64.MAX || !h.put(sk, f, v, false) { return .None }
+                if exp != 0 { let j = h.d.len() - 1; h.set_exp(j, exp) }
+            }
+            id = s.hashes.put(move h)
+        }
+        .Set => {
+            let m = MSet.new()
+            let n = read_varint(d, mut at)
+            if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            for _ in 0..n { let x = take_bytes(d, mut at); if at == std.u64.MAX || !m.add(sk, x) { return .None } }
+            id = s.sets.put(move m)
+        }
+        .ZSet => {
+            let z = ZSet.new()
+            let n = read_varint(d, mut at)
+            if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            for _ in 0..n {
+                let x = take_bytes(d, mut at)
+                let score = std.f64.from_bits(take_u64(d, mut at))
+                if at == std.u64.MAX || score.is_nan() || z.d.find(sk, x).is_some() { return .None }
+                z.add(sk, own(x), score)
+            }
+            id = s.zsets.put(move z)
+        }
+        .Stream => { let .Some(x) = load_stream(d, mut at) else { return .None }; id = s.streams.put(move x) }
+        .Json => { let .Some(x) = load_doc(d, mut at) else { return .None }; id = s.docs.put(move x) }
+        .Vectors => { let .Some(x) = load_vecs(sk, d, mut at) else { return .None }; id = s.vecs.put(move x) }
+        .Jobs => { let .Some(x) = load_jobs(sk, d, mut at) else { return .None }; id = s.jobs.put(move x) }
+    }
+    let i = s.make(mut c, k, kind, b"", id)
+    s.ks[c.db].ents[i].flags = flags
+    .Some(i)
+}
+
+/// One key of a snapshot: length, database, expiry, key, value.
+pub fn Shard.dump_entry(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
+    let at = b.len()
+    b.push_u64_le(0)
+    b.push_byte(db.to_u8())
+    b.push_u64_le(s.ks[db].ents[i].exp.to_u64())
+    put_bytes(mut b, Keyed.key(s.ks[db].ents[i]))
+    s.dump_value(db, i, mut b)
+    let n = b.len() - at - 8
+    b.put_u64_le(at, n)
+}
+
+fn Stream.dump(s: Stream, mut b: std.bytes.Bytes) {
+    put_sid(mut b, s.last)
+    put_sid(mut b, s.maxdel)
+    b.push_u64_le(s.added)
+    push_varint(mut b, s.b.len())
+    for k in s.b {
+        push_varint(mut b, k.ids.len())
+        for j in 0..k.ids.len() { put_sid(mut b, k.ids[j]); put_bytes(mut b, k.vals[j]) }
+    }
+    push_varint(mut b, s.groups.len())
+    for g in s.groups {
+        put_bytes(mut b, g.name)
+        put_sid(mut b, g.last)
+        b.push_u64_le(g.read.to_u64())
+        push_varint(mut b, g.next.to_u64())
+        push_varint(mut b, g.who.len())
+        for w in g.who { put_bytes(mut b, w.name); push_varint(mut b, w.id.to_u64()); b.push_u64_le(w.seen.to_u64()); b.push_u64_le(w.active.to_u64()) }
+        push_varint(mut b, g.pel.len())
+        g.pel.for_each { k, v => put_sid(mut b, k); push_varint(mut b, v.who.to_u64()); b.push_u64_le(v.at.to_u64()); push_varint(mut b, v.n) }
+    }
+}
+
+/// Checks that a field block is whole, so that replies can trust it.
+fn good_fields(v: [u8]) -> bool {
+    let at: u64 = 0
+    let n = read_varint(v, mut at)
+    if at == std.u64.MAX || n > v.len() { return false }
+    for _ in 0..n { let _ = take_bytes(v, mut at); if at == std.u64.MAX { return false } }
+    at == v.len()
+}
+
+fn load_stream(d: [u8], mut at: u64) -> Option<Stream> {
+    let s = Stream.new()
+    s.last = take_sid(d, mut at)
+    s.maxdel = take_sid(d, mut at)
+    s.added = take_u64(d, mut at)
+    if at == std.u64.MAX { return .None }
+    let nb = read_varint(d, mut at)
+    if at == std.u64.MAX || nb > d.len() { return .None }
+    let prev = SID_MIN
+    for _ in 0..nb {
+        let n = read_varint(d, mut at)
+        if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+        let k = SBlock { ids: [], vals: [] }
+        for _ in 0..n {
+            let id = take_sid(d, mut at)
+            if at == std.u64.MAX || id <= prev { return .None }
+            let v = take_bytes(d, mut at)
+            if at == std.u64.MAX || !good_fields(v) { return .None }
+            prev = id
+            s.bytes += v.len()
+            k.ids.push(id)
+            k.vals.push(own(v))
+            s.n += 1
+        }
+        s.b.push(move k)
+    }
+    let ng = read_varint(d, mut at)
+    if at == std.u64.MAX || ng > d.len() { return .None }
+    for _ in 0..ng {
+        let name = take_bytes(d, mut at)
+        if at == std.u64.MAX { return .None }
+        let g = Group { name: own(name), last: take_sid(d, mut at), read: 0, pel: std.BTreeMap.new(), who: [], next: 1 }
+        g.read = take_u64(d, mut at).to_i64()
+        if at == std.u64.MAX { return .None }
+        g.next = read_varint(d, mut at).to_u32()
+        if at == std.u64.MAX { return .None }
+        let nw = read_varint(d, mut at)
+        if at == std.u64.MAX || nw > d.len() { return .None }
+        for _ in 0..nw {
+            let x = take_bytes(d, mut at)
+            if at == std.u64.MAX { return .None }
+            let id = read_varint(d, mut at).to_u32()
+            if at == std.u64.MAX { return .None }
+            let seen = take_u64(d, mut at).to_i64()
+            let active = take_u64(d, mut at).to_i64()
+            if at == std.u64.MAX { return .None }
+            g.who.push(Consumer { name: own(x), id, seen, active })
+        }
+        let np = read_varint(d, mut at)
+        if at == std.u64.MAX || np > d.len() { return .None }
+        for _ in 0..np {
+            let k = take_sid(d, mut at)
+            if at == std.u64.MAX { return .None }
+            let who = read_varint(d, mut at).to_u32()
+            if at == std.u64.MAX { return .None }
+            let t = take_u64(d, mut at).to_i64()
+            if at == std.u64.MAX { return .None }
+            let n = read_varint(d, mut at)
+            if at == std.u64.MAX || g.who.len() == 0 { return .None }
+            g.pel.insert(k, Pend { who, at: t, n })
+        }
+        s.groups.push(move g)
+    }
+    .Some(move s)
+}
+
+fn Jobs.dump(q: Jobs, mut b: std.bytes.Bytes) {
+    b.push_u64_le(q.done)
+    b.push_u64_le(q.seq)
+    put_sid(mut b, q.last)
+    push_varint(mut b, q.ids.len())
+    for r in q.ids.ents {
+        let j = q.slab.items[r.at]
+        put_bytes(mut b, j.id)
+        put_bytes(mut b, j.body)
+        b.push_u64_le(j.pri.to_u64())
+        b.push_u64_le(j.seq)
+        b.push_u64_le(j.due.to_u64())
+        push_varint(mut b, j.tries)
+        push_varint(mut b, j.max)
+        b.push_byte(match j.state { .Ready => 0, .Delayed => 1, .Active => 2, .Dead => 3 })
+    }
+}
+
+fn load_jobs(sk: std.crypto.SipKey, d: [u8], mut at: u64) -> Option<Jobs> {
+    let q = Jobs.new()
+    q.done = take_u64(d, mut at)
+    q.seq = take_u64(d, mut at)
+    q.last = take_sid(d, mut at)
+    if at == std.u64.MAX { return .None }
+    let n = read_varint(d, mut at)
+    if at == std.u64.MAX || n > d.len() { return .None }
+    for _ in 0..n {
+        let id = take_bytes(d, mut at)
+        if at == std.u64.MAX || q.find(sk, id).is_some() { return .None }
+        let body = take_bytes(d, mut at)
+        let pri = take_u64(d, mut at).to_i64()
+        let seq = take_u64(d, mut at)
+        let due = take_u64(d, mut at).to_i64()
+        if at == std.u64.MAX { return .None }
+        let tries = read_varint(d, mut at)
+        if at == std.u64.MAX { return .None }
+        let max = read_varint(d, mut at)
+        if at >= d.len() { return .None }
+        let state: JState = match d[at] { 0 => .Ready, 1 => .Delayed, 2 => .Active, _ => .Dead }
+        at += 1
+        if pri < -1_000_000_000 || pri > 1_000_000_000 { return .None }
+        q.insert(sk, Job { id: own(id), body: own(body), pri, seq, due, tries, max, state })
+    }
+    .Some(move q)
+}

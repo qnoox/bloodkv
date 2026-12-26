@@ -1,0 +1,530 @@
+/// One slice of the keyspace. A shard owns its keys outright: whoever holds its lock can read and
+/// change them with no other coordination.
+///
+/// Every change goes through a few functions (`edit`, `make`, `changed`, `drop_at`). They keep the
+/// memory count, expiry count, watched keys, waiting clients, events and running snapshot right, so
+/// a command only has to say what it does to the value.
+namespace engine
+
+@derive(Copy, Eq)
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock }
+
+/// The value was edited in place, so `OBJECT ENCODING` says `raw`.
+const F_RAW: u8 = 1
+/// The collection outgrew the compact encoding's limits.
+const F_BIG: u8 = 2
+/// Some field of this hash has its own expiry.
+const F_TTL: u8 = 4
+/// A set that has held a member that is not an integer.
+const F_TEXT: u8 = 8
+
+pub struct Entry {
+    blob: Vec<u8> // the key, then a string's value
+    exp: i64      // unix ms; 0 is never
+    size: u64     // bytes this entry was last counted at
+    klen: u32
+    id: u32       // place in the pool of its kind
+    used: u32     // last use in seconds, or the LFU counter
+    kind: Kind
+    flags: u8
+    gen: u8       // the snapshot that already holds this entry
+}
+
+impl Keyed for Entry { @inline fn key(e: Self) -> [u8] { e.blob.view_range(0, e.klen.to_u64()) } }
+
+@inline
+pub fn Entry.val(e: Entry) -> [u8] from { e } { e.blob.view_range(e.klen.to_u64(), e.blob.len()) }
+
+/// Values of one kind, addressed by a small number that stays put while the key moves around.
+pub struct Pool<T> { items: Vec<T>, free: Vec<u32> }
+
+pub fn Pool.new<T>() -> Pool<T> { Pool { items: [], free: [] } }
+
+pub fn Pool.put<T: std.Storable>(mut p: Pool<T>, move x: T) -> u32 {
+    if p.free.try_pop() is .Some(i) {
+        let _ = std.mem.replace(mut p.items[i], move x)
+        return i
+    }
+    p.items.push(move x)
+    (p.items.len() - 1).to_u32()
+}
+
+pub fn Pool.take<T: std.Storable>(mut p: Pool<T>, id: u32, move empty: T) -> T {
+    p.free.push(id)
+    std.mem.replace(mut p.items[id], move empty)
+}
+
+/// Settings a shard needs while it works. Copied into every shard when they change.
+@derive(Copy)
+pub struct Cfg {
+    notify: u32 = 0
+    lfu: bool = false
+    lfu_log: u32 = 10
+    lfu_decay: u32 = 1
+    list_max: i64 = -2
+    hash_max: u64 = 128
+    hash_val: u64 = 64
+    set_ints: u64 = 512
+    set_max: u64 = 128
+    set_val: u64 = 64
+    zset_max: u64 = 128
+    zset_val: u64 = 64
+    node_entries: u64 = 100
+    node_bytes: u64 = 4096
+}
+
+// What happened to a key, for keyspace events.
+pub const N_KEYSPACE: u32 = 1
+pub const N_KEYEVENT: u32 = 2
+pub const N_GENERIC: u32 = 4
+pub const N_STRING: u32 = 8
+pub const N_LIST: u32 = 16
+pub const N_SET: u32 = 32
+pub const N_HASH: u32 = 64
+pub const N_ZSET: u32 = 128
+pub const N_EXPIRED: u32 = 256
+pub const N_EVICTED: u32 = 512
+pub const N_STREAM: u32 = 1024
+pub const N_MISS: u32 = 2048
+pub const N_MODULE: u32 = 4096
+pub const N_NEW: u32 = 8192
+
+pub struct Event { db: u64, name: str, key: Vec<u8> }
+
+/// A key some client is watching. `ver` moves on every change.
+pub struct Watched { k: Vec<u8>, refs: u64, ver: u64 }
+impl Keyed for Watched { fn key(e: Self) -> [u8] { e.k } }
+
+/// A key with clients blocked on it, oldest first.
+pub struct Waited { k: Vec<u8>, ids: Vec<u64> }
+impl Keyed for Waited { fn key(e: Self) -> [u8] { e.k } }
+
+/// A key some client keeps a local copy of.
+pub struct Tracked { k: Vec<u8>, ids: Vec<u64> }
+impl Keyed for Tracked { fn key(e: Self) -> [u8] { e.k } }
+
+pub struct Shard {
+    id: u64
+    sk: std.crypto.SipKey
+    now: i64      // ms, never goes back
+    ks: Vec<Dict<Entry>>
+    exps: Vec<u64>  // keys with an expiry, per database
+    lists: Pool<Ring>
+    hashes: Pool<Hash>
+    sets: Pool<MSet>
+    zsets: Pool<ZSet>
+    streams: Pool<Stream>
+    docs: Pool<Doc>
+    vecs: Pool<VecSet>
+    jobs: Pool<Jobs>
+    mem: u64
+    cfg: Cfg
+    rng: std.rand.Rng
+    // hooks: only looked at when `hooks` is set
+    hooks: bool
+    bcast: bool
+    watch: Dict<Watched>
+    wait: Dict<Waited>
+    track: Dict<Tracked>
+    leases: Dict<Lease>
+    events: Vec<Event>
+    stale: Vec<Tracked> // copies to invalidate: key and the clients that hold one
+    // log
+    logging: bool
+    clk: u64
+    epoch: u64
+    fence: u64
+    log: std.bytes.Bytes
+    // snapshot
+    snapping: bool
+    gen: u8
+    side: std.bytes.Bytes
+    // sweep position of the expiry walk
+    sweep_db: u64
+    sweep_at: u64
+    hits: u64
+    misses: u64
+    expired: u64
+    evicted: u64
+}
+
+pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
+    let ks: Vec<Dict<Entry>> = Vec.with_capacity(dbs)
+    for _ in 0..dbs { ks.push(Dict.new()) }
+    Shard {
+        id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0),
+        lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
+        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(),
+        mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
+        hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [],
+        logging: false, clk: 0, epoch: 0, fence: 0, log: std.bytes.Bytes.new(),
+        snapping: false, gen: 0, side: std.bytes.Bytes.new(),
+        sweep_db: 0, sweep_at: 0, hits: 0, misses: 0, expired: 0, evicted: 0
+    }
+}
+
+/// What a command carries with it while it runs.
+pub struct Call {
+    us: i64       // wall clock, microseconds
+    now: i64      // the same in milliseconds
+    db: u64
+    h: u64        // hash of the first key
+    v3: bool
+    nested: bool  // inside MULTI or a script: never blocks
+    replay: bool  // applying the log
+    block: bool   // set by a command that found nothing and would wait
+    wait: i64     // for how long, in ms; 0 is forever
+    dirty: u64    // changes made
+    fx_on: bool   // log `fx` in place of the command itself
+    fx: std.bytes.Bytes
+    again: std.bytes.Bytes // the command to retry when it waits, if not the one that ran
+    client: u64
+    epoch: u64    // the log frame that will hold this change
+    ready: Vec<Vec<u8>> // keys that got data while clients wait for them
+}
+
+pub fn Call.new(us: i64) -> Call {
+    Call {
+        us, now: us / 1000, db: 0, h: 0, v3: false, nested: false, replay: false, block: false, wait: 0, dirty: 0,
+        fx_on: false, fx: std.bytes.Bytes.new(), again: std.bytes.Bytes.new(), client: 0, epoch: 0, ready: []
+    }
+}
+
+/// A key and its hash.
+@derive(Copy) pub struct K { k: [u8], h: u64 }
+
+@inline
+pub fn key_at(h: u64, a: Args, i: u64) -> K from { a } { K { k: a.get(i), h } }
+
+@inline
+pub fn hashed(sk: std.crypto.SipKey, k: [u8]) -> K from { k } { K { k, h: sk.hash13(k) } }
+
+/// `db` and key as one string, for tables that span databases.
+pub fn scoped(db: u64, k: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(k.len() + 1)
+    v.push(db.to_u8())
+    v.push_bytes(k)
+    v
+}
+
+/// Finds a live key. One whose time is up is deleted on the way.
+@inline
+pub fn Shard.find(mut s: Shard, mut c: Call, k: K) -> Option<u64> {
+    let .Some(i) = s.ks[c.db].find_h(k.k, k.h) else { return .None }
+    let exp = s.ks[c.db].ents[i].exp
+    if exp != 0 && exp <= c.now {
+        s.expire_at(mut c, i)
+        return .None
+    }
+    .Some(i)
+}
+
+@cold
+pub fn Shard.expire_at(mut s: Shard, mut c: Call, i: u64) {
+    s.expired += 1
+    let d = c.dirty
+    s.drop_at(mut c, i, N_EXPIRED, "expired")
+    c.dirty = d
+}
+
+/// Finds a key to read, checks its type and marks it used.
+@inline
+pub fn Shard.look(mut s: Shard, mut c: Call, k: K, kind: Kind) -> Option<u64> fails { Bad } {
+    let .Some(i) = s.find(mut c, k) else {
+        s.misses += 1
+        if (s.cfg.notify & N_MISS) != 0 { s.tell(c, k.k, N_MISS, "keymiss") }
+        return .None
+    }
+    s.hits += 1
+    if s.ks[c.db].ents[i].kind != kind { fail Bad { msg: WRONGTYPE } }
+    s.used(c.db, i)
+    .Some(i)
+}
+
+/// Finds a key to change and checks its type.
+@inline
+pub fn Shard.edit(mut s: Shard, mut c: Call, k: K, kind: Kind) -> Option<u64> fails { Bad } {
+    let .Some(i) = s.find(mut c, k) else { return .None }
+    if s.ks[c.db].ents[i].kind != kind { fail Bad { msg: WRONGTYPE } }
+    s.used(c.db, i)
+    s.before(c.db, i)
+    .Some(i)
+}
+
+/// Must run before an entry changes: hands its old value to a running snapshot.
+@inline
+pub fn Shard.before(mut s: Shard, db: u64, i: u64) {
+    if s.snapping && s.ks[db].ents[i].gen != s.gen { s.save_old(db, i) }
+}
+
+@cold
+fn Shard.save_old(mut s: Shard, db: u64, i: u64) {
+    let side = std.mem.take(mut s.side)
+    s.dump_entry(db, i, mut side)
+    s.side = move side
+    s.ks[db].ents[i].gen = s.gen
+}
+
+@inline
+pub fn Shard.used(mut s: Shard, db: u64, i: u64) {
+    if s.cfg.lfu { s.used_often(db, i); return }
+    let t = (s.now / 1000).to_u32()
+    if s.ks[db].ents[i].used != t { s.ks[db].ents[i].used = t }
+}
+
+/// The LFU counter: 16 bits of minutes, 8 bits that grow more slowly the higher they are.
+fn Shard.used_often(mut s: Shard, db: u64, i: u64) {
+    let n = s.lfu_now(s.ks[db].ents[i].used)
+    if n < 255 {
+        let base = if n > 5 { n - 5 } else { 0 }
+        if s.rng.below((base * s.cfg.lfu_log + 1).to_u64()) == 0 { n += 1 }
+    }
+    let min = ((s.now / 60000) & 0xffff).to_u32()
+    s.ks[db].ents[i].used = (min << 8) | n
+}
+
+pub fn Shard.lfu_now(s: Shard, used: u32) -> u32 {
+    let n = used & 255
+    if s.cfg.lfu_decay == 0 { return n }
+    let min = ((s.now / 60000) & 0xffff).to_u32()
+    let then = (used >> 8) & 0xffff
+    let gone = (if min >= then { min - then } else { 65535 - then + min }) / s.cfg.lfu_decay
+    if gone > n { 0 } else { n - gone }
+}
+
+fn Shard.first_use(s: Shard) -> u32 {
+    if s.cfg.lfu { (((s.now / 60000) & 0xffff).to_u32() << 8) | 5 } else { (s.now / 1000).to_u32() }
+}
+
+/// Creates a key that is known to be absent. A string passes its value; any other kind passes its
+/// place in the pool.
+pub fn Shard.make(mut s: Shard, mut c: Call, k: K, kind: Kind, val: [u8], id: u32) -> u64 {
+    let blob: Vec<u8> = Vec.with_capacity(k.k.len() + val.len())
+    blob.push_bytes(k.k)
+    blob.push_bytes(val)
+    let used = s.first_use()
+    let gen = s.gen
+    let i = s.ks[c.db].add_h(s.sk, k.h, Entry {
+        blob: move blob, exp: 0, size: 0, klen: k.k.len().to_u32(), id, used, kind, flags: 0, gen
+    })
+    if (s.cfg.notify & N_NEW) != 0 { s.tell(c, k.k, N_NEW, "new") }
+    i
+}
+
+/// Bytes an entry takes, near enough: its slot in the table, its key and its value.
+pub fn Shard.weigh(s: Shard, db: u64, i: u64) -> u64 {
+    let e = s.ks[db].ents[i]
+    let own = e.blob.cap() + 96
+    own + s.value_mem(e.kind, e.id.to_u64())
+}
+
+fn Shard.value_mem(s: Shard, kind: Kind, id: u64) -> u64 {
+    match kind {
+        .Str | .Lock => 0
+        .List => s.lists.items[id].mem()
+        .Hash => s.hashes.items[id].mem()
+        .Set => s.sets.items[id].mem()
+        .ZSet => s.zsets.items[id].mem()
+        .Stream => s.streams.items[id].mem()
+        .Json => s.docs.items[id].mem()
+        .Vectors => s.vecs.items[id].mem()
+        .Jobs => s.jobs.items[id].mem()
+    }
+}
+
+/// Must run after an entry changed.
+@inline
+pub fn Shard.changed(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
+    let n = s.weigh(c.db, i)
+    let old = s.ks[c.db].ents[i].size
+    s.mem = s.mem + n - old
+    s.ks[c.db].ents[i].size = n
+    c.dirty += 1
+    if s.hooks { s.fire_at(mut c, i, class, name) }
+}
+
+@cold
+fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
+    let k = own(Keyed.key(s.ks[c.db].ents[i]))
+    s.fire(mut c, k, class, name)
+}
+
+/// Tells everyone who asked about this key: watchers, waiting clients, local caches, listeners.
+fn Shard.fire(mut s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
+    if s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 {
+        let sk = scoped(c.db, k)
+        if s.watch.find(s.sk, sk) is .Some(w) { s.watch.ents[w].ver += 1 }
+        if s.wait.find(s.sk, sk).is_some() && !c.ready.contains(sk) { c.ready.push(sk.clone()) }
+        if s.track.find(s.sk, k) is .Some(t) {
+            if s.track.remove(s.sk, t) is .Some(e) { s.stale.push(move e) }
+        }
+    }
+    if s.bcast { s.stale.push(Tracked { k: own(k), ids: [] }) }
+    if (s.cfg.notify & class) != 0 { s.tell(c, k, class, name) }
+}
+
+fn Shard.tell(mut s: Shard, c: Call, k: [u8], class: u32, name: str) {
+    if (s.cfg.notify & class) == 0 || (s.cfg.notify & (N_KEYSPACE | N_KEYEVENT)) == 0 { return }
+    s.events.push(Event { db: c.db, name: name.clone(), key: own(k) })
+}
+
+/// An extra event about a key, besides the one `changed` reports.
+pub fn Shard.also(mut s: Shard, c: Call, k: [u8], class: u32, name: str) {
+    if s.hooks { s.tell(c, k, class, name) }
+}
+
+pub fn Shard.rehook(mut s: Shard) {
+    s.hooks = s.bcast || s.cfg.notify != 0 || s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0
+}
+
+/// Deletes the key at `i`. Another key may take its index.
+pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
+    s.before(c.db, i)
+    let .Some(e) = s.ks[c.db].remove(s.sk, i) else { return }
+    s.mem -= e.size
+    if e.exp != 0 { s.exps[c.db] -= 1 }
+    s.free(e.kind, e.id)
+    c.dirty += 1
+    if s.hooks { s.fire(mut c, Keyed.key(e), class, name) }
+}
+
+/// Takes the value of a pool out of use.
+pub fn Shard.free(mut s: Shard, kind: Kind, id: u32) {
+    match kind {
+        .Str | .Lock => {}
+        .List => { let _ = s.lists.take(id, Ring.new()) }
+        .Hash => { let _ = s.hashes.take(id, Hash.new()) }
+        .Set => { let _ = s.sets.take(id, MSet.new()) }
+        .ZSet => { let _ = s.zsets.take(id, ZSet.new()) }
+        .Stream => { let _ = s.streams.take(id, Stream.new()) }
+        .Json => { let _ = s.docs.take(id, Doc.new()) }
+        .Vectors => { let _ = s.vecs.take(id, VecSet.new()) }
+        .Jobs => { let _ = s.jobs.take(id, Jobs.new()) }
+    }
+}
+
+pub fn Shard.set_exp(mut s: Shard, db: u64, i: u64, exp: i64) {
+    let old = s.ks[db].ents[i].exp
+    if old == 0 && exp != 0 { s.exps[db] += 1 }
+    if old != 0 && exp == 0 { s.exps[db] -= 1 }
+    s.ks[db].ents[i].exp = exp
+}
+
+/// Writes a string over whatever is at `k`, or creates it. The expiry is the caller's to set.
+@inline
+pub fn Shard.put_str(mut s: Shard, mut c: Call, k: K, v: [u8]) -> u64 {
+    match s.find(mut c, k) {
+        .None => s.make(mut c, k, .Str, v, 0)
+        .Some(i) => {
+            s.before(c.db, i)
+            s.used(c.db, i)
+            if s.ks[c.db].ents[i].kind != .Str { s.to_str(c.db, i) }
+            s.set_val(c.db, i, v)
+            i
+        }
+    }
+}
+
+/// Replaces a string's bytes, keeping the block when it fits well.
+@inline
+pub fn Shard.set_val(mut s: Shard, db: u64, i: u64, v: [u8]) {
+    let kl = s.ks[db].ents[i].klen.to_u64()
+    let want = kl + v.len()
+    let cap = s.ks[db].ents[i].blob.cap()
+    if want <= cap && cap <= want * 2 + 64 {
+        s.ks[db].ents[i].blob.truncate(kl)
+        s.ks[db].ents[i].blob.push_bytes(v)
+    } else {
+        let blob: Vec<u8> = Vec.with_capacity(want)
+        blob.push_bytes(s.ks[db].ents[i].blob.view_range(0, kl))
+        blob.push_bytes(v)
+        s.ks[db].ents[i].blob = move blob
+    }
+    s.ks[db].ents[i].flags = 0
+}
+
+/// Frees a non-string value so the entry can hold a string.
+fn Shard.to_str(mut s: Shard, db: u64, i: u64) {
+    let kind = s.ks[db].ents[i].kind
+    let id = s.ks[db].ents[i].id
+    s.free(kind, id)
+    s.ks[db].ents[i].kind = .Str
+    s.ks[db].ents[i].id = 0
+    let kl = s.ks[db].ents[i].klen.to_u64()
+    s.ks[db].ents[i].blob.truncate(kl)
+}
+
+pub fn Shard.flag(mut s: Shard, db: u64, i: u64, f: u8) {
+    s.ks[db].ents[i].flags = s.ks[db].ents[i].flags | f
+}
+
+pub fn Shard.keys(s: Shard, db: u64) -> u64 { s.ks[db].len() }
+
+/// Empties one database, or all of them.
+pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
+    for d in 0..s.ks.len() {
+        if db is .Some(x) && x != d { continue }
+        if s.hooks || s.snapping {
+            let n = s.ks[d].len()
+            for i in 0..n {
+                s.before(d, i)
+                if s.hooks {
+                    let was = c.db
+                    c.db = d
+                    let k = own(Keyed.key(s.ks[d].ents[i]))
+                    s.fire(mut c, k, 0, "")
+                    c.db = was
+                }
+            }
+        }
+        let old = std.mem.replace(mut s.ks[d], Dict.new())
+        s.exps[d] = 0
+        for e in old.ents {
+            s.mem -= e.size
+            if db.is_some() { s.free(e.kind, e.id) }
+        }
+    }
+    if db.is_none() {
+        s.lists = Pool.new()
+        s.hashes = Pool.new()
+        s.sets = Pool.new()
+        s.zsets = Pool.new()
+        s.streams = Pool.new()
+        s.docs = Pool.new()
+        s.vecs = Pool.new()
+        s.jobs = Pool.new()
+    }
+    c.dirty += 1
+}
+
+/// Looks at up to `budget` keys and deletes those whose time is up, whole keys and hash fields.
+/// Called on a timer; answers how many went.
+pub fn Shard.sweep(mut s: Shard, mut c: Call, budget: u64) -> u64 {
+    let gone: u64 = 0
+    let left = budget
+    let was = c.db
+    let dbs: u64 = 0
+    while left > 0 && dbs <= s.ks.len() {
+        let d = s.sweep_db
+        if s.sweep_at == 0 || s.sweep_at > s.ks[d].len() {
+            // Next database that has anything to expire.
+            s.sweep_db = (d + 1) % s.ks.len()
+            s.sweep_at = if s.exps[s.sweep_db] > 0 || s.hashes.items.len() > 0 { s.ks[s.sweep_db].len() } else { 0 }
+            dbs += 1
+            continue
+        }
+        s.sweep_at -= 1
+        left -= 1
+        let i = s.sweep_at
+        let exp = s.ks[d].ents[i].exp
+        c.db = d
+        if exp != 0 && exp <= c.now {
+            s.expire_at(mut c, i)
+            gone += 1
+        } else if (s.ks[d].ents[i].flags & F_TTL) != 0 {
+            s.expire_fields(mut c, i)
+        }
+    }
+    c.db = was
+    gone
+}

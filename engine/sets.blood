@@ -1,0 +1,291 @@
+/// Sets, and their algebra across shards.
+namespace engine
+
+pub struct Mem { m: Vec<u8> }
+impl Keyed for Mem { @inline fn key(e: Self) -> [u8] { e.m } }
+
+pub struct MSet { d: Dict<Mem>, bytes: u64 }
+
+pub fn MSet.new() -> MSet { MSet { d: Dict.new(), bytes: 0 } }
+pub fn MSet.mem(m: MSet) -> u64 { m.bytes + m.d.len() * 16 + m.d.overhead() }
+
+@inline
+pub fn MSet.has(m: MSet, sk: std.crypto.SipKey, x: [u8]) -> bool { m.d.find(sk, x).is_some() }
+
+pub fn MSet.add(mut m: MSet, sk: std.crypto.SipKey, x: [u8]) -> bool {
+    if m.d.find(sk, x).is_some() { return false }
+    m.bytes += x.len()
+    let _ = m.d.add(sk, Mem { m: own(x) })
+    true
+}
+
+pub fn MSet.remove(mut m: MSet, sk: std.crypto.SipKey, i: u64) -> Vec<u8> {
+    let .Some(e) = m.d.remove(sk, i) else { return [] }
+    m.bytes -= e.m.len()
+    let Mem { m: x } = move e
+    x
+}
+
+fn Shard.set_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+    if s.edit(mut c, k, .Set)? is .Some(i) { return i }
+    let id = s.sets.put(MSet.new())
+    s.make(mut c, k, .Set, b"", id)
+}
+
+/// Keeps what `OBJECT ENCODING` reports in step with what went in.
+@inline
+fn Shard.set_grew(mut s: Shard, db: u64, i: u64, x: [u8]) {
+    let f = s.ks[db].ents[i].flags
+    if (f & F_BIG) != 0 { return }
+    if (f & F_TEXT) == 0 && parse_int(x).is_none() { f = f | F_TEXT; s.flag(db, i, F_TEXT) }
+    let n = s.sets.items[s.hid(db, i)].d.len()
+    if (f & F_TEXT) == 0 {
+        if n > s.cfg.set_ints { s.flag(db, i, F_BIG | F_TEXT) }
+    } else if n > s.cfg.set_max || x.len() > s.cfg.set_val { s.flag(db, i, F_BIG) }
+}
+
+fn Shard.set_done(mut s: Shard, mut c: Call, i: u64, name: str) {
+    if s.sets.items[s.hid(c.db, i)].d.len() == 0 {
+        if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_SET, name) }
+        s.drop_at(mut c, i, N_GENERIC, "del")
+    } else { s.changed(mut c, i, N_SET, name) }
+}
+
+@inline
+fn cmd_sadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.set_for(mut c, key_at(c.h, a, 1))?
+    let id = s.hid(c.db, i)
+    let n: u64 = 0
+    for j in 2..a.n() {
+        if s.sets.items[id].add(s.sk, a.get(j)) { n += 1; s.set_grew(c.db, i, a.get(j)) }
+    }
+    if n > 0 { s.changed(mut c, i, N_SET, "sadd") }
+    o.len(n)
+}
+
+fn cmd_srem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
+    let id = s.hid(c.db, i)
+    let n: u64 = 0
+    for j in 2..a.n() {
+        if s.sets.items[id].d.find(s.sk, a.get(j)) is .Some(e) { let _ = s.sets.items[id].remove(s.sk, e); n += 1 }
+    }
+    if n > 0 { s.set_done(mut c, i, "srem") }
+    o.len(n)
+}
+
+fn cmd_smembers(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.set(0); return }
+    let id = s.hid(c.db, i)
+    o.set(s.sets.items[id].d.len())
+    for e in s.sets.items[id].d.ents { o.bulk(e.m) }
+}
+
+fn cmd_sismember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
+    o.int(if s.sets.items[s.hid(c.db, i)].has(s.sk, a.get(2)) { 1 } else { 0 })
+}
+
+fn cmd_smismember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.look(mut c, key_at(c.h, a, 1), .Set)?
+    o.arr(a.n() - 2)
+    for j in 2..a.n() {
+        let .Some(i) = found else { o.int(0); continue }
+        o.int(if s.sets.items[s.hid(c.db, i)].has(s.sk, a.get(j)) { 1 } else { 0 })
+    }
+}
+
+fn cmd_scard(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
+    o.len(s.sets.items[s.hid(c.db, i)].d.len())
+}
+
+fn cmd_spop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let count: i64 = -1
+    if a.n() == 3 {
+        count = parse_int(a.get(2)) ?? -1
+        if count < 0 { fail Bad { msg: "ERR value is out of range, must be positive" } }
+    }
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Set)? else { if count < 0 { o.nil() } else { o.set(0) }; return }
+    let id = s.hid(c.db, i)
+    let n = if count < 0 { 1 } else { std.num.min(count.to_u64(), s.sets.items[id].d.len()) }
+    if count >= 0 { o.set(n) }
+    if n == 0 { return }
+    // The choice is random, so the log gets the members that went.
+    c.fx_begin(n + 2)
+    c.fx_arg(b"SREM")
+    c.fx_arg(a.get(1))
+    for _ in 0..n {
+        let j = s.rng.below(s.sets.items[id].d.len())
+        let x = s.sets.items[id].remove(s.sk, j)
+        o.bulk(x)
+        c.fx_arg(x)
+    }
+    s.set_done(mut c, i, "spop")
+}
+
+fn cmd_srandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let count = if a.n() == 3 { rand_count(a.get(2))? } else { 1 }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
+    let id = s.hid(c.db, i)
+    let n = s.sets.items[id].d.len()
+    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.sets.items[id].d.ents[j].m); return }
+    let picks: Vec<u64> = []
+    if count < 0 { for _ in 0..(0 - count) { picks.push(s.rng.below(n)) } }
+    else { picks = distinct(mut s.rng, n, std.num.min(count.to_u64(), n)) }
+    o.arr(picks.len())
+    for j in picks { o.bulk(s.sets.items[id].d.ents[j].m) }
+}
+
+fn cmd_sscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let cur = cursor(a.get(2))?
+    let q = scan_opts(a, 3)?
+    o.arr(2)
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.bulk(b"0"); o.arr(0); return }
+    let id = s.hid(c.db, i)
+    let at = s.sets.items[id].d.scan_from(cur)
+    let end = if at > q.count && s.sets.items[id].d.len() > SMALL { at - q.count } else { 0 }
+    put_cursor(mut o, end)
+    let mark = o.b.len()
+    let n: u64 = 0
+    for j in end..at {
+        if q.pat > 0 && !glob(a.get(q.pat), s.sets.items[id].d.ents[j].m, false) { continue }
+        o.bulk(s.sets.items[id].d.ents[j].m)
+        n += 1
+    }
+    o.wrap(mark, '*', n)
+}
+
+fn cmd_smove(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let src = hashed(w.sk, a.get(1))
+    let dst = hashed(w.sk, a.get(2))
+    let x = a.get(3)
+    let j = w.pick(src.h)
+    let q = w.pick(dst.h)
+    let from = w.held[j][0].edit(mut c, src, .Set)?
+    if w.held[q][0].find(mut c, dst) is .Some(e) {
+        if w.held[q][0].ks[c.db].ents[e].kind != .Set { fail Bad { msg: WRONGTYPE } }
+    }
+    let .Some(i) = from else { o.int(0); return }
+    let id = w.held[j][0].hid(c.db, i)
+    let .Some(e) = w.held[j][0].sets.items[id].d.find(w.sk, x) else { o.int(0); return }
+    if src.k.eq(dst.k) { o.int(1); return }
+    let _ = w.held[j][0].sets.items[id].remove(w.sk, e)
+    w.held[j][0].set_done(mut c, i, "srem")
+    let t = w.held[q][0].set_for(mut c, dst)?
+    let tid = w.held[q][0].hid(c.db, t)
+    if w.held[q][0].sets.items[tid].add(w.sk, x) { w.held[q][0].set_grew(c.db, t, x) }
+    w.held[q][0].changed(mut c, t, N_SET, "sadd")
+    o.int(1)
+}
+
+/// A value in some held shard.
+@derive(Copy) pub struct Ref { j: u64, id: u64, n: u64 }
+
+@derive(Copy, Eq) enum Algebra { Union, Inter, Diff }
+
+/// The sets named by arguments `from..to`; a missing key is `.None`.
+fn World.sets_at(mut w: World, mut c: Call, a: Args, from: u64, to: u64) -> Vec<Option<Ref>> fails { Bad } {
+    let v: Vec<Option<Ref>> = Vec.with_capacity(to - from)
+    for i in from..to {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        match w.held[j][0].look(mut c, k, .Set)? {
+            .Some(e) => {
+                let id = w.held[j][0].hid(c.db, e)
+                v.push(.Some(Ref { j, id, n: w.held[j][0].sets.items[id].d.len() }))
+            }
+            .None => v.push(.None)
+        }
+    }
+    v
+}
+
+fn World.combine(w: World, v: [Option<Ref>], op: Algebra, limit: u64) -> MSet {
+    let r = MSet.new()
+    if op == .Union {
+        for x in v {
+            let .Some(f) = x else { continue }
+            for e in w.held[f.j][0].sets.items[f.id].d.ents { let _ = r.add(w.sk, e.m) }
+        }
+        return r
+    }
+    let base: u64 = 0
+    if op == .Inter {
+        // Walk the smallest set and ask the others.
+        for i in 0..v.len() {
+            let .Some(f) = v[i] else { return r }
+            if v[base] is .Some(b) { if f.n < b.n { base = i } }
+        }
+    }
+    let .Some(b) = v[base] else { return r }
+    for e in w.held[b.j][0].sets.items[b.id].d.ents {
+        let keep = true
+        for i in 0..v.len() {
+            if i == base { continue }
+            let has = if v[i] is .Some(f) { w.held[f.j][0].sets.items[f.id].has(w.sk, e.m) } else { false }
+            if has != (op == .Inter) { keep = false; break }
+        }
+        if keep {
+            let _ = r.add(w.sk, e.m)
+            if limit > 0 && r.d.len() == limit { break }
+        }
+    }
+    r
+}
+
+fn cmd_setop(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra) fails { Bad } {
+    let v = w.sets_at(mut c, a, 1, a.n())?
+    let r = w.combine(v, op, 0)
+    o.set(r.d.len())
+    for e in r.d.ents { o.bulk(e.m) }
+}
+
+fn cmd_setop_store(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra, name: str) fails { Bad } {
+    let v = w.sets_at(mut c, a, 2, a.n())?
+    let r = w.combine(v, op, 0)
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    let n = r.d.len()
+    w.held[j][0].store_set(mut c, k, move r, name)
+    o.len(n)
+}
+
+/// Puts a freshly built set at `k`, over whatever was there. An empty set deletes the key.
+fn Shard.store_set(mut s: Shard, mut c: Call, k: K, move r: MSet, name: str) {
+    let old = s.find(mut c, k)
+    if r.d.len() == 0 {
+        if old is .Some(i) { s.drop_at(mut c, i, N_GENERIC, "del") }
+        return
+    }
+    if old is .Some(i) { s.replace_at(mut c, i) }
+    let text = false
+    let big = false
+    for e in r.d.ents {
+        if !text && parse_int(e.m).is_none() { text = true }
+        if e.m.len() > s.cfg.set_val { big = true }
+    }
+    let n = r.d.len()
+    let id = s.sets.put(move r)
+    let i = s.make(mut c, k, .Set, b"", id)
+    if text { s.flag(c.db, i, F_TEXT) }
+    if (text && (big || n > s.cfg.set_max)) || n > s.cfg.set_ints { s.flag(c.db, i, F_BIG | F_TEXT) }
+    s.changed(mut c, i, N_SET, name)
+}
+
+/// Removes a key that is about to be written again: no `del` event, but every other effect.
+fn Shard.replace_at(mut s: Shard, mut c: Call, i: u64) { s.drop_at(mut c, i, 0, "") }
+
+fn cmd_sintercard(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let n = numkeys(a, 1)?
+    let limit: i64 = 0
+    let i = 2 + n
+    while i < a.n() {
+        if !a.is(i, b"limit") || i + 1 >= a.n() { fail Bad { msg: SYNTAX } }
+        limit = parse_int(a.get(i + 1)) ?? -1
+        if limit < 0 { fail Bad { msg: "ERR LIMIT can't be negative" } }
+        i += 2
+    }
+    let v = w.sets_at(mut c, a, 2, 2 + n)?
+    o.len(w.combine(v, .Inter, limit.to_u64()).d.len())
+}
