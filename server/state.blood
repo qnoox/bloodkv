@@ -39,6 +39,7 @@ pub struct Server {
     rss: std.sync.Atomic<u64>
     cpu_user: std.sync.Atomic<u64> // hundredths of a second
     cpu_sys: std.sync.Atomic<u64>
+    io_uring: bool
     ringed: std.sync.Atomic<u64>
     pid: std.sync.Atomic<u64>
     durable: std.sync.Atomic<u64>  // log frames up to here are safe on disk
@@ -50,8 +51,10 @@ pub struct Server {
     monitors: std.sync.Atomic<u64>
     used: std.sync.Atomic<i64>     // bytes held by all shards
     peak: std.sync.Atomic<i64>
+    owed: std.sync.Atomic<i64>     // bytes in the buffers of clients
+    crowding: std.sync.Atomic<i64> // when clients were last thrown out for that
     paused: std.sync.Atomic<i64>   // CLIENT PAUSE until this ms
-    pause_all: std.sync.Atomic<u64>
+    pause_all: std.sync.Atomic<i64> // reads as well, until this ms
     stop: std.sync.Atomic<u64>     // 1 when shutting down
     ops: std.sync.Atomic<u64>      // per second, for INFO
 }
@@ -165,6 +168,7 @@ pub struct Info {
     redir: i64
     v3: bool
     blocked: bool
+    held: bool   // waits for CLIENT PAUSE to end
     monitor: bool
     track: bool
     no_evict: bool
@@ -174,7 +178,7 @@ pub struct Info {
 
 pub fn Info.new() -> Info {
     Info { id: 0, to: 0, fd: -1, addr: "", laddr: "", name: "", lib: "", libver: "", user: "default", born: 0, last: 0, db: 0, subs: 0, psubs: 0, ssubs: 0,
-        multi: -1, watch: 0, qbuf: 0, oll: 0, cmd: 0, got: 0, put: 0, ran: 0, redir: -1, v3: false, blocked: false, monitor: false, track: false, no_evict: false, no_touch: false, http: false }
+        multi: -1, watch: 0, qbuf: 0, oll: 0, cmd: 0, got: 0, put: 0, ran: 0, redir: -1, v3: false, blocked: false, held: false, monitor: false, track: false, no_evict: false, no_touch: false, http: false }
 }
 
 /// Copies of everybody's line.
@@ -184,6 +188,32 @@ pub fn roll(srv: Server) -> Vec<Info> {
     for i in 0..rs.len() { std.sync.Mutex.with(rs[i].value) { mut v => for x in v { if x.id != 0 { out.push(x.clone()) } } } }
     out.sort_by { a, b => if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal } }
     out
+}
+
+/// Closes someone else's connection. It is off the list at once, though its thread may need a moment.
+pub fn kill(srv: Server, to: u64) {
+    let rs = srv.rosters.view_linear()
+    let r = (to >> 24) & 255
+    if r < rs.len() { std.sync.Mutex.with(rs[r].value) { mut v => for i in 0..v.len() { if v[i].id != 0 && v[i].to == to { v[i] = Info.new() } } } }
+    post(srv, .Kill, to, [])
+}
+
+/// Closes the connections that take the most memory, until all of them together take at most `max`.
+@cold
+pub fn crowd_out(srv: Server, now: i64, all: i64, max: i64) {
+    let last = std.sync.Atomic.load(srv.crowding, .Relaxed)
+    if now - last < 20 || !std.sync.Atomic.compare_exchange(srv.crowding, last, now, .AcqRel, .Relaxed).1 { return }
+    let v = roll(srv)
+    v.sort_by { a, b => if a.oll + a.qbuf > b.oll + b.qbuf { .Less } else if a.oll + a.qbuf < b.oll + b.qbuf { .Greater } else { .Equal } }
+    let left = all
+    for x in v {
+        let n = (x.oll + x.qbuf).to_i64()
+        if left <= max || n == 0 { break }
+        if x.no_evict { continue }
+        kill(srv, x.to)
+        left -= n
+        bump(srv.meters.view_linear()[0], M_CROWDED, 1)
+    }
 }
 
 // ---- slow log ----

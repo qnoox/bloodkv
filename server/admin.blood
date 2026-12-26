@@ -3,7 +3,7 @@ namespace server
 
 /// Runs a command that is not tied to keys. `w` holds shards when this runs inside a transaction or
 /// script, and is empty otherwise.
-pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } {
+pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } {
     let mark = o.b.len()
     try {
         match sp.id {
@@ -98,7 +98,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
             .Readonly | .Readwrite => o.ok()
             .Cluster => cmd_cluster(srv, a, mut o)?
             .Module => if a.is(1, b"list") { o.arr(0) } else { fail engine.Bad { msg: "ERR modules are not supported" } }
-            .Debug => cmd_debug(srv, mut cx, mut cn, a, mut w, mut o)?
+            .Debug => if !may_debug(cx, cn) { fail engine.Bad { msg: NO_DEBUG } } else { cmd_debug(srv, mut cx, mut cn, a, mut w, mut o)? }
             .Eval | .Evalsha | .EvalRo | .EvalshaRo => cmd_eval(srv, mut cx, mut cn, sp, a, mut w, mut o)?
             .Fcall | .FcallRo => cmd_fcall(srv, mut cx, mut cn, sp, a, mut w, mut o)?
             .Script => cmd_script(srv, a, mut o)?
@@ -111,7 +111,8 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 if a.n() == 2 && a.is(1, b"abort") { fail engine.Bad { msg: "ERR No shutdown in progress." } }
                 for i in 1..a.n() { if !a.is(i, b"nosave") && !a.is(i, b"save") && !a.is(i, b"now") && !a.is(i, b"force") { fail engine.Bad { msg: engine.SYNTAX } } }
                 std.sync.Atomic.store(srv.stop, 1, .Release)
-                cn.quit = true
+                // No answer: the connection closes when everything is on disk.
+                cn.blocked = true
             }
             .Save | .Bgsave | .Bgrewriteaof => cmd_save(srv, sp, a, mut o)?
             .Lastsave => o.int(std.sync.Atomic.load(srv.disk.last_snap, .Relaxed))
@@ -121,9 +122,29 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
     } catch { engine.Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
 }
 
+const NO_DEBUG: str = "ERR DEBUG command not allowed. If the enable-debug-command option is set to \"local\", you can run it from a local connection, otherwise you need to set this option in the configuration file, and then restart the server."
+
+fn may_debug(cx: Cx, cn: Conn) -> bool { cx.conf.debug == "yes" || (cx.conf.debug == "local" && (cn.now.addr.starts_with("127.") || cn.now.addr.starts_with("[::1]"))) }
+
+/// HELP for the commands that have no text of their own.
+pub fn cmd_help(sp: engine.Spec, mut o: engine.Out) -> bool {
+    let v: Vec<str> = []
+    match sp.id {
+        .Object => v = ["ENCODING <key>", "    How the value is stored.", "FREQ <key>", "    How often it is used, on a scale to 255.", "IDLETIME <key>", "    Seconds since it was last used.", "REFCOUNT <key>", "    Always 1 for a key that exists."]
+        .Xgroup => v = ["CREATE <key> <groupname> <id|$$> [option]", "    Create a consumer group. Options: MKSTREAM, ENTRIESREAD <n>.", "CREATECONSUMER <key> <groupname> <consumer>", "    Add a consumer.", "DELCONSUMER <key> <groupname> <consumer>", "    Remove a consumer.", "DESTROY <key> <groupname>", "    Remove a group.", "SETID <key> <groupname> <id|$$> [ENTRIESREAD <n>]", "    Set the group's last delivered ID."]
+        .Xinfo => v = ["CONSUMERS <key> <groupname>", "    The consumers of a group.", "GROUPS <key>", "    The groups of a stream.", "STREAM <key> [FULL [COUNT <count>]]", "    Everything about a stream."]
+        .Module => v = ["LIST", "    Always empty: BloodKV has no modules."]
+        .Cluster => v = ["INFO", "KEYSLOT <key>", "COUNTKEYSINSLOT <slot>", "GETKEYSINSLOT <slot> <count>", "MYID", "NODES", "SHARDS", "SLOTS"]
+        .Debug => v = ["JMAP", "PROTOCOL <type>", "    Reply with a test value of that type.", "RELOAD", "    Save and load again.", "SET-ACTIVE-EXPIRE <0|1>", "    Whether expired keys are removed by themselves.", "SLEEP <seconds>", "    Stop the thread for a while."]
+        _ => return false
+    }
+    helps(mut o, upper(sp.name.text()), v)
+    true
+}
+
 fn bad_sub(a: engine.Args) -> engine.Bad {
     let c = upper(a.get(0))
-    engine.Bad { msg: "ERR syntax error. Try $c HELP." }
+    engine.Bad { msg: "ERR unknown subcommand or wrong number of arguments for '${std.text.from_utf8_lossy(a.get(1))}'. Try $c HELP." }
 }
 
 fn upper(d: [u8]) -> str {
@@ -142,14 +163,18 @@ fn helps(mut o: engine.Out, name: str, lines: [str]) {
 
 // ---- memory ----
 
+/// What the server holds before the first key: buffers, tables, scripts.
+const FLOOR: u64 = 262_144
+
 /// Whether the data has outgrown `maxmemory`.
 @inline
-pub fn over(srv: Server, cx: Cx) -> bool { cx.conf.maxmemory > 0 && std.sync.Atomic.load(srv.used, .Relaxed) > cx.conf.maxmemory.to_i64() }
+pub fn over(srv: Server, cx: Cx) -> bool { cx.conf.maxmemory > 0 && std.sync.Atomic.load(srv.used, .Relaxed) + std.sync.Atomic.load(srv.owed, .Relaxed) > cx.conf.maxmemory.to_i64() }
 
 /// Evicts by policy until there is room. False when the policy leaves nothing to evict.
 pub fn make_room(srv: Server, mut cx: Cx) -> bool {
     if cx.conf.policy == .Keep { return !over(srv, cx) }
-    let max = cx.conf.maxmemory
+    let owed = std.num.max(std.sync.Atomic.load(srv.owed, .Relaxed), 0).to_u64()
+    let max = if owed < cx.conf.maxmemory { cx.conf.maxmemory - owed } else { 0 }
     let n = srv.db.shards()
     let dry: u64 = 0
     let used = count_used(srv)
@@ -167,7 +192,7 @@ pub fn make_room(srv: Server, mut cx: Cx) -> bool {
 }
 
 pub fn count_used(srv: Server) -> u64 {
-    let n: u64 = 0
+    let n = FLOOR
     for i in 0..srv.db.shards() { srv.db.on(i) { mut s => n += s.mem } }
     n
 }
@@ -209,9 +234,10 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
         i = 2
     }
     let name: Option<str> = .None
+    let pass: u64 = 0
     while i < a.n() {
         if a.is(i, b"auth") && i + 2 < a.n() {
-            if !log_in(srv, cx, mut cn, std.text.from_utf8_lossy(a.get(i + 1)), a.get(i + 2)) { fail engine.Bad { msg: "WRONGPASS invalid username-password pair or user is disabled." } }
+            pass = i + 1
             i += 2
         } else if a.is(i, b"setname") && i + 1 < a.n() {
             if !clean_name(a.get(i + 1)) { fail engine.Bad { msg: "ERR Client names cannot contain spaces, newlines or special characters." } }
@@ -220,6 +246,7 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
         } else { fail engine.Bad { msg: "ERR Syntax error in HELLO option '${std.text.from_utf8_lossy(a.get(i))}'" } }
         i += 1
     }
+    if pass > 0 && !log_in(srv, cx, mut cn, std.text.from_utf8_lossy(a.get(pass)), a.get(pass + 1)) { fail engine.Bad { msg: "WRONGPASS invalid username-password pair or user is disabled." } }
     if !cn.authed { fail engine.Bad { msg: "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time" } }
     if name is .Some(n) { cn.now.name = n.clone(); cn.fresh = true }
     if cn.o.v3 != v3 { cn.o.v3 = v3; retune(srv, cn.to, cn.form(), false) }
@@ -321,11 +348,11 @@ fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
         if a.n() == 4 { if a.is(3, b"write") { all = false } else if !a.is(3, b"all") { fail engine.Bad { msg: engine.SYNTAX } } }
         let until = if ms > 1_000_000_000_000 { std.i64.MAX } else { now + ms }
         if until > std.sync.Atomic.load(srv.paused, .Relaxed) { std.sync.Atomic.store(srv.paused, until, .Relaxed) }
-        std.sync.Atomic.store(srv.pause_all, if all { 1 } else { 0 }, .Relaxed)
+        if all && until > std.sync.Atomic.load(srv.pause_all, .Relaxed) { std.sync.Atomic.store(srv.pause_all, until, .Relaxed) }
         o.ok()
         return
     }
-    if a.is(1, b"unpause") && a.n() == 2 { std.sync.Atomic.store(srv.paused, 0, .Relaxed); nudge_all(srv); o.ok(); return }
+    if a.is(1, b"unpause") && a.n() == 2 { std.sync.Atomic.store(srv.paused, 0, .Relaxed); std.sync.Atomic.store(srv.pause_all, 0, .Relaxed); nudge_all(srv); o.ok(); return }
     if a.is(1, b"reply") && a.n() == 3 {
         if a.is(2, b"on") { cn.mute = 0; o.ok() } else if a.is(2, b"off") { cn.mute = 1 } else if a.is(2, b"skip") { if cn.mute != 1 { cn.mute = 2 } } else { fail engine.Bad { msg: engine.SYNTAX } }
         return
@@ -420,7 +447,7 @@ fn cmd_client_kill(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out,
         if kind.len() > 0 && !of_type(x, kind) { continue }
         if user.len() > 0 && x.user != user { continue }
         if maxage >= 0 && (now - x.born) / 1000 < maxage { continue }
-        if x.id == cn.id { if skip { continue }; cn.quit = true } else { post(srv, .Kill, x.to, []) }
+        if x.id == cn.id { if skip { continue }; cn.quit = true } else { kill(srv, x.to) }
         n += 1
     }
     if a.n() == 3 { if n == 0 { fail engine.Bad { msg: "ERR No such client" } }; o.ok(); return }
@@ -569,6 +596,16 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
             o.bulk(name)
             n += 1
         }
+        for i in 0..engine.SUBS {
+            let name = engine.sub_name(i)
+            if by {
+                if a.is(3, b"pattern") { if !engine.glob(a.get(4), name, true) { continue } }
+                else if a.is(3, b"aclcat") { let c = engine.lower(a.get(4)); if !is_cat(c) || !in_cat(engine.spec(srv.db.known(std.text.split(name, "|")[0]) ?? 0), c) { continue } }
+                else { continue }
+            }
+            o.bulk(name)
+            n += 1
+        }
         o.wrap(mark, '*', n)
         return
     }
@@ -579,15 +616,15 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
         if !engine.arity_ok(sp, b.n()) { fail engine.Bad { msg: "ERR Invalid number of arguments specified for command" } }
         let at: Vec<u64> = []
         try { engine.keys_of(sp, b, mut at)? } catch { engine.Bad { .. } => fail engine.Bad { msg: "ERR Invalid arguments specified for command" } }
-        if at.len() == 0 { fail engine.Bad { msg: "ERR The command has no key arguments" } }
+        if at.len() == 0 && (sp.flags & engine.SCR) == 0 { fail engine.Bad { msg: "ERR The command has no key arguments" } }
         o.arr(at.len())
         for i in at {
             if a.is(1, b"getkeysandflags") {
-                let (rd, wr) = key_use(sp, i, b)
+                let w = words(key_words(sp, i, b))
                 o.arr(2)
                 o.bulk(b.get(i))
-                o.arr(1)
-                o.simple(if rd && wr { "RW" } else if wr { "OW" } else { "RO" })
+                o.set(w.len())
+                for x in w { o.simple(x) }
             } else { o.bulk(b.get(i)) }
         }
         return
@@ -617,7 +654,11 @@ fn cmd_config(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engi
     if a.is(1, b"get") && a.n() > 2 {
         let hits: Vec<(str, str)> = []
         std.sync.Mutex.with(srv.params) { mut v =>
-            for x in v { for i in 2..a.n() { if engine.glob(a.get(i), x.name, true) || alias(engine.lower(a.get(i))) == x.name && engine.lower(a.get(i)) != x.name { hits.push((if engine.glob(a.get(i), x.name, true) { x.name.clone() } else { engine.lower(a.get(i)) }, x.val.clone())); break } } }
+            for x in v {
+                for name in names_of(x) {
+                    for i in 2..a.n() { if engine.ieq(a.get(i), name) || (!x.hidden && engine.glob(a.get(i), name, true)) { hits.push((name.clone(), x.val.clone())); break } }
+                }
+            }
         }
         o.map(hits.len())
         for h in hits { o.bulk(h.0); o.bulk(h.1) }
@@ -676,8 +717,8 @@ pub fn apply_conf(srv: Server, mut cx: Cx, pairs: Vec<(str, str)>, mut w: engine
     let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
     cx.refresh(srv)
     let cfg = cx.conf.engine
-    if cx.conf.maxmemory > 0 && w.held.len() == 0 { std.sync.Atomic.store(srv.used, count_used(srv).to_i64(), .Relaxed) }
     each_shard(srv, mut w) { mut s => s.cfg = cfg; s.rehook() }
+    if cx.conf.maxmemory > 0 && w.held.len() == 0 { std.sync.Atomic.store(srv.used, count_used(srv).to_i64(), .Relaxed); if over(srv, cx) { let _ = make_room(srv, mut cx) } }
     trim_copies(srv, mut cx, mut w)
 }
 
@@ -707,7 +748,7 @@ fn cmd_memory(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut 
         let n = cx.conf.databases
         let main: Vec<u64> = Vec.filled(n, 0)
         let keys: Vec<u64> = Vec.filled(n, 0)
-        let used: u64 = 0
+        let used = FLOOR
         each_shard(srv, mut w) { mut s => used += s.mem; for d in 0..n { main[d] += s.ks[d].overhead(); keys[d] += s.ks[d].len() } }
         let over: u64 = 0
         let all: u64 = 0
@@ -720,7 +761,7 @@ fn cmd_memory(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut 
         o.bulk(b"total.allocated")
         o.len(used)
         o.bulk(b"startup.allocated")
-        o.len(0)
+        o.len(FLOOR)
         for d in 0..n {
             if main[d] == 0 && keys[d] == 0 { continue }
             o.bulk("db.$d")
@@ -741,7 +782,7 @@ fn cmd_memory(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut 
         o.bulk(b"keys.count")
         o.len(all)
         o.bulk(b"keys.bytes-per-key")
-        o.len(if all == 0 { 0 } else { used / all })
+        o.len(if all == 0 { 0 } else { (used - FLOOR) / all })
         o.bulk(b"dataset.bytes")
         o.len(used - std.num.min(over, used))
         o.bulk(b"fragmentation")
@@ -752,7 +793,7 @@ fn cmd_memory(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut 
     fail bad_sub(a)
 }
 
-fn count_or_sum(srv: Server, mut w: engine.World) -> u64 { let n: u64 = 0; each_shard(srv, mut w) { mut s => n += s.mem }; n }
+fn count_or_sum(srv: Server, mut w: engine.World) -> u64 { let n = FLOOR; each_shard(srv, mut w) { mut s => n += s.mem }; n }
 
 // ---- SLOWLOG ----
 
@@ -853,11 +894,11 @@ fn cmd_acl(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.
     if a.is(1, b"cat") && a.n() <= 3 {
         if a.n() == 2 { o.arr(CATS.len()); for c in CATS { o.bulk(c) }; return }
         let c = engine.lower(a.get(2))
-        if !is_cat(c) { fail engine.Bad { msg: "ERR Unknown category '$c'" } }
+        if !is_cat(c) { fail engine.Bad { msg: "ERR Unknown category '${std.text.from_utf8_lossy(a.get(2))}'" } }
         let mark = o.b.len()
         let n: u64 = 0
         for i in 0..engine.COMMANDS { if in_cat(engine.spec(i), c) { o.bulk(engine.spec(i).name.text()); n += 1 } }
-        for i in 0..engine.SUBS { let s = engine.sub_name(i); if in_cat(engine.spec(srv.db.lookup(std.text.split(s, "|")[0]) ?? 0), c) { o.bulk(s); n += 1 } }
+        for i in 0..engine.SUBS { let s = engine.sub_name(i); if in_cat(engine.spec(srv.db.known(std.text.split(s, "|")[0]) ?? 0), c) { o.bulk(s); n += 1 } }
         o.wrap(mark, '*', n)
         return
     }
@@ -909,7 +950,7 @@ fn cmd_acl(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.
         }
         let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
         // Its connections go with it.
-        for x in roll(srv) { for i in 2..a.n() { let u: [u8] = x.user; if u.eq(a.get(i)) { if x.id == cn.id { cn.quit = true } else { post(srv, .Kill, x.to, []) } } } }
+        for x in roll(srv) { for i in 2..a.n() { let u: [u8] = x.user; if u.eq(a.get(i)) { if x.id == cn.id { cn.quit = true } else { kill(srv, x.to) } } } }
         cx.refresh(srv)
         o.len(n)
         return
@@ -1052,8 +1093,10 @@ fn cmd_debug(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engin
         }
         return
     }
+    if a.is(1, b"reload") && a.n() == 3 && a.is(2, b"noflush") && srv.db.keys() + libs_now(srv).len() > 0 { fail engine.Bad { msg: "ERR Error trying to load the RDB dump, check server logs." } }
+    if a.is(1, b"config-rewrite-force-all") && srv.conf_path.len() > 0 && w.held.len() == 0 { hand_over(srv, mut cn, a); return }
     if (a.is(1, b"reload") || a.is(1, b"loadaof")) && w.held.len() == 0 { hand_over(srv, mut cn, a); return }
-    if a.is(1, b"jmap") || a.is(1, b"quicklist-packed-threshold") || a.is(1, b"stringmatch-len") || a.is(1, b"listpack-entries") || a.is(1, b"dict-resizing") || a.is(1, b"replybuffer")
+    if a.is(1, b"jmap") || a.is(1, b"quicklist-packed-threshold") || a.is(1, b"stringmatch-len") || a.is(1, b"listpack-entries") || a.is(1, b"dict-resizing") || a.is(1, b"replybuffer") || a.is(1, b"client-enforce-reply-list")
         || a.is(1, b"pause-cron") || a.is(1, b"set-disable-deny-scripts") || a.is(1, b"change-repl-id") || a.is(1, b"hashing-seed") { o.ok(); return }
     if a.is(1, b"protocol") && a.n() == 3 { debug_protocol(a, mut o)?; return }
     fail bad_sub(a)
@@ -1065,6 +1108,10 @@ fn debug_protocol(a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
     else if a.is(2, b"map") { o.map(3); for i in 0..3 { o.len(i); o.flag(i == 1) } }
     else if a.is(2, b"bignum") { if o.v3 { o.b.push_bytes(b"(1234567999999999999999999999999999999\r\n") } else { o.bulk(b"1234567999999999999999999999999999999") } }
     else if a.is(2, b"true") { o.flag(true) } else if a.is(2, b"false") { o.flag(false) } else if a.is(2, b"verbatim") { o.verbatim(b"This is a verbatim\nstring") }
+    else if a.is(2, b"attrib") {
+        if o.v3 { o.b.push_bytes(b"|1\r\n"); o.bulk(b"key-popularity"); o.arr(2); o.bulk(b"key:123"); o.int(90) }
+        o.bulk(b"Some real reply following the attribute")
+    }
     else if a.is(2, b"push") { if !o.v3 { fail engine.Bad { msg: "ERR RESP2 is not supported by this command" } }; o.push(2); o.bulk(b"server-cpu-usage"); o.int(42) }
     else { fail engine.Bad { msg: "ERR Wrong protocol type name. Please use one of the following: string|integer|double|null|array|set|map|attrib|push|verbatim|true|false" } }
 }

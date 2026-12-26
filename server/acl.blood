@@ -110,7 +110,7 @@ pub fn is_cat(name: str) -> bool {
 }
 
 fn cmd_named(srv: Server, name: str) -> u64 fails { engine.Bad } {
-    srv.db.lookup(name) ?? fail engine.Bad { msg: "Unknown command or category name in ACL" }
+    srv.db.known(name) ?? fail engine.Bad { msg: "Unknown command or category name in ACL" }
 }
 
 /// Applies one rule, as ACL SETUSER takes them.
@@ -125,7 +125,7 @@ fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
     if low == "nocommands" || low == "-@all" { r.on = Vec.filled(engine.COMMANDS, false); r.subs.clear(); r.nosubs.clear(); r.said = ["-@all"]; return }
     if d.len() > 0 && d[0] == '~' {
         if r.all_keys { fail engine.Bad { msg: "Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns" } }
-        r.keys.push(KeyRule { pat: engine.own(d[1..d.len()]), reach: .Both })
+        r.reach(d[1..d.len()], .Both)
         return
     }
     if d.len() > 0 && d[0] == '%' {
@@ -136,10 +136,10 @@ fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
             if d[i] == 'R' || d[i] == 'r' { rd = true } else if d[i] == 'W' || d[i] == 'w' { wr = true } else { fail engine.Bad { msg: "Syntax error" } }
             i += 1
         }
-        if i >= d.len() || (!rd && !wr) { fail engine.Bad { msg: "Syntax error" } }
-        let pat = d[i + 1..d.len()]
+        if !rd && !wr { fail engine.Bad { msg: "Syntax error" } }
+        let pat = d[std.num.min(i + 1, d.len())..d.len()]
         if rd && wr && pat.eq(b"*") { r.all_keys = true; r.keys.clear(); return }
-        r.keys.push(KeyRule { pat: engine.own(pat), reach: if rd && wr { .Both } else if rd { .Read } else { .Write } })
+        r.reach(pat, if rd && wr { .Both } else if rd { .Read } else { .Write })
         return
     }
     if d.len() > 0 && d[0] == '&' {
@@ -214,7 +214,7 @@ pub fn User.apply(mut u: User, srv: Server, t: str, open: bool) fails { engine.B
         return
     }
     if d[0] == '(' {
-        if d[d.len() - 1] != ')' || std.bytes.count_byte(d, '(') > 1 { fail engine.Bad { msg: "Unmatched parenthesis in acl selector starting at '$t'." } }
+        if d[d.len() - 1] != ')' { fail engine.Bad { msg: "Unmatched parenthesis in acl selector starting at '$t'." } }
         let r = Rules.new()
         r.all_chans = open
         for w in words(std.text.from_utf8_lossy(d[1..d.len() - 1])) { r.apply(srv, w)? }
@@ -278,6 +278,39 @@ pub fn User.may(u: User, row: u64, a: engine.Args) -> Denied {
 }
 
 /// Whether a command reads or writes the key at argument `i`: (reads, writes).
+/// Adds a key pattern, or widens what the same pattern already allows.
+fn Rules.reach(mut r: Rules, pat: [u8], how: Reach) {
+    for i in 0..r.keys.len() { if r.keys[i].pat.view_of().eq(pat) { if r.keys[i].reach != how { r.keys[i].reach = .Both }; return } }
+    r.keys.push(KeyRule { pat: engine.own(pat), reach: how })
+}
+
+/// How a command uses the key at argument `i`, in the words of `COMMAND GETKEYSANDFLAGS`.
+fn key_words(sp: engine.Spec, i: u64, a: engine.Args) -> str {
+    if (sp.flags & engine.W) == 0 {
+        return match sp.id {
+            .Exists | .Type | .Touch | .Strlen | .Hstrlen | .Llen | .Hlen | .Scard | .Zcard | .Xlen | .Object | .Memory | .Watch => "RO"
+            .Pfcount => "RW access"
+            _ => "RO access"
+        }
+    }
+    let (rd, wr) = key_use(sp, i, a)
+    match sp.id {
+        .Smove | .Lmove | .Blmove | .Rpoplpush | .Brpoplpush => if i == sp.first.to_u64() { "RW access delete" } else { "RW insert" }
+        .Rename => if i == 1 { "RW access delete" } else { "OW update" }
+        .Renamenx => if i == 1 { "RW access delete" } else { "OW insert" }
+        .Del | .Unlink => "RM delete"
+        .Setnx | .Msetnx => "OW insert"
+        .Mset | .Setex | .Psetex | .Restore => "OW update"
+        .Set => if rd { "RW access update" } else { "OW update" }
+        .Pfmerge => if i == 1 { "RW access insert" } else { "RO access" }
+        .Lpop | .Rpop | .Blpop | .Brpop | .Lmpop | .Blmpop | .Spop | .Zpopmin | .Zpopmax | .Bzpopmin | .Bzpopmax | .Zmpop | .Bzmpop | .Getdel => "RW access delete"
+        .Ltrim | .Lrem | .Srem | .Zrem | .Zremrangebyrank | .Zremrangebyscore | .Zremrangebylex | .Hdel | .Xdel | .Xtrim | .Xack => "RW delete"
+        .Lpush | .Rpush | .Lpushx | .Rpushx | .Linsert | .Sadd | .Pfadd | .Append | .Hsetnx => "RW insert"
+        .Incr | .Decr | .Incrby | .Decrby | .Incrbyfloat | .Hincrby | .Hincrbyfloat | .Zincrby | .Setbit | .Move | .Getset | .Getex | .Bitfield => "RW access update"
+        _ => if rd && !wr { "RO access" } else if i == 1 && sp.first == 1 && sp.last == 1 { "RW update" } else if wr { "OW update" } else { "RW update" }
+    }
+}
+
 fn key_use(sp: engine.Spec, i: u64, a: engine.Args) -> (bool, bool) {
     if (sp.flags & engine.W) == 0 { return (sp.id != .Exists && sp.id != .Type && sp.id != .Touch || true, false) }
     match sp.id {
@@ -286,6 +319,12 @@ fn key_use(sp: engine.Spec, i: u64, a: engine.Args) -> (bool, bool) {
         .Zunionstore | .Zinterstore | .Zdiffstore => (i > 1, i == 1)
         .Bitop => (i > 2, i == 2)
         .Pfmerge => (true, i == 1)
+        .Bitfield => {
+            // GET alone only reads.
+            let wr = false
+            for j in 2..a.n() { if a.is(j, b"set") || a.is(j, b"incrby") { wr = true } }
+            (true, wr)
+        }
         .Sort | .Georadius | .Georadiusbymember => (i == 1, i > 1)
         .Set => {
             let get = false

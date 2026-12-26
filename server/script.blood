@@ -115,6 +115,8 @@ fn Machine.new(srv: Server, fns: bool) -> Machine fails { engine.Bad } {
         vm.set_global("__fns", .Nil)?
         vm.alias("redis", "__run_api")?
         vm.alias("server", "__run_api")?
+        vm.set_global("print", .Nil)?
+        vm.loosen()
         vm.set_chunk_name(if fns { "user_function" } else { "user_script" })
         vm.collect()
         let floor = vm.mem_bytes()
@@ -150,13 +152,16 @@ struct Job {
     wrote: bool
     loading: bool  // a library registers its functions
     slow: bool     // others know that this script takes long
+    eased: i64     // when other clients were last looked after
     regs: Vec<Func>
     began: i64
     who: str
     said: str
+    function: bool
+    bare: bool     // `said` stands on its own, without a line number
 }
 
-priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Job>): lua.Host needs { std.sys.Clock } {
+priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Job>): lua.Host needs { std.sys.Clock, Relief } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         locked_host(srv, job, name, args)?
     }
@@ -164,7 +169,7 @@ priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Job>): lua.Host nee
     fn tick() -> bool { locked_pulse(srv, job) }
 }
 
-fn locked_host(srv: Server, job: std.sync.Mutex<Job>, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
+fn locked_host(srv: Server, job: std.sync.Mutex<Job>, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
     let out: Vec<lua.Value> = []
     let bad: Option<lua.Error> = .None
     std.sync.Mutex.with(job) { mut j =>
@@ -174,34 +179,36 @@ fn locked_host(srv: Server, job: std.sync.Mutex<Job>, name: str, args: [lua.Valu
     out
 }
 
-fn locked_pulse(srv: Server, job: std.sync.Mutex<Job>) -> bool needs { std.sys.Clock } {
+fn locked_pulse(srv: Server, job: std.sync.Mutex<Job>) -> bool needs { std.sys.Clock, Relief } {
     let go = true
     std.sync.Mutex.with(job) { mut j => go = pulse(srv, mut j) }
     go
 }
 
 /// Called every so often while a script runs. False stops it.
-fn pulse(srv: Server, mut j: Job) -> bool needs { std.sys.Clock } {
+fn pulse(srv: Server, mut j: Job) -> bool needs { std.sys.Clock, Relief } {
     let ms = (j.cx.clock.us() - j.began) / 1000
     if j.loading {
         if ms > 500 { j.said = "ERR FUNCTION LOAD timeout"; return false }
         return true
     }
-    if !j.wrote && std.sync.Atomic.load(srv.kill, .Relaxed) != 0 { j.said = "Script killed by user with SCRIPT KILL."; return false }
-    if !j.slow && j.cx.conf.busy_ms > 0 && ms >= j.cx.conf.busy_ms { j.slow = true; std.sync.Atomic.store(srv.busy, 1, .Release) }
+    if std.sync.Atomic.load(srv.stop, .Relaxed) != 0 { j.said = "The server is shutting down."; return false }
+    if !j.wrote && std.sync.Atomic.load(srv.kill, .Relaxed) != 0 { j.said = "Script killed by user with ${if j.function { "FUNCTION" } else { "SCRIPT" }} KILL."; j.bare = true; return false }
+    if !j.slow && j.cx.conf.busy_ms > 0 && ms >= j.cx.conf.busy_ms { j.slow = true; std.sync.Mutex.with(srv.run) { mut r => r.wrote = j.wrote }; std.sync.Atomic.store(srv.busy, 1, .Release) }
+    if j.slow { let us = j.cx.clock.us(); if us - j.eased > 1000 { Relief.ease(); j.eased = j.cx.clock.us() } }
     true
 }
 
 fn host_err(msg: str) -> lua.Error { lua.Error.host(msg) }
 
-fn host(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock } fails { lua.Error } {
+fn host(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
     match name {
         "__call" | "__pcall" => {
             let v = command(srv, mut j, args)
             if name == "__call" { if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { fail host_err(std.text.from_utf8_lossy(m)) } } } }
             [move v]
         }
-        "__reg" => { register(mut j, args)?; [] }
+        "__reg" => { if !j.loading { fail host_err("ERR server.register_function can only be called on FUNCTION LOAD command") }; register(mut j, args)?; [] }
         "__sha1hex" => {
             if args.len() != 1 { fail host_err("ERR wrong number of arguments") }
             [lua.Value.from_str(sha1_hex(arg_text(args, 0, "sha1hex")?))]
@@ -340,7 +347,7 @@ fn as_command(args: [lua.Value]) -> (Vec<u8>, Vec<engine.Span>) fails { lua.Erro
 fn failed(msg: str) -> lua.Value { .Table([entry("err", lua.Value.from_str(msg))]) }
 
 /// Runs one command for a script; a failure comes back as a table with `err`.
-fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.sys.Clock } {
+fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.sys.Clock, Relief } {
     if args.len() == 0 { return failed("ERR Please specify at least one argument for this call") }
     match (try { as_command(args)? }) {
         .Err(e) => failed(e.message)
@@ -350,13 +357,15 @@ fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.
             let sp = engine.spec(row)
             if !engine.arity_ok(sp, a.n()) { return failed("ERR Wrong number of args calling command from script") }
             if a.n() > 1 && sub_named(sp.id) { let r: u64 = 0; let why = engine.sub_fault(sp, a, mut r); if why.len() > 0 { return failed(if why.starts_with("ERR unknown") { "ERR Unknown command called from script" } else { "ERR Wrong number of args calling command from script" }) } }
-            if (sp.flags & (engine.NOS | engine.SCR)) != 0 { return failed("ERR This command is not allowed from script") }
+            if ((sp.flags & (engine.NOS | engine.SCR)) != 0 && sp.id != .Debug) || (sp.id == .Cluster && a.is(1, b"reset")) { return failed("ERR This command is not allowed from script") }
             if !j.cn.free { let why = refusal(srv, j.cx, j.cn, row, a, "lua"); if why.len() > 0 { return failed(why) } }
             if j.ro && (sp.flags & (engine.W | engine.PUB)) != 0 { return failed("ERR Write commands are not allowed from read-only scripts.") }
             if j.tight && !j.wrote && (sp.flags & engine.OOM) != 0 { return failed(OOM_MSG) }
             if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
             j.o.b.truncate(0)
+            j.cx.in_script = true
             run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
+            j.cx.in_script = false
             let at: u64 = 0
             from_reply(j.o.b, mut at)
         }
@@ -373,7 +382,7 @@ const BAD_NAME: str = "names can only contain letters, numbers, or underscores(_
 fn register(mut j: Job, args: [lua.Value]) fails { lua.Error } {
     let name = std.text.from_utf8_lossy(arg_text(args, 0, "register_function")?)
     if !plain_name(name) { fail host_err("ERR Library $BAD_NAME") }
-    for f in j.regs { if f.name == name { fail host_err("ERR Function already exists in the library") } }
+    for f in j.regs { if engine.lower(f.name) == engine.lower(name) { fail host_err("ERR Function already exists in the library") } }
     let flags: u64 = 0
     if args[2] is .Table(t) {
         for e in t {
@@ -423,6 +432,21 @@ fn script_flags(d: [u8]) -> u64 fails { engine.Bad } {
     flags
 }
 
+/// Whether running this script or function may change data. One that will not even start does not.
+pub fn script_writes(srv: Server, sp: engine.Spec, a: engine.Args) -> bool {
+    let flags: Option<u64> = .None
+    match sp.id {
+        .Eval => flags = (try script_flags(a.get(1))).ok()
+        .Evalsha => std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(engine.lower(a.get(1)))) is .Ok(t) { flags = .Some(t.flags) } }
+        .Fcall => {
+            let name = engine.lower(a.get(1))
+            std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { for f in l.funcs { if engine.lower(f.name) == name { flags = .Some(f.flags) } } } }
+        }
+        _ => {}
+    }
+    if flags is .Some(f) { (f & F_NO_WRITES) == 0 } else { false }
+}
+
 /// Syntax errors speak of `[string]`; people know their script by another name.
 fn compile_as(d: [u8], name: str) -> lua.Chunk fails { lua.Error } {
     try { lua.compile(d, script_limits())? } catch {
@@ -450,7 +474,7 @@ fn keep_text(srv: Server, sha: str, d: [u8]) -> u64 fails { engine.Bad } {
     flags
 }
 
-pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let by_sha = sp.id == .Evalsha || sp.id == .EvalshaRo
     let nk = key_count(a, "ERR value is not an integer or out of range")?
     let sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) }
@@ -497,7 +521,7 @@ fn key_count(a: engine.Args, wrong: str) -> u64 fails { engine.Bad } {
 /// How to start a script: the global to call, its name in errors, and its rules.
 struct Launch { call: str, who: str, fname: str, nk: u64, flags: u64, ro: bool }
 
-fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let plain = (l.flags & F_PLAIN) != 0
     if !plain && (l.flags & F_NO_WRITES) == 0 && l.ro { fail engine.Bad { msg: "ERR Can not execute a script with write flag using *_ro command." } }
     let inside = w.held.len() > 0
@@ -521,7 +545,7 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
 }
 
 /// Runs a script whose shards are held and writes its reply.
-fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out, tight: bool) needs { std.sys.Clock } {
+fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out, tight: bool) needs { std.sys.Clock, Relief } {
     let db = cn.db
     let keys = text_list(a, 3, 3 + l.nk)
     let argv = text_list(a, 3 + l.nk, a.n())
@@ -529,8 +553,8 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     let function = l.fname.len() > 0
     let job = std.sync.Mutex.new(Job {
         w: std.mem.replace(mut w, engine.World.none(srv.db)), cx: std.mem.replace(mut cx, Cx.blank()), cn: std.mem.replace(mut cn, Conn.new(0, 0)),
-        o: engine.Out.new(false), json: std.mem.replace(mut m.json, JsonCfg.new()), ro: l.ro || (l.flags & F_NO_WRITES) != 0, tight, wrote: false, loading: false, slow: false,
-        regs: [], began, who: l.who.clone(), said: ""
+        o: engine.Out.new(false), json: std.mem.replace(mut m.json, JsonCfg.new()), ro: l.ro || (l.flags & F_NO_WRITES) != 0, tight, wrote: false, loading: false, slow: false, eased: 0,
+        regs: [], began, who: l.who.clone(), said: "", function, bare: false
     })
     std.sync.Mutex.with(srv.run) { mut r =>
         r.name = if function { l.fname.clone() } else { "f_${l.who}" }
@@ -565,7 +589,7 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
         .Err(lua.Error { kind, message }) => {
             let line = m.vm.error_line()
             let src = if function { "user_function" } else { "user_script" }
-            let msg = if kind == .Host { move message } else if j.said.len() > 0 { "ERR $src:$line: ${j.said}" } else if kind == .Limit { "ERR $src:$line: $message" } else { "ERR $message" }
+            let msg = if kind == .Host { move message } else if j.bare { "ERR ${j.said}" } else if j.said.len() > 0 { "ERR $src:$line: ${j.said}" } else if kind == .Limit { "ERR $src:$line: $message" } else { "ERR $message" }
             o.err(one_line("$msg script: ${if function { l.fname.clone() } else { l.who.clone() }}, on @$src:$line."))
         }
     }
@@ -574,11 +598,13 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
 
 /// While somebody else's script holds the shards: waits for it to end. False once it takes too long.
 @cold
-pub fn wait_turn(srv: Server, sp: engine.Spec, a: engine.Args) -> bool needs { std.sys.Clock } {
+pub fn wait_turn(srv: Server, cn: Conn, sp: engine.Spec, a: engine.Args) -> bool needs { std.sys.Clock } {
     match sp.id {
         .Script => if a.is(1, b"kill") { return true }
         .Function => if a.is(1, b"kill") || a.is(1, b"stats") { return true }
-        .Shutdown | .Auth | .Hello | .Quit | .Reset | .Multi | .Discard | .Watch | .Unwatch => return true
+        .Shutdown | .Auth | .Hello | .Quit | .Multi => return true
+        // These may have to touch the data, which the script holds.
+        .Reset | .Discard | .Unwatch => if cn.eyes.len() == 0 && !cn.track { return true }
         _ => {}
     }
     let nap: u64 = 20_000
@@ -653,19 +679,23 @@ fn lib_name(d: [u8]) -> str fails { engine.Bad } {
 }
 
 /// Runs a library's code so that it registers its functions with the machine.
-fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs { std.sys.Clock } fails { engine.Bad } {
+fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let chunk = try { compile_as(code, "user_function")? } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling function: $message" } }
     let blank = Cx.blank()
     blank.clock = cx.clock
     let job = std.sync.Mutex.new(Job {
-        w: engine.World.none(srv.db), cx: move blank, cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: true, tight: false, wrote: false, loading: true, slow: false,
-        regs: [], began: cx.clock.us(), who: "", said: ""
+        w: engine.World.none(srv.db), cx: move blank, cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: true, tight: false, wrote: false, loading: true, slow: false, eased: 0,
+        regs: [], began: cx.clock.us(), who: "", said: "", function: true, bare: false
     })
     let res: Result<(), lua.Error> = provide { Bridge(srv, job) } {
         try {
             m.vm.alias("redis", "__load_api")?
             m.vm.alias("server", "__load_api")?
+            m.vm.alias("__math", "math")?
+            m.vm.set_global("math", .Nil)?
             let _ = m.vm.run_with_host(chunk)?
+            m.vm.alias("math", "__math")?
+            m.vm.set_global("__math", .Nil)?
             m.vm.alias("redis", "__run_api")?
             m.vm.alias("server", "__run_api")?
         }
@@ -680,7 +710,7 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
 }
 
 /// This thread's machine for functions, brought up to date with the libraries.
-fn function_machine(srv: Server, mut cx: Cx) -> Machine needs { std.sys.Clock } fails { engine.Bad } {
+fn function_machine(srv: Server, mut cx: Cx) -> Machine needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let ver = std.sync.Atomic.load(srv.libs_ver, .Acquire)
     let kept = std.mem.replace(mut cx.functions, .None)
     if kept is .Some(x) { if x.ver == ver { return x } }
@@ -692,14 +722,15 @@ fn function_machine(srv: Server, mut cx: Cx) -> Machine needs { std.sys.Clock } 
     m
 }
 
-pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let name = std.text.from_utf8_lossy(a.get(1))
+    let real = ""
     let flags: Option<u64> = .None
-    std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { for f in l.funcs { if f.name == name { flags = .Some(f.flags) } } } }
+    std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { for f in l.funcs { if f.name == name || engine.lower(f.name) == engine.lower(name) { flags = .Some(f.flags); real = f.name.clone() } } } }
     let .Some(fl) = flags else { fail engine.Bad { msg: "ERR Function not found" } }
     let nk = key_count(a, "ERR Bad number of keys provided")?
     let m = function_machine(srv, mut cx)?
-    let c = Launch { call: "__fcall", who: "", fname: name, nk, flags: fl, ro: sp.id == .FcallRo }
+    let c = Launch { call: "__fcall", who: "", fname: real, nk, flags: fl, ro: sp.id == .FcallRo }
     let bad: Option<str> = .None
     match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
     cx.functions = .Some(move m)
@@ -707,7 +738,7 @@ pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engi
 }
 
 /// Checks `code` and puts it among `libs`.
-fn add_lib(srv: Server, cx: Cx, mut libs: Vec<Lib>, code: [u8], replace: bool) -> str needs { std.sys.Clock } fails { engine.Bad } {
+fn add_lib(srv: Server, cx: Cx, mut libs: Vec<Lib>, code: [u8], replace: bool) -> str needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let name = lib_name(code)?
     let old: Option<u64> = .None
     for i in 0..libs.len() { if libs[i].name == name { old = .Some(i) } }
@@ -717,7 +748,7 @@ fn add_lib(srv: Server, cx: Cx, mut libs: Vec<Lib>, code: [u8], replace: bool) -
     if funcs.len() == 0 { fail engine.Bad { msg: "ERR No functions registered" } }
     for i in 0..libs.len() {
         if old is .Some(j) { if j == i { continue } }
-        for f in libs[i].funcs { for g in funcs { if f.name == g.name { fail engine.Bad { msg: "ERR Function ${f.name} already exists" } } } }
+        for f in libs[i].funcs { for g in funcs { if engine.lower(f.name) == engine.lower(g.name) { fail engine.Bad { msg: "ERR Function ${f.name} already exists" } } } }
     }
     let l = Lib { name: name.clone(), code: engine.own(code), funcs: move funcs }
     if old is .Some(j) { libs[j] = move l } else { libs.push(move l) }
@@ -733,8 +764,9 @@ fn set_libs(srv: Server, move libs: Vec<Lib>) {
 
 const LIB_TAG: u8 = 245
 
-pub fn cmd_function(srv: Server, mut cx: Cx, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+pub fn cmd_function(srv: Server, mut cx: Cx, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     if a.is(1, b"load") && a.n() > 2 {
+        if over(srv, cx) && !make_room(srv, mut cx) { fail engine.Bad { msg: OOM_MSG } }
         let replace = false
         for i in 2..a.n() - 1 { if a.is(i, b"replace") { replace = true } else { fail engine.Bad { msg: "ERR Unknown option given: ${std.text.from_utf8_lossy(a.get(i))}" } } }
         if a.n() == 3 && a.is(2, b"replace") { fail engine.Bad { msg: "ERR Function code is missing" } }
@@ -827,6 +859,7 @@ pub fn cmd_function(srv: Server, mut cx: Cx, a: engine.Args, mut o: engine.Out) 
     } else if a.is(1, b"restore") && (a.n() == 3 || a.n() == 4) {
         let how: u8 = 0
         if a.n() == 4 { how = if a.is(3, b"append") { 0 } else if a.is(3, b"replace") { 1 } else if a.is(3, b"flush") { 2 } else { fail engine.Bad { msg: "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE." } } }
+        if over(srv, cx) && !make_room(srv, mut cx) { fail engine.Bad { msg: OOM_MSG } }
         let d = a.get(2)
         if d.len() < 8 || std.bytes.load_u64_le(d, d.len() - 8) != std.hash.xxh64(d[0..d.len() - 8], 7) { fail engine.Bad { msg: "ERR DUMP payload version or checksum are wrong" } }
         let libs: Vec<Lib> = if how == 2 { [] } else { libs_now(srv) }
@@ -846,5 +879,5 @@ pub fn cmd_function(srv: Server, mut cx: Cx, a: engine.Args, mut o: engine.Out) 
             "LIST [LIBRARYNAME PATTERN] [WITHCODE]", "    Return general information on all the libraries.", "STATS", "    Return information about the current function running.",
             "KILL", "    Kill the current running function.", "FLUSH [ASYNC|SYNC]", "    Delete all the libraries.", "DUMP", "    Return a serialized payload representing the current libraries.",
             "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]", "    Restore the libraries represented by the given payload."])
-    } else { fail bad_sub(a) }
+    } else { fail engine.Bad { msg: "ERR unknown subcommand or wrong number of arguments for '${std.text.from_utf8_lossy(a.get(1))}'. Try FUNCTION HELP." } }
 }

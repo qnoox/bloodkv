@@ -2,6 +2,9 @@
 ///
 /// Each one serves its share of the connections from start to end: read, run, reply. On Linux it
 /// does so through io_uring, elsewhere (or where a sandbox forbids that) by polling.
+///
+/// Scripts are the one kind of command that may take long. They run with nothing of the reactor
+/// locked, so that a slow one can stop every now and then and look after the other connections.
 namespace server
 
 /// What every reactor has, whichever way it waits.
@@ -12,9 +15,15 @@ pub struct Desk {
     dirty: Vec<u64>  // connections to look at before sleeping
     turn: u64        // who gets the next new connection
     late: Vec<u64>   // connections whose replies wait for the disk
+    parked: Vec<u64> // connections with a script to run
+    after: Vec<u64>  // put off until the script that runs now is through
 }
 
-fn Desk.new(srv: Server, id: u64) -> Desk needs { std.sys.Clock } { Desk { cx: Cx.new(srv, id), conns: [], free: [], dirty: [], turn: 0, late: [] } }
+fn Desk.new(srv: Server, id: u64) -> Desk needs { std.sys.Clock } { Desk { cx: Cx.new(srv, id), conns: [], free: [], dirty: [], turn: 0, late: [], parked: [], after: [] } }
+
+/// Lets a thread look after its other clients while one of them keeps it busy.
+pub service Relief default Relief.None { fn ease(); }
+pub layer Relief.None: Relief { fn ease() {} }
 
 /// Sets up a connection for a socket and answers its slot.
 fn Desk.admit(mut d: Desk, srv: Server, raw: i32) -> u64 needs { std.sys.Clock, std.os.Libc } {
@@ -22,6 +31,102 @@ fn Desk.admit(mut d: Desk, srv: Server, raw: i32) -> u64 needs { std.sys.Clock, 
     if slot == d.conns.len() { d.conns.push(Conn.new(slot, 0)) } else { let g = d.conns[slot].gen; d.conns[slot] = Conn.new(slot, g.wrapping_add(1)) }
     d.conns[slot].start(srv, mut d.cx, raw)
     slot
+}
+
+/// Runs what a connection has sent.
+@inline
+fn Desk.feed(mut d: Desk, srv: Server, i: u64) needs { std.sys.Clock, Relief } {
+    feed(srv, mut d.cx, mut d.conns[i])
+    if d.conns[i].parked { d.parked.push(i) }
+    d.weigh(srv, i)
+}
+
+/// Cuts off a client that is owed too much, or that never said who it is and asks for a lot.
+@inline
+fn Desk.weigh(mut d: Desk, srv: Server, i: u64) {
+    let owed = d.conns[i].o.b.len() + d.conns[i].flying
+    if owed > 1024 || d.conns[i].fat != 0 || d.conns[i].o.over { d.weigh_heavy(srv, i, owed) }
+    if owed + d.conns[i].rx.len() + d.conns[i].qd.len() > 16_384 || d.conns[i].share != 0 { d.report(srv, i) }
+}
+
+/// Counts what this connection takes in buffers towards the memory of all clients.
+@cold
+fn Desk.report(mut d: Desk, srv: Server, i: u64) {
+    let owed = d.conns[i].o.b.len() + d.conns[i].flying - d.conns[i].sent
+    let sum = owed + d.conns[i].rx.len() + d.conns[i].qd.len()
+    if sum <= 16_384 { sum = 0 }
+    let was = d.conns[i].share
+    if sum == was { return }
+    d.conns[i].share = sum
+    let all = std.sync.Atomic.fetch_add(srv.owed, sum.to_i64() - was.to_i64(), .Relaxed) + sum.to_i64() - was.to_i64()
+    d.conns[i].show_owed(srv, d.cx.id, owed)
+    let max = d.cx.conf.clients_max
+    if max > 0 && sum > was && all > max.to_i64() { crowd_out(srv, d.cx.c.now, all, max.to_i64()) }
+}
+
+@cold
+fn Desk.weigh_heavy(mut d: Desk, srv: Server, i: u64, owed: u64) {
+    let hears = d.conns[i].subs.len() + d.conns[i].psubs.len() + d.conns[i].ssubs.len() > 0
+    let l = if hears { d.cx.conf.owed_pubsub } else { d.cx.conf.owed_normal }
+    let cut = !d.conns[i].authed || d.conns[i].o.over || (l.hard > 0 && owed > l.hard)
+    if l.soft > 0 && owed > l.soft {
+        if d.conns[i].fat == 0 { d.conns[i].fat = d.cx.c.now } else if d.cx.c.now - d.conns[i].fat > l.secs * 1000 { cut = true }
+    } else { d.conns[i].fat = 0 }
+    if cut && !d.conns[i].broken {
+        d.conns[i].o = engine.Out.new(d.conns[i].o.v3)
+        d.conns[i].rx = std.bytes.Bytes.new()
+        d.conns[i].quit = true
+        d.conns[i].broken = true
+        bump(srv.meters.view_linear()[d.cx.id], M_OFULL, 1)
+        d.dirty.push(i)
+        return
+    }
+}
+
+/// Lends out the next connection that waits to run a script, with everything needed to run it.
+struct Loan { slot: u64, cx: Cx, cn: Conn }
+
+fn Desk.lend(mut d: Desk) -> Option<Loan> {
+    loop {
+        let .Some(i) = d.parked.try_pop() else { return .None }
+        if !d.conns[i].parked || !d.conns[i].open || d.conns[i].quit { d.conns[i].parked = false; continue }
+        let s = Conn.new(i, d.conns[i].gen)
+        s.fd = d.conns[i].fd
+        s.to = d.conns[i].to
+        s.id = d.conns[i].id
+        s.open = true
+        s.away = true
+        s.reading = d.conns[i].reading
+        s.sending = d.conns[i].sending
+        s.flying = d.conns[i].flying
+        s.sent = d.conns[i].sent
+        let blank = Cx.blank()
+        blank.id = d.cx.id
+        let l = Loan { slot: i, cn: std.mem.replace(mut d.conns[i], move s), cx: std.mem.replace(mut d.cx, move blank) }
+        l.cn.parked = false
+        return .Some(move l)
+    }
+}
+
+/// Takes a connection back, with whatever arrived for it meanwhile.
+fn Desk.settle(mut d: Desk, srv: Server, move l: Loan) needs { std.sys.Clock, Relief } {
+    let Loan { slot: i, cx, cn } = move l
+    d.cx = move cx
+    let s = std.mem.replace(mut d.conns[i], move cn)
+    d.conns[i].reading = s.reading
+    d.conns[i].sending = s.sending
+    d.conns[i].flying = s.flying
+    d.conns[i].sent = s.sent
+    d.conns[i].now.got += s.now.got
+    d.conns[i].now.put += s.now.put
+    if s.broken { d.conns[i].broken = true }
+    if s.quit { d.conns[i].quit = true }
+    d.conns[i].rx.push_bytes(s.rx.view_of())
+    d.conns[i].o.b.push_bytes(s.o.b.view_of())
+    if d.conns[i].rx.len() > 0 { d.feed(srv, i) }
+    d.weigh(srv, i)
+    d.dirty.push(i)
+    for j in std.mem.take(mut d.after) { d.dirty.push(j) }
 }
 
 /// Counts a new connection in, or turns it away. Answers whether it may stay.
@@ -41,7 +146,7 @@ fn greet(srv: Server, cx: Cx, raw: i32) -> bool needs { std.sys.Net } {
 fn shut_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
 /// Handles one letter for a connection of this reactor. New sockets come back through `fresh`.
-fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs { std.sys.Clock } {
+fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs { std.sys.Clock, Relief } {
     if m.kind == .Adopt { fresh.push(m.to.to_i64().to_i32()); return }
     if m.kind == .Safe { for i in std.mem.take(mut d.late) { d.dirty.push(i) }; return }
     if m.kind == .Nudge {
@@ -49,8 +154,9 @@ fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs 
         d.cx.refresh(srv)
         let limit = d.cx.conf.timeout * 1000
         for i in 0..d.conns.len() {
-            if !d.conns[i].open { continue }
-            if d.conns[i].rx.len() > 0 && !d.conns[i].blocked { feed(srv, mut d.cx, mut d.conns[i]) }
+            if !d.conns[i].open || d.conns[i].away { continue }
+            if d.conns[i].rx.len() > 0 && !d.conns[i].blocked { d.feed(srv, i) }
+            if d.conns[i].fat != 0 { d.weigh(srv, i) }
             let idle = d.cx.c.now - d.conns[i].now.last
             if limit > 0 && idle > limit && !d.conns[i].blocked && d.conns[i].subs.len() + d.conns[i].psubs.len() + d.conns[i].ssubs.len() == 0 && !d.conns[i].now.monitor { d.conns[i].quit = true }
             d.dirty.push(i)
@@ -62,20 +168,44 @@ fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs 
     match m.kind {
         .Bytes => {
             d.conns[slot].o.b.push_bytes(m.data)
-            let limit = d.cx.conf.pubsub_hard
-            if limit > 0 && d.conns[slot].o.b.len() > limit { d.conns[slot].o.b.clear(); d.conns[slot].quit = true }
+            d.weigh(srv, slot)
         }
         .Done => {
             d.conns[slot].blocked = false
+            d.conns[slot].now.ran += 1
             d.conns[slot].o.b.push_bytes(m.data)
             d.cx.tick()
-            feed(srv, mut d.cx, mut d.conns[slot])
+            d.feed(srv, slot)
             d.conns[slot].publish_info(srv, d.cx)
         }
-        .Kill => d.conns[slot].quit = true
+        .Kill => {
+            // Not even what it is still owed: it may never pick that up.
+            d.conns[slot].quit = true
+            d.conns[slot].broken = true
+            d.conns[slot].o = engine.Out.new(d.conns[slot].o.v3)
+            d.conns[slot].rx = std.bytes.Bytes.new()
+        }
         _ => {}
     }
     d.dirty.push(slot)
+}
+
+/// What to do about a connection now: nothing, send what it is owed, or see it off.
+@derive(Copy, Eq) enum Next { Rest, Send, Part }
+
+fn Desk.next(mut d: Desk, srv: Server, i: u64, easing: bool) -> Next {
+    if d.conns[i].fd < 0 { return .Rest }
+    // Taking leave touches the data, which the script that runs now holds.
+    if d.conns[i].away || (easing && (d.conns[i].broken || d.conns[i].quit)) { d.after.push(i); return .Rest }
+    if d.conns[i].broken || d.conns[i].dead { return .Part }
+    if d.conns[i].sending { return .Rest }
+    if d.conns[i].o.b.len() > 0 {
+        if may_send(srv, d.conns[i]) { return .Send }
+        d.late.push(i)
+        ring(srv)
+        return .Rest
+    }
+    if d.conns[i].quit { .Part } else { .Rest }
 }
 
 /// Empties this reactor's box. When there is nothing and `sleep` is set, notes that it will sleep,
@@ -115,6 +245,16 @@ fn with_fd(raw: i32, f: (std.sys.NativeSocketFd) -> ()) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
+linear struct RingFloor { d: Desk, u: std.sys.Uring }
+
+priv layer OnRing(srv: view Server, floor: view std.sync.Mutex<RingFloor>): Relief needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    fn ease() { ease_ring(srv, floor) }
+}
+
+fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    std.sync.Mutex.with(floor) { mut f => provide { Relief.None } { let _ = ring_round(srv, mut f, true) } }
+}
+
 /// Serves clients through a ring until the server stops. False when there is no ring to be had.
 pub fn run_ring(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let first = std.os.from_raw(srv.raw[0])
@@ -123,64 +263,106 @@ pub fn run_ring(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Clock
     let .Some(u) = std.sys.Uring.open(nl) else { std.sys.UringWake.close(move w); let _ = std.os.into_raw(move first); return false }
     let _ = std.os.into_raw(move first)
     std.sync.Atomic.store(srv.ringed, 1, .Relaxed)
-    let d = Desk.new(srv, id)
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: [move w], poll: [] }) }
     ring_bell(srv, id, mut u)
     if id == 0 { for i in 0..srv.raw.len() { with_fd(srv.raw[i]) { n => let _ = u.push_accept(n, (i << 3) | T_ACCEPT) } } }
-    let fresh: Vec<i32> = []
-    let stopping = false
-    loop {
-        ring_flush(srv, mut d, mut u)
-        let mail = collect(srv, id, d.dirty.len() == 0)
-        if mail.len() > 0 {
-            d.cx.tick()
-            for m in mail { d.open_mail(srv, m, mut fresh) }
-            ring_admit(srv, mut d, mut u, mut fresh)
-            ring_flush(srv, mut d, mut u)
-        }
-        if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 { break }
-        let r = u.submit_and_wait(if mail.len() > 0 || d.dirty.len() > 0 { 0 } else { 1 })
-        if r < 0 && std.tasks.scope_cancelled() { break }
-        d.cx.tick()
-        loop {
-            let e = u.pop_cqe()
-            if !e.ok { break }
-            let at = e.user_data >> 3
-            match e.user_data & 7 {
-                T_RECV => ring_recv(srv, mut d, mut u, at, e.res, e.flags)
-                T_SEND => {
-                    let b = u.take_send_buf()
-                    d.conns[at].sending = false
-                    if e.res <= 0 { b.clear(); d.conns[at].broken = true }
-                    else {
-                        bump(srv.meters.view_linear()[id], M_OUT, e.res.to_u64())
-                        d.conns[at].now.put += e.res.to_u64()
-                        // Keep the emptied buffer for the next reply unless it grew large.
-                        b.clear()
-                        if d.conns[at].o.b.len() == 0 && b.cap() <= 1_048_576 { d.conns[at].o.b = move b }
-                    }
-                    d.dirty.push(at)
-                }
-                T_ACCEPT => {
-                    if e.res >= 0 { if greet(srv, d.cx, e.res) { hand_on(srv, mut d, e.res, mut fresh) } }
-                    if !stopping { with_fd(srv.raw[at]) { n => let _ = u.push_accept(n, (at << 3) | T_ACCEPT) } }
-                }
-                T_WAKE => ring_bell(srv, id, mut u)
-                _ => {}
-            }
-        }
-        ring_admit(srv, mut d, mut u, mut fresh)
-    }
+    let floor = std.sync.Mutex.new(RingFloor { d: Desk.new(srv, id), u: move u })
+    provide { OnRing(srv, floor) } { ring_loop(srv, floor) }
+    let RingFloor { d, u } = std.sync.Mutex.into_inner(move floor)
     ring_end(srv, mut d, mut u)
     u.close()
+    silence(srv, id)
+    true
+}
+
+fn ring_loop(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
+    loop {
+        let go = true
+        let loan: Vec<Loan> = []
+        std.sync.Mutex.with(floor) { mut f =>
+            go = ring_round(srv, mut f, false)
+            if go && f.d.parked.len() > 0 { if f.d.lend() is .Some(l) { loan.push(move l) } }
+        }
+        if !go { return }
+        while loan.try_pop() is .Some(l) {
+            run_loan(srv, mut l)
+            loan.push(move l)
+            std.sync.Mutex.with(floor) { mut f =>
+                if loan.try_pop() is .Some(x) { f.d.settle(srv, move x) }
+                if f.d.lend() is .Some(n) { loan.push(move n) }
+            }
+        }
+    }
+}
+
+/// Runs scripts for a connection until it has nothing whole left to run.
+fn run_loan(srv: Server, mut l: Loan) needs { std.sys.Clock, Relief } {
+    l.cx.at_large = true
+    feed(srv, mut l.cx, mut l.cn)
+    l.cx.at_large = false
+}
+
+/// Takes down this reactor's bell.
+fn silence(srv: Server, id: u64) {
     let bells: Vec<Bell> = Vec.new_linear()
+    let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => std.mem.swap(mut b.bell, mut bells) }
     bells.drain_with { move b =>
         let Bell { ring, poll } = move b
         ring.drain_with { move x => std.sys.UringWake.close(move x) }
         poll.drain_with { move x => std.sys.Waker.release(move x) }
     }
+}
+
+/// Once around: send what is ready, read the letters, wait for the kernel, do what came in. False
+/// when it is time to stop. `easing` is set when a script further up the stack holds the data.
+fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
+    if easing && f.d.cx.ver == std.u64.MAX { let id = f.d.cx.id; f.d.cx = Cx.new(srv, id) }
+    let fresh: Vec<i32> = []
+    ring_flush(srv, mut f.d, mut f.u, easing)
+    let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
+    if mail.len() > 0 {
+        f.d.cx.tick()
+        for m in mail { f.d.open_mail(srv, m, mut fresh) }
+        ring_admit(srv, mut f.d, mut f.u, mut fresh)
+        ring_flush(srv, mut f.d, mut f.u, easing)
+    }
+    if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 { return false }
+    let r = f.u.submit_and_wait(if easing || mail.len() > 0 || f.d.dirty.len() > 0 || f.d.parked.len() > 0 { 0 } else { 1 })
+    if r < 0 && std.tasks.scope_cancelled() { return false }
+    f.d.cx.tick()
+    let id = f.d.cx.id
+    loop {
+        let e = f.u.pop_cqe()
+        if !e.ok { break }
+        let at = e.user_data >> 3
+        match e.user_data & 7 {
+            T_RECV => ring_recv(srv, mut f.d, mut f.u, at, e.res, e.flags)
+            T_SEND => {
+                let b = f.u.take_send_buf()
+                f.d.conns[at].sending = false
+                f.d.conns[at].flying = 0
+                if e.res <= 0 { b.clear(); f.d.conns[at].broken = true }
+                else {
+                    bump(srv.meters.view_linear()[id], M_OUT, e.res.to_u64())
+                    f.d.conns[at].now.put += e.res.to_u64()
+                    // Keep the emptied buffer for the next reply unless it grew large.
+                    b.clear()
+                    if f.d.conns[at].o.b.len() == 0 && b.cap() <= 1_048_576 { f.d.conns[at].o.b = move b }
+                    if f.d.conns[at].share > 0 { f.d.report(srv, at) }
+                }
+                f.d.dirty.push(at)
+            }
+            T_ACCEPT => {
+                if e.res >= 0 { if greet(srv, f.d.cx, e.res) { hand_on(srv, mut f.d, e.res, mut fresh) } }
+                if std.sync.Atomic.load(srv.stop, .Relaxed) == 0 { with_fd(srv.raw[at]) { n => let _ = f.u.push_accept(n, (at << 3) | T_ACCEPT) } }
+            }
+            T_WAKE => ring_bell(srv, id, mut f.u)
+            _ => {}
+        }
+    }
+    ring_admit(srv, mut f.d, mut f.u, mut fresh)
     true
 }
 
@@ -213,56 +395,59 @@ fn ring_arm(mut u: std.sys.Uring, mut cn: Conn) needs { std.sys.Net } {
 }
 
 @inline
-fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { std.sys.Net, std.sys.Clock } {
+fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { std.sys.Net, std.sys.Clock, Relief } {
     if res > 0 {
         let bid = (flags >> 16).to_u16()
         if !d.conns[at].quit { u.copy_buf_into(bid, res.to_u32(), mut d.conns[at].rx) }
         u.recycle_buf(bid)
         bump(srv.meters.view_linear()[d.cx.id], M_IN, res.to_u64())
         d.conns[at].now.got += res.to_u64()
-        feed(srv, mut d.cx, mut d.conns[at])
+        if !d.conns[at].away { d.feed(srv, at) }
         if (flags & std.sys.URING_CQE_F_MORE) == 0 { ring_arm(mut u, mut d.conns[at]) }
     } else if res == -105 {
         // The kernel ran out of buffers; they are back by now.
         ring_arm(mut u, mut d.conns[at])
     } else {
+        // The end of what it had to say: it still gets the replies it is owed.
         d.conns[at].reading = false
-        d.conns[at].broken = true
+        if res == 0 { d.conns[at].quit = true } else { d.conns[at].broken = true }
     }
     d.dirty.push(at)
 }
 
 /// Sends what is ready, and lets go of connections that are done.
-fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net, std.sys.Clock } {
+fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) needs { std.sys.Net, std.sys.Clock } {
     if d.dirty.len() == 0 { return }
     let list = std.mem.take(mut d.dirty)
     for i in list {
-        if d.conns[i].fd < 0 { continue }
-        if !d.conns[i].sending && !d.conns[i].broken && d.conns[i].o.b.len() > 0 {
-            if !may_send(srv, d.conns[i]) { d.late.push(i); ring(srv); continue }
-            let t = std.mem.take(mut d.conns[i].o.b)
-            let ud = (i << 3) | T_SEND
-            let sent = false
-            let back: Vec<std.bytes.Bytes> = [move t]
-            with_fd(d.conns[i].fd) { n =>
-                let b = back.pop() ?? std.bytes.Bytes.new()
-                match u.push_send(n, move b, 0, ud) {
-                    .Queued => sent = true
-                    .Empty { .. } => {}
-                    .Full { buf } => back.push(move buf)
+        match d.next(srv, i, easing) {
+            .Rest => {}
+            .Part => ring_part(srv, mut d, mut u, i)
+            .Send => {
+                let t = std.mem.take(mut d.conns[i].o.b)
+                let size = t.len()
+                let ud = (i << 3) | T_SEND
+                let sent = false
+                let back: Vec<std.bytes.Bytes> = [move t]
+                with_fd(d.conns[i].fd) { n =>
+                    let b = back.pop() ?? std.bytes.Bytes.new()
+                    match u.push_send(n, move b, 0, ud) {
+                        .Queued => sent = true
+                        .Empty { .. } => {}
+                        .Full { buf } => back.push(move buf)
+                    }
                 }
+                if back.try_pop() is .Some(b) { d.conns[i].o.b = move b; d.dirty.push(i) }
+                d.conns[i].sending = sent
+                if sent { d.conns[i].flying = size }
             }
-            if back.try_pop() is .Some(b) { d.conns[i].o.b = move b; d.dirty.push(i) }
-            d.conns[i].sending = sent
         }
-        ring_part(srv, mut d, mut u, i)
     }
 }
 
 /// Takes a connection that has ended through its last steps. The socket can only be closed once the
 /// kernel neither reads from nor writes to it any more.
 fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { std.sys.Net, std.sys.Clock } {
-    if !d.conns[i].broken && !(d.conns[i].quit && !d.conns[i].sending && d.conns[i].o.b.len() == 0) { return }
     if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
     if (d.conns[i].reading || d.conns[i].sending) && !d.conns[i].dead {
         d.conns[i].dead = true
@@ -309,4 +494,168 @@ fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net,
         if timed && tries > 8 { break }
     }
     for i in 0..d.conns.len() { if d.conns[i].fd >= 0 { shut_raw(d.conns[i].fd); d.conns[i].fd = -1 } }
+}
+
+// ---- polling ----
+
+struct PollFloor { d: Desk, p: std.sys.Poller }
+
+priv layer OnPoll(srv: view Server, floor: view std.sync.Mutex<PollFloor>): Relief needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    fn ease() { ease_poll(srv, floor) }
+}
+
+fn ease_poll(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    std.sync.Mutex.with(floor) { mut f => provide { Relief.None } { let _ = poll_round(srv, mut f, true) } }
+}
+
+/// Serves clients by asking the system which sockets are ready. False when even that fails.
+pub fn run_poll(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
+    let w = try { p.waker(std.sys.Token { raw: T_WAKE })? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Poll.close(mut p); return false } }
+    let boxes = srv.boxes.view_linear()
+    std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: Vec.new_linear(), poll: [move w] }) }
+    if id == 0 { for i in 0..srv.raw.len() { let _ = try std.sys.Poll.register(mut p, srv.raw[i], std.sys.Token { raw: (i << 3) | T_ACCEPT }, std.sys.Interest.of(.Readable)) } }
+    let floor = std.sync.Mutex.new(PollFloor { d: Desk.new(srv, id), p: move p })
+    provide { OnPoll(srv, floor) } { poll_loop(srv, floor) }
+    let PollFloor { d, p } = std.sync.Mutex.into_inner(move floor)
+    for i in 0..d.conns.len() {
+        if d.conns[i].fd < 0 { continue }
+        if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
+        shut_raw(d.conns[i].fd)
+        d.conns[i].fd = -1
+    }
+    silence(srv, id)
+    let _ = try std.sys.Poll.close(mut p)
+    true
+}
+
+fn poll_loop(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
+    loop {
+        let go = true
+        let loan: Vec<Loan> = []
+        std.sync.Mutex.with(floor) { mut f =>
+            go = poll_round(srv, mut f, false)
+            if go && f.d.parked.len() > 0 { if f.d.lend() is .Some(l) { loan.push(move l) } }
+        }
+        if !go { return }
+        while loan.try_pop() is .Some(l) {
+            run_loan(srv, mut l)
+            loan.push(move l)
+            std.sync.Mutex.with(floor) { mut f =>
+                if loan.try_pop() is .Some(x) { f.d.settle(srv, move x) }
+                if f.d.lend() is .Some(n) { loan.push(move n) }
+            }
+        }
+    }
+}
+
+fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
+    if easing && f.d.cx.ver == std.u64.MAX { let id = f.d.cx.id; f.d.cx = Cx.new(srv, id) }
+    let fresh: Vec<i32> = []
+    poll_flush(srv, mut f.d, mut f.p, easing)
+    let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
+    if mail.len() > 0 {
+        f.d.cx.tick()
+        for m in mail { f.d.open_mail(srv, m, mut fresh) }
+        poll_admit(srv, mut f.d, mut f.p, mut fresh)
+        poll_flush(srv, mut f.d, mut f.p, easing)
+    }
+    if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 { return false }
+    let got: Vec<std.sys.PollEvent> = []
+    let limit: Option<u64> = if easing || mail.len() > 0 || f.d.dirty.len() > 0 || f.d.parked.len() > 0 { .Some(0) } else { .None }
+    if (try std.sys.Poll.wait(mut f.p, mut got, limit)).is_err() { return std.sync.Atomic.load(srv.stop, .Acquire) < 2 && !std.tasks.scope_cancelled() }
+    f.d.cx.tick()
+    for e in got {
+        let at = e.token.raw >> 3
+        match e.token.raw & 7 {
+            T_ACCEPT => poll_accept(srv, mut f.d, at, mut fresh)
+            T_RECV => {
+                if at >= f.d.conns.len() || f.d.conns[at].fd < 0 { continue }
+                if e.readable || e.hangup || e.error { poll_recv(srv, mut f.d, at) }
+                f.d.dirty.push(at)
+            }
+            _ => {}
+        }
+    }
+    poll_admit(srv, mut f.d, mut f.p, mut fresh)
+    true
+}
+
+fn poll_accept(srv: Server, mut d: Desk, at: u64, mut fresh: Vec<i32>) needs { std.sys.Net } {
+    let l = std.os.from_raw(srv.raw[at])
+    for _ in 0..64 {
+        let fd: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
+        let .Some(raw) = fd else { break }
+        if greet(srv, d.cx, raw) { hand_on(srv, mut d, raw, mut fresh) }
+    }
+    let _ = std.os.into_raw(move l)
+}
+
+fn poll_admit(srv: Server, mut d: Desk, mut p: std.sys.Poller, mut fresh: Vec<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    for raw in std.mem.take(mut fresh) {
+        let slot = d.admit(srv, raw)
+        let ok = (try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: (slot << 3) | T_RECV }, std.sys.Interest.of(.Readable))).is_ok()
+        if !ok { d.conns[slot].broken = true; d.dirty.push(slot) }
+    }
+}
+
+fn poll_recv(srv: Server, mut d: Desk, at: u64) needs { std.sys.Net, std.sys.Clock, Relief } {
+    let fd = std.os.from_raw(d.conns[at].fd)
+    let n: u64 = 0
+    let state: u64 = 0
+    try { n = std.sys.Net.recv_upto(fd, mut d.conns[at].rx, 65_536)?; if n == 0 { state = 1 } } catch {
+        std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, .UnexpectedEof => state = 1, _ => state = 2 }
+    }
+    let _ = std.os.into_raw(move fd)
+    if state == 1 { d.conns[at].quit = true; d.conns[at].deaf = true } else if state == 2 { d.conns[at].broken = true }
+    if n > 0 {
+        bump(srv.meters.view_linear()[d.cx.id], M_IN, n)
+        d.conns[at].now.got += n
+        if !d.conns[at].away { d.feed(srv, at) }
+    }
+}
+
+fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if d.dirty.len() == 0 { return }
+    let list = std.mem.take(mut d.dirty)
+    for i in list {
+        let step = d.next(srv, i, easing)
+        if step == .Send {
+            let fd = std.os.from_raw(d.conns[i].fd)
+            let full = false
+            while d.conns[i].sent < d.conns[i].o.b.len() && !full {
+                let n: u64 = 0
+                try { n = std.sys.Net.send_from(fd, d.conns[i].o.b, d.conns[i].sent)? } catch {
+                    std.sys.IoError { kind, .. } => match kind { .WouldBlock => full = true, _ => { d.conns[i].broken = true; full = true } }
+                }
+                d.conns[i].sent += n
+                d.conns[i].now.put += n
+                bump(srv.meters.view_linear()[d.cx.id], M_OUT, n)
+                if n == 0 { full = true }
+            }
+            let _ = std.os.into_raw(move fd)
+            if d.conns[i].sent >= d.conns[i].o.b.len() {
+                d.conns[i].sent = 0
+                if d.conns[i].o.b.cap() > 1_048_576 { d.conns[i].o.b = std.bytes.Bytes.new() } else { d.conns[i].o.b.clear() }
+                full = false
+            } else if d.conns[i].sent > 1_048_576 { let n = d.conns[i].sent; d.conns[i].o.b.consume(n); d.conns[i].sent = 0 }
+            if d.conns[i].share > 0 { d.report(srv, i) }
+            // Hear about room to send only while there is something to send, and stop listening to one who hung up.
+            let want = if full && !d.conns[i].broken { 1 } else { 0 }
+            if want != d.conns[i].asked || d.conns[i].deaf {
+                d.conns[i].asked = want
+                let w = if d.conns[i].deaf { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
+                if want == 1 { w = w.with(.Writable) }
+                let _ = try std.sys.Poll.modify(mut p, d.conns[i].fd, std.sys.Token { raw: (i << 3) | T_RECV }, w)
+            }
+            if d.conns[i].broken || (d.conns[i].quit && d.conns[i].o.b.len() == 0) { step = d.next(srv, i, easing) }
+        }
+        if step == .Part {
+            if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
+            let _ = try std.sys.Poll.deregister(mut p, d.conns[i].fd)
+            shut_raw(d.conns[i].fd)
+            d.conns[i].fd = -1
+            d.free.push(i)
+        }
+    }
 }
