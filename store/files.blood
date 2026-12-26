@@ -1,0 +1,150 @@
+/// Files and frames.
+///
+/// `log-E` holds the frames of epoch E and later, up to where the next file begins. `snap-E` holds
+/// all data as it was just before epoch E. A frame is magic, checksum, length, epoch and time, then
+/// the body; it counts only as a whole.
+namespace store
+
+const LOG_MAGIC: u32 = 0x3146_4b42  // BKF1
+const SNAP_MAGIC: u32 = 0x3153_4b42 // BKS1
+const HEAD: u64 = 32
+
+/// The files are damaged in a way a power cut does not explain.
+pub struct Damaged { msg: str }
+
+pub struct File { epoch: u64, snap: bool, len: u64 }
+
+fn hex16(x: u64) -> str {
+    let d = b"0123456789abcdef"
+    let v: Vec<u8> = []
+    for i in 0..16 { v.push(d[(x >> (60 - i * 4)) & 15]) }
+    std.text.from_utf8_lossy(v)
+}
+
+pub fn File.name(f: File) -> str { if f.snap { "snap-${hex16(f.epoch)}" } else { "log-${hex16(f.epoch)}" } }
+
+fn path_of(dir: str, name: str) -> str { "$dir/$name" }
+
+fn read_name(name: str) -> Option<File> {
+    let d: [u8] = name
+    let snap = name.starts_with("snap-")
+    let from: u64 = if snap { 5 } else { 4 }
+    if (!snap && !name.starts_with("log-")) || d.len() != from + 16 { return .None }
+    let x: u64 = 0
+    for c in d[from..d.len()] {
+        let h = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+        x = (x << 4) | h.to_u64()
+    }
+    .Some(File { epoch: x, snap, len: 0 })
+}
+
+/// Logs and snapshots in `dir`, oldest first; at the same epoch the snapshot comes first.
+pub fn files_in(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<File> = []
+    for e in std.sys.Fs.list(dir)? {
+        if read_name(e.name) is .Some(f) { f.len = std.sys.Fs.stat(path_of(dir, e.name))?.len; v.push(move f) }
+    }
+    v.sort_by { a, b => if a.epoch != b.epoch { if a.epoch < b.epoch { .Less } else { .Greater } } else if a.snap == b.snap { .Equal } else if a.snap { .Less } else { .Greater } }
+    v
+}
+
+/// Starts a frame in `b`; `seal` finishes it.
+fn begin_frame(mut b: std.bytes.Bytes, magic: u32, epoch: u64, us: i64) -> u64 {
+    let at = b.len()
+    b.push_u32_le(magic)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(epoch)
+    b.push_u64_le(us.to_u64())
+    at
+}
+
+fn seal(mut b: std.bytes.Bytes, at: u64) {
+    b.put_u64_le(at + 8, b.len() - at - HEAD)
+    let x = std.hash.crc32c(b.view_of()[at + 8..b.len()])
+    b.put_u32_le(at + 4, x)
+}
+
+/// Reads the frames of one file in turn.
+pub linear struct Reader { fd: std.os.Fd, size: u64, magic: u32, buf: std.bytes.Bytes, base: u64, at: u64, body: u64, len: u64, epoch: u64, us: i64 }
+
+const BLOCK: u64 = 1_048_576
+
+pub fn Reader.open(dir: str, f: File) -> Reader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path_of(dir, f.name()), .Read)?
+    let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { kind, path } => { let _ = try std.sys.Fs.close(move fd); fail std.sys.IoError { kind, path } } }
+    Reader { fd: move fd, size, magic: if f.snap { SNAP_MAGIC } else { LOG_MAGIC }, buf: std.bytes.Bytes.new(), base: 0, at: 0, body: 0, len: 0, epoch: 0, us: 0 }
+}
+
+pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
+    let Reader { fd, .. } = move r
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Makes `n` bytes from `at` on available in the buffer.
+fn Reader.fill(mut r: Reader, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.at >= r.base && r.at + n <= r.base + r.buf.len() { return }
+    let keep = std.bytes.Bytes.new()
+    if r.at >= r.base && r.at < r.base + r.buf.len() { keep.push_bytes(r.buf.view_of()[r.at - r.base..r.buf.len()]) }
+    r.base = r.at
+    r.buf = move keep
+    let want = std.num.min(std.num.max(n, BLOCK), r.size - r.at)
+    while r.buf.len() < want {
+        let got = std.sys.Fs.read_at(r.fd, r.base + r.buf.len(), want - r.buf.len(), mut r.buf)?
+        if got == 0 { break }
+    }
+}
+
+@derive(Copy, Eq) pub enum Next { Frame, End, Broken }
+
+/// Moves to the next frame. `.Broken` leaves the place where it was.
+pub fn Reader.next(mut r: Reader) -> Next needs { std.sys.Fs } fails { std.sys.IoError } {
+    if r.at == r.size { return .End }
+    if r.at + HEAD > r.size { return .Broken }
+    r.fill(HEAD)?
+    let p = r.at - r.base
+    if p + HEAD > r.buf.len() { return .Broken }
+    if std.bytes.load_u32_le(r.buf, p) != r.magic { return .Broken }
+    let sum = std.bytes.load_u32_le(r.buf, p + 4)
+    let len = std.bytes.load_u64_le(r.buf, p + 8)
+    if len > r.size - r.at - HEAD { return .Broken }
+    r.fill(HEAD + len)?
+    p = r.at - r.base
+    if p + HEAD + len > r.buf.len() { return .Broken }
+    if std.hash.crc32c(r.buf.view_of()[p + 8..p + HEAD + len]) != sum { return .Broken }
+    r.epoch = std.bytes.load_u64_le(r.buf, p + 16)
+    r.us = std.bytes.load_u64_le(r.buf, p + 24).to_i64()
+    r.body = p + HEAD
+    r.len = len
+    r.at += HEAD + len
+    .Frame
+}
+
+/// The body of the frame `next` found.
+pub fn body_of(r: Reader) -> [u8] from { r } { r.buf.view_range(r.body, r.body + r.len) }
+
+/// The time and epoch of the last good frame after `r.at`, if any: tells a torn end from damage.
+fn Reader.later(mut r: Reader) -> Option<i64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hit: Option<i64> = .None
+    let at = r.at + 1
+    while at + HEAD <= r.size {
+        r.at = at
+        r.fill(std.num.min(BLOCK, r.size - at))?
+        let lo = at - r.base
+        let hi = r.buf.len()
+        let found = false
+        let i = lo
+        while i + HEAD <= hi {
+            if r.buf.view_of()[i] == 'B' && std.bytes.load_u32_le(r.buf, i) == r.magic { found = true; break }
+            i += 1
+        }
+        at = r.base + i
+        if !found { if hi < HEAD || at + HEAD > r.size { break }; continue }
+        r.at = at
+        match r.next()? {
+            .Frame => { hit = .Some(r.us); at = r.at }
+            _ => at += 1
+        }
+    }
+    hit
+}

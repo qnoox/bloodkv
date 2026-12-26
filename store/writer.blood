@@ -1,0 +1,270 @@
+/// Writing: the log all the time, a snapshot now and then.
+namespace store
+
+pub linear struct Store {
+    dir: str
+    lock: std.os.Fd
+    seg: Vec<std.os.Fd>    // the log file being written; none when nothing is logged
+    seg_len: u64
+    next: u64              // epoch of the next frame
+    written: u64           // every epoch up to here is in a file
+    synced: u64            // and up to here it is safe from a power cut
+    last_sync: i64
+    log_bytes: u64         // log since the last snapshot
+    snap_bytes: u64        // size of the last snapshot
+    total: u64             // log written in all
+    broken: str            // why writing fails, or empty
+    fresh: bool            // the running snapshot replaces files that could not be written
+    logging: bool
+    parts: Vec<std.bytes.Bytes>
+    frame: std.bytes.Bytes
+    // the snapshot under way
+    snap: Vec<std.os.Fd>
+    snap_epoch: u64
+    shard: u64
+    pos: engine.SnapAt
+    n: u64
+    snap_len: u64
+    out: std.bytes.Bytes
+    snaps: u64             // finished since the start
+    last_snap: i64         // when the last one finished
+}
+
+fn keep_or_close(move fd: std.os.Fd) needs { std.sys.Fs } { let _ = try std.sys.Fs.close(move fd) }
+
+/// Takes hold of `dir`, creating it if need be. Only one process at a time may have it.
+pub fn claim(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    std.sys.Fs.make_dir_all(dir)?
+    let fd = std.sys.Fs.open(path_of(dir, "lock"), .ReadWriteCreate)?
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        keep_or_close(move fd)
+        fail Damaged { msg: "another server uses $dir" }
+    }
+    fd
+}
+
+pub fn Store.new(dir: str, move lock: std.os.Fd, f: Found) -> Store {
+    Store {
+        dir: dir.clone(), lock: move lock, seg: Vec.new_linear(), seg_len: 0, next: f.next, written: f.next - 1, synced: f.next - 1, last_sync: 0,
+        log_bytes: f.log_bytes, snap_bytes: f.snap_bytes, total: 0, broken: "", fresh: false, logging: false, parts: [], frame: std.bytes.Bytes.new(),
+        snap: Vec.new_linear(), snap_epoch: 0, shard: 0, pos: engine.SnapAt { db: 0, at: 0, fresh: true }, n: 0, snap_len: 0, out: std.bytes.Bytes.new(), snaps: 0, last_snap: 0
+    }
+}
+
+pub fn Store.close(move st: Store) needs { std.sys.Fs } {
+    let Store { lock, seg, snap, .. } = move st
+    seg.drain_with { move fd => keep_or_close(move fd) }
+    snap.drain_with { move fd => keep_or_close(move fd) }
+    keep_or_close(move lock)
+}
+
+fn Store.write_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = st.seg.view_linear()
+    std.sys.Fs.write_all(v[0], st.frame)?
+    st.seg_len += st.frame.len()
+    st.log_bytes += st.frame.len()
+    st.total += st.frame.len()
+}
+
+fn Store.sync_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = st.seg.view_linear()
+    if v.len() > 0 { std.sys.Fs.sync(v[0], .Stable)? }
+    st.synced = st.written
+}
+
+/// Begins a new log file at the current epoch.
+fn Store.new_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut old, mut st.seg)
+    old.drain_with { move fd => keep_or_close(move fd) }
+    let f = File { epoch: st.next, snap: false, len: 0 }
+    st.seg_len = 0
+    st.seg.push_linear(std.sys.Fs.open(path_of(st.dir, f.name()), .Truncate)?)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
+}
+
+/// After a failed write: takes half a frame off the end, so that the file reads as whole again.
+fn Store.trim_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = st.seg.view_linear()
+    if v.len() == 0 { return }
+    std.sys.Fs.truncate(v[0], st.seg_len)?
+    std.sys.Fs.sync(v[0], .Stable)?
+}
+
+/// Starts logging. Changes made before this are not in the log: pass `base` when there are any.
+pub fn Store.start(mut st: Store, db: engine.Db, us: i64, base: bool) needs { std.sys.Fs } {
+    db.log_on(true, st.next)
+    st.logging = true
+    try {
+        if base { st.cut(db, us, true)? } else { st.new_seg()? }
+    } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") }
+}
+
+pub fn Store.stop(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
+    try { if st.broken.len() == 0 { st.cut(db, us, false)?; st.sync_seg()? } } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") }
+    db.log_on(false, 0)
+    st.logging = false
+    let old: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut old, mut st.seg)
+    old.drain_with { move fd => keep_or_close(move fd) }
+}
+
+fn Store.hurt(mut st: Store, why: str) { st.broken = why.clone() }
+
+/// Moves what has been logged into the file, as one frame. With `snap`, a snapshot of this very
+/// moment begins, and a new log file with it.
+fn Store.cut(mut st: Store, db: engine.Db, us: i64, snap: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = st.logging
+    if !db.cut(st.next, snap, mut st.parts) { return }
+    let epoch = st.next
+    st.next += 1
+    st.frame.clear()
+    let at = begin_frame(mut st.frame, LOG_MAGIC, epoch, us)
+    for p in mut st.parts {
+        if p.len() == 0 { continue }
+        st.frame.push_bytes(p)
+        if p.cap() > 1_048_576 { p = std.bytes.Bytes.new() } else { p.clear() }
+    }
+    seal(mut st.frame, at)
+    if snap { st.begin_snap(us) }
+    if log && st.seg.len() > 0 && !st.fresh { st.write_seg()? }
+    if st.frame.cap() > 16_777_216 { st.frame = std.bytes.Bytes.new() }
+    if !st.fresh { st.written = epoch }
+    if snap && log {
+        if !st.fresh { st.sync_seg()? }
+        st.new_seg()?
+    }
+    if snap {
+        let f = File { epoch: st.snap_epoch, snap: true, len: 0 }
+        st.snap.push_linear(std.sys.Fs.open("${path_of(st.dir, f.name())}.tmp", .Truncate)?)
+        st.flush_snap()?
+        st.log_bytes = 0
+    }
+}
+
+/// One turn of the writer: writes what there is, syncs if asked, starts a snapshot if asked.
+pub fn Store.turn(mut st: Store, db: engine.Db, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } {
+    if st.broken.len() > 0 && !(snap && st.snap.len() == 0) { return }
+    try {
+        if snap && st.broken.len() > 0 { st.trim_seg()?; st.fresh = true }
+        st.cut(db, us, snap && st.snap.len() == 0)?
+        if st.broken.len() > 0 { return }
+        if sync && st.logging && st.synced < st.written { st.sync_seg()?; st.last_sync = us }
+    } catch { std.sys.IoError { kind, path } => { st.hurt("$path: $kind"); st.drop_snap(db) } }
+}
+
+// ---- snapshots ----
+
+fn Store.begin_snap(mut st: Store, us: i64) {
+    st.snap_epoch = st.next
+    st.shard = 0
+    st.pos = engine.SnapAt { db: 0, at: 0, fresh: true }
+    st.n = 0
+    st.snap_len = 0
+    st.out.clear()
+    let at = begin_frame(mut st.out, SNAP_MAGIC, st.snap_epoch, us)
+    st.out.push_byte(K_HEAD)
+    seal(mut st.out, at)
+}
+
+fn Store.flush_snap(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v = st.snap.view_linear()
+    std.sys.Fs.write_all(v[0], st.out)?
+    st.snap_len += st.out.len()
+    st.out.clear()
+}
+
+pub fn Store.snapping(st: Store) -> bool { st.snap.len() > 0 }
+
+/// Does a bounded piece of the snapshot. True when that finished it. `note` is kept with it, as of
+/// the end rather than the start: a note must hold the whole of what it describes, so that a newer
+/// one from the log can take its place.
+pub fn Store.snap_step(mut st: Store, db: engine.Db, us: i64, note: [u8]) -> bool needs { std.sys.Fs } {
+    if st.snap.len() == 0 { return false }
+    try {
+        let at = begin_frame(mut st.out, SNAP_MAGIC, st.snap_epoch, us)
+        st.out.push_byte(K_KEYS)
+        let from = st.out.len()
+        let turns: u64 = 0
+        let through = db.snap_some(st.shard, mut st.pos, 262_144, mut st.out, mut turns)
+        if st.out.len() > from {
+            let i = from
+            while i < st.out.len() { i += 8 + std.bytes.load_u64_le(st.out, i); st.n += 1 }
+            seal(mut st.out, at)
+        } else { st.out.truncate(at) }
+        if through { st.shard += 1; st.pos = engine.SnapAt { db: 0, at: 0, fresh: true } }
+        if st.shard < db.shards() { if st.out.len() > 0 { st.flush_snap()? }; return false }
+        if note.len() > 0 {
+            let p = begin_frame(mut st.out, SNAP_MAGIC, st.snap_epoch, us)
+            st.out.push_byte(K_NOTE)
+            st.out.push_bytes(note)
+            seal(mut st.out, p)
+        }
+        let end = begin_frame(mut st.out, SNAP_MAGIC, st.snap_epoch, us)
+        st.out.push_byte(K_END)
+        st.out.push_u64_le(st.n)
+        seal(mut st.out, end)
+        st.flush_snap()?
+        st.finish(us)?
+        return true
+    } catch { std.sys.IoError { kind, path } => { st.hurt("$path: $kind"); st.drop_snap(db) } }
+    false
+}
+
+fn Store.finish(mut st: Store, us: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    { let v = st.snap.view_linear(); std.sys.Fs.sync(v[0], .Stable)? }
+    let old: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut old, mut st.snap)
+    old.drain_with { move fd => keep_or_close(move fd) }
+    let f = File { epoch: st.snap_epoch, snap: true, len: 0 }
+    let name = path_of(st.dir, f.name())
+    std.sys.Fs.rename("$name.tmp", name)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
+    st.snap_bytes = st.snap_len
+    st.snaps += 1
+    st.last_snap = us
+    if st.fresh {
+        // Everything is in files again.
+        st.fresh = false
+        st.broken = ""
+        st.written = st.snap_epoch - 1
+        st.synced = st.snap_epoch - 1
+    }
+}
+
+fn Store.drop_snap(mut st: Store, db: engine.Db) needs { std.sys.Fs } {
+    if st.snap.len() == 0 && st.snap_epoch == 0 { return }
+    let old: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut old, mut st.snap)
+    old.drain_with { move fd => keep_or_close(move fd) }
+    let f = File { epoch: st.snap_epoch, snap: true, len: 0 }
+    let _ = try std.sys.Fs.remove("${path_of(st.dir, f.name())}.tmp")
+    db.snap_stop()
+}
+
+/// Whether the log has grown enough since the last snapshot to be worth a new one.
+pub fn Store.due(st: Store) -> bool { st.logging && st.snap.len() == 0 && st.log_bytes > std.num.max(67_108_864, st.snap_bytes) }
+
+/// Deletes files that are no longer needed: neither to recover, nor to look back.
+pub fn tidy(dir: str, now_us: i64, keep_us: i64, keep_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = files_in(dir)?
+    let snaps: Vec<u64> = []
+    for i in 0..all.len() { if all[i].snap { snaps.push(i) } }
+    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(".tmp") && e.name.starts_with("snap-") { let n = path_of(dir, e.name); if read_name(e.name.replace(".tmp", "")) is .Some(f) { if snaps.len() > 0 && f.epoch < all[snaps[snaps.len() - 1]].epoch { let _ = try std.sys.Fs.remove(n) } } } }
+    if snaps.len() == 0 { return }
+    let newest = all[snaps[snaps.len() - 1]].epoch
+    let old: u64 = 0
+    for f in all { if f.epoch < newest { old += f.len } }
+    // Whole stretches go, oldest first: each from one snapshot to the next.
+    for s in snaps {
+        let to = all[s].epoch
+        let size: u64 = 0
+        for f in all { if f.epoch < to { size += f.len } }
+        if size == 0 { continue }
+        if old <= keep_bytes && snap_time(dir, all[s])? > now_us - keep_us { break }
+        for f in mut all {
+            if f.epoch < to && f.len > 0 { std.sys.Fs.remove(path_of(dir, f.name()))?; old -= f.len; f.len = 0 }
+            else if f.epoch < to { let _ = try std.sys.Fs.remove(path_of(dir, f.name())) }
+        }
+    }
+}

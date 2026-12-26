@@ -1,0 +1,218 @@
+/// What the store needs from the engine: cutting the log at one instant, walking a snapshot while
+/// commands go on, and putting both back.
+///
+/// Log records look like this: length u32, log clock u64, time in µs u64, database u8, then the
+/// arguments. Database 255 marks a transaction: several commands, each with its database in front.
+/// Database 254 marks a note, which means nothing to the engine and is handed to whoever recovers.
+namespace engine
+
+pub const REC_BATCH: u8 = 255
+pub const REC_NOTE: u8 = 254
+
+/// Takes everything the shards logged since the last cut, all at one instant, into `parts`. Commands
+/// that run later belong to epoch `next + 1`. With `snap`, a snapshot of this instant begins.
+/// False when there was nothing, and then no epoch passes.
+pub fn Db.cut(db: Db, next: u64, snap: bool, mut parts: Vec<std.bytes.Bytes>) -> bool {
+    let any = snap
+    while parts.len() < db.shards() { parts.push(std.bytes.Bytes.new()) }
+    db.hold_all { mut w =>
+        for v in w.held { if v[0].log.len() > 0 { any = true } }
+        if any {
+            for i in 0..w.held.len() {
+                std.mem.swap(mut w.held[i][0].log, mut parts[i])
+                w.held[i][0].epoch = next + 1
+                w.held[i][0].clk = 0
+                if snap {
+                    w.held[i][0].snapping = true
+                    w.held[i][0].gen = w.held[i][0].gen.wrapping_add(1)
+                }
+            }
+        }
+    }
+    any
+}
+
+/// Turns logging on or off. `epoch` is what the next change will belong to.
+pub fn Db.log_on(db: Db, on: bool, epoch: u64) {
+    db.hold_all { mut w => for v in mut w.held { v[0].logging = on; v[0].epoch = if on { epoch } else { 0 }; if !on { v[0].log = std.bytes.Bytes.new() } } }
+}
+
+/// Where a snapshot has got to in one shard.
+@derive(Copy) pub struct SnapAt { db: u64, at: u64, fresh: bool }
+
+/// Writes up to `budget` bytes of a shard's snapshot to `out`; adds the number of keys to `n`.
+/// True once the shard is through.
+pub fn Db.snap_some(db: Db, shard: u64, mut p: SnapAt, budget: u64, mut out: std.bytes.Bytes, mut n: u64) -> bool {
+    let done = false
+    db.on(shard) { mut s =>
+        let stop = out.len() + budget
+        while p.db < s.ks.len() && out.len() < stop {
+            if p.fresh || p.at > s.ks[p.db].len() { p.at = s.ks[p.db].len(); p.fresh = false }
+            if p.at == 0 { p.db += 1; p.fresh = true; continue }
+            p.at -= 1
+            let i = p.at
+            if s.ks[p.db].ents[i].gen == s.gen { continue }
+            s.ks[p.db].ents[i].gen = s.gen
+            s.dump_entry(p.db, i, mut out)
+        }
+        // What changed in the meantime comes from the side buffer, as it was at the cut.
+        if s.side.len() > 0 { out.push_bytes(s.side); s.side.clear(); if s.side.cap() > 1_048_576 { s.side = std.bytes.Bytes.new() } }
+        if p.db == s.ks.len() { s.snapping = false; done = true }
+    }
+    n += 1
+    done
+}
+
+/// Gives a snapshot up.
+pub fn Db.snap_stop(db: Db) { db.hold_all { mut w => for v in mut w.held { v[0].snapping = false; v[0].side = std.bytes.Bytes.new() } } }
+
+/// Puts keys from a snapshot back. The number of keys, or nothing when the bytes are damaged.
+pub fn Db.load(db: Db, mut c: Call, d: [u8], want: Option<Set<Vec<u8>>>) -> Option<u64> {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() {
+        if at + 17 > d.len() { return .None }
+        let size = std.bytes.load_u64_le(d, at)
+        at += 8
+        if size > d.len() - at { return .None }
+        let e = d[at..at + size]
+        at += size
+        let no = e[0].to_u64()
+        let exp = std.bytes.load_u64_le(e, 1).to_i64()
+        let p: u64 = 9
+        let name = take_bytes(e, mut p)
+        if p == std.u64.MAX { return .None }
+        if want is .Some(w) { if !w.contains(scoped(no, name)) { continue } }
+        let ok = false
+        let k = hashed(db.sk, name)
+        c.db = no
+        db.on((k.h >> 48) & db.mask) { mut s =>
+            if no < s.ks.len() && s.ks[no].find_h(k.k, k.h).is_none() {
+                if s.load_value(mut c, k, e, mut p) is .Some(i) {
+                    if exp != 0 { s.set_exp(no, i, exp) }
+                    s.changed(mut c, i, 0, "")
+                    ok = true
+                }
+            }
+        }
+        if !ok { return .None }
+        n += 1
+    }
+    .Some(n)
+}
+
+/// One entry of the log inside a frame.
+@derive(Copy) pub struct Rec { clk: u64, us: i64, db: u8, at: u64, end: u64 }
+
+/// Finds the records of a frame, in the order they took effect. Nothing when they do not add up.
+pub fn records(d: [u8]) -> Option<Vec<Rec>> {
+    let v: Vec<Rec> = []
+    let at: u64 = 0
+    let sorted = true
+    let last: u64 = 0
+    while at < d.len() {
+        if at + 21 > d.len() { return .None }
+        let n = std.bytes.load_u32_le(d, at).to_u64()
+        if n < 17 || n > d.len() - at - 4 { return .None }
+        let clk = std.bytes.load_u64_le(d, at + 4)
+        if clk < last { sorted = false }
+        last = clk
+        v.push(Rec { clk, us: std.bytes.load_u64_le(d, at + 12).to_i64(), db: d[at + 20], at: at + 21, end: at + 4 + n })
+        at += 4 + n
+    }
+    if !sorted { v.sort_by { a, b => if a.clk != b.clk { if a.clk < b.clk { .Less } else { .Greater } } else if a.at < b.at { .Less } else { .Greater } } }
+    .Some(v)
+}
+
+/// Reads the arguments of one command at `at`.
+pub fn read_args(d: [u8], mut at: u64, mut v: Vec<Span>) -> bool {
+    v.clear()
+    let n = read_varint(d, mut at)
+    if at == std.u64.MAX || n == 0 || n > d.len() { return false }
+    for _ in 0..n {
+        let len = read_varint(d, mut at)
+        if at == std.u64.MAX || len > d.len() - at { return false }
+        v.push(Span { a: at.to_u32(), b: (at + len).to_u32() })
+        at += len
+    }
+    true
+}
+
+/// Runs what one record says. Notes go to `notes`. False when the record makes no sense.
+pub fn Db.replay(db: Db, mut c: Call, d: [u8], r: Rec, mut v: Vec<Span>, mut o: Out, mut notes: Vec<Vec<u8>>) -> bool {
+    let e = d[r.at..r.end]
+    let at: u64 = 0
+    c.replay = true
+    c.us = r.us
+    c.now = r.us / 1000
+    if r.db == REC_NOTE { notes.push(own(e)); return true }
+    if r.db != REC_BATCH { c.db = r.db.to_u64(); return read_args(e, mut at, mut v) && db.replay_one(mut c, Args { d: e, v }, mut o) }
+    while at < e.len() {
+        c.db = e[at].to_u64()
+        at += 1
+        if !read_args(e, mut at, mut v) || !db.replay_one(mut c, Args { d: e, v }, mut o) { return false }
+    }
+    true
+}
+
+pub fn Db.replay_one(db: Db, mut c: Call, a: Args, mut o: Out) -> bool {
+    let .Some(row) = db.lookup(a.get(0)) else { return false }
+    let sp = spec(row)
+    if sp.scope == .Server || !arity_ok(sp, a.n()) { return false }
+    o.b.clear()
+    db.run(mut c, sp, a, mut o)
+    c.ready.clear()
+    true
+}
+
+/// Logs a note: something other parts of the server want to find again after a restart.
+pub fn Db.note(db: Db, mut c: Call, d: [u8]) {
+    db.on(0) { mut s =>
+        if s.logging {
+            s.clk += 1
+            c.epoch = s.epoch
+            s.log.push_u32_le((d.len() + 17).to_u32())
+            s.log.push_u64_le(s.clk)
+            s.log.push_u64_le(c.us.to_u64())
+            s.log.push_byte(REC_NOTE)
+            s.log.push_bytes(d)
+        }
+    }
+}
+
+/// Exchanges all data with another database of the same shape.
+pub fn Db.trade(db: Db, other: Db) {
+    db.hold_all { mut w =>
+        for i in 0..w.held.len() {
+            other.on(i) { mut t =>
+                std.mem.swap(mut w.held[i][0].ks, mut t.ks)
+                std.mem.swap(mut w.held[i][0].exps, mut t.exps)
+                std.mem.swap(mut w.held[i][0].lists, mut t.lists)
+                std.mem.swap(mut w.held[i][0].hashes, mut t.hashes)
+                std.mem.swap(mut w.held[i][0].sets, mut t.sets)
+                std.mem.swap(mut w.held[i][0].zsets, mut t.zsets)
+                std.mem.swap(mut w.held[i][0].streams, mut t.streams)
+                std.mem.swap(mut w.held[i][0].docs, mut t.docs)
+                std.mem.swap(mut w.held[i][0].vecs, mut t.vecs)
+                std.mem.swap(mut w.held[i][0].jobs, mut t.jobs)
+                std.mem.swap(mut w.held[i][0].mem, mut t.mem)
+                for d in 0..w.held[i][0].ks.len() { for e in mut w.held[i][0].ks[d].ents { e.gen = w.held[i][0].gen } }
+            }
+        }
+    }
+}
+
+/// Every key as a snapshot would hold it.
+pub fn Db.dump_all(db: Db) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..db.shards() { db.on(i) { mut s => for d in 0..s.ks.len() { for j in 0..s.ks[d].len() { s.dump_entry(d, j, mut b) } } } }
+    b
+}
+
+/// A checksum of all that lives, whatever the shards and the order.
+pub fn Db.digest(db: Db, now: i64) -> (u64, u64) {
+    let x: u64 = 0
+    let y: u64 = 0
+    for i in 0..db.shards() { db.on(i) { mut s => let r = s.digest(now); x = x ^ r.0; y = y ^ r.1 } }
+    (x, y)
+}

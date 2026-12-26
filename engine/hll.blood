@@ -67,7 +67,7 @@ fn hll_read(v: [u8], mut r: Vec<u8>) fails { Bad } {
 }
 
 /// Writes registers in whichever form is smaller. A value that is dense stays dense.
-fn hll_write(r: Vec<u8>, dense: bool) -> Vec<u8> {
+fn hll_write(r: Vec<u8>, dense: bool, most: u64) -> Vec<u8> {
     let o: Vec<u8> = Vec.with_capacity(64)
     o.push_bytes(b"HYLL\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80")
     let fits = !dense
@@ -77,7 +77,7 @@ fn hll_write(r: Vec<u8>, dense: bool) -> Vec<u8> {
         let n: u64 = 1
         while i + n < HLL_REGS && r[i + n] == x { n += 1 }
         i += n
-        if x > 32 || o.len() > HLL_SPARSE_MAX { fits = false; break }
+        if x > 32 || o.len() > most + 16 { fits = false; break }
         while n > 0 {
             if x > 0 {
                 let k = std.num.min(n, 4)
@@ -164,11 +164,67 @@ fn cmd_pfadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     }
     if any {
         let exp = if found is .Some(i) { s.ks[c.db].ents[i].exp } else { 0 }
-        let i = s.put_str(mut c, k, hll_write(r, dense))
+        let i = s.put_str(mut c, k, hll_write(r, dense, s.cfg.hll_max))
         s.set_exp(c.db, i, exp)
         s.changed(mut c, i, N_STRING, "pfadd")
     }
     o.int(if any { 1 } else { 0 })
+}
+
+/// `PFDEBUG ENCODING | TODENSE | GETREG | DECODE key`: a look inside.
+fn cmd_pfdebug(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 2)
+    let .Some(i) = s.edit(mut c, k, .Str)? else { fail Bad { msg: "ERR The specified key does not exist" } }
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    hll_read(s.ks[c.db].ents[i].val(), mut r)?
+    let dense = s.ks[c.db].ents[i].val()[4] == 0
+    if a.is(1, b"encoding") { o.simple(if dense { "dense" } else { "sparse" }) } else if a.is(1, b"getreg") {
+        o.arr(HLL_REGS)
+        for x in r { o.int(x.to_i64()) }
+    } else if a.is(1, b"todense") {
+        if !dense {
+            let exp = s.ks[c.db].ents[i].exp
+            let e = s.put_str(mut c, k, hll_write(r, true, 0))
+            s.set_exp(c.db, e, exp)
+            s.changed(mut c, e, N_STRING, "pfadd")
+        }
+        o.int(if dense { 0 } else { 1 })
+    } else if a.is(1, b"decode") {
+        if dense { fail Bad { msg: "ERR HLL encoding is not sparse" } }
+        let t = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < HLL_REGS {
+            let n: u64 = 1
+            while j + n < HLL_REGS && r[j + n] == r[j] { n += 1 }
+            t.push_bytes(if r[j] == 0 { if n > 64 { "Z:$n " } else { "z:$n " } } else { "v:${r[j]},$n " })
+            j += n
+        }
+        o.bulk(t)
+    } else { fail Bad { msg: "ERR Unknown PFDEBUG subcommand '${std.text.from_utf8_lossy(a.get(1))}'" } }
+}
+
+/// Writes registers in both forms, reads them back, and checks the estimate against known counts.
+fn hll_self_test() fails { Bad } {
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    let next: u64 = 1
+    let b: [u8; 8] = [0; 8]
+    for i in 0..100_000 {
+        for x in 0..8 { b[x] = ((i >> (x * 8)) & 255).to_u8() }
+        let h = murmur(b)
+        let x = (((h >> 14) | (1 << 50)).trailing_zeros() + 1).to_u8()
+        if x > r[h & 16383] { r[h & 16383] = x }
+        if i + 1 == next {
+            next *= 10
+            for dense in [false, true] {
+                let back: Vec<u8> = Vec.filled(HLL_REGS, 0)
+                hll_read(hll_write(r, dense, HLL_SPARSE_MAX), mut back)?
+                if !back.view_of().eq(r) { fail Bad { msg: "ERR TESTFAILED Registers changed on the way" } }
+            }
+            let n = (i + 1).to_f64()
+            let off = std.f64.abs(hll_count(r).to_f64() - n) / n
+            if off > 0.0325 { fail Bad { msg: "ERR TESTFAILED Too big an error at ${i + 1}" } }
+        }
+    }
 }
 
 /// The registers of every key from `from` on, merged.
@@ -198,7 +254,7 @@ fn cmd_pfmerge(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let j = w.pick(k.h)
     let found = w.held[j][0].edit(mut c, k, .Str)?
     let exp = if found is .Some(i) { w.held[j][0].ks[c.db].ents[i].exp } else { 0 }
-    let i = w.held[j][0].put_str(mut c, k, hll_write(r, dense))
+    let i = w.held[j][0].put_str(mut c, k, hll_write(r, dense, w.held[j][0].cfg.hll_max))
     w.held[j][0].set_exp(c.db, i, exp)
     w.held[j][0].changed(mut c, i, N_STRING, "pfadd")
     o.ok()
