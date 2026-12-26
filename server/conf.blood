@@ -2,11 +2,14 @@
 /// `CONFIG GET/SET/REWRITE`, the command line and the config file all go through the same table.
 namespace server
 
-@derive(Copy, Eq) pub enum Kind { Int, Mem, Bool, Text, Pick, Save, Limits, Events, Shares }
+@derive(Copy, Eq) pub enum Kind { Int, Mem, Bool, Text, Pick, Save, Limits, Share, Never, Events, Shares }
 
 /// `fixed` settings can only be given at start. `quiet` ones are accepted so that existing setups
 /// keep working, but change nothing here.
-pub struct Param { name: str, kind: Kind, val: str, lo: i64, hi: i64, picks: str, fixed: bool, quiet: bool, set: bool }
+pub struct Param { name: str, kind: Kind, val: str, lo: i64, hi: i64, picks: str, fixed: bool, quiet: bool, set: bool, hidden: bool }
+
+/// How much a client may be owed, and for how long when it is more than `soft`.
+@derive(Copy) pub struct Owed { hard: u64, soft: u64, secs: i64 }
 
 /// The settings as the server uses them.
 pub struct Conf {
@@ -18,6 +21,7 @@ pub struct Conf {
     databases: u64 = 16
     maxclients: u64 = 10000
     timeout: i64 = 0
+    clients_max: u64 = 0     // bytes all clients together may take; 0 is no limit
     requirepass: str = ""
     protected: bool = true
     maxmemory: u64 = 0
@@ -33,11 +37,13 @@ pub struct Conf {
     latency_ms: i64 = 0
     bulk_max: u64 = 536_870_912
     query_max: u64 = 1_073_741_824
-    pubsub_hard: u64 = 33_554_432
-    normal_hard: u64 = 0
+    owed_normal: Owed = Owed { hard: 0, soft: 0, secs: 0 }
+    owed_pubsub: Owed = Owed { hard: 33_554_432, soft: 8_388_608, secs: 60 }
+    io_uring: bool = true
     busy_ms: i64 = 5000
     hz: u64 = 10
     http: bool = true
+    debug: str = "no"
     engine: engine.Cfg = engine.Cfg {}
     acllog_max: u64 = 128
     aclfile: str = ""
@@ -47,7 +53,7 @@ pub struct Conf {
 }
 
 fn p(name: str, kind: Kind, val: str) -> Param {
-    Param { name: name.clone(), kind, val: val.clone(), lo: 0, hi: std.i64.MAX, picks: "", fixed: false, quiet: false, set: false }
+    Param { name: name.clone(), kind, val: val.clone(), lo: 0, hi: std.i64.MAX, picks: "", fixed: false, quiet: false, set: false, hidden: false }
 }
 
 fn num(name: str, val: str, lo: i64, hi: i64) -> Param { let x = p(name, .Int, val); x.lo = lo; x.hi = hi; x }
@@ -65,10 +71,12 @@ pub fn params() -> Vec<Param> {
     v.push(fixed(p("bind", .Text, "127.0.0.1")))
     v.push(fixed(num("threads", "0", 0, 256)))
     v.push(fixed(num("shards", "64", 1, 256)))
+    v.push(fixed(p("io-uring", .Bool, YES)))
     v.push(p("protected-mode", .Bool, YES))
     v.push(num("maxclients", "10000", 1, 4_294_967_295))
     v.push(num("timeout", "0", 0, 2_147_483_647))
     v.push(p("http", .Bool, YES))
+    v.push(fixed(pick("enable-debug-command", "no", "no yes local")))
     v.push(p("proto-max-bulk-len", .Mem, "536870912"))
     v.push(p("client-query-buffer-limit", .Mem, "1073741824"))
     v.push(p("client-output-buffer-limit", .Limits, "normal 0 0 0 slave 268435456 67108864 60 pubsub 33554432 8388608 60"))
@@ -121,12 +129,18 @@ pub fn params() -> Vec<Param> {
         "lazyfree-lazy-user-flush", "activedefrag", "dynamic-hz", "aof-use-rdb-preamble", "aof-load-truncated", "rdbcompression", "rdbchecksum",
         "stop-writes-on-bgsave-error", "no-appendfsync-on-rewrite", "aof-rewrite-incremental-fsync", "rdb-save-incremental-fsync",
         "always-show-logo", "set-proc-title", "daemonize", "io-threads-do-reads", "close-on-oom", "repl-diskless-sync"] {
-        v.push(quiet(p(x, .Bool, NO)))
+        let y = quiet(p(x, .Bool, NO))
+        if x == "daemonize" { y.fixed = true }
+        v.push(move y)
     }
-    for x in ["dbfilename", "appendfilename", "appenddirname", "unixsocket", "masterauth", "proc-title-template", "enable-debug-command", "enable-module-command"] { v.push(quiet(p(x, .Text, ""))) }
+    for x in ["dbfilename", "appendfilename", "appenddirname", "unixsocket", "masterauth", "proc-title-template", "enable-module-command"] { v.push(quiet(p(x, .Text, ""))) }
+    v.push(p("maxmemory-clients", .Share, "0"))
+    v.push(quiet(fixed(p("replicaof", .Never, ""))))
     for x in ["tcp-keepalive", "tcp-backlog", "list-compress-depth", "auto-aof-rewrite-percentage", "io-threads", "maxmemory-eviction-tenacity",
-        "min-replicas-to-write", "rdb-key-save-delay", "key-load-delay", "repl-ping-replica-period", "repl-timeout", "repl-diskless-sync-delay", "replica-priority", "repl-backlog-size", "maxmemory-clients", "auto-aof-rewrite-min-size"] {
-        v.push(quiet(p(x, .Mem, "0")))
+        "min-replicas-to-write", "rdb-key-save-delay", "key-load-delay", "repl-ping-replica-period", "repl-timeout", "repl-diskless-sync-delay", "replica-priority", "repl-backlog-size", "auto-aof-rewrite-min-size"] {
+        let y = quiet(p(x, .Mem, "0"))
+        y.hidden = x.ends_with("-delay") && !x.starts_with("repl")
+        v.push(move y)
     }
     v
 }
@@ -141,8 +155,16 @@ pub fn alias(name: str) -> str {
         "zset-max-ziplist-value" => "zset-max-listpack-value"
         "lua-time-limit" => "busy-reply-threshold"
         "slave-priority" => "replica-priority"
+        "slaveof" => "replicaof"
         _ => name.clone()
     }
+}
+
+/// A setting's name and the older ones it also answers to.
+pub fn names_of(x: Param) -> Vec<str> {
+    let v: Vec<str> = [x.name.clone()]
+    for old in ["hash-max-ziplist-entries", "hash-max-ziplist-value", "list-max-ziplist-size", "zset-max-ziplist-entries", "zset-max-ziplist-value", "lua-time-limit", "slave-priority", "slaveof"] { if alias(old) == x.name { v.push(old.clone()) } }
+    v
 }
 
 /// `100`, `64mb`, `1g`, `10%` is refused.
@@ -218,6 +240,18 @@ pub fn check(x: Param, val: str) -> str fails { engine.Bad } {
             if n < 0 && !x.quiet { fail engine.Bad { msg: "argument must be a memory value" } }
             "$n"
         }
+        .Share => {
+            if v.len() > 1 && v[v.len() - 1] == '%' {
+                let n = engine.parse_int(v[0..v.len() - 1]) ?? -1
+                if n < 0 { fail engine.Bad { msg: "argument must be a memory or percent value" } }
+                if n > 100 { fail engine.Bad { msg: "percentage argument must be less or equal to 100" } }
+                return val.clone()
+            }
+            let n = parse_mem(v) ?? -1
+            if n < 0 { fail engine.Bad { msg: "argument must be a memory or percent value" } }
+            "$n"
+        }
+        .Never => { if v.len() > 0 { fail engine.Bad { msg: "BloodKV cannot follow another server yet; import its .rdb file with --import instead" } }; "" }
         .Shares => {
             let w = words(val)
             for i in 0..w.len() {
@@ -256,7 +290,7 @@ pub fn check(x: Param, val: str) -> str fails { engine.Bad } {
                 while at < cur.len() && cur[at] != name { at += 4 }
                 if at >= cur.len() { fail engine.Bad { msg: "Invalid client class specified in buffer limit configuration." } }
                 for j in 1..4 {
-                    let .Some(n) = parse_mem(w[i + j]) else { fail engine.Bad { msg: "Error in hard, soft or soft_seconds setting in buffer limit configuration." } }
+                    let .Some(n) = (if j == 3 { engine.parse_int(w[i + j]) } else { parse_mem(w[i + j]) }) else { fail engine.Bad { msg: "Error in hard, soft or soft_seconds setting in buffer limit configuration." } }
                     if n < 0 { fail engine.Bad { msg: "Error in hard, soft or soft_seconds setting in buffer limit configuration." } }
                     cur[at + j] = "$n"
                 }
@@ -276,6 +310,7 @@ pub fn words(t: str) -> Vec<str> {
 /// Reads the table into the form the server works with.
 pub fn load(v: Vec<Param>) -> Conf {
     let c = Conf {}
+    let part: u64 = 0
     for x in v {
         let n = engine.parse_int(x.val) ?? 0
         let u = if n < 0 { 0 } else { n.to_u64() }
@@ -291,9 +326,12 @@ pub fn load(v: Vec<Param>) -> Conf {
             "requirepass" => c.requirepass = x.val.clone()
             "protected-mode" => c.protected = on
             "http" => c.http = on
+            "enable-debug-command" => c.debug = x.val.clone()
+            "io-uring" => c.io_uring = on
             "aclfile" => c.aclfile = x.val.clone()
             "acl-pubsub-default" => c.chans_open = x.val == "allchannels"
             "maxmemory" => c.maxmemory = u
+            "maxmemory-clients" => if x.val.ends_with("%") { part = engine.parse_uint(x.val[0..x.val.len() - 1]) ?? 0 } else { c.clients_max = u }
             "maxmemory-policy" => {
                 c.expiring = x.val.starts_with("volatile")
                 c.policy = if x.val.ends_with("lru") { .Lru } else if x.val.ends_with("lfu") { .Lfu } else if x.val.ends_with("random") { .Random } else if x.val.ends_with("ttl") { .Ttl } else { .Keep }
@@ -316,8 +354,10 @@ pub fn load(v: Vec<Param>) -> Conf {
             "tracking-table-max-keys" => c.track_max = u
             "client-output-buffer-limit" => {
                 let w = words(x.val)
-                c.normal_hard = (engine.parse_uint(w[1]) ?? 0)
-                c.pubsub_hard = (engine.parse_uint(w[9]) ?? 0)
+                let n: Vec<u64> = []
+                for x in w { n.push(engine.parse_uint(x) ?? 0) }
+                c.owed_normal = Owed { hard: n[1], soft: n[2], secs: n[3].to_i64() }
+                c.owed_pubsub = Owed { hard: n[9], soft: n[10], secs: n[11].to_i64() }
             }
             "notify-keyspace-events" => c.engine.notify = parse_events(x.val) ?? 0
             "lfu-log-factor" => c.engine.lfu_log = u.to_u32()
@@ -338,6 +378,8 @@ pub fn load(v: Vec<Param>) -> Conf {
         }
     }
     c.engine.lfu = c.policy == .Lfu
+    c.engine.aging = c.maxmemory > 0 && (c.policy == .Lfu || c.policy == .Lru)
+    if part > 0 { c.clients_max = c.maxmemory / 100 * part }
     c
 }
 
@@ -352,7 +394,9 @@ pub fn assign(mut v: Vec<Param>, pairs: [(str, str)], start: bool) fails { engin
     let vals: Vec<(u64, str)> = []
     for x in pairs {
         let .Some(i) = find(v, x.0) else { fail engine.Bad { msg: "ERR Unknown option or number of arguments for CONFIG SET - '${x.0}'" } }
-        if v[i].fixed && !start { fail engine.Bad { msg: "ERR CONFIG SET failed (possibly related to argument '${x.0}') - can't set immutable config" } }
+        if v[i].fixed && !start {
+            if (try check(v[i], x.1)).ok() is .Some(same) { if same == v[i].val { continue } }
+            fail engine.Bad { msg: "ERR CONFIG SET failed (possibly related to argument '${x.0}') - can't set ${if x.0 == "dir" { "protected" } else { "immutable" }} config" } }
         for y in vals { if y.0 == i { fail engine.Bad { msg: "ERR CONFIG SET failed (possibly related to argument '${x.0}') - duplicate parameter" } } }
         let val = try { check(v[i], x.1)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "ERR CONFIG SET failed (possibly related to argument '${x.0}') - $msg" } }
         vals.push((i, move val))

@@ -282,8 +282,8 @@ slowlog -2 a 0 0 0 server s
 latency -2 an 0 0 0 server s
 monitor 1 an 0 0 0 server s
 role 1 Fn 0 0 0 server s
-wait 3 bn 0 0 0 generic s
-waitaof 4 bn 0 0 0 generic s
+wait 3 b 0 0 0 generic s
+waitaof 4 b 0 0 0 generic s
 acl -2 an 0 0 0 server s
 multi 1 Fn 0 0 0 transactions s
 exec 1 n 0 0 0 transactions s
