@@ -1,0 +1,176 @@
+/// Files next to the data that people read and write too: accounts and settings.
+namespace server
+
+/// A name in a setting, taken from the data directory unless it says otherwise.
+fn placed(cx: Cx, name: str) -> str { if name.starts_with("/") { name.clone() } else { "${cx.conf.dir}/$name" } }
+
+/// Writes a file whole or not at all.
+fn write_whole(path: str, t: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.new"
+    // These files hold password hashes: nobody else needs to see them.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0x180)?
+    let bad: Option<std.sys.IoError> = .None
+    try { std.sys.Fs.write_all(fd, t)?; std.sys.Fs.sync(fd, .Stable)? } catch { std.sys.IoError { kind, path: p } => bad = .Some(std.sys.IoError { kind, path: p }) }
+    std.sys.Fs.close(move fd)?
+    if bad is .Some(e) { fail e }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+// ---- accounts ----
+
+/// `user name rule rule ...`, one per line. `default` is there even if the file does not say so.
+pub fn parse_users(srv: Server, t: str, open: bool, whose: str) -> Vec<User> fails { engine.Bad } {
+    let v: Vec<User> = []
+    let at: u64 = 0
+    for l in t.split("\n") {
+        at += 1
+        let w = words(l.replace("\r", "").replace("\t", " "))
+        if w.len() == 0 || w[0].starts_with("#") { continue }
+        if w[0] != "user" || w.len() < 2 { fail engine.Bad { msg: "$whose:$at: line should start with user keyword followed by the username" } }
+        v.push(read_user(srv, w[1..w.len()], open, v, "$whose:$at: ")?)
+    }
+    let has = false
+    for u in v { if u.name == "default" { has = true } }
+    if !has { v.insert(0, default_user("")) ?? () }
+    v
+}
+
+/// One account from its words.
+pub fn read_user(srv: Server, w: [str], open: bool, known: Vec<User>, at: str) -> User fails { engine.Bad } {
+    for u in known { if u.name == w[0] { fail engine.Bad { msg: "${at}Duplicate user '${u.name}' found" } } }
+    let u = User.new(w[0])
+    if open { u.rules[0].all_chans = true }
+    let list: Vec<str> = []
+    for i in 1..w.len() { list.push(w[i].clone()) }
+    for r in join_parens(list) { try { u.apply(srv, r, open)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "${at}Error in applying operation '$r': $msg" } } }
+    u
+}
+
+fn no_acl_file() -> engine.Bad {
+    engine.Bad { msg: "ERR This instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the configuration." }
+}
+
+fn acl_save(srv: Server, cx: Cx) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let t = std.bytes.Bytes.new()
+    let v: Vec<User> = []
+    std.sync.Mutex.with(srv.users) { mut l => v = l.clone() }
+    for u in v { t.push_bytes("${u.line()}\n") }
+    write_whole(placed(cx, cx.conf.aclfile), std.bytes.Bytes.into_str_lossy(move t))?
+}
+
+fn acl_load(srv: Server, mut cx: Cx) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let path = placed(cx, cx.conf.aclfile)
+    let v = parse_users(srv, std.text.from_utf8_lossy(std.sys.Fs.read(path)?), cx.conf.chans_open, path)?
+    set_users(srv, v)
+    cx.refresh(srv)
+}
+
+/// Puts new accounts in force and closes the connections that may no longer be what they are.
+pub fn set_users(srv: Server, v: Vec<User>) {
+    std.sync.Mutex.with(srv.users) { mut l => l = v.clone() }
+    let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
+    let _ = recheck(srv, v, 0)
+}
+
+/// Closes connections whose account is gone, and subscribers of channels their account may no longer
+/// hear. Answers whether `me` is among them; that one is left to the caller.
+pub fn recheck(srv: Server, v: Vec<User>, me: u64) -> bool {
+    let bye: Vec<u64> = []
+    let mine = false
+    let who: Map<u64, u64> = Map.new()
+    for x in roll(srv) {
+        let at = v.len()
+        for i in 0..v.len() { if v[i].name == x.user { at = i } }
+        if at == v.len() { if x.id == me { mine = true } else { bye.push(x.to) } }
+        else if x.subs + x.psubs + x.ssubs > 0 && !v[at].rules[0].all_chans { let _ = who.insert(x.to, at) }
+    }
+    if who.len() > 0 {
+        std.sync.Mutex.with(srv.hub) { mut h =>
+            for c in h.chans.ents { lost(c, v, who, false, mut bye) }
+            for c in h.shards.ents { lost(c, v, who, false, mut bye) }
+            for c in h.pats { lost(c, v, who, true, mut bye) }
+        }
+    }
+    for to in bye { post(srv, .Kill, to, []) }
+    mine
+}
+
+fn lost(c: Chan, v: Vec<User>, who: Map<u64, u64>, pattern: bool, mut bye: Vec<u64>) {
+    for s in c.subs {
+        let .Some(at) = who.get_cloned(s.to) else { continue }
+        let ok = false
+        for r in v[at].rules { if r.chan(c.name, pattern) { ok = true } }
+        if !ok && !bye.contains(s.to) { bye.push(s.to) }
+    }
+}
+
+// ---- settings ----
+
+/// How a value has to be written to be read back the same.
+fn quoted(t: str) -> str {
+    let d: [u8] = t
+    let plain = d.len() > 0
+    for c in d { if c <= ' ' || c >= 127 || c == '"' || c == '\'' || c == '#' || c == '\\' { plain = false } }
+    if plain { return t.clone() }
+    let o = std.bytes.Bytes.new()
+    o.push_byte('"')
+    for c in d {
+        match c {
+            '"' | '\\' => { o.push_byte('\\'); o.push_byte(c) }
+            '\n' => o.push_bytes(b"\\n")
+            '\r' => o.push_bytes(b"\\r")
+            '\t' => o.push_bytes(b"\\t")
+            _ => o.push_byte(c)
+        }
+    }
+    o.push_byte('"')
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+fn conf_lines(x: Param) -> Vec<str> {
+    if x.kind == .Save {
+        let w = words(x.val)
+        if w.len() == 0 { return ["save \"\""] }
+        let v: Vec<str> = []
+        for i in 0..w.len() / 2 { v.push("save ${w[i * 2]} ${w[i * 2 + 1]}") }
+        return v
+    }
+    if x.kind == .Limits { let v: Vec<str> = []; let w = words(x.val); for i in 0..w.len() / 4 { v.push("${x.name} ${w[i * 4]} ${w[i * 4 + 1]} ${w[i * 4 + 2]} ${w[i * 4 + 3]}") }; return v }
+    if x.kind == .Shares || x.name == "bind" { return ["${x.name} ${x.val}"] }
+    ["${x.name} ${quoted(x.val)}"]
+}
+
+/// `CONFIG REWRITE`: brings the config file up to date. Comments and unknown lines stay as they are.
+fn rewrite(srv: Server, cx: Cx) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let path = srv.conf_path.clone()
+    let old = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, path: p } => { if kind != .NotFound { fail std.sys.IoError { kind, path: p } }; "" } }
+    let ps: Vec<Param> = []
+    std.sync.Mutex.with(srv.params) { mut v => ps = v.clone() }
+    let start = params()
+    let done: Vec<str> = []
+    let out: Vec<str> = []
+    for l in old.split("\n") {
+        let w = split_line(l)
+        if w.len() == 0 { out.push(l.clone()); continue }
+        let name = alias(engine.lower(w[0]))
+        if name == "user" { continue }
+        let at = find(ps, name)
+        let .Some(i) = at else { out.push(l.clone()); continue }
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        for x in conf_lines(ps[i]) { out.push(x.clone()) }
+    }
+    while out.len() > 0 && out[out.len() - 1].len() == 0 { let _ = out.pop() ?? "" }
+    let added = false
+    for i in 0..ps.len() {
+        if done.contains(ps[i].name) || ps[i].quiet || ps[i].val == start[i].val { continue }
+        if !added { added = true; if out.len() > 0 { out.push("") }; out.push("# Written by CONFIG REWRITE") }
+        for x in conf_lines(ps[i]) { out.push(x.clone()) }
+    }
+    if cx.conf.aclfile.len() == 0 {
+        let us: Vec<User> = []
+        std.sync.Mutex.with(srv.users) { mut l => us = l.clone() }
+        for u in us { out.push(u.line()) }
+    }
+    write_whole(path, "${std.text.join(out, "\n")}\n")?
+}

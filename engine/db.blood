@@ -54,12 +54,13 @@ pub fn Db.lookup(db: Db, name: [u8]) -> Option<u64> {
 
 @inline
 /// What is wrong with a subcommand, or an empty string: it does not exist, or takes other arguments.
-pub fn sub_fault(sp: Spec, a: Args) -> str {
+pub fn sub_fault(sp: Spec, a: Args, mut row: u64) -> str {
     let all = subs_of(sp.id)
     if all.len() == 0 || a.n() < 2 { return "" }
     let d: [u8] = all
     let name = a.get(1)
     let i: u64 = 0
+    let at = COMMANDS + sub_base(sp.id)
     while i < d.len() {
         let from = i
         while d[i] != ':' { i += 1 }
@@ -68,10 +69,12 @@ pub fn sub_fault(sp: Spec, a: Args) -> str {
         if ieq(name, d[from..to]) {
             let n = parse_int(d[to + 1..i]) ?? 0
             let have = a.n().to_i64()
-            if (n >= 0 && have == n) || (n < 0 && have >= 0 - n) { return "" }
+            if (n >= 0 && have == n) || (n < 0 && have >= 0 - n) { row = at; return "" }
+            row = at
             return "ERR wrong number of arguments for '${lower(a.get(0))}|${lower(name)}' command"
         }
         i += 1
+        at += 1
     }
     let shown = std.text.from_utf8_lossy(name[0..std.num.min(name.len(), 128)])
     let main = sp.name.text()
@@ -84,6 +87,17 @@ pub fn arity_ok(sp: Spec, n: u64) -> bool { if sp.arity >= 0 { n.to_i64() == sp.
 pub fn Db.next_victim(db: Db) -> u64 { std.sync.Atomic.fetch_add(db.turn, 1, .Relaxed) & db.mask }
 
 pub fn Db.shards(db: Db) -> u64 { db.mask + 1 }
+
+/// Frees what was thrown away. Answers how many values that were.
+pub fn Db.take_out(db: Db) -> u64 {
+    let n: u64 = 0
+    for i in 0..db.shards() {
+        let bag: Option<Trash> = .None
+        db.on(i) { mut s => if s.trash.n > 0 { bag = .Some(std.mem.replace(mut s.trash, Trash.new())) } }
+        if bag is .Some(b) { n += b.n }
+    }
+    n
+}
 
 pub fn Db.databases(db: Db) -> u64 { let n: u64 = 0; db.on(0) { mut s => n = s.ks.len() }; n }
 
@@ -279,7 +293,7 @@ pub fn Shard.run(mut s: Shard, mut c: Call, sp: Spec, a: Args, mut o: Out) {
 /// Moves what the shard has to tell others into the call, to be sent once the lock is gone.
 pub fn Shard.hand_over(mut s: Shard, mut c: Call) {
     if s.events.len() > 0 { for e in std.mem.take(mut s.events) { c.events.push(Event { db: e.db, name: e.name.clone(), key: e.key.clone() }) } }
-    if s.stale.len() > 0 { for e in std.mem.take(mut s.stale) { c.stale.push(Tracked { k: e.k.clone(), ids: e.ids.clone() }) } }
+    if s.stale.len() > 0 { for e in std.mem.take(mut s.stale) { c.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by: e.by }) } }
 }
 
 /// Puts the client in line at a key.
@@ -308,6 +322,14 @@ pub fn Shard.waiting(s: Shard, name: [u8]) -> Vec<u64> {
     s.wait.ents[i].ids.clone()
 }
 
+/// Forgets who keeps copies of the last `n` keys noted, telling them so.
+pub fn Shard.forget_copies(mut s: Shard, mut c: Call, n: u64) {
+    for _ in 0..std.num.min(n, s.track.len()) {
+        if s.track.remove(s.sk, s.track.len() - 1) is .Some(e) { c.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by: 0 }) }
+    }
+    s.rehook()
+}
+
 fn Shard.note_copy(mut s: Shard, c: Call, k: [u8]) {
     if s.track.find(s.sk, k) is .Some(i) {
         if !s.track.ents[i].ids.contains(c.client) { s.track.ents[i].ids.push(c.client) }
@@ -323,7 +345,7 @@ pub fn Shard.watch_key(mut s: Shard, mut c: Call, k: [u8]) -> u64 {
     let _ = s.find(mut c, hashed(s.sk, k))
     let name = scoped(c.db, k)
     if s.watch.find(s.sk, name) is .Some(i) { s.watch.ents[i].refs += 1; return s.watch.ents[i].ver }
-    let _ = s.watch.add(s.sk, Watched { k: move name, refs: 1, ver: 1 })
+    let _ = s.watch.add(s.sk, Watched { k: move name, refs: 1, ver: 1, stale: false })
     s.hooks = true
     1
 }
@@ -617,11 +639,6 @@ fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { B
         .Flushdb => cmd_flush(mut w, mut c, a, mut o, false)?
         .Flushall => cmd_flush(mut w, mut c, a, mut o, true)?
         .Swapdb => cmd_swapdb(mut w, mut c, a, mut o)?
-        .Memory => {
-            if !a.is(1, b"usage") || a.n() < 3 { fail Bad { msg: "ERR unknown subcommand. Try MEMORY HELP." } }
-            let j = w.pick(w.sk.hash13(a.get(2)))
-            cmd_memory_usage(mut w.held[j][0], mut c, a, mut o)
-        }
         .Lmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .None)? }
         .Rpoplpush => cmd_lmove(mut w, mut c, a, mut o, false, true, .None)?
         .Blmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; let t = wait_time(a.get(5))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .Some(t))? }
