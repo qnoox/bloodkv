@@ -10,7 +10,8 @@ pub struct Chan { name: Vec<u8>, subs: Vec<Sub> }
 impl engine.Keyed for Chan { fn key(e: Self) -> [u8] { e.name } }
 
 /// A client that keeps copies: where to send word, and for broadcast mode the prefixes it wants.
-pub struct Tracker { to: u64, form: Form, redirect: u64, bcast: bool, noloop: bool, prefixes: Vec<Vec<u8>> }
+/// With a redirect, `to` and `form` are those of the client that hears about it.
+pub struct Tracker { of: u64, own: Form, to: u64, form: Form, redirect: u64, gone: bool, bcast: bool, noloop: bool, prefixes: Vec<Vec<u8>> }
 
 pub struct Hub {
     chans: engine.Dict<Chan>
@@ -84,14 +85,20 @@ pub fn spread(srv: Server, mut c: engine.Call, notify: u32) {
     if c.stale.len() == 0 { return }
     let list = std.mem.take(mut c.stale)
     std.sync.Mutex.with(srv.hub) { mut h =>
+        let all = false
         for e in list {
-            if e.ids.len() > 0 { for id in e.ids { if h.trackers.get_cloned(id) is .Some(t) { if !t.bcast { tell_stale(srv, t, e.k, c.client) } } }; continue }
-            // Broadcast: anyone whose prefixes match.
-            for t in h.trackers.values() {
-                if !t.bcast { continue }
-                let hit = t.prefixes.len() == 0
-                for p in t.prefixes { if e.k.view_of().starts_with(p) { hit = true } }
-                if hit { tell_stale(srv, t, e.k, c.client) }
+            if e.ids.len() == 0 { all = true; continue }
+            let one: Vec<Vec<u8>> = [e.k.clone()]
+            for id in e.ids { if h.trackers.get_cloned(id) is .Some(t) { if !t.bcast && !(t.noloop && e.by == t.of) { h.tell_stale(srv, t, one) } } }
+        }
+        if !all { return }
+        // Broadcast: one letter per prefix, with every key under it.
+        for t in h.trackers.values() {
+            if !t.bcast { continue }
+            for p in t.prefixes {
+                let ks: Vec<Vec<u8>> = []
+                for e in list { if e.ids.len() == 0 && !(t.noloop && e.by == t.of) && e.k.view_of().starts_with(p) && !ks.contains(e.k) { ks.push(e.k.clone()) } }
+                if ks.len() > 0 { h.tell_stale(srv, t, ks) }
             }
         }
     }
@@ -104,26 +111,68 @@ fn prefixed(a: str, b: [u8]) -> Vec<u8> {
     v
 }
 
-/// `invalidate` for one key; an empty key means everything.
-fn tell_stale(srv: Server, t: Tracker, k: [u8], by: u64) {
-    if t.noloop && t.to == by { return }
+/// `invalidate` for some keys; none means everything.
+fn Hub.tell_stale(h: Hub, srv: Server, t: Tracker, ks: [Vec<u8>]) {
     let o = engine.Out.new(t.form == .V3)
-    if t.redirect != 0 && t.form != .V3 {
+    if t.gone {
+        // The client that should hear this has left.
+        if t.own != .V3 { return }
+        o.v3 = true
+        o.push(2)
+        o.bulk(b"tracking-redir-broken")
+        o.len(t.redirect)
+        post(srv, .Bytes, t.of, std.bytes.Bytes.into_vec(move o.b))
+        return
+    }
+    if t.form == .V3 {
+        o.push(2)
+        o.bulk(b"invalidate")
+    } else {
+        // The old protocol can only carry this as a message, to one who listens.
+        if t.redirect == 0 { return }
+        let .Some(i) = h.chans.find(srv.db.sk, b"__redis__:invalidate") else { return }
+        let on = false
+        for s in h.chans.ents[i].subs { if s.to == t.to { on = true } }
+        if !on { return }
         o.arr(3)
         o.bulk(b"message")
         o.bulk(b"__redis__:invalidate")
-    } else if t.form == .V3 || t.redirect != 0 {
-        o.v3 = true
-        o.push(2)
-        o.bulk(b"invalidate")
-    } else { return }
-    if k.len() == 0 { o.nil_arr() } else { o.arr(1); o.bulk(k) }
-    post(srv, .Bytes, if t.redirect != 0 { t.redirect } else { t.to }, std.bytes.Bytes.into_vec(move o.b))
+    }
+    if ks.len() == 0 { o.nil_arr() } else { o.arr(ks.len()); for k in ks { o.bulk(k) } }
+    post(srv, .Bytes, t.to, std.bytes.Bytes.into_vec(move o.b))
 }
 
 /// Everything was flushed: every copy anywhere is stale.
-pub fn all_stale(srv: Server, by: u64) {
-    std.sync.Mutex.with(srv.hub) { mut h => for t in h.trackers.values() { tell_stale(srv, t, b"", by) } }
+pub fn all_stale(srv: Server) {
+    std.sync.Mutex.with(srv.hub) { mut h => for t in h.trackers.values() { h.tell_stale(srv, t, []) } }
+}
+
+/// A client left, or speaks another protocol now: those who send their notes to it need to know.
+pub fn retune(srv: Server, to: u64, form: Form, gone: bool) {
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        if h.trackers.len() == 0 { return }
+        for id in h.trackers.keys() {
+            if h.trackers.get_cloned(id) is .Some(t) {
+                if t.of != to && t.to != to { continue }
+                if t.of == to { t.own = form }
+                if t.to == to { t.form = form; if t.redirect != 0 { t.gone = gone } }
+                h.trackers.insert(id, move t)
+            }
+        }
+    }
+}
+
+/// Keeps the table of who holds which key below its limit.
+pub fn trim_copies(srv: Server, mut cx: Cx, mut w: engine.World) {
+    let n: u64 = 0
+    each_shard(srv, mut w) { mut s => n += s.track.len() }
+    if n <= cx.conf.track_max || cx.conf.track_max == 0 { return }
+    let left = n - cx.conf.track_max
+    each_shard(srv, mut w) { mut s =>
+        let k = std.num.min(left, s.track.len())
+        if k > 0 { s.forget_copies(mut cx.c, k); left -= k }
+    }
+    if w.held.len() == 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
 }
 
 /// Shows a command to everyone who runs MONITOR.

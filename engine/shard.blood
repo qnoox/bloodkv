@@ -94,7 +94,8 @@ pub const N_NEW: u32 = 8192
 pub struct Event { db: u64, name: str, key: Vec<u8> }
 
 /// A key some client is watching. `ver` moves on every change.
-pub struct Watched { k: Vec<u8>, refs: u64, ver: u64 }
+/// `stale` marks one that SWAPDB replaced by a dead key: its removal changes nothing.
+pub struct Watched { k: Vec<u8>, refs: u64, ver: u64, stale: bool }
 impl Keyed for Watched { fn key(e: Self) -> [u8] { e.k } }
 
 /// A key with clients blocked on it, oldest first.
@@ -103,9 +104,34 @@ impl Keyed for Waited { fn key(e: Self) -> [u8] { e.k } }
 
 /// A key some client keeps a local copy of.
 pub struct Tracked { k: Vec<u8>, ids: Vec<u64> }
+/// Copies to invalidate: who holds one (nobody named: whoever listens to all), and who made the
+/// change, 0 if nobody did.
+pub struct Stale { k: Vec<u8>, ids: Vec<u64>, by: u64 }
+
 impl Keyed for Tracked { fn key(e: Self) -> [u8] { e.k } }
 
+/// Large values on their way out. Another thread frees them, so that no client waits for it.
+pub struct Trash {
+    n: u64
+    tables: Vec<Dict<Entry>>
+    lists: Pool<Ring>
+    hashes: Pool<Hash>
+    sets: Pool<MSet>
+    zsets: Pool<ZSet>
+    streams: Pool<Stream>
+    docs: Pool<Doc>
+    vecs: Pool<VecSet>
+    jobs: Pool<Jobs>
+}
+
+pub fn Trash.new() -> Trash {
+    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new() }
+}
+
+const LARGE: u64 = 16_384 // from this size on, values are freed later
+
 pub struct Shard {
+    trash: Trash
     id: u64
     sk: std.crypto.SipKey
     now: i64      // ms, never goes back
@@ -130,7 +156,7 @@ pub struct Shard {
     track: Dict<Tracked>
     leases: Dict<Lease>
     events: Vec<Event>
-    stale: Vec<Tracked> // copies to invalidate: key and the clients that hold one
+    stale: Vec<Stale>
     // log
     logging: bool
     clk: u64
@@ -158,7 +184,7 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(),
         mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
-        hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [],
+        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [],
         logging: false, clk: 0, epoch: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, side: std.bytes.Bytes.new(),
         sweep_db: 0, sweep_at: 0, hits: 0, misses: 0, expired: 0, evicted: 0
@@ -186,7 +212,7 @@ pub struct Call {
     enlist: bool  // when it blocks, put `client` in line at every key
     track: bool   // remember that `client` keeps copies of the keys it reads
     events: Vec<Event>
-    stale: Vec<Tracked>
+    stale: Vec<Stale>
     grew: i64     // change in memory held, added up until someone takes it
     changes: u64  // changes made, added up in the same way
 }
@@ -360,15 +386,16 @@ fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
 
 /// Tells everyone who asked about this key: watchers, waiting clients, local caches, listeners.
 fn Shard.fire(mut s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
+    let by = if class == N_EXPIRED || class == N_EVICTED { 0 } else { c.client }
     if s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 {
         let sk = scoped(c.db, k)
-        if s.watch.find(s.sk, sk) is .Some(w) { s.watch.ents[w].ver += 1 }
+        if s.watch.find(s.sk, sk) is .Some(w) { if s.watch.ents[w].stale && class == N_EXPIRED { s.watch.ents[w].stale = false } else { s.watch.ents[w].ver += 1 } }
         if s.wait.find(s.sk, sk).is_some() && !c.ready.contains(sk) { c.ready.push(sk.clone()) }
         if s.track.find(s.sk, k) is .Some(t) {
-            if s.track.remove(s.sk, t) is .Some(e) { s.stale.push(move e) }
+            if s.track.remove(s.sk, t) is .Some(e) { s.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by }) }
         }
     }
-    if s.bcast { s.stale.push(Tracked { k: own(k), ids: [] }) }
+    if s.bcast { s.stale.push(Stale { k: own(k), ids: [], by }) }
     if (s.cfg.notify & class) != 0 { s.tell(c, k, class, name) }
 }
 
@@ -392,13 +419,28 @@ pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     let .Some(e) = s.ks[c.db].remove(s.sk, i) else { return }
     s.mem -= e.size
     if e.exp != 0 { s.exps[c.db] -= 1 }
-    s.free(e.kind, e.id)
+    s.free(e.kind, e.id, e.size)
     c.dirty += 1
     if s.hooks { s.fire(mut c, Keyed.key(e), class, name) }
 }
 
 /// Takes the value of a pool out of use.
-pub fn Shard.free(mut s: Shard, kind: Kind, id: u32) {
+pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
+    if size >= LARGE {
+        s.trash.n += 1
+        match kind {
+            .Str | .Lock => { s.trash.n -= 1 }
+            .List => s.trash.lists.items.push(s.lists.take(id, Ring.new()))
+            .Hash => s.trash.hashes.items.push(s.hashes.take(id, Hash.new()))
+            .Set => s.trash.sets.items.push(s.sets.take(id, MSet.new()))
+            .ZSet => s.trash.zsets.items.push(s.zsets.take(id, ZSet.new()))
+            .Stream => s.trash.streams.items.push(s.streams.take(id, Stream.new()))
+            .Json => s.trash.docs.items.push(s.docs.take(id, Doc.new()))
+            .Vectors => s.trash.vecs.items.push(s.vecs.take(id, VecSet.new()))
+            .Jobs => s.trash.jobs.items.push(s.jobs.take(id, Jobs.new()))
+        }
+        return
+    }
     match kind {
         .Str | .Lock => {}
         .List => { let _ = s.lists.take(id, Ring.new()) }
@@ -456,7 +498,7 @@ pub fn Shard.set_val(mut s: Shard, db: u64, i: u64, v: [u8]) {
 fn Shard.to_str(mut s: Shard, db: u64, i: u64) {
     let kind = s.ks[db].ents[i].kind
     let id = s.ks[db].ents[i].id
-    s.free(kind, id)
+    s.free(kind, id, s.ks[db].ents[i].size)
     s.ks[db].ents[i].kind = .Str
     s.ks[db].ents[i].id = 0
     let kl = s.ks[db].ents[i].klen.to_u64()
@@ -471,6 +513,9 @@ pub fn Shard.keys(s: Shard, db: u64) -> u64 { s.ks[db].len() }
 
 /// Empties one database, or all of them.
 pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
+    // Who keeps copies hears about this once, not key by key.
+    let bcast = std.mem.replace(mut s.bcast, false)
+    s.track.clear()
     for d in 0..s.ks.len() {
         if db is .Some(x) && x != d { continue }
         if s.hooks || s.snapping {
@@ -490,19 +535,29 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         s.exps[d] = 0
         for e in old.ents {
             s.mem -= e.size
-            if db.is_some() { s.free(e.kind, e.id) }
+            if db.is_some() { s.free(e.kind, e.id, e.size) }
         }
+        if old.ents.len() > 0 { s.trash.n += old.ents.len(); s.trash.tables.push(move old) }
     }
     if db.is_none() {
-        s.lists = Pool.new()
-        s.hashes = Pool.new()
-        s.sets = Pool.new()
-        s.zsets = Pool.new()
-        s.streams = Pool.new()
-        s.docs = Pool.new()
-        s.vecs = Pool.new()
-        s.jobs = Pool.new()
+        let lists = std.mem.replace(mut s.lists, Pool.new())
+        if s.trash.lists.items.len() == 0 { s.trash.lists = move lists }
+        let hashes = std.mem.replace(mut s.hashes, Pool.new())
+        if s.trash.hashes.items.len() == 0 { s.trash.hashes = move hashes }
+        let sets = std.mem.replace(mut s.sets, Pool.new())
+        if s.trash.sets.items.len() == 0 { s.trash.sets = move sets }
+        let zsets = std.mem.replace(mut s.zsets, Pool.new())
+        if s.trash.zsets.items.len() == 0 { s.trash.zsets = move zsets }
+        let streams = std.mem.replace(mut s.streams, Pool.new())
+        if s.trash.streams.items.len() == 0 { s.trash.streams = move streams }
+        let docs = std.mem.replace(mut s.docs, Pool.new())
+        if s.trash.docs.items.len() == 0 { s.trash.docs = move docs }
+        let vecs = std.mem.replace(mut s.vecs, Pool.new())
+        if s.trash.vecs.items.len() == 0 { s.trash.vecs = move vecs }
+        let jobs = std.mem.replace(mut s.jobs, Pool.new())
+        if s.trash.jobs.items.len() == 0 { s.trash.jobs = move jobs }
     }
+    s.bcast = bcast
     c.dirty += 1
 }
 

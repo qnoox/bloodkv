@@ -72,16 +72,17 @@ pub struct Cx {
     limits: engine.Limits
     scripts: Option<Machine>
     functions: Option<Machine>
+    told: Vec<u8>   // the last error counted inside a script or transaction
     libs_new: bool  // functions changed: write them down once no shard is held
 }
 
 /// Stands in while the real one is lent out.
 pub fn Cx.blank() -> Cx {
-    Cx { id: 0, c: engine.Call.new(0), clock: Watch { base: 0 }, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, libs_new: false }
+    Cx { id: 0, c: engine.Call.new(0), clock: Watch { base: 0 }, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, told: [], libs_new: false }
 }
 
 pub fn Cx.new(srv: Server, id: u64) -> Cx needs { std.sys.Clock } {
-    let cx = Cx { id, c: engine.Call.new(0), clock: Watch.start(), conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, libs_new: false }
+    let cx = Cx { id, c: engine.Call.new(0), clock: Watch.start(), conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, told: [], libs_new: false }
     cx.refresh(srv)
     cx
 }
@@ -187,6 +188,7 @@ pub fn Conn.publish_info(mut cn: Conn, srv: Server, cx: Cx) {
     cn.now.v3 = cn.o.v3
     cn.now.blocked = cn.blocked
     cn.now.track = cn.track
+    cn.now.redir = if cn.track { cn.redirect.to_i64() } else { -1 }
     std.sync.Mutex.with(rs[cx.id].value) { mut v =>
         while v.len() <= cn.slot { v.push(Info.new()) }
         if cn.fresh { v[cn.slot] = cn.now.clone(); cn.fresh = false } else {
@@ -200,6 +202,10 @@ pub fn Conn.publish_info(mut cn: Conn, srv: Server, cx: Cx) {
             v[cn.slot].qbuf = cn.now.qbuf
             v[cn.slot].oll = cn.now.oll
             v[cn.slot].cmd = cn.now.cmd
+            v[cn.slot].got = cn.now.got
+            v[cn.slot].put = cn.now.put
+            v[cn.slot].ran = cn.now.ran
+            v[cn.slot].redir = cn.now.redir
             v[cn.slot].v3 = cn.now.v3
             v[cn.slot].blocked = cn.now.blocked
             v[cn.slot].track = cn.now.track
@@ -214,6 +220,7 @@ pub fn Conn.leave(mut cn: Conn, srv: Server, mut cx: Cx) {
     cn.unsubscribe_all(srv)
     if cn.track { cn.untrack(srv) }
     if cn.now.monitor { cn.stop_monitor(srv) }
+    retune(srv, cn.to, cn.form(), true)
     let rs = srv.rosters.view_linear()
     std.sync.Mutex.with(rs[cx.id].value) { mut v => if cn.slot < v.len() { v[cn.slot] = Info.new() } }
     let _ = std.sync.Atomic.fetch_sub(srv.clients, 1, .Relaxed)
@@ -323,26 +330,43 @@ fn refuse(mut cn: Conn, msg: str) {
 
 /// Runs one command: finds it, checks that it may run, queues it or does it.
 pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std.sys.Clock } {
-    let m = srv.meters.view_linear()
     let mark = cn.o.b.len()
-    let started = cx.c.us
     if cn.mute == 2 { cn.mute = 3 }
-    let .Some(row) = srv.db.lookup(a.get(0)) else { refuse(mut cn, unknown(a)); bump(m[cx.id], M_ERRORS, 1); cn.quiet(mark); return }
+    cn.now.ran += 1
+    handle_one(srv, mut cx, mut cn, a, mark)
+    if cn.o.b.len() > mark && cn.o.b.view_of()[mark] == '-' { count_error(srv, mut cx, a, cn.o.b.view_of()[mark..cn.o.b.len()]) }
+    if cn.mute != 0 { cn.quiet(mark) }
+}
+
+/// Counts an error unless a script passed on one that was counted already.
+@cold
+fn count_error(srv: Server, mut cx: Cx, a: engine.Args, d: [u8]) {
+    if cx.told.len() == 0 || !d.starts_with(cx.told) { note_error(srv, d, if srv.db.lookup(a.get(0)) is .Some(r) { (engine.spec(r).flags & engine.SCR) != 0 } else { false }) }
+    cx.told.clear()
+}
+
+@inline
+fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) needs { std.sys.Clock } {
+    let m = srv.meters.view_linear()
+    let started = cx.c.us
+    let .Some(row) = srv.db.lookup(a.get(0)) else { refuse(mut cn, unknown(a)); return }
     let sp = engine.spec(row)
+    let full = row
     let each = M_EACH + row * 4
     cn.now.cmd = row + 1
     if cn.seen != cx.ver { cn.settle(cx) }
     if !engine.arity_ok(sp, a.n()) {
         refuse(mut cn, "ERR wrong number of arguments for '${engine.lower(a.get(0))}' command")
         bump(m[cx.id], each + 2, 1)
-        cn.quiet(mark)
         return
     }
     if a.n() > 1 && sub_named(sp.id) {
-        let why = engine.sub_fault(sp, a)
-        if why.len() > 0 { refuse(mut cn, why); bump(m[cx.id], each + 2, 1); cn.quiet(mark); return }
+        let why = engine.sub_fault(sp, a, mut full)
+        each = M_EACH + full * 4
+        cn.now.cmd = full + 1
+        if why.len() > 0 { refuse(mut cn, why); bump(m[cx.id], each + 2, 1); return }
     }
-    if !cn.free && !allowed(srv, cx, mut cn, row, sp, a) { bump(m[cx.id], each + 2, 1); cn.quiet(mark); return }
+    if !cn.free && !allowed(srv, cx, mut cn, row, sp, a) { bump(m[cx.id], each + 2, 1); return }
     if cn.subs.len() + cn.psubs.len() + cn.ssubs.len() > 0 && !cn.o.v3 && !fits_subscriber(sp.id) {
         cn.o.err("ERR Can't execute '${engine.lower(a.get(0))}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
         return
@@ -356,7 +380,6 @@ pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
         cn.queue(a)
         cn.o.simple("QUEUED")
-        cn.quiet(mark)
         return
     }
     if (sp.flags & engine.OOM) != 0 && cx.conf.maxmemory > 0 && over(srv, cx) && !make_room(srv, mut cx) {
@@ -372,11 +395,11 @@ pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std
     if cn.caching != 0 && sp.id != .Client { cn.caching = 0 }
     if sp.scope != .Server {
         if (sp.flags & engine.BLK) != 0 {
-            if run_waiting(srv, mut cx.c, row, cn.id, a, mut cn.o) { cn.blocked = true }
+            if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true; cx.tick(); return }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
         wrote(srv, mut cx, mut cn)
-        if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv, cn.to) }
-        if cx.c.ready.len() > 0 { serve(srv, mut cx.c, cx.conf.engine.notify) }
+        if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv) }
+        if cx.c.ready.len() > 0 { serve(srv, mut cx) }
         if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
     } else {
         let w = engine.World.none(srv.db)
@@ -388,13 +411,7 @@ pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std
     }
     let failed = cn.o.b.len() > mark && cn.o.b.view_of()[mark] == '-'
     cx.tick()
-    let us = cx.c.us - started
-    bump(m[cx.id], M_CMDS, 1)
-    bump(m[cx.id], each, 1)
-    bump(m[cx.id], each + 1, if us > 0 { us.to_u64() } else { 0 })
-    if failed { bump(m[cx.id], each + 3, 1); bump(m[cx.id], M_ERRORS, 1) }
-    if us >= cx.conf.slow_us && cx.conf.slow_us >= 0 && !cn.blocked && sp.id != .Slowlog { note_slow(srv, cx, cn, us, a) }
-    cn.quiet(mark)
+    ran(srv, cx, cn, full, sp, cx.c.us - started, failed, a)
 }
 
 /// Honors CLIENT REPLY OFF and SKIP.
@@ -437,16 +454,16 @@ fn allowed(srv: Server, cx: Cx, mut cn: Conn, row: u64, sp: engine.Spec, a: engi
     match cx.users[i].may(row, a) {
         .No => return true
         .Command => {
-            note_denied(srv, cn, "command", if a.n() > 1 && sub_named(sp.id) { "$name|${engine.lower(a.get(1))}" } else { name.clone() })
+            note_denied(srv, cx, cn, cn.user, "command", if a.n() > 1 && sub_named(sp.id) { "$name|${engine.lower(a.get(1))}" } else { name.clone() }, "toplevel")
             let n = if a.n() > 1 && sub_named(sp.id) { "$name|${engine.lower(a.get(1))}" } else { name }
             refuse(mut cn, "NOPERM User ${cn.user} has no permissions to run the '$n' command")
         }
         .Key { name: k } => {
-            note_denied(srv, cn, "key", std.text.from_utf8_lossy(k))
+            note_denied(srv, cx, cn, cn.user, "key", std.text.from_utf8_lossy(k), "toplevel")
             refuse(mut cn, "NOPERM No permissions to access a key")
         }
         .Channel { name: k } => {
-            note_denied(srv, cn, "channel", std.text.from_utf8_lossy(k))
+            note_denied(srv, cx, cn, cn.user, "channel", std.text.from_utf8_lossy(k), "toplevel")
             refuse(mut cn, "NOPERM No permissions to access a channel")
         }
     }
@@ -465,28 +482,6 @@ pub fn wrote(srv: Server, mut cx: Cx, mut cn: Conn) {
     if cx.c.grew != 0 {
         if cx.conf.maxmemory > 0 { let _ = std.sync.Atomic.fetch_add(srv.used, cx.c.grew, .Relaxed) }
         cx.c.grew = 0
-    }
-}
-
-fn note_slow(srv: Server, cx: Cx, cn: Conn, us: i64, a: engine.Args) {
-    let v: Vec<Vec<u8>> = []
-    let n = a.n()
-    for i in 0..std.num.min(n, 32) {
-        if i == 31 && n > 32 { v.push(engine.own("... (${n - 31} more arguments)")); break }
-        let d = a.get(i)
-        if d.len() > 128 {
-            let t = engine.own(d[0..128])
-            t.push_bytes("... (${d.len() - 128} more bytes)")
-            v.push(move t)
-        } else { v.push(engine.own(d)) }
-    }
-    let max = cx.conf.slow_max
-    let at = cx.c.us / 1_000_000
-    std.sync.Mutex.with(srv.slow) { mut l =>
-        let id = l.next
-        l.next += 1
-        l.list.push(Slow { id, at, us, args: v.clone(), addr: cn.now.addr.clone(), name: cn.now.name.clone() })
-        while l.list.len() > max { let _ = l.list.try_remove(0) }
     }
 }
 
@@ -579,7 +574,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     wrote(srv, mut cx, mut cn)
     cx.c.nested = false
     cx.tick()
-    if cx.c.ready.len() > 0 { serve(srv, mut cx.c, cx.conf.engine.notify) }
+    if cx.c.ready.len() > 0 { serve(srv, mut cx) }
     spread(srv, mut cx.c, cx.conf.engine.notify)
 }
 
@@ -587,32 +582,53 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
 pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } {
     let row = srv.db.lookup(a.get(0)) ?? 0
     let sp = engine.spec(row)
+    let full = row
+    if a.n() > 1 && sub_named(sp.id) { let _ = engine.sub_fault(sp, a, mut full) }
     let mark = o.b.len()
+    cx.tick()
+    let from = cx.c.us
     cx.c.db = cn.db
     cx.c.v3 = o.v3
     cx.c.client = cn.to
     cx.c.nested = true
-    if !cn.free && !allowed_held(cx, cn, row, a, mut o) { return }
+    if !cn.free && !allowed_held(srv, cx, cn, row, a, mut o) { return }
     if sp.scope != .Server {
         w.run(mut cx.c, sp, a, mut o)
-        if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv, cn.to) }
+        if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv) }
     } else { special(srv, mut cx, mut cn, sp, a, mut w, mut o) }
     cx.c.nested = false
-    let m = srv.meters.view_linear()
-    bump(m[cx.id], M_CMDS, 1)
-    bump(m[cx.id], M_EACH + row * 4, 1)
-    if o.b.len() > mark && o.b.view_of()[mark] == '-' { bump(m[cx.id], M_EACH + row * 4 + 3, 1); bump(m[cx.id], M_ERRORS, 1) }
+    let failed = o.b.len() > mark && o.b.view_of()[mark] == '-'
+    if failed {
+        let d = o.b.view_of()[mark..o.b.len()]
+        if cx.told.len() == 0 || !d.starts_with(cx.told) { note_error(srv, d, false) }
+        cx.told.clear()
+        // Without its line end: a script adds where it happened.
+        cx.told.push_bytes(d[0..d.len() - 2])
+    }
+    cx.tick()
+    ran(srv, cx, cn, full, sp, cx.c.us - from, failed, a)
 }
 
-fn allowed_held(cx: Cx, cn: Conn, row: u64, a: engine.Args, mut o: engine.Out) -> bool {
-    let .Some(i) = cx.user(cn.user) else { o.err("NOPERM"); return false }
-    match cx.users[i].may(row, a) {
-        .No => return true
-        .Command => o.err("NOPERM User ${cn.user} has no permissions to run the '${engine.lower(a.get(0))}' command")
-        .Key { .. } => o.err("NOPERM No permissions to access a key")
-        .Channel { .. } => o.err("NOPERM No permissions to access a channel")
-    }
+fn allowed_held(srv: Server, cx: Cx, cn: Conn, row: u64, a: engine.Args, mut o: engine.Out) -> bool {
+    let why = refusal(srv, cx, cn, row, a, "multi")
+    if why.len() == 0 { return true }
+    o.err(why)
     false
+}
+
+/// Why a command inside a transaction or script may not run; empty when it may.
+fn refusal(srv: Server, cx: Cx, cn: Conn, row: u64, a: engine.Args, place: str) -> str {
+    let .Some(i) = cx.user(cn.user) else { return "NOPERM" }
+    match cx.users[i].may(row, a) {
+        .No => ""
+        .Command => {
+            let n = if a.n() > 1 && sub_named(engine.spec(row).id) { "${engine.lower(a.get(0))}|${engine.lower(a.get(1))}" } else { engine.lower(a.get(0)) }
+            note_denied(srv, cx, cn, cn.user, "command", n, place)
+            "NOPERM User ${cn.user} has no permissions to run the '$n' command"
+        }
+        .Key { name: k } => { note_denied(srv, cx, cn, cn.user, "key", std.text.from_utf8_lossy(k), place); "NOPERM No permissions to access a key" }
+        .Channel { name: k } => { note_denied(srv, cx, cn, cn.user, "channel", std.text.from_utf8_lossy(k), place); "NOPERM No permissions to access a channel" }
+    }
 }
 
 // ---- subscriptions ----

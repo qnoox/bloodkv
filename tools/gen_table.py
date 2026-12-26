@@ -84,7 +84,7 @@ sort_ro -2 rM 1 1 1 generic a
 flushdb -1 w 0 0 0 server a
 flushall -1 w 0 0 0 server a
 swapdb 3 wF 0 0 0 server a
-memory -2 r 2 2 1 server k
+memory -2 r 2 2 1 server s
 lpush -3 wdF 1 1 1 list o
 rpush -3 wdF 1 1 1 list o
 lpushx -3 wdF 1 1 1 list o
@@ -396,5 +396,14 @@ for l in SUBS.strip().splitlines():
     n,rest=l.split(' ',1)
     out.append(f'        .{n.capitalize()} => "{rest}"')
 out+=['        _ => ""','    }','}']
+names=[]; bases=[]
+for l in SUBS.strip().splitlines():
+    n,*rest=l.split(' ')
+    bases.append(f'        .{n.capitalize()} => {len(names)}')
+    names+=[f'"{n}|{x.split(":")[0]}"' for x in rest]
+out+=['','/// All subcommands in one row, those of a command side by side.',f'pub const SUBS: u64 = {len(names)}',
+'','pub fn sub_name(i: u64) -> str { SUB_NAMES[i] }','',f'const SUB_NAMES: [str; {len(names)}] = [']
+for i in range(0,len(names),10): out.append('    '+', '.join(names[i:i+10])+',')
+out+=[']','','/// Where the subcommands of a command start.','pub fn sub_base(id: Cmd) -> u64 {','    match id {']+bases+['        _ => 0','    }','}']
 open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','engine','table.blood'),'w').write('\n'.join(out)+'\n')
 print(len(rows))

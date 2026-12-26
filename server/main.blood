@@ -119,7 +119,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
         if !(host == "::1" || host.starts_with("127.")) { outside = true }
         let text = if host.contains(":") { "[$host]:${conf.port}" } else { "$host:${conf.port}" }
         let addr = std.sys.SocketAddr.parse_bytes(text) ?? fail engine.Bad { msg: "cannot understand the address '$host'" }
-        if outside && conf.protected && conf.requirepass.len() == 0 && users.len() == 0 {
+        if outside && conf.protected && conf.requirepass.len() == 0 && users.len() == 0 && conf.aclfile.len() == 0 {
             fail engine.Bad { msg: "refusing to listen on $host without a password: set --requirepass, or --protected-mode no if the network is safe" }
         }
         let l = try { std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 })? } catch {
@@ -136,6 +136,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
     let srv = Server {
         db: engine.Db.new(shards, conf.databases, sk, seed)
         run_id: hex40(sk.hash13(b"run"), sk.hash13(b"id"))
+        conf_path: if args.len() > 0 && !args[0].starts_with("-") { (try std.sys.Fs.resolve(args[0])).ok() ?? args[0].clone() } else { "" }
         started: clock.us()
         params: std.sync.Mutex.new(move table)
         ver: std.sync.Atomic.new(1)
@@ -155,10 +156,13 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
         rosters: Vec.with_capacity(n)
         meters: Vec.with_capacity(n)
         slow: std.sync.Mutex.new(SlowLog { list: [], next: 0 })
+        tally: std.sync.Mutex.new(Tally.new())
         denied: std.sync.Mutex.new([])
         salt: std.sync.Atomic.new(sk.hash13(b"salt"))
         sweeping: std.sync.Atomic.new(1)
         rss: std.sync.Atomic.new(0)
+        cpu_user: std.sync.Atomic.new(0)
+        cpu_sys: std.sync.Atomic.new(0)
         ringed: std.sync.Atomic.new(0)
         pid: std.sync.Atomic.new(std.sys.Process.pid().to_u64())
         durable: std.sync.Atomic.new(std.u64.MAX)
@@ -179,13 +183,14 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
         srv.boxes.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Post { mail: [], asleep: false, bell: Vec.new_linear() })))
         srv.rosters.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new([])))
     }
-    for _ in 0..(n + 3) {
-        let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_EACH + engine.COMMANDS * 4)
-        for _ in 0..(M_EACH + engine.COMMANDS * 4) { m.push_linear(std.sync.Atomic.new(0)) }
+    for _ in 0..(n + 4) { // the reactors, the helpers, and one that all may write to
+        let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_ALL)
+        for _ in 0..M_ALL { m.push_linear(std.sync.Atomic.new(0)) }
         srv.meters.push_linear(move m)
     }
     for i in 0..srv.db.shards() { srv.db.on(i) { mut s => s.cfg = conf.engine; s.rehook() } }
-    let why = bring_back(srv, conf)
+    let why = accounts(srv, conf, users)
+    if why.len() == 0 { why = bring_back(srv, conf) }
     if why.len() > 0 {
         for r in raw { shut_raw(r) }
         srv.close()
@@ -219,6 +224,26 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
 }
 
 /// Loads what the last run left behind, before anybody connects. Answers what went wrong, if anything.
+fn accounts(srv: Server, conf: Conf, lines: Vec<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v: Vec<User> = []
+    if conf.aclfile.len() > 0 {
+        if lines.len() > 0 { return "accounts come either from the config file or from an ACL file, not from both" }
+        let path = placed(Cx.new(srv, 0), conf.aclfile)
+        let t = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => return "cannot read the ACL file $path: $kind" }
+        try { v = parse_users(srv, t, conf.chans_open, path)? } catch { engine.Bad { msg } => return msg.clone() }
+    } else {
+        for w in lines { if w.len() > 0 { try { v.push(read_user(srv, w, conf.chans_open, v, "user ${w[0]}: ")?) } catch { engine.Bad { msg } => return msg.clone() } } }
+        let has = false
+        for u in v { if u.name == "default" { has = true } }
+        if !has { v.push(default_user(conf.requirepass)) }
+    }
+    for u in v {
+        if u.name == "default" && u.on && u.nopass && srv.outside && conf.protected { return "refusing to serve other machines while the default user has no password: give it one, or set --protected-mode no if the network is safe" }
+    }
+    set_users(srv, v)
+    ""
+}
+
 fn bring_back(srv: Server, conf: Conf) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let from = std.sys.Clock.now()
     let cx = Cx.new(srv, 0)
@@ -278,7 +303,7 @@ fn wait_for_end(srv: Server) needs { std.sys.Signals, std.sys.Clock } {
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_ver, libs_ver, run, running, busy, kill, disk, vault, boxes, rosters, meters, slow, denied, salt, sweeping, rss, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, stop, ops, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_ver, libs_ver, run, running, busy, kill, disk, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, stop, ops, .. } = move srv
     db.close()
     let _ = std.sync.Mutex.into_inner(move params)
     let _ = std.sync.Mutex.into_inner(move users)
@@ -294,6 +319,7 @@ fn Server.close(move srv: Server) needs { std.sys.Fs } {
     disk.close()
     { let v = std.sync.Mutex.into_inner(move vault); v.drain_with { move x => x.close() } }
     let _ = std.sync.Mutex.into_inner(move slow)
+    let _ = std.sync.Mutex.into_inner(move tally)
     let _ = std.sync.Mutex.into_inner(move denied)
     boxes.drain_with { move b =>
         let Post { bell, .. } = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move b))
@@ -309,6 +335,8 @@ fn Server.close(move srv: Server) needs { std.sys.Fs } {
     let _ = std.sync.Atomic.into_inner(move salt)
     let _ = std.sync.Atomic.into_inner(move sweeping)
     let _ = std.sync.Atomic.into_inner(move rss)
+    let _ = std.sync.Atomic.into_inner(move cpu_user)
+    let _ = std.sync.Atomic.into_inner(move cpu_sys)
     let _ = std.sync.Atomic.into_inner(move ringed)
     let _ = std.sync.Atomic.into_inner(move pid)
     let _ = std.sync.Atomic.into_inner(move durable)
