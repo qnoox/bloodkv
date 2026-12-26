@@ -5,6 +5,7 @@ pub struct Db {
     cells: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Shard>>>>
     mask: u64
     sk: std.crypto.SipKey
+    turn: std.sync.Atomic<u64> // which shard gives up a key next
     names: Vec<u16> // open-addressed: hash of a command name to its row + 1
 }
 
@@ -23,7 +24,7 @@ pub fn Db.new(shards: u64, dbs: u64, sk: std.crypto.SipKey, seed: u64) -> Db {
         let v: Vec<Shard> = [Shard.new(i, sk, dbs, seed)]
         cells.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move v)))
     }
-    Db { cells: move cells, mask: n - 1, sk, names: move names }
+    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names }
 }
 
 pub fn Db.close(move db: Db) {
@@ -53,6 +54,8 @@ pub fn Db.lookup(db: Db, name: [u8]) -> Option<u64> {
 
 @inline
 pub fn arity_ok(sp: Spec, n: u64) -> bool { if sp.arity >= 0 { n.to_i64() == sp.arity } else { n.to_i64() >= 0 - sp.arity } }
+
+pub fn Db.next_victim(db: Db) -> u64 { std.sync.Atomic.fetch_add(db.turn, 1, .Relaxed) & db.mask }
 
 pub fn Db.shards(db: Db) -> u64 { db.mask + 1 }
 
@@ -140,7 +143,7 @@ pub fn note_shard(mut ids: Vec<u64>, i: u64) { if !ids.contains(i) { ids.push(i)
 
 /// Locks the given shards, which must be in ascending order, and hands them out together.
 pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) {
-    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards() }
+    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards(), batch: false, batched: std.bytes.Bytes.new(), parts: 0 }
     for i in 0..ids.len() { w.at[ids[i]] = i.to_u8() }
     db.hold_rest(ids, 0, mut w, f)
 }
@@ -162,39 +165,57 @@ fn Db.hold_rest(db: Db, ids: [u64], at: u64, mut w: World, f: (mut World) -> ())
     }
 }
 
+/// Where a SCAN is.
+struct Walk { i: u64, at: u64, fresh: bool, left: u64, n: u64, next: u64, done: bool }
+
 /// `SCAN cursor [MATCH p] [COUNT n] [TYPE t]`. The cursor names a shard and a place in it, so each
 /// call locks one shard at a time.
 pub fn Db.scan(db: Db, mut c: Call, a: Args, mut o: Out) {
     try {
         let cur = cursor(a.get(1))?
         let q = scan_opts(a, 2)?
-        let i = cur >> 40
-        let at = cur & 0xff_ffff_ffff
-        if i >= db.shards() { o.arr(2); o.bulk(b"0"); o.arr(0); return }
-        let left = q.count
+        let w = walk_from(cur, q)
         let mark = o.b.len()
-        let n: u64 = 0
-        let next: u64 = 0
-        let fresh = cur == 0 || at == 0
-        while i < db.shards() {
-            let stop: u64 = 0
-            db.on(i) { mut s =>
-                let from = if fresh { s.keys(c.db) } else { at }
-                stop = s.scan_keys(c, a, q, from, mut left, mut n, mut o)
-            }
-            if stop > 0 { next = (i << 40) | stop; break }
-            i += 1
-            fresh = true
-            if left == 0 && i < db.shards() { next = i << 40; break }
-        }
-        o.wrap(mark, '*', n)
-        let mid = o.b.len()
-        o.arr(2)
-        put_cursor(mut o, next)
-        let end = o.b.len()
-        let d = o.b.slice_mut(mark, end)
-        std.slice.rotate(mut d, 0, mid - mark, end - mark)
+        while w.i < db.shards() && !w.done { db.on(w.i) { mut s => s.walk(c, a, q, db.mask, mut w, mut o) } }
+        w.finish(mark, mut o)
     } catch { Bad { msg } => o.err(msg) }
+}
+
+/// The same, in a transaction or script that already holds every shard.
+pub fn World.scan(mut w: World, mut c: Call, a: Args, mut o: Out) {
+    try {
+        let cur = cursor(a.get(1))?
+        let q = scan_opts(a, 2)?
+        let k = walk_from(cur, q)
+        let mark = o.b.len()
+        while k.i <= w.mask && !k.done { let j = w.at[k.i].to_u64(); w.held[j][0].walk(c, a, q, w.mask, mut k, mut o) }
+        k.finish(mark, mut o)
+    } catch { Bad { msg } => o.err(msg) }
+}
+
+fn walk_from(cur: u64, q: ScanOpts) -> Walk {
+    let at = cur & 0xff_ffff_ffff
+    Walk { i: cur >> 40, at, fresh: at == 0, left: q.count, n: 0, next: 0, done: false }
+}
+
+fn Shard.walk(s: Shard, c: Call, a: Args, q: ScanOpts, mask: u64, mut w: Walk, mut o: Out) {
+    let from = if w.fresh { s.keys(c.db) } else { w.at }
+    let stop = s.scan_keys(c, a, q, from, mut w.left, mut w.n, mut o)
+    if stop > 0 { w.next = (w.i << 40) | stop; w.done = true; return }
+    w.i += 1
+    w.fresh = true
+    if w.left == 0 && w.i <= mask { w.next = w.i << 40; w.done = true }
+}
+
+/// Puts the cursor in front of the keys already written.
+fn Walk.finish(w: Walk, mark: u64, mut o: Out) {
+    o.wrap(mark, '*', w.n)
+    let mid = o.b.len()
+    o.arr(2)
+    put_cursor(mut o, w.next)
+    let end = o.b.len()
+    let d = o.b.slice_mut(mark, end)
+    std.slice.rotate(mut d, 0, mid - mark, end - mark)
 }
 
 /// Runs a command whose key lives in this shard, and logs it.
@@ -204,18 +225,94 @@ pub fn Shard.run(mut s: Shard, mut c: Call, sp: Spec, a: Args, mut o: Out) {
     c.dirty = 0
     c.fx_on = false
     let mark = o.b.len()
+    let mem = s.mem
     try { s.exec(mut c, sp.id, a, mut o)? } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    c.grew += s.mem.to_i64() - mem.to_i64()
     if c.dirty > 0 && s.logging {
         s.clk += 1
         let t = s.clk
         s.record(mut c, t, a)
     }
+    if c.block && c.enlist { s.enlist(c, a.get(sp.first.to_u64())) }
+    if c.track && (sp.flags & R) != 0 { s.note_copy(c, a.get(sp.first.to_u64())) }
+    if s.hooks { s.hand_over(mut c) }
 }
+
+/// Moves what the shard has to tell others into the call, to be sent once the lock is gone.
+pub fn Shard.hand_over(mut s: Shard, mut c: Call) {
+    if s.events.len() > 0 { for e in std.mem.take(mut s.events) { c.events.push(Event { db: e.db, name: e.name.clone(), key: e.key.clone() }) } }
+    if s.stale.len() > 0 { for e in std.mem.take(mut s.stale) { c.stale.push(Tracked { k: e.k.clone(), ids: e.ids.clone() }) } }
+}
+
+/// Puts the client in line at a key.
+fn Shard.enlist(mut s: Shard, c: Call, k: [u8]) {
+    let name = scoped(c.db, k)
+    if s.wait.find(s.sk, name) is .Some(i) {
+        if !s.wait.ents[i].ids.contains(c.client) { s.wait.ents[i].ids.push(c.client) }
+    } else {
+        let _ = s.wait.add(s.sk, Waited { k: move name, ids: [c.client] })
+        s.hooks = true
+    }
+}
+
+/// Takes a client out of line at a key, given as database and name together.
+pub fn Shard.unlist(mut s: Shard, name: [u8], client: u64) {
+    let .Some(i) = s.wait.find(s.sk, name) else { return }
+    for j in 0..s.wait.ents[i].ids.len() {
+        if s.wait.ents[i].ids[j] == client { let _ = s.wait.ents[i].ids.try_remove(j); break }
+    }
+    if s.wait.ents[i].ids.len() == 0 { let _ = s.wait.remove(s.sk, i); s.rehook() }
+}
+
+/// Who waits at a key, first come first.
+pub fn Shard.waiting(s: Shard, name: [u8]) -> Vec<u64> {
+    let .Some(i) = s.wait.find(s.sk, name) else { return [] }
+    s.wait.ents[i].ids.clone()
+}
+
+fn Shard.note_copy(mut s: Shard, c: Call, k: [u8]) {
+    if s.track.find(s.sk, k) is .Some(i) {
+        if !s.track.ents[i].ids.contains(c.client) { s.track.ents[i].ids.push(c.client) }
+    } else {
+        let _ = s.track.add(s.sk, Tracked { k: own(k), ids: [c.client] })
+        s.hooks = true
+    }
+}
+
+/// Starts watching a key; answers its version.
+pub fn Shard.watch_key(mut s: Shard, mut c: Call, k: [u8]) -> u64 {
+    if c.now > s.now { s.now = c.now }
+    let _ = s.find(mut c, hashed(s.sk, k))
+    let name = scoped(c.db, k)
+    if s.watch.find(s.sk, name) is .Some(i) { s.watch.ents[i].refs += 1; return s.watch.ents[i].ver }
+    let _ = s.watch.add(s.sk, Watched { k: move name, refs: 1, ver: 1 })
+    s.hooks = true
+    1
+}
+
+pub fn Shard.unwatch(mut s: Shard, name: [u8]) {
+    let .Some(i) = s.watch.find(s.sk, name) else { return }
+    s.watch.ents[i].refs -= 1
+    if s.watch.ents[i].refs == 0 { let _ = s.watch.remove(s.sk, i); s.rehook() }
+}
+
+/// Whether a watched key is still as it was.
+pub fn Shard.same(mut s: Shard, mut c: Call, name: [u8], ver: u64) -> bool {
+    let was = c.db
+    c.db = name[0].to_u64()
+    let _ = s.find(mut c, hashed(s.sk, name[1..name.len()]))
+    c.db = was
+    let .Some(i) = s.watch.find(s.sk, name) else { return false }
+    s.watch.ents[i].ver == ver
+}
+
+pub fn Db.shard_of(db: Db, k: [u8]) -> u64 { (db.sk.hash13(k) >> 48) & db.mask }
 
 pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
     c.dirty = 0
     c.fx_on = false
     let mark = o.b.len()
+    for v in w.held { c.grew -= v[0].mem.to_i64() }
     try {
         if sp.scope == .One {
             let at = sp.first.to_u64()
@@ -225,17 +322,55 @@ pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
             w.held[j][0].exec(mut c, sp.id, a, mut o)?
         } else { w.exec(mut c, sp.id, a, mut o)? }
     } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    for v in w.held { c.grew += v[0].mem.to_i64() }
     if c.dirty > 0 && w.held[0][0].logging { w.record(mut c, a) }
+    if (c.block && c.enlist) || (c.track && (sp.flags & R) != 0) {
+        let at: Vec<u64> = []
+        if (try { keys_of(sp, a, mut at)?; true } catch { Bad { .. } => false }) {
+            for i in at {
+                let j = w.pick(w.sk.hash13(a.get(i)))
+                if c.block { w.held[j][0].enlist(c, a.get(i)) } else { w.held[j][0].note_copy(c, a.get(i)) }
+            }
+        }
+    }
+    w.hand_over(mut c)
+}
+
+pub fn World.hand_over(mut w: World, mut c: Call) {
+    for v in mut w.held { if v[0].hooks { v[0].hand_over(mut c) } }
 }
 
 /// Logs a command that may have touched every held shard. All of them move to one tick of the log
 /// clock, past everything they did before, so replay puts it after all of that.
 fn World.record(mut w: World, mut c: Call, a: Args) {
+    if w.batch {
+        // One part of a transaction: database, then the arguments.
+        w.parts += 1
+        w.batched.push_byte(c.db.to_u8())
+        put_args(mut w.batched, mut c, a)
+        return
+    }
+    let t = w.next_clk()
+    w.held[0][0].record(mut c, t, a)
+}
+
+fn World.next_clk(mut w: World) -> u64 {
     let t: u64 = 0
     for v in w.held { t = std.num.max(t, v[0].clk) }
     t += 1
     for v in mut w.held { v[0].clk = t }
-    w.held[0][0].record(mut c, t, a)
+    t
+}
+
+@inline
+fn put_args(mut b: std.bytes.Bytes, mut c: Call, a: Args) {
+    if c.fx_on {
+        b.push_bytes(c.fx)
+        c.fx.clear()
+    } else {
+        push_varint(mut b, a.n())
+        for i in 0..a.n() { put_bytes(mut b, a.get(i)) }
+    }
 }
 
 /// Appends a log record: length, log clock, time, database, then the arguments.
@@ -246,13 +381,7 @@ fn Shard.record(mut s: Shard, mut c: Call, t: u64, a: Args) {
     s.log.push_u64_le(t)
     s.log.push_u64_le(c.us.to_u64())
     s.log.push_byte(c.db.to_u8())
-    if c.fx_on {
-        s.log.push_bytes(c.fx)
-        c.fx.clear()
-    } else {
-        push_varint(mut s.log, a.n())
-        for i in 0..a.n() { put_bytes(mut s.log, a.get(i)) }
-    }
+    put_args(mut s.log, mut c, a)
     let n = s.log.len() - at - 4
     s.log.put_u32_le(at, n.to_u32())
 }

@@ -1,0 +1,960 @@
+/// Commands about the server and the connection rather than about data.
+namespace server
+
+/// Runs a command that is not tied to keys. `w` holds shards when this runs inside a transaction or
+/// script, and is empty otherwise.
+pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } {
+    let mark = o.b.len()
+    try {
+        match sp.id {
+            .Ping => {
+                if a.n() > 2 { fail engine.Bad { msg: "ERR wrong number of arguments for 'ping' command" } }
+                if cn.subs.len() + cn.psubs.len() + cn.ssubs.len() > 0 && !o.v3 {
+                    o.arr(2)
+                    o.bulk(b"pong")
+                    if a.n() == 2 { o.bulk(a.get(1)) } else { o.bulk(b"") }
+                } else if a.n() == 2 { o.bulk(a.get(1)) } else { o.simple("PONG") }
+            }
+            .Echo => o.bulk(a.get(1))
+            .Quit => { o.ok(); cn.quit = true }
+            .Select => {
+                let .Some(n) = engine.parse_int(a.get(1)) else { fail engine.Bad { msg: "ERR invalid DB index" } }
+                if n < 0 || n.to_u64() >= cx.conf.databases { fail engine.Bad { msg: "ERR DB index is out of range" } }
+                cn.db = n.to_u64()
+                o.ok()
+            }
+            .Time => {
+                o.arr(2)
+                o.bulk_int(cx.c.us / 1_000_000)
+                o.bulk_int(cx.c.us % 1_000_000)
+            }
+            .Multi => {
+                if cn.multi { fail engine.Bad { msg: "ERR MULTI calls can not be nested" } }
+                cn.multi = true
+                o.ok()
+            }
+            .Discard => {
+                if !cn.multi { fail engine.Bad { msg: "ERR DISCARD without MULTI" } }
+                cn.unqueue()
+                cn.unwatch(srv)
+                o.ok()
+            }
+            .Exec => cmd_exec(srv, mut cx, mut cn, mut o)
+            .Watch => cmd_watch(srv, mut cx, mut cn, a, mut o)
+            .Unwatch => { if w.held.len() == 0 { cn.unwatch(srv) }; o.ok() }
+            .Subscribe => cmd_subscribe(srv, mut cn, a, mut o, 0)
+            .Ssubscribe => cmd_subscribe(srv, mut cn, a, mut o, 1)
+            .Psubscribe => cmd_subscribe(srv, mut cn, a, mut o, 2)
+            .Unsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 0)
+            .Sunsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 1)
+            .Punsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 2)
+            .Publish => o.len(publish(srv, a.get(1), a.get(2), false))
+            .Spublish => o.len(publish(srv, a.get(1), a.get(2), true))
+            .Pubsub => cmd_pubsub(srv, a, mut o)?
+            .Hello => cmd_hello(srv, cx, mut cn, a, mut o)?
+            .Auth => cmd_auth(srv, cx, mut cn, a, mut o)?
+            .Reset => {
+                cn.unqueue()
+                cn.unwatch(srv)
+                cn.unsubscribe_all(srv)
+                if cn.track { cn.untrack(srv) }
+                if cn.now.monitor { cn.stop_monitor(srv) }
+                cn.o.v3 = false
+                cn.db = 0
+                cn.mute = 0
+                cn.authed = false
+                cn.user = "default"
+                cn.now.user = "default"
+                cn.now.name = ""
+                cn.now.no_evict = false
+                cn.now.no_touch = false
+                cn.fresh = true
+                cn.settle(cx)
+                o.v3 = false
+                o.simple("RESET")
+            }
+            .Client => cmd_client(srv, mut cx, mut cn, a, mut o)?
+            .Command => cmd_command(srv, a, mut o)?
+            .Config => cmd_config(srv, mut cx, a, mut w, mut o)?
+            .Info => cmd_info(srv, cx, a, mut w, mut o)
+            .Scan => if w.held.len() > 0 { w.scan(mut cx.c, a, mut o) } else { srv.db.scan(mut cx.c, a, mut o); spread(srv, mut cx.c, cx.conf.engine.notify) }
+            .Slowlog => cmd_slowlog(srv, a, mut o)?
+            .Latency => cmd_latency(a, mut o)?
+            .Monitor => {
+                if !cn.now.monitor {
+                    let to = cn.to
+                    let form = cn.form()
+                    std.sync.Mutex.with(srv.hub) { mut h => h.monitors.push(Sub { to, form }); std.sync.Atomic.store(srv.monitors, h.monitors.len(), .Relaxed) }
+                    cn.now.monitor = true
+                    cn.fresh = true
+                }
+                o.ok()
+            }
+            .Acl => cmd_acl(srv, mut cx, mut cn, a, mut o)?
+            .Role => { o.arr(3); o.bulk(b"master"); o.int(0); o.arr(0) }
+            .Wait => o.int(0)
+            .Readonly | .Readwrite => o.ok()
+            .Cluster => cmd_cluster(srv, a, mut o)?
+            .Module => if a.is(1, b"list") { o.arr(0) } else { fail engine.Bad { msg: "ERR modules are not supported" } }
+            .Debug => cmd_debug(srv, mut cx, a, mut w, mut o)?
+            .Shutdown => { std.sync.Atomic.store(srv.stop, 1, .Release); cn.quit = true }
+            _ => fail engine.Bad { msg: "ERR '${engine.lower(a.get(0))}' is not available" }
+        }
+    } catch { engine.Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+fn bad_sub(a: engine.Args) -> engine.Bad {
+    let c = upper(a.get(0))
+    engine.Bad { msg: "ERR unknown subcommand or wrong number of arguments for '${std.text.from_utf8_lossy(a.get(1))}'. Try $c HELP." }
+}
+
+fn upper(d: [u8]) -> str {
+    let v: Vec<u8> = []
+    for c in d { v.push(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    std.text.from_utf8_lossy(v)
+}
+
+fn helps(mut o: engine.Out, name: str, lines: [str]) {
+    o.arr(lines.len() + 3)
+    o.simple("$name <subcommand> [<arg> [value] [opt] ...]. Subcommands are:")
+    for l in lines { o.simple(l) }
+    o.simple("HELP")
+    o.simple("    Print this help.")
+}
+
+// ---- memory ----
+
+/// Whether the data has outgrown `maxmemory`.
+@inline
+pub fn over(srv: Server, cx: Cx) -> bool { cx.conf.maxmemory > 0 && std.sync.Atomic.load(srv.used, .Relaxed) > cx.conf.maxmemory.to_i64() }
+
+/// Evicts by policy until there is room. False when the policy leaves nothing to evict.
+pub fn make_room(srv: Server, mut cx: Cx) -> bool {
+    if cx.conf.policy == .Keep { return !over(srv, cx) }
+    let max = cx.conf.maxmemory
+    let n = srv.db.shards()
+    let dry: u64 = 0
+    let used = count_used(srv)
+    let was = cx.c.db
+    while used > max && dry < n {
+        let from = srv.db.next_victim()
+        let freed: u64 = 0
+        srv.db.on(from) { mut s => freed = s.evict(mut cx.c, cx.conf.policy, cx.conf.expiring, cx.conf.samples); s.hand_over(mut cx.c) }
+        if freed == 0 { dry += 1 } else { dry = 0; bump(srv.meters.view_linear()[cx.id], M_EVICTED, 1); used = if used > freed { used - freed } else { 0 } }
+    }
+    cx.c.db = was
+    std.sync.Atomic.store(srv.used, used.to_i64(), .Relaxed)
+    if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+    used <= max
+}
+
+pub fn count_used(srv: Server) -> u64 {
+    let n: u64 = 0
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => n += s.mem } }
+    n
+}
+
+// ---- accounts ----
+
+fn log_in(srv: Server, cx: Cx, mut cn: Conn, name: str, pass: [u8]) -> bool {
+    if cx.user(name) is .Some(i) {
+        if cx.users[i].on && cx.users[i].knows(pass) {
+            cn.authed = true
+            cn.user = name.clone()
+            cn.now.user = name.clone()
+            cn.fresh = true
+            cn.settle(cx)
+            return true
+        }
+    }
+    note_denied(srv, cn, "auth", "AUTH")
+    false
+}
+
+fn cmd_auth(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.n() > 3 { fail engine.Bad { msg: engine.SYNTAX } }
+    if a.n() == 2 {
+        if cx.user("default") is .Some(i) { if cx.users[i].nopass { fail engine.Bad { msg: "ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?" } } }
+    }
+    let name = if a.n() == 3 { std.text.from_utf8_lossy(a.get(1)) } else { "default" }
+    if !log_in(srv, cx, mut cn, name, a.get(a.n() - 1)) { fail engine.Bad { msg: "WRONGPASS invalid username-password pair or user is disabled." } }
+    o.ok()
+}
+
+fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    let v3 = o.v3
+    let i: u64 = 1
+    if a.n() > 1 {
+        let .Some(v) = engine.parse_int(a.get(1)) else { fail engine.Bad { msg: "ERR Protocol version is not an integer or out of range" } }
+        if v != 2 && v != 3 { fail engine.Bad { msg: "NOPROTO unsupported protocol version" } }
+        v3 = v == 3
+        i = 2
+    }
+    let name: Option<str> = .None
+    while i < a.n() {
+        if a.is(i, b"auth") && i + 2 < a.n() {
+            if !log_in(srv, cx, mut cn, std.text.from_utf8_lossy(a.get(i + 1)), a.get(i + 2)) { fail engine.Bad { msg: "WRONGPASS invalid username-password pair or user is disabled." } }
+            i += 2
+        } else if a.is(i, b"setname") && i + 1 < a.n() {
+            if !clean_name(a.get(i + 1)) { fail engine.Bad { msg: "ERR Client names cannot contain spaces, newlines or special characters." } }
+            name = .Some(std.text.from_utf8_lossy(a.get(i + 1)))
+            i += 1
+        } else { fail engine.Bad { msg: "ERR Syntax error in HELLO option '${std.text.from_utf8_lossy(a.get(i))}'" } }
+        i += 1
+    }
+    if !cn.authed { fail engine.Bad { msg: "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time" } }
+    if name is .Some(n) { cn.now.name = n.clone(); cn.fresh = true }
+    cn.o.v3 = v3
+    o.v3 = v3
+    o.map(7)
+    o.bulk(b"server")
+    o.bulk(b"redis")
+    o.bulk(b"version")
+    o.bulk(COMPAT)
+    o.bulk(b"proto")
+    o.int(if v3 { 3 } else { 2 })
+    o.bulk(b"id")
+    o.len(cn.id)
+    o.bulk(b"mode")
+    o.bulk(b"standalone")
+    o.bulk(b"role")
+    o.bulk(b"master")
+    o.bulk(b"modules")
+    o.arr(0)
+}
+
+fn clean_name(d: [u8]) -> bool { for c in d { if c < 33 || c > 126 { return false } }; true }
+
+// ---- CLIENT ----
+
+fn info_line(x: Info, now: i64) -> str {
+    let t = std.bytes.Bytes.new()
+    let flags = std.bytes.Bytes.new()
+    if x.monitor { flags.push_byte('O') }
+    if x.subs + x.psubs + x.ssubs > 0 { flags.push_byte('P') }
+    if x.multi >= 0 { flags.push_byte('x') }
+    if x.blocked { flags.push_byte('b') }
+    if x.track { flags.push_byte('t') }
+    if x.no_evict { flags.push_byte('e') }
+    if x.no_touch { flags.push_byte('T') }
+    if flags.len() == 0 { flags.push_byte('N') }
+    let cmd = if x.cmd == 0 { "NULL" } else { std.text.from_utf8_lossy(engine.spec(x.cmd - 1).name.text()) }
+    t.push_bytes("id=${x.id} addr=${x.addr} laddr=${x.laddr} fd=${x.fd} name=${x.name} age=${std.num.max(now - x.born, 0) / 1000} idle=${std.num.max(now - x.last, 0) / 1000} flags=")
+    t.push_bytes(flags)
+    let resp: u64 = if x.v3 { 3 } else { 2 }
+    t.push_bytes(" db=${x.db} sub=${x.subs} psub=${x.psubs} ssub=${x.ssubs} multi=${x.multi} watch=${x.watch} qbuf=${x.qbuf} qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 oll=0 omem=${x.oll} tot-mem=${x.qbuf + x.oll + 512} events=r cmd=$cmd user=${x.user} redir=-1 resp=$resp lib-name=${x.lib} lib-ver=${x.libver}")
+    std.bytes.Bytes.into_str_lossy(move t)
+}
+
+fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+    let now = cx.c.now
+    if a.is(1, b"id") && a.n() == 2 { o.len(cn.id); return }
+    if a.is(1, b"getname") && a.n() == 2 { if cn.now.name.len() == 0 { o.nil() } else { o.bulk(cn.now.name) }; return }
+    if a.is(1, b"setname") && a.n() == 3 {
+        if !clean_name(a.get(2)) { fail engine.Bad { msg: "ERR Client names cannot contain spaces, newlines or special characters." } }
+        cn.now.name = std.text.from_utf8_lossy(a.get(2))
+        cn.fresh = true
+        o.ok()
+        return
+    }
+    if a.is(1, b"setinfo") && a.n() == 4 {
+        if !clean_name(a.get(3)) { fail engine.Bad { msg: "ERR ${engine.lower(a.get(2))} cannot contain spaces, newlines or special characters." } }
+        if a.is(2, b"lib-name") { cn.now.lib = std.text.from_utf8_lossy(a.get(3)) } else if a.is(2, b"lib-ver") { cn.now.libver = std.text.from_utf8_lossy(a.get(3)) }
+        else { fail engine.Bad { msg: "ERR Unrecognized option '${std.text.from_utf8_lossy(a.get(2))}'" } }
+        cn.fresh = true
+        o.ok()
+        return
+    }
+    if a.is(1, b"info") && a.n() == 2 { cn.fresh = true; cn.publish_info(srv, cx); o.verbatim("${info_line(cn.now, now)}\n"); return }
+    if a.is(1, b"list") {
+        cn.fresh = true
+        cn.publish_info(srv, cx)
+        let ids: Vec<u64> = []
+        let kind = ""
+        if a.n() > 2 {
+            if a.is(2, b"type") && a.n() == 4 {
+                kind = engine.lower(a.get(3))
+                if kind != "normal" && kind != "master" && kind != "replica" && kind != "slave" && kind != "pubsub" { fail engine.Bad { msg: "ERR Unknown client type '$kind'" } }
+            } else if a.is(2, b"id") && a.n() > 3 { for i in 3..a.n() { let n = engine.parse_int(a.get(i)) ?? 0; if n < 1 { fail engine.Bad { msg: "ERR Invalid client ID" } }; ids.push(n.to_u64()) } }
+            else { fail engine.Bad { msg: engine.SYNTAX } }
+        }
+        let t = std.bytes.Bytes.new()
+        for x in roll(srv) {
+            if ids.len() > 0 && !ids.contains(x.id) { continue }
+            if kind.len() > 0 && !of_type(x, kind) { continue }
+            t.push_bytes(info_line(x, now))
+            t.push_byte('\n')
+        }
+        o.verbatim(t)
+        return
+    }
+    if a.is(1, b"kill") && a.n() >= 3 { cmd_client_kill(srv, mut cn, a, mut o, now)?; return }
+    if a.is(1, b"unblock") && (a.n() == 3 || a.n() == 4) {
+        let id = a.int(2)?
+        let error = false
+        if a.n() == 4 { if a.is(3, b"error") { error = true } else if !a.is(3, b"timeout") { fail engine.Bad { msg: "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR" } } }
+        o.int(if id > 0 && unblock(srv, id.to_u64(), error) { 1 } else { 0 })
+        return
+    }
+    if a.is(1, b"pause") && (a.n() == 3 || a.n() == 4) {
+        let ms = engine.parse_int(a.get(2)) ?? -1
+        if ms < 0 { fail engine.Bad { msg: if engine.parse_int(a.get(2)).is_some() { "ERR timeout is negative" } else { "ERR timeout is not an integer or out of range" } } }
+        let all = true
+        if a.n() == 4 { if a.is(3, b"write") { all = false } else if !a.is(3, b"all") { fail engine.Bad { msg: engine.SYNTAX } } }
+        let until = if ms > 1_000_000_000_000 { std.i64.MAX } else { now + ms }
+        if until > std.sync.Atomic.load(srv.paused, .Relaxed) { std.sync.Atomic.store(srv.paused, until, .Relaxed) }
+        std.sync.Atomic.store(srv.pause_all, if all { 1 } else { 0 }, .Relaxed)
+        o.ok()
+        return
+    }
+    if a.is(1, b"unpause") && a.n() == 2 { std.sync.Atomic.store(srv.paused, 0, .Relaxed); nudge_all(srv); o.ok(); return }
+    if a.is(1, b"reply") && a.n() == 3 {
+        if a.is(2, b"on") { cn.mute = 0; o.ok() } else if a.is(2, b"off") { cn.mute = 1 } else if a.is(2, b"skip") { if cn.mute != 1 { cn.mute = 2 } } else { fail engine.Bad { msg: engine.SYNTAX } }
+        return
+    }
+    if a.is(1, b"no-evict") && a.n() == 3 { cn.now.no_evict = on_off(a, 2)?; cn.fresh = true; o.ok(); return }
+    if a.is(1, b"no-touch") && a.n() == 3 { cn.now.no_touch = on_off(a, 2)?; cn.fresh = true; o.ok(); return }
+    if a.is(1, b"getredir") && a.n() == 2 { o.int(if !cn.track { -1 } else if cn.redirect == 0 { 0 } else { id_of(srv, cn.redirect).to_i64() }); return }
+    if a.is(1, b"caching") && a.n() == 3 {
+        if !cn.track { fail engine.Bad { msg: "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT mode enabled" } }
+        if a.is(2, b"yes") {
+            if cn.mode != 1 { fail engine.Bad { msg: "ERR CLIENT CACHING YES is only valid when tracking is enabled in OPTIN mode." } }
+            cn.caching = 1
+        } else if a.is(2, b"no") {
+            if cn.mode != 2 { fail engine.Bad { msg: "ERR CLIENT CACHING NO is only valid when tracking is enabled in OPTOUT mode." } }
+            cn.caching = 2
+        } else { fail engine.Bad { msg: engine.SYNTAX } }
+        o.ok()
+        return
+    }
+    if a.is(1, b"tracking") && a.n() >= 3 { cmd_tracking(srv, mut cn, a, mut o)?; return }
+    if a.is(1, b"trackinginfo") && a.n() == 2 {
+        o.map(3)
+        o.bulk(b"flags")
+        let f: Vec<str> = []
+        if !cn.track { f.push("off") } else {
+            f.push("on")
+            if cn.mode == 3 { f.push("bcast") } else if cn.mode == 1 { f.push("optin"); if cn.caching == 1 { f.push("caching-yes") } } else if cn.mode == 2 { f.push("optout"); if cn.caching == 2 { f.push("caching-no") } }
+        }
+        o.set(f.len())
+        for x in f { o.bulk(x) }
+        o.bulk(b"redirect")
+        o.int(if !cn.track { -1 } else if cn.redirect == 0 { 0 } else { id_of(srv, cn.redirect).to_i64() })
+        o.bulk(b"prefixes")
+        let p: Vec<Vec<u8>> = []
+        std.sync.Mutex.with(srv.hub) { mut h => if h.trackers.get_cloned(cn.to) is .Some(t) { p = t.prefixes.clone() } }
+        o.arr(p.len())
+        for x in p { o.bulk(x) }
+        return
+    }
+    if a.is(1, b"help") {
+        helps(mut o, "CLIENT", ["CACHING (YES|NO)", "GETREDIR", "ID", "INFO", "LIST [options ...]", "KILL <option> ...", "NO-EVICT (ON|OFF)", "NO-TOUCH (ON|OFF)", "PAUSE <timeout> [WRITE|ALL]",
+            "REPLY (ON|OFF|SKIP)", "SETNAME <name>", "GETNAME", "SETINFO <option> <value>", "TRACKING (ON|OFF) [options ...]", "TRACKINGINFO", "UNBLOCK <clientid> [TIMEOUT|ERROR]", "UNPAUSE"])
+        return
+    }
+    fail bad_sub(a)
+}
+
+fn on_off(a: engine.Args, i: u64) -> bool fails { engine.Bad } {
+    if a.is(i, b"on") { true } else if a.is(i, b"off") { false } else { fail engine.Bad { msg: engine.SYNTAX } }
+}
+
+fn of_type(x: Info, kind: str) -> bool {
+    let sub = x.subs + x.psubs + x.ssubs > 0
+    match kind { "normal" => !sub, "pubsub" => sub, _ => false }
+}
+
+fn id_of(srv: Server, to: u64) -> u64 { for x in roll(srv) { if x.to == to { return x.id } }; 0 }
+
+fn cmd_client_kill(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out, now: i64) fails { engine.Bad } {
+    let id: u64 = 0
+    let addr = ""
+    let laddr = ""
+    let kind = ""
+    let user = ""
+    let maxage: i64 = -1
+    let skip = true
+    if a.n() == 3 {
+        addr = std.text.from_utf8_lossy(a.get(2))
+        skip = false
+    } else {
+        let i: u64 = 2
+        while i < a.n() {
+            if i + 1 >= a.n() { fail engine.Bad { msg: engine.SYNTAX } }
+            let v = std.text.from_utf8_lossy(a.get(i + 1))
+            if a.is(i, b"id") { let n = engine.parse_int(a.get(i + 1)) ?? 0; if n < 1 { fail engine.Bad { msg: "ERR client-id should be greater than 0" } }; id = n.to_u64() }
+            else if a.is(i, b"addr") { addr = move v } else if a.is(i, b"laddr") { laddr = move v }
+            else if a.is(i, b"type") { kind = engine.lower(v); if kind != "normal" && kind != "pubsub" && kind != "master" && kind != "slave" && kind != "replica" { fail engine.Bad { msg: "ERR Unknown client type '$v'" } } }
+            else if a.is(i, b"user") {
+                user = move v
+                let ok = false
+                std.sync.Mutex.with(srv.users) { mut l => for x in l { if x.name == user { ok = true } } }
+                if !ok { fail engine.Bad { msg: "ERR No such user '$user'" } }
+            } else if a.is(i, b"skipme") { if a.is(i + 1, b"yes") { skip = true } else if a.is(i + 1, b"no") { skip = false } else { fail engine.Bad { msg: engine.SYNTAX } } }
+            else if a.is(i, b"maxage") { maxage = a.int(i + 1)?; if maxage < 1 { fail engine.Bad { msg: "ERR maxage should be greater than 0" } } }
+            else { fail engine.Bad { msg: engine.SYNTAX } }
+            i += 2
+        }
+    }
+    let n: u64 = 0
+    for x in roll(srv) {
+        if id != 0 && x.id != id { continue }
+        if addr.len() > 0 && x.addr != addr { continue }
+        if laddr.len() > 0 && x.laddr != laddr { continue }
+        if kind.len() > 0 && !of_type(x, kind) { continue }
+        if user.len() > 0 && x.user != user { continue }
+        if maxage >= 0 && (now - x.born) / 1000 < maxage { continue }
+        if x.id == cn.id { if skip { continue }; cn.quit = true } else { post(srv, .Kill, x.to, []) }
+        n += 1
+    }
+    if a.n() == 3 { if n == 0 { fail engine.Bad { msg: "ERR No such client" } }; o.ok(); return }
+    o.len(n)
+}
+
+fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    let on = on_off(a, 2)?
+    let mode: u8 = 0
+    let bcast = false
+    let noloop = false
+    let redirect: u64 = 0
+    let prefixes: Vec<Vec<u8>> = []
+    let i: u64 = 3
+    while i < a.n() {
+        if a.is(i, b"redirect") && i + 1 < a.n() {
+            let id = a.int(i + 1)?
+            for x in roll(srv) { if x.id.to_i64() == id { redirect = x.to } }
+            if redirect == 0 { fail engine.Bad { msg: "ERR The client ID you want redirect to does not exist" } }
+            i += 1
+        } else if a.is(i, b"bcast") { bcast = true } else if a.is(i, b"optin") { if mode == 2 { fail engine.Bad { msg: "ERR You can't specify both OPTIN mode and OPTOUT mode" } }; mode = 1 }
+        else if a.is(i, b"optout") { if mode == 1 { fail engine.Bad { msg: "ERR You can't specify both OPTIN mode and OPTOUT mode" } }; mode = 2 }
+        else if a.is(i, b"noloop") { noloop = true }
+        else if a.is(i, b"prefix") && i + 1 < a.n() { prefixes.push(engine.own(a.get(i + 1))); i += 1 }
+        else { fail engine.Bad { msg: engine.SYNTAX } }
+        i += 1
+    }
+    if !on { if cn.track { cn.untrack(srv) }; o.ok(); return }
+    if bcast && mode != 0 { fail engine.Bad { msg: "ERR OPTIN and OPTOUT are not compatible with BCAST" } }
+    if !bcast && prefixes.len() > 0 { fail engine.Bad { msg: "ERR PREFIX option requires BCAST mode to be enabled" } }
+    if cn.track && (cn.mode == 3) != bcast { fail engine.Bad { msg: "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode." } }
+    if cn.track && cn.mode != 3 && mode != 0 && cn.mode != mode { fail engine.Bad { msg: "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode." } }
+    let clash: Option<str> = .None
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        let all = if h.trackers.get_cloned(cn.to) is .Some(t) { t.prefixes.clone() } else { [] }
+        for p in prefixes {
+            for q in all {
+                if p == q { continue }
+                if p.view_of().starts_with(q) || q.view_of().starts_with(p) {
+                    let x = std.text.from_utf8_lossy(p)
+                    let y = std.text.from_utf8_lossy(q)
+                    clash = .Some("ERR Prefix '$x' overlaps with an existing prefix '$y'. Prefixes for a single client must not overlap.")
+                }
+            }
+            if !all.contains(p) { all.push(p.clone()) }
+        }
+        if clash.is_none() { h.trackers.insert(cn.to, Tracker { to: cn.to, form: cn.form(), redirect, bcast, noloop, prefixes: move all }) }
+    }
+    if clash is .Some(m) { fail engine.Bad { msg: m.clone() } }
+    cn.track = true
+    cn.mode = if bcast { 3 } else { mode }
+    cn.redirect = redirect
+    if bcast { set_broadcast(srv, true) }
+    o.ok()
+}
+
+// ---- PUBSUB ----
+
+fn cmd_pubsub(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    let shard = a.is(1, b"shardchannels") || a.is(1, b"shardnumsub")
+    if (a.is(1, b"channels") || a.is(1, b"shardchannels")) && a.n() <= 3 {
+        std.sync.Mutex.with(srv.hub) { mut h =>
+            let list: Vec<Vec<u8>> = []
+            if shard { for c in h.shards.ents { list.push(c.name.clone()) } } else { for c in h.chans.ents { list.push(c.name.clone()) } }
+            if a.n() == 3 { list.retain { x => engine.glob(a.get(2), x, false) } }
+            o.arr(list.len())
+            for x in list { o.bulk(x) }
+        }
+        return
+    }
+    if a.is(1, b"numsub") || a.is(1, b"shardnumsub") {
+        o.arr((a.n() - 2) * 2)
+        std.sync.Mutex.with(srv.hub) { mut h =>
+            for i in 2..a.n() {
+                o.bulk(a.get(i))
+                let n = if shard { if h.shards.find(srv.db.sk, a.get(i)) is .Some(j) { h.shards.ents[j].subs.len() } else { 0 } }
+                    else { if h.chans.find(srv.db.sk, a.get(i)) is .Some(j) { h.chans.ents[j].subs.len() } else { 0 } }
+                o.len(n)
+            }
+        }
+        return
+    }
+    if a.is(1, b"numpat") && a.n() == 2 { std.sync.Mutex.with(srv.hub) { mut h => o.len(h.pats.len()) }; return }
+    if a.is(1, b"help") { helps(mut o, "PUBSUB", ["CHANNELS [<pattern>]", "NUMPAT", "NUMSUB [<channel> ...]", "SHARDCHANNELS [<pattern>]", "SHARDNUMSUB [<shardchannel> ...]"]); return }
+    fail bad_sub(a)
+}
+
+// ---- COMMAND ----
+
+fn describe(row: u64, mut o: engine.Out) {
+    let sp = engine.spec(row)
+    let f: Vec<str> = []
+    if (sp.flags & engine.W) != 0 { f.push("write") }
+    if (sp.flags & engine.R) != 0 { f.push("readonly") }
+    if (sp.flags & engine.OOM) != 0 { f.push("denyoom") }
+    if (sp.flags & engine.ADM) != 0 { f.push("admin") }
+    if (sp.flags & engine.PUB) != 0 { f.push("pubsub") }
+    if (sp.flags & engine.NOS) != 0 { f.push("noscript") }
+    if (sp.flags & engine.BLK) != 0 { f.push("blocking") }
+    if (sp.flags & engine.FAST) != 0 { f.push("fast") }
+    if (sp.flags & engine.MOV) != 0 { f.push("movablekeys") }
+    if (sp.flags & engine.NOAUTH) != 0 { f.push("no_auth") }
+    o.arr(10)
+    o.bulk(sp.name.text())
+    o.int(sp.arity)
+    o.set(f.len())
+    for x in f { o.simple(x) }
+    o.int(sp.first)
+    o.int(sp.last)
+    o.int(sp.step)
+    let cats: Vec<str> = []
+    for c in CATS { if in_cat(sp, c) { cats.push("@$c") } }
+    o.set(cats.len())
+    for x in cats { o.simple(x) }
+    o.arr(0)
+    o.arr(0)
+    o.arr(0)
+}
+
+fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.n() == 1 { o.arr(engine.COMMANDS); for i in 0..engine.COMMANDS { describe(i, mut o) }; return }
+    if a.is(1, b"count") && a.n() == 2 { o.len(engine.COMMANDS); return }
+    if a.is(1, b"info") {
+        if a.n() == 2 { o.arr(engine.COMMANDS); for i in 0..engine.COMMANDS { describe(i, mut o) }; return }
+        o.arr(a.n() - 2)
+        for i in 2..a.n() { if srv.db.lookup(a.get(i)) is .Some(r) { describe(r, mut o) } else { o.nil_arr() } }
+        return
+    }
+    if a.is(1, b"list") {
+        let mark = o.b.len()
+        let n: u64 = 0
+        let by = a.n() == 5 && a.is(2, b"filterby")
+        if a.n() != 2 && !by { fail engine.Bad { msg: engine.SYNTAX } }
+        for i in 0..engine.COMMANDS {
+            let sp = engine.spec(i)
+            let name = sp.name.text()
+            if by {
+                if a.is(3, b"aclcat") { if !is_cat(engine.lower(a.get(4))) || !in_cat(sp, engine.lower(a.get(4))) { continue } }
+                else if a.is(3, b"pattern") { if !engine.glob(a.get(4), name, true) { continue } }
+                else if a.is(3, b"module") { continue } else { fail engine.Bad { msg: engine.SYNTAX } }
+            }
+            o.bulk(name)
+            n += 1
+        }
+        o.wrap(mark, '*', n)
+        return
+    }
+    if (a.is(1, b"getkeys") || a.is(1, b"getkeysandflags")) && a.n() > 2 {
+        let b = a.from(2)
+        let .Some(r) = srv.db.lookup(b.get(0)) else { fail engine.Bad { msg: "ERR Invalid command specified" } }
+        let sp = engine.spec(r)
+        if !engine.arity_ok(sp, b.n()) { fail engine.Bad { msg: "ERR Invalid number of arguments specified for command" } }
+        let at: Vec<u64> = []
+        try { engine.keys_of(sp, b, mut at)? } catch { engine.Bad { .. } => fail engine.Bad { msg: "ERR Invalid arguments specified for command" } }
+        if at.len() == 0 { fail engine.Bad { msg: "ERR The command has no key arguments" } }
+        o.arr(at.len())
+        for i in at {
+            if a.is(1, b"getkeysandflags") {
+                let (rd, wr) = key_use(sp, i, b)
+                o.arr(2)
+                o.bulk(b.get(i))
+                o.arr(1)
+                o.simple(if rd && wr { "RW" } else if wr { "OW" } else { "RO" })
+            } else { o.bulk(b.get(i)) }
+        }
+        return
+    }
+    if a.is(1, b"docs") {
+        let rows: Vec<u64> = []
+        if a.n() == 2 { for i in 0..engine.COMMANDS { rows.push(i) } } else { for i in 2..a.n() { if srv.db.lookup(a.get(i)) is .Some(r) { rows.push(r) } } }
+        o.map(rows.len())
+        for r in rows {
+            let sp = engine.spec(r)
+            o.bulk(sp.name.text())
+            o.map(2)
+            o.bulk(b"summary")
+            o.bulk(b"")
+            o.bulk(b"group")
+            o.bulk(engine.topic_name(sp.topic))
+        }
+        return
+    }
+    if a.is(1, b"help") { helps(mut o, "COMMAND", ["(no subcommand)", "COUNT", "LIST", "INFO [<command-name> ...]", "DOCS [<command-name> ...]", "GETKEYS <full-command>", "GETKEYSANDFLAGS <full-command>"]); return }
+    fail bad_sub(a)
+}
+
+// ---- CONFIG ----
+
+fn cmd_config(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"get") && a.n() > 2 {
+        let hits: Vec<(str, str)> = []
+        std.sync.Mutex.with(srv.params) { mut v =>
+            for x in v { for i in 2..a.n() { if engine.glob(a.get(i), x.name, true) || alias(engine.lower(a.get(i))) == x.name && engine.lower(a.get(i)) != x.name { hits.push((if engine.glob(a.get(i), x.name, true) { x.name.clone() } else { engine.lower(a.get(i)) }, x.val.clone())); break } } }
+        }
+        o.map(hits.len())
+        for h in hits { o.bulk(h.0); o.bulk(h.1) }
+        return
+    }
+    if a.is(1, b"set") && a.n() > 3 {
+        if a.n() % 2 != 0 { fail engine.Bad { msg: "ERR wrong number of arguments for 'config|set' command" } }
+        let pairs: Vec<(str, str)> = []
+        let i: u64 = 2
+        while i < a.n() { pairs.push((engine.lower(a.get(i)), std.text.from_utf8_lossy(a.get(i + 1)))); i += 2 }
+        let bad: Option<str> = .None
+        std.sync.Mutex.with(srv.params) { mut v => try { assign(mut v, pairs, false)? } catch { engine.Bad { msg } => bad = .Some(msg.clone()) } }
+        if bad is .Some(m) { fail engine.Bad { msg: m.clone() } }
+        apply_conf(srv, mut cx, pairs, mut w)
+        o.ok()
+        return
+    }
+    if a.is(1, b"resetstat") && a.n() == 2 {
+        reset_meters(srv)
+        each_shard(srv, mut w) { mut s => s.hits = 0; s.misses = 0; s.expired = 0; s.evicted = 0 }
+        o.ok()
+        return
+    }
+    if a.is(1, b"rewrite") && a.n() == 2 { fail engine.Bad { msg: "ERR The server is running without a config file" } }
+    if a.is(1, b"help") { helps(mut o, "CONFIG", ["GET <pattern>", "SET <directive> <value>", "RESETSTAT", "REWRITE"]); return }
+    fail bad_sub(a)
+}
+
+/// Runs `f` on every shard, using those already held if there are any.
+pub fn each_shard(srv: Server, mut w: engine.World, f: (mut engine.Shard) -> ()) {
+    if w.held.len() > 0 { for v in mut w.held { f(mut v[0]) }; return }
+    for i in 0..srv.db.shards() { srv.db.on(i, f) }
+}
+
+/// Makes changed settings take effect everywhere.
+pub fn apply_conf(srv: Server, mut cx: Cx, pairs: Vec<(str, str)>, mut w: engine.World) {
+    for x in pairs {
+        if x.0 != "requirepass" { continue }
+        std.sync.Mutex.with(srv.users) { mut l =>
+            for i in 0..l.len() {
+                if l[i].name != "default" { continue }
+                l[i].hashes.clear()
+                l[i].nopass = x.1.len() == 0
+                if x.1.len() > 0 { l[i].hashes.push(sha_hex(x.1)) }
+            }
+        }
+    }
+    let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
+    cx.refresh(srv)
+    let cfg = cx.conf.engine
+    if cx.conf.maxmemory > 0 && w.held.len() == 0 { std.sync.Atomic.store(srv.used, count_used(srv).to_i64(), .Relaxed) }
+    each_shard(srv, mut w) { mut s => s.cfg = cfg; s.rehook() }
+}
+
+// ---- SLOWLOG, LATENCY ----
+
+fn cmd_slowlog(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"get") && a.n() <= 3 {
+        let n: i64 = 10
+        if a.n() == 3 { n = engine.parse_int(a.get(2)) ?? -2; if n < -1 { fail engine.Bad { msg: "ERR count should be greater than or equal to -1" } } }
+        std.sync.Mutex.with(srv.slow) { mut l =>
+            let k = if n < 0 { l.list.len() } else { std.num.min(n.to_u64(), l.list.len()) }
+            o.arr(k)
+            for i in 0..k {
+                let x = l.list[l.list.len() - 1 - i]
+                o.arr(6)
+                o.len(x.id)
+                o.int(x.at)
+                o.int(x.us)
+                o.arr(x.args.len())
+                for y in x.args { o.bulk(y) }
+                o.bulk(x.addr)
+                o.bulk(x.name)
+            }
+        }
+        return
+    }
+    if a.is(1, b"len") && a.n() == 2 { std.sync.Mutex.with(srv.slow) { mut l => o.len(l.list.len()) }; return }
+    if a.is(1, b"reset") && a.n() == 2 { std.sync.Mutex.with(srv.slow) { mut l => l.list.clear() }; o.ok(); return }
+    if a.is(1, b"help") { helps(mut o, "SLOWLOG", ["GET [<count>]", "LEN", "RESET"]); return }
+    fail bad_sub(a)
+}
+
+fn cmd_latency(a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"latest") || a.is(1, b"history") { o.arr(0); return }
+    if a.is(1, b"reset") { o.int(0); return }
+    if a.is(1, b"doctor") { o.verbatim("I'm sorry, Dave, I can't do that. Latency monitoring is disabled in this BloodKV instance.\n"); return }
+    if a.is(1, b"help") { helps(mut o, "LATENCY", ["DOCTOR", "HISTORY <event>", "LATEST", "RESET [<event> ...]"]); return }
+    fail bad_sub(a)
+}
+
+fn cmd_cluster(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"info") { o.verbatim("cluster_enabled:0\r\n"); return }
+    if a.is(1, b"keyslot") && a.n() == 3 { o.int(key_slot(a.get(2))); return }
+    if a.is(1, b"myid") { o.bulk(srv.run_id); return }
+    fail engine.Bad { msg: "ERR This instance has cluster support disabled" }
+}
+
+/// CRC16 (XMODEM) of the key, or of what stands between the first braces.
+fn key_slot(k: [u8]) -> i64 {
+    let d = k
+    for i in 0..k.len() {
+        if k[i] != '{' { continue }
+        for j in (i + 1)..k.len() { if k[j] == '}' { if j > i + 1 { d = k[i + 1..j] }; break } }
+        break
+    }
+    let crc: u32 = 0
+    for c in d {
+        crc = crc ^ (c.to_u32() << 8)
+        for _ in 0..8 { crc = if (crc & 0x8000) != 0 { ((crc << 1) ^ 0x1021) & 0xffff } else { (crc << 1) & 0xffff } }
+    }
+    (crc % 16384).to_i64()
+}
+
+// ---- ACL ----
+
+fn note_denied(srv: Server, cn: Conn, why: str, what: str) {
+    let user = cn.user.clone()
+    let addr = cn.now.addr.clone()
+    std.sync.Mutex.with(srv.denied) { mut v =>
+        if v.len() > 0 && v[0].why == why && v[0].what == what && v[0].user == user { v[0].count += 1; return }
+        let id = if v.len() == 0 { 0 } else { v[0].id + 1 }
+        v.insert(0, Refusal { id, count: 1, why: why.clone(), what: what.clone(), user: user.clone(), addr: addr.clone(), at: cn.now.last }) ?? ()
+        if v.len() > 128 { v.truncate(128) }
+    }
+}
+
+fn cmd_acl(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"whoami") && a.n() == 2 { o.bulk(cn.user); return }
+    if a.is(1, b"users") && a.n() == 2 {
+        let v: Vec<str> = []
+        for u in cx.users { v.push(u.name.clone()) }
+        v.sort()
+        o.arr(v.len())
+        for x in v { o.bulk(x) }
+        return
+    }
+    if a.is(1, b"list") && a.n() == 2 {
+        let v: Vec<str> = []
+        for u in cx.users { v.push(u.line()) }
+        v.sort()
+        o.arr(v.len())
+        for x in v { o.bulk(x) }
+        return
+    }
+    if a.is(1, b"cat") && a.n() <= 3 {
+        if a.n() == 2 { o.arr(CATS.len()); for c in CATS { o.bulk(c) }; return }
+        let c = engine.lower(a.get(2))
+        if !is_cat(c) { fail engine.Bad { msg: "ERR Unknown category '$c'" } }
+        let mark = o.b.len()
+        let n: u64 = 0
+        for i in 0..engine.COMMANDS { if in_cat(engine.spec(i), c) { o.bulk(engine.spec(i).name.text()); n += 1 } }
+        o.wrap(mark, '*', n)
+        return
+    }
+    if a.is(1, b"genpass") && a.n() <= 3 {
+        let bits: i64 = 256
+        if a.n() == 3 { bits = engine.parse_int(a.get(2)) ?? 0; if bits < 1 || bits > 4096 { fail engine.Bad { msg: "ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096" } } }
+        let n = ((bits + 3) / 4).to_u64()
+        let t = std.bytes.Bytes.new()
+        while t.len() < n { t.push_bytes(sha_hex("${srv.run_id}${std.sync.Atomic.fetch_add(srv.salt, 1, .Relaxed)}${cx.c.us}")) }
+        o.bulk(t.view_range(0, n))
+        return
+    }
+    if a.is(1, b"setuser") && a.n() >= 3 {
+        let name = std.text.from_utf8_lossy(a.get(2))
+        if !clean_name(a.get(2)) { fail engine.Bad { msg: "ERR Usernames can't contain spaces or null characters" } }
+        let bad: Option<str> = .None
+        let words: Vec<str> = []
+        for i in 3..a.n() { words.push(std.text.from_utf8_lossy(a.get(i))) }
+        let list = join_parens(words)
+        std.sync.Mutex.with(srv.users) { mut v =>
+            let at = v.len()
+            for i in 0..v.len() { if v[i].name == name { at = i } }
+            let u = if at < v.len() { v[at].clone() } else { User.new(name) }
+            for t in list {
+                try { u.apply(srv, t)? } catch { engine.Bad { msg } => { bad = .Some("ERR Error in ACL SETUSER modifier '$t': $msg"); break } }
+            }
+            if bad.is_none() { if at < v.len() { v[at] = move u } else { v.push(move u) } }
+        }
+        if bad is .Some(m) { fail engine.Bad { msg: m.clone() } }
+        let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
+        cx.refresh(srv)
+        cn.settle(cx)
+        o.ok()
+        return
+    }
+    if a.is(1, b"deluser") && a.n() >= 3 {
+        for i in 2..a.n() { if a.get(i).eq(b"default") { fail engine.Bad { msg: "ERR The 'default' user cannot be removed" } } }
+        let n: u64 = 0
+        std.sync.Mutex.with(srv.users) { mut v =>
+            for i in 2..a.n() {
+                let k = v.len()
+                v.retain { u => let x: [u8] = u.name; !x.eq(a.get(i)) }
+                n += k - v.len()
+            }
+        }
+        let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
+        // Its connections go with it.
+        for x in roll(srv) { for i in 2..a.n() { let u: [u8] = x.user; if u.eq(a.get(i)) { if x.id == cn.id { cn.quit = true } else { post(srv, .Kill, x.to, []) } } } }
+        cx.refresh(srv)
+        o.len(n)
+        return
+    }
+    if a.is(1, b"getuser") && a.n() == 3 {
+        let .Some(i) = cx.user(std.text.from_utf8_lossy(a.get(2))) else { o.nil_arr(); return }
+        let u = cx.users[i].clone()
+        o.map(6)
+        o.bulk(b"flags")
+        o.set(if u.nopass { 3 } else { 2 })
+        o.bulk(if u.on { b"on"[..] } else { b"off"[..] })
+        if u.nopass { o.bulk(b"nopass") }
+        o.bulk(b"sanitize-payload")
+        o.bulk(b"passwords")
+        o.arr(u.hashes.len())
+        for h in u.hashes { o.bulk(h) }
+        o.bulk(b"commands")
+        o.bulk(std.text.join(u.rules[0].said, " "))
+        o.bulk(b"keys")
+        o.bulk(u.rules[0].keys_text())
+        o.bulk(b"channels")
+        o.bulk(u.rules[0].chans_text())
+        o.bulk(b"selectors")
+        o.arr(u.rules.len() - 1)
+        for j in 1..u.rules.len() {
+            o.map(3)
+            o.bulk(b"commands")
+            o.bulk(std.text.join(u.rules[j].said, " "))
+            o.bulk(b"keys")
+            o.bulk(u.rules[j].keys_text())
+            o.bulk(b"channels")
+            o.bulk(u.rules[j].chans_text())
+        }
+        return
+    }
+    if a.is(1, b"dryrun") && a.n() >= 4 {
+        let name = std.text.from_utf8_lossy(a.get(2))
+        let .Some(i) = cx.user(name) else { fail engine.Bad { msg: "ERR User '$name' not found" } }
+        let b = a.from(3)
+        let .Some(r) = srv.db.lookup(b.get(0)) else { fail engine.Bad { msg: "ERR Command '${std.text.from_utf8_lossy(b.get(0))}' not found" } }
+        if !engine.arity_ok(engine.spec(r), b.n()) { fail engine.Bad { msg: "ERR wrong number of arguments for '${engine.lower(b.get(0))}' command" } }
+        match cx.users[i].may(r, b) {
+            .No => o.ok()
+            .Command => o.bulk("User $name has no permissions to run the '${engine.lower(b.get(0))}' command")
+            .Key { name: k } => o.bulk("User $name has no permissions to access the '${std.text.from_utf8_lossy(k)}' key")
+            .Channel { name: k } => o.bulk("User $name has no permissions to access the '${std.text.from_utf8_lossy(k)}' channel")
+        }
+        return
+    }
+    if a.is(1, b"log") && a.n() <= 3 {
+        if a.is(2, b"reset") { std.sync.Mutex.with(srv.denied) { mut v => v.clear() }; o.ok(); return }
+        let n: u64 = 10
+        if a.n() == 3 { let k = a.int(2)?; n = if k < 0 { 128 } else { k.to_u64() } }
+        let now = cx.c.now
+        std.sync.Mutex.with(srv.denied) { mut v =>
+            let k = std.num.min(n, v.len())
+            o.arr(k)
+            for i in 0..k {
+                o.map(9)
+                o.bulk(b"count")
+                o.len(v[i].count)
+                o.bulk(b"reason")
+                o.bulk(v[i].why)
+                o.bulk(b"context")
+                o.bulk(b"toplevel")
+                o.bulk(b"object")
+                o.bulk(v[i].what)
+                o.bulk(b"username")
+                o.bulk(v[i].user)
+                o.bulk(b"age-seconds")
+                o.float((now - v[i].at).to_f64() / 1000.0)
+                o.bulk(b"client-info")
+                o.bulk("addr=${v[i].addr}")
+                o.bulk(b"entry-id")
+                o.len(v[i].id)
+                o.bulk(b"timestamp-created")
+                o.int(v[i].at)
+            }
+        }
+        return
+    }
+    if a.is(1, b"load") || a.is(1, b"save") { fail engine.Bad { msg: "ERR This instance is not configured to use an ACL file. You may want to specify users via the ACL SETUSER command and then issue a CONFIG REWRITE (assuming you have a configuration file set) in order to store users in the configuration." } }
+    if a.is(1, b"help") { helps(mut o, "ACL", ["CAT [<category>]", "DELUSER <username> [<username> ...]", "DRYRUN <username> <command> [<arg> ...]", "GETUSER <username>", "GENPASS [<bits>]", "LIST", "LOG [<count> | RESET]", "SETUSER <username> <attribute> [<attribute> ...]", "USERS", "WHOAMI"]); return }
+    fail bad_sub(a)
+}
+
+/// A selector may arrive split at its spaces: `(+get`, `~x)`.
+fn join_parens(v: Vec<str>) -> Vec<str> {
+    let r: Vec<str> = []
+    let open = false
+    for x in v {
+        let d: [u8] = x
+        if open { let k = r.len() - 1; r[k] = "${r[k]} $x" } else { r.push(x.clone()) }
+        if !open && d.len() > 0 && d[0] == '(' { open = true }
+        if open && d.len() > 0 && d[d.len() - 1] == ')' { open = false }
+    }
+    r
+}
+
+// ---- DEBUG ----
+
+fn cmd_debug(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+    if a.is(1, b"sleep") && a.n() == 3 {
+        std.sys.Clock.sleep(std.time.Duration { ns: (a.float(2)? * 1.0e9).to_i64() })
+        o.ok()
+        return
+    }
+    if a.is(1, b"set-active-expire") && a.n() == 3 { std.sync.Atomic.store(srv.sweeping, if a.is(2, b"0") { 0 } else { 1 }, .Relaxed); o.ok(); return }
+    if a.is(1, b"object") && a.n() >= 3 {
+        let found = false
+        let line = ""
+        let k = engine.hashed(srv.db.sk, a.get(2))
+        let at = srv.db.shard_of(a.get(2))
+        let look = false
+        if w.held.len() > 0 { let j = w.pick(k.h); line = w.held[j][0].describe(mut cx.c, k); found = line.len() > 0; look = true }
+        if !look { srv.db.on(at) { mut s => line = s.describe(mut cx.c, k); found = line.len() > 0 } }
+        if !found { fail engine.Bad { msg: engine.NO_KEY } }
+        o.simple(line)
+        return
+    }
+    if a.is(1, b"digest") && a.n() == 2 {
+        let d: [u64; 2] = [0; 2]
+        each_shard(srv, mut w) { mut s => let x = s.digest(cx.c.now); d[0] = d[0] ^ x.0; d[1] = d[1] ^ x.1 }
+        o.simple(hex40(d[0], d[1]))
+        return
+    }
+    if a.is(1, b"digest-value") {
+        o.arr(a.n() - 2)
+        for i in 2..a.n() {
+            let k = engine.hashed(srv.db.sk, a.get(i))
+            let d: [u64; 2] = [0; 2]
+            srv.db.on(srv.db.shard_of(a.get(i))) { mut s => let x = s.digest_key(mut cx.c, k); d[0] = x.0; d[1] = x.1 }
+            o.simple(hex40(d[0], d[1]))
+        }
+        return
+    }
+    if a.is(1, b"jmap") || a.is(1, b"quicklist-packed-threshold") || a.is(1, b"stringmatch-len") || a.is(1, b"listpack-entries") || a.is(1, b"dict-resizing") || a.is(1, b"replybuffer")
+        || a.is(1, b"pause-cron") || a.is(1, b"set-disable-deny-scripts") || a.is(1, b"change-repl-id") || a.is(1, b"hashing-seed") { o.ok(); return }
+    if a.is(1, b"protocol") && a.n() == 3 { debug_protocol(a, mut o)?; return }
+    fail bad_sub(a)
+}
+
+fn debug_protocol(a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(2, b"string") { o.bulk(b"Hello World") } else if a.is(2, b"integer") { o.int(12345) } else if a.is(2, b"double") { o.float(3.141) } else if a.is(2, b"null") { o.nil() }
+    else if a.is(2, b"array") { o.arr(3); for i in 0..3 { o.len(i) } } else if a.is(2, b"set") { o.set(3); for i in 0..3 { o.len(i) } }
+    else if a.is(2, b"map") { o.map(3); for i in 0..3 { o.len(i); o.flag(i == 1) } }
+    else if a.is(2, b"bignum") { if o.v3 { o.b.push_bytes(b"(1234567999999999999999999999999999999\r\n") } else { o.bulk(b"1234567999999999999999999999999999999") } }
+    else if a.is(2, b"true") { o.flag(true) } else if a.is(2, b"false") { o.flag(false) } else if a.is(2, b"verbatim") { o.verbatim(b"This is a verbatim\nstring") }
+    else if a.is(2, b"push") { if !o.v3 { fail engine.Bad { msg: "ERR RESP2 is not supported by this command" } }; o.push(2); o.bulk(b"server-cpu-usage"); o.int(42) }
+    else { fail engine.Bad { msg: "ERR Wrong protocol type name. Please use one of the following: string|integer|double|null|array|set|map|attrib|push|verbatim|true|false" } }
+}
+
+fn hex40(a: u64, b: u64) -> str {
+    let hex = b"0123456789abcdef"
+    let t = std.bytes.Bytes.new()
+    for i in 0..16 { t.push_byte(hex[(a >> (60 - i * 4)) & 15]) }
+    for i in 0..16 { t.push_byte(hex[(b >> (60 - i * 4)) & 15]) }
+    for i in 0..8 { t.push_byte(hex[((a ^ b) >> (28 - i * 4)) & 15]) }
+    std.bytes.Bytes.into_str_lossy(move t)
+}

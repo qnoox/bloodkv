@@ -1,0 +1,309 @@
+/// The threads that talk to clients.
+///
+/// Each one serves its share of the connections from start to end: read, run, reply. On Linux it
+/// does so through io_uring, elsewhere (or where a sandbox forbids that) by polling.
+namespace server
+
+/// What every reactor has, whichever way it waits.
+pub struct Desk {
+    cx: Cx
+    conns: Vec<Conn>
+    free: Vec<u64>
+    dirty: Vec<u64>  // connections to look at before sleeping
+    turn: u64        // who gets the next new connection
+    late: Vec<u64>   // connections whose replies wait for the disk
+}
+
+fn Desk.new(srv: Server, id: u64) -> Desk needs { std.sys.Clock } { Desk { cx: Cx.new(srv, id), conns: [], free: [], dirty: [], turn: 0, late: [] } }
+
+/// Sets up a connection for a socket and answers its slot.
+fn Desk.admit(mut d: Desk, srv: Server, raw: i32) -> u64 needs { std.sys.Clock, std.os.Libc } {
+    let slot = d.free.try_pop() ?? d.conns.len()
+    if slot == d.conns.len() { d.conns.push(Conn.new(slot, 0)) } else { let g = d.conns[slot].gen; d.conns[slot] = Conn.new(slot, g.wrapping_add(1)) }
+    d.conns[slot].start(srv, mut d.cx, raw)
+    slot
+}
+
+/// Counts a new connection in, or turns it away. Answers whether it may stay.
+fn greet(srv: Server, cx: Cx, raw: i32) -> bool needs { std.sys.Net } {
+    let n = std.sync.Atomic.fetch_add(srv.clients, 1, .Relaxed)
+    if n < cx.conf.maxclients.to_i64() && std.sync.Atomic.load(srv.stop, .Relaxed) == 0 { return true }
+    let _ = std.sync.Atomic.fetch_sub(srv.clients, 1, .Relaxed)
+    bump(srv.meters.view_linear()[cx.id], M_REFUSED, 1)
+    let fd = std.os.from_raw(raw)
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"-ERR max number of clients reached\r\n")
+    let _ = try std.sys.Net.send_from(fd, b, 0)
+    std.sys.Net.close_quiet(move fd)
+    false
+}
+
+fn shut_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+/// Handles one letter for a connection of this reactor. New sockets come back through `fresh`.
+fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs { std.sys.Clock } {
+    if m.kind == .Adopt { fresh.push(m.to.to_i64().to_i32()); return }
+    if m.kind == .Nudge {
+        d.cx.tick()
+        d.cx.refresh(srv)
+        let limit = d.cx.conf.timeout * 1000
+        for i in 0..d.conns.len() {
+            if !d.conns[i].open { continue }
+            if d.conns[i].rx.len() > 0 && !d.conns[i].blocked { feed(srv, mut d.cx, mut d.conns[i]) }
+            let idle = d.cx.c.now - d.conns[i].now.last
+            if limit > 0 && idle > limit && !d.conns[i].blocked && d.conns[i].subs.len() + d.conns[i].psubs.len() + d.conns[i].ssubs.len() == 0 && !d.conns[i].now.monitor { d.conns[i].quit = true }
+            d.dirty.push(i)
+        }
+        return
+    }
+    let slot = m.to & 0xff_ffff
+    if slot >= d.conns.len() || d.conns[slot].to != m.to || !d.conns[slot].open { return }
+    match m.kind {
+        .Bytes => {
+            d.conns[slot].o.b.push_bytes(m.data)
+            let limit = d.cx.conf.pubsub_hard
+            if limit > 0 && d.conns[slot].o.b.len() > limit { d.conns[slot].o.b.clear(); d.conns[slot].quit = true }
+        }
+        .Done => {
+            d.conns[slot].blocked = false
+            d.conns[slot].o.b.push_bytes(m.data)
+            d.cx.tick()
+            feed(srv, mut d.cx, mut d.conns[slot])
+            d.conns[slot].publish_info(srv, d.cx)
+        }
+        .Kill => d.conns[slot].quit = true
+        _ => {}
+    }
+    d.dirty.push(slot)
+}
+
+/// Empties this reactor's box. When there is nothing and `sleep` is set, notes that it will sleep,
+/// so that the next letter rings the bell.
+fn collect(srv: Server, id: u64, sleep: bool) -> Vec<Mail> {
+    let bs = srv.boxes.view_linear()
+    let got: Vec<Mail> = []
+    std.sync.Mutex.with(bs[id].value) { mut b =>
+        if b.mail.len() > 0 { got = std.mem.take(mut b.mail) }
+        b.asleep = sleep && got.len() == 0
+    }
+    got
+}
+
+fn hand_on(srv: Server, mut d: Desk, raw: i32, mut fresh: Vec<i32>) {
+    let n = srv.boxes.len()
+    let to = d.turn % n
+    d.turn += 1
+    if to == d.cx.id { fresh.push(raw) } else { send_to(srv, to, Mail { kind: .Adopt, to: raw.to_i64().to_u64(), data: [] }) }
+}
+
+/// The start of a reply can go out once everything it depends on is safe on disk.
+@inline
+fn may_send(srv: Server, cn: Conn) -> bool { cn.hold == 0 || cn.hold <= std.sync.Atomic.load(srv.durable, .Acquire) }
+
+// ---- io_uring ----
+
+const T_ACCEPT: u64 = 0
+const T_RECV: u64 = 1
+const T_SEND: u64 = 2
+const T_WAKE: u64 = 3
+const T_OTHER: u64 = 4
+
+fn with_fd(raw: i32, f: (std.sys.NativeSocketFd) -> ()) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    if std.sys.Net.native_fd(fd) is .Some(n) { f(n) }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Serves clients through a ring until the server stops. False when there is no ring to be had.
+pub fn run_ring(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let first = std.os.from_raw(srv.raw[0])
+    let .Some(nl) = std.sys.Net.native_fd(first) else { let _ = std.os.into_raw(move first); return false }
+    let .Some(w) = std.sys.UringWake.open(nl) else { let _ = std.os.into_raw(move first); return false }
+    let .Some(u) = std.sys.Uring.open(nl) else { std.sys.UringWake.close(move w); let _ = std.os.into_raw(move first); return false }
+    let _ = std.os.into_raw(move first)
+    std.sync.Atomic.store(srv.ringed, 1, .Relaxed)
+    let d = Desk.new(srv, id)
+    let boxes = srv.boxes.view_linear()
+    std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: [move w], poll: [] }) }
+    ring_bell(srv, id, mut u)
+    if id == 0 { for i in 0..srv.raw.len() { with_fd(srv.raw[i]) { n => let _ = u.push_accept(n, (i << 3) | T_ACCEPT) } } }
+    let fresh: Vec<i32> = []
+    let stopping = false
+    loop {
+        ring_flush(srv, mut d, mut u)
+        let mail = collect(srv, id, d.dirty.len() == 0)
+        if mail.len() > 0 {
+            d.cx.tick()
+            for m in mail { d.open_mail(srv, m, mut fresh) }
+            ring_admit(srv, mut d, mut u, mut fresh)
+            ring_flush(srv, mut d, mut u)
+        }
+        if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 { break }
+        let r = u.submit_and_wait(if mail.len() > 0 || d.dirty.len() > 0 { 0 } else { 1 })
+        if r < 0 && std.tasks.scope_cancelled() { break }
+        d.cx.tick()
+        loop {
+            let e = u.pop_cqe()
+            if !e.ok { break }
+            let at = e.user_data >> 3
+            match e.user_data & 7 {
+                T_RECV => ring_recv(srv, mut d, mut u, at, e.res, e.flags)
+                T_SEND => {
+                    let b = u.take_send_buf()
+                    d.conns[at].sending = false
+                    if e.res <= 0 { b.clear(); d.conns[at].broken = true }
+                    else {
+                        bump(srv.meters.view_linear()[id], M_OUT, e.res.to_u64())
+                        // Keep the emptied buffer for the next reply unless it grew large.
+                        b.clear()
+                        if d.conns[at].o.b.len() == 0 && b.cap() <= 1_048_576 { d.conns[at].o.b = move b }
+                    }
+                    d.dirty.push(at)
+                }
+                T_ACCEPT => {
+                    if e.res >= 0 { if greet(srv, d.cx, e.res) { hand_on(srv, mut d, e.res, mut fresh) } }
+                    if !stopping { with_fd(srv.raw[at]) { n => let _ = u.push_accept(n, (at << 3) | T_ACCEPT) } }
+                }
+                T_WAKE => ring_bell(srv, id, mut u)
+                _ => {}
+            }
+        }
+        ring_admit(srv, mut d, mut u, mut fresh)
+    }
+    ring_end(srv, mut d, mut u)
+    u.close()
+    let bells: Vec<Bell> = Vec.new_linear()
+    std.sync.Mutex.with(boxes[id].value) { mut b => std.mem.swap(mut b.bell, mut bells) }
+    bells.drain_with { move b =>
+        let Bell { ring, poll } = move b
+        ring.drain_with { move x => std.sys.UringWake.close(move x) }
+        poll.drain_with { move x => std.sys.Waker.release(move x) }
+    }
+    true
+}
+
+/// Clears the bell and listens for it again.
+fn ring_bell(srv: Server, id: u64, mut u: std.sys.Uring) {
+    let boxes = srv.boxes.view_linear()
+    std.sync.Mutex.with(boxes[id].value) { mut b =>
+        let bells = b.bell.view_linear()
+        let r = bells[0].ring.view_linear()
+        r[0].drain()
+        let _ = u.push_poll_wake(r[0], T_WAKE)
+    }
+}
+
+fn ring_admit(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut fresh: Vec<i32>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    if fresh.len() == 0 { return }
+    for raw in std.mem.take(mut fresh) {
+        let slot = d.admit(srv, raw)
+        with_fd(raw) { n => u.tune_tcp(n) }
+        ring_arm(mut u, mut d.conns[slot])
+    }
+}
+
+fn ring_arm(mut u: std.sys.Uring, mut cn: Conn) needs { std.sys.Net } {
+    let ud = (cn.slot << 3) | T_RECV
+    let ok = false
+    with_fd(cn.fd) { n => ok = u.push_recv_mshot(n, ud) }
+    cn.reading = ok
+    if !ok { cn.quit = true }
+}
+
+@inline
+fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { std.sys.Net, std.sys.Clock } {
+    if res > 0 {
+        let bid = (flags >> 16).to_u16()
+        if !d.conns[at].quit { u.copy_buf_into(bid, res.to_u32(), mut d.conns[at].rx) }
+        u.recycle_buf(bid)
+        bump(srv.meters.view_linear()[d.cx.id], M_IN, res.to_u64())
+        feed(srv, mut d.cx, mut d.conns[at])
+        if (flags & std.sys.URING_CQE_F_MORE) == 0 { ring_arm(mut u, mut d.conns[at]) }
+    } else if res == -105 {
+        // The kernel ran out of buffers; they are back by now.
+        ring_arm(mut u, mut d.conns[at])
+    } else {
+        d.conns[at].reading = false
+        d.conns[at].broken = true
+    }
+    d.dirty.push(at)
+}
+
+/// Sends what is ready, and lets go of connections that are done.
+fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net, std.sys.Clock } {
+    if d.dirty.len() == 0 { return }
+    let list = std.mem.take(mut d.dirty)
+    for i in list {
+        if d.conns[i].fd < 0 { continue }
+        if !d.conns[i].sending && !d.conns[i].broken && d.conns[i].o.b.len() > 0 {
+            if !may_send(srv, d.conns[i]) { d.late.push(i); continue }
+            let t = std.mem.take(mut d.conns[i].o.b)
+            let ud = (i << 3) | T_SEND
+            let sent = false
+            let back: Vec<std.bytes.Bytes> = [move t]
+            with_fd(d.conns[i].fd) { n =>
+                let b = back.pop() ?? std.bytes.Bytes.new()
+                match u.push_send(n, move b, 0, ud) {
+                    .Queued => sent = true
+                    .Empty { .. } => {}
+                    .Full { buf } => back.push(move buf)
+                }
+            }
+            if back.try_pop() is .Some(b) { d.conns[i].o.b = move b; d.dirty.push(i) }
+            d.conns[i].sending = sent
+        }
+        ring_part(srv, mut d, mut u, i)
+    }
+}
+
+/// Takes a connection that has ended through its last steps. The socket can only be closed once the
+/// kernel neither reads from nor writes to it any more.
+fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { std.sys.Net, std.sys.Clock } {
+    if !d.conns[i].broken && !(d.conns[i].quit && !d.conns[i].sending && d.conns[i].o.b.len() == 0) { return }
+    if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
+    if (d.conns[i].reading || d.conns[i].sending) && !d.conns[i].dead {
+        d.conns[i].dead = true
+        with_fd(d.conns[i].fd) { n => u.shutdown_rdwr(n) }
+    }
+    if !d.conns[i].reading && !d.conns[i].sending {
+        shut_raw(d.conns[i].fd)
+        d.conns[i].fd = -1
+        d.free.push(i)
+    }
+}
+
+/// Lets go of every connection when the server stops.
+fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net, std.sys.Clock } {
+    let _ = u.push_cancel_any(T_OTHER)
+    let _ = u.submit_and_wait(0)
+    for i in 0..d.conns.len() {
+        if d.conns[i].fd < 0 { continue }
+        if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
+        with_fd(d.conns[i].fd) { n => u.shutdown_rdwr(n) }
+    }
+    // Wait a moment for the kernel to report back on each.
+    let tries: u64 = 0
+    let _ = u.push_timeout(50_000_000, T_OTHER)
+    while tries < 64 {
+        tries += 1
+        let busy = false
+        for c in d.conns { if c.fd >= 0 && (c.reading || c.sending) { busy = true } }
+        if !busy { break }
+        let _ = u.submit_and_wait(1)
+        let timed = false
+        loop {
+            let e = u.pop_cqe()
+            if !e.ok { break }
+            let at = e.user_data >> 3
+            match e.user_data & 7 {
+                T_RECV => if e.res > 0 { u.recycle_buf((e.flags >> 16).to_u16()); if (e.flags & std.sys.URING_CQE_F_MORE) == 0 { d.conns[at].reading = false } } else { d.conns[at].reading = false }
+                T_SEND => { let _ = u.take_send_buf(); d.conns[at].sending = false }
+                T_ACCEPT => if e.res >= 0 { shut_raw(e.res) }
+                T_OTHER => timed = true
+                _ => {}
+            }
+        }
+        if timed && tries > 8 { break }
+    }
+    for i in 0..d.conns.len() { if d.conns[i].fd >= 0 { shut_raw(d.conns[i].fd); d.conns[i].fd = -1 } }
+}
