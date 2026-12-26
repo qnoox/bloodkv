@@ -184,7 +184,7 @@ fn Stream.trim(mut s: Stream, t: Trim) -> u64 {
             if t.approx && t.limit > 0 && gone + k > t.limit { break }
             for v in s.b[0].vals { s.bytes -= v.len() }
             let last = s.b[0].ids[k - 1]
-            if last > s.maxdel { s.maxdel = last }
+
             let _ = s.b.try_remove(0)
             s.n -= k
             gone += k
@@ -196,7 +196,7 @@ fn Stream.trim(mut s: Stream, t: Trim) -> u64 {
         let cut: u64 = 0
         if t.by_id { while s.b[0].ids[cut] < t.min { cut += 1 } } else { cut = s.n - t.max }
         for j in 0..cut { s.bytes -= s.b[0].vals[j].len() }
-        if s.b[0].ids[cut - 1] > s.maxdel { s.maxdel = s.b[0].ids[cut - 1] }
+
         s.b[0].ids.drop_front(cut)
         s.b[0].vals.drop_front(cut)
         s.n -= cut
@@ -409,6 +409,7 @@ fn Stream.holes_after(s: Stream, x: Sid) -> bool { s.n > 0 && s.maxdel != SID_MI
 fn Stream.distance(s: Stream, x: Sid) -> i64 {
     if s.added == 0 { return 0 }
     if s.n == 0 && x <= s.last { return s.added.to_i64() }
+    if x != SID_MIN && x < s.maxdel { return -1 }
     if x == s.last { return s.added.to_i64() }
     if x > s.last { return -1 }
     let first = s.first()
@@ -417,6 +418,12 @@ fn Stream.distance(s: Stream, x: Sid) -> i64 {
         if x == first { return s.added.to_i64() - s.n.to_i64() + 1 }
     }
     -1
+}
+
+fn no_group_for(key: [u8], g: [u8]) -> Bad {
+    let k = std.text.from_utf8_lossy(key)
+    let n = std.text.from_utf8_lossy(g)
+    Bad { msg: "NOGROUP No such consumer group '$n' for key name '$k'" }
 }
 
 fn no_group(key: [u8], g: [u8], tail: str) -> Bad {
@@ -466,7 +473,7 @@ fn cmd_xgroup(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
             if g.is_some() { fail Bad { msg: "BUSYGROUP Consumer Group name already exists" } }
             s.streams.items[id].new_group(name, want, read)
         } else {
-            let .Some(x) = g else { fail no_group(a.get(2), name, "") }
+            let .Some(x) = g else { fail no_group_for(a.get(2), name) }
             s.streams.items[id].groups[x].last = want
             s.streams.items[id].groups[x].read = read
         }
@@ -484,7 +491,7 @@ fn cmd_xgroup(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         o.int(1)
         return
     }
-    let .Some(x) = g else { fail no_group(a.get(2), name, "") }
+    let .Some(x) = g else { fail no_group_for(a.get(2), name) }
     let who = s.streams.items[id].groups[x].consumer(a.get(4))
     if addc {
         if who.is_some() { o.int(0); return }
@@ -644,8 +651,10 @@ fn Shard.deliver(mut s: Shard, mut c: Call, id: u64, gname: [u8], cname: [u8], f
         let mine: Vec<Sid> = []
         s.streams.items[id].groups[g].pel.for_each { p, v => if v.who == cid && p > from && (count == 0 || mine.len() < count) { mine.push(p) } }
         for p in mine {
-            if s.streams.items[id].has(p) is .Some(q) { s.streams.items[id].emit(q, mut o) }
-            else { o.arr(2); o.sid(p); o.nil_arr() }
+            if s.streams.items[id].has(p) is .Some(q) {
+                s.streams.items[id].emit(q, mut o)
+                if s.streams.items[id].groups[g].pel.get_cloned(p) is .Some(v) { s.streams.items[id].groups[g].pel.insert(p, Pend { who: v.who, at: c.now, n: v.n + 1 }) }
+            } else { o.arr(2); o.sid(p); o.nil_arr() }
             n += 1
         }
         return n
@@ -653,7 +662,8 @@ fn Shard.deliver(mut s: Shard, mut c: Call, id: u64, gname: [u8], cname: [u8], f
     let q = s.streams.items[id].seek(next_sid(s.streams.items[id].groups[g].last) ?? SID_MAX)
     while q.b < s.streams.items[id].b.len() && (count == 0 || n < count) {
         let x = s.streams.items[id].b[q.b].ids[q.i]
-        if s.streams.items[id].groups[g].read >= 0 && !s.streams.items[id].holes_after(x) { s.streams.items[id].groups[g].read += 1 }
+        let was = s.streams.items[id].groups[g].last
+        if s.streams.items[id].groups[g].read >= 0 && was >= s.streams.items[id].first() && !s.streams.items[id].holes_after(was) { s.streams.items[id].groups[g].read += 1 }
         else if s.streams.items[id].added > 0 { let d = s.streams.items[id].distance(x); s.streams.items[id].groups[g].read = d }
         s.streams.items[id].groups[g].last = x
         s.streams.items[id].emit(q, mut o)
@@ -783,11 +793,12 @@ fn cmd_xclaim(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
             continue
         }
         if cur.is_none() && !force { continue }
-        let tries: u64 = 1
+        // A forced claim starts out as delivered once, and claiming counts as another time.
+        let tries: u64 = if just { 1 } else { 2 }
         if cur is .Some(v) {
             if min > 0 && c.now - v.at < min { continue }
             tries = if just { v.n } else { v.n + 1 }
-        } else if just { tries = 0 }
+        }
         if retry >= 0 { tries = retry.to_u64() }
         s.claim(id, x, w, k, at, tries, c.now)
         if just { o.sid(k) } else if pos is .Some(p) { s.streams.items[id].emit(p, mut o) }
@@ -840,7 +851,7 @@ fn cmd_xautoclaim(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } 
     let dead: Vec<Sid> = []
     for y in 0..picks.len() {
         let (k, v) = picks[y]
-        if n == count { next = k; break }
+        if n + dead.len() == count { next = k; break }
         let pos = s.streams.items[id].has(k)
         if pos.is_none() { let _ = s.streams.items[id].groups[x].pel.remove(k); dead.push(k); continue }
         if c.now - v.at < min { continue }
@@ -981,11 +992,7 @@ fn cmd_xinfo(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         return
     }
     if a.is(1, b"consumers") && a.n() == 4 {
-        let .Some(g) = s.streams.items[id].group(a.get(3)) else {
-            let k = std.text.from_utf8_lossy(a.get(2))
-            let n = std.text.from_utf8_lossy(a.get(3))
-            fail Bad { msg: "NOGROUP No such consumer group '$n' for key name '$k'" }
-        }
+        let .Some(g) = s.streams.items[id].group(a.get(3)) else { fail no_group_for(a.get(2), a.get(3)) }
         o.arr(s.streams.items[id].groups[g].who.len())
         for w in s.streams.items[id].groups[g].who {
             let mine: u64 = 0
