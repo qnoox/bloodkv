@@ -1,0 +1,186 @@
+/// Clients that wait: for a list to get an element, a stream an entry, a lock its release.
+///
+/// A client in line leaves its command here. Whoever makes a key ready runs that command on the
+/// client's behalf, first come first served, before doing anything else, so nobody can slip in
+/// between the push and the pop. Holding `line` while doing so makes each hand-over happen once.
+namespace server
+
+pub struct Waiter {
+    to: u64
+    id: u64
+    row: u64      // the command's place in the table
+    db: u64
+    v3: bool
+    until: i64    // ms, 0 for ever
+    d: Vec<u8>
+    v: Vec<engine.Span>
+    keys: Vec<Vec<u8>> // database and key together
+}
+
+pub struct Line { all: Map<u64, Waiter> }
+
+/// The answer when time runs out.
+fn give_up(row: u64, v3: bool) -> Vec<u8> {
+    let o = engine.Out.new(v3)
+    match engine.spec(row).id {
+        .Blmove | .Brpoplpush | .Lock => o.nil()
+        .Qpop => o.arr(0)
+        _ => o.nil_arr()
+    }
+    std.bytes.Bytes.into_vec(move o.b)
+}
+
+/// Runs a command that may wait. True when the client now stands in line.
+pub fn run_waiting(srv: Server, mut c: engine.Call, row: u64, id: u64, a: engine.Args, mut o: engine.Out) -> bool {
+    let sp = engine.spec(row)
+    c.block = false
+    c.enlist = false
+    c.again.clear()
+    let mark = o.b.len()
+    srv.db.run(mut c, sp, a, mut o)
+    if !c.block { return false }
+    o.b.truncate(mark)
+    // Nothing yet. Try once more with the line held, so that nothing can arrive unnoticed between
+    // looking and lining up.
+    let w = Waiter { to: c.client, id, row, db: c.db, v3: c.v3, until: 0, d: [], v: [], keys: [] }
+    if c.again.len() > 0 { unpack(c.again, mut w.d, mut w.v) } else {
+        let d = std.bytes.Bytes.new()
+        for i in 0..a.n() { engine.note_arg(mut d, mut w.v, a.get(i)) }
+        w.d = std.bytes.Bytes.into_vec(move d)
+    }
+    c.again.clear()
+    let blocked = false
+    std.sync.Mutex.with(srv.line) { mut l =>
+        c.block = false
+        c.enlist = true
+        let b = engine.Args { d: w.d, v: w.v }
+        srv.db.run(mut c, sp, b, mut o)
+        c.enlist = false
+        if c.block {
+            blocked = true
+            o.b.truncate(mark)
+            if c.wait > 0 { w.until = c.now + c.wait }
+            let at: Vec<u64> = []
+            let _ = try engine.keys_of(sp, b, mut at)
+            for i in at { w.keys.push(engine.scoped(c.db, b.get(i))) }
+            l.all.insert(w.to, w.clone())
+            std.sync.Atomic.store(srv.waiting, l.all.len(), .Relaxed)
+        }
+    }
+    c.block = false
+    blocked
+}
+
+pub fn unpack(b: [u8], mut d: Vec<u8>, mut v: Vec<engine.Span>) {
+    let at: u64 = 0
+    let n = engine.read_varint(b, mut at)
+    for _ in 0..n {
+        let k = engine.read_varint(b, mut at)
+        if at == std.u64.MAX || k > b.len() - at { return }
+        let from = d.len()
+        d.push_bytes(b[at..at + k])
+        v.push(engine.Span { a: from.to_u32(), b: d.len().to_u32() })
+        at += k
+    }
+}
+
+/// Serves everyone who waited for the keys that just got something. Serving one client can make
+/// another key ready (BLMOVE), so this goes on until nothing changes.
+pub fn serve(srv: Server, mut c: engine.Call, notify: u32) {
+    if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { c.ready.clear(); return }
+    let was = (c.db, c.v3, c.client, c.nested, c.track)
+    c.nested = false
+    c.track = false
+    std.sync.Mutex.with(srv.line) { mut l =>
+        let at: u64 = 0
+        while at < c.ready.len() {
+            let name = c.ready[at].clone()
+            at += 1
+            let ids: Vec<u64> = []
+            srv.db.on(shard_of(srv, name)) { mut s => ids = s.waiting(name) }
+            for id in ids {
+                if l.all.get_cloned(id) is .Some(w) {
+                    let out = engine.Out.new(w.v3)
+                    c.db = w.db
+                    c.v3 = w.v3
+                    c.client = w.to
+                    c.block = false
+                    let a = engine.Args { d: w.d, v: w.v }
+                    let sp = engine.spec(w.row)
+                    srv.db.run(mut c, sp, a, mut out)
+                    if c.block { continue }
+                    // The key may now hold something else entirely; that is nothing to wake up for.
+                    if out.b.view_of().starts_with(b"-WRONGTYPE") && sp.id != .Xreadgroup { continue }
+                    leave(srv, mut l, id)
+                    post(srv, .Done, id, std.bytes.Bytes.into_vec(move out.b))
+                    // This client is out; whoever is next may find more.
+                    if !later(c.ready, at, name) { c.ready.push(name.clone()) }
+                    if c.ready.len() > at + 1 { break }
+                }
+            }
+        }
+        c.ready.clear()
+    }
+    c.block = false
+    c.db = was.0
+    c.v3 = was.1
+    c.client = was.2
+    c.nested = was.3
+    c.track = was.4
+    spread(srv, mut c, notify)
+}
+
+fn later(v: Vec<Vec<u8>>, from: u64, name: Vec<u8>) -> bool {
+    for i in from..v.len() { if v[i] == name { return true } }
+    false
+}
+
+fn shard_of(srv: Server, name: [u8]) -> u64 { srv.db.shard_of(name[1..name.len()]) }
+
+/// Takes a client out of line. Call with the line held.
+fn leave(srv: Server, mut l: Line, id: u64) {
+    if l.all.remove(id) is .Some(w) {
+        for k in w.keys { srv.db.on(shard_of(srv, k)) { mut s => s.unlist(k, id) } }
+    }
+    std.sync.Atomic.store(srv.waiting, l.all.len(), .Relaxed)
+}
+
+/// The client is gone, or no longer wants to wait. False when it was not in line any more.
+pub fn cancel(srv: Server, to: u64) -> bool {
+    let was = false
+    std.sync.Mutex.with(srv.line) { mut l =>
+        was = l.all.contains(to)
+        if was { leave(srv, mut l, to) }
+    }
+    was
+}
+
+/// `CLIENT UNBLOCK`: ends a wait early, as a timeout or as an error.
+pub fn unblock(srv: Server, id: u64, error: bool) -> bool {
+    let hit = false
+    std.sync.Mutex.with(srv.line) { mut l =>
+        for w in l.all.values() {
+            if w.id != id { continue }
+            hit = true
+            leave(srv, mut l, w.to)
+            let bye: Vec<u8> = if error { engine.own(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n") } else { give_up(w.row, w.v3) }
+            post(srv, .Done, w.to, move bye)
+        }
+    }
+    hit
+}
+
+/// Sends away everyone whose time is up, and serves those whom time itself can serve.
+pub fn tick_line(srv: Server, mut c: engine.Call, notify: u32) {
+    if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { return }
+    std.sync.Mutex.with(srv.line) { mut l =>
+        let late: Vec<(u64, u64, bool)> = []
+        l.all.for_each { to, w => if w.until != 0 && w.until <= c.now { late.push((to, w.row, w.v3)) } }
+        for x in late {
+            leave(srv, mut l, x.0)
+            post(srv, .Done, x.0, give_up(x.1, x.2))
+        }
+    }
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => if s.wait.len() > 0 { s.due(mut c) } } }
+    if c.ready.len() > 0 { serve(srv, mut c, notify) }
+}

@@ -1,0 +1,161 @@
+/// Publish and subscribe, MONITOR, and the notes that tell clients their local copy went stale.
+namespace server
+
+/// How a message is written for its receiver.
+@derive(Copy, Eq) pub enum Form { V2, V3, Sse }
+
+@derive(Copy) pub struct Sub { to: u64, form: Form }
+
+pub struct Chan { name: Vec<u8>, subs: Vec<Sub> }
+impl engine.Keyed for Chan { fn key(e: Self) -> [u8] { e.name } }
+
+/// A client that keeps copies: where to send word, and for broadcast mode the prefixes it wants.
+pub struct Tracker { to: u64, form: Form, redirect: u64, bcast: bool, noloop: bool, prefixes: Vec<Vec<u8>> }
+
+pub struct Hub {
+    chans: engine.Dict<Chan>
+    shards: engine.Dict<Chan>
+    pats: Vec<Chan>
+    monitors: Vec<Sub>
+    trackers: Map<u64, Tracker>
+}
+
+pub fn Hub.new() -> Hub { Hub { chans: engine.Dict.new(), shards: engine.Dict.new(), pats: [], monitors: [], trackers: Map.new() } }
+
+fn drop_sub(mut v: Vec<Sub>, to: u64) -> bool {
+    for i in 0..v.len() { if v[i].to == to { let _ = v.try_remove(i); return true } }
+    false
+}
+
+fn join(mut d: engine.Dict<Chan>, sk: std.crypto.SipKey, name: [u8], s: Sub) {
+    if d.find(sk, name) is .Some(i) { d.ents[i].subs.push(s) } else { let _ = d.add(sk, Chan { name: engine.own(name), subs: [s] }) }
+}
+
+fn part(mut d: engine.Dict<Chan>, sk: std.crypto.SipKey, name: [u8], to: u64) {
+    let .Some(i) = d.find(sk, name) else { return }
+    let _ = drop_sub(mut d.ents[i].subs, to)
+    if d.ents[i].subs.len() == 0 { let _ = d.remove(sk, i) }
+}
+
+fn letter(form: Form, parts: [[u8]]) -> Vec<u8> {
+    let o = engine.Out.new(form == .V3)
+    if form == .Sse {
+        // data: message,channel,payload — the shape Upstash's REST subscribe uses.
+        o.b.push_bytes(b"data: ")
+        for i in 0..parts.len() { if i > 0 { o.b.push_byte(',') }; o.b.push_bytes(parts[i]) }
+        o.b.push_bytes(b"\n\n")
+    } else {
+        o.push(parts.len())
+        for x in parts { o.bulk(x) }
+    }
+    std.bytes.Bytes.into_vec(move o.b)
+}
+
+/// Sends a message to everyone on a channel; answers how many that is.
+pub fn publish(srv: Server, name: [u8], msg: [u8], shard: bool) -> u64 {
+    let n: u64 = 0
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        let found = if shard { h.shards.find(srv.db.sk, name) } else { h.chans.find(srv.db.sk, name) }
+        if found is .Some(i) {
+            let word: [u8] = if shard { b"smessage"[..] } else { b"message"[..] }
+            let subs = if shard { h.shards.ents[i].subs.clone() } else { h.chans.ents[i].subs.clone() }
+            for s in subs { post(srv, .Bytes, s.to, letter(s.form, [word, name, msg])) }
+            n += subs.len()
+        }
+        if !shard {
+            for p in h.pats {
+                if !engine.glob(p.name, name, false) { continue }
+                for s in p.subs { post(srv, .Bytes, s.to, letter(s.form, [b"pmessage", p.name, name, msg])) }
+                n += p.subs.len()
+            }
+        }
+    }
+    n
+}
+
+/// Passes on what a command stirred up: keyspace events and copies gone stale.
+pub fn spread(srv: Server, mut c: engine.Call, notify: u32) {
+    if c.events.len() > 0 {
+        for e in std.mem.take(mut c.events) {
+            if (notify & engine.N_KEYSPACE) != 0 { publish(srv, prefixed("__keyspace@${e.db}__:", e.key), e.name, false) }
+            if (notify & engine.N_KEYEVENT) != 0 { publish(srv, "__keyevent@${e.db}__:${e.name}", e.key, false) }
+        }
+    }
+    if c.stale.len() == 0 { return }
+    let list = std.mem.take(mut c.stale)
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        for e in list {
+            if e.ids.len() > 0 { for id in e.ids { if h.trackers.get_cloned(id) is .Some(t) { if !t.bcast { tell_stale(srv, t, e.k, c.client) } } }; continue }
+            // Broadcast: anyone whose prefixes match.
+            for t in h.trackers.values() {
+                if !t.bcast { continue }
+                let hit = t.prefixes.len() == 0
+                for p in t.prefixes { if e.k.view_of().starts_with(p) { hit = true } }
+                if hit { tell_stale(srv, t, e.k, c.client) }
+            }
+        }
+    }
+}
+
+fn prefixed(a: str, b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    v.push_bytes(a)
+    v.push_bytes(b)
+    v
+}
+
+/// `invalidate` for one key; an empty key means everything.
+fn tell_stale(srv: Server, t: Tracker, k: [u8], by: u64) {
+    if t.noloop && t.to == by { return }
+    let o = engine.Out.new(t.form == .V3)
+    if t.redirect != 0 && t.form != .V3 {
+        o.arr(3)
+        o.bulk(b"message")
+        o.bulk(b"__redis__:invalidate")
+    } else if t.form == .V3 || t.redirect != 0 {
+        o.v3 = true
+        o.push(2)
+        o.bulk(b"invalidate")
+    } else { return }
+    if k.len() == 0 { o.nil_arr() } else { o.arr(1); o.bulk(k) }
+    post(srv, .Bytes, if t.redirect != 0 { t.redirect } else { t.to }, std.bytes.Bytes.into_vec(move o.b))
+}
+
+/// Everything was flushed: every copy anywhere is stale.
+pub fn all_stale(srv: Server, by: u64) {
+    std.sync.Mutex.with(srv.hub) { mut h => for t in h.trackers.values() { tell_stale(srv, t, b"", by) } }
+}
+
+/// Shows a command to everyone who runs MONITOR.
+pub fn show_monitors(srv: Server, us: i64, db: u64, addr: str, a: engine.Args) {
+    let t = std.bytes.Bytes.new()
+    t.push_byte('+')
+    t.push_i64(us / 1_000_000)
+    t.push_byte('.')
+    let f = us % 1_000_000
+    let d: i64 = 100_000
+    while d > 0 { t.push_byte('0' + ((f / d) % 10).to_u8()); d /= 10 }
+    t.push_bytes(" [$db $addr]")
+    for i in 0..a.n() { t.push_byte(' '); quote(mut t, a.get(i)) }
+    t.push_bytes(b"\r\n")
+    let msg = std.bytes.Bytes.into_vec(move t)
+    std.sync.Mutex.with(srv.hub) { mut h => for s in h.monitors { post(srv, .Bytes, s.to, msg.clone()) } }
+}
+
+/// `"text"` with C escapes, as Redis prints arguments.
+pub fn quote(mut t: std.bytes.Bytes, d: [u8]) {
+    let hex = b"0123456789abcdef"
+    t.push_byte('"')
+    for c in d {
+        match c {
+            '\\' | '"' => { t.push_byte('\\'); t.push_byte(c) }
+            '\n' => t.push_bytes(b"\\n")
+            '\r' => t.push_bytes(b"\\r")
+            '\t' => t.push_bytes(b"\\t")
+            7 => t.push_bytes(b"\\a")
+            8 => t.push_bytes(b"\\b")
+            _ => if c >= 32 && c < 127 { t.push_byte(c) } else { t.push_bytes(b"\\x"); t.push_byte(hex[c >> 4]); t.push_byte(hex[c & 15]) }
+        }
+    }
+    t.push_byte('"')
+}
