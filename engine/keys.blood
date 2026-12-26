@@ -236,13 +236,14 @@ fn cmd_randomkey(mut w: World, mut c: Call, mut o: Out) {
 }
 
 /// Part of a `SCAN`: walks this shard from `cur` down. Answers where to go on, 0 when done here.
-pub fn Shard.scan_keys(s: Shard, c: Call, a: Args, q: ScanOpts, cur: u64, mut left: u64, mut n: u64, mut o: Out) -> u64 {
+pub fn Shard.scan_keys(mut s: Shard, mut c: Call, a: Args, q: ScanOpts, cur: u64, mut left: u64, mut n: u64, mut o: Out) -> u64 {
     let at = if cur > s.ks[c.db].len() { s.ks[c.db].len() } else { cur }
     while at > 0 && left > 0 {
         at -= 1
         left -= 1
+        // The last entry moves into the gap; it has been visited already.
+        if s.ks[c.db].ents[at].exp != 0 && s.ks[c.db].ents[at].exp <= c.now { s.expire_at(mut c, at); continue }
         let e = s.ks[c.db].ents[at]
-        if e.exp != 0 && e.exp <= c.now { continue }
         if q.kind > 0 && !ieq(kind_name(e.kind), a.get(q.kind)) { if !(e.kind == .Json && ieq(a.get(q.kind), b"rejson-rl")) { continue } }
         if q.pat > 0 && !glob(a.get(q.pat), Keyed.key(e), false) { continue }
         o.bulk(Keyed.key(e))
@@ -282,7 +283,11 @@ fn cmd_object(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     }
     let used = s.ks[c.db].ents[i].used
     if a.is(1, b"encoding") { o.bulk(encoding(s, c.db, i)) }
-    else if a.is(1, b"refcount") { o.int(1) }
+    else if a.is(1, b"refcount") {
+        // Small numbers are shared in other servers; clients take the largest count as that.
+        let small = s.ks[c.db].ents[i].kind == .Str && !s.cfg.lfu && (s.ks[c.db].ents[i].flags & F_RAW) == 0 && (if parse_int(s.ks[c.db].ents[i].val()) is .Some(v) { v >= 0 && v < 10000 } else { false })
+        o.int(if small { 2_147_483_647 } else { 1 })
+    }
     else if a.is(1, b"idletime") {
         if s.cfg.lfu { fail Bad { msg: "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust." } }
         o.int(std.num.max((s.now / 1000) - used.to_i64(), 0))
@@ -357,7 +362,15 @@ fn cmd_swapdb(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     if x != y {
         for v in mut w.held {
             if v[0].snapping { for d in [x, y] { for i in 0..v[0].ks[d].len() { v[0].before(d, i) } } }
-            if v[0].watch.len() > 0 { for i in 0..v[0].watch.len() { let d = v[0].watch.ents[i].k[0].to_u64(); if d == x || d == y { v[0].watch.ents[i].ver += 1 } } }
+            if v[0].watch.len() > 0 {
+                // A watched key changed if it lives in either database.
+                for i in 0..v[0].watch.len() {
+                    let d = v[0].watch.ents[i].k[0].to_u64()
+                    if d != x && d != y { continue }
+                    let k = v[0].watch.ents[i].k.clone()
+                    if v[0].lives(x, k[1..k.len()], c.now) || v[0].lives(y, k[1..k.len()], c.now) { v[0].watch.ents[i].ver += 1 }
+                }
+            }
             v[0].ks.swap(x, y)
             v[0].exps.swap(x, y)
             // Clients waiting on either database may now find their key there.
@@ -369,6 +382,12 @@ fn cmd_swapdb(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         c.dirty = 1
     }
     o.ok()
+}
+
+fn Shard.lives(s: Shard, db: u64, k: [u8], now: i64) -> bool {
+    let .Some(i) = s.ks[db].find_h(k, hashed(s.sk, k).h) else { return false }
+    let exp = s.ks[db].ents[i].exp
+    exp == 0 || exp > now
 }
 
 /// `SORT key [BY pattern] [LIMIT off n] [GET pattern ...] [ASC|DESC] [ALPHA] [STORE dst]`
@@ -398,7 +417,11 @@ fn cmd_sort(mut w: World, mut c: Call, a: Args, mut o: Out, readonly: bool) fail
         let id = w.held[j][0].hid(c.db, e)
         match w.held[j][0].ks[c.db].ents[e].kind {
             .List => for x in 0..w.held[j][0].lists.items[id].len() { items.push(own(w.held[j][0].lists.items[id].at(x))) }
-            .Set => for x in w.held[j][0].sets.items[id].d.ents { items.push(x.m.clone()) }
+            .Set => {
+                for x in w.held[j][0].sets.items[id].d.ents { items.push(x.m.clone()) }
+                // A set has no order of its own, and what is stored should not depend on luck.
+                if skip && (store > 0 || c.nested) { skip = false; by = 0; alpha = true }
+            }
             .ZSet => {
                 // In score order, so that BY nosort keeps it.
                 for b in w.held[j][0].zsets.items[id].b { for x in b.id { items.push(w.held[j][0].zsets.items[id].d.ents[x].m.clone()) } }
