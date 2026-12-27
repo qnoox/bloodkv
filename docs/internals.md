@@ -30,7 +30,7 @@ These limits are not a convention. The compiler refuses code in `engine` that wo
 
 ## A command's way
 
-The thread that reads a request runs it and writes the reply. There is no hand-over, so nothing waits for another thread to wake up. A key's hash says which of 64 shards it lives in. A command on one key locks that shard, for well under a microsecond. A command on several keys, or a transaction, locks the shards it needs in ascending order, so there can be no deadlock. A script has the data to itself for as long as it runs, as in Redis: the other threads let it pass first. One that runs for too long does not freeze the server: others are told `BUSY`, and `SCRIPT KILL` ends it.
+The thread that reads a request runs it and writes the reply. There is no hand-over, so nothing waits for another thread to wake up. A key's hash says which of 64 shards it lives in. A command on one key locks that shard, for well under a microsecond. A command that changes several keys, or a transaction, locks the shards it needs in ascending order, so there can be no deadlock. `MGET`, `EXISTS` and `TOUCH` get by without holding them all: each shard counts its changes, the command looks at one shard after another, and if no count has moved in the end, everything it read was true at one moment. Otherwise it starts over, and after three tries it does lock them all. A script has the data to itself for as long as it runs, as in Redis: the other threads let it pass first. One that runs for too long does not freeze the server: others are told `BUSY`, and `SCRIPT KILL` ends it.
 
 What wants to wait (`BLPOP`, `LOCK ... WAIT`, `FETCH`) leaves its name with the shard. Whoever brings the thing it waits for serves it, first come, first served.
 
