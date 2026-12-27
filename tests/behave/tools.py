@@ -158,7 +158,7 @@ def test_check_and_export_and_import():
     assert b"left out 1 keys" in run("export", out, s.dir)
     with Server("--import", out) as b: eq(told(b.client()), want)
     real = os.environ.get("VALKEY_SERVER") or shutil.which("valkey-server") or shutil.which("redis-server")
-    if real:
+    if real and re.search(r"v=(7\.[2-9]|[89])", subprocess.run([real, "--version"], capture_output=True, text=True).stdout): # older ones cannot read the file
         p, port = os.path.dirname(out), rig.free_port()
         v = subprocess.Popen([real, "--port", str(port), "--dir", p, "--save", ""], stdout=subprocess.DEVNULL)
         try:
