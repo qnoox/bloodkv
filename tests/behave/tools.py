@@ -156,6 +156,10 @@ def test_check_and_export_and_import():
     assert b"all good: " in run("check", s.dir)
     out = tempfile.mkdtemp(prefix="bloodkv-test-") + "/dump.rdb"
     assert b"left out 1 keys" in run("export", out, s.dir)
+    # The folder with or without --dir, before or after the rest, but only one, and nothing passes in silence.
+    for a in (["check", "--dir", s.dir], ["export", "--dir", s.dir, out], ["export", out, "--dir", s.dir]): run(*a)
+    for a in (["check", "--dir"], ["check", s.dir, "more"], ["check", "--dir", s.dir, s.dir], ["check", "--to", "-1m", s.dir], ["export", "--dir", s.dir], ["export", out, s.dir, "more"]): run(*a, code=1)
+    assert b"cannot read /nonexistent" in subprocess.run([BIN, "check", "--dir", "/nonexistent"], capture_output=True).stderr
     with Server("--import", out) as b: eq(told(b.client()), want)
     real = os.environ.get("VALKEY_SERVER") or shutil.which("valkey-server") or shutil.which("redis-server")
     if real and re.search(r"v=(7\.[2-9]|[89])", subprocess.run([real, "--version"], capture_output=True, text=True).stdout): # older ones cannot read the file
@@ -216,7 +220,7 @@ def test_rewind():
     s.start(); c = s.client()
     eq((c.call("get", "a"), c.call("lrange", "l", 0, -1), c.call("get", "b")), (b"old", [b"1", b"2"], None))
     c.call("set", "after", "1"); s.stop()
-    assert b"2 keys" in run("rewind", "--to", later, s.dir)  # and forward again
+    assert b"2 keys" in run("rewind", "--dir", s.dir, "--to", later)  # and forward again
     s.start(); c = s.client()
     eq((c.call("get", "a"), c.call("exists", "l"), c.call("get", "b")), (b"new", 0, b"1")); s.stop()
     run("rewind", s.dir, code=1); run("rewind", "--to", "yesterday", s.dir, code=1)
