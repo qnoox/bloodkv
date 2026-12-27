@@ -1,0 +1,69 @@
+import asyncio, os, threading, time
+import redis, redis.asyncio
+from redis.cache import CacheConfig
+
+port, n = int(os.environ["PORT"]), 0
+
+
+def eq(got, want):
+    global n
+    n += 1
+    assert got == want, (got, want)
+
+
+for protocol in (2, 3):
+    r = redis.Redis(port=port, protocol=protocol, decode_responses=True)
+    raw = redis.Redis(port=port, protocol=protocol)
+    r.flushall()
+    eq(r.set("k", "é ✓", ex=100), True); eq(r.get("k"), "é ✓"); eq(r.ttl("k"), 100)
+    raw.set("b", bytes(range(256))); eq(raw.get("b"), bytes(range(256)))
+    with r.pipeline(transaction=False) as p:
+        for _ in range(1000): p.incr("n")
+        eq(p.execute()[-1], 1000)
+    r.hset("h", mapping={"a": 1, "b": "two"}); eq(r.hgetall("h"), {"a": "1", "b": "two"})
+    eq(r.rpush("l", 1, 2, 3), 3); eq(r.lrange("l", 0, -1), ["1", "2", "3"])
+    r.zadd("z", {"a": 1.5, "b": 2}); eq([tuple(x) for x in r.zrange("z", 0, -1, withscores=True)], [("a", 1.5), ("b", 2.0)])
+    r.sadd("s", "x", "y"); eq(r.smembers("s"), {"x", "y"})
+    with r.pipeline() as p:
+        p.watch("n"); r.set("n", 5); p.multi(); p.incr("n")
+        try: p.execute(); eq(0, 1)
+        except redis.WatchError: eq(1, 1)
+    eq(r.transaction(lambda p: (p.multi(), p.incr("n")), "n"), [6])
+    eq(r.register_script("return {KEYS[1], ARGV[1] * 2}")(keys=["k"], args=[21]), ["k", 42])
+    with r.pubsub(ignore_subscribe_messages=True) as sub:
+        sub.subscribe("news"); sub.psubscribe("n?ws"); sub.get_message(timeout=1); sub.get_message(timeout=1)
+        eq(r.publish("news", "hi"), 2)
+        eq({sub.get_message(timeout=1)["type"], sub.get_message(timeout=1)["type"]}, {"message", "pmessage"})
+    threading.Timer(0.05, r.lpush, ("q", "x")).start(); eq(tuple(r.blpop("q", 5)), ("q", "x"))
+    r.xgroup_create("st", "g", mkstream=True); i = r.xadd("st", {"f": "v"})
+    got = r.xreadgroup("g", "me", {"st": ">"}); eq(list(got.items())[0][1] if isinstance(got, dict) else got[0][1], [(i, {"f": "v"})] if not isinstance(got, dict) else [[(i, {"f": "v"})]])
+    eq(r.xpending("st", "g")["pending"], 1); eq(r.xack("st", "g", i), 1)
+    eq(r.json().set("doc", "$", {"a": [1, 2], "b": {"c": True}}), True); eq(r.json().get("doc", "$.a[1]"), [2]); eq(r.json().get("doc"), {"a": [1, 2], "b": {"c": True}})
+    r.vset().vadd("v", [1.0, 0.0], "east"); r.vset().vadd("v", [0.0, 1.0], "north"); eq(r.vset().vsim("v", [0.9, 0.1], count=1), ["east"])
+    r.geoadd("g", (13.361389, 38.115556, "Palermo", 15.087269, 37.502669, "Catania")); eq(round(r.geodist("g", "Palermo", "Catania", "km")), 166)
+    lock = r.lock("mutex", timeout=5); eq(lock.acquire(), True); eq(r.lock("mutex", timeout=5).acquire(blocking=False), False); lock.release()
+    try: r.lpush("k", 1); eq(0, 1)
+    except redis.ResponseError as e: eq(str(e).startswith("WRONGTYPE"), True)
+    eq(sorted(r.scan_iter("[hl]")), ["h", "l"]); eq(int(r.info("clients")["connected_clients"]) >= 2, True); eq(r.config_get("maxmemory"), {"maxmemory": "0"})
+    # What only this server has.
+    r.set("price", 1); time.sleep(0.01); t = time.time_ns() // 1_000_000; time.sleep(0.01); r.set("price", 2)
+    eq(r.execute_command("ASOF", t, "GET", "price"), "1"); eq(len(r.execute_command("HISTORY", "price", "COUNT", 2)), 2)
+    eq(isinstance(r.execute_command("LOCK", "l1", "me", 1000), int), True); eq(r.execute_command("QPUSH", "jobs", "body") is not None, True)
+
+# Client side caching, told by the server when something changed
+c = redis.Redis(port=port, protocol=3, cache_config=CacheConfig(), decode_responses=True)
+c.set("cached", 1); eq([c.get("cached"), c.get("cached")], ["1", "1"]); r.set("cached", 2); time.sleep(0.05); eq(c.get("cached"), "2")
+
+
+async def later():
+    a = redis.asyncio.Redis(port=port, decode_responses=True)
+    eq(sorted(await asyncio.gather(*(a.incr("async") for _ in range(100)))), list(range(1, 101)))
+    async with a.pubsub() as s:
+        await s.subscribe("c"); await a.publish("c", "m")
+        async for m in s.listen():
+            if m["type"] == "message": eq(m["data"], "m"); break
+    await a.aclose()
+
+
+asyncio.run(later())
+print("redis-py %s: %d checks" % (redis.__version__, n))

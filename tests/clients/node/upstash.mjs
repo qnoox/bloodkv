@@ -1,0 +1,17 @@
+import { Redis } from "@upstash/redis";
+import { eq, fails, done, port } from "./check.mjs";
+const r = new Redis({ url: `http://localhost:${port}`, token: "x", enableTelemetry: false });
+await r.flushall();
+eq(await r.set("k", { a: 1, b: ["x", "é"] }), "OK"); eq(await r.get("k"), { a: 1, b: ["x", "é"] });
+await r.set("n", 5, { ex: 100 }); eq(await r.incr("n"), 6);
+await r.hset("h", { f: 1, g: "two" }); eq(await r.hgetall("h"), { f: 1, g: "two" });
+const p = r.pipeline(); p.set("a", 1); p.incr("a"); p.get("a"); eq(await p.exec(), ["OK", 2, 2]);
+const m = r.multi(); m.set("a", 1); m.incrby("a", 9); eq(await m.exec(), ["OK", 10]);
+await r.zadd("z", { score: 1, member: "one" }, { score: 2, member: "two" }); eq(await r.zrange("z", 0, -1, { withScores: true }), ["one", 1, "two", 2]);
+await r.json.set("doc", "$", { a: { b: 1 } }); eq(await r.json.get("doc", "$.a.b"), [1]);
+eq(await r.createScript("return KEYS[1]").exec(["kk"], []), "kk");
+const id = await r.xadd("s", "*", { a: 1 }); eq(await r.xrange("s", "-", "+"), { [id]: { a: 1 } });
+const sub = r.subscribe("news"); const heard = new Promise((yes) => sub.on("message", (m) => yes(m.message)));
+await new Promise((yes) => sub.on("subscribe", yes)); await r.publish("news", { hello: "world" }); eq(await heard, { hello: "world" }); await sub.unsubscribe();
+await fails(r.lpush("k", 1), "WRONGTYPE");
+done("@upstash/redis");

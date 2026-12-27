@@ -1,0 +1,29 @@
+import { createClient } from "redis";
+import { eq, ok, fails, done, port } from "./check.mjs";
+for (const RESP of [2, 3]) {
+  const r = await createClient({ url: `redis://localhost:${port}`, RESP }).connect(), other = await r.duplicate().connect();
+  await r.flushAll();
+  eq(await r.set("k", "é ✓", { EX: 100 }), "OK"); eq(await r.get("k"), "é ✓");
+  eq((await Promise.all(Array.from({ length: 1000 }, () => r.incr("n")))).at(-1), 1000);
+  await r.hSet("h", { a: 1, b: "two" }); eq({ ...(await r.hGetAll("h")) }, { a: "1", b: "two" });
+  eq(await r.rPush("l", ["1", "2"]), 2); eq(await r.lRange("l", 0, -1), ["1", "2"]);
+  await r.zAdd("z", [{ score: 1.5, value: "a" }, { score: 2, value: "b" }]); eq(await r.zRangeWithScores("z", 0, -1), [{ value: "a", score: 1.5 }, { value: "b", score: 2 }]);
+  eq(await r.sAdd("s", ["x", "y"]), 2); eq([...(await r.sMembers("s"))].sort(), ["x", "y"]);
+  eq(await r.multi().set("t", "1").incr("t").exec(), ["OK", 2]);
+  await r.watch("t"); await other.set("t", "9"); await fails(r.multi().get("t").exec(), "watched keys");
+  eq(await r.eval("return ARGV[1] .. KEYS[1]", { keys: ["k"], arguments: ["a"] }), "ak");
+  const sub = await r.duplicate().connect(); const heard = new Promise((yes) => sub.pSubscribe("ne*", (m, c) => yes([c, m])).then(() => r.publish("news", "hi"))); eq(await heard, ["news", "hi"]);
+  setTimeout(() => other.lPush("q", "x"), 50); eq({ ...(await r.duplicate().connect().then((c) => c.blPop("q", 5))) }, { key: "q", element: "x" });
+  await r.xGroupCreate("st", "g", "$", { MKSTREAM: true }); const id = await r.xAdd("st", "*", { f: "v" });
+  const got = await r.xReadGroup("g", "me", { key: "st", id: ">" });
+  if (RESP === 2) { eq(got[0].messages[0].id, id); eq({ ...got[0].messages[0].message }, { f: "v" }); } else eq(got.st, [[id, ["f", "v"]]]); // which this library hands on as it came
+  eq(await r.xAck("st", "g", id), 1);
+  await r.json.set("doc", "$", { a: [1, 2], b: { c: true } }); eq(await r.json.get("doc", { path: "$.a[1]" }), [2]); eq(await r.json.numIncrBy("doc", "$.a[0]", 5), [6]);
+  await fails(r.lPush("k", "1"), "WRONGTYPE");
+  ok((await r.sendCommand(["HISTORY", "k"])).length >= 1);
+}
+// Client side caching: the server says when what we remember is no longer true.
+const c = await createClient({ url: `redis://localhost:${port}`, RESP: 3, clientSideCache: { ttl: 0, maxEntries: 0 } }).connect(), w = await c.duplicate({ clientSideCache: undefined }).connect();
+await w.set("cached", "1"); eq(await c.get("cached"), "1"); eq(await c.get("cached"), "1"); await w.set("cached", "2");
+await new Promise((yes) => setTimeout(yes, 50)); eq(await c.get("cached"), "2");
+done("redis");

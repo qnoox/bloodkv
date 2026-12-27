@@ -1,10 +1,24 @@
 """Starts a server of its own for a test file, and runs every function in it called test_*."""
-import os, random, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
+import atexit, os, random, shutil, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from resp import Conn, Err, Push  # noqa: F401  (tests take them from here)
 
 BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+STARTED, FAILED = [], []
+
+
+@atexit.register
+def clean_up():
+    """No server outlives the tests. Files stay only when something failed."""
+    for s in STARTED:
+        if s.p.poll() is None:
+            s.p.kill()
+            s.p.wait()
+        if not FAILED:
+            shutil.rmtree(s.dir, ignore_errors=True)
 
 
 def free_port():
@@ -24,6 +38,8 @@ class Server:
             self.start()
 
     def start(self, wait=True):
+        if self not in STARTED:
+            STARTED.append(self)
         self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
         self.p = subprocess.Popen([BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.dir], stdout=self.log, stderr=self.log, start_new_session=True)
         for _ in range(200 if wait else 0):
