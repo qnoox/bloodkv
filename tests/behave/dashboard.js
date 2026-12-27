@@ -33,6 +33,11 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   for (const [k, t] of [["user:1", "Ada"], ["line", "b"], ["score", "1.5"], ["tags", "t"], ["log", "k=v"], ["doc", '"a"'], ["soon", "x"]]) { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); await seen("#view td, #view pre", t); shown[k] = await p.locator("#view .facts span").first().innerText(); }
   eq(shown, { "user:1": "hash", line: "list", score: "sorted set", tags: "set", log: "stream", doc: "JSON", soon: "text" }, "every type shows");
   await seen("#view .facts", /expires in (90|8\d) s/);
+  await p.click("#view .facts >> text=expires in"); await p.fill(".expiry input", "5000"); await p.press(".expiry input", "Enter"); await seen("#view .facts", "expires in 1.4 h");
+  eq((await cmd("TTL", "soon")) > 4900, true, "a key can be told to expire");
+  await p.click("#view .facts >> text=expires in"); await p.press(".expiry input", "Escape"); await seen("#view .facts button", "expires in 1.4 h");
+  await p.click("#view .facts >> text=expires in"); await p.click(".expiry >> text=Never"); await seen("#view .facts", "never expires");
+  eq(await cmd("TTL", "soon"), -1, "and to stay");
   await p.click('[data-key="user:1"]'); await seen("#view h1", "user:1");
   await p.fill('input[aria-label="New field"]', "died"); await p.fill('input[aria-label="New value"]', "1852"); await p.click("#view .add >> text=Add"); await seen("#view td", "1852");
   await p.click('button[aria-label="Remove born"]'); await p.locator("#view td", { hasText: "1815" }).waitFor({ state: "detached" });
