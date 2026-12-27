@@ -34,7 +34,9 @@ def main():
         assert shaky.delay().get(timeout=20) == 2
         assert add.apply_async((1, 2), countdown=0.5).get(timeout=20) == 3
     finally:
-        w.terminate(); w.wait(20)
+        w.terminate()
+        try: w.wait(20)
+        except subprocess.TimeoutExpired: w.kill()  # on a busy machine Celery sometimes gets stuck while stopping, with Valkey too
     print("rq %s, celery %s: 5 checks" % (rq.VERSION, celery.__version__))
 
 
