@@ -1,14 +1,18 @@
 /// The whole keyspace: shards behind locks, and the way in for commands.
 namespace engine
 
+/// A shard, and a count that goes up whenever somebody who might change it has the lock.
+struct Locked { lock: std.sync.Mutex<Vec<Shard>>, edits: std.sync.Atomic<u64> }
+
 pub struct Db {
-    cells: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Shard>>>>
+    cells: Vec<std.sync.CachePadded<Locked>>
     mask: u64
     sk: std.crypto.SipKey
     turn: std.sync.Atomic<u64> // which shard gives up a key next
     names: Vec<u16> // open-addressed: hash of a command name to its row + 1, or to an entry in `renamed`
     renamed: Vec<Renamed>
     solo: std.sync.Mutex<u8> // held by a script from beginning to end, and by whoever needs one instant of all shards
+    gate: std.sync.CachePadded<std.sync.Mutex<u8>> // held along with many shards at once, so that those who want that wait here
 }
 
 /// Builds an empty database. `shards` is rounded up to a power of two, at most 256.
@@ -24,18 +28,19 @@ pub fn Db.new(shards: u64, dbs: u64, sk: std.crypto.SipKey, seed: u64) -> Db {
         while names[p] != 0 { p = (p + 1) & 1023 }
         names[p] = (i + 1).to_u16()
     }
-    let cells: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Shard>>>> = Vec.with_capacity(n)
+    let cells: Vec<std.sync.CachePadded<Locked>> = Vec.with_capacity(n)
     for i in 0..n {
         let v: Vec<Shard> = [Shard.new(i, sk, dbs, seed)]
-        cells.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move v)))
+        cells.push_linear(std.sync.CachePadded.new(Locked { lock: std.sync.Mutex.new(move v), edits: std.sync.Atomic.new(0) }))
     }
-    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names, renamed: [], solo: std.sync.Mutex.new(0) }
+    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names, renamed: [], solo: std.sync.Mutex.new(0), gate: std.sync.CachePadded.new(std.sync.Mutex.new(0)) }
 }
 
 pub fn Db.close(move db: Db) {
-    let Db { cells, solo, .. } = move db
+    let Db { cells, solo, gate, .. } = move db
     let _ = std.sync.Mutex.into_inner(move solo)
-    cells.drain_with { move c => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move c)) }
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move gate))
+    cells.drain_with { move c => let Locked { lock, .. } = std.sync.CachePadded.into_inner(move c); let _ = std.sync.Mutex.into_inner(move lock) }
 }
 
 @inline
@@ -142,7 +147,7 @@ pub fn Db.databases(db: Db) -> u64 { let n: u64 = 0; db.on(0) { mut s => n = s.k
 /// Runs `f` on one shard, by number.
 pub fn Db.on(db: Db, i: u64, f: (mut Shard) -> ()) {
     let cells = db.cells.view_linear()
-    std.sync.Mutex.with(cells[i].value) { mut v => f(mut v[0]) }
+    std.sync.Mutex.with(cells[i].value.lock) { mut v => db.edited(i); f(mut v[0]) }
 }
 
 /// The argument places that hold keys. Fails when the arguments make no sense.
@@ -207,13 +212,86 @@ pub fn Db.run(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         if at >= a.n() { o.err(SYNTAX); return }
         c.h = db.sk.hash13(a.get(at))
         let cells = db.cells.view_linear()
-        std.sync.Mutex.with(cells[(c.h >> 48) & db.mask].value) { mut v => v[0].run(mut c, sp, a, mut o) }
+        let i = (c.h >> 48) & db.mask
+        std.sync.Mutex.with(cells[i].value.lock) { mut v =>
+            if (sp.flags & R) == 0 { db.edited(i) }
+            v[0].run(mut c, sp, a, mut o)
+        }
         return
     }
     db.run_wide(mut c, sp, a, mut o)
 }
 
+/// Says, under the lock, that the shard may be about to change.
+@inline
+fn Db.edited(db: Db, i: u64) {
+    let cells = db.cells.view_linear()
+    std.sync.Atomic.store(cells[i].value.edits, std.sync.Atomic.load(cells[i].value.edits, .Relaxed) + 1, .Relaxed)
+}
+
+@inline
+fn Db.edits(db: Db, i: u64, order: std.sync.Ordering) -> u64 {
+    let cells = db.cells.view_linear()
+    std.sync.Atomic.load(cells[i].value.edits, order)
+}
+
+/// Reads several keys while holding one shard at a time, so that readers do not get in each other's
+/// way. What was read is right if none of the shards has changed since: then there was a moment, after
+/// the last key was read, at which all of it was true. Answers false after bad luck; hold them all then.
+fn Db.glance(db: Db, mut c: Call, id: Cmd, a: Args, mut o: Out) -> bool {
+    let cells = db.cells.view_linear()
+    let mark = o.b.len()
+    let seen = std.mem.take(mut c.seen)
+    let ok = false
+    for _ in 0..3 {
+        o.b.truncate(mark)
+        seen.clear()
+        let g = Glance { n: 0, soonest: std.i64.MAX }
+        if id == .Mget { o.arr(a.n() - 1) }
+        for i in 1..a.n() {
+            let k = hashed(db.sk, a.get(i))
+            let j = (k.h >> 48) & db.mask
+            seen.push(j)
+            std.sync.Mutex.with(cells[j].value.lock) { mut v =>
+                seen.push(db.edits(j, .Relaxed))
+                v[0].glance(mut c, id, k, mut g, mut o)
+            }
+        }
+        if id != .Mget { o.len(g.n) }
+        ok = g.soonest > c.now // or a key ran out between the first and the last
+        let i: u64 = 0
+        while ok && i < seen.len() { ok = db.edits(seen[i], .Acquire) == seen[i + 1]; i += 2 }
+        if ok { break }
+    }
+    if !ok { o.b.truncate(mark) }
+    c.seen = move seen
+    ok
+}
+
+struct Glance { n: u64, soonest: i64 }
+
+fn Shard.glance(mut s: Shard, mut c: Call, id: Cmd, k: K, mut g: Glance, mut o: Out) {
+    if c.now > s.now { s.now = c.now } else if c.now < s.now { c.now = s.now; c.us = s.now * 1000 }
+    let mem = s.mem
+    let hit: Option<u64> = .None
+    if id == .Mget {
+        hit = s.look(mut c, k, .Str) catch { _ => .None }
+        if hit is .Some(e) { o.bulk(s.ks[c.db].ents[e].val()) } else { o.nil() }
+    } else {
+        hit = s.find(mut c, k)
+        if hit is .Some(e) { g.n += 1; s.hits += 1; if id == .Touch { s.used(c.db, e) } } else { s.misses += 1 }
+    }
+    if hit is .Some(e) { let t = s.ks[c.db].ents[e].exp; if t != 0 && t < g.soonest { g.soonest = t } }
+    c.grew += s.mem.to_i64() - mem.to_i64()
+    if s.hooks { s.hand_over(mut c) }
+}
+
 fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if (sp.id == .Mget || sp.id == .Exists || sp.id == .Touch) && a.n() <= 65 && !c.track {
+        c.dirty = 0
+        c.fx_on = false
+        if db.glance(mut c, sp.id, a, mut o) { return }
+    }
     let ids: Vec<u64> = []
     if sp.scope != .All {
         let at: Vec<u64> = []
@@ -222,7 +300,7 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         if ids.len() == 0 { ids.push(0) }
     } else { for i in 0..db.shards() { ids.push(i) } }
     ids.sort()
-    db.hold(ids) { mut w =>
+    db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
         w.begin(mut c)
         w.run(mut c, sp, a, mut o)
     }
@@ -284,9 +362,21 @@ pub fn Db.batch_end(db: Db, mut w: World, mut c: Call) {
 pub fn note_shard(mut ids: Vec<u64>, i: u64) { if !ids.contains(i) { ids.push(i) } }
 
 /// Locks the given shards, which must be in ascending order, and hands them out together.
-pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) {
-    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards(), batch: false, batched: std.bytes.Bytes.new(), parts: 0 }
-    db.hold_rest(ids, 0, mut w, f)
+pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) { db.hold_as(ids, true, f) }
+
+const WAIT: u64 = 20_000
+const MANY: u64 = 4 // from here on, two who want this many shards are likely to want the same one
+
+fn Db.hold_as(db: Db, ids: [u64], edits: bool, f: (mut World) -> ()) {
+    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards(), edits, batch: false, batched: std.bytes.Bytes.new(), parts: 0 }
+    if ids.len() < MANY { db.hold_rest(ids, 0, mut w, f); return }
+    // It is a matter of microseconds until the gate opens, so falling asleep would take longer.
+    for _ in 0..WAIT {
+        if std.sync.Mutex.is_locked(db.gate.value) { continue }
+        let got = std.sync.Mutex.try_with(db.gate.value) { mut _x => db.hold_rest(ids, 0, mut w, f); true }
+        if got is .Some(_) { return }
+    }
+    std.sync.Mutex.with(db.gate.value) { mut _x => db.hold_rest(ids, 0, mut w, f) }
 }
 
 pub fn Db.hold_all(db: Db, f: (mut World) -> ()) {
@@ -299,7 +389,8 @@ fn Db.hold_rest(db: Db, ids: [u64], at: u64, mut w: World, f: (mut World) -> ())
     if at == ids.len() { f(mut w); return }
     let cells = db.cells.view_linear()
     let i = ids[at]
-    std.sync.Mutex.with(cells[i].value) { mut v =>
+    std.sync.Mutex.with(cells[i].value.lock) { mut v =>
+        if w.edits { db.edited(i) }
         w.at[i] = at.to_u8()
         w.held.push(std.mem.take(mut v))
         db.hold_rest(ids, at + 1, mut w, f)
