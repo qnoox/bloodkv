@@ -24,6 +24,7 @@ Several workers can `QPOP ... BLOCK` on the same queue. They are served in the o
 ```
 LOCK deploy alice 30000 WAIT 5000    → 1798337152793000, or nil
 RENEW deploy alice 30000
+LOCKINFO deploy                      → owner, token, and the milliseconds left
 UNLOCK deploy alice
 ```
 

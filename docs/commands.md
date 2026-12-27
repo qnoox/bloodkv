@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-297 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+298 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -276,6 +276,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **LOCK** key owner ttl-ms [WAIT ms] 🩸 | Takes a lock and returns a fencing token that grows with every grant, or nil when somebody else has it. |
 | **UNLOCK** key owner 🩸 | Gives a lock back, if it is still ours. |
 | **RENEW** key owner ttl-ms 🩸 | Keeps a lock for longer, if it is still ours. |
+| **LOCKINFO** key 🩸 | Tells who holds a lock, its fencing token, and for how many more milliseconds. Nil when nobody does. |
 | **THROTTLE** key limit window-ms [COST n] 🩸 | Asks a rate limit for permission. Returns whether it is granted, what remains, and when to try again. |
 | **CL.THROTTLE** key max-burst count period-seconds [quantity] | The same, called like the redis-cell module. |
 | **FETCH** key [LEASE ms] [EARLY ms] [NOWAIT] 🩸 | Reads through a cache: hit, or miss with a lease for the one caller that should compute the value while the rest wait. |

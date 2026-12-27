@@ -46,6 +46,37 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.click('[data-key="line"]'); await seen("#view h1", "line"); await p.click("#view >> text=Delete"); await seen("#view", "This key is gone, but its past is still here.");
   eq(await cmd("EXISTS", "line"), 0, "a key can be deleted, and its past stays");
 
+  // Job queues and locks. Each step has a time of its own, so that the timeline can be asked for it.
+  const pick = async (k) => { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); }, cells = async (s = "#view tbody tr") => (await p.locator(s).allInnerTexts()).map((x) => x.split("\t").map((y) => y.trim()).filter(Boolean));
+  await cmd("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await cmd("QPOP", "mail"); await cmd("QNACK", "mail", "j1"); await cmd("QPUSH", "mail", "to bob", "ID", "j2"); await cmd("QPOP", "mail", "VISIBILITY", "3500000");
+  await cmd("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await cmd("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
+  await p.press("#pattern", "Enter"); await seen("#list-note", "10 keys");
+  await pick("mail"); await seen("#view td", "to ann");
+  eq(await cells(), [["ready", "to dee", "j4", "0"], ["delayed", "to cem", "j3", "0", "1.9 h"], ["active", "to bob", "j2", "1", "58 min"], ["dead", "to ann", "j1", "1", "Retry"]], "a queue shows its jobs");
+  eq(await p.locator("#view .facts").allInnerTexts().then((x) => x.map((y) => y.split("\n").filter((z) => !/memory/.test(z)))), [["job queue", "4 jobs", "never expires"], ["1 ready", "1 delayed", "1 active", "1 dead", "0 done", "Retry the dead"]], "and how many there are");
+  await p.click('button[aria-label="Retry j1"]'); await seen("#view .facts", "0 dead"); eq(await cmd("QPOP", "mail", "COUNT", "5"), [["j1", "to ann", 1], ["j4", "to dee", 1]], "a dead job gets another go");
+  await p.fill('input[aria-label="New job"]', "to eve"); await p.click("#view .add >> text=Add"); await seen("#view td", "to eve");
+  await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view .facts", "1 ready");
+  eq(await cells(), [["ready", "to ann", "j1", "0"]], "a queue as it was");
+  await pick("door"); await seen("#view td", "alice");
+  eq(await cells(), [["Held by", "alice"], ["Token", String(token)], ["Ends", "in 10 min"]], "a lock shows who holds it");
+
+  // More entries than one page holds: 1,200, so 500, 1,000, and all of them.
+  const many = Array.from({ length: 1200 }, (_, i) => i), name = (i) => "e" + i, sizes = async () => [await p.locator("#view tbody tr").count(), (await p.locator("#view .rest span").allInnerTexts())[0] || ""];
+  await cmd("HSET", "big:hash", ...many.flatMap((i) => [name(i), String(i)])); await cmd("SADD", "big:set", ...many.map(name)); await cmd("RPUSH", "big:list", ...many.map(name)); await cmd("ZADD", "big:zset", ...many.flatMap((i) => [String(i), name(i)]));
+  for (const i of many) await cmd("XADD", "big:stream", `1-${i + 1}`, "n", name(i));
+  for (const i of many) await cmd("QPUSH", "big:jobs", name(i));
+  await p.press("#pattern", "Enter"); await seen("#list-note", "16 keys");
+  for (const [k, col] of [["hash", 0], ["set", 0], ["list", 1], ["zset", 1], ["stream", 1], ["jobs", 1]]) {
+    await pick("big:" + k); const steps = [];
+    for (;;) { const s = await sizes(); steps.push(s); if (!s[1]) break; await p.click("#view .rest button"); await p.waitForFunction((n) => document.querySelectorAll("#view tbody tr").length > n, s[0]); }
+    const got = new Set((await cells()).map((r) => r[col].replace("n=", "")));
+    eq([steps.length, steps[0][0] >= 500 && steps[0][0] < 600, / of 1,200$/.test(steps[0][1]), steps.at(-1), got.size], [3, true, true, [1200, ""], 1200], `every entry of a long ${k} can be seen`);
+  }
+  await pick("big:zset"); await p.click("#view .rest button"); await p.click('button[aria-label="Remove e700"]'); await seen("#view .rest", "1,000 of 1,199"); eq(await cmd("ZSCORE", "big:zset", "e700"), null, "removing an entry keeps the place");
+  await p.locator(".past li button").nth(1).click(); await seen(".then", "As it was"); await p.click("#view .rest button"); await p.click("#view .rest button"); await p.locator("#view .rest").waitFor({ state: "detached" });
+  eq((await sizes())[0], 1199, "the past has pages, too");
+
   await p.click('a[href="#console"]'); await p.locator("#line").waitFor();
   const say = async (l, t) => { await p.fill("#line", l); await p.press("#line", "Enter"); await seen("#out div", t); };
   await say('SET "two words" "a\\nb"', "OK"); await say("LPUSH greeting x", "WRONGTYPE"); await say("ZRANGE score 0 -1", '1) "x"');
@@ -54,7 +85,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await seen("#hints .usage", "key field"); await p.press("#line", "ArrowUp");
   eq(await p.inputValue("#line"), "ZRANGE score 0 -1", "arrow up brings the last line back");
 
-  await p.click('a[href="#activity"]'); await p.locator("svg.plot").nth(3).waitFor(); await seen("#commands td", "SET"); await seen("#clients td", "default");
+  await p.click('a[href="#activity"]'); await p.locator("svg.plot").nth(3).waitFor(); await seen("#commands td", "XADD"); await seen("#clients td", "default");
   await p.locator("svg.plot").first().hover(); await p.locator("#tip").waitFor(); await p.check("#as-table"); await seen("#samples th", "Memory"); await p.uncheck("#as-table");
   checks.push("activity shows charts, commands and clients");
   await p.setViewportSize({ width: 360, height: 700 });
