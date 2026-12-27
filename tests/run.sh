@@ -1,11 +1,12 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [crash] [fuzz] [valkey] [clients]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [clients]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
+#   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged?
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path)
 #   valkey   the test suite of Valkey 8.0.6
@@ -13,7 +14,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave crash fuzz valkey clients)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey clients)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -30,6 +31,7 @@ unit() {
   local r=0; for p in engine store lua; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
+embed() { tests/embed/run.sh "$bin"; }
 crash() { file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)"; }
 fuzz() {
   local ref=${REFERENCE:-$(command -v valkey-server || command -v redis-server)} a b r

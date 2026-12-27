@@ -1,0 +1,240 @@
+/// The whole engine behind one call. Requests are what a Redis client would send, replies are what it
+/// would get, so any code that can write or read the protocol can use it, and so can a line of text.
+namespace pocket
+
+pub struct Pocket {
+    db: engine.Db
+    c: engine.Call
+    out: engine.Out          // replies to the current request
+    no: u64                  // the database in use
+    dbs: u64
+    v: Vec<engine.Span>
+    limits: engine.Limits
+    swept: i64               // when keys whose time is up were last cleared away
+    multi: bool
+    bad: bool
+    qd: std.bytes.Bytes      // commands waiting for EXEC, one after another
+    qv: Vec<engine.Span>
+    qn: Vec<u64>
+}
+
+/// What became of the next command of a request.
+@derive(Copy, Eq) pub enum Step {
+    End     // there was none
+    Ran
+    Past    // HISTORY, ASOF or REVERT: `args` holds it, and whoever keeps files can answer
+    Save    // SAVE, BGSAVE or BGREWRITEAOF, likewise
+}
+
+/// `seed` keeps strangers from guessing which keys collide: take it from a source of true randomness.
+pub fn Pocket.new(seed: [u8; 16], databases: u64) -> Pocket {
+    let sk = std.crypto.SipKey.from_bytes(seed)
+    let dbs = std.num.clamp(databases, 1, 200)
+    Pocket {
+        db: engine.Db.new(1, dbs, sk, sk.hash13(b"seed")), c: engine.Call.new(0), out: engine.Out.new(false), no: 0, dbs, v: [], limits: engine.Limits.new(), swept: 0,
+        multi: false, bad: false, qd: std.bytes.Bytes.new(), qv: [], qn: []
+    }
+}
+
+pub fn Pocket.close(move p: Pocket) {
+    let Pocket { db, .. } = move p
+    db.close()
+}
+
+/// The arguments of the command that `next` stopped at.
+pub fn Pocket.args(p: Pocket, d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for s in p.v { out.push(engine.own(d[s.a.to_u64()..s.b.to_u64()])) }
+    out
+}
+
+/// Runs the command at `at` in `d` and moves `at` past it. `us` is the time, in microseconds since 1970.
+pub fn Pocket.next(mut p: Pocket, us: i64, d: [u8], mut at: u64) -> Step {
+    p.c.us = us
+    p.c.now = us / 1000
+    if p.c.now - p.swept >= 100 { p.sweep() }
+    let v = std.mem.take(mut p.v)
+    let step = Step.End
+    while at < d.len() {
+        let why = ""
+        let got = engine.parse(d, mut at, mut v, p.limits, mut why)
+        if got == .Whole {
+            if v.len() == 0 { continue }
+            step = p.run(engine.Args { d, v })
+        } else {
+            p.out.err(if got == .More { "ERR the request stops in the middle of a command" } else { why })
+            at = d.len()
+            step = .Ran
+        }
+        break
+    }
+    p.v = move v
+    step
+}
+
+/// Runs one command, given as its arguments.
+pub fn Pocket.run(mut p: Pocket, a: engine.Args) -> Step {
+    let .Some(row) = p.db.lookup(a.get(0)) else {
+        p.bad = p.multi
+        p.out.err("ERR unknown command '${std.text.from_utf8_lossy(a.get(0))}'")
+        return .Ran
+    }
+    let sp = engine.spec(row)
+    let full = row
+    let why = if !engine.arity_ok(sp, a.n()) { "ERR wrong number of arguments for '${engine.lower(a.get(0))}' command" } else { engine.sub_fault(sp, a, mut full) }
+    if why.len() > 0 && has_subs(sp.id) || !engine.arity_ok(sp, a.n()) { p.bad = p.multi; p.out.err(why); return .Ran }
+    if p.multi && sp.id != .Exec && sp.id != .Discard && sp.id != .Multi && sp.id != .Watch && sp.id != .Reset {
+        for i in 0..a.n() { engine.note_arg(mut p.qd, mut p.qv, a.get(i)) }
+        p.qn.push(a.n())
+        p.out.simple("QUEUED")
+        return .Ran
+    }
+    match sp.id {
+        .History | .Asof | .Revert => return .Past
+        .Save | .Bgsave | .Bgrewriteaof => return .Save
+        .Multi => { if p.multi { p.out.err("ERR MULTI calls can not be nested") } else { p.multi = true; p.out.ok() } }
+        .Discard => if p.multi { p.unqueue(); p.out.ok() } else { p.out.err("ERR DISCARD without MULTI") }
+        .Exec => p.exec()
+        .Reset => { p.unqueue(); p.no = 0; p.out.v3 = false; p.out.simple("RESET") }
+        // Nobody else can get in between.
+        .Watch | .Unwatch => p.out.ok()
+        _ => {
+            p.ready()
+            if sp.scope == .Server {
+                let none = engine.World.none(p.db)
+                special(p.db, p.dbs, mut p.no, sp, a, mut none, mut p.c, mut p.out)
+            } else { p.db.run(mut p.c, sp, a, mut p.out) }
+            p.after()
+        }
+    }
+    .Ran
+}
+
+fn has_subs(id: engine.Cmd) -> bool { match id { .Object | .Memory | .Xgroup | .Xinfo | .Client | .Command => true, _ => false } }
+
+fn Pocket.ready(mut p: Pocket) {
+    p.c.db = p.no
+    p.c.v3 = p.out.v3
+    // Waiting would be waiting for oneself.
+    p.c.nested = true
+}
+
+fn Pocket.after(mut p: Pocket) {
+    p.c.ready.clear()
+    p.c.events.clear()
+    p.c.stale.clear()
+}
+
+/// Changes made since this was last asked.
+pub fn Pocket.changes(mut p: Pocket) -> u64 { let n = p.c.changes; p.c.changes = 0; n }
+
+fn Pocket.unqueue(mut p: Pocket) {
+    p.multi = false
+    p.bad = false
+    p.qd = std.bytes.Bytes.new()
+    p.qv = []
+    p.qn = []
+}
+
+fn Pocket.exec(mut p: Pocket) {
+    if !p.multi { p.out.err("ERR EXEC without MULTI"); return }
+    if p.bad { p.unqueue(); p.out.err("EXECABORT Transaction discarded because of previous errors."); return }
+    let qd = std.mem.take(mut p.qd)
+    let qv = std.mem.take(mut p.qv)
+    let qn = std.mem.take(mut p.qn)
+    p.multi = false
+    p.out.arr(qn.len())
+    let me = std.mem.replace(mut p.out, engine.Out.new(false))
+    let c = std.mem.replace(mut p.c, engine.Call.new(p.c.us))
+    let no = p.no
+    let dbs = p.dbs
+    p.db.hold_all { mut w =>
+        w.begin(mut c)
+        w.batch_begin()
+        let from: u64 = 0
+        for n in qn {
+            let a = engine.Args { d: qd, v: qv[from..from + n] }
+            from += n
+            let sp = engine.spec(p.db.lookup(a.get(0)) ?? 0)
+            c.db = no
+            c.v3 = me.v3
+            c.nested = true
+            if sp.scope == .Server { special(p.db, dbs, mut no, sp, a, mut w, mut c, mut me) } else { w.run(mut c, sp, a, mut me) }
+        }
+        w.batch_end(mut c)
+    }
+    p.no = no
+    p.c = move c
+    p.out = move me
+    p.after()
+}
+
+/// The commands that are about the conversation rather than the data.
+fn special(db: engine.Db, dbs: u64, mut no: u64, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut c: engine.Call, mut o: engine.Out) {
+    match sp.id {
+        .Ping => if a.n() > 1 { o.bulk(a.get(1)) } else { o.simple("PONG") }
+        .Echo => o.bulk(a.get(1))
+        .Quit | .Readonly | .Readwrite => o.ok()
+        .Select => {
+            let n = engine.parse_uint(a.get(1)) ?? std.u64.MAX
+            if n >= dbs { o.err("ERR DB index is out of range") } else { no = n; o.ok() }
+        }
+        .Time => { o.arr(2); o.bulk_int(c.us / 1_000_000); o.bulk_int(c.us % 1_000_000) }
+        .Hello => {
+            if a.n() > 1 { if a.is(1, b"3") { o.v3 = true } else if a.is(1, b"2") { o.v3 = false } else { o.err("NOPROTO unsupported protocol version"); return } }
+            o.map(3)
+            o.bulk(b"server"); o.bulk(b"bloodkv")
+            o.bulk(b"proto"); o.int(if o.v3 { 3 } else { 2 })
+            o.bulk(b"mode"); o.bulk(b"pocket")
+        }
+        .Scan => if w.held.len() > 0 { w.scan(mut c, a, mut o) } else { db.scan(mut c, a, mut o) }
+        .Memory => {
+            if !a.is(1, b"usage") || a.n() != 3 { o.err("ERR only MEMORY USAGE key works here"); return }
+            c.h = db.sk.hash13(a.get(2))
+            if w.held.len() > 0 { engine.cmd_memory_usage(mut w.held[0][0], mut c, a, mut o) } else { db.on(0) { mut s => engine.cmd_memory_usage(mut s, mut c, a, mut o) } }
+        }
+        .Command => {
+            if a.n() == 2 && a.is(1, b"count") { o.len(engine.COMMANDS); return }
+            if a.n() < 2 || !a.is(1, b"docs") { o.err("ERR only COMMAND COUNT and COMMAND DOCS work here"); return }
+            let rows: Vec<u64> = []
+            if a.n() == 2 { for i in 0..engine.COMMANDS { rows.push(i) } } else { for i in 2..a.n() { if db.lookup(a.get(i)) is .Some(r) { rows.push(r) } } }
+            o.map(rows.len())
+            for r in rows {
+                let x = engine.spec(r)
+                o.bulk(x.name.text())
+                o.map(3)
+                o.bulk(b"summary"); o.bulk(engine.about(r))
+                o.bulk(b"syntax"); o.bulk(engine.syntax_of(r))
+                o.bulk(b"group"); o.bulk(engine.topic_name(x.topic))
+            }
+        }
+        .Info => {
+            let mem: u64 = 0
+            if w.held.len() > 0 { mem = w.held[0][0].mem } else { db.on(0) { mut s => mem = s.mem } }
+            o.verbatim("# Server\r\nredis_mode:pocket\r\n# Memory\r\nused_memory:$mem\r\n")
+        }
+        _ => o.err("ERR '${engine.lower(a.get(0))}' needs the server")
+    }
+}
+
+/// Clears away keys whose time is up, a few at a time.
+fn Pocket.sweep(mut p: Pocket) {
+    p.swept = p.c.now
+    p.c.db = p.no
+    let c = std.mem.replace(mut p.c, engine.Call.new(p.c.us))
+    p.db.on(0) { mut s =>
+        if c.now > s.now { s.now = c.now }
+        for _ in 0..16 { if s.sweep(mut c, 128) < 16 { break } }
+    }
+    p.c = move c
+    p.after()
+}
+
+/// Everything there is, as bytes that `load` takes.
+pub fn Pocket.save(p: Pocket) -> std.bytes.Bytes { p.db.dump_all() }
+
+/// Adds what `save` wrote. The number of keys, or nothing when the bytes are damaged.
+pub fn Pocket.load(mut p: Pocket, us: i64, d: [u8]) -> Option<u64> {
+    let c = engine.Call.new(us)
+    p.db.load(mut c, d, .None)
+}

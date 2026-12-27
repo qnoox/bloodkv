@@ -327,51 +327,11 @@ pub fn send_errand(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: en
     if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail engine.Bad { msg: "ERR the past is only kept with appendonly yes" } }
     if sp.id == .Asof {
         let b = a.from(2)
-        let .Some(row) = srv.db.lookup(b.get(0)) else { fail engine.Bad { msg: "ERR unknown command '${std.text.from_utf8_lossy(b.get(0))}'" } }
-        let q = engine.spec(row)
-        if !engine.arity_ok(q, b.n()) { fail engine.Bad { msg: "ERR wrong number of arguments for '${engine.lower(b.get(0))}' command" } }
-        let at: Vec<u64> = []
-        engine.keys_of(q, b, mut at)?
-        if (q.flags & engine.R) == 0 || q.scope == .Server || at.len() == 0 { fail engine.Bad { msg: "ERR ASOF takes a command that reads keys, like ASOF -5m GET key" } }
+        let row = store.fits_past(srv.db, b)?
         if !cn.free { if cx.user(cn.user) is .Some(i) { if !(cx.users[i].may(row, b) is .No) { fail engine.Bad { msg: "NOPERM this user has no permissions to run that command" } } } }
     }
-    if sp.id != .History { let _ = moment(a.get(if sp.id == .Asof { 1 } else { 2 }), cx.c.us)? }
+    if sp.id != .History { let _ = store.moment(a.get(if sp.id == .Asof { 1 } else { 2 }), cx.c.us)? }
     hand_over(srv, mut cn, a)
-}
-
-/// Reads a point in time: seconds or milliseconds since 1970, `2026-01-31T12:00:00Z`, or how long
-/// ago, like `-90s`, `-5m`, `-2h`, `-1d`. Answers microseconds.
-pub fn moment(d: [u8], now: i64) -> i64 fails { engine.Bad } {
-    let bad: str = "ERR a time is seconds since 1970, 2026-01-31T12:00:00Z, or how long ago: -90s -5m -2h -1d"
-    if d.len() == 0 { fail engine.Bad { msg: move bad } }
-    if d[0] == '-' {
-        let unit: i64 = match d[d.len() - 1] { 's' => 1_000_000, 'm' => 60_000_000, 'h' => 3_600_000_000, 'd' => 86_400_000_000, _ => 0 }
-        let ms = d.len() > 3 && d[d.len() - 1] == 's' && d[d.len() - 2] == 'm'
-        let x = engine.parse_int(d[1..if ms { d.len() - 2 } else if unit > 0 { d.len() - 1 } else { d.len() }]) ?? fail engine.Bad { msg: move bad }
-        if ms { unit = 1000 } else if unit == 0 { unit = 1_000_000 }
-        if x < 0 || x > 4_000_000_000 { fail engine.Bad { msg: move bad } }
-        return now - x * unit
-    }
-    if engine.parse_int(d) is .Some(x) { return if x > 100_000_000_000 { x.wrapping_mul(1000) } else { x * 1_000_000 } }
-    if d.len() >= 19 && d[4] == '-' && d[7] == '-' && d[13] == ':' && d[16] == ':' {
-        let y = engine.parse_int(d[0..4]) ?? 0
-        let mo = two(d, 5)
-        let day = two(d, 8)
-        if mo < 1 || mo > 12 || day < 1 || day > 31 { fail engine.Bad { msg: move bad } }
-        // Days since 1970, counting years from March.
-        let yy = if mo <= 2 { y - 1 } else { y }
-        let era = yy / 400
-        let yoe = yy - era * 400
-        let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + day - 1
-        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
-        return (days * 86_400 + two(d, 11) * 3600 + two(d, 14) * 60 + two(d, 17)) * 1_000_000
-    }
-    fail engine.Bad { msg: move bad }
-}
-
-fn two(d: [u8], at: u64) -> i64 {
-    if d[at] < '0' || d[at] > '9' || d[at + 1] < '0' || d[at + 1] > '9' { return 0 }
-    ((d[at] - '0') * 10 + (d[at + 1] - '0')).to_i64()
 }
 
 /// Answers questions about the past until the server stops.
@@ -385,15 +345,13 @@ pub fn librarian(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
         let o = engine.Out.new(e.v3)
         try { answer(srv, mut cx, e, mut o)? } catch {
             engine.Bad { msg } => { o.b.clear(); o.err(msg) }
-            store.NoPast { msg } => { o.b.clear(); o.err("ERR $msg") }
-            store.Damaged { msg } => { o.b.clear(); o.err("ERR $msg") }
             std.sys.IoError { path, .. } => { o.b.clear(); o.err("ERR cannot read $path") }
         }
         post(srv, .Done, e.to, std.bytes.Bytes.into_vec(move o.b))
     }
 }
 
-fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, store.NoPast, store.Damaged, std.sys.IoError } {
+fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, std.sys.IoError } {
     let dir = cx.conf.dir.clone()
     let d: [Vec<u8>] = e.args
     let word = engine.lower(d[0])
@@ -401,88 +359,19 @@ fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys
     if word == "acl" { if engine.ieq(d[1], b"load") { acl_load(srv, mut cx)? } else { acl_save(srv, cx)? }; o.ok(); return }
     if word == "config" || (word == "debug" && engine.ieq(d[1], b"config-rewrite-force-all")) { rewrite(srv, cx, word == "debug")?; o.ok(); return }
     if word == "debug" { reload(srv, cx, engine.ieq(d[1], b"loadaof"))?; o.ok(); return }
-    if word == "history" {
-        let count: u64 = 10
-        let since: i64 = 0
-        let i: u64 = 2
-        while i < d.len() {
-            if i + 1 < d.len() && engine.ieq(d[i], b"count") { count = std.num.clamp(engine.parse_uint(d[i + 1]) ?? fail engine.Bad { msg: engine.NOT_INT }, 1, 100_000) }
-            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = moment(d[i + 1], cx.c.us)? }
-            else { fail engine.Bad { msg: engine.SYNTAX } }
-            i += 2
-        }
-        let v = store.history(dir, srv.db, e.db, d[1], count, since)?
-        o.arr(v.len())
-        for x in v { o.arr(2); o.int(x.us / 1000); o.arr(x.args.len()); for w in x.args { o.bulk(w) } }
-        return
-    }
-    let at = moment(d[if word == "asof" { 1 } else { 2 }], cx.c.us)?
-    let twin = engine.Db.new(1, cx.conf.databases, srv.db.sk, 1)
-    let bad: Option<engine.Bad> = .None
-    let past: Option<store.NoPast> = .None
-    let hurt: Option<store.Damaged> = .None
-    let io: Option<std.sys.IoError> = .None
-    try { visit(srv, mut cx, e, twin, dir, at, word == "asof", mut o)? } catch {
-        engine.Bad { msg } => bad = .Some(engine.Bad { msg })
-        store.NoPast { msg } => past = .Some(store.NoPast { msg })
-        store.Damaged { msg } => hurt = .Some(store.Damaged { msg })
-        std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path })
-    }
-    twin.close()
-    if bad is .Some(x) { fail x }
-    if past is .Some(x) { fail x }
-    if hurt is .Some(x) { fail x }
-    if io is .Some(x) { fail x }
-}
-
-/// Brings the keys of one question back into `twin`, then reads them or puts them in place.
-fn visit(srv: Server, mut cx: Cx, e: Errand, twin: engine.Db, dir: str, at: i64, look: bool, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, store.NoPast, store.Damaged, std.sys.IoError } {
-    let d = std.bytes.Bytes.new()
-    let v: Vec<engine.Span> = []
-    for i in (if look { 2u64 } else { 0u64 })..e.args.len() { engine.note_arg(mut d, mut v, e.args[i]) }
-    let a = engine.Args { d, v }
-    let row = srv.db.lookup(a.get(0)) ?? 0
-    let sp = engine.spec(row)
-    let keys: Vec<Vec<u8>> = []
-    if look {
-        let ks: Vec<u64> = []
-        engine.keys_of(sp, a, mut ks)?
-        for i in ks { keys.push(engine.scoped(e.db, a.get(i))) }
-    } else { keys.push(engine.scoped(e.db, a.get(1))) }
-    if at > cx.c.us { fail engine.Bad { msg: "ERR that time is still to come" } }
-    store.as_of(dir, twin, keys, at)?
-    let c = engine.Call.new(at)
-    c.db = e.db
-    c.v3 = e.v3
-    c.nested = true
-    if look { twin.run(mut c, sp, a, mut o); return }
+    let then = store.look_back(dir, srv.db, e.db, cx.c.us, d, mut o)
+    if then.len() == 0 { return }
     // REVERT: what the key was then goes over what it is now, as an ordinary change.
-    let key = a.get(1)
-    let p = engine.Out.new(false)
-    let bytes: Vec<u8> = []
-    let exp: i64 = 0
-    twin.on(0) { mut s =>
-        if s.find(mut c, engine.hashed(s.sk, key)) is .Some(i) { exp = s.ks[c.db].ents[i].exp; bytes = s.payload(c.db, i) }
-    }
     let dd = std.bytes.Bytes.new()
     let vv: Vec<engine.Span> = []
-    if bytes.len() > 0 {
-        engine.note_arg(mut dd, mut vv, b"RESTORE")
-        engine.note_arg(mut dd, mut vv, key)
-        engine.note_arg(mut dd, mut vv, "$exp")
-        engine.note_arg(mut dd, mut vv, bytes)
-        engine.note_arg(mut dd, mut vv, b"REPLACE")
-        engine.note_arg(mut dd, mut vv, b"ABSTTL")
-    } else {
-        engine.note_arg(mut dd, mut vv, b"DEL")
-        engine.note_arg(mut dd, mut vv, key)
-    }
+    for x in then { engine.note_arg(mut dd, mut vv, x) }
+    let p = engine.Out.new(false)
     let b = engine.Args { d: dd, v: vv }
     cx.tick()
     cx.c.db = e.db
     cx.c.client = 0
     cx.c.nested = false
-    srv.db.run(mut cx.c, engine.spec(srv.db.lookup(b.get(0)) ?? 0), b, mut p)
+    srv.db.run(mut cx.c, engine.spec(srv.db.known(b.get(0)) ?? 0), b, mut p)
     if cx.c.changes != 0 { bump(srv.meters.view_linear()[cx.id], M_CHANGES, cx.c.changes); cx.c.changes = 0 }
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }
     spread(srv, mut cx.c, cx.conf.engine.notify)
