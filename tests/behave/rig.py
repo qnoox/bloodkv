@@ -27,8 +27,12 @@ class Server:
         self.p = subprocess.Popen([BIN, "--port", str(self.port), "--dir", self.dir, *self.args], stdout=self.log, stderr=self.log, start_new_session=True)
         for _ in range(200):
             try:
-                socket.create_connection(("127.0.0.1", self.port), 1).close()
-                return
+                # A port can still belong to a server that was just killed, so ask for an answer.
+                with socket.create_connection(("127.0.0.1", self.port), 1) as c:
+                    c.sendall(b"PING\r\n")
+                    if c.recv(100) and self.p.poll() is None:
+                        return
+                time.sleep(0.02)
             except OSError:
                 if self.p.poll() is not None:
                     raise RuntimeError("server did not start: " + self.output())
@@ -100,7 +104,7 @@ def main(names, server=None):
     random.seed(1)
     srv = server() if server else None
     for name, f in list(names.items()):
-        if not name.startswith("test_") or (only and name not in only):
+        if not name.startswith("test_") or not f or (only and name not in only):
             continue
         n += 1
         t = time.time()
