@@ -321,6 +321,32 @@ def test_files_are_private():
         assert int(soft[0]) >= 10_000 or "files may be open" in s.output()
 
 
+@both
+def test_a_script_is_all_or_nothing():
+    """Scripts change keys in several shards, some never announced, while snapshots are taken and the server is killed."""
+    s = Server("--appendfsync", "always"); done = [0] * 6
+    script = "for _, k in ipairs({'a', 'b', KEYS[1], 'd', 'e'}) do redis.call('incr', k) end redis.call('rpush', 'l', ARGV[1]) return redis.call('incr', 'f')"
+
+    def run(i):
+        try:
+            c = s.conn()
+            while True: c.call("eval", script, 1, "c", i); done[i] += 1
+        except (OSError, ConnectionError): pass
+
+    for _ in range(3):
+        ts = [threading.Thread(target=run, args=(i,)) for i in range(5)]
+        for t in ts: t.start()
+        c = s.client()
+        for _ in range(6): c.call("bgrewriteaof"); time.sleep(0.05)
+        s.kill()
+        for t in ts: t.join()
+        s.start(); c = s.client()
+        got = c.call("mget", *"abcdef") + [b"%d" % c.call("llen", "l")]
+        eq(len(set(got)), 1)
+        assert sum(done) <= int(got[0]) <= sum(done) + 5 * 3, (done, got)
+    s.stop()
+
+
 def test_sorting_shows_only_what_one_may_read():
     with Server() as s:
         c = s.client()

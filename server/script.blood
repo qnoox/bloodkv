@@ -28,7 +28,7 @@ pub fn Book.new() -> Book { Book { texts: Map.new(), loose: [], libs: [] } }
 const MAX_LOOSE: u64 = 500
 
 /// One Lua machine: scripts and functions each get their own.
-pub struct Machine { vm: lua.Vm, have: Map<str, u64>, ver: u64, json: JsonCfg, floor: u64 }
+pub struct Machine { vm: lua.Vm, have: Map<str, u64>, ver: u64, json: JsonCfg, floor: u64, job: Vec<Job> }
 
 const HOSTED: [str; 32] = [
     "__call", "__pcall", "__sha1hex", "__log", "__error_reply", "__status_reply", "__setresp", "__set_repl", "__replicate", "__no", "__none", "__acl", "__clock",
@@ -121,7 +121,7 @@ fn Machine.new(srv: Server, fns: bool) -> Machine fails { engine.Bad } {
         vm.set_chunk_name(if fns { "user_function" } else { "user_script" })
         vm.collect()
         let floor = vm.mem_bytes()
-        Machine { vm: move vm, have: Map.new(), ver: 0, json: JsonCfg.new(), floor }
+        Machine { vm: move vm, have: Map.new(), ver: 0, json: JsonCfg.new(), floor, job: [] }
     } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Lua did not start: $message" } }
 }
 
@@ -162,7 +162,7 @@ struct Job {
     bare: bool     // `said` stands on its own, without a line number
 }
 
-priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Job>): lua.Host needs { std.sys.Clock, Relief } {
+priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Vec<Job>>): lua.Host needs { std.sys.Clock, Relief } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         locked_host(srv, job, name, args)?
     }
@@ -170,19 +170,19 @@ priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Job>): lua.Host nee
     fn tick() -> bool { locked_pulse(srv, job) }
 }
 
-fn locked_host(srv: Server, job: std.sync.Mutex<Job>, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+fn locked_host(srv: Server, job: std.sync.Mutex<Vec<Job>>, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
     let out: Vec<lua.Value> = []
     let bad: Option<lua.Error> = .None
     std.sync.Mutex.with(job) { mut j =>
-        match (try { host(srv, mut j, name, args)? }) { .Ok(v) => out = v, .Err(e) => bad = .Some(e) }
+        match (try { host(srv, mut j[0], name, args)? }) { .Ok(v) => out = v, .Err(e) => bad = .Some(e) }
     }
     if bad is .Some(e) { fail e }
     out
 }
 
-fn locked_pulse(srv: Server, job: std.sync.Mutex<Job>) -> bool needs { std.sys.Clock, Relief } {
+fn locked_pulse(srv: Server, job: std.sync.Mutex<Vec<Job>>) -> bool needs { std.sys.Clock, Relief } {
     let go = true
-    std.sync.Mutex.with(job) { mut j => go = pulse(srv, mut j) }
+    std.sync.Mutex.with(job) { mut j => go = pulse(srv, mut j[0]) }
     go
 }
 
@@ -203,12 +203,18 @@ fn pulse(srv: Server, mut j: Job) -> bool needs { std.sys.Clock, Relief } {
 fn host_err(msg: str) -> lua.Error { lua.Error.host(msg) }
 
 fn host(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+    if name == "__call" || name == "__pcall" {
+        let v = command(srv, mut j, args)
+        if name == "__call" { if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { fail host_err(std.text.from_utf8_lossy(m)) } } } }
+        return [move v]
+    }
+    host_rest(srv, mut j, name, args)?
+}
+
+/// Everything but commands. Apart, so that a command does not pay for the room these need.
+@cold
+fn host_rest(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
     match name {
-        "__call" | "__pcall" => {
-            let v = command(srv, mut j, args)
-            if name == "__call" { if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { fail host_err(std.text.from_utf8_lossy(m)) } } } }
-            [move v]
-        }
         "__reg" => { if !j.loading { fail host_err("ERR server.register_function can only be called on FUNCTION LOAD command") }; register(mut j, args)?; [] }
         "__sha1hex" => {
             if args.len() != 1 { fail host_err("ERR wrong number of arguments") }
@@ -566,13 +572,12 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
     if tight && !plain && (l.flags & (F_ALLOW_OOM | F_NO_WRITES)) == 0 { fail engine.Bad { msg: "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'" } }
     if (l.flags & F_ALLOW_OOM) != 0 { tight = false }
     if inside { perform(srv, mut cx, mut cn, mut m, l, a, mut w, mut o, tight); return }
-    let ids: Vec<u64> = []
-    for i in 0..srv.db.shards() { ids.push(i) }
-    srv.db.hold(ids) { mut v =>
-        v.begin(mut cx.c)
+    // Everybody else has stopped, so no shard can be ahead of this moment.
+    cx.tick()
+    srv.db.loosely { mut v =>
         v.batch_begin()
         perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
-        v.batch_end(mut cx.c)
+        srv.db.batch_end(mut v, mut cx.c)
     }
     cx.c.nested = false
     wrote(srv, mut cx, mut cn)
@@ -588,11 +593,29 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     let argv = text_list(a, 3 + l.nk, a.n())
     let began = cx.clock.us()
     let function = l.fname.len() > 0
-    let job = std.sync.Mutex.new(Job {
-        w: std.mem.replace(mut w, engine.World.none(srv.db)), cx: std.mem.replace(mut cx, Cx.blank()), cn: std.mem.replace(mut cn, Conn.new(0, 0)),
-        o: engine.Out.new(false), json: std.mem.replace(mut m.json, JsonCfg.new()), ro: l.ro || (l.flags & F_NO_WRITES) != 0, tight, wrote: false, loading: false, slow: false, eased: 0,
-        regs: [], began, who: l.who.clone(), said: "", function, bare: false
-    })
+    // A connection and a thread's state are large, so the room for them is kept from script to script.
+    let t: Vec<Job> = std.mem.take(mut m.job)
+    if t.len() == 0 { t.push(Job {
+        w: engine.World.none(srv.db), cx: Cx.blank(), cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: false, tight: false, wrote: false,
+        loading: false, slow: false, eased: 0, regs: [], began: 0, who: "", said: "", function: false, bare: false
+    }) }
+    std.mem.swap(mut t[0].w, mut w)
+    std.mem.swap(mut t[0].cx, mut cx)
+    std.mem.swap(mut t[0].cn, mut cn)
+    std.mem.swap(mut t[0].json, mut m.json)
+    t[0].ro = l.ro || (l.flags & F_NO_WRITES) != 0
+    t[0].tight = tight
+    t[0].wrote = false
+    t[0].slow = false
+    t[0].eased = 0
+    t[0].began = began
+    t[0].who = l.who.clone()
+    t[0].said = ""
+    t[0].function = function
+    t[0].bare = false
+    t[0].o.v3 = false
+    t[0].o.b.clear()
+    let job = std.sync.Mutex.new(move t)
     std.sync.Mutex.with(srv.run) { mut r =>
         r.name = if function { l.fname.clone() } else { "f_${l.who}" }
         r.function = function
@@ -612,22 +635,24 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     std.sync.Atomic.store(srv.busy, 0, .Release)
     std.sync.Atomic.store(srv.kill, 0, .Release)
     let j = std.sync.Mutex.into_inner(move job)
-    w = std.mem.replace(mut j.w, engine.World.none(srv.db))
-    cx = std.mem.replace(mut j.cx, Cx.blank())
-    cn = std.mem.replace(mut j.cn, Conn.new(0, 0))
-    m.json = std.mem.replace(mut j.json, JsonCfg.new())
+    std.mem.swap(mut j[0].w, mut w)
+    std.mem.swap(mut j[0].cx, mut cx)
+    std.mem.swap(mut j[0].cn, mut cn)
+    std.mem.swap(mut j[0].json, mut m.json)
     cn.db = db
     cx.c.db = db
     cx.c.v3 = o.v3
     match res {
-        .Ok(v) => to_reply(v, mut o, j.o.v3, 0)
+        .Ok(v) => to_reply(v, mut o, j[0].o.v3, 0)
         .Err(lua.Error { kind, message }) => {
             let line = m.vm.error_line()
             let src = if function { "user_function" } else { "user_script" }
-            let msg = if kind == .Host { move message } else if j.bare { "ERR ${j.said}" } else if j.said.len() > 0 { "ERR $src:$line: ${j.said}" } else if kind == .Limit { "ERR $src:$line: $message" } else if message.starts_with("table: 0x") { "ERR unknown error" } else { "ERR $message" }
+            let msg = if kind == .Host { move message } else if j[0].bare { "ERR ${j[0].said}" } else if j[0].said.len() > 0 { "ERR $src:$line: ${j[0].said}" } else if kind == .Limit { "ERR $src:$line: $message" } else if message.starts_with("table: 0x") { "ERR unknown error" } else { "ERR $message" }
             o.err(one_line("$msg script: ${if function { l.fname.clone() } else { l.who.clone() }}, on @$src:$line."))
         }
     }
+    // Do not sit on the room a huge reply took.
+    if j[0].o.b.cap() < 1_048_576 { m.job = move j }
     m.tidy()
 }
 
@@ -653,7 +678,8 @@ pub fn wait_turn(srv: Server, id: u64, cn: Conn, sp: engine.Spec, a: engine.Args
             tries += 1
             if tries < 500 { continue }
             std.sys.Clock.sleep(std.time.Duration { ns: nap.to_i64() })
-            if nap < 1_000_000 { nap *= 2 }
+            // Most scripts take no time at all.
+            if nap < if tries < 700 { 40_000 } else { 1_000_000 } { nap *= 2 }
         }
         std.sync.Atomic.store(me[M_AMID], 1, .SeqCst)
         if std.sync.Atomic.load(srv.running, .SeqCst) == 0 { return true }
@@ -727,10 +753,11 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
     let chunk = try { compile_as(code, "user_function")? } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling function: $message" } }
     let blank = Cx.blank()
     blank.clock = cx.clock
-    let job = std.sync.Mutex.new(Job {
+    let one: Vec<Job> = [Job {
         w: engine.World.none(srv.db), cx: move blank, cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: true, tight: false, wrote: false, loading: true, slow: false, eased: 0,
         regs: [], began: cx.clock.us(), who: "", said: "", function: true, bare: false
-    })
+    }]
+    let job = std.sync.Mutex.new(move one)
     let res: Result<(), lua.Error> = provide { Bridge(srv, job) } {
         try {
             m.vm.alias("redis", "__load_api")?
@@ -744,11 +771,11 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
     }
     let j = std.sync.Mutex.into_inner(move job)
     if res is .Err(e) {
-        if j.said.len() > 0 { fail engine.Bad { msg: j.said } }
+        if j[0].said.len() > 0 { fail engine.Bad { msg: j[0].said.clone() } }
         let m = if e.message.starts_with("ERR ") { e.message } else { "ERR ${e.message}" }
         fail engine.Bad { msg: "ERR Error registering functions: $m" }
     }
-    j.regs
+    std.mem.take(mut j[0].regs)
 }
 
 /// This thread's machine for functions, brought up to date with the libraries.
