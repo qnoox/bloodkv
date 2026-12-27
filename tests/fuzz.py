@@ -412,9 +412,9 @@ HISTORY = 14
 
 
 def dump(conn, k):
-    t = conn.do("TYPE", k)
+    t = conn.call("TYPE", k)
     q = {"string": ["GET", k], "list": ["LRANGE", k, 0, -1], "hash": ["HGETALL", k], "set": ["SMEMBERS", k], "zset": ["ZRANGE", k, 0, -1, "WITHSCORES"], "stream": ["XRANGE", k, "-", "+"]}.get(t)
-    return (t, norm(q, conn.do(*q)) if q else None)
+    return (t, norm(q, conn.call(*q)) if q else None)
 
 
 def worker(db, a, out):
@@ -424,8 +424,8 @@ def worker(db, a, out):
     R.seed(seed)
     ours, theirs = Conn(a.ours), Conn(a.theirs)
     for c in (ours, theirs):
-        c.do("SELECT", db)
-        c.do("FLUSHDB")
+        c.call("SELECT", db)
+        c.call("FLUSHDB")
     fams = [FAMILY[a.only]] if a.only else FAMILIES
     log, n, bad, seen = [], 0, [], set()
     end = time.time() + a.seconds
@@ -452,7 +452,7 @@ def worker(db, a, out):
             if len(seen) >= a.most:
                 break
             for c in (ours, theirs):
-                c.do("FLUSHDB")
+                c.call("FLUSHDB")
             log = []
             continue
         if R.random() < a.check:
@@ -464,11 +464,11 @@ def worker(db, a, out):
                         seen.add(("contents", kind))
                         out.put((seed, n, ["contents of", k], x, y, related(log, ["", k])))
                         for c in (ours, theirs):
-                            c.do("FLUSHDB")
+                            c.call("FLUSHDB")
                         log = []
         if R.random() < 0.01:
             for c in (ours, theirs):
-                c.do("FLUSHDB")
+                c.call("FLUSHDB")
             log = []
     out.put((seed, n, None, None, None, None))
 

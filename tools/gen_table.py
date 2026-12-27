@@ -260,6 +260,8 @@ vismember 3 rF 1 1 1 vector o
 vrandmember -2 r 1 1 1 vector o
 vsetattr 4 wF 1 1 1 vector o
 vgetattr 3 rF 1 1 1 vector o
+vlinks -3 r 1 1 1 vector o
+vrange -4 r 1 1 1 vector o
 ping -1 F 0 0 0 connection s
 echo 2 F 0 0 0 connection s
 hello -1 Fnx 0 0 0 connection s
@@ -307,9 +309,9 @@ script -2 n 0 0 0 scripting s
 fcall -3 nMv 0 0 0 scripting s
 fcall_ro -3 nMv 0 0 0 scripting s
 function -2 n 0 0 0 scripting s
-history -2 r 1 1 1 history s
-asof -3 r 0 0 0 history s
-revert 3 wd 1 1 1 history s
+history -2 rn 1 1 1 history s
+asof -3 rn 0 0 0 history s
+revert 3 wdn 1 1 1 history s
 cluster -2 0 0 0 0 server s
 readonly 1 F 0 0 0 connection s
 readwrite 1 F 0 0 0 connection s

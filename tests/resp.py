@@ -83,7 +83,7 @@ class Conn:
             return int(r)
         raise ValueError("bad reply %r" % l)
 
-    def do(self, *args):
+    def call(self, *args):
         self.send(*args)
         return self.read()
 

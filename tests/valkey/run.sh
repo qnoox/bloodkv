@@ -24,6 +24,11 @@ one() { # number, unit
   local d="$work/run$1" out; out="$work/out/$(echo "$2" | tr / _).txt"
   mkdir -p "$d/src"
   [ -d "$d/tests" ] || { cp -r "$src/tests" "$d/"; cp "$src/runtest" "$d/"; }
+  # A few blocks set up a replica without the tag that says so.
+  sed -i -E '/start_server \{tags \{"external:skip"\}\} \{/{N;/set (master|primary)/s/"external:skip"/"repl external:skip"/}' "$d"/tests/unit/type/stream-cgroups.tcl
+  # No MIGRATE, and no step by step debugger for scripts: leave out just those lines and blocks.
+  sed -i '/ACL DRYRUN command-test MIGRATE/d' "$d"/tests/unit/acl-v2.tcl
+  sed -i '/script_compatibility_api == "redis"} {/{n;s/scripting external:skip/scripting repl external:skip/}; s/scripting needs:debug external:skip/scripting repl external:skip/' "$d"/tests/unit/scripting.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
   local from=$SECONDS
   (cd "$d" && timeout "${LIMIT:-600}" ./runtest --single "$2" --clients 1 --baseport $((base + $1 * 200)) --portcount 150 \

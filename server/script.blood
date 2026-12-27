@@ -13,7 +13,8 @@ const F_PLAIN: u64 = 32 // no `#!lua` line: the rules of old
 const FLAG_NAMES: [str; 5] = ["no-writes", "allow-oom", "allow-stale", "no-cluster", "allow-cross-slot-keys"]
 
 /// What every thread's machines are built from.
-pub struct Book { texts: Map<str, Text>, turn: Vec<str>, libs: Vec<Lib> }
+/// `loose` names the scripts that came with EVAL, longest unused first; SCRIPT LOAD keeps its own.
+pub struct Book { texts: Map<str, Text>, loose: Vec<str>, libs: Vec<Lib> }
 struct Text { body: Vec<u8>, flags: u64 }
 struct Lib { name: str, code: Vec<u8>, funcs: Vec<Func> }
 struct Func { name: str, desc: Option<Vec<u8>>, flags: u64 }
@@ -21,10 +22,10 @@ struct Func { name: str, desc: Option<Vec<u8>>, flags: u64 }
 /// The script that runs now, for `SCRIPT KILL` and `FUNCTION STATS`.
 pub struct Running { name: str, args: Vec<Vec<u8>>, function: bool, wrote: bool }
 
-pub fn Book.new() -> Book { Book { texts: Map.new(), turn: [], libs: [] } }
+pub fn Book.new() -> Book { Book { texts: Map.new(), loose: [], libs: [] } }
 
 /// How many scripts sent with EVAL are remembered.
-const MAX_TEXTS: u64 = 1000
+const MAX_LOOSE: u64 = 500
 
 /// One Lua machine: scripts and functions each get their own.
 pub struct Machine { vm: lua.Vm, have: Map<str, u64>, ver: u64, json: JsonCfg, floor: u64 }
@@ -404,8 +405,16 @@ fn shebang(d: [u8]) -> Option<Vec<Vec<u8>>> {
     if e == d.len() { return .None }
     let v: Vec<Vec<u8>> = []
     let cur: Vec<u8> = []
-    for c in d[2..e] { if c == ' ' || c == '\t' || c == '\r' { if cur.len() > 0 { v.push(std.mem.take(mut cur)) } } else { cur.push(c) } }
-    if cur.len() > 0 { v.push(move cur) }
+    let quote: u8 = 0
+    for i in 2..e {
+        let c = d[i]
+        if quote != 0 { if c == quote { quote = 0 } else { cur.push(c) } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == ' ' || c == '\t' || c == '\r' { if cur.len() > 0 || v.len() == 0 { v.push(std.mem.take(mut cur)) } }
+        else { cur.push(c) }
+    }
+    if quote != 0 { return .None }
+    if cur.len() > 0 || v.len() == 0 { v.push(move cur) }
     .Some(move v)
 }
 
@@ -454,24 +463,38 @@ fn compile_as(d: [u8], name: str) -> lua.Chunk fails { lua.Error } {
     }
 }
 
-/// Remembers a script. True when it was not known before.
-fn keep_text(srv: Server, sha: str, d: [u8]) -> u64 fails { engine.Bad } {
+/// Remembers a script and answers its flags. One from EVAL may be forgotten again, one from SCRIPT
+/// LOAD stays.
+fn keep_text(srv: Server, sha: str, d: [u8], stay: bool) -> u64 fails { engine.Bad } {
     let flags = script_flags(d)?
     let known = false
-    std.sync.Mutex.with(srv.book) { mut b => known = b.texts.contains(sha) }
+    std.sync.Mutex.with(srv.book) { mut b =>
+        known = b.texts.contains(sha)
+        if known && stay { b.loose.retain { x => x != sha }; if b.loose.len() < MAX_LOOSE { std.sync.Atomic.store(srv.texts_full, 0, .Release) } }
+    }
     if known { return flags }
     try { let _ = compile_as(d, "user_script")? } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling script (new function): $message" } }
     std.sync.Mutex.with(srv.book) { mut b =>
-        if b.turn.len() >= MAX_TEXTS {
-            // Forget the older half in one go: machines are rebuilt when scripts go away.
-            for i in 0..MAX_TEXTS / 2 { b.texts.remove(b.turn[i]) }
-            b.turn.drop_front(MAX_TEXTS / 2)
-            let _ = std.sync.Atomic.fetch_add(srv.texts_ver, 1, .AcqRel)
+        if !stay && !b.texts.contains(sha) {
+            if b.loose.len() >= MAX_LOOSE { b.texts.remove(b.loose[0]); b.loose.drop_front(1); bump(srv.meters.view_linear()[srv.meters.len() - 1], M_SCRIPTS, 1) }
+            b.loose.push(sha.clone())
+            if b.loose.len() >= MAX_LOOSE { std.sync.Atomic.store(srv.texts_full, 1, .Release) }
         }
         b.texts.insert(sha.clone(), Text { body: engine.own(d), flags })
-        b.turn.push(sha.clone())
     }
     flags
+}
+
+/// Notes that a script was used, which only matters once some have to go. False when it is gone.
+fn touch_text(srv: Server, sha: str) -> bool {
+    let here = false
+    std.sync.Mutex.with(srv.book) { mut b =>
+        here = b.texts.contains(sha)
+        let i: u64 = 0
+        while i < b.loose.len() && b.loose[i] != sha { i += 1 }
+        if i + 1 < b.loose.len() { let _ = b.loose.try_remove(i); b.loose.push(sha.clone()) }
+    }
+    here
 }
 
 pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
@@ -480,12 +503,15 @@ pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engin
     let sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) }
     let ver = std.sync.Atomic.load(srv.texts_ver, .Acquire)
     let kept = std.mem.replace(mut cx.scripts, .None)
-    let m: Machine = match kept { .Some(x) if x.ver == ver => x, _ => { let x = Machine.new(srv, false)?; x.ver = ver; x } }
+    let m: Machine = match kept { .Some(x) if x.ver == ver && x.have.len() < MAX_LOOSE * 4 => x, _ => { let x = Machine.new(srv, false)?; x.ver = ver; x } }
     // Whatever happens, the machine goes back where it was.
     let bad: Option<str> = .None
     let flags: u64 = m.have.get_cloned(sha) ?? 0
     if flags == 0 {
         match (try { ready(srv, mut m, sha, if by_sha { .None } else { .Some(a.get(1)) })? }) { .Ok(f) => flags = f, .Err(e) => bad = .Some(e.msg) }
+    }
+    if bad.is_none() && std.sync.Atomic.load(srv.texts_full, .Acquire) != 0 && !touch_text(srv, sha) {
+        if by_sha { bad = .Some("NOSCRIPT No matching script.") } else { let _ = try keep_text(srv, sha, a.get(1), false) }
     }
     if bad.is_none() {
         let c = Launch { call: "f_$sha", who: sha.clone(), fname: "", nk, flags: flags & 63, ro: sp.id == .EvalRo || sp.id == .EvalshaRo }
@@ -499,7 +525,7 @@ pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engin
 fn ready(srv: Server, mut m: Machine, sha: str, src: Option<[u8]>) -> u64 fails { engine.Bad } {
     let body: Vec<u8> = []
     let flags: u64 = 0
-    if src is .Some(d) { flags = keep_text(srv, sha, d)?; body = engine.own(d) } else {
+    if src is .Some(d) { flags = keep_text(srv, sha, d, false)?; body = engine.own(d) } else {
         let hit = false
         std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(sha)) is .Ok(t) { body = t.body.clone(); flags = t.flags; hit = true } }
         if !hit { fail engine.Bad { msg: "NOSCRIPT No matching script." } }
@@ -637,14 +663,15 @@ fn stop_script(srv: Server, function: bool, mut o: engine.Out) fails { engine.Ba
 pub fn cmd_script(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
     if a.is(1, b"load") && a.n() == 3 {
         let sha = sha1_hex(a.get(2))
-        let _ = keep_text(srv, sha, a.get(2))?
+        let _ = keep_text(srv, sha, a.get(2), true)?
         o.bulk(sha)
     } else if a.is(1, b"exists") && a.n() > 2 {
         o.arr(a.n() - 2)
         std.sync.Mutex.with(srv.book) { mut b => for i in 2..a.n() { o.int(if b.texts.contains(engine.lower(a.get(i))) { 1 } else { 0 }) } }
     } else if a.is(1, b"flush") && a.n() < 4 {
         if a.n() == 3 && !a.is(2, b"sync") && !a.is(2, b"async") { fail engine.Bad { msg: "ERR SCRIPT FLUSH only support SYNC|ASYNC option" } }
-        std.sync.Mutex.with(srv.book) { mut b => b.texts = Map.new(); b.turn.clear() }
+        std.sync.Mutex.with(srv.book) { mut b => b.texts = Map.new(); b.loose.clear() }
+        std.sync.Atomic.store(srv.texts_full, 0, .Release)
         let _ = std.sync.Atomic.fetch_add(srv.texts_ver, 1, .AcqRel)
         o.ok()
     } else if a.is(1, b"show") && a.n() == 3 {
@@ -691,11 +718,9 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
         try {
             m.vm.alias("redis", "__load_api")?
             m.vm.alias("server", "__load_api")?
-            m.vm.alias("__math", "math")?
-            m.vm.set_global("math", .Nil)?
+            for w in ["math", "getmetatable"] { m.vm.alias("__$w", w)?; m.vm.set_global(w, .Nil)? }
             let _ = m.vm.run_with_host(chunk)?
-            m.vm.alias("math", "__math")?
-            m.vm.set_global("__math", .Nil)?
+            for w in ["math", "getmetatable"] { m.vm.alias(w, "__$w")?; m.vm.set_global("__$w", .Nil)? }
             m.vm.alias("redis", "__run_api")?
             m.vm.alias("server", "__run_api")?
         }

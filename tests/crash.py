@@ -31,12 +31,12 @@ def client(i, base, acked, stop):
             n += 1
             # One command that touches many shards, one counter, one list, in a transaction half of the time.
             if n % 2:
-                c.do("MULTI"); c.do("INCR", f"n{i}"); c.do("RPUSH", f"l{i}", n); c.do("MSET", f"a{i}", n, f"b{i}", n)
-                r = c.do("EXEC")
+                c.call("MULTI"); c.call("INCR", f"n{i}"); c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n)
+                r = c.call("EXEC")
                 assert r[0] == n, r
             else:
-                assert c.do("INCR", f"n{i}") == n
-                c.do("RPUSH", f"l{i}", n); c.do("MSET", f"a{i}", n, f"b{i}", n)
+                assert c.call("INCR", f"n{i}") == n
+                c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n)
             acked[i] = n
     except (OSError, EOFError, ConnectionError):
         pass
@@ -51,18 +51,18 @@ def main():
             p = start(d, mode)
             c = Conn(PORT)
             for i in range(8):
-                n = int(c.do("GET", f"n{i}") or 0)
-                a, b = int(c.do("GET", f"a{i}") or 0), int(c.do("GET", f"b{i}") or 0)
-                l = [int(x) for x in c.do("LRANGE", f"l{i}", 0, -1)]
+                n = int(c.call("GET", f"n{i}") or 0)
+                a, b = int(c.call("GET", f"a{i}") or 0), int(c.call("GET", f"b{i}") or 0)
+                l = [int(x) for x in c.call("LRANGE", f"l{i}", 0, -1)]
                 # What was acknowledged must be there. Without a power cut that holds for both modes, but
                 # everysec hands the log to the system a few milliseconds after the reply.
                 if mode == "always" and n < acked[i]:
                     print(f"{mode} round {r}: client {i} had {acked[i]}, found {n}"); bad += 1
                 if a != b or l != list(range(1, len(l) + 1)) or not (len(l) in (n, n - 1)) or not a in (n, n - 1):
                     print(f"{mode} round {r}: torn state {n} {a} {b} {l[-3:]}"); bad += 1
-                for _ in range(n - len(l)): c.do("RPUSH", f"l{i}", len(l) + 1)
+                for _ in range(n - len(l)): c.call("RPUSH", f"l{i}", len(l) + 1)
                 acked[i] = n
-            if r % 2: c.do("BGSAVE")
+            if r % 2: c.call("BGSAVE")
             stop = threading.Event()
             ts = [threading.Thread(target=client, args=(i, acked[i], acked, stop)) for i in range(8)]
             for t in ts: t.start()
