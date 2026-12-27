@@ -258,13 +258,23 @@ def test_passwords():
         eq(w.get("/set/b1/x", **bob)[0], 200)
         eq(w.get("/get/a", **bob)[0], 403)
         eq(w.get("/del/b1", **bob)[0], 403)
-        eq(w.get("/metrics", **bob)[0] if False else w.ask("GET", "/metrics", **bob)[0], 403)
+        eq(w.ask("GET", "/metrics", **bob)[0], 403)
+        # For clients that know bearer tokens only, a token can name the user.
+        eq(w.get("/get/b1", Authorization="Bearer bob:pw:1"), (200, {"result": "x"}))
+        eq(w.get("/get/a", Authorization="Bearer bob:pw:1")[0], 403)
+        for t in ("bob:nope", "eve:s3cret", "bob:", ":s3cret"): eq(Web(s.port).get("/get/b1", Authorization="Bearer " + t)[0], 401)
         # What one request may do says nothing about the next.
         eq(w.get("/get/b1")[0], 401)
         w = Web(s.port)
         eq(w.get("/get/a", **ok)[0], 200)
         eq(s.client("s3cret").call("config", "set", "requirepass", "other"), "OK")
         eq(w.get("/get/a", **ok)[0], 401)
+        eq(s.client("other").call("config", "set", "requirepass", "a:b"), "OK")
+        eq(Web(s.port).get("/get/a", Authorization="Bearer a:b")[0], 200)
+        # Where anybody may come in, naming a user with the wrong password still is no way in.
+        eq(s.client("a:b").call("config", "set", "requirepass", ""), "OK")
+        eq(Web(s.port).get("/get/b1", Authorization="Bearer bob:nope")[0], 401)
+        eq(s.client().call("config", "set", "requirepass", "s3cret"), "OK")
         # The page itself is no secret, and its files are larger than what a stranger may be owed.
         for p in ("/", "/app.js", "/app.css", "/logo.svg", "/health"):
             eq(Web(s.port).ask("GET", p, Accept="text/html")[0], 200)

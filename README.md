@@ -1,2 +1,222 @@
-# bloodkv
-fastest key value store written in blood
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+    <img src="docs/images/banner-light.svg" alt="BloodKV. The key-value store that remembers." width="620">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml"><img src="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml/badge.svg" alt="tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-d1293d" alt="MIT licence"></a>
+  <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-d1293d" alt="written in Blood"></a>
+  <img src="https://img.shields.io/badge/dependencies-0-d1293d" alt="no dependencies">
+  <a href="docs/compatibility.md"><img src="https://img.shields.io/badge/speaks-Redis_·_HTTP_·_MCP-d1293d" alt="speaks Redis, HTTP and MCP"></a>
+</p>
+
+<p align="center">
+  <a href="#start">Start</a> ·
+  <a href="#any-language">Any language</a> ·
+  <a href="#what-is-in-it">What is in it</a> ·
+  <a href="#speed">Speed</a> ·
+  <a href="#can-i-trust-it">Can I trust it?</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
+BloodKV is a database in one 4 MB file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+
+![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
+
+## Start
+
+With the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
+
+```sh
+git clone https://github.com/qnoox/bloodkv && cd bloodkv
+make
+build/bloodkv
+```
+
+That is a server on port 6379 with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
+
+```sh
+build/bloodkv cli                               # a console with hints and completion
+redis-cli                                       # works just as well
+curl localhost:6379/set/hello/world             # and so does this
+```
+
+<details><summary>With Docker</summary>
+
+```sh
+docker build -t bloodkv .
+docker run -p 6379:6379 -v bloodkv:/data bloodkv --requirepass secret
+```
+
+</details>
+
+<details><summary>With the data of your Redis or Valkey</summary>
+
+```sh
+bloodkv --import dump.rdb          # move in
+bloodkv export dump.rdb            # and out again, whenever you like
+```
+
+</details>
+
+## Any language
+
+If there is a Redis client for it, you are done. No client? HTTP. No server? [Embed it](docs/embedding.md).
+
+```js
+// JavaScript: npm install redis
+import { createClient } from "redis";
+const db = await createClient().connect();
+await db.set("hello", "world", { EX: 60 });
+await db.sendCommand(["ASOF", "-5m", "GET", "hello"]);
+```
+
+```python
+# Python: pip install redis
+import redis
+db = redis.Redis(decode_responses=True)
+db.zincrby("scores", 10, "ann")
+db.execute_command("HISTORY", "scores")
+```
+
+<details><summary>Go, Rust, Java, Ruby, PHP, C, a shell</summary>
+
+```go
+db := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
+db.Set(ctx, "hello", "world", time.Minute)
+db.Do(ctx, "LOCK", "deploy", "ann", 30000).Int64()
+```
+
+```rust
+let mut db = redis::Client::open("redis://localhost")?.get_connection()?;
+db.set_ex::<_, _, ()>("hello", "world", 60)?;
+let past: String = redis::cmd("ASOF").arg("-5m").arg("GET").arg("hello").query(&mut db)?;
+```
+
+```java
+var db = new Jedis("localhost");
+db.setex("hello", 60, "world");
+```
+
+```ruby
+db = Redis.new
+db.set("hello", "world", ex: 60)
+db.call("REVERT", "hello", "-5m")
+```
+
+```php
+$db = new Redis(); $db->connect('localhost');
+$db->setex('hello', 60, 'world');
+$db->rawCommand('THROTTLE', 'api:ann', 100, 60000);
+```
+
+```c
+redisContext *db = redisConnect("localhost", 6379);
+redisReply *r = redisCommand(db, "HISTORY %s", "hello");
+```
+
+```sh
+curl localhost:6379 -d '["JSON.SET","user:1","$","{\"name\":\"Ada\"}"]'
+curl localhost:6379/json.get/user:1/name
+```
+
+</details>
+
+## What is in it
+
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [297 commands](docs/commands.md), no modules to install for JSON or vectors.
+
+**[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
+
+**[The things you would otherwise write yourself.](docs/building-blocks.md)**
+
+| | |
+|---|---|
+| `QPUSH` `QPOP` `QACK` … | Job queues with delays, priorities, retries, once-per-id, and a place for jobs that keep failing |
+| `LOCK` `RENEW` `UNLOCK` | Locks with fencing tokens, which stay safe when their holder is paused |
+| `THROTTLE` | Rate limits without bursts at the full minute |
+| `FETCH` `FILL` | A cache in which one caller computes and the rest wait, instead of a stampede |
+| `JSON.SET` `JSON.GET` … | Documents, with JSONPath |
+| `VADD` `VSIM` … | Vector search, with filters on attributes |
+
+**[One port for everything.](docs/http.md)** The Redis protocol, commands over HTTP in the shape of Upstash's API, live events for browsers, `/metrics` for Prometheus, and `/mcp` for agents, who get a memory with an undo button:
+
+```sh
+claude mcp add --transport http bloodkv http://localhost:6379/mcp
+```
+
+**A dashboard,** part of the binary, with a timeline next to every key:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/keys-dark.png">
+  <img src="docs/images/keys-light.png" alt="The dashboard shows a JSON document as it was four changes ago, next to its timeline">
+</picture>
+
+<details><summary>The console, and what the server is up to</summary>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/console-dark.png">
+  <img src="docs/images/console-light.png" alt="The console in the dashboard, with replies and suggestions">
+</picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/activity-dark.png">
+  <img src="docs/images/activity-light.png" alt="Commands per second, memory, traffic and clients over the last minute">
+</picture>
+
+</details>
+
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+
+```js
+import { open } from "./bloodkv.mjs";
+const db = await open();
+db("ZADD", "scores", 10, "ann");
+```
+
+## Speed
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/speed-dark.svg">
+  <img src="docs/images/speed-light.svg" alt="Requests per second of BloodKV, Redis and Valkey in nine tests. The numbers are in docs/speed.md">
+</picture>
+
+With 32 commands at a time, simple writes run at about 1.9 to 3.4 times the speed of Redis and Valkey, and `GET` at 1.5 to 1.6 times. One at a time, `GET` is a tie and simple writes are 1.4 to 1.6 times as fast. It loses in two places: scripts run at 65 to 72 % of their speed, and long rows of `MSET` with ten keys at 75 to 84 %. All of this on one small machine with 4 cores, with a log on disk. [The numbers, and how to get your own.](docs/speed.md)
+
+## Can I trust it?
+
+It is new, and so is the language it is written in. So do not take my word for it. `tests/run.sh build/bloodkv` runs all of this:
+
+| | |
+|---|---|
+| **Valkey's own test suite** | 43 units, 2,659 tests |
+| **Side by side with Valkey** | Random commands to both; every reply has to be the same |
+| **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all |
+| **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
+| **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
+
+By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. More in [SECURITY.md](SECURITY.md).
+
+**What is missing:** replication, clustering and TLS. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+
+## Documentation
+
+- [Commands](docs/commands.md)
+- [Examples](examples): a web API, a job queue, a deployment lock, a chat without a backend
+- [Time travel](docs/time-travel.md)
+- [Queues, locks, limits, caches](docs/building-blocks.md)
+- [HTTP, live events, metrics, agents](docs/http.md)
+- [Inside your program: C, Python, WebAssembly](docs/embedding.md)
+- [Settings](docs/configuration.md)
+- [Compatibility](docs/compatibility.md)
+- [Speed](docs/speed.md)
+- [How it works](docs/internals.md)
+- [The plan it was built from](docs/PRD.md)
+
+## Taking part
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. Good places to start: replication, TLS, a binding for your language on top of the C library, or a client that `tests/clients` does not have yet.
+
+MIT licence. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis or Valkey.

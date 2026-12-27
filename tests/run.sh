@@ -10,7 +10,7 @@
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged?
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path)
 #   valkey   the test suite of Valkey 8.0.6
-#   clients  client libraries of ten languages
+#   clients  client libraries in eight languages, and a shell
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
