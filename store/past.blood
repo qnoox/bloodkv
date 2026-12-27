@@ -190,3 +190,137 @@ pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { std.sy
     if bad is .Some(e) { fail e }
     f
 }
+
+// ---- commands ----
+
+/// Whether a command can be asked about the past: its row, or why not.
+pub fn fits_past(db: engine.Db, a: engine.Args) -> u64 fails { engine.Bad } {
+    if a.n() == 0 { fail engine.Bad { msg: engine.SYNTAX } }
+    let .Some(row) = db.lookup(a.get(0)) else { fail engine.Bad { msg: "ERR unknown command '${std.text.from_utf8_lossy(a.get(0))}'" } }
+    let q = engine.spec(row)
+    if !engine.arity_ok(q, a.n()) { fail engine.Bad { msg: "ERR wrong number of arguments for '${engine.lower(a.get(0))}' command" } }
+    let at: Vec<u64> = []
+    engine.keys_of(q, a, mut at)?
+    if (q.flags & engine.R) == 0 || q.scope == .Server || at.len() == 0 { fail engine.Bad { msg: "ERR ASOF takes a command that reads keys, like ASOF -5m GET key" } }
+    row
+}
+
+/// Answers HISTORY, ASOF or REVERT, whose arguments are `d`, from the files in `dir`. What REVERT
+/// comes down to is handed back, to be run like any other command.
+pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let mark = o.b.len()
+    let why = ""
+    try { return past_reply(dir, db, no, now, d, mut o)? } catch {
+        engine.Bad { msg } => why = msg.clone()
+        NoPast { msg } => why = "ERR $msg"
+        Damaged { msg } => why = "ERR $msg"
+        std.sys.IoError { path, .. } => why = "ERR cannot read $path"
+    }
+    o.b.truncate(mark)
+    o.err(why)
+    []
+}
+
+fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    if engine.ieq(d[0], b"history") {
+        let count: u64 = 10
+        let since: i64 = 0
+        let i: u64 = 2
+        while i < d.len() {
+            if i + 1 < d.len() && engine.ieq(d[i], b"count") { count = std.num.clamp(engine.parse_uint(d[i + 1]) ?? fail engine.Bad { msg: engine.NOT_INT }, 1, 100_000) }
+            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = moment(d[i + 1], now)? }
+            else { fail engine.Bad { msg: engine.SYNTAX } }
+            i += 2
+        }
+        let v = history(dir, db, no, d[1], count, since)?
+        o.arr(v.len())
+        for x in v { o.arr(2); o.int(x.us / 1000); o.arr(x.args.len()); for w in x.args { o.bulk(w) } }
+        return []
+    }
+    let look = engine.ieq(d[0], b"asof")
+    let at = moment(d[if look { 1 } else { 2 }], now)?
+    if at > now { fail engine.Bad { msg: "ERR that time is still to come" } }
+    let twin = engine.Db.new(1, db.databases(), db.sk, 1)
+    let out: Vec<Vec<u8>> = []
+    let bad: Option<engine.Bad> = .None
+    let past: Option<NoPast> = .None
+    let hurt: Option<Damaged> = .None
+    let io: Option<std.sys.IoError> = .None
+    try { out = visit(dir, twin, no, at, d, look, mut o)? } catch {
+        engine.Bad { msg } => bad = .Some(engine.Bad { msg })
+        NoPast { msg } => past = .Some(NoPast { msg })
+        Damaged { msg } => hurt = .Some(Damaged { msg })
+        std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path })
+    }
+    twin.close()
+    if bad is .Some(x) { fail x }
+    if past is .Some(x) { fail x }
+    if hurt is .Some(x) { fail x }
+    if io is .Some(x) { fail x }
+    out
+}
+
+/// Brings the keys of one question back into `twin`, then reads them or tells how to put them in place.
+fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    let c = engine.Call.new(at)
+    c.db = no
+    c.v3 = o.v3
+    c.nested = true
+    if look {
+        let b = std.bytes.Bytes.new()
+        let v: Vec<engine.Span> = []
+        for i in 2..d.len() { engine.note_arg(mut b, mut v, d[i]) }
+        let a = engine.Args { d: b, v }
+        let sp = engine.spec(twin.lookup(a.get(0)) ?? 0)
+        let ks: Vec<u64> = []
+        engine.keys_of(sp, a, mut ks)?
+        let keys: Vec<Vec<u8>> = []
+        for i in ks { keys.push(engine.scoped(no, a.get(i))) }
+        as_of(dir, twin, keys, at)?
+        twin.run(mut c, sp, a, mut o)
+        return []
+    }
+    as_of(dir, twin, [engine.scoped(no, d[1])], at)?
+    let bytes: Vec<u8> = []
+    let exp: i64 = 0
+    twin.on(0) { mut s =>
+        if s.find(mut c, engine.hashed(s.sk, d[1])) is .Some(i) { exp = s.ks[no].ents[i].exp; bytes = s.payload(no, i) }
+    }
+    if bytes.len() == 0 { return [engine.own(b"DEL"), d[1].clone()] }
+    [engine.own(b"RESTORE"), d[1].clone(), engine.own("$exp"), move bytes, engine.own(b"REPLACE"), engine.own(b"ABSTTL")]
+}
+
+/// Reads a point in time: seconds or milliseconds since 1970, `2026-01-31T12:00:00Z`, or how long
+/// ago, like `-90s`, `-5m`, `-2h`, `-1d`. Answers microseconds.
+pub fn moment(d: [u8], now: i64) -> i64 fails { engine.Bad } {
+    let bad: str = "ERR a time is seconds since 1970, 2026-01-31T12:00:00Z, or how long ago: -90s -5m -2h -1d"
+    if d.len() == 0 { fail engine.Bad { msg: move bad } }
+    if d[0] == '-' {
+        let unit: i64 = match d[d.len() - 1] { 's' => 1_000_000, 'm' => 60_000_000, 'h' => 3_600_000_000, 'd' => 86_400_000_000, _ => 0 }
+        let ms = d.len() > 3 && d[d.len() - 1] == 's' && d[d.len() - 2] == 'm'
+        let x = engine.parse_int(d[1..if ms { d.len() - 2 } else if unit > 0 { d.len() - 1 } else { d.len() }]) ?? fail engine.Bad { msg: move bad }
+        if ms { unit = 1000 } else if unit == 0 { unit = 1_000_000 }
+        if x < 0 || x > 4_000_000_000 { fail engine.Bad { msg: move bad } }
+        return now - x * unit
+    }
+    if engine.parse_int(d) is .Some(x) { return if x > 100_000_000_000 { x.wrapping_mul(1000) } else { x * 1_000_000 } }
+    if d.len() >= 19 && d[4] == '-' && d[7] == '-' && d[13] == ':' && d[16] == ':' {
+        let y = engine.parse_int(d[0..4]) ?? 0
+        let mo = two(d, 5)
+        let day = two(d, 8)
+        if mo < 1 || mo > 12 || day < 1 || day > 31 { fail engine.Bad { msg: move bad } }
+        // Days since 1970, counting years from March.
+        let yy = if mo <= 2 { y - 1 } else { y }
+        let era = yy / 400
+        let yoe = yy - era * 400
+        let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + day - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        return (days * 86_400 + two(d, 11) * 3600 + two(d, 14) * 60 + two(d, 17)) * 1_000_000
+    }
+    fail engine.Bad { msg: move bad }
+}
+
+fn two(d: [u8], at: u64) -> i64 {
+    if d[at] < '0' || d[at] > '9' || d[at + 1] < '0' || d[at + 1] > '9' { return 0 }
+    ((d[at] - '0') * 10 + (d[at + 1] - '0')).to_i64()
+}

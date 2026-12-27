@@ -1,0 +1,242 @@
+/// The C interface. A database is a number; so is a reply that did not fit the buffer it was meant for.
+/// Any thread may call at any time: calls to one database take turns.
+namespace embed
+
+/// Everything behind one open database.
+linear struct Home {
+    p: pocket.Pocket
+    files: Vec<store.Store> // none for a database in memory
+    dir: str
+    keep: i64               // how long the past is kept, in µs
+    note: Vec<u8>           // what a server left that means nothing here, such as its functions
+    sync: bool              // on disk before a call returns
+    synced: i64
+}
+
+/// Every change is on the disk before the call that made it returns. Without this, what the last
+/// second brought can be lost when the power fails; when only the program crashes, nothing is.
+const SYNC: u32 = 1
+
+@inline(never)
+fn now_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+
+/// Opens the database in the folder `dir`, made if it is not there, or a database in memory when `dir`
+/// is empty. 0 when that fails: `why` is then a reply that says what is wrong.
+@export("bkv_open")
+pub fn open(dir: [u8], flags: u32, mut why: u64) -> u64 {
+    provide { std.sys.Host } {
+        why = 0
+        let name = std.text.from_utf8_lossy(dir)
+        let h = try { open_in(name, flags)? } catch { engine.Bad { msg } => { why = std.hot.box_new_shared<Vec<u8>>(engine.own(msg)); return 0 } }
+        match std.hot.try_box_new_shared<Home>(move h) {
+            .Ok(raw) => raw
+            .Err(h) => { shut(move h); why = std.hot.box_new_shared<Vec<u8>>(engine.own(b"too many databases are open")); 0 }
+        }
+    }
+}
+
+fn open_in(dir: str, flags: u32) -> Home needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { engine.Bad } {
+    let seed: [u8; 16] = [0; 16]
+    let got = try { std.sys.Random.bytes(16)? } catch { _ => fail engine.Bad { msg: "no random numbers to be had" } }
+    let _ = std.slice.copy_bytes(mut seed, got)
+    let h = Home { p: pocket.Pocket.new(seed, 16), files: Vec.new_linear(), dir: dir.clone(), keep: 86_400_000_000, note: [], sync: (flags & SYNC) != 0, synced: 0 }
+    if dir.len() == 0 { return h }
+    let bad = ""
+    try {
+        let lock = store.claim(dir)?
+        let f = store.Found { next: 1, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+        let hurt: Option<store.Damaged> = .None
+        try { f = store.recover(dir, h.p.db, .None, true)? } catch {
+            store.Damaged { msg } => hurt = .Some(store.Damaged { msg })
+            std.sys.IoError { kind, path } => hurt = .Some(store.Damaged { msg: "$path: $kind" })
+        }
+        let base = f.base
+        if f.notes.len() > 0 { h.note = f.notes[f.notes.len() - 1].clone() }
+        let st = store.Store.new(dir, move lock, f)
+        if hurt is .Some(x) { st.close(); fail x }
+        st.start(h.p.db, now_us(), base)
+        h.files.push_linear(move st)
+    } catch {
+        store.Damaged { msg } => bad = msg.clone()
+        std.sys.IoError { kind, path } => bad = "cannot use $path: $kind"
+    }
+    if bad.len() > 0 { shut(move h); fail engine.Bad { msg: bad } }
+    h
+}
+
+fn shut(move h: Home) needs { std.sys.Fs, std.sys.Clock } {
+    let Home { p, files, .. } = move h
+    files.drain_with { move st =>
+        st.stop(p.db, now_us())
+        st.close()
+    }
+    p.close()
+}
+
+/// Takes the database out of its slot; other threads wait their turn.
+fn take(raw: u64) -> Option<Home> needs { std.sys.Clock } {
+    let tries: u64 = 0
+    loop {
+        match std.hot.try_box_claim<Home>(raw) {
+            .Claimed { value } => return .Some(move value)
+            .Invalid => return .None
+            .Busy => {
+                tries += 1
+                // A call that trapped never gives it back: better an error than waiting for ever.
+                if tries > 1_000_000 { return .None }
+                if tries > 200 { std.sys.Clock.sleep(std.time.Duration { ns: 20_000 }) }
+            }
+        }
+    }
+}
+
+/// Runs the commands in `cmds`, written the way Redis clients write them or as plain lines, and puts
+/// the replies into `out`. Answers how long they are. When that is more than fits, `out` stays as it
+/// was and `rest` is a number for `bkv_take`. Below 0: there is no such database.
+@export("bkv_run")
+pub fn run(db: u64, cmds: [u8], mut out: [u8], mut rest: u64) -> i64 {
+    provide { std.sys.Host } {
+        rest = 0
+        let .Some(h) = take(db) else { return -1 }
+        let us = now_us()
+        h.p.out.b.clear()
+        let at: u64 = 0
+        loop {
+            match h.p.next(us, cmds, mut at) {
+                .End => break
+                .Ran => {}
+                .Past => h.look_back(us, cmds)
+                .Save => h.snapshot(us)
+            }
+        }
+        h.write(us)
+        let n = h.p.out.b.len()
+        if n <= out.len() { let _ = std.slice.copy_bytes(mut out, h.p.out.b) } else { rest = std.hot.box_new_shared<Vec<u8>>(engine.own(h.p.out.b)) }
+        if h.p.out.b.cap() > 1_048_576 { h.p.out.b = std.bytes.Bytes.new() }
+        std.hot.box_put<Home>(db, move h)
+        n.to_i64()
+    }
+}
+
+/// Fetches a reply that `bkv_run` or `bkv_open` left behind, and forgets it. Answers its length; when
+/// that is more than fits, nothing is copied and it stays.
+@export("bkv_take")
+pub fn fetch(rest: u64, mut out: [u8]) -> i64 {
+    let .Some(d) = std.hot.try_box_take<Vec<u8>>(rest) else { return -1 }
+    let n = d.len()
+    let fits = n <= out.len()
+    if fits { let _ = std.slice.copy_bytes(mut out, d) }
+    std.hot.box_put<Vec<u8>>(rest, move d)
+    if fits { let _ = std.hot.try_box_drop<Vec<u8>>(rest) }
+    n.to_i64()
+}
+
+/// Waits until everything so far would survive a power cut. 0 when it is so.
+@export("bkv_sync")
+pub fn sync(db: u64) -> i32 {
+    provide { std.sys.Host } {
+        let .Some(h) = take(db) else { return -1 }
+        let us = now_us()
+        let good = true
+        {
+            let me = h.files.view_linear()
+            if me.len() > 0 { good = me[0].broken.len() == 0 }
+        }
+        h.turn(us, true, false)
+        { let me = h.files.view_linear(); if me.len() > 0 { good = me[0].broken.len() == 0 && me[0].synced == me[0].written } }
+        std.hot.box_put<Home>(db, move h)
+        if good { 0 } else { -2 }
+    }
+}
+
+/// Writes what is left and closes the database. 0 when there was one.
+@export("bkv_close")
+pub fn close(db: u64) -> i32 {
+    provide { std.sys.Host } {
+        // Whoever is in the middle of a call gets to finish it.
+        let .Some(h) = take(db) else { return -1 }
+        std.hot.box_put<Home>(db, move h)
+        let .Some(x) = std.hot.try_box_into_inner<Home>(db) else { return -1 }
+        shut(move x)
+        0
+    }
+}
+
+// ---- files ----
+
+fn Home.turn(mut h: Home, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } {
+    let fs: Vec<store.Store> = Vec.new_linear()
+    std.mem.swap(mut fs, mut h.files)
+    let back: Vec<store.Store> = Vec.new_linear()
+    fs.drain_with { move st =>
+        st.turn(h.p.db, us, sync, snap)
+        back.push_linear(move st)
+    }
+    std.mem.swap(mut back, mut h.files)
+    back.drain_with { move st => st.close() }
+    if sync { h.synced = us }
+}
+
+/// Writes down what changed, and a piece of the snapshot if one is under way.
+fn Home.write(mut h: Home, us: i64) needs { std.sys.Fs } {
+    let changed = h.p.changes() > 0
+    let none = false
+    let due = false
+    let going = false
+    {
+        let me = h.files.view_linear()
+        if me.len() == 0 { none = true } else { due = me[0].due(); going = me[0].snapping() }
+    }
+    if none { return }
+    if changed || due { h.turn(us, h.sync || us - h.synced > 1_000_000, due) }
+    if due || going { h.step(us, 1) }
+}
+
+/// Goes on with the snapshot for so many pieces.
+fn Home.step(mut h: Home, us: i64, pieces: u64) needs { std.sys.Fs } {
+    let fs: Vec<store.Store> = Vec.new_linear()
+    std.mem.swap(mut fs, mut h.files)
+    let back: Vec<store.Store> = Vec.new_linear()
+    fs.drain_with { move st =>
+        for _ in 0..pieces {
+            if !st.snapping() { break }
+            if st.snap_step(h.p.db, us, h.note) { let _ = try store.tidy(h.dir, us, h.keep, 1_073_741_824) }
+        }
+        back.push_linear(move st)
+    }
+    std.mem.swap(mut back, mut h.files)
+    back.drain_with { move st => st.close() }
+}
+
+fn Home.fault(h: Home) -> str { let me = h.files.view_linear(); if me.len() == 0 { "this database lives in memory only" } else { me[0].broken.clone() } }
+
+/// SAVE: a whole new snapshot, here and now.
+fn Home.snapshot(mut h: Home, us: i64) needs { std.sys.Fs } {
+    { let me = h.files.view_linear(); if me.len() == 0 { h.p.out.err("ERR this database lives in memory only"); return } }
+    h.step(us, std.u64.MAX)
+    h.turn(us, true, true)
+    h.step(us, std.u64.MAX)
+    let why = h.fault()
+    if why.len() > 0 { h.p.out.err("ERR $why") } else { h.p.out.ok() }
+}
+
+/// HISTORY, ASOF and REVERT.
+fn Home.look_back(mut h: Home, us: i64, cmds: [u8]) needs { std.sys.Fs } {
+    if h.dir.len() == 0 { h.p.out.err("ERR the past is only kept in files, and this database lives in memory only"); return }
+    let d = h.p.args(cmds)
+    if engine.ieq(d[0], b"asof") {
+        let b = std.bytes.Bytes.new()
+        let v: Vec<engine.Span> = []
+        for i in 2..d.len() { engine.note_arg(mut b, mut v, d[i]) }
+        try { let _ = store.fits_past(h.p.db, engine.Args { d: b, v })? } catch { engine.Bad { msg } => { h.p.out.err(msg); return } }
+    }
+    h.turn(us, false, false)
+    let then = store.look_back(h.dir, h.p.db, h.p.no, us, d, mut h.p.out)
+    if then.len() == 0 { return }
+    let b = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for x in then { engine.note_arg(mut b, mut v, x) }
+    let mark = h.p.out.b.len()
+    let _ = h.p.run(engine.Args { d: b, v })
+    if h.p.out.b.view_of()[mark] != '-' { h.p.out.b.truncate(mark); h.p.out.ok() }
+}
