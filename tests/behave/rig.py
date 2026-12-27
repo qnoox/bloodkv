@@ -44,6 +44,21 @@ class Server:
             c.call("HELLO", 3)
         return c
 
+    def client(self, password=None):
+        c = self.conn()
+        if password:
+            assert c.call("AUTH", password) == "OK"
+        return c
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        dead = self.p.poll()
+        code = self.stop()
+        if kind is None:
+            assert dead is None and code == 0, "the server left with code %s:\n%s" % (code, self.output()[-3000:])
+
     def kill(self):
         self.p.send_signal(signal.SIGKILL)
         self.p.wait()
