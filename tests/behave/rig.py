@@ -30,7 +30,9 @@ def free_port():
 class Server:
     """One bloodkv process. `Server("--maxmemory", "10mb")`"""
 
-    def __init__(self, *args, dir=None, port=None, conf=None, start=True):
+    def __init__(self, *args, dir=None, port=None, conf=None, start=True, within=(), data=None):
+        self.within = list(within)  # a command that runs the server, like `nsenter ...`
+        self.data = data
         self.port = port or free_port()
         self.dir = dir or tempfile.mkdtemp(prefix="bloodkv-test-")
         self.args, self.conf = list(args), [conf] if conf else []
@@ -41,7 +43,7 @@ class Server:
         if self not in STARTED:
             STARTED.append(self)
         self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
-        self.p = subprocess.Popen([BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.dir], stdout=self.log, stderr=self.log, start_new_session=True)
+        self.p = subprocess.Popen([*self.within, BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.data or self.dir], stdout=self.log, stderr=self.log, start_new_session=True)
         for _ in range(200 if wait else 0):
             try:
                 # A port can still belong to a server that was just killed, so ask for an answer.
