@@ -1,0 +1,279 @@
+/// HyperLogLog: counts distinct things in at most 12 KB. The bytes are laid out as Redis lays them
+/// out, sparse and dense, so a value copied from one server counts the same on the other.
+namespace engine
+
+const HLL_REGS: u64 = 16384
+const HLL_DENSE: u64 = 16 + 12288
+const HLL_SPARSE_MAX: u64 = 3000
+const NOT_HLL: str = "WRONGTYPE Key is not a valid HyperLogLog string value."
+const BAD_HLL: str = "INVALIDOBJ Corrupted HLL object detected"
+
+/// MurmurHash64A, the hash Redis uses here.
+@overflow(wrap)
+fn murmur(d: [u8]) -> u64 {
+    let m: u64 = 0xc6a4_a793_5bd1_e995
+    let h: u64 = 0xadc8_3b19 ^ (d.len() * m)
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        let k = std.bytes.load_u64_le(d, i) * m
+        k = (k ^ (k >> 47)) * m
+        h = (h ^ k) * m
+        i += 8
+    }
+    if i < d.len() {
+        let j = d.len()
+        while j > i { j -= 1; h = h ^ (d[j].to_u64() << ((j - i) * 8)) }
+        h = h * m
+    }
+    h = (h ^ (h >> 47)) * m
+    h ^ (h >> 47)
+}
+
+/// Reads the registers, one byte each, keeping the larger of what is there and what is read.
+fn hll_read(v: [u8], mut r: Vec<u8>) fails { Bad } {
+    if v.len() < 16 || !v[0..4].eq(b"HYLL") || v[4] > 1 { fail Bad { msg: NOT_HLL } }
+    let p = v[16..v.len()]
+    if v[4] == 0 {
+        if v.len() != HLL_DENSE { fail Bad { msg: NOT_HLL } }
+        for i in 0..HLL_REGS {
+            let at = i * 6 / 8
+            let sh = (i * 6) & 7
+            let hi = if at + 1 < p.len() { p[at + 1].to_u32() } else { 0 }
+            let x = (((p[at].to_u32() | (hi << 8)) >> sh.to_u32()) & 63).to_u8()
+            if x > r[i] { r[i] = x }
+        }
+        return
+    }
+    let i: u64 = 0
+    let at: u64 = 0
+    while at < p.len() {
+        let c = p[at].to_u64()
+        at += 1
+        let run: u64 = 0
+        let x: u8 = 0
+        if c < 64 { run = c + 1 } else if c < 128 {
+            if at >= p.len() { fail Bad { msg: BAD_HLL } }
+            run = ((c & 63) << 8 | p[at].to_u64()) + 1
+            at += 1
+        } else {
+            run = (c & 3) + 1
+            x = (((c >> 2) & 31) + 1).to_u8()
+        }
+        if i + run > HLL_REGS { fail Bad { msg: BAD_HLL } }
+        if x > 0 { for j in i..(i + run) { if x > r[j] { r[j] = x } } }
+        i += run
+    }
+    if i != HLL_REGS { fail Bad { msg: BAD_HLL } }
+}
+
+/// Writes registers in whichever form is smaller. A value that is dense stays dense.
+fn hll_write(r: Vec<u8>, dense: bool, most: u64) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(64)
+    o.push_bytes(b"HYLL\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80")
+    let fits = !dense
+    let i: u64 = 0
+    while i < HLL_REGS && fits {
+        let x = r[i]
+        let n: u64 = 1
+        while i + n < HLL_REGS && r[i + n] == x { n += 1 }
+        i += n
+        if x > 32 || o.len() > most { fits = false; break }
+        while n > 0 {
+            if x > 0 {
+                let k = std.num.min(n, 4)
+                o.push(128 | ((x - 1) << 2) | (k - 1).to_u8())
+                n -= k
+            } else if n > 64 {
+                o.push(64 | ((n - 1) >> 8).to_u8())
+                o.push(((n - 1) & 255).to_u8())
+                n = 0
+            } else { o.push((n - 1).to_u8()); n = 0 }
+        }
+    }
+    if fits && o.len() <= most { return o }
+    let d: Vec<u8> = Vec.filled(HLL_DENSE, 0)
+    d[0] = 'H'
+    d[1] = 'Y'
+    d[2] = 'L'
+    d[3] = 'L'
+    d[15] = 0x80
+    for j in 0..HLL_REGS {
+        let at = 16 + j * 6 / 8
+        let w = r[j].to_u32() << ((j * 6) & 7).to_u32()
+        d[at] = d[at] | (w & 255).to_u8()
+        if at + 1 < HLL_DENSE { d[at + 1] = d[at + 1] | (w >> 8).to_u8() }
+    }
+    d
+}
+
+/// Ertl's estimator, which needs no correction tables.
+fn hll_count(r: Vec<u8>) -> u64 {
+    let hist: [u64; 64] = [0; 64]
+    for x in r { hist[x] += 1 }
+    let m = 16384.0
+    let z = m * hll_tau((m - hist[51].to_f64()) / m)
+    let j: u64 = 50
+    while j >= 1 { z = (z + hist[j].to_f64()) * 0.5; j -= 1 }
+    z += m * hll_sigma(hist[0].to_f64() / m)
+    (0.721347519145941 * m * m / z).round().to_u64()
+}
+
+fn hll_sigma(from: f64) -> f64 {
+    if from == 1.0 { return std.f64.INFINITY }
+    let x = from
+    let y: f64 = 1.0
+    let z = x
+    loop {
+        x = x * x
+        let was = z
+        z += x * y
+        y += y
+        if was == z { return z }
+    }
+}
+
+fn hll_tau(from: f64) -> f64 {
+    if from == 0.0 || from == 1.0 { return 0.0 }
+    let x = from
+    let y: f64 = 1.0
+    let z = 1.0 - x
+    loop {
+        x = x.sqrt()
+        let was = z
+        y *= 0.5
+        z -= (1.0 - x) * (1.0 - x) * y
+        if was == z { return z / 3.0 }
+    }
+}
+
+fn cmd_pfadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let found = s.edit(mut c, k, .Str)?
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    let dense = false
+    if found is .Some(i) {
+        let v = s.ks[c.db].ents[i].val()
+        hll_read(v, mut r)?
+        dense = v[4] == 0
+    }
+    let any = found.is_none()
+    for i in 2..a.n() {
+        let h = murmur(a.get(i))
+        let x = (((h >> 14) | (1 << 50)).trailing_zeros() + 1).to_u8()
+        if x > r[h & 16383] { r[h & 16383] = x; any = true }
+    }
+    if any {
+        let exp = if found is .Some(i) { s.ks[c.db].ents[i].exp } else { 0 }
+        let i = s.put_str(mut c, k, hll_write(r, dense, s.cfg.hll_max))
+        s.set_exp(c.db, i, exp)
+        s.changed(mut c, i, N_STRING, "pfadd")
+    }
+    o.int(if any { 1 } else { 0 })
+}
+
+/// `PFDEBUG ENCODING | TODENSE | GETREG | DECODE key`: a look inside.
+fn cmd_pfdebug(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 2)
+    let .Some(i) = s.edit(mut c, k, .Str)? else { fail Bad { msg: "ERR The specified key does not exist" } }
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    hll_read(s.ks[c.db].ents[i].val(), mut r)?
+    let dense = s.ks[c.db].ents[i].val()[4] == 0
+    if a.is(1, b"encoding") { o.simple(if dense { "dense" } else { "sparse" }) } else if a.is(1, b"getreg") {
+        o.arr(HLL_REGS)
+        for x in r { o.int(x.to_i64()) }
+    } else if a.is(1, b"todense") {
+        if !dense {
+            let exp = s.ks[c.db].ents[i].exp
+            let e = s.put_str(mut c, k, hll_write(r, true, 0))
+            s.set_exp(c.db, e, exp)
+            s.changed(mut c, e, N_STRING, "pfadd")
+        }
+        o.int(if dense { 0 } else { 1 })
+    } else if a.is(1, b"decode") {
+        if dense { fail Bad { msg: "ERR HLL encoding is not sparse" } }
+        let t = std.bytes.Bytes.new()
+        let j: u64 = 0
+        while j < HLL_REGS {
+            let n: u64 = 1
+            while j + n < HLL_REGS && r[j + n] == r[j] { n += 1 }
+            t.push_bytes(if r[j] == 0 { if n > 64 { "Z:$n " } else { "z:$n " } } else { "v:${r[j]},$n " })
+            j += n
+        }
+        o.bulk(t)
+    } else { fail Bad { msg: "ERR Unknown PFDEBUG subcommand '${std.text.from_utf8_lossy(a.get(1))}'" } }
+}
+
+/// Writes registers in both forms, reads them back, and checks the estimate against known counts.
+fn hll_self_test() fails { Bad } {
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    let next: u64 = 1
+    let b: [u8; 8] = [0; 8]
+    for i in 0..100_000 {
+        for x in 0..8 { b[x] = ((i >> (x * 8)) & 255).to_u8() }
+        let h = murmur(b)
+        let x = (((h >> 14) | (1 << 50)).trailing_zeros() + 1).to_u8()
+        if x > r[h & 16383] { r[h & 16383] = x }
+        if i + 1 == next {
+            next *= 10
+            for dense in [false, true] {
+                let back: Vec<u8> = Vec.filled(HLL_REGS, 0)
+                hll_read(hll_write(r, dense, HLL_SPARSE_MAX), mut back)?
+                if !back.view_of().eq(r) { fail Bad { msg: "ERR TESTFAILED Registers changed on the way" } }
+            }
+            let n = (i + 1).to_f64()
+            let off = std.f64.abs(hll_count(r).to_f64() - n) / n
+            if off > 0.0325 { fail Bad { msg: "ERR TESTFAILED Too big an error at ${i + 1}" } }
+        }
+    }
+}
+
+/// The registers of every key from `from` on, merged.
+fn World.hll_union(mut w: World, mut c: Call, a: Args, from: u64, mut dense: bool) -> Vec<u8> fails { Bad } {
+    let r: Vec<u8> = Vec.filled(HLL_REGS, 0)
+    for i in from..a.n() {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        let .Some(e) = w.held[j][0].look(mut c, k, .Str)? else { continue }
+        let v = w.held[j][0].ks[c.db].ents[e].val()
+        hll_read(v, mut r)?
+        if v[4] == 0 { dense = true }
+    }
+    r
+}
+
+fn cmd_pfcount(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let dense = false
+    if a.n() == 2 {
+        // The count is kept in the value until the next change.
+        let k = hashed(w.sk, a.get(1))
+        let j = w.pick(k.h)
+        let .Some(i) = w.held[j][0].look(mut c, k, .Str)? else { o.int(0); return }
+        let v = own(w.held[j][0].ks[c.db].ents[i].val())
+        if v.len() < 16 || !v.view_of().starts_with(b"HYLL") { fail Bad { msg: NOT_HLL } }
+        if v[15] < 128 { o.len(std.bytes.load_u64_le(v, 8)); return }
+        let r = w.hll_union(mut c, a, 1, mut dense)?
+        let n = hll_count(r)
+        for x in 0..8 { v[8 + x] = ((n >> (x * 8)) & 255).to_u8() }
+        let exp = w.held[j][0].ks[c.db].ents[i].exp
+        let e = w.held[j][0].put_str(mut c, k, v)
+        w.held[j][0].set_exp(c.db, e, exp)
+        w.held[j][0].changed(mut c, e, 0, "")
+        o.len(n)
+        return
+    }
+    let r = w.hll_union(mut c, a, 1, mut dense)?
+    o.len(hll_count(r))
+}
+
+fn cmd_pfmerge(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let dense = false
+    let r = w.hll_union(mut c, a, 1, mut dense)?
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    let found = w.held[j][0].edit(mut c, k, .Str)?
+    let exp = if found is .Some(i) { w.held[j][0].ks[c.db].ents[i].exp } else { 0 }
+    let i = w.held[j][0].put_str(mut c, k, hll_write(r, dense, w.held[j][0].cfg.hll_max))
+    w.held[j][0].set_exp(c.db, i, exp)
+    w.held[j][0].changed(mut c, i, N_STRING, "pfadd")
+    o.ok()
+}

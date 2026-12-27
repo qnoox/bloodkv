@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""The C library from Python: the binding in examples/, the same files as the server's, SIGKILL in the middle."""
+import os, signal, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "../../examples/embed"), os.path.join(HERE, "../behave")]
+import rig
+from rig import Server, eq, main
+from bloodkv import BloodKV, Error
+
+
+def folder(): return tempfile.mkdtemp(prefix="bloodkv-test-")
+
+
+def objects(f, start=""):
+    try: f()
+    except Error as e: assert str(e).startswith(start), e
+    else: raise AssertionError("no objection")
+
+
+def test_every_type():
+    with BloodKV() as db:
+        eq(db("SET", b"\x00\xff", "é"), "OK"); eq(db("GET", b"\x00\xff"), "é".encode())
+        db("HSET", "h", "f", 1); db("RPUSH", "l", "a", "b"); db("ZADD", "z", 1.5, "m"); db("XADD", "s", "1-1", "k", "v"); db("JSON.SET", "j", "$", '{"a":[1,2]}'); db("VADD", "v", "VALUES", 2, 1, 0, "e")
+        eq(db("HGETALL", "h"), [b"f", b"1"]); eq(db("LRANGE", "l", 0, -1), [b"a", b"b"]); eq(db("ZSCORE", "z", "m"), b"1.5"); eq(db("XLEN", "s"), 1); eq(db("JSON.GET", "j", "$.a[0]"), b"[1]"); eq(db("VSIM", "v", "ELE", "e"), [b"e"])
+        eq(db("TYPE", "z"), "zset"); eq(db("DBSIZE"), 7); eq(sorted(db("SCAN", 0, "COUNT", 100)[1])[:2], [b"\x00\xff", b"h"])
+        eq(db("BLPOP", "none", 0), None)  # nobody else could ever fill it
+        assert db("LOCK", "door", "me", 10000) > 0; eq(db("LOCK", "door", "you", 10000), None)
+        assert db("MEMORY", "USAGE", "l") > 0 and db("COMMAND", "COUNT") > 290
+        objects(lambda: db("INCR", "l"), "WRONGTYPE"); objects(lambda: db("GET"), "ERR wrong number"); objects(lambda: db("SUBSCRIBE", "x"), "ERR 'subscribe' needs the server")
+
+
+def test_transactions():
+    with BloodKV() as db:
+        eq(db.all([["MULTI"], ["SET", "a", 1], ["SELECT", 3], ["SET", "a", 2], ["LPUSH", "a", 1], ["EXEC"]])[-1][:3], ["OK", "OK", "OK"])
+        eq(db("GET", "a"), b"2"); db("SELECT", 0); eq(db("GET", "a"), b"1")
+        r = db.all([["MULTI"], ["SET", "a", 9], ["NOPE"], ["EXEC"]]); assert str(r[-1]).startswith("EXECABORT"), r
+        eq(db("GET", "a"), b"1"); objects(lambda: db("SELECT", 16), "ERR DB index")
+
+
+def test_keys_run_out():
+    with BloodKV() as db:
+        db.all([["SET", "k%d" % i, "x", "PX", 30] for i in range(3000)]); db("SET", "stays", 1)
+        time.sleep(0.05); eq(db("GET", "k1"), None)
+        for _ in range(3): time.sleep(0.1); db("PING")
+        eq(db("DBSIZE"), 1)
+
+
+def test_the_past():
+    d = folder()
+    with BloodKV(d) as db:
+        db("SET", "a", "one"); time.sleep(0.05); db("SET", "a", "two")
+        eq([c[1] for c in db("HISTORY", "a")], [[b"SET", b"a", b"two"], [b"SET", b"a", b"one"]])
+        t = db("HISTORY", "a")[1][0] + 1
+        eq(db("ASOF", t, "GET", "a"), b"one"); eq(db("REVERT", "a", t), "OK"); eq(db("GET", "a"), b"one")
+        objects(lambda: db("ASOF", t, "DEL", "a"), "ERR ASOF takes")
+    with BloodKV() as db: objects(lambda: db("HISTORY", "a"), "ERR the past is only kept in files")
+
+
+def test_server_and_library_share_files():
+    d = folder()
+    with BloodKV(d) as db:
+        db.all([["SET", "k%d" % i, i] for i in range(500)]); eq(db("SAVE"), "OK"); db("DEL", "k1"); db("SELECT", 5); db("RPUSH", "l", "x")
+    s = Server(dir=d); c = s.client()
+    eq(c.call("dbsize"), 498 + 1); eq(c.call("get", "k7"), b"7"); c.call("select", 5); eq(c.call("lrange", "l", 0, -1), [b"x"])
+    c.call("function", "load", "#!lua name=lib\nredis.register_function('f', function() return 1 end)"); c.call("rpush", "l", "y")
+    try: BloodKV(d)
+    except Error as e: assert "another program uses" in str(e)
+    else: raise AssertionError("two at once")
+    eq(s.stop(), 0)
+    with BloodKV(d) as db:
+        db("SELECT", 5); eq(db("LRANGE", "l", 0, -1), [b"x", b"y"]); eq(db("SAVE"), "OK")
+    s.start(); eq(s.client().call("fcall", "f", 0), 1)  # what the library cannot use, it keeps
+    eq(s.stop(), 0)
+
+
+def test_kill():
+    """A program that dies loses nothing that was answered."""
+    code = "import sys; from bloodkv import BloodKV\ndb = BloodKV(sys.argv[1])\nfor i in range(10**9): db.all([['INCR', 'n'], ['RPUSH', 'l', i]]); sys.stdout.write('%d\\n' % (i + 1)); sys.stdout.flush()"
+    d, had = folder(), 0
+    for _ in range(4):
+        p = subprocess.Popen([sys.executable, "-c", code, d], stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": os.path.join(HERE, "../../examples/embed")})
+        time.sleep(0.6); p.send_signal(signal.SIGKILL); said = p.stdout.read().split(b"\n")[:-1]; p.wait()
+        with BloodKV(d) as db: n, l = int(db("GET", "n")), db("LLEN", "l")
+        eq(n, l); assert had + len(said) <= n <= had + len(said) + 1, (had, len(said), n); had = n
+    assert had > 1000, had
+
+
+def test_big_logs_are_folded():
+    d = folder()
+    with BloodKV(d) as db:
+        for i in range(90): db.all([["SET", "k%d" % (i % 3), os.urandom(1 << 20)]])
+        assert any(f.startswith("snap-") for f in os.listdir(d)), os.listdir(d)
+        want = [db("GET", "k%d" % i) for i in range(3)]
+    with BloodKV(d) as db: eq([db("GET", "k%d" % i) for i in range(3)], want)
+
+
+if __name__ == "__main__": main(globals())

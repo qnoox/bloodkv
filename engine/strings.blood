@@ -1,0 +1,696 @@
+/// Strings, counters and bitmaps.
+namespace engine
+
+const TOO_BIG: str = "ERR string exceeds maximum allowed size (proto-max-bulk-len)"
+const MAX_STR: u64 = 536_870_912
+const BAD_EXPIRE: str = "ERR invalid expire time in"
+
+/// Writes `x` in decimal at the end of `buf` and answers where it starts.
+@inline
+fn put_int(mut buf: [u8; 24], x: i64) -> u64 {
+    let n: u64 = if x < 0 { 0u64.wrapping_sub(x.to_u64()) } else { x.to_u64() }
+    let i: u64 = 24
+    loop {
+        i -= 1
+        buf[i] = '0' + (n % 10).to_u8()
+        n = n / 10
+        if n == 0 { break }
+    }
+    if x < 0 { i -= 1; buf[i] = '-' }
+    i
+}
+
+/// Turns `EX 10`, `PXAT 1700000000000` and the like into a unix time in ms.
+fn deadline(c: Call, unit: [u8], d: [u8], name: str) -> i64 fails { Bad } {
+    let v = int_arg(d)?
+    let secs = ieq(unit, b"ex") || ieq(unit, b"exat")
+    let at = ieq(unit, b"exat") || ieq(unit, b"pxat")
+    if v <= 0 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+    if secs {
+        if v > std.i64.MAX / 1000 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+        v *= 1000
+    }
+    if !at {
+        if v > std.i64.MAX - c.now { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+        v += c.now
+    }
+    v
+}
+
+fn is_ttl_word(d: [u8]) -> bool { ieq(d, b"ex") || ieq(d, b"px") || ieq(d, b"exat") || ieq(d, b"pxat") }
+
+@inline
+fn cmd_get(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    match s.look(mut c, key_at(c.h, a, 1), .Str)? {
+        .Some(i) => o.bulk(s.ks[c.db].ents[i].val())
+        .None => o.nil()
+    }
+}
+
+@inline
+fn cmd_set(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { set_with(mut s, mut c, a, mut o)?; return }
+    let i = s.put_str(mut c, key_at(c.h, a, 1), a.get(2))
+    if s.ks[c.db].ents[i].exp != 0 { s.set_exp(c.db, i, 0) }
+    s.changed(mut c, i, N_STRING, "set")
+    o.ok()
+}
+
+fn set_with(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let nx = false
+    let xx = false
+    let get = false
+    let keep = false
+    let eq: u64 = 0
+    let exp: i64 = 0
+    let when: u64 = 0
+    let i: u64 = 3
+    while i < a.n() {
+        let w = a.get(i)
+        if ieq(w, b"nx") && !xx && eq == 0 { nx = true }
+        else if ieq(w, b"xx") && !nx && eq == 0 { xx = true }
+        else if ieq(w, b"get") { get = true }
+        else if ieq(w, b"keepttl") && when == 0 { keep = true }
+        else if ieq(w, b"ifeq") && !nx && !xx && eq == 0 && i + 1 < a.n() { eq = i + 1; i += 1 }
+        else if is_ttl_word(w) && !keep && when == 0 && i + 1 < a.n() {
+            when = i
+            i += 1
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    if when > 0 { exp = deadline(c, a.get(when), a.get(when + 1), "set")? }
+    let old = s.find(mut c, k)
+    if old is .Some(j) {
+        if (get || eq > 0) && s.ks[c.db].ents[j].kind != .Str { fail Bad { msg: WRONGTYPE } }
+        if get { o.bulk(s.ks[c.db].ents[j].val()) }
+    } else if get { o.nil() }
+    let pass = if nx { old.is_none() } else if xx { old.is_some() } else if eq > 0 {
+        if old is .Some(j) { s.ks[c.db].ents[j].val().eq(a.get(eq)) } else { false }
+    } else { true }
+    if !pass {
+        if !get { o.nil() }
+        return
+    }
+    if exp != 0 && exp <= c.now && !c.replay {
+        // A time already past: the key is as good as deleted.
+        if old is .Some(j) { s.drop_at(mut c, j, N_GENERIC, "del") }
+        if !get { o.ok() }
+        return
+    }
+    let j = s.put_str(mut c, k, a.get(2))
+    if !keep { s.set_exp(c.db, j, exp) }
+    s.changed(mut c, j, N_STRING, "set")
+    if exp != 0 { s.also(c, k.k, N_GENERIC, "expire") }
+    if !get { o.ok() }
+}
+
+fn cmd_setnx(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    if s.find(mut c, k).is_some() { o.int(0); return }
+    let i = s.make(mut c, k, .Str, a.get(2), 0)
+    s.changed(mut c, i, N_STRING, "set")
+    o.int(1)
+}
+
+/// `SETEX key seconds value` and `PSETEX key ms value`.
+fn cmd_setex(mut s: Shard, mut c: Call, a: Args, mut o: Out, unit: [u8], name: str) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let exp = deadline(c, unit, a.get(2), name)?
+    let i = s.put_str(mut c, k, a.get(3))
+    s.set_exp(c.db, i, exp)
+    s.changed(mut c, i, N_STRING, "set")
+    s.also(c, k.k, N_GENERIC, "expire")
+    o.ok()
+}
+
+fn cmd_getset(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    match s.edit(mut c, k, .Str)? {
+        .Some(i) => o.bulk(s.ks[c.db].ents[i].val())
+        .None => o.nil()
+    }
+    let i = s.put_str(mut c, k, a.get(2))
+    s.set_exp(c.db, i, 0)
+    s.changed(mut c, i, N_STRING, "set")
+}
+
+fn cmd_getdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Str)? else { o.nil(); return }
+    o.bulk(s.ks[c.db].ents[i].val())
+    s.drop_at(mut c, i, N_GENERIC, "del")
+}
+
+fn cmd_getex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let exp: i64 = -1
+    let timed = a.n() == 4 && is_ttl_word(a.get(2))
+    if a.is(2, b"persist") && a.n() == 3 { exp = 0 } else if !timed && a.n() != 2 { fail Bad { msg: SYNTAX } }
+    let k = key_at(c.h, a, 1)
+    let .Some(i) = s.look(mut c, k, .Str)? else { o.nil(); return }
+    if timed { exp = deadline(c, a.get(2), a.get(3), "getex")? }
+    o.bulk(s.ks[c.db].ents[i].val())
+    if exp < 0 { return }
+    let was = s.ks[c.db].ents[i].exp
+    if exp == 0 {
+        if was == 0 { return }
+        s.before(c.db, i)
+        s.set_exp(c.db, i, 0)
+        s.changed(mut c, i, N_GENERIC, "persist")
+    } else if exp <= c.now {
+        s.drop_at(mut c, i, N_GENERIC, "del")
+    } else {
+        s.before(c.db, i)
+        s.set_exp(c.db, i, exp)
+        s.changed(mut c, i, N_GENERIC, "expire")
+    }
+}
+
+/// `DELIFEQ key value`: deletes the key only while it still holds this value.
+fn cmd_delifeq(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Str)? else { o.int(0); return }
+    if !s.ks[c.db].ents[i].val().eq(a.get(2)) { o.int(0); return }
+    s.drop_at(mut c, i, N_GENERIC, "del")
+    o.int(1)
+}
+
+fn cmd_mget(mut w: World, mut c: Call, a: Args, mut o: Out) {
+    o.arr(a.n() - 1)
+    for i in 1..a.n() {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        let hit = w.held[j][0].look(mut c, k, .Str) catch { _ => .None }
+        match hit {
+            .Some(e) => o.bulk(w.held[j][0].ks[c.db].ents[e].val())
+            .None => o.nil()
+        }
+    }
+}
+
+fn cmd_mset(mut w: World, mut c: Call, a: Args, mut o: Out, nx: bool) fails { Bad } {
+    if a.n() % 2 == 0 {
+        fail Bad { msg: if nx { "ERR wrong number of arguments for 'msetnx' command" } else { "ERR wrong number of arguments for 'mset' command" } }
+    }
+    if nx {
+        for i in 0..(a.n() / 2) {
+            let k = hashed(w.sk, a.get(i * 2 + 1))
+            let j = w.pick(k.h)
+            if w.held[j][0].find(mut c, k).is_some() { o.int(0); return }
+        }
+    }
+    for i in 0..(a.n() / 2) {
+        let k = hashed(w.sk, a.get(i * 2 + 1))
+        let j = w.pick(k.h)
+        let e = w.held[j][0].put_str(mut c, k, a.get(i * 2 + 2))
+        w.held[j][0].set_exp(c.db, e, 0)
+        w.held[j][0].changed(mut c, e, N_STRING, "set")
+    }
+    if nx { o.int(1) } else { o.ok() }
+}
+
+fn cmd_strlen(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    match s.look(mut c, key_at(c.h, a, 1), .Str)? {
+        .Some(i) => o.len(s.ks[c.db].ents[i].val().len())
+        .None => o.int(0)
+    }
+}
+
+fn cmd_append(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let v = a.get(2)
+    match s.edit(mut c, k, .Str)? {
+        .None => {
+            let i = s.make(mut c, k, .Str, v, 0)
+            s.changed(mut c, i, N_STRING, "append")
+            o.len(v.len())
+        }
+        .Some(i) => {
+            if s.ks[c.db].ents[i].val().len() + v.len() > MAX_STR { fail Bad { msg: TOO_BIG } }
+            s.ks[c.db].ents[i].blob.push_bytes(v)
+            s.flag(c.db, i, F_RAW)
+            s.changed(mut c, i, N_STRING, "append")
+            o.len(s.ks[c.db].ents[i].val().len())
+        }
+    }
+}
+
+@inline
+fn incr(mut s: Shard, mut c: Call, k: K, by: i64, mut o: Out) fails { Bad } {
+    let buf: [u8; 24] = [0; 24]
+    match s.edit(mut c, k, .Str)? {
+        .None => {
+            let at = put_int(mut buf, by)
+            let i = s.make(mut c, k, .Str, buf[at..24], 0)
+            s.changed(mut c, i, N_STRING, "incrby")
+            o.int(by)
+        }
+        .Some(i) => {
+            let old = int_arg(s.ks[c.db].ents[i].val())?
+            if (by > 0 && old > std.i64.MAX - by) || (by < 0 && old < std.i64.MIN - by) {
+                fail Bad { msg: "ERR increment or decrement would overflow" }
+            }
+            let x = old + by
+            let at = put_int(mut buf, x)
+            s.set_val(c.db, i, buf[at..24])
+            s.changed(mut c, i, N_STRING, "incrby")
+            o.int(x)
+        }
+    }
+}
+
+fn cmd_decrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let by = a.int(2)?
+    if by == std.i64.MIN { fail Bad { msg: "ERR decrement would overflow" } }
+    incr(mut s, mut c, key_at(c.h, a, 1), 0 - by, mut o)?
+}
+
+/// `old + by` as text: exact when both are plain decimals, else the nearest double.
+fn add_float(old: [u8], by: [u8], what: str) -> Vec<u8> fails { Bad } {
+    let .Some(y) = parse_float(by) else { fail Bad { msg: NOT_FLOAT } }
+    let .Some(x) = parse_float(old) else { fail Bad { msg: if what.is_empty() { NOT_FLOAT } else { what.clone() } } }
+    let sum = x + y
+    if sum.is_nan() || sum.is_infinite() { fail Bad { msg: "ERR increment would produce NaN or Infinity" } }
+    if add_decimal(old, by) is .Some(v) { return v }
+    let t = std.bytes.Bytes.new()
+    push_fixed(mut t, sum + 0.0, 17, true)
+    std.bytes.Bytes.into_vec(move t)
+}
+
+fn cmd_incrbyfloat(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    match s.edit(mut c, k, .Str)? {
+        .None => {
+            let v = add_float(b"0", a.get(2), "")?
+            let i = s.make(mut c, k, .Str, v, 0)
+            s.changed(mut c, i, N_STRING, "incrbyfloat")
+            o.bulk(v)
+        }
+        .Some(i) => {
+            let v = add_float(s.ks[c.db].ents[i].val(), a.get(2), "")?
+            s.set_val(c.db, i, v)
+            s.changed(mut c, i, N_STRING, "incrbyfloat")
+            o.bulk(v)
+        }
+    }
+}
+
+/// Turns Redis style bounds (negative counts from the end) into `from..to`. Empty is `(0, 0)`.
+@inline
+fn clip(from: i64, to: i64, n: u64) -> (u64, u64) {
+    let len = n.to_i64()
+    let a = if from < 0 { std.num.max(from.wrapping_add(len), 0) } else { from }
+    let b = if to < 0 { to.wrapping_add(len) } else { std.num.min(to, len - 1) }
+    if from < 0 && from < 0 - len { a = 0 }
+    if to < 0 && to < 0 - len { return (0, 0) }
+    if a > b || a >= len { return (0, 0) }
+    (a.to_u64(), b.to_u64() + 1)
+}
+
+/// The bit commands clip an end before the start of the string to its first unit instead.
+fn clip_bits(from: i64, to: i64, n: u64) -> (u64, u64) {
+    let len = n.to_i64()
+    clip(from, if to < 0 && to < 0 - len { 0 } else { to }, n)
+}
+
+fn cmd_getrange(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let from = a.int(2)?
+    let to = a.int(3)?
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.bulk(b""); return }
+    let v = s.ks[c.db].ents[i].val()
+    if v.len() == 0 || (from < 0 && to < 0 && from > to) { o.bulk(b""); return }
+    // An end before the start of the string means its first byte.
+    let end = if to < 0 && to < 0 - v.len().to_i64() { 0 } else { to }
+    let (x, y) = clip(from, end, v.len())
+    o.bulk(v[x..y])
+}
+
+fn cmd_setrange(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let at = a.int(2)?
+    let v = a.get(3)
+    if at < 0 { fail Bad { msg: "ERR offset is out of range" } }
+    let off = at.to_u64()
+    let found = s.edit(mut c, k, .Str)?
+    if v.len() == 0 {
+        o.len(if found is .Some(i) { s.ks[c.db].ents[i].val().len() } else { 0 })
+        return
+    }
+    if off > MAX_STR || off + v.len() > MAX_STR { fail Bad { msg: TOO_BIG } }
+    let i = found ?? s.make(mut c, k, .Str, b"", 0)
+    let kl = k.k.len()
+    let want = kl + off + v.len()
+    if s.ks[c.db].ents[i].blob.len() < want { s.ks[c.db].ents[i].blob.resize_u8(want, 0) }
+    let dst = s.ks[c.db].ents[i].blob.slice_mut(kl + off, want)
+    let _ = std.slice.copy_bytes(mut dst, v)
+    s.flag(c.db, i, F_RAW)
+    s.changed(mut c, i, N_STRING, "setrange")
+    o.len(s.ks[c.db].ents[i].val().len())
+}
+
+/// Longest common subsequence, as text, length or matching ranges.
+fn cmd_lcs(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let len = false
+    let idx = false
+    let with = false
+    let min: u64 = 0
+    let i: u64 = 3
+    while i < a.n() {
+        if a.is(i, b"len") { len = true }
+        else if a.is(i, b"idx") { idx = true }
+        else if a.is(i, b"withmatchlen") { with = true }
+        else if a.is(i, b"minmatchlen") && i + 1 < a.n() {
+            let m = a.int(i + 1)?
+            min = if m < 0 { 0 } else { m.to_u64() }
+            i += 1
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    if len && idx { fail Bad { msg: "ERR If you want both the length and indexes, please just use IDX." } }
+    let x = w.text_of(mut c, a.get(1), "ERR The specified keys must contain string values")?
+    let y = w.text_of(mut c, a.get(2), "ERR The specified keys must contain string values")?
+    let n = x.len()
+    let m = y.len()
+    if (n + 1) * (m + 1) > 67_108_864 { fail Bad { msg: "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len" } }
+    let t: Vec<u32> = Vec.filled((n + 1) * (m + 1), 0)
+    let row = m + 1
+    for p in 1..(n + 1) {
+        for q in 1..(m + 1) {
+            t[p * row + q] = if x[p - 1] == y[q - 1] { t[(p - 1) * row + q - 1] + 1 } else {
+                std.num.max(t[(p - 1) * row + q], t[p * row + q - 1])
+            }
+        }
+    }
+    let total = t[n * row + m].to_u64()
+    if len { o.len(total); return }
+    let text: Vec<u8> = Vec.with_capacity(total)
+    let p = n
+    let q = m
+    let found: Vec<(u64, u64, u64)> = [] // end in x, end in y, length
+    while p > 0 && q > 0 {
+        if x[p - 1] == y[q - 1] {
+            text.push(x[p - 1])
+            let at = found.len()
+            if at > 0 && found[at - 1].0 - found[at - 1].2 == p && found[at - 1].1 - found[at - 1].2 == q {
+                found[at - 1].2 += 1
+            } else { found.push((p, q, 1)) }
+            p -= 1
+            q -= 1
+        } else if t[(p - 1) * row + q] > t[p * row + q - 1] { p -= 1 } else { q -= 1 }
+    }
+    if !idx {
+        text.reverse()
+        o.bulk(text)
+        return
+    }
+    let some: u64 = 0
+    for f in found { if f.2 >= min { some += 1 } }
+    o.map(2)
+    o.bulk(b"matches")
+    o.arr(some)
+    for f in found {
+        if f.2 < min { continue }
+        o.arr(if with { 3 } else { 2 })
+        o.arr(2)
+        o.len(f.0 - f.2)
+        o.len(f.0 - 1)
+        o.arr(2)
+        o.len(f.1 - f.2)
+        o.len(f.1 - 1)
+        if with { o.len(f.2) }
+    }
+    o.bulk(b"len")
+    o.len(total)
+}
+
+// ---- bitmaps ----
+
+fn bit_offset(d: [u8]) -> u64 fails { Bad } {
+    let v = parse_int(d) ?? -1
+    if v < 0 || v >= 4_294_967_296 { fail Bad { msg: "ERR bit offset is not an integer or out of range" } }
+    v.to_u64()
+}
+
+fn cmd_setbit(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let at = bit_offset(a.get(2))?
+    let bit = parse_int(a.get(3)) ?? -1
+    if bit != 0 && bit != 1 { fail Bad { msg: "ERR bit is not an integer or out of range" } }
+    let was = s.edit(mut c, k, .Str)?
+    let i = was ?? s.make(mut c, k, .Str, b"", 0)
+    let byte = k.k.len() + at / 8
+    let grew = s.ks[c.db].ents[i].blob.len() <= byte
+    if grew { s.ks[c.db].ents[i].blob.resize_u8(byte + 1, 0) }
+    let mask: u8 = 128u8 >> (at % 8).to_u8()
+    let old = s.ks[c.db].ents[i].blob[byte]
+    s.ks[c.db].ents[i].blob[byte] = if bit == 1 { old | mask } else { old & ~mask }
+    s.flag(c.db, i, F_RAW)
+    if was.is_none() || grew || (old & mask) != (if bit == 1 { mask } else { 0 }) { s.changed(mut c, i, N_STRING, "setbit") }
+    o.int(if (old & mask) != 0 { 1 } else { 0 })
+}
+
+fn cmd_getbit(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = bit_offset(a.get(2))?
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.int(0); return }
+    let v = s.ks[c.db].ents[i].val()
+    if at / 8 >= v.len() { o.int(0); return }
+    o.int(((v[at / 8] >> (7 - at % 8).to_u8()) & 1).to_i64())
+}
+
+fn popcount(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= d.len() { n += std.bytes.load_u64_le(d, i).popcount(); i += 8 }
+    while i < d.len() { n += d[i].popcount().to_u64(); i += 1 }
+    n
+}
+
+@inline
+fn bit_at(d: [u8], i: u64) -> u8 { (d[i / 8] >> (7 - i % 8).to_u8()) & 1 }
+
+fn count_bits(d: [u8], from: u64, to: u64) -> u64 {
+    // Whole bytes in the middle, single bits at the edges.
+    let n: u64 = 0
+    let a = from
+    while a < to && a % 8 != 0 { n += bit_at(d, a).to_u64(); a += 1 }
+    let b = to
+    while b > a && b % 8 != 0 { b -= 1; n += bit_at(d, b).to_u64() }
+    if b > a { n += popcount(d[a / 8..b / 8]) }
+    n
+}
+
+fn cmd_bitcount(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let bits = false
+    let from: i64 = 0
+    let to: i64 = -1
+    if a.n() > 5 { fail Bad { msg: SYNTAX } }
+    if a.n() >= 3 {
+        from = a.int(2)?
+        if a.n() > 3 { to = a.int(3)? }
+        if a.n() == 5 {
+            if a.is(4, b"bit") { bits = true } else if !a.is(4, b"byte") { fail Bad { msg: SYNTAX } }
+        }
+    }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.int(0); return }
+    let v = s.ks[c.db].ents[i].val()
+    if v.len() == 0 || (from < 0 && to < 0 && from > to) { o.int(0); return }
+    if bits {
+        let (x, y) = clip_bits(from, to, v.len() * 8)
+        o.len(count_bits(v, x, y))
+    } else {
+        let (x, y) = clip_bits(from, to, v.len())
+        o.len(popcount(v[x..y]))
+    }
+}
+
+fn cmd_bitpos(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let want = a.int(2)?
+    if want != 0 && want != 1 { fail Bad { msg: "ERR The bit argument must be 1 or 0." } }
+    let bits = false
+    if a.n() == 6 { if a.is(5, b"bit") { bits = true } else if !a.is(5, b"byte") { fail Bad { msg: SYNTAX } } }
+    if a.n() > 6 { fail Bad { msg: SYNTAX } }
+    let from = if a.n() > 3 { a.int(3)? } else { 0 }
+    let to = if a.n() > 4 { a.int(4)? } else { -1 }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.int(if want == 1 { -1 } else { 0 }); return }
+    let v = s.ks[c.db].ents[i].val()
+    let unit: u64 = if bits { 1 } else { 8 }
+    let (x, y) = clip_bits(from, to, v.len() * 8 / unit)
+    if x == y { o.int(-1); return }
+    let p = x * unit
+    let end = y * unit
+    let skip: u8 = if want == 1 { 0 } else { 255 }
+    while p < end {
+        if p % 8 == 0 && p + 8 <= end && v[p / 8] == skip { p += 8; continue }
+        if bit_at(v, p).to_i64() == want { o.len(p); return }
+        p += 1
+    }
+    // Looking for a 0 with no end given: the string is followed by zeros forever.
+    if want == 0 && a.n() < 5 { o.len(v.len() * 8) } else { o.int(-1) }
+}
+
+fn cmd_bitop(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let op = a.get(1)
+    let not = ieq(op, b"not")
+    let and = ieq(op, b"and")
+    let or = ieq(op, b"or")
+    let xor = ieq(op, b"xor")
+    if !not && !and && !or && !xor { fail Bad { msg: SYNTAX } }
+    if not && a.n() != 4 { fail Bad { msg: "ERR BITOP NOT must be called with a single source key." } }
+    let r: Vec<u8> = []
+    let src: Vec<Vec<u8>> = []
+    let n: u64 = 0
+    for i in 3..a.n() {
+        let v = w.text_of(mut c, a.get(i), WRONGTYPE)?
+        n = std.num.max(n, v.len())
+        src.push(move v)
+    }
+    r.resize_u8(n, 0)
+    for i in 0..n {
+        let x = if i < src[0].len() { src[0][i] } else { 0 }
+        for j in 1..src.len() {
+            let y = if i < src[j].len() { src[j][i] } else { 0 }
+            x = if and { x & y } else if or { x | y } else { x ^ y }
+        }
+        r[i] = if not { ~x } else { x }
+    }
+    let k = hashed(w.sk, a.get(2))
+    let j = w.pick(k.h)
+    if n == 0 {
+        if w.held[j][0].find(mut c, k) is .Some(e) { w.held[j][0].drop_at(mut c, e, N_GENERIC, "del") }
+        o.int(0)
+        return
+    }
+    let e = w.held[j][0].put_str(mut c, k, r)
+    w.held[j][0].set_exp(c.db, e, 0)
+    w.held[j][0].changed(mut c, e, N_STRING, "set")
+    o.len(n)
+}
+
+fn read_bits(d: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..(at + n) {
+        let bit = if i / 8 < d.len() { bit_at(d, i).to_u64() } else { 0 }
+        v = (v << 1) | bit
+    }
+    v
+}
+
+fn cmd_bitfield(mut s: Shard, mut c: Call, a: Args, mut o: Out, readonly: bool) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    // Check everything first: a bad argument must leave the value alone.
+    let writes = false
+    let high: u64 = 0
+    let ops: u64 = 0
+    let i: u64 = 2
+    while i < a.n() {
+        let set = a.is(i, b"set")
+        let inc = a.is(i, b"incrby")
+        if a.is(i, b"overflow") && i + 1 < a.n() {
+            if !a.is(i + 1, b"wrap") && !a.is(i + 1, b"sat") && !a.is(i + 1, b"fail") { fail Bad { msg: "ERR Invalid OVERFLOW type specified" } }
+            i += 2
+            continue
+        }
+        let need: u64 = if set || inc { 4 } else { 3 }
+        if (!set && !inc && !a.is(i, b"get")) || i + need > a.n() { fail Bad { msg: SYNTAX } }
+        let (_, bits, at) = field_spec(a.get(i + 1), a.get(i + 2))?
+        if set || inc {
+            if readonly { fail Bad { msg: "ERR BITFIELD_RO only supports the GET subcommand" } }
+            let _ = a.int(i + 3)?
+            writes = true
+            high = std.num.max(high, at + bits)
+        }
+        ops += 1
+        i += need
+    }
+    let found = if writes { s.edit(mut c, k, .Str)? } else { s.look(mut c, k, .Str)? }
+    let e: u64 = 0
+    let news = false
+    if writes {
+        e = found ?? s.make(mut c, k, .Str, b"", 0)
+        news = found.is_none()
+        let want = k.k.len() + (high + 7) / 8
+        if s.ks[c.db].ents[e].blob.len() < want { s.ks[c.db].ents[e].blob.resize_u8(want, 0); news = true }
+        s.flag(c.db, e, F_RAW)
+    }
+    o.arr(ops)
+    let mode: u8 = 0 // 0 wrap, 1 sat, 2 fail
+    let kl = k.k.len()
+    i = 2
+    while i < a.n() {
+        if a.is(i, b"overflow") {
+            mode = if a.is(i + 1, b"wrap") { 0 } else if a.is(i + 1, b"sat") { 1 } else { 2 }
+            i += 2
+            continue
+        }
+        let (signed, bits, at) = field_spec(a.get(i + 1), a.get(i + 2))?
+        let raw: u64 = if writes || found.is_some() {
+            read_bits(s.ks[c.db].ents[if writes { e } else { found ?? 0 }].val(), at, bits)
+        } else { 0 }
+        let old = field_value(raw, signed, bits)
+        if a.is(i, b"get") { o.int(old); i += 3; continue }
+        let set = a.is(i, b"set")
+        let arg = a.int(i + 3)?
+        let (next, over) = if set && !signed && arg < 0 { field_top(arg, bits, mode) } else { field_add(if set { 0 } else { old }, arg, signed, bits, mode) }
+        if over && mode == 2 { o.nil(); i += 4; continue }
+        if next != old { news = true }
+        for b in 0..bits {
+            let p = at + b
+            let mask: u8 = 128u8 >> (p % 8).to_u8()
+            let y = s.ks[c.db].ents[e].blob[kl + p / 8]
+            let on = ((next.to_u64() >> (bits - 1 - b)) & 1) == 1
+            s.ks[c.db].ents[e].blob[kl + p / 8] = if on { y | mask } else { y & ~mask }
+        }
+        o.int(if set { old } else { next })
+        i += 4
+    }
+    if news { s.changed(mut c, e, N_STRING, "setbit") }
+}
+
+/// `i8`, `u16` and an offset, plain or `#n` for the n-th field of that size.
+fn field_spec(t: [u8], off: [u8]) -> (bool, u64, u64) fails { Bad } {
+    let bad: str = "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is."
+    if t.len() < 2 { fail Bad { msg: move bad } }
+    let signed = t[0] == 'i' || t[0] == 'I'
+    if !signed && t[0] != 'u' && t[0] != 'U' { fail Bad { msg: move bad } }
+    let n = parse_int(t[1..t.len()]) ?? 0
+    if n < 1 || n > (if signed { 64 } else { 63 }) { fail Bad { msg: move bad } }
+    let bits = n.to_u64()
+    let hash = off.len() > 0 && off[0] == '#'
+    let p = parse_int(if hash { off[1..off.len()] } else { off }) ?? -1
+    let oops: str = "ERR bit offset is not an integer or out of range"
+    if p < 0 || p > 4_294_967_295 { fail Bad { msg: move oops } }
+    let at = if hash { p.to_u64() * bits } else { p.to_u64() }
+    if at + bits > 4_294_967_296 { fail Bad { msg: move oops } }
+    (signed, bits, at)
+}
+
+fn field_value(raw: u64, signed: bool, bits: u64) -> i64 {
+    if !signed || bits == 64 { return raw.to_i64() }
+    let sh = 64 - bits
+    (raw << sh).to_i64() >> sh.to_i64()
+}
+
+/// `SET` of a negative number in an unsigned field: Redis reads it as a huge one.
+fn field_top(v: i64, bits: u64, mode: u8) -> (i64, bool) {
+    let max = (1u64 << bits) - 1
+    ((if mode == 0 { v.to_u64() & max } else { max }).to_i64(), true)
+}
+
+/// Adds within the field's range. True when the plain sum did not fit.
+fn field_add(old: i64, by: i64, signed: bool, bits: u64, mode: u8) -> (i64, bool) {
+    if signed {
+        let hi: i64 = if bits == 64 { std.i64.MAX } else { (1u64 << (bits - 1)).to_i64() - 1 }
+        let lo: i64 = 0 - hi - 1
+        let up = by > 0 && old > hi - by
+        let down = by < 0 && old < lo - by
+        if !up && !down { return (old + by, false) }
+        if mode == 1 { return (if up { hi } else { lo }, true) }
+        let raw = old.wrapping_add(by).to_u64()
+        let keep = if bits == 64 { raw } else { raw & ((1u64 << bits) - 1) }
+        return (field_value(keep, true, bits), true)
+    }
+    let hi = ((1u64 << bits) - 1).to_i64()
+    let up = by > 0 && (by > hi || old > hi - by)
+    let down = by < 0 && (by == std.i64.MIN || old < 0 - by)
+    if !up && !down { return (old + by, false) }
+    if mode == 1 { return (if up { hi } else { 0 }, true) }
+    ((old.wrapping_add(by).to_u64() & ((1u64 << bits) - 1)).to_i64(), true)
+}

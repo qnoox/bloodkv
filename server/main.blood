@@ -1,0 +1,464 @@
+/// `bloodkv`: the server, and the tools that come with it.
+namespace server
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    let first = if a.len() > 0 { a[0].clone() } else { "" }
+    if first == "--version" || first == "-v" || first == "version" { say("bloodkv $VERSION"); return 0 }
+    if first == "--help" || first == "-h" || first == "help" { say(HELP); return 0 }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix } {
+        let rest: Vec<str> = []
+        let tool = match first { "serve" | "cli" | "bench" | "check" | "rewind" | "export" => first.clone(), _ => "" }
+        let skip: u64 = if tool.len() > 0 { 1 } else { 0 }
+        for i in skip..a.len() { rest.push(a[i].clone()) }
+        if rest.len() > 0 && rest[0] == "--help" && tool != "cli" { say(HELP); return 0 }
+        try {
+            match tool {
+                "cli" => run_cli(rest)?
+                "bench" => run_bench(rest)?
+                "check" => run_check(rest)?
+                "rewind" => run_rewind(rest)?
+                "export" => run_export(rest)?
+                _ => { serve_all(rest)?; 0 }
+            }
+        } catch {
+            engine.Bad { msg } => { complain("bloodkv: $msg"); 1 }
+            std.sys.IoError { kind, path } => { complain("bloodkv: $path: $kind"); 1 }
+            std.os.Errno { code } => { complain("bloodkv: system error $code"); 1 }
+        }
+    }
+}
+
+const HELP: str = "bloodkv — a key-value store that speaks everything
+
+usage:
+  bloodkv [config-file] [--setting value ...]     run the server
+  bloodkv cli [-h HOST] [-p PORT] [command]       talk to one (cli --help)
+  bloodkv bench [-p PORT] [-c 50] [-P 1]          measure one (bench --help)
+$TOOL_HELP
+
+settings are those of CONFIG GET *, for example:
+  --port 6379  --bind 0.0.0.0  --requirepass secret  --dir ./bloodkv-data
+  --appendfsync everysec  --maxmemory 1gb  --threads 4  --import dump.rdb"
+
+fn say(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$t\n") }
+fn complain(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("$t\n") }
+
+/// Splits a config line, honoring quotes.
+fn split_line(t: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let d: [u8] = t
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '#' && v.len() == 0 { break }
+        cur.clear()
+        if c == '"' || c == '\'' {
+            i += 1
+            while i < d.len() && d[i] != c {
+                if d[i] == '\\' && c == '"' && i + 1 < d.len() { i += 1; cur.push_byte(match d[i] { 'n' => '\n', 'r' => '\r', 't' => '\t', x => x }) } else { cur.push_byte(d[i]) }
+                i += 1
+            }
+            i += 1
+        } else { while i < d.len() && d[i] != ' ' && d[i] != '\t' && d[i] != '\r' { cur.push_byte(d[i]); i += 1 } }
+        v.push(std.text.from_utf8_lossy(cur))
+    }
+    v
+}
+
+/// Reads a config file, and those it includes, into words by line.
+fn read_conf(path: str, depth: u64, mut lines: Vec<Vec<str>>) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    if depth > 16 { fail engine.Bad { msg: "config files include each other" } }
+    let t = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    for l in t.split("\n") {
+        let w = split_line(l)
+        if w.len() == 2 && engine.lower(w[0]) == "include" { read_conf(w[1], depth + 1, mut lines)? } else if w.len() > 0 { lines.push(move w) }
+    }
+}
+
+/// Settings from the config file, then the command line on top. `user` lines come back apart.
+fn gather(args: Vec<str>, mut users: Vec<Vec<str>>, mut ignored: Vec<str>, mut names: Vec<(str, str)>) -> Vec<Param> needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let v = params()
+    let i: u64 = 0
+    let lines: Vec<Vec<str>> = []
+    if args.len() > 0 && !args[0].starts_with("-") { read_conf(args[0], 0, mut lines)?; i = 1 }
+    let from_file = lines.len()
+    // Next to `--name value` go `--name=value`, and `"--name value"` as one word. After a config
+    // file the first name may even come without its dashes.
+    while i < args.len() {
+        let d: [u8] = args[i]
+        let bare = !args[i].starts_with("--")
+        if bare && (i != 1 || lines.len() != from_file || args[0].starts_with("-")) { fail engine.Bad { msg: "expected --setting, got '${args[i]}'" } }
+        let t = std.text.from_utf8_lossy(d[(if bare { 0 } else { 2 })..d.len()])
+        let w: Vec<str> = []
+        i += 1
+        if std.bytes.find_byte_opt(t, '=') is .Some(eq) {
+            if std.bytes.find_byte_opt(t, ' ').is_none() { w.push(t[0..eq].clone()); w.push(t[eq + 1..t.len()].clone()) }
+        }
+        if w.len() == 0 { w = split_line(t) }
+        if w.len() == 0 { fail engine.Bad { msg: "a setting has no name" } }
+        // A value may begin with dashes too. Only `--save` often stands alone.
+        if w.len() == 1 && i < args.len() && (engine.lower(w[0]) != "save" || !args[i].starts_with("--")) { w.push(args[i].clone()); i += 1 }
+        while i < args.len() && !args[i].starts_with("--") { w.push(args[i].clone()); i += 1 }
+        lines.push(move w)
+    }
+    let saves: Vec<str> = []
+    let saved = false
+    let at: u64 = 0
+    for w in lines {
+        at += 1
+        let name = engine.lower(w[0])
+        let rest: Vec<str> = []
+        for j in 1..w.len() { rest.push(w[j].clone()) }
+        if name == "user" { users.push(move rest); continue }
+        if name == "save" { for x in rest { saves.push(x.clone()) }; if rest.len() == 0 || (rest.len() == 1 && rest[0].len() == 0) { saves.clear() }; saved = true; continue }
+        if name == "rename-command" {
+            if rest.len() != 2 { fail engine.Bad { msg: "rename-command takes a command and its new name, or \"\" to remove it" } }
+            names.push((rest[0].clone(), rest[1].clone()))
+            continue
+        }
+        if name == "loadmodule" { fail engine.Bad { msg: "'$name' is not supported" } }
+        // A file written for another server may set things that do not exist here.
+        if at <= from_file && find(v, alias(name)).is_none() { ignored.push(move name); continue }
+        let .Some(k) = find(v, alias(name)) else {
+            let near = meant(v, name)
+            fail engine.Bad { msg: "there is no setting called '$name'${if near.len() > 0 { ", did you mean '$near'?" } else { ". `bloodkv cli config get '*'` lists them all" }}" }
+        }
+        let val = std.text.join(rest, " ")
+        try { let _ = check(v[k], val)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "$name cannot be '$val': $msg" } }
+        assign(mut v, [(name.clone(), move val)], true)?
+    }
+    if saved { assign(mut v, [("save", std.text.join(saves, " "))], true)? }
+    v
+}
+
+/// The setting whose name is closest to a misspelt one, or nothing when none is close.
+fn meant(v: Vec<Param>, name: str) -> str {
+    let best = ""
+    let least = name.len() / 3 + 1
+    let a: [u8] = name
+    for x in v {
+        if x.quiet || x.hidden { continue }
+        let b: [u8] = x.name
+        let row: Vec<u64> = []
+        for j in 0..b.len() + 1 { row.push(j) }
+        for i in 0..a.len() {
+            let corner = row[0]
+            row[0] = i + 1
+            for j in 0..b.len() {
+                let up = row[j + 1]
+                row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, if a[i] == b[j] { corner } else { corner + 1 })
+                corner = up
+            }
+        }
+        if row[b.len()] < least || (row[b.len()] == least && best.len() == 0) { least = row[b.len()]; best = x.name.clone() }
+    }
+    best
+}
+
+/// A socket in the file system, for programs on this machine. One left behind by a server that is gone is replaced.
+fn listen_at(path: str, mode: u32) -> i32 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(x) {
+        if (x.mode & 0o170000) != 0o140000 { fail engine.Bad { msg: "$path exists and is not a socket" } }
+        // One that was just killed may still seem to be there for a moment.
+        let live = true
+        for _ in 0..40 {
+            live = try { std.sys.Net.close_quiet(std.sys.Unix.connect(path)?); true } catch { std.sys.IoError { .. } => false }
+            if !live { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+        }
+        if live { fail engine.Bad { msg: "another server listens on $path" } }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let l = try { std.sys.Unix.listen_with_mode(path, 1024, mode)? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "cannot listen on $path: $kind" } }
+    let _ = try std.sys.Net.set_nonblocking(l, true)
+    std.os.into_raw(move l)
+}
+
+/// The kernel may need a moment to take a port back from a server that was just killed.
+fn listen_soon(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let how = std.sys.ListenOptions { reuse_addr: true, backlog: 1024 }
+    for _ in 0..40 {
+        let l: Option<std.os.Fd> = (try std.sys.Net.listen(addr, how)).ok()
+        match move l { .Some(fd) => return fd, .None => std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 }) }
+    }
+    std.sys.Net.listen(addr, how)?
+}
+
+fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, Posix } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
+    let users: Vec<Vec<str>> = []
+    let ignored: Vec<str> = []
+    let names: Vec<(str, str)> = []
+    let table = gather(args, mut users, mut ignored, mut names)?
+    if ignored.len() > 0 { say("ignoring settings that do nothing here: ${std.text.join(ignored, " ")}") }
+    let conf = load(table)
+    let n = if conf.threads > 0 { conf.threads } else { std.num.clamp(std.os.cpu_count(), 1, 64) }
+    let shards = engine.parse_uint(table[find(table, "shards") ?? 0].val) ?? 64
+
+    // Listen first: a taken port should be the first thing to hear about.
+    let raw: Vec<i32> = []
+    let outside = false
+    keep_private()
+    let files = open_files(conf.maxclients)
+    if conf.sock.len() > 0 { raw.push(listen_at(conf.sock, conf.sock_mode)?) }
+    for name in if conf.port == 0 { [] } else { words(conf.bind) } {
+        let quiet = name.starts_with("-")
+        let d: [u8] = name
+        let host = std.text.from_utf8_lossy(if quiet { d[1..d.len()] } else { d })
+        if host == "*" { host = "0.0.0.0" }
+        if host == "localhost" { host = "127.0.0.1" }
+        if !(host == "::1" || host.starts_with("127.")) { outside = true }
+        let text = if host.contains(":") { "[$host]:${conf.port}" } else { "$host:${conf.port}" }
+        let addr = std.sys.SocketAddr.parse_bytes(text) ?? fail engine.Bad { msg: "cannot understand the address '$host'" }
+        if outside && conf.protected && conf.requirepass.len() == 0 && users.len() == 0 && conf.aclfile.len() == 0 {
+            fail engine.Bad { msg: "refusing to listen on $host without a password: set --requirepass, or --protected-mode no if the network is safe" }
+        }
+        let l = try { listen_soon(addr)? } catch {
+            std.sys.IoError { kind, .. } => { if quiet { continue }; fail engine.Bad { msg: "cannot listen on $text: $kind" } }
+        }
+        let _ = try std.sys.Net.set_nonblocking(l, true)
+        raw.push(std.os.into_raw(move l))
+    }
+    if raw.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
+
+    let sk = std.crypto.SipKey.random()?
+    let seed = sk.hash13(b"seed")
+    let clock = Watch.start()
+    let db = engine.Db.new(shards, conf.databases, sk, seed)
+    let refused = ""
+    for x in names { if !db.rename(x.0, x.1) { refused = "cannot rename the command '${x.0}' to '${x.1}'" } }
+    if refused.len() > 0 { db.close(); fail engine.Bad { msg: refused } }
+    let srv = Server {
+        db: move db
+        run_id: hex40(sk.hash13(b"run"), sk.hash13(b"id"))
+        conf_path: if args.len() > 0 && !args[0].starts_with("-") { (try std.sys.Fs.resolve(args[0])).ok() ?? args[0].clone() } else { "" }
+        started: clock.us()
+        params: std.sync.Mutex.new(move table)
+        ver: std.sync.Atomic.new(1)
+        users: std.sync.Mutex.new([default_user(conf.requirepass)])
+        hub: std.sync.Mutex.new(Hub.new())
+        line: std.sync.Mutex.new(Line { all: Map.new() })
+        book: std.sync.Mutex.new(Book.new())
+        texts_full: std.sync.Atomic.new(0)
+        texts_ver: std.sync.Atomic.new(1)
+        libs_ver: std.sync.Atomic.new(1)
+        run: std.sync.Mutex.new(Running { name: "", args: [], function: false, wrote: false })
+        running: std.sync.Atomic.new(0)
+        put_off: std.sync.Atomic.new(0)
+        busy: std.sync.Atomic.new(0)
+        kill: std.sync.Atomic.new(0)
+        disk: Disk.new()
+        vault: std.sync.Mutex.new(Vec.new_linear())
+        boxes: Vec.with_capacity(n)
+        rosters: Vec.with_capacity(n)
+        meters: Vec.with_capacity(n)
+        slow: std.sync.Mutex.new(SlowLog { list: [], next: 0 })
+        tally: std.sync.Mutex.new(Tally.new())
+        denied: std.sync.Mutex.new([])
+        salt: std.sync.Atomic.new(sk.hash13(b"salt"))
+        sweeping: std.sync.Atomic.new(1)
+        rss: std.sync.Atomic.new(0)
+        cpu_user: std.sync.Atomic.new(0)
+        cpu_sys: std.sync.Atomic.new(0)
+        io_uring: conf.io_uring
+        ringed: std.sync.Atomic.new(0)
+        pid: std.sync.Atomic.new(std.sys.Process.pid().to_u64())
+        durable: std.sync.Atomic.new(std.u64.MAX)
+        raw: raw.clone()
+        outside
+        ids: std.sync.Atomic.new(1)
+        clients: std.sync.Atomic.new(0)
+        waiting: std.sync.Atomic.new(0)
+        monitors: std.sync.Atomic.new(0)
+        used: std.sync.Atomic.new(0)
+        peak: std.sync.Atomic.new(0), owed: std.sync.Atomic.new(0), crowding: std.sync.Atomic.new(0)
+        paused: std.sync.Atomic.new(0)
+        pause_all: std.sync.Atomic.new(0)
+        stop: std.sync.Atomic.new(0)
+        ops: std.sync.Atomic.new(0)
+    }
+    for _ in 0..n {
+        srv.boxes.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Post { mail: [], asleep: false, bell: Vec.new_linear() })))
+        srv.rosters.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new([])))
+    }
+    for _ in 0..(n + 4) { // the reactors, the helpers, and one that all may write to
+        let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_ALL)
+        for _ in 0..M_ALL { m.push_linear(std.sync.Atomic.new(0)) }
+        srv.meters.push_linear(move m)
+    }
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => s.cfg = conf.engine; s.rehook() } }
+    let why = accounts(srv, conf, users)
+    if why.len() == 0 { why = bring_back(srv, conf) }
+    if why.len() > 0 {
+        for r in raw { shut_raw(r) }
+        srv.close()
+        fail engine.Bad { msg: move why }
+    }
+    say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}, $n threads, ${srv.db.shards()} shards. Server initialized")
+    if files < conf.maxclients + 256 { say("only $files files may be open at once, so not all ${conf.maxclients} clients that maxclients allows will fit: raise the limit with ulimit -n") }
+    say("Ready to accept connections")
+    // Before any thread starts, so that all of them leave these signals to us.
+    let sigs: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Term])?) } catch { std.sys.IoError { .. } => .None }
+    scope {
+        let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..n {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { reactor(srv, i) }
+            jobs.push_linear(move t)
+        }
+        let t: std.tasks.Task<(), std.tasks.NoError> = fork { keep(srv, n) }
+        jobs.push_linear(move t)
+        let w: std.tasks.Task<(), std.tasks.NoError> = fork { scribe(srv, n + 1) }
+        let l: std.tasks.Task<(), std.tasks.NoError> = fork { librarian(srv, n + 2) }
+        wait_for_end(srv, move sigs)
+        std.sync.Atomic.store(srv.stop, 2, .Release)
+        // Let go of the ports now, so that a successor can have them.
+        for r in raw { let _ = try std.os.Libc.shutdown(r, 2) }
+        nudge_all(srv)
+        jobs.drain_with { move t => t.join_ok() }
+        // Nobody changes anything any more: write the rest.
+        std.sync.Atomic.store(srv.stop, 3, .Release)
+        std.sync.Channel.close(srv.disk.errands)
+        ring(srv)
+        l.join_ok()
+        w.join_ok()
+    }
+    say("bloodkv is now ready to exit, bye bye...")
+    for r in raw { shut_raw(r) }
+    if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
+    srv.close()
+}
+
+/// Loads what the last run left behind, before anybody connects. Answers what went wrong, if anything.
+fn accounts(srv: Server, conf: Conf, lines: Vec<Vec<str>>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let v: Vec<User> = []
+    if conf.aclfile.len() > 0 {
+        if lines.len() > 0 { return "accounts come either from the config file or from an ACL file, not from both" }
+        let path = placed(Cx.new(srv, 0), conf.aclfile)
+        let t = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => return "cannot read the ACL file $path: $kind" }
+        try { v = parse_users(srv, t, conf.chans_open, path)? } catch { engine.Bad { msg } => return msg.clone() }
+    } else {
+        for w in lines { if w.len() > 0 { try { v.push(read_user(srv, w, conf.chans_open, v, "user ${w[0]}: ")?) } catch { engine.Bad { msg } => return msg.clone() } } }
+        let has = false
+        for u in v { if u.name == "default" { has = true } }
+        if !has { v.push(default_user(conf.requirepass)) }
+    }
+    for u in v {
+        if u.name == "default" && u.on && u.nopass && srv.outside && conf.protected { return "refusing to serve other machines while the default user has no password: give it one, or set --protected-mode no if the network is safe" }
+    }
+    set_users(srv, v)
+    ""
+}
+
+fn bring_back(srv: Server, conf: Conf) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    let cx = Cx.new(srv, 0)
+    if !conf.persist && conf.save.len() == 0 { return if conf.import_from.len() > 0 { bring_over(srv, mut cx, conf.import_from) } else { "" } }
+    let st = try { open_store(srv, cx, conf.dir, true)? } catch {
+        store.Damaged { msg } => return move msg
+        std.sys.IoError { kind, path } => return "$path: $kind"
+    }
+    let keys: u64 = 0
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => for d in s.ks { keys += d.len() } } }
+    if st.lost > 0 { say("the log ended in the middle of a write, as happens when the power fails: ${st.lost} bytes at its end are dropped${if st.hole { ", a copy with them is kept as aside-log-* in ${conf.dir}" } else { "" }}") }
+    if st.next > 1 { say("loaded $keys keys from ${conf.dir} in ${(std.sys.Clock.now() - from) / 1_000_000} ms") }
+    if conf.import_from.len() > 0 {
+        if keys > 0 { say("not importing ${conf.import_from}: there is data here already") } else {
+            let why = bring_over(srv, mut cx, conf.import_from)
+            if why.len() > 0 { st.close(); return why }
+            st.base = true
+        }
+    }
+    if conf.persist {
+        let base = st.base
+        st.base = false
+        st.start(srv.db, cx.clock.us(), base)
+        std.sync.Atomic.store(srv.disk.on, 1, .Release)
+        if conf.fsync == "always" { std.sync.Atomic.store(srv.durable, st.synced, .Release) }
+    }
+    std.sync.Mutex.with(srv.vault) { mut v => v.push_linear(move st) }
+    ""
+}
+
+/// Reads the `.rdb` file of a Redis or Valkey server.
+fn bring_over(srv: Server, mut cx: Cx, path: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    let d = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => return "cannot read $path: $kind" }
+    cx.tick()
+    let r = srv.db.import_rdb(mut cx.c, d)
+    if r.why.len() > 0 { return "$path: ${r.why}" }
+    let libs: Vec<Lib> = []
+    for l in r.libs { if (provide { Relief.None } { try add_lib(srv, cx, mut libs, l, true) }).is_err() { complain("a library of functions in $path does not load here and is left out") } }
+    if libs.len() > 0 { set_libs(srv, move libs) }
+    say("imported ${r.keys} keys from $path in ${(std.sys.Clock.now() - from) / 1_000_000} ms, ${r.expired} had expired")
+    ""
+}
+
+fn reactor(srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+    if srv.io_uring { if run_ring(srv, id) { return } }
+    if !run_poll(srv, id) { complain("cannot wait for connections"); std.sync.Atomic.store(srv.stop, 1, .Release) }
+}
+
+/// Sits until a signal or SHUTDOWN.
+fn wait_for_end(srv: Server, move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Clock } {
+    let .Some(sigs) = move watch else { while std.sync.Atomic.load(srv.stop, .Acquire) == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }; return }
+    while std.sync.Atomic.load(srv.stop, .Acquire) == 0 {
+        let hit = (try std.sys.Signals.try_recv(sigs)).ok()
+        if hit is .Some(x) { if x.is_some() { break } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    let _ = try std.sys.Signals.close(move sigs)
+}
+
+fn Server.close(move srv: Server) needs { std.sys.Fs } {
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, stop, ops, .. } = move srv
+    db.close()
+    let _ = std.sync.Mutex.into_inner(move params)
+    let _ = std.sync.Mutex.into_inner(move users)
+    let _ = std.sync.Mutex.into_inner(move hub)
+    let _ = std.sync.Mutex.into_inner(move line)
+    let _ = std.sync.Mutex.into_inner(move book)
+    let _ = std.sync.Mutex.into_inner(move run)
+    let _ = std.sync.Atomic.into_inner(move texts_full)
+    let _ = std.sync.Atomic.into_inner(move texts_ver)
+    let _ = std.sync.Atomic.into_inner(move libs_ver)
+    let _ = std.sync.Atomic.into_inner(move running)
+    let _ = std.sync.Atomic.into_inner(move put_off)
+    let _ = std.sync.Atomic.into_inner(move busy)
+    let _ = std.sync.Atomic.into_inner(move kill)
+    disk.close()
+    { let v = std.sync.Mutex.into_inner(move vault); v.drain_with { move x => x.close() } }
+    let _ = std.sync.Mutex.into_inner(move slow)
+    let _ = std.sync.Mutex.into_inner(move tally)
+    let _ = std.sync.Mutex.into_inner(move denied)
+    boxes.drain_with { move b =>
+        let Post { bell, .. } = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move b))
+        bell.drain_with { move x =>
+            let Bell { ring, poll } = move x
+            ring.drain_with { move w => std.sys.UringWake.close(move w) }
+            poll.drain_with { move w => std.sys.Waker.release(move w) }
+        }
+    }
+    rosters.drain_with { move r => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move r)) }
+    meters.drain_with { move m => m.drain_with { move x => let _ = std.sync.Atomic.into_inner(move x) } }
+    let _ = std.sync.Atomic.into_inner(move ver)
+    let _ = std.sync.Atomic.into_inner(move salt)
+    let _ = std.sync.Atomic.into_inner(move sweeping)
+    let _ = std.sync.Atomic.into_inner(move rss)
+    let _ = std.sync.Atomic.into_inner(move cpu_user)
+    let _ = std.sync.Atomic.into_inner(move cpu_sys)
+    let _ = std.sync.Atomic.into_inner(move ringed)
+    let _ = std.sync.Atomic.into_inner(move pid)
+    let _ = std.sync.Atomic.into_inner(move durable)
+    let _ = std.sync.Atomic.into_inner(move ids)
+    let _ = std.sync.Atomic.into_inner(move clients)
+    let _ = std.sync.Atomic.into_inner(move waiting)
+    let _ = std.sync.Atomic.into_inner(move monitors)
+    let _ = std.sync.Atomic.into_inner(move used)
+    let _ = std.sync.Atomic.into_inner(move peak)
+    let _ = std.sync.Atomic.into_inner(move paused)
+    let _ = std.sync.Atomic.into_inner(move pause_all)
+    let _ = std.sync.Atomic.into_inner(move stop)
+    let _ = std.sync.Atomic.into_inner(move ops)
+}

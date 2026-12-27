@@ -1,0 +1,231 @@
+/// Publish and subscribe, MONITOR, and the notes that tell clients their local copy went stale.
+namespace server
+
+/// How a message is written for its receiver.
+@derive(Copy, Eq) pub enum Form { V2, V3, Sse }
+
+@derive(Copy) pub struct Sub { to: u64, form: Form }
+
+pub struct Chan { name: Vec<u8>, subs: Vec<Sub> }
+impl engine.Keyed for Chan { fn key(e: Self) -> [u8] { e.name } }
+
+/// A client that keeps copies: where to send word, and for broadcast mode the prefixes it wants.
+/// With a redirect, `to` and `form` are those of the client that hears about it.
+pub struct Tracker { of: u64, own: Form, to: u64, form: Form, redirect: u64, gone: bool, bcast: bool, noloop: bool, prefixes: Vec<Vec<u8>> }
+
+pub struct Hub {
+    chans: engine.Dict<Chan>
+    shards: engine.Dict<Chan>
+    pats: Vec<Chan>
+    monitors: Vec<Sub>
+    trackers: Map<u64, Tracker>
+}
+
+pub fn Hub.new() -> Hub { Hub { chans: engine.Dict.new(), shards: engine.Dict.new(), pats: [], monitors: [], trackers: Map.new() } }
+
+fn drop_sub(mut v: Vec<Sub>, to: u64) -> bool {
+    for i in 0..v.len() { if v[i].to == to { let _ = v.try_remove(i); return true } }
+    false
+}
+
+fn join(mut d: engine.Dict<Chan>, sk: std.crypto.SipKey, name: [u8], s: Sub) {
+    if d.find(sk, name) is .Some(i) { d.ents[i].subs.push(s) } else { let _ = d.add(sk, Chan { name: engine.own(name), subs: [s] }) }
+}
+
+fn part(mut d: engine.Dict<Chan>, sk: std.crypto.SipKey, name: [u8], to: u64) {
+    let .Some(i) = d.find(sk, name) else { return }
+    let _ = drop_sub(mut d.ents[i].subs, to)
+    if d.ents[i].subs.len() == 0 { let _ = d.remove(sk, i) }
+}
+
+/// Text inside a server-sent event: a line break would end the line, so each line says again that it is data.
+fn push_event(mut b: std.bytes.Bytes, d: [u8]) {
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] != '\n' && d[i] != '\r' { continue }
+        b.push_bytes(d[from..i])
+        from = i + 1
+        if d[i] == '\r' && from < d.len() && d[from] == '\n' { continue }
+        b.push_bytes(b"\ndata: ")
+    }
+    b.push_bytes(d[from..d.len()])
+}
+
+fn letter(form: Form, parts: [[u8]]) -> Vec<u8> {
+    let o = engine.Out.new(form == .V3)
+    if form == .Sse {
+        // data: message,channel,payload — the shape Upstash's REST subscribe uses.
+        o.b.push_bytes(b"data: ")
+        for i in 0..parts.len() { if i > 0 { o.b.push_byte(',') }; push_event(mut o.b, parts[i]) }
+        o.b.push_bytes(b"\n\n")
+    } else {
+        o.push(parts.len())
+        for x in parts { o.bulk(x) }
+    }
+    std.bytes.Bytes.into_vec(move o.b)
+}
+
+/// Sends a message to everyone on a channel; answers how many that is.
+pub fn publish(srv: Server, name: [u8], msg: [u8], shard: bool) -> u64 {
+    let n: u64 = 0
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        let found = if shard { h.shards.find(srv.db.sk, name) } else { h.chans.find(srv.db.sk, name) }
+        if found is .Some(i) {
+            let word: [u8] = if shard { b"smessage"[..] } else { b"message"[..] }
+            let subs = if shard { h.shards.ents[i].subs.clone() } else { h.chans.ents[i].subs.clone() }
+            for s in subs { post(srv, .Bytes, s.to, letter(s.form, [word, name, msg])) }
+            n += subs.len()
+        }
+        if !shard {
+            for p in h.pats {
+                if !engine.glob(p.name, name, false) { continue }
+                for s in p.subs { post(srv, .Bytes, s.to, letter(s.form, [b"pmessage", p.name, name, msg])) }
+                n += p.subs.len()
+            }
+        }
+    }
+    n
+}
+
+/// Passes on what a command stirred up: keyspace events and copies gone stale.
+pub fn spread(srv: Server, mut c: engine.Call, notify: u32) {
+    let none: Vec<u8> = []
+    spread_near(srv, mut c, notify, 0, mut none)
+}
+
+/// The same, but what client `me` should hear goes to `near`, so it can come ahead of a reply.
+pub fn spread_near(srv: Server, mut c: engine.Call, notify: u32, me: u64, mut near: Vec<u8>) {
+    if c.events.len() > 0 {
+        for e in std.mem.take(mut c.events) {
+            if (notify & engine.N_KEYSPACE) != 0 { publish(srv, prefixed("__keyspace@${e.db}__:", e.key), e.name, false) }
+            if (notify & engine.N_KEYEVENT) != 0 { publish(srv, "__keyevent@${e.db}__:${e.name}", e.key, false) }
+        }
+    }
+    if c.stale.len() == 0 { return }
+    let list = std.mem.take(mut c.stale)
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        let all = false
+        for e in list {
+            if e.ids.len() == 0 { all = true; continue }
+            let one: Vec<Vec<u8>> = [e.k.clone()]
+            for id in e.ids { if h.trackers.get_cloned(id) is .Some(t) { if !t.bcast && !(t.noloop && e.by == t.of) { h.tell_stale(srv, t, one, me, mut near) } } }
+        }
+        if !all { return }
+        // Broadcast: one letter per prefix, with every key under it.
+        for t in h.trackers.values() {
+            if !t.bcast { continue }
+            for p in t.prefixes {
+                let ks: Vec<Vec<u8>> = []
+                for e in list { if e.ids.len() == 0 && !(t.noloop && e.by == t.of) && e.k.view_of().starts_with(p) && !ks.contains(e.k) { ks.push(e.k.clone()) } }
+                if ks.len() > 0 { h.tell_stale(srv, t, ks, me, mut near) }
+            }
+        }
+    }
+}
+
+fn prefixed(a: str, b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    v.push_bytes(a)
+    v.push_bytes(b)
+    v
+}
+
+/// `invalidate` for some keys; none means everything.
+fn Hub.tell_stale(h: Hub, srv: Server, t: Tracker, ks: [Vec<u8>], me: u64, mut near: Vec<u8>) {
+    let o = engine.Out.new(t.form == .V3)
+    if t.gone {
+        // The client that should hear this has left.
+        if t.own != .V3 { return }
+        o.v3 = true
+        o.push(2)
+        o.bulk(b"tracking-redir-broken")
+        o.len(t.redirect)
+        post(srv, .Bytes, t.of, std.bytes.Bytes.into_vec(move o.b))
+        return
+    }
+    if t.form == .V3 {
+        o.push(2)
+        o.bulk(b"invalidate")
+    } else {
+        // The old protocol can only carry this as a message, to one who listens.
+        if t.redirect == 0 { return }
+        let .Some(i) = h.chans.find(srv.db.sk, b"__redis__:invalidate") else { return }
+        let on = false
+        for s in h.chans.ents[i].subs { if s.to == t.to { on = true } }
+        if !on { return }
+        o.arr(3)
+        o.bulk(b"message")
+        o.bulk(b"__redis__:invalidate")
+    }
+    if ks.len() == 0 { o.nil_arr() } else { o.arr(ks.len()); for k in ks { o.bulk(k) } }
+    if me != 0 && t.to == me { near.push_bytes(o.b); return }
+    post(srv, .Bytes, t.to, std.bytes.Bytes.into_vec(move o.b))
+}
+
+/// Everything was flushed: every copy anywhere is stale.
+pub fn all_stale(srv: Server) {
+    let none: Vec<u8> = []
+    std.sync.Mutex.with(srv.hub) { mut h => for t in h.trackers.values() { h.tell_stale(srv, t, [], 0, mut none) } }
+}
+
+/// A client left, or speaks another protocol now: those who send their notes to it need to know.
+pub fn retune(srv: Server, to: u64, form: Form, gone: bool) {
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        if h.trackers.len() == 0 { return }
+        for id in h.trackers.keys() {
+            if h.trackers.get_cloned(id) is .Some(t) {
+                if t.of != to && t.to != to { continue }
+                if t.of == to { t.own = form }
+                if t.to == to { t.form = form; if t.redirect != 0 { t.gone = gone } }
+                h.trackers.insert(id, move t)
+            }
+        }
+    }
+}
+
+/// Keeps the table of who holds which key below its limit.
+pub fn trim_copies(srv: Server, mut cx: Cx, mut w: engine.World) {
+    let n: u64 = 0
+    each_shard(srv, mut w) { mut s => n += s.track.len() }
+    if n <= cx.conf.track_max || cx.conf.track_max == 0 { return }
+    let left = n - cx.conf.track_max
+    each_shard(srv, mut w) { mut s =>
+        let k = std.num.min(left, s.track.len())
+        if k > 0 { s.forget_copies(mut cx.c, k); left -= k }
+    }
+    if w.held.len() == 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+}
+
+/// Shows a command to everyone who runs MONITOR.
+pub fn show_monitors(srv: Server, us: i64, db: u64, addr: str, a: engine.Args) {
+    let t = std.bytes.Bytes.new()
+    t.push_byte('+')
+    t.push_i64(us / 1_000_000)
+    t.push_byte('.')
+    let f = us % 1_000_000
+    let d: i64 = 100_000
+    while d > 0 { t.push_byte('0' + ((f / d) % 10).to_u8()); d /= 10 }
+    t.push_bytes(" [$db $addr]")
+    for i in 0..a.n() { t.push_byte(' '); quote(mut t, a.get(i)) }
+    t.push_bytes(b"\r\n")
+    let msg = std.bytes.Bytes.into_vec(move t)
+    std.sync.Mutex.with(srv.hub) { mut h => for s in h.monitors { post(srv, .Bytes, s.to, msg.clone()) } }
+}
+
+/// `"text"` with C escapes, as Redis prints arguments.
+pub fn quote(mut t: std.bytes.Bytes, d: [u8]) {
+    let hex = b"0123456789abcdef"
+    t.push_byte('"')
+    for c in d {
+        match c {
+            '\\' | '"' => { t.push_byte('\\'); t.push_byte(c) }
+            '\n' => t.push_bytes(b"\\n")
+            '\r' => t.push_bytes(b"\\r")
+            '\t' => t.push_bytes(b"\\t")
+            7 => t.push_bytes(b"\\a")
+            8 => t.push_bytes(b"\\b")
+            _ => if c >= 32 && c < 127 { t.push_byte(c) } else { t.push_bytes(b"\\x"); t.push_byte(hex[c >> 4]); t.push_byte(hex[c & 15]) }
+        }
+    }
+    t.push_byte('"')
+}

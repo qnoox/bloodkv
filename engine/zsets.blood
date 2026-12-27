@@ -1,0 +1,577 @@
+/// Sorted sets.
+namespace engine
+
+fn Shard.zset_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+    if s.edit(mut c, k, .ZSet)? is .Some(i) { return i }
+    let id = s.zsets.put(ZSet.new())
+    s.make(mut c, k, .ZSet, b"", id)
+}
+
+@inline
+fn Shard.zset_grew(mut s: Shard, db: u64, i: u64, longest: u64) {
+    if (s.ks[db].ents[i].flags & F_BIG) != 0 { return }
+    if longest > s.cfg.zset_val || s.zsets.items[s.hid(db, i)].len() > s.cfg.zset_max { s.flag(db, i, F_BIG) }
+}
+
+fn Shard.zset_done(mut s: Shard, mut c: Call, i: u64, name: str) {
+    if s.zsets.items[s.hid(c.db, i)].len() == 0 {
+        if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_ZSET, name) }
+        s.drop_at(mut c, i, N_GENERIC, "del")
+    } else { s.changed(mut c, i, N_ZSET, name) }
+}
+
+const NAN_SCORE: str = "ERR resulting score is not a number (NaN)"
+
+struct ZFlags { nx: bool, xx: bool, gt: bool, lt: bool }
+
+/// What ZADD would do to one member: the new score, or nothing when a condition says no.
+fn zadd_score(f: ZFlags, incr: bool, old: Option<f64>, x: f64) -> Option<f64> fails { Bad } {
+    let .Some(cur) = old else { return if f.xx { .None } else { .Some(x) } }
+    if f.nx { return .None }
+    let y = if incr { cur + x } else { x }
+    if y.is_nan() { fail Bad { msg: NAN_SCORE } }
+    if (f.lt && y >= cur) || (f.gt && y <= cur) { return .None }
+    .Some(y)
+}
+
+@inline
+fn cmd_zadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let f = ZFlags { nx: false, xx: false, gt: false, lt: false }
+    let ch = false
+    let incr = false
+    let i: u64 = 2
+    while i < a.n() {
+        if a.is(i, b"nx") { f.nx = true } else if a.is(i, b"xx") { f.xx = true }
+        else if a.is(i, b"gt") { f.gt = true } else if a.is(i, b"lt") { f.lt = true }
+        else if a.is(i, b"ch") { ch = true } else if a.is(i, b"incr") { incr = true } else { break }
+        i += 1
+    }
+    let n = a.n() - i
+    if n == 0 || n % 2 != 0 { fail Bad { msg: SYNTAX } }
+    if f.nx && f.xx { fail Bad { msg: "ERR XX and NX options at the same time are not compatible" } }
+    if (f.gt && f.nx) || (f.lt && f.nx) || (f.gt && f.lt) { fail Bad { msg: "ERR GT, LT, and/or NX options at the same time are not compatible" } }
+    if incr && n > 2 { fail Bad { msg: "ERR INCR option supports a single increment-element pair" } }
+    let j = i
+    while j < a.n() { let _ = float_arg(a.get(j))?; j += 2 }
+    let k = key_at(c.h, a, 1)
+    let found = s.edit(mut c, k, .ZSet)?
+    if f.xx && found.is_none() { if incr { o.nil() } else { o.int(0) }; return }
+    let e = found ?? s.zset_for(mut c, k)?
+    let id = s.hid(c.db, e)
+    let added: u64 = 0
+    let moved: u64 = 0
+    let longest: u64 = 0
+    let last: Option<f64> = .None
+    j = i
+    while j < a.n() {
+        let x = float_arg(a.get(j))?
+        let m = a.get(j + 1)
+        j += 2
+        match s.zsets.items[id].d.find(s.sk, m) {
+            .Some(at) => {
+                let cur = s.zsets.items[id].d.ents[at].score
+                last = zadd_score(f, incr, .Some(cur), x)?
+                if last is .Some(y) { if y != cur { s.zsets.items[id].set_score(at, y); moved += 1 } }
+            }
+            .None => {
+                last = zadd_score(f, incr, .None, x)?
+                if last is .Some(y) { s.zsets.items[id].add(s.sk, own(m), y); added += 1; longest = std.num.max(longest, m.len()) }
+            }
+        }
+    }
+    if added + moved > 0 {
+        s.zset_grew(c.db, e, longest)
+        s.changed(mut c, e, N_ZSET, if incr { "zincr" } else { "zadd" })
+    }
+    if incr {
+        if last is .Some(y) { o.float(y) } else { o.nil() }
+    } else { o.len(if ch { added + moved } else { added }) }
+}
+
+fn cmd_zincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let x = a.float(2)?
+    let i = s.zset_for(mut c, key_at(c.h, a, 1))?
+    let id = s.hid(c.db, i)
+    let m = a.get(3)
+    let y = (s.zsets.items[id].score_of(s.sk, m) ?? 0.0) + x
+    if y.is_nan() { fail Bad { msg: NAN_SCORE } }
+    let _ = s.zsets.items[id].put(s.sk, m, y)
+    s.zset_grew(c.db, i, m.len())
+    s.changed(mut c, i, N_ZSET, "zincr")
+    o.float(y)
+}
+
+fn cmd_zrem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
+    let id = s.hid(c.db, i)
+    let n: u64 = 0
+    for j in 2..a.n() {
+        if s.zsets.items[id].d.find(s.sk, a.get(j)) is .Some(e) { let _ = s.zsets.items[id].remove(s.sk, e); n += 1 }
+    }
+    if n > 0 { s.zset_done(mut c, i, "zrem") }
+    o.len(n)
+}
+
+fn cmd_zscore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.nil(); return }
+    if s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(2)) is .Some(x) { o.float(x) } else { o.nil() }
+}
+
+fn cmd_zmscore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
+    o.arr(a.n() - 2)
+    for j in 2..a.n() {
+        let .Some(i) = found else { o.nil(); continue }
+        if s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(j)) is .Some(x) { o.float(x) } else { o.nil() }
+    }
+}
+
+fn cmd_zcard(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
+    o.len(s.zsets.items[s.hid(c.db, i)].len())
+}
+
+/// One end of a score or member range.
+struct Edge { x: f64, m: Vec<u8>, open: bool, inf: i64 } // inf: -1 below all, 1 above all
+
+fn score_edge(d: [u8]) -> Edge fails { Bad } {
+    let open = d.len() > 0 && d[0] == '('
+    let .Some(x) = parse_float(if open { d[1..d.len()] } else { d }) else { fail Bad { msg: "ERR min or max is not a float" } }
+    Edge { x, m: [], open, inf: 0 }
+}
+
+fn lex_edge(d: [u8]) -> Edge fails { Bad } {
+    if d.eq(b"-") { return Edge { x: 0.0, m: [], open: false, inf: -1 } }
+    if d.eq(b"+") { return Edge { x: 0.0, m: [], open: false, inf: 1 } }
+    if d.len() == 0 || (d[0] != '[' && d[0] != '(') { fail Bad { msg: "ERR min or max not valid string range item" } }
+    Edge { x: 0.0, m: own(d[1..d.len()]), open: d[0] == '(', inf: 0 }
+}
+
+/// The first place inside a range that starts at `e`, or just past one that ends there.
+fn ZSet.edge(z: ZSet, e: Edge, lex: bool, end: bool) -> Pos {
+    if !lex {
+        // Past the end: everything that is still inside comes before.
+        if end { return z.seek { s, _ => if e.open { s < e.x } else { s <= e.x } } }
+        return z.seek { s, _ => if e.open { s <= e.x } else { s < e.x } }
+    }
+    if e.inf < 0 { return Pos { b: 0, i: 0 } }
+    if e.inf > 0 { return z.end() }
+    let strict = e.open == end
+    z.seek { _, m => if strict { cmp_bytes(m, e.m) < 0 } else { cmp_bytes(m, e.m) <= 0 } }
+}
+
+fn before_pos(a: Pos, b: Pos) -> bool { a.b < b.b || (a.b == b.b && a.i < b.i) }
+
+fn cmd_zcount(mut s: Shard, mut c: Call, a: Args, mut o: Out, lex: bool) fails { Bad } {
+    let lo = if lex { lex_edge(a.get(2))? } else { score_edge(a.get(2))? }
+    let hi = if lex { lex_edge(a.get(3))? } else { score_edge(a.get(3))? }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
+    let id = s.hid(c.db, i)
+    let x = s.zsets.items[id].edge(lo, lex, false)
+    let y = s.zsets.items[id].edge(hi, lex, true)
+    if !before_pos(x, y) { o.int(0); return }
+    o.len(s.zsets.items[id].rank_of(y) - s.zsets.items[id].rank_of(x))
+}
+
+fn cmd_zrank(mut s: Shard, mut c: Call, a: Args, mut o: Out, rev: bool) fails { Bad } {
+    let with = false
+    if a.n() > 3 { if a.n() == 4 && a.is(3, b"withscore") { with = true } else { fail Bad { msg: SYNTAX } } }
+    let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
+    if found is .Some(i) {
+        let id = s.hid(c.db, i)
+        if s.zsets.items[id].d.find(s.sk, a.get(2)) is .Some(e) {
+            let x = s.zsets.items[id].d.ents[e].score
+            let r = s.zsets.items[id].rank_of(s.zsets.items[id].place(x, a.get(2)))
+            if rev { r = s.zsets.items[id].len() - 1 - r }
+            if with { o.arr(2) }
+            o.len(r)
+            if with { o.float(x) }
+            return
+        }
+    }
+    if with { o.nil_arr() } else { o.nil() }
+}
+
+@derive(Copy, Eq) enum By { Rank, Score, Lex }
+
+/// A parsed range query, whichever of the eight commands it came from.
+struct RangeQ { by: By, rev: bool, lo: u64, hi: u64, offset: i64, limit: i64, with: bool }
+
+/// Reads everything after the two bounds: `BYSCORE BYLEX REV LIMIT o n WITHSCORES`.
+fn range_opts(a: Args, from: u64, mut q: RangeQ, store: bool, full: bool) fails { Bad } {
+    let i = from
+    while i < a.n() {
+        if a.is(i, b"withscores") && !store { q.with = true }
+        else if a.is(i, b"limit") && i + 2 < a.n() {
+            q.offset = a.int(i + 1)?
+            q.limit = a.int(i + 2)?
+            i += 2
+        } else if full && a.is(i, b"byscore") { q.by = .Score }
+        else if full && a.is(i, b"bylex") { q.by = .Lex }
+        else if full && a.is(i, b"rev") { q.rev = true }
+        else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    if q.by == .Rank && (q.offset != 0 || q.limit != -1) {
+        fail Bad { msg: "ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX" }
+    }
+    if q.by == .Lex && q.with { fail Bad { msg: "ERR syntax error, WITHSCORES not supported in combination with BYLEX" } }
+    // Reversed score and member ranges are written highest first.
+    if full && q.rev && q.by != .Rank { let t = q.lo; q.lo = q.hi; q.hi = t }
+}
+
+/// The members a range query selects, as entry indexes in reply order.
+fn ZSet.select(z: ZSet, a: Args, q: RangeQ) -> Vec<u32> fails { Bad } {
+    let out: Vec<u32> = []
+    let x = Pos { b: 0, i: 0 }
+    let y = x
+    if q.by == .Rank {
+        let n = z.len()
+        let (f, t) = clip(a.int(q.lo)?, a.int(q.hi)?, n)
+        if f == t { return out }
+        x = z.at_rank(if q.rev { n - t } else { f })
+        y = z.at_rank(if q.rev { n - f } else { t })
+    } else {
+        let lex = q.by == .Lex
+        x = z.edge(if lex { lex_edge(a.get(q.lo))? } else { score_edge(a.get(q.lo))? }, lex, false)
+        y = z.edge(if lex { lex_edge(a.get(q.hi))? } else { score_edge(a.get(q.hi))? }, lex, true)
+    }
+    if q.offset < 0 || !before_pos(x, y) { return out }
+    let total = z.rank_of(y) - z.rank_of(x)
+    let skip = q.offset.to_u64()
+    if skip >= total { return out }
+    let n = total - skip
+    if q.limit >= 0 { n = std.num.min(n, q.limit.to_u64()) }
+    if n == 0 { return out }
+    out.reserve(n)
+    let p = if q.rev { z.at_rank(z.rank_of(y) - 1 - skip) } else if skip > 0 { z.at_rank(z.rank_of(x) + skip) } else { x }
+    for j in 0..n {
+        out.push(z.b[p.b].id[p.i])
+        if j + 1 < n { p = if q.rev { z.prev(p) ?? p } else { z.next(p) } }
+    }
+    out
+}
+
+fn ZSet.emit(z: ZSet, ids: [u32], with: bool, mut o: Out) {
+    if with && !o.v3 { o.arr(ids.len() * 2) } else { o.arr(ids.len()) }
+    for id in ids {
+        if with && o.v3 { o.arr(2) }
+        o.bulk(z.d.ents[id].m)
+        if with { o.float(z.d.ents[id].score) }
+    }
+}
+
+fn cmd_zrange(mut s: Shard, mut c: Call, a: Args, mut o: Out, by: By, rev: bool, full: bool) fails { Bad } {
+    let q = RangeQ { by, rev, lo: 2, hi: 3, offset: 0, limit: -1, with: false }
+    // ZREVRANGEBYSCORE takes the maximum first.
+    if !full && rev && by != .Rank { q.lo = 3; q.hi = 2 }
+    range_opts(a, 4, mut q, false, full)?
+    // Bounds are checked before the key, so a bad range is an error even on a missing key.
+    if q.by == .Score { let _ = score_edge(a.get(q.lo))?; let _ = score_edge(a.get(q.hi))? }
+    else if q.by == .Lex { let _ = lex_edge(a.get(q.lo))?; let _ = lex_edge(a.get(q.hi))? }
+    else { let _ = a.int(2)?; let _ = a.int(3)? }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.arr(0); return }
+    let id = s.hid(c.db, i)
+    let ids = s.zsets.items[id].select(a, q)?
+    s.zsets.items[id].emit(ids, q.with, mut o)
+}
+
+fn cmd_zrangestore(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let q = RangeQ { by: .Rank, rev: false, lo: 3, hi: 4, offset: 0, limit: -1, with: false }
+    range_opts(a, 5, mut q, true, true)?
+    if q.by == .Score { let _ = score_edge(a.get(q.lo))?; let _ = score_edge(a.get(q.hi))? }
+    else if q.by == .Lex { let _ = lex_edge(a.get(q.lo))?; let _ = lex_edge(a.get(q.hi))? }
+    else { let _ = a.int(3)?; let _ = a.int(4)? }
+    let src = hashed(w.sk, a.get(2))
+    let j = w.pick(src.h)
+    let r = ZSet.new()
+    if w.held[j][0].look(mut c, src, .ZSet)? is .Some(i) {
+        let id = w.held[j][0].hid(c.db, i)
+        for e in w.held[j][0].zsets.items[id].select(a, q)? {
+            let m = w.held[j][0].zsets.items[id].d.ents[e].m.clone()
+            r.add(w.sk, move m, w.held[j][0].zsets.items[id].d.ents[e].score)
+        }
+    }
+    let n = r.len()
+    let dst = hashed(w.sk, a.get(1))
+    let t = w.pick(dst.h)
+    w.held[t][0].store_zset(mut c, dst, move r, "zrangestore")
+    o.len(n)
+}
+
+fn Shard.store_zset(mut s: Shard, mut c: Call, k: K, move r: ZSet, name: str) {
+    let old = s.find(mut c, k)
+    if r.len() == 0 {
+        if old is .Some(i) { s.drop_at(mut c, i, N_GENERIC, "del") }
+        return
+    }
+    if old is .Some(i) { s.replace_at(mut c, i) }
+    let longest: u64 = 0
+    for e in r.d.ents { longest = std.num.max(longest, e.m.len()) }
+    let id = s.zsets.put(move r)
+    let i = s.make(mut c, k, .ZSet, b"", id)
+    s.zset_grew(c.db, i, longest)
+    s.changed(mut c, i, N_ZSET, name)
+}
+
+fn cmd_zremrange(mut s: Shard, mut c: Call, a: Args, mut o: Out, by: By, name: str) fails { Bad } {
+    let q = RangeQ { by, rev: false, lo: 2, hi: 3, offset: 0, limit: -1, with: false }
+    if by == .Score { let _ = score_edge(a.get(2))?; let _ = score_edge(a.get(3))? }
+    else if by == .Lex { let _ = lex_edge(a.get(2))?; let _ = lex_edge(a.get(3))? }
+    else { let _ = a.int(2)?; let _ = a.int(3)? }
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
+    let id = s.hid(c.db, i)
+    let ids = s.zsets.items[id].select(a, q)?
+    // Highest index first: a removal only ever moves entries from beyond it.
+    ids.sort()
+    let j = ids.len()
+    while j > 0 { j -= 1; let _ = s.zsets.items[id].remove(s.sk, ids[j].to_u64()) }
+    if ids.len() > 0 { s.zset_done(mut c, i, name) }
+    o.len(ids.len())
+}
+
+fn Shard.zpop(mut s: Shard, mut c: Call, i: u64, n: u64, max: bool, pairs: bool, mut o: Out) {
+    let id = s.hid(c.db, i)
+    for _ in 0..n {
+        let len = s.zsets.items[id].len()
+        let p = s.zsets.items[id].at_rank(if max { len - 1 } else { 0 })
+        let e = s.zsets.items[id].id_at(p)
+        let x = s.zsets.items[id].d.ents[e].score
+        let m = s.zsets.items[id].remove(s.sk, e)
+        if pairs { o.arr(2) }
+        o.bulk(m)
+        o.float(x)
+    }
+    s.zset_done(mut c, i, if max { "zpopmax" } else { "zpopmin" })
+}
+
+fn cmd_zpop(mut s: Shard, mut c: Call, a: Args, mut o: Out, max: bool) fails { Bad } {
+    let count: i64 = -1
+    if a.n() == 3 {
+        count = parse_int(a.get(2)) ?? -1
+        if count < 0 { fail Bad { msg: "ERR value is out of range, must be positive" } }
+    }
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.arr(0); return }
+    let n = std.num.min(if count < 0 { 1 } else { count.to_u64() }, s.zsets.items[s.hid(c.db, i)].len())
+    let pairs = o.v3 && count >= 0
+    o.arr(if pairs { n } else { n * 2 })
+    if n > 0 { s.zpop(mut c, i, n, max, pairs, mut o) }
+}
+
+fn cmd_bzpop(mut w: World, mut c: Call, a: Args, mut o: Out, max: bool) fails { Bad } {
+    let ms = wait_time(a.get(a.n() - 1))?
+    for i in 1..(a.n() - 1) {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        let .Some(e) = w.held[j][0].edit(mut c, k, .ZSet)? else { continue }
+        o.arr(3)
+        o.bulk(k.k)
+        w.held[j][0].zpop(mut c, e, 1, max, false, mut o)
+        return
+    }
+    c.or_wait(mut o, ms)
+}
+
+fn cmd_zmpop(mut w: World, mut c: Call, a: Args, mut o: Out, at: u64, wait: Option<i64>) fails { Bad } {
+    let n = numkeys(a, at)?
+    let p = at + 1 + n
+    if p >= a.n() { fail Bad { msg: SYNTAX } }
+    let max = a.is(p, b"max")
+    if !max && !a.is(p, b"min") { fail Bad { msg: SYNTAX } }
+    let count: i64 = 1
+    if a.n() == p + 3 && a.is(p + 1, b"count") {
+        count = parse_int(a.get(p + 2)) ?? 0
+        if count <= 0 { fail Bad { msg: "ERR count should be greater than 0" } }
+    } else if a.n() != p + 1 { fail Bad { msg: SYNTAX } }
+    for i in (at + 1)..p {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        let .Some(e) = w.held[j][0].edit(mut c, k, .ZSet)? else { continue }
+        let m = std.num.min(count.to_u64(), w.held[j][0].zsets.items[w.held[j][0].hid(c.db, e)].len())
+        o.arr(2)
+        o.bulk(k.k)
+        o.arr(m)
+        w.held[j][0].zpop(mut c, e, m, max, true, mut o)
+        return
+    }
+    if wait is .Some(ms) { c.or_wait(mut o, ms) } else { o.nil_arr() }
+}
+
+fn cmd_zrandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let with = false
+    if a.n() == 4 { if a.is(3, b"withscores") { with = true } else { fail Bad { msg: SYNTAX } } }
+    if a.n() > 4 { fail Bad { msg: SYNTAX } }
+    let count = if a.n() > 2 { rand_count(a.get(2))? } else { 1 }
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
+    let id = s.hid(c.db, i)
+    let n = s.zsets.items[id].len()
+    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.zsets.items[id].d.ents[j].m); return }
+    if count < 0 {
+        let k = (0 - count).to_u64()
+        o.arr(if with && !o.v3 { k * 2 } else { k })
+        for _ in 0..k {
+            if o.full() { return }
+            let j = s.rng.below(n)
+            if with && o.v3 { o.arr(2) }
+            o.bulk(s.zsets.items[id].d.ents[j].m)
+            if with { o.float(s.zsets.items[id].d.ents[j].score) }
+        }
+        return
+    }
+    let picks: Vec<u32> = []
+    { for x in distinct(mut s.rng, n, std.num.min(count.to_u64(), n)) { picks.push(x.to_u32()) } }
+    s.zsets.items[id].emit(picks, with, mut o)
+}
+
+fn cmd_zscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let cur = cursor(a.get(2))?
+    let q = scan_opts(a, 3)?
+    o.arr(2)
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.bulk(b"0"); o.arr(0); return }
+    let id = s.hid(c.db, i)
+    let at = s.zsets.items[id].d.scan_from(cur)
+    let end = if at > q.count && s.zsets.items[id].len() > SMALL { at - q.count } else { 0 }
+    put_cursor(mut o, end)
+    let mark = o.b.len()
+    let n: u64 = 0
+    for j in end..at {
+        if q.pat > 0 && !glob(a.get(q.pat), s.zsets.items[id].d.ents[j].m, false) { continue }
+        o.bulk(s.zsets.items[id].d.ents[j].m)
+        n += 1
+        if !q.novalues { o.float_text(s.zsets.items[id].d.ents[j].score); n += 1 }
+    }
+    o.wrap(mark, '*', n)
+}
+
+/// A set or sorted set used as input to `ZUNION` and friends. A plain set scores 1.
+@derive(Copy) struct ZRef { j: u64, id: u64, n: u64, plain: bool }
+
+fn World.zref_at(w: World, r: ZRef, i: u64) -> ([u8], f64) from { w } {
+    if r.plain { (w.held[r.j][0].sets.items[r.id].d.ents[i].m.view_of(), 1.0) }
+    else { (w.held[r.j][0].zsets.items[r.id].d.ents[i].m.view_of(), w.held[r.j][0].zsets.items[r.id].d.ents[i].score) }
+}
+
+fn World.zref_find(w: World, r: ZRef, m: [u8]) -> Option<f64> {
+    if r.plain { return if w.held[r.j][0].sets.items[r.id].has(w.sk, m) { .Some(1.0) } else { .None } }
+    w.held[r.j][0].zsets.items[r.id].score_of(w.sk, m)
+}
+
+fn merge_score(agg: u8, a: f64, b: f64) -> f64 {
+    if agg == 1 { return if a < b { a } else { b } }
+    if agg == 2 { return if a > b { a } else { b } }
+    let x = a + b
+    if x.is_nan() { 0.0 } else { x }
+}
+
+fn weigh_score(x: f64, y: f64) -> f64 { let z = x * y; if z.is_nan() { 0.0 } else { z } }
+
+/// `ZUNION`, `ZINTER`, `ZDIFF` and their STORE forms; `at` is where `numkeys` stands.
+fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, store: bool, mut with: bool, name: str) -> ZSet fails { Bad } {
+    let nk = parse_int(a.get(at)) ?? std.i64.MIN
+    if nk == std.i64.MIN { fail Bad { msg: NOT_INT } }
+    if nk < 1 { fail Bad { msg: "ERR at least 1 input key is needed for '$name' command" } }
+    let n = nk.to_u64()
+    if n > a.n() - at - 1 { fail Bad { msg: SYNTAX } }
+    let weights: Vec<f64> = Vec.filled(n, 1.0)
+    let agg: u8 = 0
+    let i = at + 1 + n
+    while i < a.n() {
+        if op != .Diff && a.is(i, b"weights") && i + n < a.n() {
+            for j in 0..n {
+                let .Some(x) = parse_float(a.get(i + 1 + j)) else { fail Bad { msg: "ERR weight value is not a float" } }
+                weights[j] = x
+            }
+            i += n + 1
+        } else if op != .Diff && a.is(i, b"aggregate") && i + 1 < a.n() {
+            agg = if a.is(i + 1, b"sum") { 0 } else if a.is(i + 1, b"min") { 1 } else if a.is(i + 1, b"max") { 2 } else { fail Bad { msg: SYNTAX } }
+            i += 2
+        } else if !store && a.is(i, b"withscores") { with = true; i += 1 }
+        else { fail Bad { msg: SYNTAX } }
+    }
+    let v: Vec<Option<ZRef>> = []
+    for j in 0..n {
+        let k = hashed(w.sk, a.get(at + 1 + j))
+        let p = w.pick(k.h)
+        let .Some(e) = w.held[p][0].find(mut c, k) else { v.push(.None); continue }
+        let kind = w.held[p][0].ks[c.db].ents[e].kind
+        let id = w.held[p][0].hid(c.db, e)
+        w.held[p][0].used(c.db, e)
+        if kind == .Set { v.push(.Some(ZRef { j: p, id, n: w.held[p][0].sets.items[id].d.len(), plain: true })) }
+        else if kind == .ZSet { v.push(.Some(ZRef { j: p, id, n: w.held[p][0].zsets.items[id].len(), plain: false })) }
+        else { fail Bad { msg: WRONGTYPE } }
+    }
+    let r = ZSet.new()
+    // Smallest first, as Redis does: with floats the order of adding shows.
+    let order: Vec<u64> = []
+    for q in 0..n {
+        let size = if v[q] is .Some(f) { f.n } else { 0 }
+        let p = order.len()
+        while op != .Diff && p > 0 && (if v[order[p - 1]] is .Some(f) { f.n } else { 0 }) > size { p -= 1 }
+        order.insert(p, q) ?? ()
+    }
+    if op == .Union {
+        for q in order {
+            let .Some(f) = v[q] else { continue }
+            for e in 0..f.n {
+                let (m, x) = w.zref_at(f, e)
+                let y = weigh_score(x, weights[q])
+                match r.d.find(w.sk, m) {
+                    .Some(at) => { let z = merge_score(agg, r.d.ents[at].score, y); r.set_score(at, z) }
+                    .None => r.add(w.sk, own(m), y)
+                }
+            }
+        }
+        return r
+    }
+    let base = order[0]
+    let .Some(b) = v[base] else { return r }
+    for e in 0..b.n {
+        let (m, x) = w.zref_at(b, e)
+        let y = weigh_score(x, weights[base])
+        let keep = true
+        for q in order {
+            if q == base { continue }
+            let hit: Option<f64> = if v[q] is .Some(f) { w.zref_find(f, m) } else { .None }
+            if op == .Diff { if hit.is_some() { keep = false; break } } else {
+                let .Some(z) = hit else { keep = false; break }
+                y = merge_score(agg, y, weigh_score(z, weights[q]))
+            }
+        }
+        if keep { r.add(w.sk, own(m), y) }
+    }
+    r
+}
+
+fn cmd_zop(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra, name: str) fails { Bad } {
+    let with = false
+    let r = w.zcombine(mut c, a, 1, op, false, mut with, name)?
+    let ids: Vec<u32> = []
+    for b in r.b { for x in b.id { ids.push(x) } }
+    r.emit(ids, with, mut o)
+}
+
+fn cmd_zop_store(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra, name: str) fails { Bad } {
+    let with = false
+    let r = w.zcombine(mut c, a, 2, op, true, mut with, name)?
+    let n = r.len()
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    w.held[j][0].store_zset(mut c, k, move r, name)
+    o.len(n)
+}
+
+fn cmd_zintercard(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if (parse_int(a.get(1)) ?? 1) == 0 { fail Bad { msg: "ERR at least 1 input key is needed for 'zintercard' command" } }
+    let n = numkeys_card(a)?
+    let limit: i64 = 0
+    let i = 2 + n
+    while i < a.n() {
+        if !a.is(i, b"limit") || i + 1 >= a.n() { fail Bad { msg: SYNTAX } }
+        limit = parse_int(a.get(i + 1)) ?? -1
+        if limit < 0 { fail Bad { msg: "ERR LIMIT can't be negative" } }
+        i += 2
+    }
+    let with = false
+    let r = w.zcombine(mut c, Args { d: a.d, v: a.v[0..2 + n] }, 1, .Inter, false, mut with, "zintercard")?
+    o.len(if limit > 0 { std.num.min(r.len(), limit.to_u64()) } else { r.len() })
+}

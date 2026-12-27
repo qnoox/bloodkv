@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
+runs twice, once with io_uring and once with plain polling."""
+import math, os, random, re, signal, socket, threading, time
+import rig
+from rig import Err, eq, fails, main, until
+
+DRIVER = ["--io-uring", "yes"]
+
+
+def Server(*args, **kw):
+    return rig.Server(*DRIVER, *args, **kw)
+
+
+def resp(*args):
+    return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in (x if isinstance(x, bytes) else str(x).encode() for x in args))
+
+
+def both(f):
+    """The same test with both ways to wait for the network."""
+    def ring(): DRIVER[1] = "yes"; f()
+    def poll(): DRIVER[1] = "no"; f()
+    names = f.__globals__
+    names[f.__name__ + "_ring"], names[f.__name__ + "_poll"] = ring, poll
+    return None
+
+
+def test_driver_in_use():
+    for want, name in (("yes", b"io_uring"), ("no", b"poll")):
+        with rig.Server("--io-uring", want) as s:
+            seen = s.client().call("info", "server")
+            assert b"multiplexing_api:" + name in seen or want == "yes", seen
+
+
+@both
+def test_large_replies_arrive_whole():
+    with Server() as s:
+        c = s.client()
+        big = os.urandom(1 << 20) * 30
+        eq(c.call("set", "big", big), "OK")
+        for wait in (0, 0.3):
+            r = socket.create_connection(("127.0.0.1", s.port), 20)
+            r.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 20000)
+            r.sendall(resp("get", "big") + resp("ping") + resp("get", "big") + resp("echo", "end"))
+            time.sleep(wait)
+            want = b"$%d\r\n%s\r\n" % (len(big), big)
+            want = want + b"+PONG\r\n" + want + b"$3\r\nend\r\n"
+            got = bytearray()
+            while len(got) < len(want):
+                x = r.recv(1 << 20)
+                assert x, "closed after %d of %d bytes" % (len(got), len(want))
+                got += x
+            assert bytes(got) == want, "the bytes differ"
+
+
+@both
+def test_commands_in_any_pieces():
+    with Server() as s:
+        msg = resp("set", "k", "a\r\nb") + b"PING\r\n" + resp("get", "k") + resp("mget", "k", "none")
+        want = b"+OK\r\n+PONG\r\n$4\r\na\r\nb\r\n*2\r\n$4\r\na\r\nb\r\n$-1\r\n"
+        r = socket.create_connection(("127.0.0.1", s.port), 5)
+        r.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for i in range(1, len(msg)):
+            r.sendall(msg[:i]); time.sleep(0.0005); r.sendall(msg[i:])
+            got = b""
+            while len(got) < len(want): got += r.recv(1000)
+            eq(got, want)
+
+
+@both
+def test_many_clients_and_pipelines():
+    with Server() as s:
+        bad = []
+        def go(k):
+            try:
+                r = socket.create_connection(("127.0.0.1", s.port), 20)
+                f = r.makefile("rb")
+                for n in range(40):
+                    r.sendall(b"".join(resp("incr", "all") + resp("append", "l%d" % k, "x") for _ in range(100)))
+                    for _ in range(200):
+                        if not f.readline().startswith(b":"): bad.append(k)
+            except Exception as e: bad.append(e)
+        ts = [threading.Thread(target=go, args=(k,)) for k in range(50)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        eq(bad, [])
+        c = s.client()
+        eq(c.call("get", "all"), b"200000")
+        eq({c.call("strlen", "l%d" % k) for k in range(50)}, {4000})
+        until(lambda: b"connected_clients:1\r" in c.call("info", "clients"))
+
+
+@both
+def test_strangers_get_little():
+    with Server("--requirepass", "pw") as s:
+        def ask(data):
+            r = socket.create_connection(("127.0.0.1", s.port), 5)
+            got = b""
+            try:
+                try: r.sendall(data)
+                except BrokenPipeError: return got, True  # shown the door before the end of the sentence
+                while True:
+                    x = r.recv(1000)
+                    if not x: return got, True
+                    got += x
+                    if len(got) > 4: r.settimeout(0.3)
+            except socket.timeout: return got, False
+            except ConnectionResetError: return got, True
+        got, closed = ask(resp("get", "a"))
+        assert got.startswith(b"-NOAUTH") and not closed, got
+        got, closed = ask(b"*100\r\n")
+        assert b"unauthenticated multibulk length" in got and closed, got
+        got, closed = ask(b"*2\r\n$3\r\nget\r\n$1000000\r\n")
+        assert b"unauthenticated bulk length" in got and closed, got
+        got, closed = ask(resp("ping") * 100000)
+        assert closed, "a stranger was allowed to pile up replies"
+        eq(s.client("pw").call("ping"), "PONG")
+
+
+@both
+def test_slow_scripts_hold_nobody_up():
+    with Server("--busy-reply-threshold", "200") as s:
+        a, b, c = s.client(), s.client(), s.client()
+        a.send("eval", "while true do end", "0")
+        until(lambda: isinstance(b.call("get", "x"), Err))
+        fails(b.call("get", "x"), "BUSY")
+        w = rig.Conn(s.port)  # a new client is still let in
+        fails(w.call("set", "x", "1"), "BUSY")
+        eq(b.call("script", "kill"), "OK")
+        fails(a.read(), "ERR")
+        eq(b.call("set", "x", "1"), "OK")
+        # Once it has written, only ending the server helps.
+        a.send("eval", "redis.call('set', 'y', '1'); while true do end", "0")
+        until(lambda: isinstance(b.call("get", "x"), Err))
+        fails(b.call("script", "kill"), "UNKILLABLE")
+        b.send("shutdown", "nosave")
+        s.p.wait(10)
+        s.start()
+        eq(s.client().call("ping"), "PONG")
+
+
+@both
+def test_scripts_among_everything():
+    """Scripts, plain commands, blocked clients, watchers and people who leave, on every reactor at once."""
+    with Server("--busy-reply-threshold", "20") as s:
+        end, bad = time.time() + 2.5, []
+        def go(k):
+            r = random.Random(k)
+            c, asked = s.client(), 0
+            try:
+                while time.time() < end:
+                    n = r.randrange(9)
+                    c.s.settimeout(5)
+                    if n == 0: x = c.call("eval", "local t = 0 for i = 1, tonumber(ARGV[1]) do t = t + i end return redis.call('incr', 'n')", 0, r.choice((1, 1000, 1000000)))
+                    elif n == 1:
+                        c.call("multi"); c.call("eval", "return redis.call('incr', 'n')", 0); c.call("incr", "n"); x = c.call("exec")
+                    elif n == 2: c.call("watch", "n"); c.close(); c = s.client()
+                    elif n == 3: c.send("blpop", "never", 0); c.close(); c = s.client()
+                    elif n == 4: c.send("eval", "return 1", 0); c.close(); c = s.client()
+                    elif n == 5: x = c.call("script", "kill")
+                    elif n == 6: x = c.call("blpop", "none", 0.01)
+                    else: x = c.call("set", "k%d" % r.randrange(100), "v")
+                    asked += 1
+                if asked < 20: bad.append("only %d answers" % asked)
+            except Exception as e: bad.append((k, n, repr(e)))
+        ts = [threading.Thread(target=go, args=(k,)) for k in range(24)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        eq(bad, [])
+        until(lambda: b"connected_clients:1\r" in s.client().call("info", "clients") or b"connected_clients:2\r" in s.client().call("info", "clients"))
+        assert b"blocked_clients:0\r" in s.client().call("info", "clients")
+
+
+@both
+def test_readers_that_do_not_read():
+    with Server("--client-output-buffer-limit", "normal 5mb 0 0") as s:
+        c = s.client()
+        c.call("set", "big", "x" * 1_000_000)
+        r = socket.create_connection(("127.0.0.1", s.port), 5)
+        r.sendall(resp("get", "big") * 40)
+        until(lambda: b"client_output_buffer_limit_disconnections:1" in c.call("info", "stats"))
+        c.call("config", "set", "client-output-buffer-limit", "normal 0 0 0 pubsub 1mb 0 0")
+        sub = s.client(); sub.call("subscribe", "ch")
+        for _ in range(60): c.call("publish", "ch", "x" * 100_000)
+        until(lambda: c.call("pubsub", "numsub", "ch") == [b"ch", 0])
+
+
+@both
+def test_memory_of_all_clients():
+    with Server("--maxmemory-clients", "3mb") as s:
+        c = s.client()
+        c.call("client", "no-evict", "on")
+        c.call("set", "big", "x" * 500_000)
+        rs = [socket.create_connection(("127.0.0.1", s.port), 5) for _ in range(20)]
+        for r in rs: r.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 5000); r.sendall(resp("get", "big") * 5)
+        until(lambda: int(c.call("info", "stats").split(b"evicted_clients:")[1].split(b"\r")[0]) > 0)
+        eq(c.call("ping"), "PONG")
+
+
+@both
+def test_what_was_answered_survives():
+    for sync, how in (("always", "kill"), ("everysec", "stop"), ("no", "stop")):
+        s = Server("--appendfsync", sync)
+        c = s.client()
+        for i in range(3000): c.call("rpush", "l", i)
+        c.call("json.set", "d", "$", '{"a":[1,{"b":null}]}')
+        for i in range(300): c.call("vadd", "v", "values", 2, math.cos(i / 100), math.sin(i / 100), "e%d" % i, "noquant")
+        c.call("hset", "h", "f", "v"); c.call("hpexpire", "h", 1_000_000, "fields", 1, "f")
+        c.call("function", "load", "#!lua name=lib\nredis.register_function('f', function() return 7 end)")
+        getattr(s, how)()
+        for _ in range(2):  # from the log, then once more from the snapshot
+            s.start()
+            c = s.client()
+            eq(c.call("llen", "l"), 3000)
+            eq(c.call("json.get", "d"), b'{"a":[1,{"b":null}]}')
+            eq(c.call("vcard", "v"), 300)
+            eq(c.call("vsim", "v", "values", 2, math.cos(2.99), math.sin(2.99), "count", 1), [b"e299"])
+            assert c.call("hpttl", "h", "fields", 1, "f")[0] > 900_000
+            eq(c.call("fcall", "f", 0), 7)
+            c.call("save")
+            s.stop()
+
+
+@both
+def test_renamed_commands():
+    with Server("--rename-command", "FLUSHALL", "", "--rename-command", "KEYS", "list-all") as s:
+        c = s.client()
+        c.call("set", "a", "1")
+        fails(c.call("flushall"), "ERR unknown command")
+        fails(c.call("keys", "*"), "ERR unknown command")
+        eq(c.call("list-all", "*"), [b"a"])
+
+
+def outside_address():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try: s.connect(("192.0.2.1", 9)); return s.getsockname()[0]  # sends nothing
+    except OSError: return None
+    finally: s.close()
+
+
+def test_who_may_reach_it():
+    me = outside_address()
+    if not me or me.startswith("127."): return
+    with Server() as s:  # only this machine, unless told otherwise
+        try: socket.create_connection((me, s.port), 1); raise AssertionError("open to the network")
+        except OSError: pass
+    s = rig.Server("--bind", "0.0.0.0", start=False)
+    s.start(wait=False)
+    assert s.p.wait(5) != 0, "served the network without a password"
+    assert "without a password" in s.output(), s.output()
+    with Server("--bind", "0.0.0.0", "--requirepass", "pw", "--enable-debug-command", "local") as s:
+        near, far = s.client("pw"), rig.Conn(s.port, host=me)
+        eq(far.call("auth", "pw"), "OK")
+        assert not isinstance(near.call("debug", "help"), Err)
+        for c in (near, far): fails(c.call("config", "set", "dir", "/tmp"), "ERR CONFIG SET failed")
+        fails(far.call("debug", "help"), "ERR DEBUG command not allowed")
+
+
+def test_settings_in_any_form():
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    open(path, "w").write("# a comment\nmaxmemory 100mb\nsave 900 1 300 10\nsome-unknown-thing 5\nloglevel 'warning'\n")
+    for args, want in (
+        ([], {"maxmemory": b"104857600", "save": b"900 1 300 10", "loglevel": b"warning"}),
+        (["--maxmemory 700mb"], {"maxmemory": b"734003200"}),
+        (["--maxmemory=5mb", "--loglevel=debug"], {"maxmemory": b"5242880", "loglevel": b"debug"}),
+        (["loglevel", "verbose", "--maxmemory '700mb'"], {"maxmemory": b"734003200", "loglevel": b"verbose"}),
+        (["--save", "--loglevel", "verbose"], {"save": b"", "loglevel": b"verbose"}),
+        (["--loglevel", "verbose", "--save"], {"save": b""}),
+        (["--save", "", "--loglevel", "verbose"], {"save": b"", "loglevel": b"verbose"}),
+        (["--save", "60", "5", "--save", "20", "7"], {"save": b"900 1 300 10 60 5 20 7"}),
+    ):
+        s = rig.Server(*args, conf=path)
+        try:
+            for k, v in want.items(): eq((args, s.client().call("config", "get", k)[1]), (args, v))
+        finally: s.stop()
+    for args, say in ((["--port"], "port"), (["--nonsense", "1"], "nonsense"), (["--maxmemory", "lots"], "maxmemory"), (["what"], "what"),
+                      (["--max-memory", "1"], "did you mean 'maxmemory'?"), (["--unixsocketperm", "9"], "chmod")):
+        s = rig.Server(*args, start=False)
+        s.start(wait=False)
+        assert s.p.wait(5) != 0
+        assert say in s.output(), (args, s.output())
+
+
+@both
+def test_a_socket_in_the_file_system():
+    at = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "kv.sock")
+    s = Server("--unixsocket", at, "--unixsocketperm", "770")
+    eq(os.stat(at).st_mode & 0o777, 0o770)
+    c = rig.Conn(at)
+    eq(c.many([("set", "k", "x" * 500_000), ("get", "k"), ("dbsize",)]), ["OK", b"x" * 500_000, 1])
+    assert b"addr=%s:0 " % at.encode() in c.call("client", "info")
+    eq(s.client().call("get", "k"), b"x" * 500_000)
+    cli = [rig.BIN, "cli", "-s", at, "dbsize"]
+    eq(rig.subprocess.run(cli, capture_output=True).stdout, b"1\n")
+    t = rig.Server("--unixsocket", at, start=False)
+    t.start(wait=False)
+    assert t.p.wait(5) != 0 and "another server" in t.output()
+    s.kill()
+    assert os.path.exists(at)
+    s.start(); eq(rig.Conn(at).call("ping"), "PONG")  # in place of the one left behind
+    eq(s.stop(), 0)
+    assert not os.path.exists(at)
+    assert b"cannot reach" in rig.subprocess.run(cli, capture_output=True).stderr
+    s.port = 0; s.start(wait=False)  # and without any port
+    rig.until(lambda: os.path.exists(at)); eq(rig.Conn(at).call("get", "k"), b"x" * 500_000)
+    eq(s.stop(), 0)
+
+
+def test_the_newer_internet_protocol():
+    try: rig.socket.create_server(("::1", 0), family=rig.socket.AF_INET6).close()
+    except OSError: return  # this machine has none
+    with Server("--bind", "127.0.0.1 ::1") as s:
+        c = rig.Conn(s.port, host="::1")
+        assert re.search(rb" addr=\[::1\]:\d+ laddr=\[::1\]:%d " % s.port, c.call("client", "info")), c.call("client", "info")
+        eq(rig.subprocess.run([rig.BIN, "cli", "-h", "::1", "-p", str(s.port), "ping"], capture_output=True).stdout, b"PONG\n")
+
+
+def test_files_are_private():
+    with Server("--appendfsync", "always") as s:
+        s.client().call("set", "a", 1)
+        for f in os.listdir(s.dir):
+            if f != "stderr.txt": eq((f, os.stat(os.path.join(s.dir, f)).st_mode & 0o077), (f, 0))
+        soft = [l.split()[3] for l in open("/proc/%d/limits" % s.p.pid) if l.startswith("Max open files")] if os.path.exists("/proc/self/limits") else ["99999"]
+        assert int(soft[0]) >= 10_000 or "files may be open" in s.output()
+
+
+@both
+def test_a_script_is_all_or_nothing():
+    """Scripts change keys in several shards, some never announced, while snapshots are taken and the server is killed."""
+    s = Server("--appendfsync", "always"); done = [0] * 6
+    script = "for _, k in ipairs({'a', 'b', KEYS[1], 'd', 'e'}) do redis.call('incr', k) end redis.call('rpush', 'l', ARGV[1]) return redis.call('incr', 'f')"
+
+    def run(i):
+        try:
+            c = s.conn()
+            while True: c.call("eval", script, 1, "c", i); done[i] += 1
+        except (OSError, ConnectionError): pass
+
+    for _ in range(3):
+        ts = [threading.Thread(target=run, args=(i,)) for i in range(5)]
+        for t in ts: t.start()
+        c = s.client()
+        for _ in range(6): c.call("bgrewriteaof"); time.sleep(0.05)
+        s.kill()
+        for t in ts: t.join()
+        s.start(); c = s.client()
+        got = c.call("mget", *"abcdef") + [b"%d" % c.call("llen", "l")]
+        eq(len(set(got)), 1)
+        assert sum(done) <= int(got[0]) <= sum(done) + 5 * 3, (done, got)
+    s.stop()
+
+
+def test_several_keys_are_read_at_one_moment():
+    """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
+    many = ["m%d" % i for i in range(10)]
+    with Server() as s:
+        stop = time.time() + 2.5
+
+        def write(kind):
+            c, n = s.conn(), 0
+            while time.time() < stop:
+                cmds = []
+                for _ in range(40):
+                    n += 1
+                    if kind == 0: cmds += [("set", "first", n), ("set", "second", n)]  # one after the other
+                    elif kind == 1: cmds += [("mset", *(x for k in many for x in (k, n)))]
+                    else:
+                        t = int(time.time() * 1000) + n % 5  # both end in the same millisecond
+                        cmds += [("multi",), ("set", "p", 1, "pxat", t), ("set", "q", 1, "pxat", t), ("exec",)]
+                assert not [x for x in c.many(cmds) if isinstance(x, Err)]
+
+        def read(way):
+            c = s.conn(); torn = 0
+            ask = [("mget", *(("first", "second") if way else ("second", "first"))), ("mget", *(many if way else many[::-1])), ("exists", "p", "q")] * 40
+            while time.time() < stop:
+                got = c.many(ask)
+                for pair, all_ten, both_there in zip(got[0::3], got[1::3], got[2::3]):
+                    x, y = (int(v or 0) for v in (pair if way else pair[::-1]))
+                    torn += not (y <= x <= y + 1) or len(set(all_ten)) != 1 or both_there not in (0, 2)
+            os._exit(3 if torn else 0)
+
+        def fork(f, x):
+            pid = os.fork()
+            if pid == 0:
+                try: f(x)
+                except BaseException as e: print(repr(e)); os._exit(4)
+                os._exit(0)
+            return pid
+
+        pids = [fork(write, i) for i in range(3)] + [fork(read, i % 2) for i in range(4)]
+        eq([os.waitstatus_to_exitcode(os.waitpid(p, 0)[1]) for p in pids], [0] * 7)
+        assert int(s.client().call("get", "first")) > 1000
+
+
+def test_sorting_shows_only_what_one_may_read():
+    with Server() as s:
+        c = s.client()
+        c.call("acl", "setuser", "eve", "on", ">p", "~mine:*", "+@all")
+        c.call("rpush", "mine:l", 1, 2); c.call("set", "secret_1", "x"); c.call("set", "secret_2", "y")
+        e = s.client(); eq(e.call("auth", "eve", "p"), "OK")
+        eq(e.call("sort", "mine:l", "desc"), [b"2", b"1"])
+        for w in (("by", "secret_*"), ("get", "secret_*")): fails(e.call("sort", "mine:l", *w), "ERR %s option of SORT denied" % w[0].upper())
+        fails(e.call("eval", "return redis.call('sort', 'mine:l', 'get', 'secret_*')", 0), "ERR")
+
+
+if __name__ == "__main__": main(globals())

@@ -1,0 +1,396 @@
+/// Accounts: who may run what on which keys.
+namespace server
+
+@derive(Copy, Eq) pub enum Reach { Read, Write, Both }
+pub struct KeyRule { pat: Vec<u8>, reach: Reach }
+
+/// One set of rules. A command passes if any set of the user's allows all of it.
+pub struct Rules {
+    on: Vec<bool>          // by command row
+    subs: Vec<(u64, str)>  // single subcommands allowed where the command is not
+    nosubs: Vec<(u64, str)>
+    said: Vec<str>         // as written, for ACL LIST
+    keys: Vec<KeyRule>
+    chans: Vec<Vec<u8>>
+    all_keys: bool
+    all_chans: bool
+}
+
+pub struct User { name: str, on: bool, nopass: bool, hashes: Vec<str>, rules: Vec<Rules> }
+
+pub fn Rules.new() -> Rules { Rules { on: Vec.filled(engine.COMMANDS, false), subs: [], nosubs: [], said: ["-@all"], keys: [], chans: [], all_keys: false, all_chans: false } }
+
+pub fn User.new(name: str) -> User { User { name: name.clone(), on: false, nopass: false, hashes: [], rules: [Rules.new()] } }
+
+/// The account everyone starts with: everything allowed.
+pub fn default_user(pass: str) -> User {
+    let u = User.new("default")
+    u.on = true
+    u.nopass = pass.len() == 0
+    if pass.len() > 0 { u.hashes.push(sha_hex(pass)) }
+    let r = Rules.new()
+    r.on = Vec.filled(engine.COMMANDS, true)
+    r.said = ["+@all"]
+    r.all_keys = true
+    r.all_chans = true
+    u.rules = [move r]
+    u
+}
+
+pub fn sha_hex(d: [u8]) -> str {
+    let h = std.crypto.sha256(d)
+    let hex = b"0123456789abcdef"
+    let t = std.bytes.Bytes.with_capacity(64)
+    for x in h { t.push_byte(hex[x >> 4]); t.push_byte(hex[x & 15]) }
+    std.bytes.Bytes.into_str_lossy(move t)
+}
+
+/// Compares without stopping at the first difference.
+fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d = d | (a[i] ^ b[i]) }
+    d == 0
+}
+
+pub fn User.all(u: User) -> bool {
+    let r = u.rules[0]
+    r.all_keys && r.all_chans && r.said.len() == 1 && r.said[0] == "+@all"
+}
+
+pub fn User.knows(u: User, pass: [u8]) -> bool {
+    if u.nopass { return true }
+    let h = sha_hex(pass)
+    let hit = false
+    for x in u.hashes { if same_bytes(x, h) { hit = true } }
+    hit
+}
+
+pub const CATS: [str; 24] = ["keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "bitmap", "hyperloglog", "geo", "stream", "pubsub",
+    "admin", "fast", "slow", "blocking", "dangerous", "connection", "transaction", "scripting", "json", "vector", "queue"]
+
+/// Whether a command is in a category.
+pub fn in_cat(sp: engine.Spec, cat: str) -> bool {
+    let f = sp.flags
+    match cat {
+        "all" => true
+        "keyspace" => sp.topic == .Generic || sp.id == .Dbsize || sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Swapdb
+        "read" => (f & engine.R) != 0 && sp.topic != .Scripting && sp.topic != .Server || sp.id == .Dbsize
+        "write" => (f & engine.W) != 0
+        "set" => sp.topic == .Set
+        "sortedset" => sp.topic == .SortedSet
+        "list" => sp.topic == .List
+        "hash" => sp.topic == .Hash
+        "string" => sp.topic == .String
+        "bitmap" => sp.topic == .Bitmap
+        "hyperloglog" => sp.topic == .Hyperloglog
+        "geo" => sp.topic == .Geo
+        "stream" => sp.topic == .Stream
+        "pubsub" => sp.topic == .Pubsub
+        "admin" => (f & engine.ADM) != 0
+        "fast" => (f & engine.FAST) != 0
+        "slow" => (f & engine.FAST) == 0
+        "blocking" => (f & engine.BLK) != 0
+        "dangerous" => (f & engine.ADM) != 0 || sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Keys || sp.id == .Swapdb || sp.id == .Info
+            || sp.id == .Sort || sp.id == .SortRo || sp.id == .Restore || sp.id == .Role || sp.id == .Revert
+        "connection" => sp.topic == .Connection
+        "transaction" => sp.topic == .Transactions
+        "scripting" => sp.topic == .Scripting
+        "json" => sp.topic == .Json
+        "vector" => sp.topic == .Vector
+        "queue" => sp.topic == .Queue || sp.topic == .Primitive
+        _ => false
+    }
+}
+
+pub fn is_cat(name: str) -> bool {
+    if name == "all" { return true }
+    for c in CATS { if c == name { return true } }
+    false
+}
+
+fn cmd_named(srv: Server, name: str) -> u64 fails { engine.Bad } {
+    srv.db.known(name) ?? fail engine.Bad { msg: "Unknown command or category name in ACL" }
+}
+
+/// Applies one rule, as ACL SETUSER takes them.
+fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
+    let d: [u8] = t
+    let low = engine.lower(d)
+    if low == "allkeys" || t == "~*" { r.all_keys = true; r.keys.clear(); return }
+    if low == "resetkeys" { r.all_keys = false; r.keys.clear(); return }
+    if low == "allchannels" || t == "&*" { r.all_chans = true; r.chans.clear(); return }
+    if low == "resetchannels" { r.all_chans = false; r.chans.clear(); return }
+    if low == "allcommands" || low == "+@all" { r.on = Vec.filled(engine.COMMANDS, true); r.subs.clear(); r.nosubs.clear(); r.said = ["+@all"]; return }
+    if low == "nocommands" || low == "-@all" { r.on = Vec.filled(engine.COMMANDS, false); r.subs.clear(); r.nosubs.clear(); r.said = ["-@all"]; return }
+    if d.len() > 0 && d[0] == '~' {
+        if r.all_keys { fail engine.Bad { msg: "Adding a pattern after the * pattern (or the 'allkeys' flag) is not valid and does not have any effect. Try 'resetkeys' to start with an empty list of patterns" } }
+        r.reach(d[1..d.len()], .Both)
+        return
+    }
+    if d.len() > 0 && d[0] == '%' {
+        let i: u64 = 1
+        let rd = false
+        let wr = false
+        while i < d.len() && d[i] != '~' {
+            if d[i] == 'R' || d[i] == 'r' { rd = true } else if d[i] == 'W' || d[i] == 'w' { wr = true } else { fail engine.Bad { msg: "Syntax error" } }
+            i += 1
+        }
+        if !rd && !wr { fail engine.Bad { msg: "Syntax error" } }
+        let pat = d[std.num.min(i + 1, d.len())..d.len()]
+        if rd && wr && pat.eq(b"*") { r.all_keys = true; r.keys.clear(); return }
+        r.reach(pat, if rd && wr { .Both } else if rd { .Read } else { .Write })
+        return
+    }
+    if d.len() > 0 && d[0] == '&' {
+        if r.all_chans { fail engine.Bad { msg: "Adding a pattern after the * pattern (or the 'allchannels' flag) is not valid and does not have any effect. Try 'resetchannels' to start with an empty list of channels" } }
+        r.chans.push(engine.own(d[1..d.len()]))
+        return
+    }
+    if d.len() < 2 || (d[0] != '+' && d[0] != '-') { fail engine.Bad { msg: "Syntax error" } }
+    let on = d[0] == '+'
+    let body = engine.lower(d[1..d.len()])
+    let b: [u8] = body
+    if b[0] == '@' {
+        let cat = engine.lower(b[1..b.len()])
+        if !is_cat(cat) { fail engine.Bad { msg: "Unknown command or category name in ACL" } }
+        for i in 0..engine.COMMANDS { if in_cat(engine.spec(i), cat) { r.on[i] = on; r.forget(i) } }
+    } else if std.bytes.count_byte(b, '|') > 0 {
+        let cut: u64 = 0
+        while b[cut] != '|' { cut += 1 }
+        let i = cmd_named(srv, engine.lower(b[0..cut]))?
+        let sub = engine.lower(b[cut + 1..b.len()])
+        let all = engine.subs_of(engine.spec(i).id)
+        if all.len() > 0 && std.bytes.count_byte(sub, '|') > 0 { fail engine.Bad { msg: "Allowing first-arg of a subcommand is not supported" } }
+        if std.bytes.count_byte(sub, '|') > 0 || sub.len() == 0 || (all.len() > 0 && !" $all".contains(" $sub:")) { fail engine.Bad { msg: "Unknown command or category name in ACL" } }
+        if on { if !r.on[i] { r.subs.push((i, sub.clone())) } else { r.nosubs.retain { x => !(x.0 == i && x.1 == sub) } } }
+        else { if r.on[i] { r.nosubs.push((i, sub.clone())) } else { r.subs.retain { x => !(x.0 == i && x.1 == sub) } } }
+    } else {
+        let i = cmd_named(srv, body)?
+        r.on[i] = on
+        r.forget(i)
+    }
+    // Keep the record short: a later word on the same thing replaces the earlier one.
+    r.said.retain { x => let y: [u8] = x; !y[1..y.len()].eq(b) && !(b[0] != '@' && y.len() > b.len() + 1 && y[1..b.len() + 1].eq(b) && y[b.len() + 1] == '|') }
+    r.said.push(if on { "+$body" } else { "-$body" })
+}
+
+fn Rules.forget(mut r: Rules, i: u64) {
+    r.subs.retain { x => x.0 != i }
+    r.nosubs.retain { x => x.0 != i }
+}
+
+pub fn User.apply(mut u: User, srv: Server, t: str, open: bool) fails { engine.Bad } {
+    let d: [u8] = t
+    let low = engine.lower(d)
+    if d.len() == 0 { fail engine.Bad { msg: "Syntax error" } }
+    match low {
+        "on" => { u.on = true; return }
+        "off" => { u.on = false; return }
+        "nopass" => { u.nopass = true; u.hashes.clear(); return }
+        "resetpass" => { u.nopass = false; u.hashes.clear(); return }
+        "sanitize-payload" | "skip-sanitize-payload" => return
+        "clearselectors" => { u.rules.truncate(1); return }
+        "reset" => { let n = u.name.clone(); u = User.new(n); u.rules[0].all_chans = open; return }
+        _ => {}
+    }
+    if d[0] == '>' { u.nopass = false; let h = sha_hex(d[1..d.len()]); if !u.hashes.contains(h) { u.hashes.push(move h) }; return }
+    if d[0] == '<' {
+        let h = sha_hex(d[1..d.len()])
+        let n = u.hashes.len()
+        u.hashes.retain { x => x != h }
+        if u.hashes.len() == n { fail engine.Bad { msg: "The password you are trying to remove from the user does not exist" } }
+        return
+    }
+    if d[0] == '#' || d[0] == '!' {
+        let h = std.text.from_utf8_lossy(d[1..d.len()])
+        let bad = h.len() != 64
+        for c in d[1..d.len()] { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { bad = true } }
+        if bad { fail engine.Bad { msg: "The provided password hash must be exactly 64 characters and contain only lowercase hexadecimal characters" } }
+        if d[0] == '#' { u.nopass = false; if !u.hashes.contains(h) { u.hashes.push(move h) }; return }
+        let n = u.hashes.len()
+        u.hashes.retain { x => x != h }
+        if u.hashes.len() == n { fail engine.Bad { msg: "The password hash you are trying to remove from the user does not exist" } }
+        return
+    }
+    if d[0] == '(' {
+        if d[d.len() - 1] != ')' { fail engine.Bad { msg: "Unmatched parenthesis in acl selector starting at '$t'." } }
+        let r = Rules.new()
+        r.all_chans = open
+        for w in words(std.text.from_utf8_lossy(d[1..d.len() - 1])) { r.apply(srv, w)? }
+        u.rules.push(move r)
+        return
+    }
+    u.rules[0].apply(srv, t)?
+}
+
+/// Why a command is refused: the command itself, a key, or a channel.
+pub enum Denied { No, Command, Key { name: Vec<u8> }, Channel { name: Vec<u8> }, Pattern { word: str } }
+
+fn Rules.command(r: Rules, i: u64, a: engine.Args) -> bool {
+    if r.on[i] {
+        if r.nosubs.len() > 0 && a.n() > 1 { for x in r.nosubs { if x.0 == i && engine.ieq(a.get(1), x.1) { return false } } }
+        return true
+    }
+    if r.subs.len() > 0 && a.n() > 1 { for x in r.subs { if x.0 == i && engine.ieq(a.get(1), x.1) { return true } } }
+    false
+}
+
+fn Rules.key(r: Rules, k: [u8], write: bool, read: bool) -> bool {
+    if r.all_keys { return true }
+    let rd = !read
+    let wr = !write
+    let some = false
+    for x in r.keys {
+        if !engine.glob(x.pat, k, false) { continue }
+        some = true
+        if x.reach != .Write { rd = true }
+        if x.reach != .Read { wr = true }
+    }
+    some && rd && wr
+}
+
+fn Rules.chan(r: Rules, ch: [u8], pattern: bool) -> bool {
+    if r.all_chans { return true }
+    for x in r.chans { if if pattern { x.view_of().eq(ch) } else { engine.glob(x, ch, false) } { return true } }
+    false
+}
+
+/// Checks one command. The answer names what stands in the way.
+pub fn User.may(u: User, row: u64, a: engine.Args) -> Denied {
+    let sp = engine.spec(row)
+    let worst: Denied = .Command
+    for r in u.rules {
+        if !r.command(row, a) { continue }
+        let why: Denied = .No
+        let at: Vec<u64> = []
+        let _ = try engine.keys_of(sp, a, mut at)
+        for i in at {
+            let (rd, wr) = key_use(sp, i, a)
+            if !r.key(a.get(i), wr, rd) { why = .Key { name: engine.own(a.get(i)) }; break }
+        }
+        if why is .No && (sp.flags & engine.PUB) != 0 {
+            let to = match sp.id { .Publish | .Spublish => 2, .Subscribe | .Psubscribe | .Ssubscribe => a.n(), _ => 1 }
+            for i in 1..to { if !r.chan(a.get(i), sp.id == .Psubscribe) { why = .Channel { name: engine.own(a.get(i)) }; break } }
+        }
+        // `SORT ... BY x* GET y*` reads whatever keys the list leads to.
+        if why is .No && (sp.id == .Sort || sp.id == .SortRo) && !r.key(b"*", false, true) {
+            for i in 2..a.n() - 1 {
+                if a.is(i, b"by") && std.bytes.count_byte(a.get(i + 1), '*') > 0 { why = .Pattern { word: "BY" }; break }
+                if a.is(i, b"get") && !a.get(i + 1).eq(b"#") { why = .Pattern { word: "GET" }; break }
+            }
+        }
+        if why is .No { return why }
+        worst = why
+    }
+    worst
+}
+
+/// Whether a command reads or writes the key at argument `i`: (reads, writes).
+/// Adds a key pattern, or widens what the same pattern already allows.
+fn Rules.reach(mut r: Rules, pat: [u8], how: Reach) {
+    for i in 0..r.keys.len() { if r.keys[i].pat.view_of().eq(pat) { if r.keys[i].reach != how { r.keys[i].reach = .Both }; return } }
+    r.keys.push(KeyRule { pat: engine.own(pat), reach: how })
+}
+
+/// How a command uses the key at argument `i`, in the words of `COMMAND GETKEYSANDFLAGS`.
+fn key_words(sp: engine.Spec, i: u64, a: engine.Args) -> str {
+    if (sp.flags & engine.W) == 0 {
+        return match sp.id {
+            .Pfcount => "RW access"
+            _ => if only_asks(sp.id) { "RO" } else { "RO access" }
+        }
+    }
+    let (rd, wr) = key_use(sp, i, a)
+    match sp.id {
+        .Smove | .Lmove | .Blmove | .Rpoplpush | .Brpoplpush => if i == sp.first.to_u64() { "RW access delete" } else { "RW insert" }
+        .Rename => if i == 1 { "RW access delete" } else { "OW update" }
+        .Renamenx => if i == 1 { "RW access delete" } else { "OW insert" }
+        .Del | .Unlink => "RM delete"
+        .Setnx | .Msetnx => "OW insert"
+        .Mset | .Setex | .Psetex | .Restore => "OW update"
+        .Set => if rd { "RW access update" } else { "OW update" }
+        .Pfmerge => if i == 1 { "RW access insert" } else { "RO access" }
+        .Lpop | .Rpop | .Blpop | .Brpop | .Lmpop | .Blmpop | .Spop | .Zpopmin | .Zpopmax | .Bzpopmin | .Bzpopmax | .Zmpop | .Bzmpop | .Getdel => "RW access delete"
+        .Ltrim | .Lrem | .Srem | .Zrem | .Zremrangebyrank | .Zremrangebyscore | .Zremrangebylex | .Hdel | .Xdel | .Xtrim | .Xack => "RW delete"
+        .Lpush | .Rpush | .Lpushx | .Rpushx | .Linsert | .Sadd | .Pfadd | .Append | .Hsetnx => "RW insert"
+        .Incr | .Decr | .Incrby | .Decrby | .Incrbyfloat | .Hincrby | .Hincrbyfloat | .Zincrby | .Setbit | .Move | .Getset | .Getex | .Bitfield => "RW access update"
+        _ => if rd && !wr { "RO access" } else if i == 1 && sp.first == 1 && sp.last == 1 { "RW update" } else if wr { "OW update" } else { "RW update" }
+    }
+}
+
+/// Commands that say whether, or how much, there is something: whoever may read or write a key may
+/// ask them, since replies to writes tell as much.
+fn only_asks(id: engine.Cmd) -> bool {
+    match id {
+        .Exists | .Hexists | .Sismember | .Type | .Touch | .Strlen | .Hstrlen | .Llen | .Hlen | .Scard | .Zcard | .Xlen | .Object | .Memory | .Watch | .Vcard | .Vdim | .Vismember => true
+        _ => false
+    }
+}
+
+fn key_use(sp: engine.Spec, i: u64, a: engine.Args) -> (bool, bool) {
+    if sp.id == .Eval || sp.id == .Evalsha || sp.id == .Fcall { return (true, true) }
+    if (sp.flags & engine.W) == 0 { return (!only_asks(sp.id), false) }
+    match sp.id {
+        .Copy => (i == 1, i == 2)
+        .Sinterstore | .Sunionstore | .Sdiffstore | .Zrangestore | .Geosearchstore => (i > 1, i == 1)
+        .Zunionstore | .Zinterstore | .Zdiffstore => (i > 1, i == 1)
+        .Bitop => (i > 2, i == 2)
+        .Pfmerge => (true, i == 1)
+        .Bitfield => {
+            // GET alone only reads.
+            let wr = false
+            for j in 2..a.n() { if a.is(j, b"set") || a.is(j, b"incrby") { wr = true } }
+            (true, wr)
+        }
+        .Sort | .Georadius | .Georadiusbymember => (i == 1, i > 1)
+        .Set => {
+            let get = false
+            for j in 3..a.n() { if a.is(j, b"get") || a.is(j, b"ifeq") { get = true } }
+            (get, true)
+        }
+        .Mset | .Msetnx | .Setex | .Psetex | .Setnx | .Del | .Unlink | .Restore | .Lpush | .Rpush | .Sadd | .Zadd | .Hset | .Xadd | .Geoadd | .Expire | .Pexpire
+            | .Expireat | .Pexpireat | .Persist | .Append | .Setrange | .Hdel | .Srem | .Zrem | .Hmset | .Hsetnx | .Pfadd | .Xdel | .Xtrim | .Ltrim | .Lrem | .Lset => (false, true)
+        _ => (true, true)
+    }
+}
+
+pub fn User.line(u: User) -> str {
+    let t = "user ${u.name} ${if u.on { "on" } else { "off" }}"
+    if u.nopass { t = "$t nopass" }
+    t = "$t sanitize-payload"
+    for h in u.hashes { t = "$t #$h" }
+    for i in 0..u.rules.len() {
+        let r = u.rules[i].text()
+        t = if i == 0 { "$t $r" } else { "$t ($r)" }
+    }
+    t
+}
+
+pub fn Rules.keys_text(r: Rules) -> str {
+    if r.all_keys { return "~*" }
+    let v: Vec<str> = []
+    for k in r.keys {
+        let p = std.text.from_utf8_lossy(k.pat)
+        v.push(match k.reach { .Both => "~$p", .Read => "%R~$p", .Write => "%W~$p" })
+    }
+    std.text.join(v, " ")
+}
+
+pub fn Rules.chans_text(r: Rules) -> str {
+    if r.all_chans { return "&*" }
+    let v: Vec<str> = []
+    for k in r.chans { let p = std.text.from_utf8_lossy(k); v.push("&$p") }
+    std.text.join(v, " ")
+}
+
+fn Rules.text(r: Rules) -> str {
+    let v: Vec<str> = []
+    let k = r.keys_text()
+    if k.len() > 0 { v.push(move k) }
+    let c = r.chans_text()
+    if !r.all_chans { v.push("resetchannels") }
+    if c.len() > 0 { v.push(move c) }
+    v.push(std.text.join(r.said, " "))
+    std.text.join(v, " ")
+}

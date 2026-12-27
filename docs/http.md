@@ -1,0 +1,66 @@
+# HTTP, live events, metrics and agents
+
+It is all on the one port. The first bytes of a connection tell what it speaks.
+
+## Commands
+
+```sh
+curl localhost:6379/set/hello/world?EX=60        # {"result":"OK"}
+curl localhost:6379/get/hello                    # {"result":"world"}
+curl localhost:6379 -d '["ZADD","scores","10","ann"]'
+curl localhost:6379/pipeline -d '[["INCR","n"],["GET","hello"]]'       # [{"result":1},{"result":"world"}]
+curl localhost:6379/multi-exec -d '[["INCR","n"],["INCR","n"]]'        # the same, as one transaction
+```
+
+These are the shapes of Upstash's REST API, so its SDKs work: point `UPSTASH_REDIS_REST_URL` here and use the password as the token. An error comes back as `{"error": "..."}` with a fitting status: 400, 401, 403 or 500.
+
+- **Who are you?** `Authorization: Bearer PASSWORD`, `Authorization: Bearer USER:PASSWORD`, or basic authentication.
+- **Which database?** `X-DB: 3`.
+- **Bytes that are no text?** `Upstash-Encoding: base64` encodes every string in the answer.
+- **Waiting** works: `curl localhost:6379/blpop/jobs/30` answers when there is something.
+
+## Live events
+
+```js
+const live = new EventSource("http://localhost:6379/subscribe/news");
+live.onmessage = (e) => console.log(e.data);     // message,news,hello
+```
+
+`/psubscribe/PATTERN` works too. With `notify-keyspace-events` set, `/psubscribe/__keyspace@0__:*` streams what happens to keys.
+
+## Numbers
+
+`/metrics` has everything `INFO` has, for Prometheus. `/health` says whether the server is up, without a password.
+
+## The dashboard
+
+Open `http://localhost:6379` in a browser: keys of every type, a timeline for each, a console, and what the server is up to. It is part of the binary and fetches nothing from anywhere else.
+
+![The dashboard](images/keys-light.png)
+
+## For AI agents
+
+`/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over streamable HTTP:
+
+```sh
+claude mcp add --transport http bloodkv http://localhost:6379/mcp
+```
+
+| Tool | |
+|---|---|
+| `get`, `set`, `delete`, `find_keys` | Memory that outlives a conversation |
+| `key_history`, `undo` | What a key used to be, and a way back when the agent gets it wrong |
+| `run_command` | Everything else, vector search and JSON documents included |
+
+Add `--header "Authorization: Bearer PASSWORD"` when there is a password. To keep an agent to its own keys, give it a user: `ACL SETUSER agent on >secret ~agent:* +@all -@admin`, and `Bearer agent:secret`.
+
+## Web pages from elsewhere
+
+A page on another site must not be able to talk to the database on your machine just because you have a browser open. So BloodKV turns down requests that come from other sites and, as long as there is no password, those that use a host name that is not a local one, which is how DNS rebinding works. To let pages in, name them:
+
+```
+http-origins https://app.example.com
+http-hosts   kv.internal
+```
+
+`http no` turns all of this off and leaves the Redis protocol.

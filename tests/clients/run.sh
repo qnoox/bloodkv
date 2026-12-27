@@ -1,0 +1,46 @@
+#!/bin/bash
+# Runs real client libraries against BloodKV, each through the same kind of checklist.
+#
+#   tests/clients/run.sh path/to/bloodkv [node|bun|python|go|ruby|php|java|rust|c|shell ...]
+#
+# Languages that are not installed are left out. Everything downloaded goes to build/clients.
+set -u
+export PIP_DISABLE_PIP_VERSION_CHECK=1
+here=$(cd "$(dirname "$0")" && pwd)
+bin=$(realpath "$1"); shift
+work=${WORK:-$here/../../build/clients}; mkdir -p "$work"; work=$(realpath "$work")
+langs=("$@"); [ ${#langs[@]} -gt 0 ] || langs=(node bun python go ruby php java rust c shell)
+
+need() { command -v "$1" > /dev/null || { echo "$1 is not installed"; return 3; }; }
+each() { for f in "$@"; do timeout 120 $run "$f" || return 1; done; }
+in_node() { need node && { [ -d node_modules ] || npm install --silent --no-audit --no-fund; } && run=node each ioredis.mjs redis.mjs upstash.mjs mcp.mjs bullmq.mjs; }
+in_bun() { need bun && { [ -d node_modules ] || bun install --silent; } && run="bun run" each ioredis.mjs redis.mjs upstash.mjs && timeout 60 bun run native.mjs; }
+in_python() { need python3 && { [ -d venv ] || { python3 -m venv venv && venv/bin/pip install -q -r requirements.txt; }; } && run=venv/bin/python each redis_py.py queues.py; }
+in_go() { need go && { [ -f go.sum ] || go mod tidy > setup.txt 2>&1 || { tail setup.txt; return 1; }; } && go build -o check . && timeout 120 ./check; }
+in_ruby() { need bundle && export BUNDLE_PATH=$PWD/gems && { [ -f Gemfile.lock ] || bundle install --quiet; } && timeout 120 bundle exec ruby check.rb; }
+in_php() { need composer && { [ -d vendor ] || composer install -q --no-interaction; } && timeout 120 php check.php; }
+in_java() { need mvn && timeout 300 mvn -q compile exec:java; }
+in_rust() { need cargo && cargo build -q --release && timeout 120 target/release/check; }
+in_c() {
+  need gcc && { [ -d hiredis ] || git -c advice.detachedHead=false clone -q --depth 1 --branch v1.3.0 https://github.com/redis/hiredis; } \
+    && gcc -O1 -Ihiredis -o check check.c hiredis/{alloc,net,hiredis,sds,async,read,sockcompat}.c && timeout 60 ./check
+}
+in_shell() { need curl && timeout 60 bash check.sh; }
+
+one() {
+  local d="$work/$1" src="$here/$1" data; [ "$1" = bun ] && src="$here/node"
+  mkdir -p "$d"; cp -r "$src/." "$d/"; [ "$1" = bun ] && cp -r "$here/bun/." "$d/"
+  data=$(mktemp -d "$work/data-XXXXXX")
+  export PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  "$bin" --port "$PORT" --dir "$data" > "$d/server.txt" 2>&1 & local server=$!
+  for _ in $(seq 100); do "$bin" cli -p "$PORT" ping > /dev/null 2>&1 && break; sleep 0.05; done
+  local from=$SECONDS out code
+  out=$(cd "$d" && "in_$1" 2>&1); code=$?
+  kill -0 $server 2> /dev/null || { out+=$'\nthe server is gone: '"$(tail -5 "$d/server.txt")"; code=1; }
+  kill $server 2> /dev/null; wait $server 2> /dev/null
+  case $code in 0) local how=ok;; 3) how=skipped;; *) how=FAILED;; esac
+  printf '%-7s %-7s %3ss  %s\n' "$how" "$1" $((SECONDS - from)) "$(if [ $how = FAILED ]; then echo "$out" | tail -40; else echo "$out" | grep 'checks$\|installed$\|built-in' | paste -sd'|' | sed 's/|/, /g'; fi)"
+  [ $how != FAILED ]
+}
+export -f one need each; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
+printf '%s\n' "${langs[@]}" | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' || { echo "some clients failed"; exit 1; }

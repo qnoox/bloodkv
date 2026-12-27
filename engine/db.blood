@@ -1,0 +1,896 @@
+/// The whole keyspace: shards behind locks, and the way in for commands.
+namespace engine
+
+/// A shard, and a count that goes up whenever somebody who might change it has the lock.
+struct Locked { lock: std.sync.Mutex<Vec<Shard>>, edits: std.sync.Atomic<u64> }
+
+pub struct Db {
+    cells: Vec<std.sync.CachePadded<Locked>>
+    mask: u64
+    sk: std.crypto.SipKey
+    turn: std.sync.Atomic<u64> // which shard gives up a key next
+    names: Vec<u16> // open-addressed: hash of a command name to its row + 1, or to an entry in `renamed`
+    renamed: Vec<Renamed>
+    solo: std.sync.Mutex<u8> // held by a script from beginning to end, and by whoever needs one instant of all shards
+    gate: std.sync.CachePadded<std.sync.Mutex<u8>> // held along with many shards at once, so that those who want that wait here
+}
+
+/// Builds an empty database. `shards` is rounded up to a power of two, at most 256.
+@derive(Copy) struct Renamed { name: Name, row: u64, gone: bool }
+const RENAMED: u16 = 0x8000
+
+pub fn Db.new(shards: u64, dbs: u64, sk: std.crypto.SipKey, seed: u64) -> Db {
+    let n: u64 = 1
+    while n < shards && n < 256 { n *= 2 }
+    let names: Vec<u16> = Vec.filled(1024, 0)
+    for i in 0..COMMANDS {
+        let p = name_hash(spec(i).name) & 1023
+        while names[p] != 0 { p = (p + 1) & 1023 }
+        names[p] = (i + 1).to_u16()
+    }
+    let cells: Vec<std.sync.CachePadded<Locked>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let v: Vec<Shard> = [Shard.new(i, sk, dbs, seed)]
+        cells.push_linear(std.sync.CachePadded.new(Locked { lock: std.sync.Mutex.new(move v), edits: std.sync.Atomic.new(0) }))
+    }
+    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names, renamed: [], solo: std.sync.Mutex.new(0), gate: std.sync.CachePadded.new(std.sync.Mutex.new(0)) }
+}
+
+pub fn Db.close(move db: Db) {
+    let Db { cells, solo, gate, .. } = move db
+    let _ = std.sync.Mutex.into_inner(move solo)
+    let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move gate))
+    cells.drain_with { move c => let Locked { lock, .. } = std.sync.CachePadded.into_inner(move c); let _ = std.sync.Mutex.into_inner(move lock) }
+}
+
+@inline
+@overflow(wrap)
+fn name_hash(n: Name) -> u64 {
+    let h = (n.a ^ (n.b * 0x9e37_79b9_7f4a_7c15) ^ (n.c * 0xc2b2_ae3d_27d4_eb4f)) * 0xd6e8_feb8_6659_fd93
+    h ^ (h >> 32)
+}
+
+/// Finds a command by name, in any case.
+@inline
+pub fn Db.lookup(db: Db, name: [u8]) -> Option<u64> {
+    let n = pack_name(name)
+    let p = name_hash(n) & 1023
+    loop {
+        let x = db.names[p]
+        if x == 0 { return .None }
+        if x < RENAMED { if spec(x.to_u64() - 1).name == n { return .Some(x.to_u64() - 1) } }
+        else if db.renamed[(x - RENAMED).to_u64()].name == n { let r = db.renamed[(x - RENAMED).to_u64()]; return if r.gone { .None } else { .Some(r.row) } }
+        p = (p + 1) & 1023
+    }
+}
+
+/// Finds a command by the name it has everywhere, whatever this server calls it.
+pub fn Db.known(db: Db, name: [u8]) -> Option<u64> {
+    if db.renamed.len() == 0 { return db.lookup(name) }
+    let n = pack_name(name)
+    for i in 0..COMMANDS { if spec(i).name == n { return .Some(i) } }
+    .None
+}
+
+/// Gives a command another name, or none at all. False if there is no such command, or the name is taken or too long.
+pub fn Db.rename(mut db: Db, old: [u8], name: [u8]) -> bool {
+    if name.len() > 24 { return false }
+    let .Some(row) = db.lookup(old) else { return false }
+    if name.len() > 0 && db.lookup(name).is_some() { return false }
+    let n = pack_name(old)
+    let p = name_hash(n) & 1023
+    if spec(row).name == n {
+        while db.names[p] >= RENAMED || spec(db.names[p].to_u64() - 1).name != n { p = (p + 1) & 1023 }
+        db.names[p] = RENAMED + db.renamed.len().to_u16()
+        db.renamed.push(Renamed { name: n, row, gone: true })
+    } else { for i in 0..db.renamed.len() { if db.renamed[i].name == n { db.renamed[i].gone = true } } }
+    if name.len() == 0 { return true }
+    p = name_hash(pack_name(name)) & 1023
+    while db.names[p] != 0 { p = (p + 1) & 1023 }
+    db.names[p] = RENAMED + db.renamed.len().to_u16()
+    db.renamed.push(Renamed { name: pack_name(name), row, gone: false })
+    true
+}
+
+@inline
+/// What is wrong with a subcommand, or an empty string: it does not exist, or takes other arguments.
+pub fn sub_fault(sp: Spec, a: Args, mut row: u64) -> str {
+    let all = subs_of(sp.id)
+    if all.len() == 0 || a.n() < 2 { return "" }
+    let d: [u8] = all
+    let name = a.get(1)
+    let i: u64 = 0
+    let at = COMMANDS + sub_base(sp.id)
+    while i < d.len() {
+        let from = i
+        while d[i] != ':' { i += 1 }
+        let to = i
+        while i < d.len() && d[i] != ' ' { i += 1 }
+        if ieq(name, d[from..to]) {
+            let n = parse_int(d[to + 1..i]) ?? 0
+            let have = a.n().to_i64()
+            if (n >= 0 && have == n) || (n < 0 && have >= 0 - n) { row = at; return "" }
+            row = at
+            return "ERR wrong number of arguments for '${lower(a.get(0))}|${lower(name)}' command"
+        }
+        i += 1
+        at += 1
+    }
+    let shown = std.text.from_utf8_lossy(name[0..std.num.min(name.len(), 128)])
+    let main = sp.name.text()
+    for c in mut main { if c >= 'a' && c <= 'z' { c = c - 32 } }
+    "ERR unknown subcommand '$shown'. Try ${std.text.from_utf8_lossy(main)} HELP."
+}
+
+pub fn arity_ok(sp: Spec, n: u64) -> bool { if sp.arity >= 0 { n.to_i64() == sp.arity } else { n.to_i64() >= 0 - sp.arity } }
+
+pub fn Db.next_victim(db: Db) -> u64 { std.sync.Atomic.fetch_add(db.turn, 1, .Relaxed) & db.mask }
+
+pub fn Db.shards(db: Db) -> u64 { db.mask + 1 }
+
+/// Frees what was thrown away. Answers how many values that were.
+pub fn Db.take_out(db: Db) -> u64 {
+    let n: u64 = 0
+    for i in 0..db.shards() {
+        let bag: Option<Trash> = .None
+        db.on(i) { mut s => if s.trash.n > 0 { bag = .Some(std.mem.replace(mut s.trash, Trash.new())) } }
+        if bag is .Some(b) { n += b.n }
+    }
+    n
+}
+
+/// Keys in all databases.
+pub fn Db.keys(db: Db) -> u64 { let n: u64 = 0; for i in 0..db.shards() { db.on(i) { mut s => for d in s.ks { n += d.len() } } }; n }
+
+pub fn Db.databases(db: Db) -> u64 { let n: u64 = 0; db.on(0) { mut s => n = s.ks.len() }; n }
+
+/// Runs `f` on one shard, by number.
+pub fn Db.on(db: Db, i: u64, f: (mut Shard) -> ()) {
+    let cells = db.cells.view_linear()
+    std.sync.Mutex.with(cells[i].value.lock) { mut v => db.edited(i); f(mut v[0]) }
+}
+
+/// The argument places that hold keys. Fails when the arguments make no sense.
+pub fn keys_of(sp: Spec, a: Args, mut out: Vec<u64>) fails { Bad } {
+    out.clear()
+    let n = a.n()
+    if sp.first > 0 {
+        let last = if sp.last < 0 { n.to_i64() + sp.last } else { sp.last }
+        let i = sp.first
+        while i <= last && i.to_u64() < n { out.push(i.to_u64()); i += sp.step }
+    }
+    match sp.id {
+        .Eval | .Evalsha | .EvalRo | .EvalshaRo | .Fcall | .FcallRo => {
+            let k = parse_int(a.get(2)) ?? fail Bad { msg: NOT_INT }
+            if k < 0 { fail Bad { msg: "ERR Number of keys can't be negative" } }
+            if k.to_u64() > n - 3 { fail Bad { msg: "ERR Number of keys can't be greater than number of args" } }
+            for i in 0..k.to_u64() { out.push(3 + i) }
+        }
+        .Lmpop | .Zmpop | .Sintercard | .Zunion | .Zinter | .Zdiff | .Zintercard => counted(a, 1, mut out)
+        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore => counted(a, 2, mut out)
+        .Xread | .Xreadgroup => {
+            for i in 1..n {
+                if a.is(i, b"streams") {
+                    let k = (n - i - 1) / 2
+                    for j in 0..k { out.push(i + 1 + j) }
+                    break
+                }
+            }
+        }
+        .Georadius | .Georadiusbymember => {
+            for i in 5..n { if (a.is(i, b"store") || a.is(i, b"storedist")) && i + 1 < n { out.push(i + 1) } }
+        }
+        .Sort => {
+            // The last STORE wins.
+            let i: u64 = 2
+            let to: u64 = 0
+            while i < n {
+                if a.is(i, b"limit") { i += 2 } else if a.is(i, b"get") || a.is(i, b"by") { i += 1 } else if a.is(i, b"store") && i + 1 < n { to = i + 1; i += 1 }
+                i += 1
+            }
+            if to > 0 { out.push(to) }
+        }
+        .Memory => { if !a.is(1, b"usage") { out.clear() } }
+        .Asof => {}
+        _ => {}
+    }
+}
+
+fn counted(a: Args, at: u64, mut out: Vec<u64>) {
+    if at >= a.n() { return }
+    let k = parse_int(a.get(at)) ?? 0
+    if k <= 0 || k.to_u64() > a.n() - at - 1 { return }
+    for i in 0..k.to_u64() { out.push(at + 1 + i) }
+}
+
+/// Runs one command. `sp.scope` must not be `Server`. Replies, errors included, go to `o`; when the
+/// command wants to wait, `c.block` is set and nothing is written.
+@inline
+pub fn Db.run(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if sp.scope == .One {
+        let at = sp.first.to_u64()
+        if at >= a.n() { o.err(SYNTAX); return }
+        c.h = db.sk.hash13(a.get(at))
+        let cells = db.cells.view_linear()
+        let i = (c.h >> 48) & db.mask
+        std.sync.Mutex.with(cells[i].value.lock) { mut v =>
+            if (sp.flags & R) == 0 { db.edited(i) }
+            v[0].run(mut c, sp, a, mut o)
+        }
+        return
+    }
+    db.run_wide(mut c, sp, a, mut o)
+}
+
+/// Says, under the lock, that the shard may be about to change.
+@inline
+fn Db.edited(db: Db, i: u64) {
+    let cells = db.cells.view_linear()
+    std.sync.Atomic.store(cells[i].value.edits, std.sync.Atomic.load(cells[i].value.edits, .Relaxed) + 1, .Relaxed)
+}
+
+@inline
+fn Db.edits(db: Db, i: u64, order: std.sync.Ordering) -> u64 {
+    let cells = db.cells.view_linear()
+    std.sync.Atomic.load(cells[i].value.edits, order)
+}
+
+/// Reads several keys while holding one shard at a time, so that readers do not get in each other's
+/// way. What was read is right if none of the shards has changed since: then there was a moment, after
+/// the last key was read, at which all of it was true. Answers false after bad luck; hold them all then.
+fn Db.glance(db: Db, mut c: Call, id: Cmd, a: Args, mut o: Out) -> bool {
+    let cells = db.cells.view_linear()
+    let mark = o.b.len()
+    let seen = std.mem.take(mut c.seen)
+    let ok = false
+    for _ in 0..3 {
+        o.b.truncate(mark)
+        seen.clear()
+        let g = Glance { n: 0, soonest: std.i64.MAX }
+        if id == .Mget { o.arr(a.n() - 1) }
+        for i in 1..a.n() {
+            let k = hashed(db.sk, a.get(i))
+            let j = (k.h >> 48) & db.mask
+            seen.push(j)
+            std.sync.Mutex.with(cells[j].value.lock) { mut v =>
+                seen.push(db.edits(j, .Relaxed))
+                v[0].glance(mut c, id, k, mut g, mut o)
+            }
+        }
+        if id != .Mget { o.len(g.n) }
+        ok = g.soonest > c.now // or a key ran out between the first and the last
+        let i: u64 = 0
+        while ok && i < seen.len() { ok = db.edits(seen[i], .Acquire) == seen[i + 1]; i += 2 }
+        if ok { break }
+    }
+    if !ok { o.b.truncate(mark) }
+    c.seen = move seen
+    ok
+}
+
+struct Glance { n: u64, soonest: i64 }
+
+fn Shard.glance(mut s: Shard, mut c: Call, id: Cmd, k: K, mut g: Glance, mut o: Out) {
+    if c.now > s.now { s.now = c.now } else if c.now < s.now { c.now = s.now; c.us = s.now * 1000 }
+    let mem = s.mem
+    let hit: Option<u64> = .None
+    if id == .Mget {
+        hit = s.look(mut c, k, .Str) catch { _ => .None }
+        if hit is .Some(e) { o.bulk(s.ks[c.db].ents[e].val()) } else { o.nil() }
+    } else {
+        hit = s.find(mut c, k)
+        if hit is .Some(e) { g.n += 1; s.hits += 1; if id == .Touch { s.used(c.db, e) } } else { s.misses += 1 }
+    }
+    if hit is .Some(e) { let t = s.ks[c.db].ents[e].exp; if t != 0 && t < g.soonest { g.soonest = t } }
+    c.grew += s.mem.to_i64() - mem.to_i64()
+    if s.hooks { s.hand_over(mut c) }
+}
+
+fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if (sp.id == .Mget || sp.id == .Exists || sp.id == .Touch) && a.n() <= 65 && !c.track {
+        c.dirty = 0
+        c.fx_on = false
+        if db.glance(mut c, sp.id, a, mut o) { return }
+    }
+    let ids: Vec<u64> = []
+    if sp.scope != .All {
+        let at: Vec<u64> = []
+        try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
+        for i in at { note_shard(mut ids, (db.sk.hash13(a.get(i)) >> 48) & db.mask) }
+        if ids.len() == 0 { ids.push(0) }
+    } else { for i in 0..db.shards() { ids.push(i) } }
+    ids.sort()
+    db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
+        w.begin(mut c)
+        w.run(mut c, sp, a, mut o)
+    }
+}
+
+/// For a script. The caller has seen to it that no other thread runs commands; the log and snapshots
+/// are kept away here. So shards need locking only while a command touches them, and most scripts
+/// touch one or two.
+pub fn Db.loosely(db: Db, f: (mut World) -> ()) {
+    std.sync.Mutex.with(db.solo) { mut _x =>
+        let w = World.none(db)
+        w.at = Vec.filled(db.shards(), 0)
+        w.loose = true
+        f(mut w)
+    }
+}
+
+/// Runs a command in a world, locking what it needs first if the world is a loose one.
+@inline
+pub fn Db.run_in(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if w.loose { db.run_loose(mut w, mut c, sp, a, mut o) } else { w.run(mut c, sp, a, mut o) }
+}
+
+fn Db.run_loose(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    let ids: Vec<u64> = []
+    if sp.scope == .One { let at = sp.first.to_u64(); if at < a.n() { ids.push(db.shard_of(a.get(at))) } }
+    else if sp.scope == .All { for i in 0..db.shards() { ids.push(i) } }
+    else {
+        let at: Vec<u64> = []
+        try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
+        for i in at { note_shard(mut ids, db.shard_of(a.get(i))) }
+        ids.sort()
+    }
+    if ids.len() == 0 { ids.push(0) }
+    db.lend(ids, mut w) { mut w =>
+        w.begin(mut c)
+        w.run(mut c, sp, a, mut o)
+    }
+}
+
+/// Locks shards for a loose world while `f` runs, in ascending order.
+pub fn Db.lend(db: Db, ids: [u64], mut w: World, f: (mut World) -> ()) {
+    for i in ids { if !w.touched.contains(i) { w.touched.push(i) } }
+    db.hold_rest(ids, 0, mut w, f)
+}
+
+/// Every shard, for a loose world.
+pub fn Db.lend_all(db: Db, mut w: World, f: (mut World) -> ()) {
+    let ids: Vec<u64> = []
+    for i in 0..db.shards() { ids.push(i) }
+    db.lend(ids, mut w, f)
+}
+
+/// Writes down what a script did.
+pub fn Db.batch_end(db: Db, mut w: World, mut c: Call) {
+    if w.parts == 0 { w.batch = false; return }
+    let ids = w.touched.clone()
+    ids.sort()
+    db.hold_rest(ids, 0, mut w) { mut w => w.batch_end(mut c) }
+}
+
+pub fn note_shard(mut ids: Vec<u64>, i: u64) { if !ids.contains(i) { ids.push(i) } }
+
+/// Locks the given shards, which must be in ascending order, and hands them out together.
+pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) { db.hold_as(ids, true, f) }
+
+const WAIT: u64 = 20_000
+const MANY: u64 = 4 // from here on, two who want this many shards are likely to want the same one
+
+fn Db.hold_as(db: Db, ids: [u64], edits: bool, f: (mut World) -> ()) {
+    let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards(), edits, batch: false, batched: std.bytes.Bytes.new(), parts: 0 }
+    if ids.len() < MANY { db.hold_rest(ids, 0, mut w, f); return }
+    // It is a matter of microseconds until the gate opens, so falling asleep would take longer.
+    for _ in 0..WAIT {
+        if std.sync.Mutex.is_locked(db.gate.value) { continue }
+        let got = std.sync.Mutex.try_with(db.gate.value) { mut _x => db.hold_rest(ids, 0, mut w, f); true }
+        if got is .Some(_) { return }
+    }
+    std.sync.Mutex.with(db.gate.value) { mut _x => db.hold_rest(ids, 0, mut w, f) }
+}
+
+pub fn Db.hold_all(db: Db, f: (mut World) -> ()) {
+    let ids: Vec<u64> = []
+    for i in 0..db.shards() { ids.push(i) }
+    db.hold(ids, f)
+}
+
+fn Db.hold_rest(db: Db, ids: [u64], at: u64, mut w: World, f: (mut World) -> ()) {
+    if at == ids.len() { f(mut w); return }
+    let cells = db.cells.view_linear()
+    let i = ids[at]
+    std.sync.Mutex.with(cells[i].value.lock) { mut v =>
+        if w.edits { db.edited(i) }
+        w.at[i] = at.to_u8()
+        w.held.push(std.mem.take(mut v))
+        db.hold_rest(ids, at + 1, mut w, f)
+        v = w.held.pop() ?? []
+    }
+}
+
+/// Where a SCAN is.
+struct Walk { i: u64, at: u64, fresh: bool, left: u64, n: u64, next: u64, done: bool }
+
+/// `SCAN cursor [MATCH p] [COUNT n] [TYPE t]`. The cursor names a shard and a place in it, so each
+/// call locks one shard at a time.
+pub fn Db.scan(db: Db, mut c: Call, a: Args, mut o: Out) {
+    try {
+        let cur = cursor(a.get(1))?
+        let q = scan_opts(a, 2)?
+        let w = walk_from(cur, q)
+        let mark = o.b.len()
+        while w.i < db.shards() && !w.done { db.on(w.i) { mut s => s.walk(mut c, a, q, db.mask, mut w, mut o) } }
+        w.finish(mark, mut o)
+    } catch { Bad { msg } => o.err(msg) }
+}
+
+/// The same, in a transaction or script that already holds every shard.
+pub fn World.scan(mut w: World, mut c: Call, a: Args, mut o: Out) {
+    try {
+        let cur = cursor(a.get(1))?
+        let q = scan_opts(a, 2)?
+        let k = walk_from(cur, q)
+        let mark = o.b.len()
+        while k.i <= w.mask && !k.done { let j = w.at[k.i].to_u64(); w.held[j][0].walk(mut c, a, q, w.mask, mut k, mut o) }
+        k.finish(mark, mut o)
+    } catch { Bad { msg } => o.err(msg) }
+}
+
+fn walk_from(cur: u64, q: ScanOpts) -> Walk {
+    let at = cur & 0xff_ffff_ffff
+    Walk { i: cur >> 40, at, fresh: at == 0, left: q.count, n: 0, next: 0, done: false }
+}
+
+fn Shard.walk(mut s: Shard, mut c: Call, a: Args, q: ScanOpts, mask: u64, mut w: Walk, mut o: Out) {
+    let from = if w.fresh { s.keys(c.db) } else { w.at }
+    let stop = s.scan_keys(mut c, a, q, from, mut w.left, mut w.n, mut o)
+    if stop > 0 { w.next = (w.i << 40) | stop; w.done = true; return }
+    w.i += 1
+    w.fresh = true
+    if w.left == 0 && w.i <= mask { w.next = w.i << 40; w.done = true }
+}
+
+/// Puts the cursor in front of the keys already written.
+fn Walk.finish(w: Walk, mark: u64, mut o: Out) {
+    o.wrap(mark, '*', w.n)
+    let mid = o.b.len()
+    o.arr(2)
+    put_cursor(mut o, w.next)
+    let end = o.b.len()
+    let d = o.b.slice_mut(mark, end)
+    std.slice.rotate(mut d, 0, mid - mark, end - mark)
+}
+
+/// Runs a command whose key lives in this shard, and logs it.
+@inline
+pub fn Shard.run(mut s: Shard, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if c.now > s.now { s.now = c.now } else if c.now < s.now { c.now = s.now; c.us = s.now * 1000 }
+    c.dirty = 0
+    c.fx_on = false
+    let mark = o.b.len()
+    let mem = s.mem
+    try { s.exec(mut c, sp.id, a, mut o)? } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    c.grew += s.mem.to_i64() - mem.to_i64()
+    c.changes += c.dirty
+    if c.dirty > 0 && s.logging {
+        s.clk += 1
+        let t = s.clk
+        s.record(mut c, t, a)
+    }
+    if c.block && c.enlist { s.enlist(c, a.get(sp.first.to_u64())) }
+    if c.track && (sp.flags & R) != 0 { s.note_copy(c, a.get(sp.first.to_u64())) }
+    if s.hooks { s.hand_over(mut c) }
+}
+
+/// Moves what the shard has to tell others into the call, to be sent once the lock is gone.
+pub fn Shard.hand_over(mut s: Shard, mut c: Call) {
+    if s.events.len() > 0 { for e in std.mem.take(mut s.events) { c.events.push(Event { db: e.db, name: e.name.clone(), key: e.key.clone() }) } }
+    if s.stale.len() > 0 { for e in std.mem.take(mut s.stale) { c.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by: e.by }) } }
+}
+
+/// Puts the client in line at a key.
+fn Shard.enlist(mut s: Shard, c: Call, k: [u8]) {
+    let name = scoped(c.db, k)
+    if s.wait.find(s.sk, name) is .Some(i) {
+        if !s.wait.ents[i].ids.contains(c.client) { s.wait.ents[i].ids.push(c.client) }
+    } else {
+        let _ = s.wait.add(s.sk, Waited { k: move name, ids: [c.client] })
+        s.hooks = true
+    }
+}
+
+/// Takes a client out of line at a key, given as database and name together.
+pub fn Shard.unlist(mut s: Shard, name: [u8], client: u64) {
+    let .Some(i) = s.wait.find(s.sk, name) else { return }
+    for j in 0..s.wait.ents[i].ids.len() {
+        if s.wait.ents[i].ids[j] == client { let _ = s.wait.ents[i].ids.try_remove(j); break }
+    }
+    if s.wait.ents[i].ids.len() == 0 { let _ = s.wait.remove(s.sk, i); s.rehook() }
+}
+
+/// Who waits at a key, first come first.
+pub fn Shard.waiting(s: Shard, name: [u8]) -> Vec<u64> {
+    let .Some(i) = s.wait.find(s.sk, name) else { return [] }
+    s.wait.ents[i].ids.clone()
+}
+
+/// Forgets who keeps copies of the last `n` keys noted, telling them so.
+pub fn Shard.forget_copies(mut s: Shard, mut c: Call, n: u64) {
+    for _ in 0..std.num.min(n, s.track.len()) {
+        if s.track.remove(s.sk, s.track.len() - 1) is .Some(e) { c.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by: 0 }) }
+    }
+    s.rehook()
+}
+
+fn Shard.note_copy(mut s: Shard, c: Call, k: [u8]) {
+    if s.track.find(s.sk, k) is .Some(i) {
+        if !s.track.ents[i].ids.contains(c.client) { s.track.ents[i].ids.push(c.client) }
+    } else {
+        let _ = s.track.add(s.sk, Tracked { k: own(k), ids: [c.client] })
+        s.hooks = true
+    }
+}
+
+/// Starts watching a key; answers its version.
+pub fn Shard.watch_key(mut s: Shard, mut c: Call, k: [u8]) -> u64 {
+    if c.now > s.now { s.now = c.now }
+    let _ = s.find(mut c, hashed(s.sk, k))
+    let name = scoped(c.db, k)
+    if s.watch.find(s.sk, name) is .Some(i) { s.watch.ents[i].refs += 1; return s.watch.ents[i].ver }
+    let _ = s.watch.add(s.sk, Watched { k: move name, refs: 1, ver: 1, stale: false })
+    s.hooks = true
+    1
+}
+
+pub fn Shard.unwatch(mut s: Shard, name: [u8]) {
+    let .Some(i) = s.watch.find(s.sk, name) else { return }
+    s.watch.ents[i].refs -= 1
+    if s.watch.ents[i].refs == 0 { let _ = s.watch.remove(s.sk, i); s.rehook() }
+}
+
+/// Whether a watched key is still as it was.
+pub fn Shard.same(mut s: Shard, mut c: Call, name: [u8], ver: u64) -> bool {
+    let was = c.db
+    c.db = name[0].to_u64()
+    let _ = s.find(mut c, hashed(s.sk, name[1..name.len()]))
+    c.db = was
+    let .Some(i) = s.watch.find(s.sk, name) else { return false }
+    s.watch.ents[i].ver == ver
+}
+
+pub fn Db.shard_of(db: Db, k: [u8]) -> u64 { (db.sk.hash13(k) >> 48) & db.mask }
+
+pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    c.dirty = 0
+    c.fx_on = false
+    let mark = o.b.len()
+    for v in w.held { c.grew -= v[0].mem.to_i64() }
+    try {
+        if sp.scope == .One {
+            let at = sp.first.to_u64()
+            if at >= a.n() { fail Bad { msg: SYNTAX } }
+            c.h = w.sk.hash13(a.get(at))
+            let j = w.pick(c.h)
+            w.held[j][0].exec(mut c, sp.id, a, mut o)?
+        } else { w.exec(mut c, sp.id, a, mut o)? }
+    } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+    for v in w.held { c.grew += v[0].mem.to_i64() }
+    c.changes += c.dirty
+    if c.dirty > 0 && w.held[0][0].logging { w.record(mut c, a) }
+    if (c.block && c.enlist) || (c.track && (sp.flags & R) != 0) {
+        let at: Vec<u64> = []
+        if (try { keys_of(sp, a, mut at)?; true } catch { Bad { .. } => false }) {
+            for i in at {
+                let j = w.pick(w.sk.hash13(a.get(i)))
+                if c.block { w.held[j][0].enlist(c, a.get(i)) } else { w.held[j][0].note_copy(c, a.get(i)) }
+            }
+        }
+    }
+    w.hand_over(mut c)
+}
+
+pub fn World.hand_over(mut w: World, mut c: Call) {
+    for v in mut w.held { if v[0].hooks { v[0].hand_over(mut c) } }
+}
+
+/// Logs a command that may have touched every held shard. All of them move to one tick of the log
+/// clock, past everything they did before, so replay puts it after all of that.
+fn World.record(mut w: World, mut c: Call, a: Args) {
+    if w.batch {
+        // One part of a transaction: database, then the arguments.
+        w.parts += 1
+        w.batched.push_byte(c.db.to_u8())
+        put_args(mut w.batched, mut c, a)
+        return
+    }
+    let t = w.next_clk()
+    w.held[0][0].record(mut c, t, a)
+}
+
+fn World.next_clk(mut w: World) -> u64 {
+    let t: u64 = 0
+    for v in w.held { t = std.num.max(t, v[0].clk) }
+    t += 1
+    for v in mut w.held { v[0].clk = t }
+    t
+}
+
+@inline
+fn put_args(mut b: std.bytes.Bytes, mut c: Call, a: Args) {
+    if c.fx_on {
+        b.push_bytes(c.fx)
+        c.fx.clear()
+    } else {
+        push_varint(mut b, a.n())
+        for i in 0..a.n() { put_bytes(mut b, a.get(i)) }
+    }
+}
+
+/// Appends a log record: length, log clock, time, database, then the arguments.
+fn Shard.record(mut s: Shard, mut c: Call, t: u64, a: Args) {
+    c.epoch = s.epoch
+    let at = s.log.len()
+    s.log.push_u32_le(0)
+    s.log.push_u64_le(t)
+    s.log.push_u64_le(c.us.to_u64())
+    s.log.push_byte(c.db.to_u8())
+    put_args(mut s.log, mut c, a)
+    let n = s.log.len() - at - 4
+    s.log.put_u32_le(at, n.to_u32())
+}
+
+@inline
+fn Shard.exec(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Get => cmd_get(mut s, mut c, a, mut o)?
+        .Set => cmd_set(mut s, mut c, a, mut o)?
+        .Incr => incr(mut s, mut c, key_at(c.h, a, 1), 1, mut o)?
+        .Lpush => cmd_push(mut s, mut c, a, mut o, true, false)?
+        .Rpush => cmd_push(mut s, mut c, a, mut o, false, false)?
+        .Lpop => cmd_pop(mut s, mut c, a, mut o, true)?
+        .Rpop => cmd_pop(mut s, mut c, a, mut o, false)?
+        .Hset => cmd_hset(mut s, mut c, a, mut o, false)?
+        .Hget => cmd_hget(mut s, mut c, a, mut o)?
+        .Sadd => cmd_sadd(mut s, mut c, a, mut o)?
+        .Zadd => cmd_zadd(mut s, mut c, a, mut o)?
+        _ => s.exec_more(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_more(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Setnx => cmd_setnx(mut s, mut c, a, mut o)?
+        .Setex => cmd_setex(mut s, mut c, a, mut o, b"ex", "setex")?
+        .Psetex => cmd_setex(mut s, mut c, a, mut o, b"px", "psetex")?
+        .Getset => cmd_getset(mut s, mut c, a, mut o)?
+        .Getdel => cmd_getdel(mut s, mut c, a, mut o)?
+        .Getex => cmd_getex(mut s, mut c, a, mut o)?
+        .Delifeq => cmd_delifeq(mut s, mut c, a, mut o)?
+        .Append => cmd_append(mut s, mut c, a, mut o)?
+        .Strlen => cmd_strlen(mut s, mut c, a, mut o)?
+        .Decr => incr(mut s, mut c, key_at(c.h, a, 1), -1, mut o)?
+        .Incrby => { let by = a.int(2)?; incr(mut s, mut c, key_at(c.h, a, 1), by, mut o)? }
+        .Decrby => cmd_decrby(mut s, mut c, a, mut o)?
+        .Incrbyfloat => cmd_incrbyfloat(mut s, mut c, a, mut o)?
+        .Getrange | .Substr => cmd_getrange(mut s, mut c, a, mut o)?
+        .Setrange => cmd_setrange(mut s, mut c, a, mut o)?
+        .Setbit => cmd_setbit(mut s, mut c, a, mut o)?
+        .Getbit => cmd_getbit(mut s, mut c, a, mut o)?
+        .Bitcount => cmd_bitcount(mut s, mut c, a, mut o)?
+        .Bitpos => cmd_bitpos(mut s, mut c, a, mut o)?
+        .Bitfield => cmd_bitfield(mut s, mut c, a, mut o, false)?
+        .BitfieldRo => cmd_bitfield(mut s, mut c, a, mut o, true)?
+        .Pfadd => cmd_pfadd(mut s, mut c, a, mut o)?
+        .Pfdebug => cmd_pfdebug(mut s, mut c, a, mut o)?
+        .Type => cmd_type(mut s, mut c, a, mut o)
+        .Expire => cmd_expire(mut s, mut c, a, mut o, true, false, "expire")?
+        .Pexpire => cmd_expire(mut s, mut c, a, mut o, false, false, "pexpire")?
+        .Expireat => cmd_expire(mut s, mut c, a, mut o, true, true, "expireat")?
+        .Pexpireat => cmd_expire(mut s, mut c, a, mut o, false, true, "pexpireat")?
+        .Ttl => cmd_ttl(mut s, mut c, a, mut o, true, false)
+        .Pttl => cmd_ttl(mut s, mut c, a, mut o, false, false)
+        .Expiretime => cmd_ttl(mut s, mut c, a, mut o, true, true)
+        .Pexpiretime => cmd_ttl(mut s, mut c, a, mut o, false, true)
+        .Persist => cmd_persist(mut s, mut c, a, mut o)
+        .Object => cmd_object(mut s, mut c, a, mut o)?
+        .Dump => cmd_dump(mut s, mut c, a, mut o)
+        .Restore => cmd_restore(mut s, mut c, a, mut o)?
+        .Lpushx => cmd_push(mut s, mut c, a, mut o, true, true)?
+        .Rpushx => cmd_push(mut s, mut c, a, mut o, false, true)?
+        .Llen => cmd_llen(mut s, mut c, a, mut o)?
+        .Lrange => cmd_lrange(mut s, mut c, a, mut o)?
+        .Lindex => cmd_lindex(mut s, mut c, a, mut o)?
+        .Lset => cmd_lset(mut s, mut c, a, mut o)?
+        .Linsert => cmd_linsert(mut s, mut c, a, mut o)?
+        .Lrem => cmd_lrem(mut s, mut c, a, mut o)?
+        .Ltrim => cmd_ltrim(mut s, mut c, a, mut o)?
+        .Lpos => cmd_lpos(mut s, mut c, a, mut o)?
+        .Hsetnx => cmd_hsetnx(mut s, mut c, a, mut o)?
+        .Hmset => cmd_hset(mut s, mut c, a, mut o, true)?
+        .Hmget => cmd_hmget(mut s, mut c, a, mut o)?
+        .Hgetall => cmd_hgetall(mut s, mut c, a, mut o, true, true)?
+        .Hkeys => cmd_hgetall(mut s, mut c, a, mut o, true, false)?
+        .Hvals => cmd_hgetall(mut s, mut c, a, mut o, false, true)?
+        .Hdel => cmd_hdel(mut s, mut c, a, mut o)?
+        .Hexists => cmd_hexists(mut s, mut c, a, mut o)?
+        .Hlen => cmd_hlen(mut s, mut c, a, mut o)?
+        .Hstrlen => cmd_hstrlen(mut s, mut c, a, mut o)?
+        .Hincrby => cmd_hincrby(mut s, mut c, a, mut o)?
+        .Hincrbyfloat => cmd_hincrbyfloat(mut s, mut c, a, mut o)?
+        .Hrandfield => cmd_hrandfield(mut s, mut c, a, mut o)?
+        .Hscan => cmd_hscan(mut s, mut c, a, mut o)?
+        .Hexpire => cmd_hexpire(mut s, mut c, a, mut o, true, false, "hexpire")?
+        .Hpexpire => cmd_hexpire(mut s, mut c, a, mut o, false, false, "hpexpire")?
+        .Hexpireat => cmd_hexpire(mut s, mut c, a, mut o, true, true, "hexpireat")?
+        .Hpexpireat => cmd_hexpire(mut s, mut c, a, mut o, false, true, "hpexpireat")?
+        .Httl => cmd_httl(mut s, mut c, a, mut o, true, false)?
+        .Hpttl => cmd_httl(mut s, mut c, a, mut o, false, false)?
+        .Hexpiretime => cmd_httl(mut s, mut c, a, mut o, true, true)?
+        .Hpexpiretime => cmd_httl(mut s, mut c, a, mut o, false, true)?
+        .Hpersist => cmd_hpersist(mut s, mut c, a, mut o)?
+        .Hgetdel => cmd_hgetdel(mut s, mut c, a, mut o)?
+        .Hgetex => cmd_hgetex(mut s, mut c, a, mut o)?
+        .Hsetex => cmd_hsetex(mut s, mut c, a, mut o)?
+        .Srem => cmd_srem(mut s, mut c, a, mut o)?
+        .Smembers => cmd_smembers(mut s, mut c, a, mut o)?
+        .Sismember => cmd_sismember(mut s, mut c, a, mut o)?
+        .Smismember => cmd_smismember(mut s, mut c, a, mut o)?
+        .Scard => cmd_scard(mut s, mut c, a, mut o)?
+        .Spop => cmd_spop(mut s, mut c, a, mut o)?
+        .Srandmember => cmd_srandmember(mut s, mut c, a, mut o)?
+        .Sscan => cmd_sscan(mut s, mut c, a, mut o)?
+        _ => s.exec_rest(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_rest(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Zincrby => cmd_zincrby(mut s, mut c, a, mut o)?
+        .Zrem => cmd_zrem(mut s, mut c, a, mut o)?
+        .Zscore => cmd_zscore(mut s, mut c, a, mut o)?
+        .Zmscore => cmd_zmscore(mut s, mut c, a, mut o)?
+        .Zcard => cmd_zcard(mut s, mut c, a, mut o)?
+        .Zcount => cmd_zcount(mut s, mut c, a, mut o, false)?
+        .Zlexcount => cmd_zcount(mut s, mut c, a, mut o, true)?
+        .Zrank => cmd_zrank(mut s, mut c, a, mut o, false)?
+        .Zrevrank => cmd_zrank(mut s, mut c, a, mut o, true)?
+        .Zrange => cmd_zrange(mut s, mut c, a, mut o, .Rank, false, true)?
+        .Zrevrange => cmd_zrange(mut s, mut c, a, mut o, .Rank, true, false)?
+        .Zrangebyscore => cmd_zrange(mut s, mut c, a, mut o, .Score, false, false)?
+        .Zrevrangebyscore => cmd_zrange(mut s, mut c, a, mut o, .Score, true, false)?
+        .Zrangebylex => cmd_zrange(mut s, mut c, a, mut o, .Lex, false, false)?
+        .Zrevrangebylex => cmd_zrange(mut s, mut c, a, mut o, .Lex, true, false)?
+        .Zremrangebyrank => cmd_zremrange(mut s, mut c, a, mut o, .Rank, "zremrangebyrank")?
+        .Zremrangebyscore => cmd_zremrange(mut s, mut c, a, mut o, .Score, "zremrangebyscore")?
+        .Zremrangebylex => cmd_zremrange(mut s, mut c, a, mut o, .Lex, "zremrangebylex")?
+        .Zpopmin => cmd_zpop(mut s, mut c, a, mut o, false)?
+        .Zpopmax => cmd_zpop(mut s, mut c, a, mut o, true)?
+        .Zrandmember => cmd_zrandmember(mut s, mut c, a, mut o)?
+        .Zscan => cmd_zscan(mut s, mut c, a, mut o)?
+        .JsonSet => cmd_json_set(mut s, mut c, a, mut o)?
+        .JsonGet => cmd_json_get(mut s, mut c, a, mut o)?
+        .JsonMerge => cmd_json_merge(mut s, mut c, a, mut o)?
+        .JsonDel | .JsonForget => cmd_json_del(mut s, mut c, a, mut o)?
+        .JsonType => cmd_json_type(mut s, mut c, a, mut o)?
+        .JsonNumincrby => cmd_json_num(mut s, mut c, a, mut o, false)?
+        .JsonNummultby => cmd_json_num(mut s, mut c, a, mut o, true)?
+        .JsonStrappend => cmd_json_strappend(mut s, mut c, a, mut o)?
+        .JsonStrlen => cmd_json_len(mut s, mut c, a, mut o, .Str, false)?
+        .JsonArrlen => cmd_json_len(mut s, mut c, a, mut o, .Arr, false)?
+        .JsonObjlen => cmd_json_len(mut s, mut c, a, mut o, .Obj, false)?
+        .JsonObjkeys => cmd_json_len(mut s, mut c, a, mut o, .Obj, true)?
+        .JsonArrappend => cmd_json_arradd(mut s, mut c, a, mut o, false)?
+        .JsonArrinsert => cmd_json_arradd(mut s, mut c, a, mut o, true)?
+        .JsonArrindex => cmd_json_arrindex(mut s, mut c, a, mut o)?
+        .JsonArrpop => cmd_json_arrpop(mut s, mut c, a, mut o)?
+        .JsonArrtrim => cmd_json_arrtrim(mut s, mut c, a, mut o)?
+        .JsonToggle => cmd_json_toggle(mut s, mut c, a, mut o)?
+        .JsonClear => cmd_json_clear(mut s, mut c, a, mut o)?
+        .Vadd => cmd_vadd(mut s, mut c, a, mut o)?
+        .Vsim => cmd_vsim(mut s, mut c, a, mut o)?
+        .Vrem => cmd_vrem(mut s, mut c, a, mut o)?
+        .Vcard => cmd_vcard(mut s, mut c, a, mut o)?
+        .Vdim => cmd_vdim(mut s, mut c, a, mut o)?
+        .Vemb => cmd_vemb(mut s, mut c, a, mut o)?
+        .Vlinks => cmd_vlinks(mut s, mut c, a, mut o)?
+        .Vinfo => cmd_vinfo(mut s, mut c, a, mut o)?
+        .Vismember => cmd_vismember(mut s, mut c, a, mut o)?
+        .Vrandmember => cmd_vrandmember(mut s, mut c, a, mut o)?
+        .Vsetattr => cmd_vsetattr(mut s, mut c, a, mut o)?
+        .Vgetattr => cmd_vgetattr(mut s, mut c, a, mut o)?
+        .Vrange => cmd_vrange(mut s, mut c, a, mut o)?
+        .Geoadd => cmd_geoadd(mut s, mut c, a, mut o)?
+        .Geopos => cmd_geopos(mut s, mut c, a, mut o)?
+        .Geodist => cmd_geodist(mut s, mut c, a, mut o)?
+        .Geohash => cmd_geohash(mut s, mut c, a, mut o)?
+        .Geosearch => cmd_geosearch(mut s, mut c, a, mut o)?
+        .Xadd => cmd_xadd(mut s, mut c, a, mut o)?
+        .Xlen => cmd_xlen(mut s, mut c, a, mut o)?
+        .Xrange => cmd_xrange(mut s, mut c, a, mut o, false)?
+        .Xrevrange => cmd_xrange(mut s, mut c, a, mut o, true)?
+        .Xgroup => cmd_xgroup(mut s, mut c, a, mut o)?
+        .Xack => cmd_xack(mut s, mut c, a, mut o)?
+        .Xpending => cmd_xpending(mut s, mut c, a, mut o)?
+        .Xclaim => cmd_xclaim(mut s, mut c, a, mut o)?
+        .Xautoclaim => cmd_xautoclaim(mut s, mut c, a, mut o)?
+        .Xinfo => cmd_xinfo(mut s, mut c, a, mut o)?
+        .Xdel => cmd_xdel(mut s, mut c, a, mut o)?
+        .Xtrim => cmd_xtrim(mut s, mut c, a, mut o)?
+        .Xsetid => cmd_xsetid(mut s, mut c, a, mut o)?
+        .Qpush => cmd_qpush(mut s, mut c, a, mut o)?
+        .Qpop => cmd_qpop(mut s, mut c, a, mut o)?
+        .Qack => cmd_qack(mut s, mut c, a, mut o)?
+        .Qnack => cmd_qnack(mut s, mut c, a, mut o)?
+        .Qextend => cmd_qextend(mut s, mut c, a, mut o)?
+        .Qretry => cmd_qretry(mut s, mut c, a, mut o)?
+        .Qinfo => cmd_qinfo(mut s, mut c, a, mut o)?
+        .Qlist => cmd_qlist(mut s, mut c, a, mut o)?
+        .Lock => cmd_lock(mut s, mut c, a, mut o)?
+        .Unlock => cmd_unlock(mut s, mut c, a, mut o)?
+        .Renew => cmd_renew(mut s, mut c, a, mut o)?
+        .Throttle => cmd_throttle(mut s, mut c, a, mut o)?
+        .ClThrottle => cmd_cl_throttle(mut s, mut c, a, mut o)?
+        .Fetch => cmd_fetch(mut s, mut c, a, mut o)?
+        .Fill => cmd_fill(mut s, mut c, a, mut o)?
+        _ => fail Bad { msg: "ERR command not available here" }
+    }
+}
+
+fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .Mget => cmd_mget(mut w, mut c, a, mut o)
+        .JsonMget => cmd_json_mget(mut w, mut c, a, mut o)?
+        .JsonMset => cmd_json_mset(mut w, mut c, a, mut o)?
+        .Mset => cmd_mset(mut w, mut c, a, mut o, false)?
+        .Msetnx => cmd_mset(mut w, mut c, a, mut o, true)?
+        .Lcs => cmd_lcs(mut w, mut c, a, mut o)?
+        .Bitop => cmd_bitop(mut w, mut c, a, mut o)?
+        .Pfcount => cmd_pfcount(mut w, mut c, a, mut o)?
+        .Pfmerge => cmd_pfmerge(mut w, mut c, a, mut o)?
+        .Pfselftest => { hll_self_test()?; o.ok() }
+        .Del | .Unlink => cmd_del(mut w, mut c, a, mut o)
+        .Exists => cmd_exists(mut w, mut c, a, mut o, false)
+        .Touch => cmd_exists(mut w, mut c, a, mut o, true)
+        .Rename => cmd_rename(mut w, mut c, a, mut o, false)?
+        .Renamenx => cmd_rename(mut w, mut c, a, mut o, true)?
+        .Copy => cmd_copy(mut w, mut c, a, mut o)?
+        .Move => cmd_move(mut w, mut c, a, mut o)?
+        .Keys => cmd_keys(mut w, mut c, a, mut o)
+        .Randomkey => cmd_randomkey(mut w, mut c, mut o)
+        .Dbsize => { let n: u64 = 0; for v in w.held { n += v[0].keys(c.db) }; o.len(n) }
+        .Sort => cmd_sort(mut w, mut c, a, mut o, false)?
+        .SortRo => cmd_sort(mut w, mut c, a, mut o, true)?
+        .Flushdb => cmd_flush(mut w, mut c, a, mut o, false)?
+        .Flushall => cmd_flush(mut w, mut c, a, mut o, true)?
+        .Swapdb => cmd_swapdb(mut w, mut c, a, mut o)?
+        .Lmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .None)? }
+        .Rpoplpush => cmd_lmove(mut w, mut c, a, mut o, false, true, .None)?
+        .Blmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; let t = wait_time(a.get(5))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .Some(t))? }
+        .Brpoplpush => { let t = wait_time(a.get(3))?; cmd_lmove(mut w, mut c, a, mut o, false, true, .Some(t))? }
+        .Lmpop => cmd_lmpop(mut w, mut c, a, mut o, 1, .None)?
+        .Blmpop => { let t = wait_time(a.get(1))?; cmd_lmpop(mut w, mut c, a, mut o, 2, .Some(t))? }
+        .Blpop => cmd_bpop(mut w, mut c, a, mut o, true)?
+        .Brpop => cmd_bpop(mut w, mut c, a, mut o, false)?
+        .Smove => cmd_smove(mut w, mut c, a, mut o)?
+        .Sinter => cmd_setop(mut w, mut c, a, mut o, .Inter)?
+        .Sunion => cmd_setop(mut w, mut c, a, mut o, .Union)?
+        .Sdiff => cmd_setop(mut w, mut c, a, mut o, .Diff)?
+        .Sinterstore => cmd_setop_store(mut w, mut c, a, mut o, .Inter, "sinterstore")?
+        .Sunionstore => cmd_setop_store(mut w, mut c, a, mut o, .Union, "sunionstore")?
+        .Sdiffstore => cmd_setop_store(mut w, mut c, a, mut o, .Diff, "sdiffstore")?
+        .Sintercard => cmd_sintercard(mut w, mut c, a, mut o)?
+        .Zrangestore => cmd_zrangestore(mut w, mut c, a, mut o)?
+        .Bzpopmin => cmd_bzpop(mut w, mut c, a, mut o, false)?
+        .Bzpopmax => cmd_bzpop(mut w, mut c, a, mut o, true)?
+        .Zmpop => cmd_zmpop(mut w, mut c, a, mut o, 1, .None)?
+        .Bzmpop => { let t = wait_time(a.get(1))?; cmd_zmpop(mut w, mut c, a, mut o, 2, .Some(t))? }
+        .Zunion => cmd_zop(mut w, mut c, a, mut o, .Union, "zunion")?
+        .Zinter => cmd_zop(mut w, mut c, a, mut o, .Inter, "zinter")?
+        .Zdiff => cmd_zop(mut w, mut c, a, mut o, .Diff, "zdiff")?
+        .Zunionstore => cmd_zop_store(mut w, mut c, a, mut o, .Union, "zunionstore")?
+        .Zinterstore => cmd_zop_store(mut w, mut c, a, mut o, .Inter, "zinterstore")?
+        .Zdiffstore => cmd_zop_store(mut w, mut c, a, mut o, .Diff, "zdiffstore")?
+        .Zintercard => cmd_zintercard(mut w, mut c, a, mut o)?
+        .Geosearchstore => cmd_geosearchstore(mut w, mut c, a, mut o)?
+        .Georadius | .GeoradiusRo => cmd_georadius(mut w, mut c, a, mut o, false)?
+        .Georadiusbymember | .GeoradiusbymemberRo => cmd_georadius(mut w, mut c, a, mut o, true)?
+        .Xread => cmd_xread(mut w, mut c, a, mut o, false)?
+        .Xreadgroup => cmd_xread(mut w, mut c, a, mut o, true)?
+        _ => fail Bad { msg: "ERR command not available here" }
+    }
+}

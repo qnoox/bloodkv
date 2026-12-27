@@ -1,0 +1,201 @@
+/// `bloodkv bench`: how fast is a server? Works on any that speaks RESP.
+namespace server
+
+const BENCH_HELP: str = "measure a server
+
+usage:
+  bloodkv bench [-h HOST] [-p PORT] [-a PASSWORD] [options]
+
+options:
+  -t TESTS     set,get,incr,lpush,rpop,sadd,hset,zadd,mset by default, also ping
+  -n REQUESTS  for each test, 500000 by default
+  -c CLIENTS   connections, 50 by default
+  -P DEPTH     commands sent at once by each client, 1 by default
+  -d SIZE      bytes in a value, 64 by default
+  -r KEYS      how many different keys, 100000 by default
+  --threads N  how many threads send, 4 at most by default"
+
+struct Load { what: str, clients: u64, depth: u64, size: u64, keys: u64, rounds: u64, seed: u64 }
+
+/// How long things took: single microseconds up to 10 ms, then steps of 100.
+const NEAR: u64 = 10_000
+const BINS: u64 = 20_000
+
+pub fn run_bench(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { engine.Bad } {
+    let tests = "set,get,incr,lpush,rpop,sadd,hset,zadd,mset"
+    let n: u64 = 500_000
+    let l = Load { what: "", clients: 50, depth: 1, size: 64, keys: 100_000, rounds: 0, seed: 0 }
+    let threads = std.num.clamp(std.os.cpu_count() / 2, 1, 4)
+    let to: Vec<str> = []
+    let i: u64 = 0
+    while i < a.len() {
+        let o = a[i].clone()
+        if o == "--help" { say("bloodkv bench — $BENCH_HELP"); return 0 }
+        if i + 1 == a.len() { fail engine.Bad { msg: "$o needs a value" } }
+        let x = a[i + 1].clone()
+        i += 2
+        let k = engine.parse_uint(x) ?? 0
+        let many = match o { "-n" | "-c" | "-P" | "-d" | "-r" | "--threads" => true, _ => false }
+        if many && k == 0 { fail engine.Bad { msg: "$o takes a number above 0" } }
+        match o {
+            "-t" => tests = move x
+            "-n" => n = k
+            "-c" => l.clients = std.num.min(k, 10_000)
+            "-P" => l.depth = std.num.min(k, 10_000)
+            "-d" => l.size = std.num.min(k, 1_048_576)
+            "-r" => l.keys = k
+            "--threads" => threads = std.num.min(k, 64)
+            _ => { to.push(move o); to.push(move x) }
+        }
+    }
+    let r = read_remote(to, "bench")?
+    if r.rest.len() > 0 { fail engine.Bad { msg: "what is '${r.rest[0]}'?" } }
+    if threads > l.clients { threads = l.clients }
+    say("${l.clients} clients on $threads threads, ${l.depth} at a time, ${l.size} byte values, $n requests each\n")
+    for t in tests.split(",") {
+        let what = engine.lower(t)
+        if request_of(what, 0, 0, []).len() == 0 { fail engine.Bad { msg: "there is no test '$what'" } }
+        let each = l.clients / threads
+        l.rounds = std.num.max(n / (threads * each * l.depth), 1)
+        let parts: Vec<Load> = []
+        for j in 0..threads { parts.push(Load { what: what.clone(), clients: each, depth: l.depth, size: l.size, keys: l.keys, rounds: l.rounds, seed: j + 1 }) }
+        let bad: Vec<str> = []
+        let bins: Vec<u64> = []
+        for _ in 0..BINS { bins.push(0) }
+        let from = std.sys.Clock.now()
+        scope {
+            let jobs: Vec<std.tasks.Task<Timed, std.tasks.NoError>> = Vec.new_linear()
+            for j in 0..threads {
+                let job: std.tasks.Task<Timed, std.tasks.NoError> = fork { strain(r, parts[j]) }
+                jobs.push_linear(move job)
+            }
+            jobs.drain_with { move t =>
+                let x = t.join_ok()
+                if x.bad.len() > 0 { bad.push(x.bad.clone()) }
+                for b in 0..x.bins.len() { bins[b] += x.bins[b] }
+            }
+        }
+        if bad.len() > 0 { fail engine.Bad { msg: "$what: ${bad[0]}" } }
+        let ns = std.num.max(std.sys.Clock.now() - from, 1)
+        let done = l.rounds * threads * each * l.depth
+        let rate = (done.to_f64() * 1.0e9 / ns.to_f64()).to_u64()
+        say("${fit(what, 6)} ${lead(thousands(rate), 11)}/s   p50 ${lead(time_text(quantile(bins, 500)), 8)}   p99 ${lead(time_text(quantile(bins, 990)), 8)}   p99.9 ${lead(time_text(quantile(bins, 999)), 8)}")
+    }
+    0
+}
+
+fn fit(t: str, n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_bytes(t); while b.len() < n { b.push_byte(' ') }; std.bytes.Bytes.into_str_lossy(move b) }
+fn lead(t: str, n: u64) -> str { let b = std.bytes.Bytes.new(); for _ in std.num.min(t.len(), n)..n { b.push_byte(' ') }; b.push_bytes(t); std.bytes.Bytes.into_str_lossy(move b) }
+
+fn thousands(n: u64) -> str {
+    let d: [u8] = "$n"
+    let b = std.bytes.Bytes.new()
+    for i in 0..d.len() { if i > 0 && (d.len() - i) % 3 == 0 { b.push_byte(',') }; b.push_byte(d[i]) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+fn time_text(us: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    engine.push_fixed(mut b, us.to_f64() / 1000.0, if us < 10_000 { 2 } else { 1 }, false)
+    b.push_bytes(b" ms")
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// The time that `per` out of a thousand stayed under.
+fn quantile(bins: Vec<u64>, per: u64) -> u64 {
+    let all: u64 = 0
+    for x in bins { all += x }
+    let want = all * per / 1000
+    let n: u64 = 0
+    for i in 0..bins.len() { n += bins[i]; if n > want { return if i < NEAR { i } else { NEAR + (i - NEAR) * 100 } } }
+    NEAR + (BINS - NEAR) * 100
+}
+
+struct Timed { bins: Vec<u64>, bad: str }
+
+fn request_of(what: str, k: u64, n: u64, val: [u8]) -> Vec<Vec<u8>> {
+    let t = "$k"
+    let v: Vec<u8> = engine.own(val)
+    match what {
+        "ping" => [engine.own(b"PING")]
+        "set" => [engine.own(b"SET"), engine.own("key:$t"), move v]
+        "get" => [engine.own(b"GET"), engine.own("key:$t")]
+        "incr" => [engine.own(b"INCR"), engine.own("counter:$t")]
+        "lpush" => [engine.own(b"LPUSH"), engine.own("list:${k % 1000}"), move v]
+        "rpop" => [engine.own(b"RPOP"), engine.own("list:${k % 1000}")]
+        "sadd" => [engine.own(b"SADD"), engine.own("set:${k % 1000}"), engine.own("member:$n")]
+        "hset" => [engine.own(b"HSET"), engine.own("hash:${k % 1000}"), engine.own("field:$n"), move v]
+        "zadd" => [engine.own(b"ZADD"), engine.own("zset:${k % 1000}"), engine.own(t), engine.own("member:$n")]
+        "mset" => { let a: Vec<Vec<u8>> = [engine.own(b"MSET")]; for i in 0..10 { a.push(engine.own("key:${k + i}")); a.push(v.clone()) }; a }
+        _ => []
+    }
+}
+
+/// One thread: every connection sends its share, then all answers are collected, over and over.
+fn strain(r: Remote, w: Load) -> Timed needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Clock } {
+    let t = Timed { bins: [], bad: "" }
+    for _ in 0..BINS { t.bins.push(0) }
+    let ls: Vec<Lane> = []
+    try {
+        for _ in 0..w.clients { let Link { fd, .. } = link(r)?; ls.push(Lane { raw: std.os.into_raw(move fd), rx: std.bytes.Bytes.new() }) }
+        let val: Vec<u8> = []
+        for i in 0..w.size { val.push('a' + (i % 26).to_u8()) }
+        let x = w.seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        // Requests are made beforehand, so that the time measured is not spent here.
+        let ready: Vec<std.bytes.Bytes> = []
+        for _ in 0..std.num.clamp(200_000 / w.depth, 8, 4096) {
+            let b = std.bytes.Bytes.new()
+            for _ in 0..w.depth {
+                x = x ^ (x << 13)
+                x = x ^ (x >> 7)
+                x = x ^ (x << 17)
+                put_request(mut b, request_of(w.what, x % w.keys, (x >> 24) % w.keys, val))
+            }
+            ready.push(move b)
+        }
+        let sent: Vec<u64> = []
+        for _ in 0..w.clients { sent.push(0) }
+        let turn: u64 = 0
+        for _ in 0..w.rounds {
+            for i in 0..w.clients { sent[i] = std.sys.Clock.now(); ls[i].send(ready[turn % ready.len()])?; turn += 1 }
+            for i in 0..w.clients {
+                ls[i].skip(w.depth, mut t.bad)?
+                let us = (std.sys.Clock.now() - sent[i]) / 1000
+                let at = if us < NEAR { us } else { std.num.min(NEAR + (us - NEAR) / 100, BINS - 1) }
+                t.bins[at] += w.depth
+            }
+            if t.bad.len() > 0 { break }
+        }
+    } catch { engine.Bad { msg } => t.bad = msg.clone() }
+    for l in ls { shut_raw(l.raw) }
+    t
+}
+
+/// A connection of the bench, all of whose replies are read before it sends again.
+struct Lane { raw: i32, rx: std.bytes.Bytes }
+
+fn Lane.send(l: Lane, d: [u8]) needs { std.sys.Net } fails { engine.Bad } {
+    let fd = std.os.from_raw(l.raw)
+    let ok = (try std.sys.Net.send(fd, d)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    if !ok { fail engine.Bad { msg: "the server closed the connection" } }
+}
+
+/// Waits for `n` replies and drops them, but keeps the text of an error.
+fn Lane.skip(mut l: Lane, n: u64, mut bad: str) needs { std.sys.Net } fails { engine.Bad } {
+    let s = Scan { at: 0, left: [] }
+    let fd = std.os.from_raw(l.raw)
+    let gone = false
+    for _ in 0..n {
+        let from = s.at
+        while !gone && !s.go(l.rx) {
+            let k = try { std.sys.Net.recv_upto(fd, mut l.rx, 262_144)? } catch { std.sys.IoError { .. } => 0 }
+            if k == 0 { gone = true }
+        }
+        if gone { break }
+        if l.rx.view_of()[from] == '-' { bad = line_of(l.rx.view_of()[from..s.at]) }
+    }
+    let _ = std.os.into_raw(move fd)
+    l.rx.clear()
+    if gone { fail engine.Bad { msg: "the server closed the connection" } }
+}

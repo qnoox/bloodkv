@@ -1,0 +1,214 @@
+/// The Model Context Protocol at `/mcp`: lets AI agents keep things here, look at the past, and undo.
+namespace server
+
+const MCP_LATEST: str = "2025-06-18"
+const MCP_KNOWN: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+
+const MCP_ABOUT: str = "BloodKV is a key-value store that remembers. Use set and get for simple values, find_keys to look around, key_history to see what a key used to be, and undo to bring an earlier value back. run_command takes any Redis command, including JSON.* documents, V* vector search, streams, locks and job queues. Name keys with colons, like notes:2026:shopping."
+
+const MCP_TOOLS: str = """
+[
+{"name":"get","title":"Read a key","description":"Reads a key of any type. Text comes back as it is; hashes, lists, sets, sorted sets, streams and JSON documents as JSON (at most 200 items).","inputSchema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"]},"annotations":{"readOnlyHint":true}},
+{"name":"set","title":"Write a key","description":"Stores text, or any JSON value as text, under a key. Replaces what was there; key_history still shows the old value.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"description":"Text, or any JSON value"},"ttl_seconds":{"type":"integer","minimum":1,"description":"Forget the key after this long"}},"required":["key","value"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}},
+{"name":"delete","title":"Delete keys","description":"Deletes keys. undo can bring each one back while its history is kept.","inputSchema":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["keys"]},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
+{"name":"find_keys","title":"Find keys","description":"Lists keys whose names match a pattern, where * stands for anything.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","default":"*"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100}}},"annotations":{"readOnlyHint":true}},
+{"name":"key_history","title":"Past values of a key","description":"Lists the changes made to a key, newest first, each with its time.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":10}},"required":["key"]},"annotations":{"readOnlyHint":true}},
+{"name":"undo","title":"Bring back an earlier value","description":"Sets a key back to what it was at an earlier time. This is itself a change, so it can be undone too.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"when":{"type":"string","description":"How long ago, like -90s, -5m, -2h or -1d, or a time like 2026-01-31T12:00:00Z"}},"required":["key","when"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"run_command","title":"Run any command","description":"Runs one Redis command, given as a list of words, for example [\\"ZADD\\",\\"scores\\",\\"10\\",\\"ann\\"]. JSON documents: JSON.SET key $$ value, JSON.GET key path. Vector search: VADD, VSIM. Streams: XADD, XRANGE. Reading at an earlier time: ASOF -5m GET key.","inputSchema":{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["command"]},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
+]
+"""
+
+/// A JSON-RPC answer around `result` or `error`, which already is JSON.
+fn rpc(id: [u8], word: str, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_bytes(id)
+    b.push_bytes(",\"$word\":")
+    b.push_bytes(body)
+    b.push_byte('}')
+    b
+}
+
+fn rpc_fault(id: [u8], code: i64, msg: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes("{\"code\":$code,\"message\":")
+    engine.quote_json(mut b, msg)
+    b.push_byte('}')
+    rpc(id, "error", b)
+}
+
+/// What a tool found, as text for the model.
+fn tool_result(id: [u8], text: [u8], failed: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"{\"content\":[{\"type\":\"text\",\"text\":")
+    // A lone JSON string reads better without its quotes.
+    if text.len() > 1 && text[0] == '"' { b.push_bytes(text) } else { engine.quote_json(mut b, text) }
+    b.push_bytes(if failed { b"}],\"isError\":true}"[..] } else { b"}],\"isError\":false}"[..] })
+    rpc(id, "result", b)
+}
+
+fn mcp(srv: Server, mut cx: Cx, mut cn: Conn, move w: Web, body: Vec<u8>) needs { std.sys.Clock, Relief } {
+    let doc = (try engine.parse_doc(body)).ok() ?? engine.Doc.new()
+    let none: [u8] = b"null"
+    if body.len() == 0 || doc.mem() == engine.Doc.new().mem() { cn.respond(400, JSON, w.cors, "", w.close, false, rpc_fault(none, -32700, "Parse error")); return }
+    let top = doc.top()
+    let verb = text_at(doc, .Some(top), "method")
+    let id: Vec<u8> = []
+    if doc.part(top, b"id") is .Some(x) { let b = std.bytes.Bytes.new(); if doc.is_text(x) { engine.quote_json(mut b, doc.words(x)) } else { b.push_bytes(doc.words(x)) }; id = std.bytes.Bytes.into_vec(move b) }
+    if verb.len() == 0 {
+        // Answers to questions we never ask need no answer themselves.
+        if doc.part(top, b"result").is_some() || doc.part(top, b"error").is_some() { cn.respond(202, "", w.cors, "", w.close, false, []); return }
+        cn.respond(400, JSON, w.cors, "", w.close, false, rpc_fault(none, -32600, "Invalid Request"))
+        return
+    }
+    if id.len() == 0 { cn.respond(202, "", w.cors, "", w.close, false, []); return }
+    let args = doc.part(top, b"params")
+    match verb {
+        "initialize" => {
+            let asked = text_at(doc, args, "protocolVersion")
+            let ver = MCP_LATEST.clone()
+            for x in MCP_KNOWN { if x == asked { ver = x.clone() } }
+            let b = std.bytes.Bytes.new()
+            b.push_bytes("{\"protocolVersion\":\"$ver\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"bloodkv\",\"title\":\"BloodKV\",\"version\":\"$VERSION\"},\"instructions\":")
+            engine.quote_json(mut b, MCP_ABOUT)
+            b.push_byte('}')
+            w.made = rpc(id, "result", b)
+        }
+        "ping" => w.made = rpc(id, "result", b"{}")
+        "tools/list" => {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(b"{\"tools\":")
+            b.push_bytes(MCP_TOOLS.replace("\n", ""))
+            b.push_byte('}')
+            w.made = rpc(id, "result", b)
+        }
+        "tools/call" => {
+            w.id = id.clone()
+            let given: Option<u32> = if args is .Some(p) { doc.part(p, b"arguments") } else { .None }
+            try { use_tool(srv, mut cx, mut cn, mut w, text_at(doc, args, "name"), doc, given)? } catch {
+                Fault { msg, .. } => { let b = std.bytes.Bytes.new(); engine.quote_json(mut b, msg); w.made = tool_result(id, b, true) }
+                engine.Bad { msg } => w.made = rpc_fault(id, -32602, msg)
+            }
+        }
+        _ => w.made = rpc_fault(id, -32601, "Method not found: $verb")
+    }
+    cn.web.push(move w)
+}
+
+fn text_at(doc: engine.Doc, at: Option<u32>, n: str) -> str { if arg(doc, at, n) is .Some(d) { std.text.from_utf8_lossy(d) } else { "" } }
+
+fn arg(doc: engine.Doc, given: Option<u32>, n: str) -> Option<Vec<u8>> {
+    if given is .Some(g) { if doc.part(g, n) is .Some(x) { return .Some(doc.words(x)) } }
+    .None
+}
+
+fn must(doc: engine.Doc, given: Option<u32>, n: str) -> Vec<u8> fails { Fault } { arg(doc, given, n) ?? fail Fault { code: 400, msg: "\"$n\" is missing" } }
+
+fn count_arg(doc: engine.Doc, given: Option<u32>, n: str, most: i64, other: i64) -> i64 {
+    let .Some(d) = arg(doc, given, n) else { return other }
+    std.num.min(std.num.max(engine.parse_int(d) ?? other, 1), most)
+}
+
+/// Sets up what a tool runs. A `Bad` means there is no such tool, a `Fault` that it was used wrongly.
+fn use_tool(srv: Server, mut cx: Cx, mut cn: Conn, mut w: Web, name: str, doc: engine.Doc, given: Option<u32>) needs { std.sys.Clock, Relief } fails { Fault, engine.Bad } {
+    match name {
+        "get" => {
+            let key = must(doc, given, "key")?
+            let kind = ask_text(srv, mut cx, mut cn, [engine.own(b"TYPE"), key.clone()])
+            let c = std.bytes.Bytes.new()
+            let line: Vec<Vec<u8>> = match kind {
+                "+hash" => cut(["HSCAN", "", "0", "COUNT", "200"], key), "+list" => cut(["LRANGE", "", "0", "199"], key), "+set" => cut(["SSCAN", "", "0", "COUNT", "200"], key)
+                "+zset" => cut(["ZRANGE", "", "0", "199", "WITHSCORES"], key), "+stream" => cut(["XRANGE", "", "-", "+", "COUNT", "200"], key), "+ReJSON-RL" => cut(["JSON.GET", ""], key)
+                "+vectorset" => cut(["VINFO", ""], key), _ => cut(["GET", ""], key)
+            }
+            let _ = c
+            w.add(line)
+            w.shape = .Tool
+        }
+        "set" => {
+            let c: Vec<Vec<u8>> = [engine.own(b"SET"), must(doc, given, "key")?, must(doc, given, "value")?]
+            if arg(doc, given, "ttl_seconds") is .Some(t) { c.push(engine.own(b"EX")); c.push(t.clone()) }
+            w.add(c)
+            w.shape = .Tool
+        }
+        "delete" => {
+            let c: Vec<Vec<u8>> = [engine.own(b"DEL")]
+            if given is .Some(g) { if doc.part(g, b"keys") is .Some(l) { if doc.is_list(l) { for i in 0..doc.count(l) { c.push(doc.words(doc.item(l, i))) } } } }
+            if c.len() == 1 { fail Fault { code: 400, msg: "delete needs \"keys\", a list of names" } }
+            w.add(c)
+            w.shape = .Tool
+        }
+        "find_keys" => {
+            let most = count_arg(doc, given, "limit", 1000, 100).to_u64()
+            w.made = find_some(srv, mut cx, mut cn, w.id, arg(doc, given, "pattern") ?? engine.own(b"*"), most)
+        }
+        "key_history" => {
+            w.add([engine.own(b"HISTORY"), must(doc, given, "key")?, engine.own(b"COUNT"), engine.own("${count_arg(doc, given, "limit", 100, 10)}")])
+            w.shape = .Tool
+        }
+        "undo" => {
+            w.add([engine.own(b"REVERT"), must(doc, given, "key")?, must(doc, given, "when")?])
+            w.shape = .Tool
+        }
+        "run_command" => {
+            let c: Vec<Vec<u8>> = []
+            if given is .Some(g) { if doc.part(g, b"command") is .Some(l) {
+                if doc.is_list(l) { for i in 0..doc.count(l) { c.push(doc.words(doc.item(l, i))) } } else {
+                    // Some models write the whole command as one text.
+                    let d = doc.words(l)
+                    d.push('\n')
+                    let at: u64 = 0
+                    let v: Vec<engine.Span> = []
+                    let why = ""
+                    if d[0] != '*' && engine.parse(d, mut at, mut v, engine.Limits.new(), mut why) == .Whole { for s in v { c.push(engine.own(d.view_of()[s.a.to_u64()..s.b.to_u64()])) } }
+                }
+            } }
+            if c.len() == 0 { fail Fault { code: 400, msg: "run_command needs \"command\", a list of words like [\"GET\",\"key\"]" } }
+            w.add(c)
+            w.shape = .Tool
+        }
+        _ => fail engine.Bad { msg: "Unknown tool: $name" }
+    }
+}
+
+fn cut(ws: [str], key: Vec<u8>) -> Vec<Vec<u8>> {
+    let v = vec_of(ws)
+    v[1] = key.clone()
+    v
+}
+
+fn ask_now(srv: Server, mut cx: Cx, mut cn: Conn, c: Vec<Vec<u8>>) -> Vec<u8> needs { std.sys.Clock, Relief } {
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for x in c { engine.note_arg(mut d, mut v, x) }
+    run_web(srv, mut cx, mut cn, engine.Args { d, v })
+}
+
+fn ask_text(srv: Server, mut cx: Cx, mut cn: Conn, c: Vec<Vec<u8>>) -> str needs { std.sys.Clock, Relief } {
+    std.text.from_utf8_lossy(ask_now(srv, mut cx, mut cn, c)).replace("\r\n", "")
+}
+
+/// Scans until there are enough names, or for as long as is polite.
+fn find_some(srv: Server, mut cx: Cx, mut cn: Conn, id: Vec<u8>, pat: Vec<u8>, most: u64) -> std.bytes.Bytes needs { std.sys.Clock, Relief } {
+    let cur = engine.own(b"0")
+    let b = std.bytes.Bytes.new()
+    b.push_byte('[')
+    let n: u64 = 0
+    let from = cx.clock.us()
+    loop {
+        let r = ask_now(srv, mut cx, mut cn, [engine.own(b"SCAN"), cur.clone(), engine.own(b"MATCH"), pat.clone(), engine.own(b"COUNT"), engine.own(b"1000")])
+        if r.len() == 0 || r[0] != '*' { return tool_result(id, r, true) }
+        // *2 $n cursor *m $n key ...
+        let at = std.bytes.find_byte(r, 0, r.len(), '\n') + 1
+        let c = std.bytes.Bytes.new()
+        to_raw(r, mut at, mut c)
+        cur = engine.own(c)
+        let e = std.bytes.find_byte(r, at, r.len(), '\r')
+        let m = engine.parse_int(r[at + 1..e]) ?? 0
+        at = e + 2
+        for _ in 0..m { if n < most { if n > 0 { b.push_byte(',') }; to_json(r, mut at, mut b, false, true); n += 1 } }
+        if n >= most || cur.view_of().eq(b"0") || cx.clock.us() - from > 200_000 { break }
+    }
+    b.push_byte(']')
+    tool_result(id, b, false)
+}

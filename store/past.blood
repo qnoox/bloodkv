@@ -1,0 +1,326 @@
+/// Looking back: what happened to a key, and what it was at some moment.
+namespace store
+
+/// The past that was asked for is not there.
+pub struct NoPast { msg: str }
+
+/// One change to a key.
+pub struct Event { us: i64, args: Vec<Vec<u8>> }
+
+/// The names a logged command touches, with their databases in front. Whole-database commands
+/// answer `true`.
+fn touched(db: engine.Db, no: u64, a: engine.Args, mut at: Vec<u64>, mut out: Vec<Vec<u8>>) -> bool {
+    out.clear()
+    let .Some(row) = db.lookup(a.get(0)) else { return false }
+    let sp = engine.spec(row)
+    if sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Swapdb { return true }
+    if (try engine.keys_of(sp, a, mut at)).is_err() { return false }
+    for i in at { out.push(engine.scoped(no, a.get(i))) }
+    if sp.id == .Move { out.push(engine.scoped(engine.parse_uint(a.get(2)) ?? 0, a.get(1))) }
+    if sp.id == .Copy { for i in 3..a.n() { if a.is(i, b"db") && i + 1 < a.n() { out.push(engine.scoped(engine.parse_uint(a.get(i + 1)) ?? 0, a.get(2))) } } }
+    false
+}
+
+/// Calls `f` with every command in a record: its database and arguments.
+fn each_command(d: [u8], r: engine.Rec, mut v: Vec<engine.Span>, f: (u64, engine.Args) -> ()) {
+    if r.db == engine.REC_NOTE { return }
+    let e = d[r.at..r.end]
+    let at: u64 = 0
+    if r.db != engine.REC_BATCH { if engine.read_args(e, mut at, mut v) { f(r.db.to_u64(), engine.Args { d: e, v }) }; return }
+    while at < e.len() {
+        let no = e[at].to_u64()
+        at += 1
+        if !engine.read_args(e, mut at, mut v) { return }
+        f(no, engine.Args { d: e, v })
+    }
+}
+
+/// The last `count` changes to a key since `since`, newest first.
+pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i64) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = files_in(dir)?
+    let name = engine.scoped(no, key)
+    let got: Vec<Event> = []
+    let v: Vec<engine.Span> = []
+    let at: Vec<u64> = []
+    let names: Vec<Vec<u8>> = []
+    let i = all.len()
+    while i > 0 && got.len() < count {
+        i -= 1
+        if all[i].snap { continue }
+        let here: Vec<Event> = []
+        let r = Reader.open(dir, all[i])?
+        let late = false
+        loop {
+            // The file being written may end in half a frame.
+            if ((try r.next()).ok() ?? .Broken) != .Frame { break }
+            if r.us < since { continue }
+            late = true
+            let d = body_of(r)
+            for e in engine.records(d) ?? [] {
+                if e.us < since { continue }
+                each_command(d, e, mut v) { n, a =>
+                    let wide = touched(db, n, a, mut at, mut names)
+                    let hit = false
+                    if wide { hit = n == no || a.is(0, b"flushall") || (a.is(0, b"swapdb") && ((engine.parse_uint(a.get(1)) ?? 0) == no || (engine.parse_uint(a.get(2)) ?? 0) == no)) }
+                    for x in names { if x == name { hit = true } }
+                    if hit {
+                        let w: Vec<Vec<u8>> = []
+                        for j in 0..a.n() { w.push(engine.own(a.get(j))) }
+                        here.push(Event { us: e.us, args: move w })
+                        if here.len() > count * 2 + 64 { here.drop_front(here.len() - count) }
+                    }
+                }
+            }
+        }
+        r.close()
+        while here.len() > 0 && got.len() < count { if here.try_pop() is .Some(x) { got.push(move x) } }
+        if !late && all[i].len > 0 { break }
+    }
+    got
+}
+
+/// The time of the oldest state that can still be had, or 0 when all of the past is there.
+pub fn earliest(dir: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files_in(dir)? { return if f.snap { snap_time(dir, f)? } else if f.epoch == 1 { 0 } else { std.i64.MAX } }
+    0
+}
+
+/// Fills `out`, an empty database, with what `keys` were at time `t`. The keys come with their
+/// database in front. Only they, and what they were made from, are brought back.
+pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, NoPast } {
+    let all = files_in(dir)?
+    let base: Option<u64> = .None
+    for i in 0..all.len() { if all[i].snap { if snap_time(dir, all[i])? <= t { base = .Some(i) } } }
+    let expect: u64 = 1
+    if base is .Some(b) { expect = all[b].epoch } else if all.len() == 0 || all[0].epoch != 1 { fail NoPast { msg: "history does not go back that far" } }
+    let logs: Vec<u64> = []
+    for i in 0..all.len() {
+        if all[i].snap { continue }
+        let useful = true
+        for k in (i + 1)..all.len() { if !all[k].snap && all[k].epoch <= expect { useful = false } }
+        if useful { logs.push(i) }
+    }
+
+    // First find out what the keys were made from. Going backwards, whenever a command touches a key
+    // that matters, everything else it touched matters too.
+    let links: Vec<Vec<Vec<u8>>> = []
+    let v: Vec<engine.Span> = []
+    let at: Vec<u64> = []
+    let names: Vec<Vec<u8>> = []
+    walk(dir, all, logs, expect, t) { d, e =>
+        each_command(d, e, mut v) { n, a =>
+            let _ = touched(out, n, a, mut at, mut names)
+            if a.is(0, b"swapdb") { links.push([engine.own(b"swap"), [(engine.parse_uint(a.get(1)) ?? 0).to_u8()], [(engine.parse_uint(a.get(2)) ?? 0).to_u8()]]) }
+            else if names.len() > 1 { links.push(names.clone()) }
+        }
+    }?
+    let want: Set<Vec<u8>> = Set.new()
+    for k in keys { want.insert(k.clone()) }
+    let i = links.len()
+    while i > 0 {
+        i -= 1
+        if links[i].len() == 3 && links[i][0].view_of().eq(b"swap") {
+            let more: Vec<Vec<u8>> = []
+            for k in want.items_view() { for (x, y) in [(1u64, 2u64), (2u64, 1u64)] { if k[0] == links[i][x][0] { let o = k.clone(); o[0] = links[i][y][0]; more.push(move o) } } }
+            for k in more { want.insert(k.clone()) }
+            continue
+        }
+        let hit = false
+        for k in links[i] { if want.contains(k) { hit = true } }
+        if hit { for k in links[i] { want.insert(k.clone()) } }
+    }
+
+    // Then bring just those back.
+    let c = engine.Call.new(0)
+    c.replay = true
+    if base is .Some(b) {
+        let f = Found { next: 0, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+        if !load_snap(dir, all[b], out, mut c, .Some(want.clone()), mut f)? { fail Damaged { msg: "${all[b].name()} is damaged" } }
+    }
+    let o = engine.Out.new(false)
+    walk(dir, all, logs, expect, t) { d, e =>
+        each_command(d, e, mut v) { n, a =>
+            let hit = touched(out, n, a, mut at, mut names)
+            for k in names { if want.contains(k) { hit = true } }
+            if hit { c.us = e.us; c.now = e.us / 1000; c.db = n; let _ = out.replay_one(mut c, a, mut o) }
+        }
+    }?
+}
+
+/// Calls `f` with every record from epoch `expect` on, up to time `t`.
+fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8], engine.Rec) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, NoPast } {
+    let next = expect
+    for i in logs {
+        let r = Reader.open(dir, all[i])?
+        let over = false
+        let gap = false
+        loop {
+            if ((try r.next()).ok() ?? .Broken) != .Frame { break }
+            if r.epoch < next { continue }
+            if r.epoch > next { gap = true; break }
+            next += 1
+            let d = body_of(r)
+            for e in engine.records(d) ?? [] { if e.us <= t { f(d, e) } }
+            if r.us > t { over = true; break }
+        }
+        r.close()
+        if gap { fail NoPast { msg: "the log has a gap before that time" } }
+        if over { return }
+    }
+}
+
+/// Rewrites history's end: makes the state at time `t` the current one. Nothing is deleted; the
+/// state becomes a new snapshot after all that happened since.
+pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { std.sys.Fs } fails { std.sys.IoError, Damaged, NoPast } {
+    if earliest(dir)? > t { fail NoPast { msg: "history does not go back that far" } }
+    let lock = claim(dir)?
+    let bad: Option<Damaged> = .None
+    let io: Option<std.sys.IoError> = .None
+    let f = Found { next: 0, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+    try { f = recover(dir, db, .Some(t), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    let st = Store.new(dir, move lock, f)
+    if bad.is_none() && io.is_none() {
+        st.turn(db, now, true, true)
+        let note: Vec<u8> = if f.notes.len() > 0 { f.notes[f.notes.len() - 1].clone() } else { [] }
+        while st.broken.len() == 0 && !st.snap_step(db, now, note) {}
+        if st.broken.len() > 0 { bad = .Some(Damaged { msg: st.broken.clone() }) }
+    }
+    st.close()
+    if io is .Some(e) { fail e }
+    if bad is .Some(e) { fail e }
+    f
+}
+
+// ---- commands ----
+
+/// Whether a command can be asked about the past: its row, or why not.
+pub fn fits_past(db: engine.Db, a: engine.Args) -> u64 fails { engine.Bad } {
+    if a.n() == 0 { fail engine.Bad { msg: engine.SYNTAX } }
+    let .Some(row) = db.lookup(a.get(0)) else { fail engine.Bad { msg: "ERR unknown command '${std.text.from_utf8_lossy(a.get(0))}'" } }
+    let q = engine.spec(row)
+    if !engine.arity_ok(q, a.n()) { fail engine.Bad { msg: "ERR wrong number of arguments for '${engine.lower(a.get(0))}' command" } }
+    let at: Vec<u64> = []
+    engine.keys_of(q, a, mut at)?
+    if (q.flags & engine.R) == 0 || q.scope == .Server || at.len() == 0 { fail engine.Bad { msg: "ERR ASOF takes a command that reads keys, like ASOF -5m GET key" } }
+    row
+}
+
+/// Answers HISTORY, ASOF or REVERT, whose arguments are `d`, from the files in `dir`. What REVERT
+/// comes down to is handed back, to be run like any other command.
+pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+    let mark = o.b.len()
+    let why = ""
+    try { return past_reply(dir, db, no, now, d, mut o)? } catch {
+        engine.Bad { msg } => why = msg.clone()
+        NoPast { msg } => why = "ERR $msg"
+        Damaged { msg } => why = "ERR $msg"
+        std.sys.IoError { path, .. } => why = "ERR cannot read $path"
+    }
+    o.b.truncate(mark)
+    o.err(why)
+    []
+}
+
+fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    if engine.ieq(d[0], b"history") {
+        let count: u64 = 10
+        let since: i64 = 0
+        let i: u64 = 2
+        while i < d.len() {
+            if i + 1 < d.len() && engine.ieq(d[i], b"count") { count = std.num.clamp(engine.parse_uint(d[i + 1]) ?? fail engine.Bad { msg: engine.NOT_INT }, 1, 100_000) }
+            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = moment(d[i + 1], now)? }
+            else { fail engine.Bad { msg: engine.SYNTAX } }
+            i += 2
+        }
+        let v = history(dir, db, no, d[1], count, since)?
+        o.arr(v.len())
+        for x in v { o.arr(2); o.int(x.us / 1000); o.arr(x.args.len()); for w in x.args { o.bulk(w) } }
+        return []
+    }
+    let look = engine.ieq(d[0], b"asof")
+    let at = moment(d[if look { 1 } else { 2 }], now)?
+    if at > now { fail engine.Bad { msg: "ERR that time is still to come" } }
+    let twin = engine.Db.new(1, db.databases(), db.sk, 1)
+    let out: Vec<Vec<u8>> = []
+    let bad: Option<engine.Bad> = .None
+    let past: Option<NoPast> = .None
+    let hurt: Option<Damaged> = .None
+    let io: Option<std.sys.IoError> = .None
+    try { out = visit(dir, twin, no, at, d, look, mut o)? } catch {
+        engine.Bad { msg } => bad = .Some(engine.Bad { msg })
+        NoPast { msg } => past = .Some(NoPast { msg })
+        Damaged { msg } => hurt = .Some(Damaged { msg })
+        std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path })
+    }
+    twin.close()
+    if bad is .Some(x) { fail x }
+    if past is .Some(x) { fail x }
+    if hurt is .Some(x) { fail x }
+    if io is .Some(x) { fail x }
+    out
+}
+
+/// Brings the keys of one question back into `twin`, then reads them or tells how to put them in place.
+fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    let c = engine.Call.new(at)
+    c.db = no
+    c.v3 = o.v3
+    c.nested = true
+    if look {
+        let b = std.bytes.Bytes.new()
+        let v: Vec<engine.Span> = []
+        for i in 2..d.len() { engine.note_arg(mut b, mut v, d[i]) }
+        let a = engine.Args { d: b, v }
+        let sp = engine.spec(twin.lookup(a.get(0)) ?? 0)
+        let ks: Vec<u64> = []
+        engine.keys_of(sp, a, mut ks)?
+        let keys: Vec<Vec<u8>> = []
+        for i in ks { keys.push(engine.scoped(no, a.get(i))) }
+        as_of(dir, twin, keys, at)?
+        twin.run(mut c, sp, a, mut o)
+        return []
+    }
+    as_of(dir, twin, [engine.scoped(no, d[1])], at)?
+    let bytes: Vec<u8> = []
+    let exp: i64 = 0
+    twin.on(0) { mut s =>
+        if s.find(mut c, engine.hashed(s.sk, d[1])) is .Some(i) { exp = s.ks[no].ents[i].exp; bytes = s.payload(no, i) }
+    }
+    if bytes.len() == 0 { return [engine.own(b"DEL"), d[1].clone()] }
+    [engine.own(b"RESTORE"), d[1].clone(), engine.own("$exp"), move bytes, engine.own(b"REPLACE"), engine.own(b"ABSTTL")]
+}
+
+/// Reads a point in time: seconds or milliseconds since 1970, `2026-01-31T12:00:00Z`, or how long
+/// ago, like `-90s`, `-5m`, `-2h`, `-1d`. Answers microseconds.
+pub fn moment(d: [u8], now: i64) -> i64 fails { engine.Bad } {
+    let bad: str = "ERR a time is seconds since 1970, 2026-01-31T12:00:00Z, or how long ago: -90s -5m -2h -1d"
+    if d.len() == 0 { fail engine.Bad { msg: move bad } }
+    if d[0] == '-' {
+        let unit: i64 = match d[d.len() - 1] { 's' => 1_000_000, 'm' => 60_000_000, 'h' => 3_600_000_000, 'd' => 86_400_000_000, _ => 0 }
+        let ms = d.len() > 3 && d[d.len() - 1] == 's' && d[d.len() - 2] == 'm'
+        let x = engine.parse_int(d[1..if ms { d.len() - 2 } else if unit > 0 { d.len() - 1 } else { d.len() }]) ?? fail engine.Bad { msg: move bad }
+        if ms { unit = 1000 } else if unit == 0 { unit = 1_000_000 }
+        if x < 0 || x > 4_000_000_000 { fail engine.Bad { msg: move bad } }
+        return now - x * unit
+    }
+    if engine.parse_int(d) is .Some(x) { return if x > 100_000_000_000 { x.wrapping_mul(1000) } else { x * 1_000_000 } }
+    if d.len() >= 19 && d[4] == '-' && d[7] == '-' && d[13] == ':' && d[16] == ':' {
+        let y = engine.parse_int(d[0..4]) ?? 0
+        let mo = two(d, 5)
+        let day = two(d, 8)
+        if mo < 1 || mo > 12 || day < 1 || day > 31 { fail engine.Bad { msg: move bad } }
+        // Days since 1970, counting years from March.
+        let yy = if mo <= 2 { y - 1 } else { y }
+        let era = yy / 400
+        let yoe = yy - era * 400
+        let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + day - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        return (days * 86_400 + two(d, 11) * 3600 + two(d, 14) * 60 + two(d, 17)) * 1_000_000
+    }
+    fail engine.Bad { msg: move bad }
+}
+
+fn two(d: [u8], at: u64) -> i64 {
+    if d[at] < '0' || d[at] > '9' || d[at + 1] < '0' || d[at + 1] > '9' { return 0 }
+    ((d[at] - '0') * 10 + (d[at + 1] - '0')).to_i64()
+}

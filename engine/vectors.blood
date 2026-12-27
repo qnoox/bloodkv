@@ -1,0 +1,524 @@
+/// Vector sets: members with a direction in space, found by likeness. The index is an HNSW graph
+/// whose links always go both ways, so members can leave without a rebuild.
+namespace engine
+
+/// How numbers are kept: whole floats, one byte each, or one bit each.
+@derive(Copy, Eq) enum Form { F32, Q8, Bin }
+
+struct VName { m: Vec<u8>, id: u32 }
+impl Keyed for VName { @inline fn key(e: Self) -> [u8] { e.m } }
+
+/// `raw` is the vector at length one, `norm` how long it was, `most` the largest part of a Q8 one.
+struct Node { at: u32, live: bool, raw: Vec<u8>, norm: f32, most: f32, attr: Vec<u8>, links: Vec<Vec<u32>> }
+
+pub struct VecSet {
+    names: Dict<VName>
+    nodes: Vec<Node> // number 0 is the vector being looked for or put in
+    loose: Vec<u32>
+    form: Form
+    dim: u64
+    from: u64 // how many numbers go in when they are projected down to `dim`, else 0
+    m: u64
+    top: u32 // where a search starts; 0 when empty
+    marks: Vec<u32>
+    mark: u32
+    attrs: u64
+    bytes: u64
+}
+
+const MOST_DIMS: u64 = 65536
+const HIGHEST: u64 = 16 // layers of the graph
+const SCAN_ALL: u64 = 1024 // up to this many members a search just looks at each of them
+
+pub fn VecSet.new() -> VecSet {
+    VecSet { names: Dict.new(), nodes: [], loose: [], form: .Q8, dim: 0, from: 0, m: 16, top: 0, marks: [], mark: 0, attrs: 0, bytes: 0 }
+}
+
+fn VecSet.of(form: Form, dim: u64, from: u64, m: u64) -> VecSet {
+    let v = VecSet.new()
+    v.form = form
+    v.dim = dim
+    v.from = from
+    v.m = m
+    v.nodes.push(blank_node())
+    v.marks.push(0)
+    v
+}
+
+fn blank_node() -> Node { Node { at: 0, live: false, raw: [], norm: 0.0, most: 0.0, attr: [], links: [] } }
+
+pub fn VecSet.mem(v: VecSet) -> u64 { v.bytes + v.names.len() * 16 + v.names.overhead() + v.nodes.cap() * std.mem.size_of<Node>() + v.marks.cap() * 4 }
+
+fn Node.mem(n: Node) -> u64 {
+    // Lists of links grow and shrink all the time; what they take on average is near enough.
+    n.raw.cap() + n.attr.cap() + n.links.len() * 96 + 128
+}
+
+// ---- numbers ----
+
+/// A vector scaled to length one, in the set's own form.
+fn pack(form: Form, x: [f32]) -> Node {
+    let n = blank_node()
+    let sum: f64 = 0.0
+    for a in x { sum += a.to_f64() * a.to_f64() }
+    n.norm = std.f64.sqrt(sum).to_f32()
+    let by: f64 = if sum > 0.0 { 1.0 / std.f64.sqrt(sum) } else { 0.0 }
+    let size = raw_size(form, x.len())
+    n.raw = Vec.with_capacity(size)
+    match form {
+        .F32 => for a in x { push_f32(mut n.raw, (a.to_f64() * by).to_f32()) }
+        .Q8 => {
+            let most: f64 = 0.0
+            for a in x { most = std.num.max(most, std.f64.abs(a.to_f64() * by)) }
+            n.most = most.to_f32()
+            for a in x { n.raw.push(if most > 0.0 { std.f64.round(a.to_f64() * by / most * 127.0).to_i64().to_u8() } else { 0 }) }
+        }
+        .Bin => {
+            let w: u8 = 0
+            for i in 0..x.len() {
+                if x[i] > 0.0 { w = w | (1u8 << (i % 8).to_u8()) }
+                if i % 8 == 7 { n.raw.push(w); w = 0 }
+            }
+            if x.len() % 8 != 0 { n.raw.push(w) }
+        }
+    }
+    // Rounded up, so that distances can take whole steps.
+    while n.raw.len() < size { n.raw.push(0) }
+    n
+}
+
+fn raw_size(form: Form, dim: u64) -> u64 {
+    match form { .F32 => (dim + 7) / 8 * 32, .Q8 => (dim + 31) / 32 * 32, .Bin => (dim + 63) / 64 * 8 }
+}
+
+@inline
+fn push_f32(mut v: Vec<u8>, x: f32) {
+    let b = x.to_bits()
+    v.push(b.to_u8())
+    v.push((b >> 8).to_u8())
+    v.push((b >> 16).to_u8())
+    v.push((b >> 24).to_u8())
+}
+
+@inline
+fn f32_at(d: [u8], i: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(d, i * 4)) }
+
+/// How alike two members are: 1 for the same direction, 0 for a right angle, -1 for opposite.
+@inline
+fn VecSet.alike(v: VecSet, a: u32, b: u32) -> f32 {
+    let x = v.nodes[a.to_u64()].raw.view_of()
+    let y = v.nodes[b.to_u64()].raw.view_of()
+    match v.form {
+        .F32 => dot_f32(x, y)
+        .Q8 => dot_i8(x, y).to_f32() * v.nodes[a.to_u64()].most * v.nodes[b.to_u64()].most * 0.000_062_000_124
+        .Bin => 1.0 - 2.0 * differ(x, y).to_f32() / v.dim.to_f32()
+    }
+}
+
+fn dot_f32(x: [u8], y: [u8]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0)
+    let t = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    let n = std.num.min(x.len(), y.len())
+    while i + 64 <= n {
+        s = s + std.simd.f32x8.load(x, i) * std.simd.f32x8.load(y, i)
+        t = t + std.simd.f32x8.load(x, i + 32) * std.simd.f32x8.load(y, i + 32)
+        i += 64
+    }
+    while i + 32 <= n { s = s + std.simd.f32x8.load(x, i) * std.simd.f32x8.load(y, i); i += 32 }
+    std.simd.f32x8.reduce_add(s + t)
+}
+
+fn dot_i8(x: [u8], y: [u8]) -> i32 {
+    let s = std.simd.i32x8.splat(0)
+    let i: u64 = 0
+    let n = std.num.min(x.len(), y.len())
+    while i + 32 <= n { s = std.simd.i8x32.sdot(s, std.simd.i8x32.load(x, i), std.simd.i8x32.load(y, i)); i += 32 }
+    std.simd.i32x8.reduce_add(s)
+}
+
+fn differ(x: [u8], y: [u8]) -> u64 {
+    let s: u64 = 0
+    let i: u64 = 0
+    let n = std.num.min(x.len(), y.len())
+    while i + 8 <= n { s += (std.bytes.load_u64_le(x, i) ^ std.bytes.load_u64_le(y, i)).popcount(); i += 8 }
+    s
+}
+
+/// The numbers of a member, near enough to what was put in.
+fn VecSet.numbers(v: VecSet, id: u32) -> Vec<f32> {
+    let n = v.nodes[id.to_u64()]
+    let out: Vec<f32> = Vec.with_capacity(v.dim)
+    for i in 0..v.dim {
+        out.push(match v.form {
+            .F32 => f32_at(n.raw, i) * n.norm
+            .Q8 => n.raw[i].to_i8().to_f32() / 127.0 * n.most * n.norm
+            .Bin => if (n.raw[i / 8] >> (i % 8).to_u8()) & 1 == 1 { 1.0 } else { -1.0 }
+        })
+    }
+    out
+}
+
+/// Projects a vector down to fewer numbers with random signs that depend only on the place.
+fn project(x: [f32], to: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(to)
+    let by = 1.0 / std.f64.sqrt(to.to_f64())
+    for r in 0..to {
+        let sum: f64 = 0.0
+        let bits: u64 = 0
+        for i in 0..x.len() {
+            if i % 64 == 0 { bits = mix((r << 20) ^ (i / 64) ^ 0x6b76_7665_6374_6f72) }
+            if (bits >> (i % 64)) & 1 == 1 { sum += x[i].to_f64() } else { sum -= x[i].to_f64() }
+        }
+        out.push((sum * by).to_f32())
+    }
+    out
+}
+
+fn mix(x: u64) -> u64 {
+    let z = x.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    z ^ (z >> 31)
+}
+
+// ---- the graph ----
+
+@derive(Copy) struct Near { s: f32, id: u32 }
+
+/// A heap with the most alike on top, or the least.
+fn heap_push(mut h: Vec<Near>, x: Near, most: bool) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 {
+        let p = (i - 1) / 2
+        if (if most { h[i].s <= h[p].s } else { h[i].s >= h[p].s }) { break }
+        let t = h[i]
+        h[i] = h[p]
+        h[p] = t
+        i = p
+    }
+}
+
+fn heap_pop(mut h: Vec<Near>, most: bool) -> Option<Near> {
+    if h.len() == 0 { return .None }
+    let out = h[0]
+    let last = h.try_pop() ?? out
+    if h.len() == 0 { return .Some(out) }
+    h[0] = last
+    let i: u64 = 0
+    loop {
+        let k = i * 2 + 1
+        if k >= h.len() { break }
+        if k + 1 < h.len() && (if most { h[k + 1].s > h[k].s } else { h[k + 1].s < h[k].s }) { k += 1 }
+        if (if most { h[k].s <= h[i].s } else { h[k].s >= h[i].s }) { break }
+        let t = h[i]
+        h[i] = h[k]
+        h[k] = t
+        i = k
+    }
+    .Some(out)
+}
+
+fn VecSet.room(v: VecSet, layer: u64) -> u64 { if layer == 0 { v.m * 2 } else { v.m } }
+
+fn VecSet.next_mark(mut v: VecSet) {
+    if v.mark == 0xffff_ffff { for i in 0..v.marks.len() { v.marks[i] = 0 }; v.mark = 0 }
+    v.mark += 1
+}
+
+/// Walks one layer from `from` towards member 0 and answers the `ef` best, most alike first. With a
+/// test only members that pass it are answered, though the way may lead over others; `looks` says
+/// how many the test may see.
+fn VecSet.seek(mut v: VecSet, from: u32, ef: u64, layer: u64, want: Option<Test>, looks: u64) -> Vec<Near> {
+    v.next_mark()
+    let mark = v.mark
+    let next: Vec<Near> = []
+    let best: Vec<Near> = []
+    let first = Near { s: v.alike(0, from), id: from }
+    v.marks[from.to_u64()] = mark
+    heap_push(mut next, first, true)
+    let left = looks
+    if want is .Some(t) { left = left.saturating_sub(1); if v.passes(from, t) { best.push(first) } } else { best.push(first) }
+    while heap_pop(mut next, true) is .Some(x) {
+        if best.len() >= ef && x.s < best[0].s { break }
+        if left == 0 { break }
+        let n = v.nodes[x.id.to_u64()].links[layer].len()
+        for i in 0..n {
+            let id = v.nodes[x.id.to_u64()].links[layer][i]
+            if v.marks[id.to_u64()] == mark { continue }
+            v.marks[id.to_u64()] = mark
+            let near = Near { s: v.alike(0, id), id }
+            if best.len() >= ef && near.s <= best[0].s { continue }
+            heap_push(mut next, near, true)
+            if want is .Some(t) { if left == 0 { break }; left -= 1; if !v.passes(id, t) { continue } }
+            heap_push(mut best, near, false)
+            if best.len() > ef { let _ = heap_pop(mut best, false) }
+        }
+    }
+    best.sort_by { a, b => if a.s > b.s { Ordering.Less } else if a.s < b.s { Ordering.Greater } else { a.id.cmp(b.id) } }
+    best
+}
+
+/// Goes down from the top to `layer`, always to the most alike neighbour.
+fn VecSet.descend(v: VecSet, layer: u64) -> u32 {
+    let at = v.top
+    let s = v.alike(0, at)
+    let l = v.nodes[at.to_u64()].links.len()
+    while l > layer + 1 {
+        l -= 1
+        let moved = true
+        while moved {
+            moved = false
+            let here = at
+            for i in 0..v.nodes[here.to_u64()].links[l].len() {
+                let id = v.nodes[here.to_u64()].links[l][i]
+                let t = v.alike(0, id)
+                if t > s { s = t; at = id; moved = true }
+            }
+        }
+    }
+    at
+}
+
+fn VecSet.unhook(mut v: VecSet, a: u32, b: u32, layer: u64) {
+    let l = v.nodes[a.to_u64()].links[layer].len()
+    for i in 0..l { if v.nodes[a.to_u64()].links[layer][i] == b { let _ = v.nodes[a.to_u64()].links[layer].swap_remove(i) ?? b; return } }
+}
+
+fn VecSet.join(mut v: VecSet, a: u32, b: u32, layer: u64) {
+    v.nodes[a.to_u64()].links[layer].push(b)
+    v.nodes[b.to_u64()].links[layer].push(a)
+}
+
+/// Makes room at `a` for one more link by dropping the least useful one, if that leaves nobody
+/// alone. False when `near` is no better than what is there.
+fn VecSet.make_way(mut v: VecSet, a: u32, near: f32, layer: u64) -> bool {
+    let l = v.nodes[a.to_u64()].links[layer].clone()
+    let worst: Option<Near> = .None
+    for id in l {
+        if v.nodes[id.to_u64()].links[layer].len() <= v.m / 2 { continue }
+        let s = v.alike(a, id)
+        if s < (if worst is .Some(w) { w.s } else { near }) { worst = .Some(Near { s, id }) }
+    }
+    let .Some(w) = worst else { return false }
+    v.unhook(a, w.id, layer)
+    v.unhook(w.id, a, layer)
+    true
+}
+
+/// Ties member `id`, whose vector is also number 0, into one layer.
+fn VecSet.tie(mut v: VecSet, id: u32, found: [Near], layer: u64) {
+    let want = v.m
+    let picked: Vec<Near> = []
+    let rest: Vec<Near> = []
+    // Prefer neighbours in different directions: one that is closer to a chosen one than to us can
+    // be reached through it.
+    for x in found {
+        if picked.len() >= want { break }
+        if x.id == id { continue }
+        let fresh = true
+        for p in picked { if v.alike(p.id, x.id) > x.s { fresh = false; break } }
+        if fresh { picked.push(x) } else { rest.push(x) }
+    }
+    for x in rest { if picked.len() >= want { break }; picked.push(x) }
+    for i in 0..picked.len() {
+        let x = picked[i]
+        if v.nodes[id.to_u64()].links[layer].contains(x.id) { continue }
+        if v.nodes[x.id.to_u64()].links[layer].len() < v.room(layer) || v.make_way(x.id, x.s, layer) || (i == picked.len() - 1 && v.nodes[id.to_u64()].links[layer].len() == 0) { v.join(id, x.id, layer) }
+    }
+}
+
+/// How many layers a member is part of; depends only on its name, so a replayed log builds the
+/// same graph.
+fn layers_of(name: [u8], m: u64) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for c in name { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01b3) }
+    h = mix(h)
+    let n: u64 = 1
+    while n < HIGHEST && h % m == 0 { h = h / m; n += 1 }
+    n
+}
+
+/// Puts a packed vector in under a name that is not taken.
+fn VecSet.insert(mut v: VecSet, sk: std.crypto.SipKey, name: [u8], move n: Node, ef: u64) -> u32 {
+    let id = v.nodes.len().to_u32()
+    if v.loose.try_pop() is .Some(i) { id = i } else { v.nodes.push(blank_node()); v.marks.push(0) }
+    let layers = layers_of(name, v.m)
+    v.nodes[0].raw = n.raw.clone()
+    v.nodes[0].most = n.most
+    for _ in 0..layers { n.links.push([]) }
+    n.live = true
+    n.at = v.names.add(sk, VName { m: own(name), id }).to_u32()
+    v.bytes += name.len()
+    v.nodes[id.to_u64()] = move n
+    if v.top == 0 { v.top = id } else {
+        let high = v.nodes[v.top.to_u64()].links.len()
+        let l = std.num.min(layers, high)
+        let at = v.descend(l - 1)
+        while l > 0 {
+            l -= 1
+            let found = v.seek(at, ef, l, .None, 0xffff_ffff)
+            v.tie(id, found, l)
+            if found.len() > 0 { at = found[0].id }
+        }
+        if layers > high { v.top = id }
+    }
+    v.bytes += v.nodes[id.to_u64()].mem()
+    id
+}
+
+fn VecSet.remove(mut v: VecSet, sk: std.crypto.SipKey, i: u64) {
+    let id = v.names.ents[i].id
+    v.bytes -= v.names.ents[i].m.len()
+    let _ = v.names.remove(sk, i)
+    if i < v.names.len() { v.nodes[v.names.ents[i].id.to_u64()].at = i.to_u32() }
+    let n = std.mem.replace(mut v.nodes[id.to_u64()], blank_node())
+    v.bytes = v.bytes.saturating_sub(n.mem())
+    if n.attr.len() > 0 { v.attrs -= 1 }
+    v.loose.push(id)
+    for l in 0..n.links.len() { for x in n.links[l] { v.unhook(x, id, l) } }
+    if v.top == id {
+        v.top = 0
+        let high: u64 = 0
+        // Usually one of its neighbours is as high; else look everywhere.
+        for x in n.links[n.links.len() - 1] { high = n.links.len(); v.top = x; break }
+        if high == 0 { for e in v.names.ents { let h = v.nodes[e.id.to_u64()].links.len(); if h > high { high = h; v.top = e.id } } }
+    }
+    // Neighbours that lost a link meet each other instead.
+    for l in 0..n.links.len() {
+        let circle = n.links[l]
+        for a in circle {
+            if v.nodes[a.to_u64()].links[l].len() >= v.room(l) { continue }
+            let best: Option<Near> = .None
+            for b in circle {
+                if a == b || v.nodes[b.to_u64()].links[l].len() >= v.room(l) || v.nodes[a.to_u64()].links[l].contains(b) { continue }
+                let s = v.alike(a, b)
+                if (if best is .Some(x) { s > x.s } else { true }) { best = .Some(Near { s, id: b }) }
+            }
+            if best is .Some(x) { v.join(a, x.id, l) }
+        }
+        for a in circle {
+            if v.nodes[a.to_u64()].links[l].len() > 0 || v.top == a || v.top == 0 { continue }
+            v.nodes[0].raw = v.nodes[a.to_u64()].raw.clone()
+            v.nodes[0].most = v.nodes[a.to_u64()].most
+            if l >= v.nodes[v.top.to_u64()].links.len() { continue }
+            let at = v.descend(l)
+            if at == a { at = v.top }
+            let found = v.seek(at, 64, l, .None, 0xffff_ffff)
+            v.tie(a, found, l)
+        }
+    }
+}
+
+/// The `k` members most like number 0.
+fn VecSet.search(mut v: VecSet, k: u64, ef: u64, all: bool, want: Option<Test>, looks: u64) -> Vec<Near> {
+    if v.top == 0 || k == 0 { return [] }
+    if all || v.names.len() <= SCAN_ALL {
+        let best: Vec<Near> = []
+        for e in v.names.ents {
+            let near = Near { s: v.alike(0, e.id), id: e.id }
+            if best.len() >= k && near.s <= best[0].s { continue }
+            if want is .Some(t) { if !v.passes(e.id, t) { continue } }
+            heap_push(mut best, near, false)
+            if best.len() > k { let _ = heap_pop(mut best, false) }
+        }
+        best.sort_by { a, b => if a.s > b.s { Ordering.Less } else if a.s < b.s { Ordering.Greater } else { a.id.cmp(b.id) } }
+        return best
+    }
+    let at = v.descend(0)
+    let out = v.seek(at, std.num.max(ef, k), 0, want, looks)
+    out.truncate(k)
+    out
+}
+
+fn VecSet.name(v: VecSet, id: u32) -> [u8] from { v } { v.names.ents[v.nodes[id.to_u64()].at.to_u64()].m }
+
+fn VecSet.set_attr(mut v: VecSet, id: u32, a: [u8]) {
+    let n = id.to_u64()
+    if v.nodes[n].attr.len() > 0 { v.attrs -= 1 }
+    v.bytes -= v.nodes[n].attr.cap()
+    v.nodes[n].attr = own(a)
+    v.bytes += v.nodes[n].attr.cap()
+    if a.len() > 0 { v.attrs += 1 }
+}
+
+// ---- on disk ----
+
+fn VecSet.dump(v: VecSet, mut b: std.bytes.Bytes) {
+    b.push_byte(match v.form { .F32 => 0, .Q8 => 1, .Bin => 2 })
+    b.push_u64_le(v.dim)
+    b.push_u64_le(v.from)
+    b.push_u64_le(v.m)
+    b.push_u64_le(v.names.len())
+    b.push_u64_le(if v.top == 0 { 0 } else { v.nodes[v.top.to_u64()].at.to_u64() })
+    for e in v.names.ents {
+        let n = v.nodes[e.id.to_u64()]
+        put_bytes(mut b, e.m)
+        put_bytes(mut b, n.attr)
+        b.push_u32_le(n.norm.to_bits())
+        b.push_u32_le(n.most.to_bits())
+        b.push_bytes(n.raw)
+        b.push_byte(n.links.len().to_u8())
+        // Links are written as places in this list, which is what they are after loading.
+        for l in n.links { b.push_u16_le(l.len().to_u16()); for x in l { b.push_u32_le(v.nodes[x.to_u64()].at) } }
+    }
+}
+
+fn load_vecs(sk: std.crypto.SipKey, d: [u8], mut at: u64) -> Option<VecSet> {
+    if at >= d.len() { return .None }
+    let form: Form = match d[at] { 0 => .F32, 1 => .Q8, 2 => .Bin, _ => { return .None } }
+    at += 1
+    let dim = take_u64(d, mut at)
+    let from = take_u64(d, mut at)
+    let m = take_u64(d, mut at)
+    let n = take_u64(d, mut at)
+    let top = take_u64(d, mut at)
+    if dim == 0 || dim > MOST_DIMS || from > MOST_DIMS || m < 4 || m > 4096 || n == 0 || n > d.len() || top >= n { return .None }
+    let v = VecSet.of(form, dim, from, m)
+    let size = raw_size(form, dim)
+    for i in 0..n {
+        let name = own(take_bytes(d, mut at))
+        let attr = own(take_bytes(d, mut at))
+        if at >= d.len() || at + 9 + size > d.len() || v.names.find(sk, name).is_some() { return .None }
+        let x = blank_node()
+        x.norm = std.f32.from_bits(std.bytes.load_u32_le(d, at))
+        x.most = std.f32.from_bits(std.bytes.load_u32_le(d, at + 4))
+        x.raw = own(d[at + 8..at + 8 + size])
+        x.attr = move attr
+        x.live = true
+        at += 8 + size
+        let layers = d[at].to_u64()
+        at += 1
+        if layers == 0 || layers > HIGHEST { return .None }
+        for _ in 0..layers {
+            if at + 2 > d.len() { return .None }
+            let k = std.bytes.load_u16_le(d, at).to_u64()
+            at += 2
+            if at + k * 4 > d.len() { return .None }
+            let l: Vec<u32> = Vec.with_capacity(k)
+            for j in 0..k { let y = std.bytes.load_u32_le(d, at + j * 4); if y.to_u64() >= n || y.to_u64() == i { return .None }; l.push(y + 1) }
+            at += k * 4
+            x.links.push(move l)
+        }
+        if x.attr.len() > 0 { v.attrs += 1 }
+        v.bytes += name.len() + x.mem()
+        x.at = v.names.add(sk, VName { m: move name, id: (i + 1).to_u32() }).to_u32()
+        v.nodes.push(move x)
+        v.marks.push(0)
+    }
+    v.top = (top + 1).to_u32()
+    // A payload may come from anyone: every link has to be answered from the other side.
+    for i in 1..v.nodes.len() {
+        for l in 0..v.nodes[i].links.len() {
+            for j in 0..v.nodes[i].links[l].len() {
+                let y = v.nodes[i].links[l][j].to_u64()
+                if l >= v.nodes[y].links.len() { return .None }
+                let back: u64 = 0
+                for z in v.nodes[y].links[l] { if z.to_u64() == i { back += 1 } }
+                if back != 1 { return .None }
+            }
+        }
+    }
+    .Some(move v)
+}
