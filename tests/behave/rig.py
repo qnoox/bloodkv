@@ -16,16 +16,17 @@ def free_port():
 class Server:
     """One bloodkv process. `Server("--maxmemory", "10mb")`"""
 
-    def __init__(self, *args, dir=None, port=None):
+    def __init__(self, *args, dir=None, port=None, conf=None, start=True):
         self.port = port or free_port()
         self.dir = dir or tempfile.mkdtemp(prefix="bloodkv-test-")
-        self.args = list(args)
-        self.start()
+        self.args, self.conf = list(args), [conf] if conf else []
+        if start:
+            self.start()
 
-    def start(self):
+    def start(self, wait=True):
         self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
-        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--dir", self.dir, *self.args], stdout=self.log, stderr=self.log, start_new_session=True)
-        for _ in range(200):
+        self.p = subprocess.Popen([BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.dir], stdout=self.log, stderr=self.log, start_new_session=True)
+        for _ in range(200 if wait else 0):
             try:
                 # A port can still belong to a server that was just killed, so ask for an answer.
                 with socket.create_connection(("127.0.0.1", self.port), 1) as c:
@@ -37,7 +38,8 @@ class Server:
                 if self.p.poll() is not None:
                     raise RuntimeError("server did not start: " + self.output())
                 time.sleep(0.02)
-        raise RuntimeError("server does not answer")
+        if wait:
+            raise RuntimeError("server does not answer")
 
     def output(self):
         return open(os.path.join(self.dir, "stderr.txt"), errors="replace").read()
