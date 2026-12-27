@@ -1,0 +1,53 @@
+#!/bin/bash
+# Runs every test there is, or those named.
+#
+#   tests/run.sh path/to/bloodkv [unit] [behave] [crash] [fuzz] [valkey] [clients]
+#
+# Needs python3; what else a part needs, it leaves out with a word when it is missing.
+#   unit     the tests inside the packages, with the Blood toolchain
+#   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
+#   crash    SIGKILL while clients write, then: is everything there that was acknowledged?
+#   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path)
+#   valkey   the test suite of Valkey 8.0.6
+#   clients  client libraries of ten languages
+set -u
+cd "$(dirname "$0")/.." || exit 2
+bin=$(realpath "$1") || exit 2; shift
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave crash fuzz valkey clients)
+out=build/tests; mkdir -p "$out"
+bad=()
+say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
+port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+file() { # name, command...: run it, show the last line, or everything when it fails
+  local log="$out/$1.txt"; shift
+  if "$@" > "$log" 2>&1; then tail -1 "$log"; else cat "$log"; return 1; fi
+}
+export -f file; export out
+
+unit() {
+  export PATH="$HOME/.blood/bin:$PATH"
+  command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
+  local r=0; for p in engine store lua; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+}
+behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
+crash() { file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)"; }
+fuzz() {
+  local ref=${REFERENCE:-$(command -v valkey-server || command -v redis-server)} a b r
+  [ -n "$ref" ] || { echo "left out: neither valkey-server nor redis-server found"; return; }
+  a=$(port); b=$(port)
+  "$bin" --port "$a" --dir "$(mktemp -d)" --appendonly no > "$out/fuzz-ours.txt" 2>&1 & local ours=$!
+  "$ref" --port "$b" --save '' > "$out/fuzz-theirs.txt" 2>&1 & local theirs=$!
+  sleep 1
+  "$ref" --version | cut -c1-60
+  local loose=(); "$ref" --version | grep -q 'v=7' && loose=(--loose) # older ones differ in a few known replies
+  echo strings bits lists hashes sets zsets generic streams geo hll | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
+    'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
+  r=$?
+  kill $ours $theirs; wait $ours $theirs 2> /dev/null; return $r
+}
+valkey() { tests/valkey/run.sh "$bin"; }
+clients() { tests/clients/run.sh "$bin"; }
+
+for p in "${parts[@]}"; do say "$p"; "$p" || bad+=("$p"); done
+say "$([ ${#bad[@]} -eq 0 ] && echo "all of it passed: ${parts[*]}" || echo "FAILED: ${bad[*]}")"
+[ ${#bad[@]} -eq 0 ]

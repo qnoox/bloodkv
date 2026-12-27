@@ -53,6 +53,15 @@ class Conn:
             self.fill()
 
     def exact(self, n):
+        if n > 1 << 20 and len(self.buf) < n + 2:
+            parts, have = [self.buf], len(self.buf)
+            while have < n + 2:
+                d = self.s.recv(1 << 20)
+                if not d:
+                    raise ConnectionError("closed")
+                parts.append(d)
+                have += len(d)
+            self.buf = b"".join(parts)
         while len(self.buf) < n + 2:
             self.fill()
         r, self.buf = self.buf[:n], self.buf[n + 2:]
