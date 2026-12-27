@@ -154,6 +154,29 @@ def test_waiting_for_something():
         eq(x.get("/llen/q"), (200, {"result": 1}))
 
 
+def test_a_pause_holds_writes():
+    with Server() as s:
+        c, w, x = s.client(), Web(s.port), Web(s.port)
+        eq(w.get("/set/a/1"), (200, {"result": "OK"}))
+        for path, body, want in (("/", b'["INCR","a"]', {"result": 2}), ("/pipeline", b'[["GET","a"],["INCR","a"],["INCR","a"]]', [{"result": "2"}, {"result": 3}, {"result": 4}]),
+                                 ("/multi-exec", b'[["INCR","a"],["GET","a"]]', [{"result": 5}, {"result": "5"}])):
+            was = c.call("get", "a")
+            eq(c.call("client", "pause", 60000, "write"), "OK")
+            w.send("POST", path, body)
+            time.sleep(0.05)
+            eq(x.get("/get/a"), (200, {"result": was.decode()}))
+            eq(c.call("client", "unpause"), "OK")
+            eq(json.loads(w.reply()[1]), want)
+        c.call("client", "pause", 60000)
+        w.send("GET", "/get/a")
+        w.s.settimeout(0.05)
+        try: assert False, w.reply()
+        except TimeoutError: pass
+        w.s.settimeout(10)
+        c.call("client", "unpause")
+        eq(json.loads(w.reply()[1]), {"result": "5"})
+
+
 def test_base64_answers():
     with Server() as s:
         w = Web(s.port)
