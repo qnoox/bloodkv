@@ -8,6 +8,7 @@ pub struct Db {
     turn: std.sync.Atomic<u64> // which shard gives up a key next
     names: Vec<u16> // open-addressed: hash of a command name to its row + 1, or to an entry in `renamed`
     renamed: Vec<Renamed>
+    solo: std.sync.Mutex<u8> // held by a script from beginning to end, and by whoever needs one instant of all shards
 }
 
 /// Builds an empty database. `shards` is rounded up to a power of two, at most 256.
@@ -28,11 +29,12 @@ pub fn Db.new(shards: u64, dbs: u64, sk: std.crypto.SipKey, seed: u64) -> Db {
         let v: Vec<Shard> = [Shard.new(i, sk, dbs, seed)]
         cells.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move v)))
     }
-    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names, renamed: [] }
+    Db { cells: move cells, mask: n - 1, sk, turn: std.sync.Atomic.new(0), names: move names, renamed: [], solo: std.sync.Mutex.new(0) }
 }
 
 pub fn Db.close(move db: Db) {
-    let Db { cells, .. } = move db
+    let Db { cells, solo, .. } = move db
+    let _ = std.sync.Mutex.into_inner(move solo)
     cells.drain_with { move c => let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move c)) }
 }
 
@@ -226,12 +228,64 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
     }
 }
 
+/// For a script. The caller has seen to it that no other thread runs commands; the log and snapshots
+/// are kept away here. So shards need locking only while a command touches them, and most scripts
+/// touch one or two.
+pub fn Db.loosely(db: Db, f: (mut World) -> ()) {
+    std.sync.Mutex.with(db.solo) { mut _x =>
+        let w = World.none(db)
+        w.at = Vec.filled(db.shards(), 0)
+        w.loose = true
+        f(mut w)
+    }
+}
+
+/// Runs a command in a world, locking what it needs first if the world is a loose one.
+@inline
+pub fn Db.run_in(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    if w.loose { db.run_loose(mut w, mut c, sp, a, mut o) } else { w.run(mut c, sp, a, mut o) }
+}
+
+fn Db.run_loose(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
+    let ids: Vec<u64> = []
+    if sp.scope == .One { let at = sp.first.to_u64(); if at < a.n() { ids.push(db.shard_of(a.get(at))) } }
+    else if sp.scope == .All { for i in 0..db.shards() { ids.push(i) } }
+    else {
+        let at: Vec<u64> = []
+        try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
+        for i in at { note_shard(mut ids, db.shard_of(a.get(i))) }
+        ids.sort()
+    }
+    if ids.len() == 0 { ids.push(0) }
+    db.lend(ids, mut w) { mut w => w.run(mut c, sp, a, mut o) }
+}
+
+/// Locks shards for a loose world while `f` runs, in ascending order.
+pub fn Db.lend(db: Db, ids: [u64], mut w: World, f: (mut World) -> ()) {
+    for i in ids { if !w.touched.contains(i) { w.touched.push(i) } }
+    db.hold_rest(ids, 0, mut w, f)
+}
+
+/// Every shard, for a loose world.
+pub fn Db.lend_all(db: Db, mut w: World, f: (mut World) -> ()) {
+    let ids: Vec<u64> = []
+    for i in 0..db.shards() { ids.push(i) }
+    db.lend(ids, mut w, f)
+}
+
+/// Writes down what a script did.
+pub fn Db.batch_end(db: Db, mut w: World, mut c: Call) {
+    if w.parts == 0 { w.batch = false; return }
+    let ids = w.touched.clone()
+    ids.sort()
+    db.hold_rest(ids, 0, mut w) { mut w => w.batch_end(mut c) }
+}
+
 pub fn note_shard(mut ids: Vec<u64>, i: u64) { if !ids.contains(i) { ids.push(i) } }
 
 /// Locks the given shards, which must be in ascending order, and hands them out together.
 pub fn Db.hold(db: Db, ids: [u64], f: (mut World) -> ()) {
     let w = World { held: Vec.with_capacity(ids.len()), at: Vec.filled(db.shards(), 0), sk: db.sk, mask: db.mask, all: ids.len() == db.shards(), batch: false, batched: std.bytes.Bytes.new(), parts: 0 }
-    for i in 0..ids.len() { w.at[ids[i]] = i.to_u8() }
     db.hold_rest(ids, 0, mut w, f)
 }
 
@@ -246,6 +300,7 @@ fn Db.hold_rest(db: Db, ids: [u64], at: u64, mut w: World, f: (mut World) -> ())
     let cells = db.cells.view_linear()
     let i = ids[at]
     std.sync.Mutex.with(cells[i].value) { mut v =>
+        w.at[i] = at.to_u8()
         w.held.push(std.mem.take(mut v))
         db.hold_rest(ids, at + 1, mut w, f)
         v = w.held.pop() ?? []
