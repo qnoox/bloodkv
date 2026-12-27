@@ -238,6 +238,9 @@ pub fn Conn.show_owed(mut cn: Conn, srv: Server, id: u64, n: u64) {
 }
 
 /// Undoes everything the connection registered elsewhere.
+/// Whether seeing it off means touching the data.
+pub fn Conn.tied(cn: Conn) -> bool { cn.blocked || cn.track || cn.eyes.len() > 0 }
+
 pub fn Conn.leave(mut cn: Conn, srv: Server, mut cx: Cx) {
     if cn.blocked { let _ = cancel(srv, cn.to); cn.blocked = false }
     cn.unwatch(srv)
@@ -314,8 +317,16 @@ fn feed_other(srv: Server, mut cx: Cx, mut cn: Conn) -> bool needs { std.sys.Clo
 }
 
 /// Runs every whole command in the buffer.
+@inline
 pub fn feed(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief } {
     if cn.blocked || cn.quit || cn.dead || cn.parked { return }
+    // Each command looks for itself whether a script runs.
+    set_amid(srv, cx.id, 1)
+    feed_all(srv, mut cx, mut cn)
+    step_out(srv, cx.id)
+}
+
+fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief } {
     cx.refresh(srv)
     if cn.talk != .Resp && !feed_other(srv, mut cx, mut cn) { return }
     if cn.rx.len() > cx.conf.query_max { cn.quit = true; cn.rx = std.bytes.Bytes.new(); bump(srv.meters.view_linear()[cx.id], M_QFULL, 1); return }
@@ -411,7 +422,8 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     let .Some(row) = srv.db.lookup(a.get(0)) else { refuse(mut cn, unknown(a)); return }
     let sp = engine.spec(row)
     if cn.stray && std.sync.Atomic.load(srv.running, .Relaxed) == 0 { cn.stray = false; cn.unwatch(srv) }
-    if ((sp.flags & engine.SCR) != 0 || (sp.id == .Exec && cn.heavy)) && !cx.at_large && !(cn.multi && sp.id != .Exec) && std.sync.Atomic.load(srv.busy, .Relaxed) == 0 { cn.parked = true; return }
+    let script = ((sp.flags & engine.SCR) != 0 && !cn.multi) || (sp.id == .Exec && cn.heavy)
+    if script && !cx.at_large && std.sync.Atomic.load(srv.busy, .Relaxed) == 0 { cn.parked = true; return }
     let full = row
     let each = M_EACH + row * 4
     cn.now.cmd = row + 1
@@ -437,7 +449,12 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if !cn.multi || runs_in_multi(sp.id) { show_monitors(srv, started, cn.db, cn.now.addr, a) }
     }
     if (sp.flags & engine.W) != 0 && std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0 && cx.conf.persist { refuse(mut cn, "MISCONF Errors writing to the log: ${fault(srv)}"); bump(m[cx.id], each + 2, 1); return }
-    if std.sync.Atomic.load(srv.running, .Relaxed) != 0 && !wait_turn(srv, cn, sp, a) {
+    let clear = std.sync.Atomic.load(srv.running, .SeqCst) == 0 || wait_turn(srv, cx.id, cn, sp, a)
+    if script && clear {
+        if !cx.at_large { cn.parked = true; return }
+        while clear && !claim(srv, cx.id, cx.clock.us()) { clear = wait_turn(srv, cx.id, cn, sp, a) }
+    }
+    if !clear {
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
         bump(m[cx.id], each + 2, 1); return }
     if cn.multi && !runs_in_multi(sp.id) {
@@ -449,7 +466,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         return
     }
     let start = mark
-    if cx.conf.maxmemory > 0 && !cx.c.frozen && over(srv, cx) {
+    if cx.conf.maxmemory > 0 && !cx.c.frozen && over(srv, cx) && std.sync.Atomic.load(srv.running, .Relaxed) == 0 {
         let near: Vec<u8> = []
         let fits = make_room_near(srv, mut cx, cn.to, mut near)
         if near.len() > 0 { cn.o.b.push_bytes(near); start = cn.o.b.len() }
@@ -479,6 +496,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         special(srv, mut cx, mut cn, sp, a, mut w, mut o)
         o.v3 = cn.o.v3
         cn.o = move o
+        if script { release(srv, cx.id) }
         if sp.id == .Exec && std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 { show_monitors(srv, started, cn.db, cn.now.addr, a) }
         if cx.libs_new { cx.libs_new = false; note_libs(srv, mut cx, mut cn) }
     }

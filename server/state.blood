@@ -25,6 +25,7 @@ pub struct Server {
     libs_ver: std.sync.Atomic<u64>  // moves when functions change
     run: std.sync.Mutex<Running>
     running: std.sync.Atomic<i64>  // since when a script runs, or 0
+    put_off: std.sync.Atomic<u64>  // something waits for its end
     busy: std.sync.Atomic<u64>     // and it takes too long
     kill: std.sync.Atomic<u64>
     disk: Disk
@@ -76,7 +77,8 @@ pub const M_FREED: u64 = 7   // values freed in the background
 pub const M_CROWDED: u64 = 15
 pub const M_SCRIPTS: u64 = 16
 pub const M_DENIED: u64 = 11 // by reason: login, command, key, channel
-pub const M_EACH: u64 = 17 // from here, four per command: calls, µs, rejected, failed
+pub const M_AMID: u64 = 17   // not a count: 1 while this thread may lock the data, see `enter`
+pub const M_EACH: u64 = 18 // from here, four per command: calls, µs, rejected, failed
 
 @inline
 pub fn bump(m: Vec<std.sync.Atomic<u64>>, i: u64, by: u64) {
@@ -91,9 +93,60 @@ pub fn meter(srv: Server, i: u64) -> u64 {
     n
 }
 
+// ---- who may touch the data ----
+//
+// A script holds all data for as long as it runs. Whoever waited for a lock meanwhile could not even
+// pass on SCRIPT KILL. So a thread first says that it is about to touch the data, and only then looks
+// whether a script runs. A script does it the other way around: it says that it runs, then waits until
+// nobody is amid something. One of the two always sees the other.
+
+/// Says that this thread is about to touch the data. False when a script has it; then it must not.
+@inline
+pub fn enter(srv: Server, id: u64) -> bool {
+    let me = srv.meters.view_linear()[id].view_linear()
+    std.sync.Atomic.store(me[M_AMID], 1, .SeqCst)
+    if std.sync.Atomic.load(srv.running, .SeqCst) == 0 { return true }
+    std.sync.Atomic.store(me[M_AMID], 0, .Release)
+    false
+}
+
+@inline
+pub fn step_out(srv: Server, id: u64) { set_amid(srv, id, 0) }
+
+@inline
+pub fn set_amid(srv: Server, id: u64, on: u64) {
+    let me = srv.meters.view_linear()[id].view_linear()
+    std.sync.Atomic.store(me[M_AMID], on, .SeqCst)
+}
+
+/// Takes the data for a script on thread `id`. False when another one runs.
+pub fn claim(srv: Server, id: u64, began: i64) -> bool needs { std.sys.Clock } {
+    if !std.sync.Atomic.compare_exchange(srv.running, 0, std.num.max(began, 1), .SeqCst, .Relaxed).1 { return false }
+    std.sync.Atomic.store(srv.kill, 0, .Release)
+    let ms = srv.meters.view_linear()
+    for t in 0..ms.len() {
+        if t == id { continue }
+        let v = ms[t].view_linear()
+        let tries: u64 = 0
+        while std.sync.Atomic.load(v[M_AMID], .SeqCst) != 0 {
+            tries += 1
+            if tries > 200 { std.sys.Clock.sleep(std.time.Duration { ns: 5_000 }) }
+        }
+    }
+    true
+}
+
+/// Hands the data back. The thread itself may go on touching it.
+pub fn release(srv: Server, id: u64) {
+    std.sync.Atomic.store(srv.busy, 0, .Release)
+    set_amid(srv, id, 1)
+    std.sync.Atomic.store(srv.running, 0, .SeqCst)
+    if std.sync.Atomic.load(srv.put_off, .SeqCst) != 0 { std.sync.Atomic.store(srv.put_off, 0, .Release); nudge_all(srv) }
+}
+
 pub fn reset_meters(srv: Server) {
     let ms = srv.meters.view_linear()
-    for t in 0..ms.len() { let v = ms[t].view_linear(); for i in 0..v.len() { if i != M_CHANGES { std.sync.Atomic.store(v[i], 0, .Relaxed) } } }
+    for t in 0..ms.len() { let v = ms[t].view_linear(); for i in 0..v.len() { if i != M_CHANGES && i != M_AMID { std.sync.Atomic.store(v[i], 0, .Relaxed) } } }
     std.sync.Mutex.with(srv.tally) { mut t => t.errors.clear() }
 }
 

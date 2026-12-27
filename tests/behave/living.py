@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
 runs twice, once with io_uring and once with plain polling."""
-import math, os, signal, socket, threading, time
+import math, os, random, signal, socket, threading, time
 import rig
 from rig import Err, eq, fails, main, until
 
@@ -135,6 +135,37 @@ def test_slow_scripts_hold_nobody_up():
         s.p.wait(10)
         s.start()
         eq(s.client().call("ping"), "PONG")
+
+
+@both
+def test_scripts_among_everything():
+    """Scripts, plain commands, blocked clients, watchers and people who leave, on every reactor at once."""
+    with Server("--busy-reply-threshold", "20") as s:
+        end, bad = time.time() + 2.5, []
+        def go(k):
+            r = random.Random(k)
+            c, asked = s.client(), 0
+            try:
+                while time.time() < end:
+                    n = r.randrange(9)
+                    c.s.settimeout(5)
+                    if n == 0: x = c.call("eval", "local t = 0 for i = 1, tonumber(ARGV[1]) do t = t + i end return redis.call('incr', 'n')", 0, r.choice((1, 1000, 1000000)))
+                    elif n == 1:
+                        c.call("multi"); c.call("eval", "return redis.call('incr', 'n')", 0); c.call("incr", "n"); x = c.call("exec")
+                    elif n == 2: c.call("watch", "n"); c.close(); c = s.client()
+                    elif n == 3: c.send("blpop", "never", 0); c.close(); c = s.client()
+                    elif n == 4: c.send("eval", "return 1", 0); c.close(); c = s.client()
+                    elif n == 5: x = c.call("script", "kill")
+                    elif n == 6: x = c.call("blpop", "none", 0.01)
+                    else: x = c.call("set", "k%d" % r.randrange(100), "v")
+                    asked += 1
+                if asked < 20: bad.append("only %d answers" % asked)
+            except Exception as e: bad.append((k, n, repr(e)))
+        ts = [threading.Thread(target=go, args=(k,)) for k in range(24)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        eq(bad, [])
+        until(lambda: b"connected_clients:1\r" in s.client().call("info", "clients") or b"connected_clients:2\r" in s.client().call("info", "clients"))
+        assert b"blocked_clients:0\r" in s.client().call("info", "clients")
 
 
 @both
