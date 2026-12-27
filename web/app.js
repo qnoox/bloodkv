@@ -17,7 +17,11 @@ const fill = (box, ...kids) => { box.replaceChildren(...kids.flat().filter((x) =
 
 // ---- talking to the server ----
 
-const state = { auth: sessionStorage.getItem("auth") || "", db: Number(sessionStorage.getItem("db") || 0), key: null, at: null, cursor: "0", names: 0, words: new Map() };
+/** What survives a reload, where the browser lets us keep something. */
+const kept = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
+const keep = (k, v) => { try { sessionStorage.setItem(k, v); } catch { } };
+
+const state = { auth: kept("auth") || "", db: Number(kept("db") || 0), key: null, at: null, cursor: "0", names: 0, words: new Map() };
 
 const strict = new TextDecoder("utf-8", { fatal: true });
 /** Bytes that are no text show like redis-cli shows them. `raw` marks values that must not be edited as text. */
@@ -149,13 +153,15 @@ async function show(name, at) {
 }
 
 function expiry(key, ttl) {
-  const ask = safe(async () => {
-    const s = prompt("Forget this key after how many seconds? Leave it empty to keep it.", ttl > 0 ? Math.ceil(ttl / 1000) : "");
-    if (s === null) return;
-    await (s.trim() ? run("EXPIRE", key, s.trim()) : run("PERSIST", key));
-    await show(key);
-  });
-  return el("button", { onclick: ask, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
+  const change = (e) => {
+    const s = el("input", { type: "number", min: "1", step: "1", "aria-label": "Seconds until it expires", placeholder: "seconds", value: ttl > 0 ? Math.ceil(ttl / 1000) : "" });
+    const set = safe(async (forever) => { await (forever ? run("PERSIST", key) : run("EXPIRE", key, s.value)); await show(key); });
+    const f = el("form", { class: "expiry", onsubmit: (x) => { x.preventDefault(); if (s.value) set(false); } }, "expires in", s, "s", el("button", {}, "Set"),
+      ttl > 0 ? el("button", { type: "button", onclick: () => set(true) }, "Never") : null, el("button", { type: "button", class: "quiet", onclick: () => safe(show)(key) }, "Cancel"));
+    f.addEventListener("keydown", (x) => { if (x.key === "Escape") safe(show)(key); });
+    e.currentTarget.replaceWith(f); s.focus(); s.select();
+  };
+  return el("button", { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
 }
 
 function pretty(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
@@ -236,13 +242,13 @@ function lay(x, pad = "") {
   return pad || /^\s|\s$|^$/.test(s) ? JSON.stringify(s) : s;
 }
 
-const past = JSON.parse(sessionStorage.getItem("lines") || "[]"); let place = past.length;
+const past = JSON.parse(kept("lines") || "[]"); let place = past.length;
 
 async function submit(line) {
   const out = $("out");
   out.append(el("div", { class: "q" }, line));
   past.push(line); if (past.length > 200) past.shift(); place = past.length;
-  try { sessionStorage.setItem("lines", JSON.stringify(past)); } catch { }
+  keep("lines", JSON.stringify(past));
   try { out.append(el("div", {}, lay(await run(...split(line))))); } catch (e) { if (e instanceof Locked) return trouble(e); out.append(el("div", { class: "bad" }, `(error) ${e.message}`)); }
   out.scrollTop = out.scrollHeight;
 }
@@ -367,10 +373,10 @@ const go = safe(async () => {
 $("login").addEventListener("submit", (e) => {
   e.preventDefault();
   const bytes = new TextEncoder().encode(`${$("user").value || "default"}:${$("pass").value}`);
-  state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); sessionStorage.setItem("auth", state.auth); go();
+  state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); keep("auth", state.auth); go();
 });
-$("leave").addEventListener("click", () => { sessionStorage.clear(); location.reload(); });
-$("db").addEventListener("change", () => { state.db = Number($("db").value); sessionStorage.setItem("db", state.db); state.key = null; nothing(); go(); });
+$("leave").addEventListener("click", () => { try { sessionStorage.clear(); } catch { } location.reload(); });
+$("db").addEventListener("change", () => { state.db = Number($("db").value); keep("db", state.db); state.key = null; nothing(); go(); });
 let soon; $("pattern").addEventListener("input", () => { clearTimeout(soon); soon = setTimeout(safe(() => load_keys()), 200); });
 $("find").addEventListener("submit", (e) => { e.preventDefault(); safe(() => load_keys())(); });
 $("new").addEventListener("click", () => editor(null, ""));

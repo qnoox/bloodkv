@@ -94,9 +94,10 @@ def test_strangers_get_little():
     with Server("--requirepass", "pw") as s:
         def ask(data):
             r = socket.create_connection(("127.0.0.1", s.port), 5)
-            r.sendall(data)
             got = b""
             try:
+                try: r.sendall(data)
+                except BrokenPipeError: return got, True  # shown the door before the end of the sentence
                 while True:
                     x = r.recv(1000)
                     if not x: return got, True
