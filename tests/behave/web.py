@@ -322,6 +322,7 @@ def test_live_messages():
         eq(p.head()[1]["content-type"], "text/event-stream")
         eq(Web(s.port).get("/publish/news/x")[1], {"result": 2})
         until(lambda: b"pmessage,ne*,news,x" in p.s.recv(1000))
+        eq(lines(1), [b":"]) # a sign of life after five quiet seconds
         w.s.close(); p.s.close()
         until(lambda: c.call("pubsub", "numsub", "news") == [b"news", 0] and c.call("pubsub", "numpat") == 0)
         eq(Web(s.port).get("/subscribe")[0], 400)

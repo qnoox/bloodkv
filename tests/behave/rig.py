@@ -137,6 +137,7 @@ def main(names, server=None):
             print("ok   %-44s %5.2fs" % (name, time.time() - t), flush=True)
         except Exception:
             bad += 1
+            FAILED.append(name)
             print("FAIL %s\n%s" % (name, traceback.format_exc()), flush=True)
             if srv and srv.p.poll() is not None:
                 print("     the server stopped:\n" + srv.output()[-3000:])
