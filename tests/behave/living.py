@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
 runs twice, once with io_uring and once with plain polling."""
-import math, os, random, signal, socket, threading, time
+import math, os, random, re, signal, socket, threading, time
 import rig
 from rig import Err, eq, fails, main, until
 
@@ -270,11 +270,55 @@ def test_settings_in_any_form():
         try:
             for k, v in want.items(): eq((args, s.client().call("config", "get", k)[1]), (args, v))
         finally: s.stop()
-    for args, say in ((["--port"], "port"), (["--nonsense", "1"], "nonsense"), (["--maxmemory", "lots"], "maxmemory"), (["what"], "what")):
+    for args, say in ((["--port"], "port"), (["--nonsense", "1"], "nonsense"), (["--maxmemory", "lots"], "maxmemory"), (["what"], "what"),
+                      (["--max-memory", "1"], "did you mean 'maxmemory'?"), (["--unixsocketperm", "9"], "chmod")):
         s = rig.Server(*args, start=False)
         s.start(wait=False)
         assert s.p.wait(5) != 0
         assert say in s.output(), (args, s.output())
+
+
+@both
+def test_a_socket_in_the_file_system():
+    at = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "kv.sock")
+    s = Server("--unixsocket", at, "--unixsocketperm", "770")
+    eq(os.stat(at).st_mode & 0o777, 0o770)
+    c = rig.Conn(at)
+    eq(c.many([("set", "k", "x" * 500_000), ("get", "k"), ("dbsize",)]), ["OK", b"x" * 500_000, 1])
+    assert b"addr=%s:0 " % at.encode() in c.call("client", "info")
+    eq(s.client().call("get", "k"), b"x" * 500_000)
+    cli = [rig.BIN, "cli", "-s", at, "dbsize"]
+    eq(rig.subprocess.run(cli, capture_output=True).stdout, b"1\n")
+    t = rig.Server("--unixsocket", at, start=False)
+    t.start(wait=False)
+    assert t.p.wait(5) != 0 and "another server" in t.output()
+    s.kill()
+    assert os.path.exists(at)
+    s.start(); eq(rig.Conn(at).call("ping"), "PONG")  # in place of the one left behind
+    eq(s.stop(), 0)
+    assert not os.path.exists(at)
+    assert b"cannot reach" in rig.subprocess.run(cli, capture_output=True).stderr
+    s.port = 0; s.start(wait=False)  # and without any port
+    rig.until(lambda: os.path.exists(at)); eq(rig.Conn(at).call("get", "k"), b"x" * 500_000)
+    eq(s.stop(), 0)
+
+
+def test_the_newer_internet_protocol():
+    try: rig.socket.create_server(("::1", 0), family=rig.socket.AF_INET6).close()
+    except OSError: return  # this machine has none
+    with Server("--bind", "127.0.0.1 ::1") as s:
+        c = rig.Conn(s.port, host="::1")
+        assert re.search(rb" addr=\[::1\]:\d+ laddr=\[::1\]:%d " % s.port, c.call("client", "info")), c.call("client", "info")
+        eq(rig.subprocess.run([rig.BIN, "cli", "-h", "::1", "-p", str(s.port), "ping"], capture_output=True).stdout, b"PONG\n")
+
+
+def test_files_are_private():
+    with Server("--appendfsync", "always") as s:
+        s.client().call("set", "a", 1)
+        for f in os.listdir(s.dir):
+            if f != "stderr.txt": eq((f, os.stat(os.path.join(s.dir, f)).st_mode & 0o077), (f, 0))
+        soft = [l.split()[3] for l in open("/proc/%d/limits" % s.p.pid) if l.startswith("Max open files")] if os.path.exists("/proc/self/limits") else ["99999"]
+        assert int(soft[0]) >= 10_000 or "files may be open" in s.output()
 
 
 def test_sorting_shows_only_what_one_may_read():
