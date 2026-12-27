@@ -122,11 +122,10 @@ def test_slow_scripts_hold_nobody_up():
         a.send("eval", "while true do end", "0")
         until(lambda: isinstance(b.call("get", "x"), Err))
         fails(b.call("get", "x"), "BUSY")
-        eq(b.call("ping") if False else "", "")
-        w = rig.Conn(s.port)  # new clients are still let in
+        w = rig.Conn(s.port)  # a new client is still let in
         fails(w.call("set", "x", "1"), "BUSY")
         eq(b.call("script", "kill"), "OK")
-        fails(a.read(), "ERR Error running script") if False else fails(a.read(), "ERR")
+        fails(a.read(), "ERR")
         eq(b.call("set", "x", "1"), "OK")
         # Once it has written, only ending the server helps.
         a.send("eval", "redis.call('set', 'y', '1'); while true do end", "0")
@@ -196,6 +195,55 @@ def test_renamed_commands():
         fails(c.call("flushall"), "ERR unknown command")
         fails(c.call("keys", "*"), "ERR unknown command")
         eq(c.call("list-all", "*"), [b"a"])
+
+
+def outside_address():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try: s.connect(("192.0.2.1", 9)); return s.getsockname()[0]  # sends nothing
+    except OSError: return None
+    finally: s.close()
+
+
+def test_who_may_reach_it():
+    me = outside_address()
+    if not me or me.startswith("127."): return
+    with Server() as s:  # only this machine, unless told otherwise
+        try: socket.create_connection((me, s.port), 1); raise AssertionError("open to the network")
+        except OSError: pass
+    s = rig.Server("--bind", "0.0.0.0", start=False)
+    s.start(wait=False)
+    assert s.p.wait(5) != 0, "served the network without a password"
+    assert "without a password" in s.output(), s.output()
+    with Server("--bind", "0.0.0.0", "--requirepass", "pw", "--enable-debug-command", "local") as s:
+        near, far = s.client("pw"), rig.Conn(s.port, host=me)
+        eq(far.call("auth", "pw"), "OK")
+        assert not isinstance(near.call("debug", "help"), Err)
+        for c in (near, far): fails(c.call("config", "set", "dir", "/tmp"), "ERR CONFIG SET failed")
+        fails(far.call("debug", "help"), "ERR DEBUG command not allowed")
+
+
+def test_settings_in_any_form():
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    open(path, "w").write("# a comment\nmaxmemory 100mb\nsave 900 1 300 10\nsome-unknown-thing 5\nloglevel 'warning'\n")
+    for args, want in (
+        ([], {"maxmemory": b"104857600", "save": b"900 1 300 10", "loglevel": b"warning"}),
+        (["--maxmemory 700mb"], {"maxmemory": b"734003200"}),
+        (["--maxmemory=5mb", "--loglevel=debug"], {"maxmemory": b"5242880", "loglevel": b"debug"}),
+        (["loglevel", "verbose", "--maxmemory '700mb'"], {"maxmemory": b"734003200", "loglevel": b"verbose"}),
+        (["--save", "--loglevel", "verbose"], {"save": b"", "loglevel": b"verbose"}),
+        (["--loglevel", "verbose", "--save"], {"save": b""}),
+        (["--save", "", "--loglevel", "verbose"], {"save": b"", "loglevel": b"verbose"}),
+        (["--save", "60", "5", "--save", "20", "7"], {"save": b"900 1 300 10 60 5 20 7"}),
+    ):
+        s = rig.Server(*args, conf=path)
+        try:
+            for k, v in want.items(): eq((args, s.client().call("config", "get", k)[1]), (args, v))
+        finally: s.stop()
+    for args, say in ((["--port"], "port"), (["--nonsense", "1"], "nonsense"), (["--maxmemory", "lots"], "maxmemory"), (["what"], "what")):
+        s = rig.Server(*args, start=False)
+        s.start(wait=False)
+        assert s.p.wait(5) != 0
+        assert say in s.output(), (args, s.output())
 
 
 def test_sorting_shows_only_what_one_may_read():
