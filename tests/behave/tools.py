@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""The command line: cli, bench, check, rewind and export."""
+import os, pty, random, re, select, shutil, subprocess, sys, tempfile, time
+import rig
+from rig import BIN, Server, eq, main
+
+
+def run(*args, data=None, code=0, env=None):
+    p = subprocess.run([BIN, *map(str, args)], input=data, capture_output=True, timeout=60, env={**os.environ, **(env or {})})
+    assert p.returncode == code, (args, p.returncode, p.stdout[-500:], p.stderr[-500:])
+    return p.stdout
+
+
+def test_help_and_version():
+    assert run("--version").startswith(b"bloodkv ")
+    for a in (["--help"], ["help"], ["check", "--help"]): assert b"usage:" in run(*a)
+    assert b"-x " in run("cli", "--help") and b"-P " in run("bench", "--help")
+
+
+def test_one_command():
+    with Server("--requirepass", "p w") as s:
+        cli = ["cli", "-p", s.port, "-a", "p w"]
+        eq(run(*cli, "set", "k", "two words"), b"OK\n")
+        eq(run(*cli, "get", "k"), b"two words\n")
+        eq(run(*cli, "-n", 3, "get", "k"), b"\n")
+        eq(run(*cli, "rpush", "l", 1, 2, 3), b"3\n")
+        eq(run(*cli, "lrange", "l", 0, -1), b"1\n2\n3\n")
+        eq(run(*cli, "hset", "h", "a", 1), b"1\n")
+        for v in ([], ["-2"]): eq(run(*cli, *v, "hgetall", "h"), b"a\n1\n")
+        blob = os.urandom(300_000)
+        eq(run(*cli, "-x", "set", "blob", data=blob), b"OK\n")
+        eq(run(*cli, "get", "blob"), blob + b"\n")
+        assert b"WRONGTYPE" in run(*cli, "incr", "l", code=1)
+        eq(run("cli", "-u", "redis://default:p%%20w@localhost:%d/3" % s.port, "dbsize"), b"0\n")
+        eq(run("cli", "-p", s.port, "ping", env={"BLOODKV_PASSWORD": "p w"}), b"PONG\n")
+        assert b"NOAUTH" in run("cli", "-p", s.port, "ping", code=1)
+        assert b"redis_version" in run(*cli, "info", "server")
+        run("cli", "-p", s.port, "-a", "wrong", "ping", code=1)
+        run("cli", "-p", 1, "ping", code=1)
+        run("cli", "-h", "no.such.host.invalid", "ping", code=1)
+        run("cli", "--bogus", "1", code=1)
+
+
+def test_commands_from_a_pipe():
+    with Server() as s:
+        n = 50_000
+        lines = b"# a comment\n\n" + b"".join(b"set k%d 'v %d'\n" % (i, i) for i in range(n))
+        eq(run("cli", "-p", s.port, data=lines), b"OK\n" * n)
+        c = s.client()
+        eq(c.call("dbsize"), n)
+        eq(c.call("get", "k777"), b"v 777")
+        eq(run("cli", "-p", s.port, data=b'set q "a\\x00\\n\\"b"'), b"OK\n")
+        eq(c.call("get", "q"), b'a\0\n"b')
+        eq(run("cli", "-p", s.port, data=b"get k1\nincr k1\nget k2\n", code=1).split(b"\n")[2], b"v 2")
+        run("cli", "-p", s.port, data=b"set a 'open\n", code=1)
+
+
+class Terminal:
+    def __init__(self, *args):
+        self.pid, self.fd = pty.fork()
+        if not self.pid:
+            os.environ["TERM"] = "xterm"
+            os.execv(BIN, [BIN, *map(str, args)])
+        self.seen = ""
+
+    def until(self, text):
+        end = time.time() + 5
+        while text not in self.seen:
+            assert time.time() < end and select.select([self.fd], [], [], 5)[0], "no %r in %r" % (text, self.seen)
+            self.seen += re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", os.read(self.fd, 65536).decode("utf-8", "replace"))
+        self.seen = self.seen.split(text, 1)[1]
+
+    def type(self, text): os.write(self.fd, text.encode())
+
+    def end(self):
+        while True:
+            try:
+                if not os.read(self.fd, 65536): break
+            except OSError: break
+        return os.waitpid(self.pid, 0)[1]
+
+
+def test_the_prompt():
+    with Server() as s:
+        ps = "127.0.0.1:%d> " % s.port
+        t = Terminal("cli", "-p", s.port)
+        t.until(ps)
+        t.type("set naïve \"schön ✓\"\r"); t.until("OK"); t.until(ps)
+        t.type("get naïve\r"); t.until('"schön ✓"'); t.until(ps)
+        t.type("\x1b[A\x1b[A\x7f\x7f!\"\r"); t.until("OK")  # history twice, erase two, type again
+        t.type("get naïve\r"); t.until('"schön !"')
+        t.type("hs\t h a 1 b 2\r"); t.until("hset"); t.type("\r")
+        t.type("\x15hset h a 1 b 2\r"); t.until("(integer) 2")
+        t.type("hgetall h\r"); t.until('"a" => "1"'); t.until('"b" => "2"')
+        t.type("lpush l\x01\x1b[C\x1b[C\x1b[Cx\x7f\x05 1 2 3\r"); t.until("(integer) 3")
+        t.type("lrange l 0 -1\r"); t.until('1) "3"'); t.until('3) "1"')
+        t.type("get nothing\r"); t.until("(nil)")
+        t.type("incr l\r"); t.until("(error) WRONGTYPE")
+        t.type("help zadd\r"); t.until("ZADD key"); t.until("sorted set")
+        t.type("help client id\r"); t.until("CLIENT ID")
+        t.type("help\r"); t.until("asof")
+        t.type("json.\t\t"); t.until("json.arrappend"); t.type("\x15")
+        t.type("select 2\r"); t.until("127.0.0.1:%d[2]> " % s.port)
+        t.type("dbsize\r"); t.until("(integer) 0")
+        t.type("set 'open\r"); t.until("quote stays open")
+        time.sleep(0.05); s.kill(); s.start()  # it comes back by itself, in the same database
+        t.type("set here 1\r"); t.until("OK")
+        eq(s.client().call("dbsize"), 3); c = s.client(); c.call("select", 2); eq(c.call("get", "here"), b"1")
+        t.type("exit\r"); eq(t.end(), 0)
+        t = Terminal("cli", "-p", s.port); t.until(ps); t.type("\x04"); eq(t.end(), 0)
+        t = Terminal("cli", "-p", s.port, "subscribe", "news"); t.until('"subscribe"'); s.client().call("publish", "news", "hello"); t.until('"hello"')
+        os.close(t.fd); os.kill(t.pid, 9); os.waitpid(t.pid, 0)
+
+
+def test_bench():
+    with Server() as s:
+        out = run("bench", "-p", s.port, "-n", 20_000, "-c", 8, "-P", 4)
+        eq(len(re.findall(rb"^\w+ +[\d,]+/s   p50 +[\d.]+ ms", out, re.M)), 9)
+        run("bench", "-p", s.port, "-t", "nonsense", code=1)
+        s.client().call("config", "set", "requirepass", "x")
+        assert b"" == run("bench", "-p", 1, code=1).split(b"\n\n")[-1]
+
+
+def filled(c, n=300):
+    r = random.Random(4)
+    for i in range(n):
+        c.call("set", "s%d" % i, os.urandom(r.randrange(200)))
+        c.call("rpush", "l%d" % (i % 20), r.random()); c.call("sadd", "u%d" % (i % 20), r.randrange(1 << 40))
+        c.call("zadd", "z%d" % (i % 20), r.random(), i); c.call("hset", "h%d" % (i % 20), i, "x" * r.randrange(100))
+        c.call("xadd", "x%d" % (i % 5), "%d-1" % (i + 1), "f", i)
+    c.call("set", "ttl", "1", "px", 100_000_000); c.call("set", "gone", "1", "px", 1); time.sleep(0.01)
+    c.call("select", 5); c.call("set", "five", "5"); c.call("select", 0)
+
+
+def told(c):
+    """All keys with their values, whatever the order of what has none."""
+    out = {}
+    for db in (0, 5):
+        c.call("select", db)
+        for k in c.call("keys", "*"):
+            t = str(c.call("type", k))
+            v = {"string": lambda: c.call("get", k), "list": lambda: c.call("lrange", k, 0, -1), "set": lambda: sorted(c.call("smembers", k)),
+                 "zset": lambda: (lambda x: list(zip(x[::2], map(float, x[1::2]))))(c.call("zrange", k, 0, -1, "withscores")), "hash": lambda: (lambda x: sorted(zip(x[::2], x[1::2])))(c.call("hgetall", k)),
+                 "stream": lambda: c.call("xrange", k, "-", "+")}[t]()
+            out[db, k] = t, v, c.call("pexpiretime", k)
+    return out
+
+
+def test_check_and_export_and_import():
+    s = Server(); c = s.client()
+    filled(c)
+    want = told(c)
+    c.call("json.set", "doc", "$", "[1]")
+    assert b"all good: " in run("check", s.dir)  # while it runs
+    eq(s.stop(), 0)
+    assert b"all good: " in run("check", s.dir)
+    out = tempfile.mkdtemp(prefix="bloodkv-test-") + "/dump.rdb"
+    assert b"left out 1 keys" in run("export", out, s.dir)
+    with Server("--import", out) as b: eq(told(b.client()), want)
+    real = os.environ.get("VALKEY_SERVER") or shutil.which("valkey-server") or shutil.which("redis-server")
+    if real:
+        p, port = os.path.dirname(out), rig.free_port()
+        v = subprocess.Popen([real, "--port", str(port), "--dir", p, "--save", ""], stdout=subprocess.DEVNULL)
+        try:
+            r = rig.until(lambda: connected(port))
+            rig.until(lambda: b"loading:0" in r.call("info", "persistence"))
+            eq(told(r), want)
+            r.call("function", "load", "#!lua name=lib\nredis.register_function('seven', function() return 7 end)")
+            r.call("rpush", "more", *range(1000)); r.call("select", 0); r.call("save")
+            want = told(r)
+        finally: v.kill(); v.wait()
+        with Server("--import", out) as b:
+            eq(told(b.client()), want)
+            eq(b.client().call("fcall", "seven", 0), 7)
+
+
+def connected(port):
+    try: return rig.Conn(port)
+    except OSError: return None
+
+
+def test_check_finds_damage():
+    s = Server("--appendfsync", "always"); c = s.client()
+    for i in range(500): c.call("set", "k%d" % i, "v" * 100)
+    s.kill()
+    log = [f for f in sorted(os.listdir(s.dir)) if f.startswith("log-")][-1]
+    p = os.path.join(s.dir, log)
+    good = open(p, "rb").read()
+    open(p, "wb").write(good[:-7])
+    assert b"cut short" in run("check", s.dir)
+    bad = bytearray(good); bad[len(bad) // 3] ^= 1
+    open(p, "wb").write(bad)
+    assert b"unreadable from byte" in run("check", s.dir, code=1)
+    s.start()  # the damage is as recent as a power cut would leave it, so it starts, but keeps everything
+    assert 100 < s.client().call("dbsize") < 250; s.stop()
+    eq(open(os.path.join(s.dir, "aside-" + log), "rb").read(), bytes(bad))
+    for f in os.listdir(s.dir):
+        if f.startswith(("log-", "snap-")): os.remove(os.path.join(s.dir, f))
+    open(p, "wb").write(good)
+    s.start(); eq(s.client().call("dbsize"), 500); s.stop()
+    run("check", "/nonexistent", code=1); run("check", tempfile.mkdtemp(prefix="bloodkv-test-"), code=1)
+
+
+def test_rewind():
+    s = Server("--appendfsync", "always"); c = s.client()
+    c.call("set", "a", "old"); c.call("rpush", "l", 1, 2)
+    time.sleep(1.1); then = int(time.time() * 1000); time.sleep(0.05)
+    c.call("set", "a", "new"); c.call("del", "l"); c.call("set", "b", "1")
+    out = os.path.join(s.dir, "..", os.path.basename(s.dir) + ".rdb")
+    run("rewind", "--to", then, s.dir, code=1)  # not while it runs
+    s.stop()
+    later = int(time.time() * 1000); time.sleep(0.05)
+    run("export", "--at", then, out, s.dir)
+    with Server("--import", out) as b: eq((b.client().call("get", "a"), b.client().call("exists", "b")), (b"old", 0))
+    assert b"2 keys" in run("rewind", "--to", then, s.dir)
+    s.start(); c = s.client()
+    eq((c.call("get", "a"), c.call("lrange", "l", 0, -1), c.call("get", "b")), (b"old", [b"1", b"2"], None))
+    c.call("set", "after", "1"); s.stop()
+    assert b"2 keys" in run("rewind", "--to", later, s.dir)  # and forward again
+    s.start(); c = s.client()
+    eq((c.call("get", "a"), c.call("exists", "l"), c.call("get", "b")), (b"new", 0, b"1")); s.stop()
+    run("rewind", s.dir, code=1); run("rewind", "--to", "yesterday", s.dir, code=1)
+
+
+if __name__ == "__main__": main(globals())
