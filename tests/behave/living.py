@@ -401,4 +401,21 @@ def test_sorting_shows_only_what_one_may_read():
         fails(e.call("eval", "return redis.call('sort', 'mine:l', 'get', 'secret_*')", 0), "ERR")
 
 
+def test_unblock_right_after_a_pause():
+    with Server("--threads", "4") as s:
+        c, others = s.client(), [s.client() for _ in range(8)]
+        ids = [x.call("client", "id") for x in others]
+        for n in range(150):
+            c.call("client", "pause", 60000, "write")
+            for x in others: x.send("blpop", "nothing", 0)
+            until(lambda: b"blocked_clients:8" in c.call("info", "clients"))
+            eq(c.call("client", "unblock", ids[0]), 0)
+            got = c.many([("client", "unpause")] + [("client", "unblock", i, "error" if n % 2 else "timeout") for i in ids])
+            eq(got, ["OK"] + [1] * 8)
+            for x in others:
+                r = x.read()
+                assert (str(r).startswith("UNBLOCKED") if n % 2 else r is None), r
+        eq(c.call("client", "unblock", ids[0]), 0)
+
+
 if __name__ == "__main__": main(globals())

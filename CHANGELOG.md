@@ -10,6 +10,8 @@
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
 - Small sorted sets take 144 bytes less.
+- `PFCOUNT` is no longer off by one now and then.
+- `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.
 
 ## 0.1.0
 
