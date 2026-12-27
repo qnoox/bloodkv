@@ -347,6 +347,48 @@ def test_a_script_is_all_or_nothing():
     s.stop()
 
 
+def test_several_keys_are_read_at_one_moment():
+    """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
+    many = ["m%d" % i for i in range(10)]
+    with Server() as s:
+        stop = time.time() + 2.5
+
+        def write(kind):
+            c, n = s.conn(), 0
+            while time.time() < stop:
+                cmds = []
+                for _ in range(40):
+                    n += 1
+                    if kind == 0: cmds += [("set", "first", n), ("set", "second", n)]  # one after the other
+                    elif kind == 1: cmds += [("mset", *(x for k in many for x in (k, n)))]
+                    else:
+                        t = int(time.time() * 1000) + n % 5  # both end in the same millisecond
+                        cmds += [("multi",), ("set", "p", 1, "pxat", t), ("set", "q", 1, "pxat", t), ("exec",)]
+                assert not [x for x in c.many(cmds) if isinstance(x, Err)]
+
+        def read(way):
+            c = s.conn(); torn = 0
+            ask = [("mget", *(("first", "second") if way else ("second", "first"))), ("mget", *(many if way else many[::-1])), ("exists", "p", "q")] * 40
+            while time.time() < stop:
+                got = c.many(ask)
+                for pair, all_ten, both_there in zip(got[0::3], got[1::3], got[2::3]):
+                    x, y = (int(v or 0) for v in (pair if way else pair[::-1]))
+                    torn += not (y <= x <= y + 1) or len(set(all_ten)) != 1 or both_there not in (0, 2)
+            os._exit(3 if torn else 0)
+
+        def fork(f, x):
+            pid = os.fork()
+            if pid == 0:
+                try: f(x)
+                except BaseException as e: print(repr(e)); os._exit(4)
+                os._exit(0)
+            return pid
+
+        pids = [fork(write, i) for i in range(3)] + [fork(read, i % 2) for i in range(4)]
+        eq([os.waitstatus_to_exitcode(os.waitpid(p, 0)[1]) for p in pids], [0] * 7)
+        assert int(s.client().call("get", "first")) > 1000
+
+
 def test_sorting_shows_only_what_one_may_read():
     with Server() as s:
         c = s.client()
