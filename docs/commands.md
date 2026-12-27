@@ -1,0 +1,402 @@
+# Commands
+
+Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
+
+297 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+
+## Strings
+
+| Command | What it does |
+|---|---|
+| **GET** key | Returns the string value of a key. |
+| **SET** key value [NX \| XX \| IFEQ value] [GET] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] | Sets the string value of a key, whatever it held before. IFEQ sets it only while it still holds a certain value. |
+| **SETNX** key value | Set the string value of a key only when the key doesn't exist. |
+| **SETEX** key seconds value | Sets the string value and expiration time of a key. Creates the key if it doesn't exist. |
+| **PSETEX** key milliseconds value | Sets both string value and expiration time in milliseconds of a key. The key is created if it doesn't exist. |
+| **GETSET** key value | Returns the previous string value of a key after setting it to a new value. |
+| **GETDEL** key | Returns the string value of a key after deleting the key. |
+| **GETEX** key [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| PERSIST] | Returns the string value of a key after setting its expiration time. |
+| **DELIFEQ** key value | Deletes a key only while it still holds this value. |
+| **MGET** key [key ...] | Atomically returns the string values of one or more keys. |
+| **MSET** key value [key value ...] | Atomically creates or modifies the string values of one or more keys. |
+| **MSETNX** key value [key value ...] | Atomically modifies the string values of one or more keys only when all keys don't exist. |
+| **APPEND** key value | Appends a string to the value of a key. Creates the key if it doesn't exist. |
+| **STRLEN** key | Returns the length of a string value. |
+| **INCR** key | Increments the integer value of a key by one. Uses 0 as initial value if the key doesn't exist. |
+| **DECR** key | Decrements the integer value of a key by one. Uses 0 as initial value if the key doesn't exist. |
+| **INCRBY** key increment | Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist. |
+| **DECRBY** key decrement | Decrements a number from the integer value of a key. Uses 0 as initial value if the key doesn't exist. |
+| **INCRBYFLOAT** key increment | Increment the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist. |
+| **GETRANGE** key start end | Returns a substring of the string stored at a key. |
+| **SUBSTR** key start end | Returns a substring from a string value. |
+| **SETRANGE** key offset value | Overwrites a part of a string value with another by an offset. Creates the key if it doesn't exist. |
+| **LCS** key1 key2 [LEN] [IDX] [MINMATCHLEN min-match-len] [WITHMATCHLEN] | Finds the longest common substring. |
+
+## Bitmaps
+
+| Command | What it does |
+|---|---|
+| **SETBIT** key offset value | Sets or clears the bit at offset of the string value. Creates the key if it doesn't exist. |
+| **GETBIT** key offset | Returns a bit value by offset. |
+| **BITCOUNT** key [start [end [BYTE \| BIT]]] | Counts the number of set bits (population counting) in a string. |
+| **BITPOS** key bit [start [end [BYTE \| BIT]]] | Finds the first set (1) or clear (0) bit in a string. |
+| **BITOP** &lt;AND \| OR \| XOR \| NOT&gt; destkey key [key ...] | Performs bitwise operations on multiple strings, and stores the result. |
+| **BITFIELD** key [GET encoding offset \| [OVERFLOW WRAP \| SAT \| FAIL] &lt;SET encoding offset value \| INCRBY encoding offset increment&gt; ...] | Performs arbitrary bitfield integer operations on strings. |
+| **BITFIELD_RO** key [GET encoding offset [GET encoding offset ...]] | Performs arbitrary read-only bitfield integer operations on strings. |
+
+## Hashes
+
+| Command | What it does |
+|---|---|
+| **HSET** key field value [field value ...] | Creates or modifies the value of a field in a hash. |
+| **HSETNX** key field value | Sets the value of a field in a hash only when the field doesn't exist. |
+| **HMSET** key field value [field value ...] | Sets the values of multiple fields. |
+| **HGET** key field | Returns the value of a field in a hash. |
+| **HMGET** key field [field ...] | Returns the values of all fields in a hash. |
+| **HGETALL** key | Returns all fields and values in a hash. |
+| **HKEYS** key | Returns all fields in a hash. |
+| **HVALS** key | Returns all values in a hash. |
+| **HDEL** key field [field ...] | Deletes one or more fields and their values from a hash. Deletes the hash if no fields remain. |
+| **HEXISTS** key field | Determines whether a field exists in a hash. |
+| **HLEN** key | Returns the number of fields in a hash. |
+| **HSTRLEN** key field | Returns the length of the value of a field. |
+| **HINCRBY** key field increment | Increments the integer value of a field in a hash by a number. Uses 0 as initial value if the field doesn't exist. |
+| **HINCRBYFLOAT** key field increment | Increments the floating point value of a field by a number. Uses 0 as initial value if the field doesn't exist. |
+| **HRANDFIELD** key [count [WITHVALUES]] | Returns one or more random fields from a hash. |
+| **HSCAN** key cursor [MATCH pattern] [COUNT count] [NOVALUES] | Iterates over fields and values of a hash. |
+| **HEXPIRE** key seconds [NX \| XX \| GT \| LT] FIELDS count field [field ...] | Gives single fields of a hash a time to live. |
+| **HPEXPIRE** key ms [NX \| XX \| GT \| LT] FIELDS count field [field ...] | Gives single fields of a hash a time to live, in milliseconds. |
+| **HEXPIREAT** key unix-seconds [NX \| XX \| GT \| LT] FIELDS count field [field ...] | Sets the moment at which fields of a hash expire. |
+| **HPEXPIREAT** key unix-ms [NX \| XX \| GT \| LT] FIELDS count field [field ...] | Sets the moment at which fields of a hash expire, in milliseconds. |
+| **HTTL** key FIELDS count field [field ...] | Returns how many seconds fields of a hash have left. |
+| **HPTTL** key FIELDS count field [field ...] | Returns how many milliseconds fields of a hash have left. |
+| **HEXPIRETIME** key FIELDS count field [field ...] | Returns when fields of a hash expire, as a Unix time. |
+| **HPEXPIRETIME** key FIELDS count field [field ...] | Returns when fields of a hash expire, as a Unix time in milliseconds. |
+| **HPERSIST** key FIELDS count field [field ...] | Lets fields of a hash live forever again. |
+| **HGETDEL** key FIELDS count field [field ...] | Returns fields of a hash and removes them. |
+| **HGETEX** key [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| PERSIST] FIELDS count field [field ...] | Returns fields of a hash and sets how long they live. |
+| **HSETEX** key [FNX \| FXX] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] FIELDS count field value [field value ...] | Sets fields of a hash together with how long they live. |
+
+## Lists
+
+| Command | What it does |
+|---|---|
+| **LPUSH** key element [element ...] | Prepends one or more elements to a list. Creates the key if it doesn't exist. |
+| **RPUSH** key element [element ...] | Appends one or more elements to a list. Creates the key if it doesn't exist. |
+| **LPUSHX** key element [element ...] | Prepends one or more elements to a list only when the list exists. |
+| **RPUSHX** key element [element ...] | Appends an element to a list only when the list exists. |
+| **LPOP** key [count] | Returns the first elements in a list after removing it. Deletes the list if the last element was popped. |
+| **RPOP** key [count] | Returns and removes the last elements of a list. Deletes the list if the last element was popped. |
+| **LLEN** key | Returns the length of a list. |
+| **LRANGE** key start stop | Returns a range of elements from a list. |
+| **LINDEX** key index | Returns an element from a list by its index. |
+| **LSET** key index element | Sets the value of an element in a list by its index. |
+| **LINSERT** key &lt;BEFORE \| AFTER&gt; pivot element | Inserts an element before or after another element in a list. |
+| **LREM** key count element | Removes elements from a list. Deletes the list if the last element was removed. |
+| **LTRIM** key start stop | Removes elements from both ends a list. Deletes the list if all elements were trimmed. |
+| **LPOS** key element [RANK rank] [COUNT num-matches] [MAXLEN len] | Returns the index of matching elements in a list. |
+| **LMOVE** source destination &lt;LEFT \| RIGHT&gt; &lt;LEFT \| RIGHT&gt; | Returns an element after popping it from one list and pushing it to another. Deletes the list if the last element was moved. |
+| **RPOPLPUSH** source destination | Returns the last element of a list after removing and pushing it to another list. Deletes the list if the last element was popped. |
+| **LMPOP** numkeys key [key ...] &lt;LEFT \| RIGHT&gt; [COUNT count] | Returns multiple elements from a list after removing them. Deletes the list if the last element was popped. |
+| **BLPOP** key [key ...] timeout | Removes and returns the first element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
+| **BRPOP** key [key ...] timeout | Removes and returns the last element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
+| **BLMOVE** source destination &lt;LEFT \| RIGHT&gt; &lt;LEFT \| RIGHT&gt; timeout | Pops an element from a list, pushes it to another list and returns it. Blocks until an element is available otherwise. Deletes the list if the last element was moved. |
+| **BRPOPLPUSH** source destination timeout | Pops an element from a list, pushes it to another list and returns it. Block until an element is available otherwise. Deletes the list if the last element was popped. |
+| **BLMPOP** timeout numkeys key [key ...] &lt;LEFT \| RIGHT&gt; [COUNT count] | Pops the first element from one of multiple lists. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
+
+## Sets
+
+| Command | What it does |
+|---|---|
+| **SADD** key member [member ...] | Adds one or more members to a set. Creates the key if it doesn't exist. |
+| **SREM** key member [member ...] | Removes one or more members from a set. Deletes the set if the last member was removed. |
+| **SMEMBERS** key | Returns all members of a set. |
+| **SISMEMBER** key member | Determines whether a member belongs to a set. |
+| **SMISMEMBER** key member [member ...] | Determines whether multiple members belong to a set. |
+| **SCARD** key | Returns the number of members in a set. |
+| **SPOP** key [count] | Returns one or more random members from a set after removing them. Deletes the set if the last member was popped. |
+| **SRANDMEMBER** key [count] | Get one or multiple random members from a set |
+| **SSCAN** key cursor [MATCH pattern] [COUNT count] | Iterates over members of a set. |
+| **SMOVE** source destination member | Moves a member from one set to another. |
+| **SINTER** key [key ...] | Returns the intersect of multiple sets. |
+| **SUNION** key [key ...] | Returns the union of multiple sets. |
+| **SDIFF** key [key ...] | Returns the difference of multiple sets. |
+| **SINTERSTORE** destination key [key ...] | Stores the intersect of multiple sets in a key. |
+| **SUNIONSTORE** destination key [key ...] | Stores the union of multiple sets in a key. |
+| **SDIFFSTORE** destination key [key ...] | Stores the difference of multiple sets in a key. |
+| **SINTERCARD** numkeys key [key ...] [LIMIT limit] | Returns the number of members of the intersect of multiple sets. |
+
+## Sorted sets
+
+| Command | What it does |
+|---|---|
+| **ZADD** key [NX \| XX] [GT \| LT] [CH] [INCR] score member [score member ...] | Adds one or more members to a sorted set, or updates their scores. Creates the key if it doesn't exist. |
+| **ZINCRBY** key increment member | Increments the score of a member in a sorted set. |
+| **ZREM** key member [member ...] | Removes one or more members from a sorted set. Deletes the sorted set if all members were removed. |
+| **ZSCORE** key member | Returns the score of a member in a sorted set. |
+| **ZMSCORE** key member [member ...] | Returns the score of one or more members in a sorted set. |
+| **ZCARD** key | Returns the number of members in a sorted set. |
+| **ZCOUNT** key min max | Returns the count of members in a sorted set that have scores within a range. |
+| **ZLEXCOUNT** key min max | Returns the number of members in a sorted set within a lexicographical range. |
+| **ZRANK** key member [WITHSCORE] | Returns the index of a member in a sorted set ordered by ascending scores. |
+| **ZREVRANK** key member [WITHSCORE] | Returns the index of a member in a sorted set ordered by descending scores. |
+| **ZRANGE** key start stop [BYSCORE \| BYLEX] [REV] [LIMIT offset count] [WITHSCORES] | Returns members in a sorted set within a range of indexes. |
+| **ZREVRANGE** key start stop [WITHSCORES] | Returns members in a sorted set within a range of indexes in reverse order. |
+| **ZRANGEBYSCORE** key min max [WITHSCORES] [LIMIT offset count] | Returns members in a sorted set within a range of scores. |
+| **ZREVRANGEBYSCORE** key max min [WITHSCORES] [LIMIT offset count] | Returns members in a sorted set within a range of scores in reverse order. |
+| **ZRANGEBYLEX** key min max [LIMIT offset count] | Returns members in a sorted set within a lexicographical range. |
+| **ZREVRANGEBYLEX** key max min [LIMIT offset count] | Returns members in a sorted set within a lexicographical range in reverse order. |
+| **ZRANGESTORE** dst src min max [BYSCORE \| BYLEX] [REV] [LIMIT offset count] | Stores a range of members from sorted set in a key. |
+| **ZREMRANGEBYRANK** key start stop | Removes members in a sorted set within a range of indexes. Deletes the sorted set if all members were removed. |
+| **ZREMRANGEBYSCORE** key min max | Removes members in a sorted set within a range of scores. Deletes the sorted set if all members were removed. |
+| **ZREMRANGEBYLEX** key min max | Removes members in a sorted set within a lexicographical range. Deletes the sorted set if all members were removed. |
+| **ZPOPMIN** key [count] | Returns the lowest-scoring members from a sorted set after removing them. Deletes the sorted set if the last member was popped. |
+| **ZPOPMAX** key [count] | Returns the highest-scoring members from a sorted set after removing them. Deletes the sorted set if the last member was popped. |
+| **BZPOPMIN** key [key ...] timeout | Removes and returns the member with the lowest score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped. |
+| **BZPOPMAX** key [key ...] timeout | Removes and returns the member with the highest score from one or more sorted sets. Blocks until a member available otherwise. Deletes the sorted set if the last element was popped. |
+| **ZMPOP** numkeys key [key ...] &lt;MIN \| MAX&gt; [COUNT count] | Returns the highest- or lowest-scoring members from one or more sorted sets after removing them. Deletes the sorted set if the last member was popped. |
+| **BZMPOP** timeout numkeys key [key ...] &lt;MIN \| MAX&gt; [COUNT count] | Removes and returns a member by score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped. |
+| **ZRANDMEMBER** key [count [WITHSCORES]] | Returns one or more random members from a sorted set. |
+| **ZSCAN** key cursor [MATCH pattern] [COUNT count] [NOSCORES] | Iterates over members and scores of a sorted set. |
+| **ZUNION** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] [WITHSCORES] | Returns the union of multiple sorted sets. |
+| **ZINTER** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] [WITHSCORES] | Returns the intersect of multiple sorted sets. |
+| **ZDIFF** numkeys key [key ...] [WITHSCORES] | Returns the difference between multiple sorted sets. |
+| **ZUNIONSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] | Stores the union of multiple sorted sets in a key. |
+| **ZINTERSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] | Stores the intersect of multiple sorted sets in a key. |
+| **ZDIFFSTORE** destination numkeys key [key ...] | Stores the difference of multiple sorted sets in a key. |
+| **ZINTERCARD** numkeys key [key ...] [LIMIT limit] | Returns the number of members of the intersect of multiple sorted sets. |
+
+## Streams
+
+| Command | What it does |
+|---|---|
+| **XADD** key [NOMKSTREAM] [&lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count]] &lt;&#42; \| id&gt; field value [field value ...] | Appends a new message to a stream. Creates the key if it doesn't exist. |
+| **XLEN** key | Return the number of messages in a stream. |
+| **XRANGE** key start end [COUNT count] | Returns the messages from a stream within a range of IDs. |
+| **XREVRANGE** key end start [COUNT count] | Returns the messages from a stream within a range of IDs in reverse order. |
+| **XREAD** [COUNT count] [BLOCK ms] STREAMS key [key ...] ID [ID ...] | Returns messages from multiple streams with IDs greater than the ones requested. Blocks until a message is available otherwise. |
+| **XREADGROUP** GROUP group consumer [COUNT count] [BLOCK ms] [NOACK] STREAMS key [key ...] ID [ID ...] | Returns new or historical messages from a stream for a consumer in a group. Blocks until a message is available otherwise. |
+| **XGROUP** | A container for consumer groups commands. |
+| **XACK** key group ID [ID ...] | Returns the number of messages that were successfully acknowledged by the consumer group member of a stream. |
+| **XPENDING** key group [[IDLE min-idle-time] start end count [consumer]] | Returns the information and entries from a stream consumer group's pending entries list. |
+| **XCLAIM** key group consumer min-idle-time ID [ID ...] [IDLE ms] [TIME unix-ms] [RETRYCOUNT count] [FORCE] [JUSTID] [LASTID lastid] | Changes, or acquires, ownership of a message in a consumer group, as if the message was delivered a consumer group member. |
+| **XAUTOCLAIM** key group consumer min-idle-time start [COUNT count] [JUSTID] | Changes, or acquires, ownership of messages in a consumer group, as if the messages were delivered to as consumer group member. |
+| **XINFO** | A container for stream introspection commands. |
+| **XDEL** key ID [ID ...] | Returns the number of messages after removing them from a stream. |
+| **XTRIM** key &lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count] | Deletes messages from the beginning of a stream. |
+| **XSETID** key last-id [ENTRIESADDED entries-added] [MAXDELETEDID max-deleted-id] | An internal command for replicating stream values. |
+
+## JSON documents
+
+| Command | What it does |
+|---|---|
+| **JSON.SET** key path value [NX \| XX] | Sets the value at a path of a JSON document. |
+| **JSON.GET** key [INDENT text] [NEWLINE text] [SPACE text] [path [path ...]] | Returns the values at one or more paths of a JSON document. |
+| **JSON.MGET** key [key ...] path | Returns the values at a path of several JSON documents. |
+| **JSON.MSET** key path value [key path value ...] | Sets values in several JSON documents at once. |
+| **JSON.MERGE** key path value | Merges a JSON value into a document, as RFC 7396 says. |
+| **JSON.DEL** key [path] | Deletes what is at a path of a JSON document. |
+| **JSON.FORGET** key [path] | Deletes what is at a path of a JSON document. |
+| **JSON.TYPE** key [path] | Returns the type of what is at a path of a JSON document. |
+| **JSON.NUMINCRBY** key path number | Adds to a number inside a JSON document. |
+| **JSON.NUMMULTBY** key path number | Multiplies a number inside a JSON document. |
+| **JSON.STRAPPEND** key [path] value | Appends to a string inside a JSON document. |
+| **JSON.STRLEN** key [path] | Returns the length of a string inside a JSON document. |
+| **JSON.ARRAPPEND** key path value [value ...] | Appends to an array inside a JSON document. |
+| **JSON.ARRINDEX** key path value [start [stop]] | Returns where a value first is in an array inside a JSON document. |
+| **JSON.ARRINSERT** key path index value [value ...] | Inserts into an array inside a JSON document. |
+| **JSON.ARRLEN** key [path] | Returns the length of an array inside a JSON document. |
+| **JSON.ARRPOP** key [path [index]] | Removes and returns an element of an array inside a JSON document. |
+| **JSON.ARRTRIM** key path start stop | Keeps only a range of an array inside a JSON document. |
+| **JSON.OBJKEYS** key [path] | Returns the names in an object inside a JSON document. |
+| **JSON.OBJLEN** key [path] | Returns how many names an object inside a JSON document has. |
+| **JSON.TOGGLE** key path | Turns true into false and back. |
+| **JSON.CLEAR** key [path] | Empties arrays and objects and sets numbers to 0. |
+
+## Vectors
+
+| Command | What it does |
+|---|---|
+| **VADD** key &lt;FP32 bytes \| VALUES count number ...&gt; element [NOQUANT \| Q8 \| BIN] [CAS] [EF n] [SETATTR json] [M n] | Adds an element with its vector to a vector set. |
+| **VSIM** key &lt;ELE element \| FP32 bytes \| VALUES count number ...&gt; [WITHSCORES] [WITHATTRIBS] [COUNT n] [EPSILON d] [EF n] [FILTER expression] [FILTER-EF n] [TRUTH] [NOTHREAD] | Returns the elements whose vectors are most alike. |
+| **VREM** key element | Removes an element from a vector set. |
+| **VCARD** key | Returns how many elements a vector set has. |
+| **VDIM** key | Returns how many numbers a vector of this set has. |
+| **VEMB** key element [RAW] | Returns the vector of an element. |
+| **VINFO** key | Describes a vector set. |
+| **VISMEMBER** key element | Returns whether a vector set has an element. |
+| **VRANDMEMBER** key [count] | Returns random elements of a vector set. |
+| **VSETATTR** key element json | Attaches attributes to an element, for FILTER to look at. |
+| **VGETATTR** key element | Returns the attributes of an element. |
+| **VLINKS** key element [WITHSCORES] | Returns the neighbours of an element in the search graph. |
+| **VRANGE** key start end [count] | Returns elements in alphabetical order. |
+
+## Places on a map
+
+| Command | What it does |
+|---|---|
+| **GEOADD** key [NX \| XX] [CH] longitude latitude member [longitude latitude member ...] | Adds one or more members to a geospatial index. The key is created if it doesn't exist. |
+| **GEOPOS** key [member [member ...]] | Returns the longitude and latitude of members from a geospatial index. |
+| **GEODIST** key member1 member2 [m \| km \| ft \| mi] | Returns the distance between two members of a geospatial index. |
+| **GEOHASH** key [member [member ...]] | Returns members from a geospatial index as geohash strings. |
+| **GEOSEARCH** key &lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt; &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt;&gt; [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH] | Queries a geospatial index for members inside an area of a box or a circle. |
+| **GEOSEARCHSTORE** destination source &lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt; &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt;&gt; [ASC \| DESC] [COUNT count [ANY]] [STOREDIST] | Queries a geospatial index for members inside an area of a box or a circle, optionally stores the result. |
+| **GEORADIUS** key longitude latitude radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key] | Queries a geospatial index for members within a distance from a coordinate, optionally stores the result. |
+| **GEORADIUS_RO** key longitude latitude radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] | Returns members from a geospatial index that are within a distance from a coordinate. |
+| **GEORADIUSBYMEMBER** key member radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key] | Queries a geospatial index for members within a distance from a member, optionally stores the result. |
+| **GEORADIUSBYMEMBER_RO** key member radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] | Returns members from a geospatial index that are within a distance from a member. |
+
+## Counting without keeping
+
+| Command | What it does |
+|---|---|
+| **PFADD** key [element [element ...]] | Adds elements to a HyperLogLog key. Creates the key if it doesn't exist. |
+| **PFCOUNT** key [key ...] | Returns the approximated cardinality of the set(s) observed by the HyperLogLog key(s). |
+| **PFMERGE** destkey [sourcekey [sourcekey ...]] | Merges one or more HyperLogLog values into a single key. |
+| **PFDEBUG** subcommand key | Internal commands for debugging HyperLogLog values. |
+| **PFSELFTEST** | An internal command for testing HyperLogLog values. |
+
+## Job queues
+
+| Command | What it does |
+|---|---|
+| **QPUSH** queue body [DELAY ms] [PRIORITY n] [ID id] [RETRIES n] 🩸 | Adds a job to a queue and returns its id, or nil when a job with that id is there already. |
+| **QPOP** queue [COUNT n] [VISIBILITY ms] [BLOCK ms] 🩸 | Takes jobs from a queue. A job that is not acknowledged in time goes back in line. |
+| **QACK** queue id [id ...] 🩸 | Marks jobs as done and forgets them. |
+| **QNACK** queue id [DELAY ms] 🩸 | Says that an attempt failed: the job runs again, or joins the dead ones once it is out of retries. |
+| **QEXTEND** queue id ms 🩸 | Asks for more time to finish a job. |
+| **QRETRY** queue &lt;id [id ...] \| ALL&gt; 🩸 | Puts dead jobs back in line with all their retries. |
+| **QINFO** queue 🩸 | Counts the jobs of a queue by state. |
+| **QLIST** queue READY \| DELAYED \| ACTIVE \| DEAD [COUNT n] 🩸 | Shows jobs without taking them. |
+
+## Locks, limits and caches
+
+| Command | What it does |
+|---|---|
+| **LOCK** key owner ttl-ms [WAIT ms] 🩸 | Takes a lock and returns a fencing token that grows with every grant, or nil when somebody else has it. |
+| **UNLOCK** key owner 🩸 | Gives a lock back, if it is still ours. |
+| **RENEW** key owner ttl-ms 🩸 | Keeps a lock for longer, if it is still ours. |
+| **THROTTLE** key limit window-ms [COST n] 🩸 | Asks a rate limit for permission. Returns whether it is granted, what remains, and when to try again. |
+| **CL.THROTTLE** key max-burst count period-seconds [quantity] | The same, called like the redis-cell module. |
+| **FETCH** key [LEASE ms] [EARLY ms] [NOWAIT] 🩸 | Reads through a cache: hit, or miss with a lease for the one caller that should compute the value while the rest wait. |
+| **FILL** key token value ttl-ms 🩸 | Stores the value a FETCH lease was given for. |
+
+## The past
+
+| Command | What it does |
+|---|---|
+| **HISTORY** key [COUNT n] [SINCE time] 🩸 | Returns the changes made to a key, newest first. |
+| **ASOF** time command key [argument ...] 🩸 | Answers a reading command as it would have been answered back then. A time is -5m, -2h, 2026-01-31T12:00:00Z or Unix seconds. |
+| **REVERT** key time 🩸 | Puts a key back to what it was at a time. The change is part of its history like any other. |
+
+## Keys
+
+| Command | What it does |
+|---|---|
+| **DEL** key [key ...] | Deletes one or more keys. |
+| **UNLINK** key [key ...] | Asynchronously deletes one or more keys. |
+| **EXISTS** key [key ...] | Determines whether one or more keys exist. |
+| **TOUCH** key [key ...] | Returns the number of existing keys out of those specified after updating the time they were last accessed. |
+| **TYPE** key | Determines the type of value stored at a key. |
+| **EXPIRE** key seconds [NX \| XX \| GT \| LT] | Sets the expiration time of a key in seconds. |
+| **PEXPIRE** key milliseconds [NX \| XX \| GT \| LT] | Sets the expiration time of a key in milliseconds. |
+| **EXPIREAT** key unix-seconds [NX \| XX \| GT \| LT] | Sets the expiration time of a key to a Unix timestamp. |
+| **PEXPIREAT** key unix-ms [NX \| XX \| GT \| LT] | Sets the expiration time of a key to a Unix milliseconds timestamp. |
+| **TTL** key | Returns the expiration time in seconds of a key. |
+| **PTTL** key | Returns the expiration time in milliseconds of a key. |
+| **EXPIRETIME** key | Returns the expiration time of a key as a Unix timestamp. |
+| **PEXPIRETIME** key | Returns the expiration time of a key as a Unix milliseconds timestamp. |
+| **PERSIST** key | Removes the expiration time of a key. |
+| **RENAME** key newkey | Renames a key and overwrites the destination. |
+| **RENAMENX** key newkey | Renames a key only when the target key name doesn't exist. |
+| **COPY** source destination [DB destination-db] [REPLACE] | Copies the value of a key to a new key. |
+| **MOVE** key db | Moves a key to another database. |
+| **KEYS** pattern | Returns all key names that match a pattern. |
+| **RANDOMKEY** | Returns a random key name from the database. |
+| **SCAN** cursor [MATCH pattern] [COUNT count] [TYPE type] | Iterates over the key names in the database. |
+| **OBJECT** | A container for object introspection commands. |
+| **DUMP** key | Returns a serialized representation of the value stored at a key. |
+| **RESTORE** key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] | Creates a key from the serialized representation of a value. |
+| **SORT** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] [STORE destination] | Sorts the elements in a list, a set, or a sorted set, optionally storing the result. |
+| **SORT_RO** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] | Returns the sorted elements of a list, a set, or a sorted set. |
+| **WAIT** numreplicas timeout | Blocks until the asynchronous replication of all preceding write commands sent by the connection is completed. |
+| **WAITAOF** numlocal numreplicas timeout | Blocks until all of the preceding write commands sent by the connection are written to the append-only file of the primary and/or replicas. |
+
+## Messages
+
+| Command | What it does |
+|---|---|
+| **SUBSCRIBE** channel [channel ...] | Listens for messages published to channels. |
+| **UNSUBSCRIBE** [channel [channel ...]] | Stops listening to messages posted to channels. |
+| **PSUBSCRIBE** pattern [pattern ...] | Listens for messages published to channels that match one or more patterns. |
+| **PUNSUBSCRIBE** [pattern [pattern ...]] | Stops listening to messages published to channels that match one or more patterns. |
+| **SSUBSCRIBE** shardchannel [shardchannel ...] | Listens for messages published to shard channels. |
+| **SUNSUBSCRIBE** [shardchannel [shardchannel ...]] | Stops listening to messages posted to shard channels. |
+| **PUBLISH** channel message | Posts a message to a channel. |
+| **SPUBLISH** shardchannel message | Post a message to a shard channel |
+| **PUBSUB** | A container for Pub/Sub commands. |
+
+## Transactions
+
+| Command | What it does |
+|---|---|
+| **MULTI** | Starts a transaction. |
+| **EXEC** | Executes all commands in a transaction. |
+| **DISCARD** | Discards a transaction. |
+| **WATCH** key [key ...] | Monitors changes to keys to determine the execution of a transaction. |
+| **UNWATCH** | Forgets about watched keys of a transaction. |
+
+## Scripts
+
+| Command | What it does |
+|---|---|
+| **EVAL** script numkeys [key [key ...]] [arg [arg ...]] | Executes a server-side Lua script. |
+| **EVALSHA** sha1 numkeys [key [key ...]] [arg [arg ...]] | Executes a server-side Lua script by SHA1 digest. |
+| **EVAL_RO** script numkeys [key [key ...]] [arg [arg ...]] | Executes a read-only server-side Lua script. |
+| **EVALSHA_RO** sha1 numkeys [key [key ...]] [arg [arg ...]] | Executes a read-only server-side Lua script by SHA1 digest. |
+| **SCRIPT** | A container for Lua scripts management commands. |
+| **FCALL** function numkeys [key [key ...]] [arg [arg ...]] | Invokes a function. |
+| **FCALL_RO** function numkeys [key [key ...]] [arg [arg ...]] | Invokes a read-only function. |
+| **FUNCTION** | A container for function commands. |
+
+## Connections
+
+| Command | What it does |
+|---|---|
+| **PING** [message] | Returns the server's liveliness response. |
+| **ECHO** message | Returns the given string. |
+| **HELLO** [protover [AUTH username password] [SETNAME clientname]] | Handshakes with the server. |
+| **AUTH** [username] password | Authenticates the connection. |
+| **QUIT** | Closes the connection. |
+| **RESET** | Resets the connection. |
+| **SELECT** index | Changes the selected database. |
+| **CLIENT** | A container for client connection commands. |
+| **READONLY** | Enables read-only queries for a connection to a Valkey replica node. |
+| **READWRITE** | Enables read-write queries for a connection to a Valkey replica node. |
+
+## The server
+
+| Command | What it does |
+|---|---|
+| **DBSIZE** | Returns the number of keys in the database. |
+| **FLUSHDB** [ASYNC \| SYNC] | Remove all keys from the current database. |
+| **FLUSHALL** [ASYNC \| SYNC] | Removes all keys from all databases. |
+| **SWAPDB** index1 index2 | Swaps two databases. |
+| **MEMORY** | A container for memory diagnostics commands. |
+| **COMMAND** | Returns detailed information about all commands. |
+| **INFO** [section [section ...]] | Returns information and statistics about the server. |
+| **CONFIG** | A container for server configuration commands. |
+| **TIME** | Returns the server time. |
+| **SAVE** | Synchronously saves the database(s) to disk. |
+| **BGSAVE** [SCHEDULE] | Asynchronously saves the database(s) to disk. |
+| **BGREWRITEAOF** | Asynchronously rewrites the append-only file to disk. |
+| **LASTSAVE** | Returns the Unix timestamp of the last successful save to disk. |
+| **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
+| **DEBUG** | A container for debugging commands. |
+| **SLOWLOG** | A container for slow log commands. |
+| **LATENCY** | A container for latency diagnostics commands. |
+| **MONITOR** | Listens for all requests received by the server in real-time. |
+| **ROLE** | Returns the replication role. |
+| **ACL** | A container for Access List Control commands. |
+| **CLUSTER** | A container for Cluster commands. |
+| **MODULE** | A container for module commands. |

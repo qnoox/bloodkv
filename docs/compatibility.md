@@ -1,0 +1,44 @@
+# How compatible is it?
+
+Compatible with Redis 7.2 and Valkey 8 as clients see them. This is how that is tested, all of it by `tests/run.sh`:
+
+- **Valkey's own test suite.** 43 units of the suite of Valkey 8.0.6, 2,659 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers, and replication.
+- **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey and compares every reply, in ten families of commands. A run counts as passed at zero differences.
+- **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
+
+| Language | Libraries |
+|---|---|
+| JavaScript | ioredis, redis (node-redis), @upstash/redis, BullMQ, Bun's built-in client |
+| Python | redis-py, RQ, Celery |
+| Go | go-redis |
+| Ruby | redis-rb, Sidekiq |
+| PHP | phpredis, Predis |
+| Java | Jedis, Lettuce |
+| Rust | redis-rs |
+| C | hiredis |
+| Agents | the official MCP SDK |
+| Shell | curl, `redis-cli`, `valkey-cli` |
+
+## Coming from Redis or Valkey
+
+```sh
+bloodkv --import dump.rdb                  # start with the data of a running system
+bloodkv export dump.rdb                    # and take it back: Redis 7.2 and later, Valkey 7.2 and later
+```
+
+`DUMP` and `RESTORE` use the same bytes, too. Config files are read as they are: settings that do nothing here are accepted, and the server says at the start which ones it ignores.
+
+## What is different
+
+| | |
+|---|---|
+| **Replication, Sentinel, Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off, `WAIT` answers 0. |
+| **TLS** | Not there yet. Put it behind a proxy, or on a private network or a unix socket. |
+| **Modules** | None can be loaded. JSON documents and vector sets are built in; search indexes, time series and Bloom filters are not there. |
+| **JSON paths** | Everything of RedisJSON's JSONPath but regular expressions (`=~`). |
+| **Scripts** | Lua 5.1 with `cjson`, `cmsgpack`, `struct` and `bit`. There is no `loadstring` and there are no coroutines. |
+| **Persistence** | BloodKV's own log and snapshots, under the same settings: `appendonly`, `appendfsync`, `save`. The log is on unless you turn it off. |
+| **Order between keys** | Commands run on several threads. Each command, transaction and script is atomic, and each connection sees its own commands in order, just as with Redis. But two connections working on different keys do so at the same time. |
+| **`CONFIG SET`** | `dir`, `port`, `bind` and `databases` can only be given at start. |
+| **Signals** | `SIGTERM` and `SIGINT` write everything down and stop. There is no `shutdown-on-sigterm`. |
+| **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |
