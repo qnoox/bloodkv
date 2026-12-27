@@ -1,0 +1,111 @@
+"""Starts a server of its own for a test file, and runs every function in it called test_*."""
+import os, random, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from resp import Conn, Err, Push  # noqa: F401  (tests take them from here)
+
+BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Server:
+    """One bloodkv process. `Server("--maxmemory", "10mb")`"""
+
+    def __init__(self, *args, dir=None, port=None):
+        self.port = port or free_port()
+        self.dir = dir or tempfile.mkdtemp(prefix="bloodkv-test-")
+        self.args = list(args)
+        self.start()
+
+    def start(self):
+        self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
+        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--dir", self.dir, *self.args], stdout=self.log, stderr=self.log, start_new_session=True)
+        for _ in range(200):
+            try:
+                socket.create_connection(("127.0.0.1", self.port), 1).close()
+                return
+            except OSError:
+                if self.p.poll() is not None:
+                    raise RuntimeError("server did not start: " + self.output())
+                time.sleep(0.02)
+        raise RuntimeError("server does not answer")
+
+    def output(self):
+        return open(os.path.join(self.dir, "stderr.txt"), errors="replace").read()
+
+    def conn(self, resp3=False, timeout=10):
+        c = Conn(self.port, timeout=timeout)
+        if resp3:
+            c.call("HELLO", 3)
+        return c
+
+    def kill(self):
+        self.p.send_signal(signal.SIGKILL)
+        self.p.wait()
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                self.kill()
+                raise AssertionError("server did not stop when asked")
+        return self.p.returncode
+
+
+def eq(got, want):
+    assert got == want, "\n      got  %r\n      want %r" % (got, want)
+
+
+def fails(got, start=""):
+    assert isinstance(got, Err) and got.startswith(start), "wanted an error starting with %r, got %r" % (start, got)
+
+
+def until(f, seconds=5):
+    end = time.time() + seconds
+    while True:
+        r = f()
+        if r:
+            return r
+        assert time.time() < end, "waited %ss in vain" % seconds
+        time.sleep(0.01)
+
+
+def main(names, server=None):
+    """Runs the tests of a file. Those that take an argument share `server` and get a fresh connection."""
+    if not BIN:
+        sys.exit("usage: %s path/to/bloodkv [test ...]" % sys.argv[0])
+    only, bad, n = sys.argv[2:], 0, 0
+    random.seed(1)
+    srv = server() if server else None
+    for name, f in list(names.items()):
+        if not name.startswith("test_") or (only and name not in only):
+            continue
+        n += 1
+        t = time.time()
+        try:
+            if f.__code__.co_argcount:
+                r = srv.conn()
+                r.call("FLUSHALL")
+                f(r)
+                r.close()
+            else:
+                f()
+            print("ok   %-44s %5.2fs" % (name, time.time() - t), flush=True)
+        except Exception:
+            bad += 1
+            print("FAIL %s\n%s" % (name, traceback.format_exc()), flush=True)
+            if srv and srv.p.poll() is not None:
+                print("     the server stopped:\n" + srv.output()[-3000:])
+                srv = server()
+    if srv and srv.stop() != 0:
+        bad += 1
+        print("FAIL server left with code %s\n%s" % (srv.p.returncode, srv.output()[-3000:]))
+    print("%s: %d passed, %d failed" % (os.path.basename(sys.argv[0]), n - min(bad, n), bad))
+    sys.exit(1 if bad else 0)

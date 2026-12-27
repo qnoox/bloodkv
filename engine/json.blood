@@ -1,0 +1,731 @@
+/// JSON documents: parsed once, kept as a tree in flat arrays, changed in place.
+namespace engine
+
+@derive(Copy, Eq) enum Tag { Dead, Null, No, Yes, Int, Num, Str, Arr, Obj }
+
+/// One value. `v` is a number's bits, or where its text or list is.
+@derive(Copy) struct Cell { tag: Tag, v: u64 }
+
+/// A link from an array or object to a value. In an object `name` is the text of its key.
+@derive(Copy) struct Kid { name: u32, hash: u32, at: u32 }
+
+pub struct Doc {
+    cells: Vec<Cell>
+    loose: Vec<u32>
+    texts: Vec<Vec<u8>>
+    loose_texts: Vec<u32>
+    lists: Vec<Vec<Kid>>
+    loose_lists: Vec<u32>
+    none: Vec<Kid> // always empty
+    root: u32
+    bytes: u64
+}
+
+const DEEPEST: u64 = 128 // how far values may nest
+const NO_ROOT: u32 = 0xffff_ffff
+
+pub fn Doc.new() -> Doc { Doc { cells: [], loose: [], texts: [], loose_texts: [], lists: [], loose_lists: [], none: [], root: NO_ROOT, bytes: 0 } }
+pub fn Doc.mem(d: Doc) -> u64 { d.bytes + 160 }
+
+// ---- the tree ----
+
+fn Doc.cell(mut d: Doc, c: Cell) -> u32 {
+    d.bytes += 16
+    if d.loose.try_pop() is .Some(i) { d.cells[i.to_u64()] = c; return i }
+    d.cells.push(c)
+    (d.cells.len() - 1).to_u32()
+}
+
+fn Doc.text(mut d: Doc, move t: Vec<u8>) -> u32 {
+    d.bytes += t.cap() + 24
+    if d.loose_texts.try_pop() is .Some(i) { d.texts[i.to_u64()] = move t; return i }
+    d.texts.push(move t)
+    (d.texts.len() - 1).to_u32()
+}
+
+fn Doc.list(mut d: Doc) -> u32 {
+    d.bytes += 24
+    if d.loose_lists.try_pop() is .Some(i) { return i }
+    d.lists.push([])
+    (d.lists.len() - 1).to_u32()
+}
+
+fn Doc.drop_text(mut d: Doc, i: u32) {
+    let t = std.mem.take(mut d.texts[i.to_u64()])
+    d.bytes -= t.cap() + 24
+    d.loose_texts.push(i)
+}
+
+/// Takes away what a value holds. The value itself stays, as `null`.
+fn Doc.empty(mut d: Doc, at: u32) {
+    let c = d.cells[at.to_u64()]
+    d.cells[at.to_u64()] = Cell { tag: .Null, v: 0 }
+    if c.tag == .Str { d.drop_text(c.v.to_u32()) }
+    if c.tag != .Arr && c.tag != .Obj { return }
+    let l = std.mem.take(mut d.lists[c.v])
+    d.bytes -= l.len() * 12 + 24
+    d.loose_lists.push(c.v.to_u32())
+    for k in l {
+        if c.tag == .Obj { d.drop_text(k.name) }
+        d.free(k.at)
+    }
+}
+
+fn Doc.free(mut d: Doc, at: u32) {
+    d.empty(at)
+    d.cells[at.to_u64()] = Cell { tag: .Dead, v: 0 }
+    d.loose.push(at)
+    d.bytes -= 16
+}
+
+fn name_tag(d: [u8]) -> u32 {
+    let h: u32 = 2166136261
+    for c in d { h = (h ^ c.to_u32()).wrapping_mul(16777619) }
+    h
+}
+
+/// The links of a value; none for anything but arrays and objects.
+fn Doc.kids(d: Doc, at: u32) -> [Kid] from { d } {
+    let c = d.cells[at.to_u64()]
+    if c.tag == .Arr || c.tag == .Obj { d.lists[c.v] } else { d.none }
+}
+
+fn Doc.field(d: Doc, at: u32, name: [u8]) -> Option<u64> {
+    let c = d.cells[at.to_u64()]
+    if c.tag != .Obj { return .None }
+    let h = name_tag(name)
+    let l = d.lists[c.v].len()
+    for i in 0..l {
+        let k = d.lists[c.v][i]
+        if k.hash == h && d.texts[k.name.to_u64()].view_of().eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Puts value `kid` at the end of a list, under `name` if that is an object.
+fn Doc.link(mut d: Doc, at: u32, name: [u8], kid: u32) {
+    let c = d.cells[at.to_u64()]
+    let k = Kid { name: 0, hash: 0, at: kid }
+    if c.tag == .Obj { k.name = d.text(own(name)); k.hash = name_tag(name) }
+    d.lists[c.v].push(k)
+    d.bytes += 12
+}
+
+/// Takes entry `i` out of the list of `at`, and the value with it.
+fn Doc.unlink(mut d: Doc, at: u32, i: u64) {
+    let c = d.cells[at.to_u64()]
+    let k = d.lists[c.v][i]
+    let _ = d.lists[c.v].try_remove(i)
+    d.bytes -= 12
+    if c.tag == .Obj { d.drop_text(k.name) }
+    d.free(k.at)
+}
+
+/// Copies what value `from` of another document holds.
+fn Doc.copy_in(mut d: Doc, s: Doc, from: u32) -> Cell {
+    let c = s.cells[from.to_u64()]
+    if c.tag == .Str { return Cell { tag: .Str, v: d.text(s.texts[c.v].clone()).to_u64() } }
+    if c.tag != .Arr && c.tag != .Obj { return c }
+    let l = d.list().to_u64()
+    for i in 0..s.lists[c.v].len() {
+        let k = s.lists[c.v][i]
+        let x = d.copy_in(s, k.at)
+        let at = d.cell(x)
+        let name = if c.tag == .Obj { d.text(s.texts[k.name.to_u64()].clone()) } else { 0 }
+        d.lists[l].push(Kid { name, hash: k.hash, at })
+        d.bytes += 12
+    }
+    Cell { tag: c.tag, v: l }
+}
+
+fn Doc.replace(mut d: Doc, at: u32, s: Doc, from: u32) {
+    d.empty(at)
+    let c = d.copy_in(s, from)
+    d.cells[at.to_u64()] = c
+}
+
+fn Doc.put_field(mut d: Doc, at: u32, name: [u8], s: Doc, from: u32) {
+    if d.field(at, name) is .Some(i) { let k = d.kids(at)[i].at; d.replace(k, s, from); return }
+    let x = d.copy_in(s, from)
+    let kid = d.cell(x)
+    d.link(at, name, kid)
+}
+
+fn same(d: Doc, a: u32, s: Doc, b: u32) -> bool {
+    let x = d.cells[a.to_u64()]
+    let y = s.cells[b.to_u64()]
+    if (x.tag == .Int || x.tag == .Num) && (y.tag == .Int || y.tag == .Num) { return if x.tag == .Int && y.tag == .Int { x.v == y.v } else { num_of(x) == num_of(y) } }
+    if x.tag != y.tag { return false }
+    match x.tag {
+        .Str => d.texts[x.v].view_of().eq(s.texts[y.v])
+        .Arr => {
+            let p = d.kids(a)
+            let q = s.kids(b)
+            if p.len() != q.len() { return false }
+            for i in 0..p.len() { if !same(d, p[i].at, s, q[i].at) { return false } }
+            true
+        }
+        .Obj => {
+            let p = d.kids(a)
+            if p.len() != s.kids(b).len() { return false }
+            for k in p {
+                let .Some(j) = s.field(b, d.texts[k.name.to_u64()]) else { return false }
+                if !same(d, k.at, s, s.kids(b)[j].at) { return false }
+            }
+            true
+        }
+        _ => true
+    }
+}
+
+@inline
+fn num_of(c: Cell) -> f64 { if c.tag == .Int { int_of(c).to_f64() } else { std.f64.from_bits(c.v) } }
+@inline
+fn int_of(c: Cell) -> i64 { c.v.to_i64() }
+@inline
+fn cell_int(x: i64) -> Cell { Cell { tag: .Int, v: x.to_u64() } }
+@inline
+fn cell_num(x: f64) -> Cell { Cell { tag: .Num, v: x.to_bits() } }
+
+fn tag_name(t: Tag) -> str {
+    match t { .Null | .Dead => "null", .No | .Yes => "boolean", .Int => "integer", .Num => "number", .Str => "string", .Arr => "array", .Obj => "object" }
+}
+
+// ---- reading ----
+
+fn blank_at(t: [u8], mut at: u64) { while at < t.len() && (t[at] == ' ' || t[at] == '\n' || t[at] == '\t' || t[at] == '\r') { at += 1 } }
+
+fn odd(what: str, t: [u8], at: u64) -> Bad {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..std.num.min(at, t.len()) { if t[i] == '\n' { line += 1; col = 1 } else { col += 1 } }
+    Bad { msg: "ERR $what at line $line column $col" }
+}
+
+pub fn parse_doc(t: [u8]) -> Doc fails { Bad } {
+    let d = Doc.new()
+    let at: u64 = 0
+    let c = read_value(mut d, t, mut at, 0)?
+    blank_at(t, mut at)
+    if at < t.len() { fail odd("trailing characters", t, at) }
+    d.root = d.cell(c)
+    d
+}
+
+fn read_value(mut d: Doc, t: [u8], mut at: u64, depth: u64) -> Cell fails { Bad } {
+    if depth > DEEPEST { fail odd("recursion limit exceeded", t, at) }
+    blank_at(t, mut at)
+    if at >= t.len() { fail odd("EOF while parsing a value", t, at) }
+    match t[at] {
+        '{' => {
+            let l = d.list()
+            let me = Cell { tag: .Obj, v: l.to_u64() }
+            at += 1
+            blank_at(t, mut at)
+            if at < t.len() && t[at] == '}' { at += 1; return me }
+            loop {
+                blank_at(t, mut at)
+                if at >= t.len() { fail odd("EOF while parsing an object", t, at) }
+                if t[at] != '"' { fail odd("key must be a string", t, at) }
+                let name = read_text(t, mut at)?
+                blank_at(t, mut at)
+                if at >= t.len() || t[at] != ':' { fail odd("expected `:`", t, at) }
+                at += 1
+                let c = read_value(mut d, t, mut at, depth + 1)?
+                let h = name_tag(name)
+                // A key given twice keeps its place and takes the later value.
+                let old: Option<u32> = .None
+                for i in 0..d.lists[me.v].len() { let k = d.lists[me.v][i]; if k.hash == h && d.texts[k.name.to_u64()].view_of().eq(name) { old = .Some(k.at); break } }
+                if old is .Some(x) { d.empty(x); d.cells[x.to_u64()] = c } else {
+                    let kid = d.cell(c)
+                    let n = d.text(move name)
+                    d.lists[me.v].push(Kid { name: n, hash: h, at: kid })
+                    d.bytes += 12
+                }
+                blank_at(t, mut at)
+                if at >= t.len() { fail odd("EOF while parsing an object", t, at) }
+                if t[at] == ',' { at += 1; continue }
+                if t[at] == '}' { at += 1; return me }
+                fail odd("expected `,` or `}`", t, at)
+            }
+        }
+        '[' => {
+            let l = d.list()
+            let me = Cell { tag: .Arr, v: l.to_u64() }
+            at += 1
+            blank_at(t, mut at)
+            if at < t.len() && t[at] == ']' { at += 1; return me }
+            loop {
+                let c = read_value(mut d, t, mut at, depth + 1)?
+                let kid = d.cell(c)
+                d.lists[me.v].push(Kid { name: 0, hash: 0, at: kid })
+                d.bytes += 12
+                blank_at(t, mut at)
+                if at >= t.len() { fail odd("EOF while parsing a list", t, at) }
+                if t[at] == ',' { at += 1; continue }
+                if t[at] == ']' { at += 1; return me }
+                fail odd("expected `,` or `]`", t, at)
+            }
+        }
+        '"' => { let x = read_text(t, mut at)?; Cell { tag: .Str, v: d.text(move x).to_u64() } }
+        't' => { word_at(t, mut at, b"true")?; Cell { tag: .Yes, v: 0 } }
+        'f' => { word_at(t, mut at, b"false")?; Cell { tag: .No, v: 0 } }
+        'n' => { word_at(t, mut at, b"null")?; Cell { tag: .Null, v: 0 } }
+        _ => read_number(t, mut at)?
+    }
+}
+
+fn word_at(t: [u8], mut at: u64, w: [u8]) fails { Bad } {
+    if at + w.len() > t.len() || !t[at..at + w.len()].eq(w) { fail odd("expected ident", t, at) }
+    at += w.len()
+}
+
+fn read_number(t: [u8], mut at: u64) -> Cell fails { Bad } {
+    let from = at
+    let i = at
+    if i < t.len() && t[i] == '-' { i += 1 }
+    let n: u64 = 0
+    let zero = i < t.len() && t[i] == '0'
+    while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1; n += 1 }
+    if n == 0 { fail odd(if i == from { "expected value" } else { "invalid number" }, t, i) }
+    if zero && n > 1 { fail odd("invalid number", t, from + 1) }
+    let whole = true
+    if i < t.len() && t[i] == '.' {
+        whole = false
+        i += 1
+        let m: u64 = 0
+        while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1; m += 1 }
+        if m == 0 { fail odd("invalid number", t, i) }
+    }
+    if i < t.len() && (t[i] == 'e' || t[i] == 'E') {
+        whole = false
+        i += 1
+        if i < t.len() && (t[i] == '+' || t[i] == '-') { i += 1 }
+        let m: u64 = 0
+        while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1; m += 1 }
+        if m == 0 { fail odd("invalid number", t, i) }
+    }
+    at = i
+    if whole { if parse_int(t[from..i]) is .Some(x) { return cell_int(x) } }
+    let x = parse_float(t[from..i]) ?? fail odd("invalid number", t, from)
+    if x.is_infinite() { fail odd("number out of range", t, from) }
+    cell_num(x)
+}
+
+fn hex4(t: [u8], at: u64) -> Option<u32> {
+    if at + 4 > t.len() { return .None }
+    let x: u32 = 0
+    for c in t[at..at + 4] {
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        x = (x << 4) | d.to_u32()
+    }
+    .Some(x)
+}
+
+fn push_utf8(mut v: Vec<u8>, x: u32) {
+    if x < 0x80 { v.push(x.to_u8()) }
+    else if x < 0x800 { v.push((0xc0 | (x >> 6)).to_u8()); v.push((0x80 | (x & 63)).to_u8()) }
+    else if x < 0x10000 { v.push((0xe0 | (x >> 12)).to_u8()); v.push((0x80 | ((x >> 6) & 63)).to_u8()); v.push((0x80 | (x & 63)).to_u8()) }
+    else { v.push((0xf0 | (x >> 18)).to_u8()); v.push((0x80 | ((x >> 12) & 63)).to_u8()); v.push((0x80 | ((x >> 6) & 63)).to_u8()); v.push((0x80 | (x & 63)).to_u8()) }
+}
+
+/// Reads a quoted string that starts at `at`.
+fn read_text(t: [u8], mut at: u64) -> Vec<u8> fails { Bad } {
+    let from = at
+    let i = at + 1
+    let n = i
+    while n < t.len() && t[n] != '"' && t[n] != '\\' { n += 1 }
+    let v: Vec<u8> = Vec.with_capacity(n - i)
+    loop {
+        if i >= t.len() { fail odd("EOF while parsing a string", t, i) }
+        let c = t[i]
+        if c == '"' { break }
+        if c < 32 { fail odd("control character (\\u0000-\\u001F) found while parsing a string", t, i) }
+        if c != '\\' { v.push(c); i += 1; continue }
+        i += 1
+        if i >= t.len() { fail odd("EOF while parsing a string", t, i) }
+        match t[i] {
+            '"' => v.push('"')
+            '\\' => v.push('\\')
+            '/' => v.push('/')
+            'b' => v.push(8)
+            'f' => v.push(12)
+            'n' => v.push('\n')
+            'r' => v.push('\r')
+            't' => v.push('\t')
+            'u' => {
+                let x = hex4(t, i + 1) ?? fail odd("invalid escape", t, i)
+                i += 4
+                if x >= 0xd800 && x < 0xdc00 {
+                    if i + 2 >= t.len() || t[i + 1] != '\\' || t[i + 2] != 'u' { fail odd("unexpected end of hex escape", t, i) }
+                    let y = hex4(t, i + 3) ?? fail odd("invalid escape", t, i)
+                    if y < 0xdc00 || y > 0xdfff { fail odd("lone leading surrogate in hex escape", t, i) }
+                    i += 6
+                    x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00)
+                } else if x >= 0xdc00 && x <= 0xdfff { fail odd("lone leading surrogate in hex escape", t, i) }
+                push_utf8(mut v, x)
+            }
+            _ => fail odd("invalid escape", t, i)
+        }
+        i += 1
+    }
+    if (try std.text.from_utf8_slice(t[from..i])) is .Err(_) { fail odd("invalid unicode code point", t, from) }
+    at = i + 1
+    v
+}
+
+// ---- writing ----
+
+struct Style { indent: Vec<u8>, line: Vec<u8>, space: Vec<u8> }
+
+fn push_text(mut b: std.bytes.Bytes, t: [u8]) {
+    b.push_byte('"')
+    let from: u64 = 0
+    for i in 0..t.len() {
+        let c = t[i]
+        if c >= 32 && c != '"' && c != '\\' { continue }
+        b.push_bytes(t[from..i])
+        from = i + 1
+        b.push_byte('\\')
+        match c {
+            '"' | '\\' => b.push_byte(c)
+            '\n' => b.push_byte('n')
+            '\r' => b.push_byte('r')
+            '\t' => b.push_byte('t')
+            8 => b.push_byte('b')
+            12 => b.push_byte('f')
+            _ => { b.push_bytes(b"u00"); b.push_byte(if c > 15 { '1' } else { '0' }); let x = c & 15; b.push_byte(if x < 10 { '0' + x } else { 'a' + x - 10 }) }
+        }
+    }
+    b.push_bytes(t[from..t.len()])
+    b.push_byte('"')
+}
+
+/// A float always shows that it is one: `3.0`, `0.1`, `1e25`.
+fn push_num(mut b: std.bytes.Bytes, x: f64) {
+    let t = std.bytes.Bytes.new()
+    push_float(mut t, x)
+    let d = std.bytes.Bytes.into_vec(move t)
+    let plain = true
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == '.' || c == 'e' { plain = false }
+        if c == '+' || (c == '0' && i > 0 && i + 1 < d.len() && (d[i - 1] == '+' || (d[i - 1] == '-' && i > 1))) { continue }
+        b.push_byte(c)
+    }
+    if plain { b.push_bytes(b".0") }
+}
+
+fn Doc.write(d: Doc, at: u32, mut b: std.bytes.Bytes, st: Style, level: u64) {
+    let c = d.cells[at.to_u64()]
+    match c.tag {
+        .Null | .Dead => b.push_bytes(b"null")
+        .Yes => b.push_bytes(b"true")
+        .No => b.push_bytes(b"false")
+        .Int => b.push_i64(int_of(c))
+        .Num => push_num(mut b, num_of(c))
+        .Str => push_text(mut b, d.texts[c.v])
+        .Arr | .Obj => {
+            let obj = c.tag == .Obj
+            let l = d.kids(at)
+            b.push_byte(if obj { '{' } else { '[' })
+            for i in 0..l.len() {
+                if i > 0 { b.push_byte(',') }
+                new_line(mut b, st, level + 1)
+                if obj { push_text(mut b, d.texts[l[i].name.to_u64()]); b.push_byte(':'); b.push_bytes(st.space) }
+                d.write(l[i].at, mut b, st, level + 1)
+            }
+            if l.len() > 0 { new_line(mut b, st, level) }
+            b.push_byte(if obj { '}' } else { ']' })
+        }
+    }
+}
+
+fn new_line(mut b: std.bytes.Bytes, st: Style, level: u64) {
+    if st.line.len() > 0 { b.push_bytes(st.line) }
+    if st.indent.len() > 0 { for _ in 0..level { b.push_bytes(st.indent) } }
+}
+
+fn Doc.dump(d: Doc, mut b: std.bytes.Bytes) {
+    let t = std.bytes.Bytes.new()
+    d.write(d.root, mut t, plain_style(), 0)
+    put_bytes(mut b, t)
+}
+
+fn plain_style() -> Style { Style { indent: [], line: [], space: [] } }
+
+fn load_doc(d: [u8], mut at: u64) -> Option<Doc> { (try parse_doc(take_bytes(d, mut at))).ok() }
+
+// ---- paths ----
+
+enum Pick { Name(Vec<u8>), Names(Vec<Vec<u8>>), At(Vec<i64>), Range(Option<i64>, Option<i64>, i64), All, Test(Vec<Rule>) }
+struct Hop { deep: bool, pick: Pick }
+enum Rule { Any(Vec<Rule>), Every(Vec<Rule>), Not(Vec<Rule>), Is(u8, Vec<Side>), Has(Vec<Side>) }
+enum Side { Here(Vec<Hop>), Top(Vec<Hop>), Lit(Doc) }
+
+/// `old` paths come without the leading `$` and mean one value; the others mean every match.
+struct Path { hops: Vec<Hop>, old: bool, text: Vec<u8> }
+
+@derive(Copy) struct Spot { at: u32, up: u32 }
+
+fn bad_path(t: [u8], at: u64) -> Bad { Bad { msg: "ERR Invalid JSONPath '${std.text.from_utf8_lossy(t)}' at position $at" } }
+
+fn parse_path(t: [u8]) -> Path fails { Bad } {
+    let old = t.len() == 0 || t[0] != '$'
+    if t.len() == 0 { fail bad_path(t, 0) }
+    if old && t.len() == 1 && t[0] == '.' { return Path { hops: [], old, text: own(t) } }
+    let at: u64 = if old { 0 } else { 1 }
+    let hops: Vec<Hop> = []
+    if old && t[0] != '.' && t[0] != '[' { let n = read_name(t, mut at, false); if n.len() == 0 { fail bad_path(t, at) }; hops.push(Hop { deep: false, pick: .Name(move n) }) }
+    read_hops(t, mut at, false, 0, mut hops)?
+    if at < t.len() { fail bad_path(t, at) }
+    Path { hops: move hops, old, text: own(t) }
+}
+
+fn read_name(t: [u8], mut at: u64, inner: bool) -> Vec<u8> {
+    let from = at
+    while at < t.len() {
+        let c = t[at]
+        if c == '.' || c == '[' { break }
+        if inner && (c == ' ' || c == ')' || c == '=' || c == '<' || c == '>' || c == '!' || c == '&' || c == '|' || c == ',' || c == ']') { break }
+        at += 1
+    }
+    own(t[from..at])
+}
+
+fn read_hops(t: [u8], mut at: u64, inner: bool, depth: u64, mut hops: Vec<Hop>) fails { Bad } {
+    if depth > 16 { fail bad_path(t, at) }
+    while at < t.len() && (t[at] == '.' || t[at] == '[') {
+        let deep = false
+        if t[at] == '.' {
+            at += 1
+            if at < t.len() && t[at] == '.' { deep = true; at += 1 }
+            if at >= t.len() { fail bad_path(t, at) }
+            if t[at] != '[' {
+                if t[at] == '*' { at += 1; hops.push(Hop { deep, pick: .All }); continue }
+                let n = read_name(t, mut at, inner)
+                if n.len() == 0 { fail bad_path(t, at) }
+                hops.push(Hop { deep, pick: .Name(move n) })
+                continue
+            }
+        }
+        at += 1
+        let pick = read_pick(t, mut at, depth)?
+        blank_at(t, mut at)
+        if at >= t.len() || t[at] != ']' { fail bad_path(t, at) }
+        at += 1
+        hops.push(Hop { deep, pick: move pick })
+    }
+}
+
+fn read_quoted(t: [u8], mut at: u64) -> Vec<u8> fails { Bad } {
+    let q = t[at]
+    if q == '"' { return read_text(t, mut at) catch { Bad { .. } => fail bad_path(t, at) } }
+    at += 1
+    let v: Vec<u8> = []
+    while at < t.len() && t[at] != q {
+        if t[at] == '\\' && at + 1 < t.len() { at += 1 }
+        v.push(t[at])
+        at += 1
+    }
+    if at >= t.len() { fail bad_path(t, at) }
+    at += 1
+    v
+}
+
+fn read_index(t: [u8], mut at: u64) -> Option<i64> {
+    let from = at
+    if at < t.len() && t[at] == '-' { at += 1 }
+    while at < t.len() && t[at] >= '0' && t[at] <= '9' { at += 1 }
+    parse_int(t[from..at])
+}
+
+fn read_pick(t: [u8], mut at: u64, depth: u64) -> Pick fails { Bad } {
+    blank_at(t, mut at)
+    if at >= t.len() { fail bad_path(t, at) }
+    let c = t[at]
+    if c == '*' { at += 1; return .All }
+    if c == '?' {
+        at += 1
+        let r = read_any(t, mut at, depth + 1)?
+        return .Test([move r])
+    }
+    if c == '"' || c == '\'' {
+        let v: Vec<Vec<u8>> = []
+        loop {
+            blank_at(t, mut at)
+            if at >= t.len() || (t[at] != '"' && t[at] != '\'') { fail bad_path(t, at) }
+            v.push(read_quoted(t, mut at)?)
+            blank_at(t, mut at)
+            if at < t.len() && t[at] == ',' { at += 1; continue }
+            break
+        }
+        if v.len() == 1 { return .Name(v[0].clone()) }
+        return .Names(move v)
+    }
+    let first: Option<i64> = if c == ':' { .None } else { .Some(read_index(t, mut at) ?? fail bad_path(t, at)) }
+    blank_at(t, mut at)
+    if at < t.len() && t[at] == ':' {
+        at += 1
+        blank_at(t, mut at)
+        let last: Option<i64> = .None
+        let by: i64 = 1
+        if at < t.len() && t[at] != ':' && t[at] != ']' { last = .Some(read_index(t, mut at) ?? fail bad_path(t, at)) }
+        blank_at(t, mut at)
+        if at < t.len() && t[at] == ':' {
+            at += 1
+            blank_at(t, mut at)
+            if at < t.len() && t[at] != ']' { by = read_index(t, mut at) ?? fail bad_path(t, at) }
+            if by < 1 { fail bad_path(t, at) }
+        }
+        return .Range(first, last, by)
+    }
+    let v: Vec<i64> = [first ?? 0]
+    while at < t.len() && t[at] == ',' {
+        at += 1
+        blank_at(t, mut at)
+        v.push(read_index(t, mut at) ?? fail bad_path(t, at))
+        blank_at(t, mut at)
+    }
+    .At(move v)
+}
+
+fn read_any(t: [u8], mut at: u64, depth: u64) -> Rule fails { Bad } {
+    if depth > 16 { fail bad_path(t, at) }
+    let v: Vec<Rule> = []
+    loop {
+        let w: Vec<Rule> = []
+        loop {
+            w.push(read_rule(t, mut at, depth)?)
+            blank_at(t, mut at)
+            if at + 1 < t.len() && t[at] == '&' && t[at + 1] == '&' { at += 2; continue }
+            break
+        }
+        v.push(.Every(move w))
+        if at + 1 < t.len() && t[at] == '|' && t[at + 1] == '|' { at += 2; continue }
+        break
+    }
+    .Any(move v)
+}
+
+fn read_rule(t: [u8], mut at: u64, depth: u64) -> Rule fails { Bad } {
+    blank_at(t, mut at)
+    if at >= t.len() { fail bad_path(t, at) }
+    if t[at] == '!' { at += 1; let r = read_rule(t, mut at, depth + 1)?; return .Not([move r]) }
+    if t[at] == '(' {
+        at += 1
+        let r = read_any(t, mut at, depth + 1)?
+        blank_at(t, mut at)
+        if at >= t.len() || t[at] != ')' { fail bad_path(t, at) }
+        at += 1
+        return r
+    }
+    let l = read_side(t, mut at, depth)?
+    blank_at(t, mut at)
+    let x = if at < t.len() { t[at] } else { ']' }
+    let y = if at + 1 < t.len() { t[at + 1] } else { ']' }
+    let op: u8 = if x == '=' && y == '=' { 0 } else if x == '!' && y == '=' { 1 } else if x == '<' { if y == '=' { 3 } else { 2 } } else if x == '>' { if y == '=' { 5 } else { 4 } } else { 9 }
+    if x == '=' && y == '~' { fail Bad { msg: "ERR regular expressions are not supported in JSONPath" } }
+    if op == 9 { return .Has([move l]) }
+    at += if op == 2 || op == 4 { 1 } else { 2 }
+    let r = read_side(t, mut at, depth)?
+    .Is(op, [move l, move r])
+}
+
+fn read_side(t: [u8], mut at: u64, depth: u64) -> Side fails { Bad } {
+    blank_at(t, mut at)
+    if at >= t.len() { fail bad_path(t, at) }
+    if t[at] == '@' || t[at] == '$' {
+        let top = t[at] == '$'
+        at += 1
+        let hops: Vec<Hop> = []
+        read_hops(t, mut at, true, depth + 1, mut hops)?
+        return if top { .Top(move hops) } else { .Here(move hops) }
+    }
+    let d = Doc.new()
+    let c = if t[at] == '\'' { let x = read_quoted(t, mut at)?; Cell { tag: .Str, v: d.text(move x).to_u64() } } else { read_value(mut d, t, mut at, 0) catch { Bad { .. } => fail bad_path(t, at) } }
+    d.root = d.cell(c)
+    .Lit(move d)
+}
+
+// ---- finding ----
+
+fn Doc.find(d: Doc, p: Path) -> Vec<Spot> fails { Bad } {
+    let out: Vec<Spot> = []
+    let work: u64 = 0
+    d.walk(d.root, NO_ROOT, p.hops, mut out, mut work)?
+    out
+}
+
+/// Where a possibly negative index points; nowhere when it is outside.
+fn place(i: i64, n: u64) -> Option<u64> {
+    let x = if i < 0 { i + n.to_i64() } else { i }
+    if x < 0 || x >= n.to_i64() { .None } else { .Some(x.to_u64()) }
+}
+
+fn Doc.walk(d: Doc, at: u32, up: u32, hops: [Hop], mut out: Vec<Spot>, mut work: u64) fails { Bad } {
+    if hops.len() == 0 { out.push(Spot { at, up }); return }
+    work += 1
+    if work > 20_000_000 { fail Bad { msg: "ERR this path looks at too many values" } }
+    let l = d.kids(at)
+    if l.len() == 0 { return }
+    let obj = d.cells[at.to_u64()].tag == .Obj
+    let rest = hops[1..hops.len()]
+    match hops[0].pick {
+        .Name(n) => if d.field(at, n) is .Some(i) { d.walk(l[i].at, at, rest, mut out, mut work)? }
+        .Names(v) => for n in v { if d.field(at, n) is .Some(i) { d.walk(l[i].at, at, rest, mut out, mut work)? } }
+        .At(v) => if !obj { for i in v { if place(i, l.len()) is .Some(j) { d.walk(l[j].at, at, rest, mut out, mut work)? } } }
+        .Range(a, b, by) => if !obj {
+            let n = l.len().to_i64()
+            let i = a ?? 0
+            let e = b ?? n
+            if i < 0 { i = std.num.max(i + n, 0) }
+            if e < 0 { e += n }
+            e = std.num.min(e, n)
+            while i < e { d.walk(l[i.to_u64()].at, at, rest, mut out, mut work)?; i = i.saturating_add(by) }
+        }
+        .All => for k in l { d.walk(k.at, at, rest, mut out, mut work)? }
+        .Test(r) => for k in l { if d.passes(k.at, r[0], mut work)? { d.walk(k.at, at, rest, mut out, mut work)? } }
+    }
+    if hops[0].deep { for k in l { d.walk(k.at, at, hops, mut out, mut work)? } }
+}
+
+fn Doc.passes(d: Doc, at: u32, r: Rule, mut work: u64) -> bool fails { Bad } {
+    match r {
+        .Any(v) => { for x in v { if d.passes(at, x, mut work)? { return true } }; false }
+        .Every(v) => { for x in v { if !d.passes(at, x, mut work)? { return false } }; true }
+        .Not(v) => !d.passes(at, v[0], mut work)?
+        .Has(v) => d.side_of(at, v[0], mut work)?.is_some()
+        .Is(op, v) => {
+            let l = d.side_of(at, v[0], mut work)?
+            let r = d.side_of(at, v[1], mut work)?
+            let .Some(a) = l else { return false }
+            let .Some(b) = r else { return false }
+            compare(op, d, a, v[0], d, b, v[1])
+        }
+    }
+}
+
+/// The value one side of a comparison stands for.
+fn Doc.side_of(d: Doc, at: u32, s: Side, mut work: u64) -> Option<u32> fails { Bad } {
+    match s {
+        .Lit(x) => .Some(x.root)
+        .Here(h) => { if h.len() == 0 { return .Some(at) }; let v: Vec<Spot> = []; d.walk(at, NO_ROOT, h, mut v, mut work)?; if v.len() > 0 { .Some(v[0].at) } else { .None } }
+        .Top(h) => { let v: Vec<Spot> = []; d.walk(d.root, NO_ROOT, h, mut v, mut work)?; if v.len() > 0 { .Some(v[0].at) } else { .None } }
+    }
+}
+
+fn compare(op: u8, d: Doc, a: u32, l: Side, e: Doc, b: u32, r: Side) -> bool {
+    if l is .Lit(x) { return if r is .Lit(y) { compare_in(op, x, a, y, b) } else { compare_in(op, x, a, e, b) } }
+    if r is .Lit(y) { compare_in(op, d, a, y, b) } else { compare_in(op, d, a, e, b) }
+}
+
+fn compare_in(op: u8, d: Doc, a: u32, e: Doc, b: u32) -> bool {
+    if op == 0 { return same(d, a, e, b) }
+    if op == 1 { return !same(d, a, e, b) }
+    let x = d.cells[a.to_u64()]
+    let y = e.cells[b.to_u64()]
+    let c: i64 = if (x.tag == .Int || x.tag == .Num) && (y.tag == .Int || y.tag == .Num) { let p = num_of(x); let q = num_of(y); if p < q { -1 } else if p > q { 1 } else { 0 } }
+        else if x.tag == .Str && y.tag == .Str { cmp_bytes(d.texts[x.v], e.texts[y.v]) } else { return false }
+    match op { 2 => c < 0, 3 => c <= 0, 4 => c > 0, _ => c >= 0 }
+}

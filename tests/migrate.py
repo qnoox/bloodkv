@@ -19,30 +19,30 @@ def word(big=False):
 
 def fill(c, t, n):
     v = [word(True) for _ in range(n)]
-    if t == "string": c.do("SET", "k", v[0])
-    if t == "list": c.do("RPUSH", "k", *v)
-    if t == "set": c.do("SADD", "k", *v)
-    if t == "ints": c.do("SADD", "k", *[R.choice([R.randint(-99, 99), R.randint(-99999, 99999), R.randint(-1 << 62, 1 << 62)]) for _ in v])
-    if t == "hash": c.do("HSET", "k", *[x for w in v for x in (w, word(True))])
-    if t == "zset": c.do("ZADD", "k", *[x for w in v for x in (R.choice([1, 2.5, -3, "inf", "-inf", 1e300, 12345678]), w)])
+    if t == "string": c.call("SET", "k", v[0])
+    if t == "list": c.call("RPUSH", "k", *v)
+    if t == "set": c.call("SADD", "k", *v)
+    if t == "ints": c.call("SADD", "k", *[R.choice([R.randint(-99, 99), R.randint(-99999, 99999), R.randint(-1 << 62, 1 << 62)]) for _ in v])
+    if t == "hash": c.call("HSET", "k", *[x for w in v for x in (w, word(True))])
+    if t == "zset": c.call("ZADD", "k", *[x for w in v for x in (R.choice([1, 2.5, -3, "inf", "-inf", 1e300, 12345678]), w)])
     if t == "stream":
-        for i, w in enumerate(v): c.do("XADD", "k", f"{i // 3 + 1}-{i % 3 + 1}", *(["f", w, "g", word()] if R.random() < 0.7 else [w, word()]))
-        c.do("XDEL", "k", "2-1")
-        c.do("XGROUP", "CREATE", "k", "g1", "0"); c.do("XGROUP", "CREATE", "k", "g2", "$")
-        c.do("XREADGROUP", "GROUP", "g1", "alice", "COUNT", max(1, n // 2), "STREAMS", "k", ">")
-        c.do("XREADGROUP", "GROUP", "g1", "bob", "COUNT", 2, "STREAMS", "k", ">")
-        c.do("XACK", "k", "g1", "1-1")
+        for i, w in enumerate(v): c.call("XADD", "k", f"{i // 3 + 1}-{i % 3 + 1}", *(["f", w, "g", word()] if R.random() < 0.7 else [w, word()]))
+        c.call("XDEL", "k", "2-1")
+        c.call("XGROUP", "CREATE", "k", "g1", "0"); c.call("XGROUP", "CREATE", "k", "g2", "$")
+        c.call("XREADGROUP", "GROUP", "g1", "alice", "COUNT", max(1, n // 2), "STREAMS", "k", ">")
+        c.call("XREADGROUP", "GROUP", "g1", "bob", "COUNT", 2, "STREAMS", "k", ">")
+        c.call("XACK", "k", "g1", "1-1")
 
 
 def look(c, t):
-    if t == "string": return c.do("GET", "k")
-    if t == "list": return c.do("LRANGE", "k", 0, -1)
-    if t in ("set", "ints"): return sorted(c.do("SMEMBERS", "k"))
+    if t == "string": return c.call("GET", "k")
+    if t == "list": return c.call("LRANGE", "k", 0, -1)
+    if t in ("set", "ints"): return sorted(c.call("SMEMBERS", "k"))
     if t == "hash":
-        r = c.do("HGETALL", "k")
+        r = c.call("HGETALL", "k")
         return sorted(zip(r[::2], r[1::2]))
-    if t == "zset": return c.do("ZRANGE", "k", 0, -1, "WITHSCORES")
-    f = c.do("XINFO", "STREAM", "k", "FULL", "COUNT", 0)
+    if t == "zset": return c.call("ZRANGE", "k", 0, -1, "WITHSCORES")
+    f = c.call("XINFO", "STREAM", "k", "FULL", "COUNT", 0)
     f = dict(zip(f[::2], f[1::2]))
     for k in (b"radix-tree-keys", b"radix-tree-nodes"): f.pop(k)
     # Idle times are close, not equal.
@@ -59,20 +59,20 @@ bad = n = 0
 for t in ("string", "list", "set", "ints", "hash", "zset", "stream"):
     for size in (1, 2, 5, 20, 100, 130, 600, 3000):
         for a, b, way in ((us, them, "ours to theirs"), (them, us, "theirs to ours")):
-            for c in (a, b): c.do("DEL", "k")
+            for c in (a, b): c.call("DEL", "k")
             fill(a, t, size)
-            d = a.do("DUMP", "k")
-            r = b.do("RESTORE", "k", 0, d)
+            d = a.call("DUMP", "k")
+            r = b.call("RESTORE", "k", 0, d)
             n += 1
             x, y = look(a, t), look(b, t) if not isinstance(r, Err) else r
-            if x != y or (t != "ints" and b.do("OBJECT", "ENCODING", "k") != a.do("OBJECT", "ENCODING", "k")):
+            if x != y or (t != "ints" and b.call("OBJECT", "ENCODING", "k") != a.call("OBJECT", "ENCODING", "k")):
                 bad += 1
-                print(t, size, way, str(r)[:100], str(x)[:300], str(y)[:300], a.do("OBJECT", "ENCODING", "k"), b.do("OBJECT", "ENCODING", "k"), sep="\n  ")
+                print(t, size, way, str(r)[:100], str(x)[:300], str(y)[:300], a.call("OBJECT", "ENCODING", "k"), b.call("OBJECT", "ENCODING", "k"), sep="\n  ")
             # Damaged payloads must be refused, never crash.
             for _ in range(20):
                 e = bytearray(d); e[R.randrange(len(e))] ^= 1 << R.randrange(8); e[-8:] = bytes(8)
-                us.do("RESTORE", "k2", 0, bytes(e), "REPLACE")
-                us.do("OBJECT", "ENCODING", "k2")
-assert us.do("PING") == "PONG"
+                us.call("RESTORE", "k2", 0, bytes(e), "REPLACE")
+                us.call("OBJECT", "ENCODING", "k2")
+assert us.call("PING") == "PONG"
 print(f"{n} values moved, {bad} differ")
 sys.exit(1 if bad else 0)

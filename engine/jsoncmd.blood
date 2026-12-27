@@ -1,0 +1,510 @@
+/// The JSON.* commands. Names, arguments and replies are those of RedisJSON 2: a path that starts
+/// with `$` answers with a list of every match, an old style path with the one value it names.
+namespace engine
+
+/// The places in a document that a command is about.
+struct Aim { i: u64, id: u64, old: bool, text: Vec<u8>, hits: Vec<Spot> }
+
+const NO_DOC: str = "ERR could not perform this operation on a key that doesn't exist"
+
+fn Shard.aim(mut s: Shard, mut c: Call, k: K, path: [u8], write: bool) -> Option<Aim> fails { Bad } {
+    let p = parse_path(path)?
+    let got = if write { s.edit(mut c, k, .Json)? } else { s.look(mut c, k, .Json)? }
+    let .Some(i) = got else { return .None }
+    let id = s.hid(c.db, i)
+    let hits = s.docs.items[id].find(p)?
+    .Some(Aim { i, id, old: p.old, text: p.text.clone(), hits: move hits })
+}
+
+/// The same for commands that answer something per match. An old style path has to lead somewhere
+/// and means its first match.
+fn Shard.aim_each(mut s: Shard, mut c: Call, a: Args, path: [u8], write: bool, mut o: Out) -> Option<Aim> fails { Bad } {
+    let .Some(m) = s.aim(mut c, key_at(c.h, a, 1), path, write)? else {
+        if write || !(path.len() == 0 || path[0] != '$') { fail Bad { msg: NO_DOC } }
+        o.nil()
+        return .None
+    }
+    if m.old {
+        if m.hits.len() == 0 { fail lost(m.text) }
+        m.hits.truncate(1)
+    } else { o.arr(m.hits.len()) }
+    .Some(move m)
+}
+
+fn lost(path: [u8]) -> Bad {
+    let dot = if path.len() > 0 && (path[0] == '.' || path[0] == '[' || path[0] == '$') { "" } else { "." }
+    let top = if path.len() > 0 && path[0] == '$' { "" } else { "$$" }
+    Bad { msg: "ERR Path '$top$dot${std.text.from_utf8_lossy(path)}' does not exist" }
+}
+
+/// A match of the wrong type: `null` in a list, an error where one value was asked for.
+fn not_a(m: Aim, want: str, have: Tag, mut o: Out) fails { Bad } {
+    if m.old { fail Bad { msg: "WRONGTYPE wrong type of path value - expected $want but found ${tag_name(have)}" } }
+    o.nil()
+}
+
+/// Leaves out matches that lie inside other matches, and ones met twice.
+fn Doc.tops(d: Doc, move hits: Vec<Spot>) -> Vec<Spot> {
+    if hits.len() < 2 { return hits }
+    let inside: Vec<bool> = []
+    for _ in 0..d.cells.len() { inside.push(false) }
+    for h in hits { if !inside[h.at.to_u64()] { d.cover(h.at, mut inside) } }
+    let out: Vec<Spot> = []
+    for h in hits { if !inside[h.at.to_u64()] { inside[h.at.to_u64()] = true; out.push(h) } }
+    out
+}
+
+fn Doc.cover(d: Doc, at: u32, mut inside: Vec<bool>) {
+    for k in d.kids(at) { if !inside[k.at.to_u64()] { inside[k.at.to_u64()] = true; d.cover(k.at, mut inside) } }
+}
+
+/// Removes values from the lists they are in. None of them may lie inside another.
+fn Doc.remove_all(mut d: Doc, hits: [Spot]) {
+    if hits.len() == 1 {
+        let l = d.kids(hits[0].up)
+        let i: u64 = 0
+        while i < l.len() && l[i].at != hits[0].at { i += 1 }
+        d.unlink(hits[0].up, i)
+        return
+    }
+    let doomed: Vec<bool> = []
+    for _ in 0..d.cells.len() { doomed.push(false) }
+    for h in hits { doomed[h.at.to_u64()] = true }
+    for h in hits {
+        if !doomed[h.at.to_u64()] { continue }
+        let c = d.cells[h.up.to_u64()]
+        let l = std.mem.take(mut d.lists[c.v])
+        let keep: Vec<Kid> = Vec.with_capacity(l.len())
+        for k in l {
+            if !doomed[k.at.to_u64()] { keep.push(k); continue }
+            doomed[k.at.to_u64()] = false
+            d.bytes -= 12
+            if c.tag == .Obj { d.drop_text(k.name) }
+            d.free(k.at)
+        }
+        d.lists[c.v] = move keep
+    }
+}
+
+/// Puts `v` at a path. False when NX, XX or a missing parent keeps it out.
+fn Shard.json_put(mut s: Shard, mut c: Call, k: K, p: Path, move v: Doc, nx: bool, xx: bool) -> bool fails { Bad } {
+    let .Some(i) = s.edit(mut c, k, .Json)? else {
+        if xx { return false }
+        if p.hops.len() > 0 { fail Bad { msg: "ERR new objects must be created at the root" } }
+        let id = s.docs.put(move v)
+        let i = s.make(mut c, k, .Json, b"", id)
+        s.changed(mut c, i, N_MODULE, "json.set")
+        return true
+    }
+    let id = s.hid(c.db, i)
+    if p.hops.len() == 0 {
+        if nx { return false }
+        s.docs.items[id] = move v
+        s.changed(mut c, i, N_MODULE, "json.set")
+        return true
+    }
+    let hits = s.docs.items[id].find(p)?
+    if hits.len() > 0 {
+        if nx { return false }
+        for h in s.docs.items[id].tops(move hits) { s.docs.items[id].replace(h.at, v, v.root) }
+    } else {
+        if xx { return false }
+        let n = s.docs.items[id].grow(p, v)?
+        if n == 0 { return false }
+    }
+    s.changed(mut c, i, N_MODULE, "json.set")
+    true
+}
+
+/// Adds a field that is not there yet to every object the rest of the path leads to.
+fn Doc.grow(mut d: Doc, p: Path, v: Doc) -> u64 fails { Bad } {
+    let n = p.hops.len()
+    if p.hops[n - 1].deep { return 0 }
+    let name = match p.hops[n - 1].pick { .Name(x) => x.clone(), _ => { return 0 } }
+    let ups: Vec<Spot> = []
+    let work: u64 = 0
+    d.walk(d.root, NO_ROOT, p.hops[0..n - 1], mut ups, mut work)?
+    let done: u64 = 0
+    for u in ups { if d.cells[u.at.to_u64()].tag == .Obj { d.put_field(u.at, name, v, v.root); done += 1 } }
+    done
+}
+
+fn cmd_json_set(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let nx = false
+    let xx = false
+    for i in 4..a.n() { if a.is(i, b"nx") && !xx { nx = true } else if a.is(i, b"xx") && !nx { xx = true } else { fail Bad { msg: SYNTAX } } }
+    let p = parse_path(a.get(2))?
+    let v = parse_doc(a.get(3))?
+    if s.json_put(mut c, key_at(c.h, a, 1), p, move v, nx, xx)? { o.ok() } else { o.nil() }
+}
+
+fn cmd_json_mset(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() % 3 != 1 { fail Bad { msg: "ERR wrong number of arguments for 'json.mset' command" } }
+    let paths: Vec<Path> = []
+    let docs: Vec<Doc> = []
+    for i in 0..(a.n() / 3) {
+        let p = parse_path(a.get(i * 3 + 2))?
+        docs.push(parse_doc(a.get(i * 3 + 3))?)
+        let k = hashed(w.sk, a.get(i * 3 + 1))
+        let j = w.pick(k.h)
+        if w.held[j][0].look(mut c, k, .Json)?.is_none() && p.hops.len() > 0 { fail Bad { msg: "ERR new objects must be created at the root" } }
+        paths.push(move p)
+    }
+    for i in 0..paths.len() {
+        let k = hashed(w.sk, a.get(i * 3 + 1))
+        let j = w.pick(k.h)
+        let d = std.mem.replace(mut docs[i], Doc.new())
+        let _ = w.held[j][0].json_put(mut c, k, paths[i], move d, false, false)?
+    }
+    o.ok()
+}
+
+fn Doc.show(d: Doc, p: Path, all: bool, st: Style, level: u64, mut b: std.bytes.Bytes) -> bool fails { Bad } {
+    let hits = d.find(p)?
+    if !all {
+        if hits.len() == 0 { return false }
+        d.write(hits[0].at, mut b, st, level)
+        return true
+    }
+    b.push_byte('[')
+    for i in 0..hits.len() {
+        if i > 0 { b.push_byte(',') }
+        new_line(mut b, st, level + 1)
+        d.write(hits[i].at, mut b, st, level + 1)
+    }
+    if hits.len() > 0 { new_line(mut b, st, level) }
+    b.push_byte(']')
+    true
+}
+
+fn cmd_json_get(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let st = plain_style()
+    let paths: Vec<Path> = []
+    let i: u64 = 2
+    while i < a.n() {
+        let more = i + 1 < a.n()
+        if more && a.is(i, b"indent") { st.indent = own(a.get(i + 1)); i += 1 }
+        else if more && a.is(i, b"newline") { st.line = own(a.get(i + 1)); i += 1 }
+        else if more && a.is(i, b"space") { st.space = own(a.get(i + 1)); i += 1 }
+        else if a.is(i, b"noescape") {}
+        else { paths.push(parse_path(a.get(i))?) }
+        i += 1
+    }
+    if paths.len() == 0 { paths.push(parse_path(b".")?) }
+    let .Some(e) = s.look(mut c, key_at(c.h, a, 1), .Json)? else { o.nil(); return }
+    let id = s.hid(c.db, e)
+    let b = std.bytes.Bytes.new()
+    if paths.len() == 1 {
+        if !s.docs.items[id].show(paths[0], !paths[0].old, st, 0, mut b)? { fail lost(paths[0].text) }
+    } else {
+        let all = false
+        for p in paths { if !p.old { all = true } }
+        b.push_byte('{')
+        for j in 0..paths.len() {
+            if j > 0 { b.push_byte(',') }
+            new_line(mut b, st, 1)
+            push_text(mut b, paths[j].text)
+            b.push_byte(':')
+            b.push_bytes(st.space)
+            if !s.docs.items[id].show(paths[j], all, st, 1, mut b)? { fail lost(paths[j].text) }
+        }
+        new_line(mut b, st, 0)
+        b.push_byte('}')
+    }
+    o.bulk(b)
+}
+
+fn cmd_json_mget(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let n = a.n() - 1
+    let p = parse_path(a.get(n))?
+    o.arr(n - 1)
+    for i in 1..n {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        let hit = w.held[j][0].look(mut c, k, .Json) catch { _ => .None }
+        let .Some(e) = hit else { o.nil(); continue }
+        let id = w.held[j][0].hid(c.db, e)
+        let b = std.bytes.Bytes.new()
+        if w.held[j][0].docs.items[id].show(p, !p.old, plain_style(), 0, mut b)? { o.bulk(b) } else { o.nil() }
+    }
+}
+
+fn cmd_json_del(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { fail Bad { msg: "ERR wrong number of arguments for 'json.del' command" } }
+    let .Some(m) = s.aim(mut c, key_at(c.h, a, 1), if a.n() > 2 { a.get(2) } else { b"$"[..] }, true)? else { o.int(0); return }
+    if m.hits.len() == 0 { o.int(0); return }
+    if m.hits[0].at == s.docs.items[m.id].root { s.drop_at(mut c, m.i, N_GENERIC, "del"); o.int(1); return }
+    let hits = s.docs.items[m.id].tops(std.mem.take(mut m.hits))
+    s.docs.items[m.id].remove_all(hits)
+    s.changed(mut c, m.i, N_MODULE, "json.del")
+    o.len(hits.len())
+}
+
+/// RFC 7396: fields of the patch replace those of the value, `null` takes them away.
+fn Doc.patch(mut d: Doc, at: u32, s: Doc, from: u32) {
+    if s.cells[from.to_u64()].tag != .Obj { d.replace(at, s, from); return }
+    if d.cells[at.to_u64()].tag != .Obj { d.empty(at); let l = d.list(); d.cells[at.to_u64()] = Cell { tag: .Obj, v: l.to_u64() } }
+    for k in s.kids(from) {
+        let name = s.texts[k.name.to_u64()].clone()
+        let have = d.field(at, name)
+        if s.cells[k.at.to_u64()].tag == .Null { if have is .Some(i) { d.unlink(at, i) }; continue }
+        if have is .Some(i) { let x = d.kids(at)[i].at; d.patch(x, s, k.at) } else {
+            let x = d.cell(Cell { tag: .Null, v: 0 })
+            d.link(at, name, x)
+            d.patch(x, s, k.at)
+        }
+    }
+}
+
+fn cmd_json_merge(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let p = parse_path(a.get(2))?
+    let v = parse_doc(a.get(3))?
+    let k = key_at(c.h, a, 1)
+    let .Some(i) = s.edit(mut c, k, .Json)? else {
+        let _ = s.json_put(mut c, k, p, move v, false, false)?
+        o.ok()
+        return
+    }
+    let id = s.hid(c.db, i)
+    let hits = s.docs.items[id].find(p)?
+    let gone = v.cells[v.root.to_u64()].tag == .Null
+    if hits.len() == 0 {
+        if gone { o.ok(); return }
+        // What is not there yet starts out empty, so that nulls inside the patch go away too.
+        let clean = Doc.new()
+        clean.root = clean.cell(Cell { tag: .Null, v: 0 })
+        clean.patch(clean.root, v, v.root)
+        if s.docs.items[id].grow(p, clean)? == 0 { o.nil(); return }
+    } else if gone {
+        if hits[0].at == s.docs.items[id].root { s.drop_at(mut c, i, N_GENERIC, "del"); o.ok(); return }
+        let tops = s.docs.items[id].tops(move hits)
+        s.docs.items[id].remove_all(tops)
+    } else { for h in s.docs.items[id].tops(move hits) { s.docs.items[id].patch(h.at, v, v.root) } }
+    s.changed(mut c, i, N_MODULE, "json.merge")
+    o.ok()
+}
+
+fn cmd_json_type(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { fail Bad { msg: "ERR wrong number of arguments for 'json.type' command" } }
+    let got = s.aim(mut c, key_at(c.h, a, 1), if a.n() > 2 { a.get(2) } else { b"."[..] }, false)?
+    if o.v3 { o.arr(1) }
+    let .Some(m) = got else { o.nil(); return }
+    if m.old {
+        if m.hits.len() == 0 { o.nil(); return }
+        o.simple(tag_name(s.docs.items[m.id].cells[m.hits[0].at.to_u64()].tag))
+        return
+    }
+    o.arr(m.hits.len())
+    for h in m.hits { o.simple(tag_name(s.docs.items[m.id].cells[h.at.to_u64()].tag)) }
+}
+
+fn cmd_json_num(mut s: Shard, mut c: Call, a: Args, mut o: Out, times: bool) fails { Bad } {
+    let by = parse_doc(a.get(3))?
+    let y = by.cells[by.root.to_u64()]
+    if y.tag != .Int && y.tag != .Num { fail Bad { msg: "ERR expected number but found ${tag_name(y.tag)}" } }
+    let .Some(m) = s.aim(mut c, key_at(c.h, a, 1), a.get(2), true)? else { fail Bad { msg: NO_DOC } }
+    if m.old && m.hits.len() == 0 { fail lost(m.text) }
+    let out: Vec<Option<Cell>> = []
+    let changed = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != .Int && x.tag != .Num {
+            if m.old { fail Bad { msg: "WRONGTYPE wrong type of path value - expected a number but found ${tag_name(x.tag)}" } }
+            out.push(.None)
+            continue
+        }
+        let whole: Option<i64> = if x.tag == .Int && y.tag == .Int { if times { (try int_of(x).checked_mul(int_of(y))).ok() } else { (try int_of(x).checked_add(int_of(y))).ok() } } else { .None }
+        let z = if whole is .Some(n) { cell_int(n) } else { cell_num(if times { num_of(x) * num_of(y) } else { num_of(x) + num_of(y) }) }
+        if z.tag == .Num && !num_of(z).is_finite() { fail Bad { msg: "ERR result is not a number" } }
+        s.docs.items[m.id].cells[h.at.to_u64()] = z
+        changed = true
+        out.push(.Some(z))
+    }
+    if changed { s.changed(mut c, m.i, N_MODULE, if times { "json.nummultby" } else { "json.numincrby" }) }
+    if o.v3 {
+        o.arr(out.len())
+        for x in out { match x { .Some(z) => if z.tag == .Int { o.int(int_of(z)) } else { o.float(num_of(z)) }, .None => o.nil() } }
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    if !m.old { b.push_byte('[') }
+    for i in 0..out.len() {
+        if m.old && i + 1 < out.len() { continue }
+        if !m.old && i > 0 { b.push_byte(',') }
+        match out[i] { .Some(z) => if z.tag == .Int { b.push_i64(int_of(z)) } else { push_num(mut b, num_of(z)) }, .None => b.push_bytes(b"null") }
+    }
+    if !m.old { b.push_byte(']') }
+    o.bulk(b)
+}
+
+fn cmd_json_strappend(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 4 { fail Bad { msg: "ERR wrong number of arguments for 'json.strappend' command" } }
+    let v = parse_doc(a.get(a.n() - 1))?
+    let y = v.cells[v.root.to_u64()]
+    if y.tag != .Str { fail Bad { msg: "WRONGTYPE wrong type of path value - expected string but found ${tag_name(y.tag)}" } }
+    let .Some(m) = s.aim_each(mut c, a, if a.n() > 3 { a.get(2) } else { b"."[..] }, true, mut o)? else { return }
+    let hit = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != .Str { not_a(m, "string", x.tag, mut o)?; continue }
+        let was = s.docs.items[m.id].texts[x.v].cap()
+        s.docs.items[m.id].texts[x.v].push_bytes(v.texts[y.v])
+        s.docs.items[m.id].bytes += s.docs.items[m.id].texts[x.v].cap() - was
+        o.len(s.docs.items[m.id].texts[x.v].len())
+        hit = true
+    }
+    if hit { s.changed(mut c, m.i, N_MODULE, "json.strappend") }
+}
+
+/// JSON.STRLEN, JSON.ARRLEN, JSON.OBJLEN and JSON.OBJKEYS.
+fn cmd_json_len(mut s: Shard, mut c: Call, a: Args, mut o: Out, of: Tag, names: bool) fails { Bad } {
+    if a.n() > 3 { fail Bad { msg: "ERR wrong number of arguments for '${lower(a.get(0))}' command" } }
+    let .Some(m) = s.aim_each(mut c, a, if a.n() > 2 { a.get(2) } else { b"."[..] }, false, mut o)? else { return }
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != of { not_a(m, tag_name(of), x.tag, mut o)?; continue }
+        if of == .Str { o.len(s.docs.items[m.id].texts[x.v].len()); continue }
+        o_len_or_names(s.docs.items[m.id], h.at, names, mut o)
+    }
+}
+
+fn o_len_or_names(d: Doc, at: u32, names: bool, mut o: Out) {
+    let l = d.kids(at)
+    if !names { o.len(l.len()); return }
+    o.arr(l.len())
+    for k in l { o.bulk(d.texts[k.name.to_u64()]) }
+}
+
+/// JSON.ARRAPPEND and JSON.ARRINSERT.
+fn cmd_json_arradd(mut s: Shard, mut c: Call, a: Args, mut o: Out, put: bool) fails { Bad } {
+    let first: u64 = if put { 4 } else { 3 }
+    let at: i64 = if put { a.int(3)? } else { 0 }
+    let docs: Vec<Doc> = []
+    for i in first..a.n() { docs.push(parse_doc(a.get(i))?) }
+    let .Some(m) = s.aim_each(mut c, a, a.get(2), true, mut o)? else { return }
+    if put {
+        for h in m.hits {
+            let n = s.docs.items[m.id].kids(h.at).len().to_i64()
+            if s.docs.items[m.id].cells[h.at.to_u64()].tag == .Arr && (at > n || at < 0 - n) { fail Bad { msg: "ERR index out of bounds" } }
+        }
+    }
+    let hit = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != .Arr { not_a(m, "array", x.tag, mut o)?; continue }
+        let n = s.docs.items[m.id].lists[x.v].len()
+        let fresh: Vec<Kid> = []
+        for v in docs {
+            let y = s.docs.items[m.id].copy_in(v, v.root)
+            fresh.push(Kid { name: 0, hash: 0, at: s.docs.items[m.id].cell(y) })
+        }
+        s.docs.items[m.id].bytes += fresh.len() * 12
+        let from = if !put { n } else if at < 0 { (n.to_i64() + at).to_u64() } else { at.to_u64() }
+        if from == n { for k in fresh { s.docs.items[m.id].lists[x.v].push(k) } } else {
+            let l: Vec<Kid> = Vec.with_capacity(n + fresh.len())
+            for i in 0..n { if i == from { for k in fresh { l.push(k) } }; l.push(s.docs.items[m.id].lists[x.v][i]) }
+            s.docs.items[m.id].lists[x.v] = move l
+        }
+        o.len(n + docs.len())
+        hit = true
+    }
+    if hit { s.changed(mut c, m.i, N_MODULE, if put { "json.arrinsert" } else { "json.arrappend" }) }
+}
+
+fn cmd_json_arrindex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 6 { fail Bad { msg: "ERR wrong number of arguments for 'json.arrindex' command" } }
+    let v = parse_doc(a.get(3))?
+    let start = if a.n() > 4 { a.int(4)? } else { 0 }
+    let stop = if a.n() > 5 { a.int(5)? } else { 0 }
+    let .Some(m) = s.aim_each(mut c, a, a.get(2), false, mut o)? else { return }
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != .Arr { not_a(m, "array", x.tag, mut o)?; continue }
+        let n = s.docs.items[m.id].kids(h.at).len().to_i64()
+        let i = if start < 0 { std.num.max(start.saturating_add(n), 0) } else { start }
+        let e = if stop == 0 { n } else if stop < 0 { stop.saturating_add(n) } else { std.num.min(stop, n) }
+        let found: i64 = -1
+        while i < e { if same(s.docs.items[m.id], s.docs.items[m.id].kids(h.at)[i.to_u64()].at, v, v.root) { found = i; break }; i += 1 }
+        o.int(found)
+    }
+}
+
+fn cmd_json_arrpop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 4 { fail Bad { msg: "ERR wrong number of arguments for 'json.arrpop' command" } }
+    let at = if a.n() > 3 { a.int(3)? } else { -1 }
+    let .Some(m) = s.aim_each(mut c, a, if a.n() > 2 { a.get(2) } else { b"."[..] }, true, mut o)? else { return }
+    let hit = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag == .Dead { o.nil(); continue }
+        if x.tag != .Arr { not_a(m, "array", x.tag, mut o)?; continue }
+        let n = s.docs.items[m.id].kids(h.at).len().to_i64()
+        if n == 0 { o.nil(); continue }
+        let i = (if at < 0 { std.num.max(at.saturating_add(n), 0) } else { std.num.min(at, n - 1) }).to_u64()
+        let b = std.bytes.Bytes.new()
+        s.docs.items[m.id].write(s.docs.items[m.id].kids(h.at)[i].at, mut b, plain_style(), 0)
+        o.bulk(b)
+        s.docs.items[m.id].unlink(h.at, i)
+        hit = true
+    }
+    if hit { s.changed(mut c, m.i, N_MODULE, "json.arrpop") }
+}
+
+fn cmd_json_arrtrim(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let start = a.int(3)?
+    let stop = a.int(4)?
+    let .Some(m) = s.aim_each(mut c, a, a.get(2), true, mut o)? else { return }
+    let hit = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag == .Dead { o.nil(); continue }
+        if x.tag != .Arr { not_a(m, "array", x.tag, mut o)?; continue }
+        let n = s.docs.items[m.id].kids(h.at).len().to_i64()
+        let i = if start < 0 { std.num.max(start.saturating_add(n), 0) } else { start }
+        let e = if stop < 0 { stop.saturating_add(n) } else { std.num.min(stop, n - 1) }
+        let l = std.mem.take(mut s.docs.items[m.id].lists[x.v])
+        let keep: Vec<Kid> = []
+        for j in 0..l.len() {
+            if j.to_i64() >= i && j.to_i64() <= e { keep.push(l[j]) } else { s.docs.items[m.id].free(l[j].at); s.docs.items[m.id].bytes -= 12 }
+        }
+        o.len(keep.len())
+        s.docs.items[m.id].lists[x.v] = move keep
+        hit = true
+    }
+    if hit { s.changed(mut c, m.i, N_MODULE, "json.arrtrim") }
+}
+
+fn cmd_json_toggle(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(m) = s.aim_each(mut c, a, a.get(2), true, mut o)? else { return }
+    let hit = false
+    for h in m.hits {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag != .Yes && x.tag != .No { not_a(m, "boolean", x.tag, mut o)?; continue }
+        let on = x.tag == .No
+        s.docs.items[m.id].cells[h.at.to_u64()] = Cell { tag: if on { .Yes } else { .No }, v: 0 }
+        if m.old { o.bulk(if on { b"true"[..] } else { b"false"[..] }) } else { o.int(if on { 1 } else { 0 }) }
+        hit = true
+    }
+    if hit { s.changed(mut c, m.i, N_MODULE, "json.toggle") }
+}
+
+fn cmd_json_clear(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { fail Bad { msg: "ERR wrong number of arguments for 'json.clear' command" } }
+    let .Some(m) = s.aim(mut c, key_at(c.h, a, 1), if a.n() > 2 { a.get(2) } else { b"$"[..] }, true)? else { fail Bad { msg: NO_DOC } }
+    let n: u64 = 0
+    for h in s.docs.items[m.id].tops(std.mem.take(mut m.hits)) {
+        let x = s.docs.items[m.id].cells[h.at.to_u64()]
+        if x.tag == .Int || x.tag == .Num {
+            if num_of(x) == 0.0 { continue }
+            s.docs.items[m.id].cells[h.at.to_u64()] = cell_int(0)
+        } else if x.tag == .Arr || x.tag == .Obj {
+            if s.docs.items[m.id].kids(h.at).len() == 0 { continue }
+            s.docs.items[m.id].empty(h.at)
+            let l = s.docs.items[m.id].list()
+            s.docs.items[m.id].cells[h.at.to_u64()] = Cell { tag: x.tag, v: l.to_u64() }
+        } else { continue }
+        n += 1
+    }
+    if n > 0 { s.changed(mut c, m.i, N_MODULE, "json.clear") }
+    o.len(n)
+}
