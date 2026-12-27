@@ -4,6 +4,7 @@
 
 - A full disk: the server no longer stops while acknowledged writes are in memory only, and says so. `SHUTDOWN FORCE` and `shutdown-on-sigterm force` stop it anyway, with exit code 1. Once there is room, the log goes on where it stopped; before, that took a whole new snapshot, and every try in vain left an empty file behind.
 - A snapshot that does not fit on the disk no longer stops writes while the log is fine.
+- BloodKV runs on every 64-bit x86 and ARM processor. Before, it needed AVX2 on x86, and on ARM it crashed on a Raspberry Pi 4. `make CPU=native` builds for the machine at hand; that makes searching vectors about a third faster and `BITCOUNT` three times.
 - Trouble with the disk shows in the server's output.
 - With `appendonly no` and `save` points, stopping makes a last snapshot. Before, changes since the last one were lost. `save` points set with `CONFIG SET` count, too.
 - Stopping no longer cuts a short script off in the middle.
