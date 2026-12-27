@@ -69,31 +69,36 @@ pub fn User.knows(u: User, pass: [u8]) -> bool {
 pub const CATS: [str; 24] = ["keyspace", "read", "write", "set", "sortedset", "list", "hash", "string", "bitmap", "hyperloglog", "geo", "stream", "pubsub",
     "admin", "fast", "slow", "blocking", "dangerous", "connection", "transaction", "scripting", "json", "vector", "queue"]
 
-/// Whether a command is in a category.
-pub fn in_cat(sp: engine.Spec, cat: str) -> bool {
+/// Whether a command that has subcommands does nothing without one. COMMAND does.
+pub fn is_shell(row: u64) -> bool { row < engine.COMMANDS && engine.spec(row).id != .Command && engine.subs_of(engine.spec(row).id).len() > 0 }
+
+/// Whether a command or, after them, a subcommand is in a category.
+pub fn in_cat(row: u64, cat: str) -> bool {
+    if is_shell(row) { return cat == "all" || cat == "slow" }
+    let sp = engine.any_spec(row)
     let f = sp.flags
     match cat {
         "all" => true
-        "keyspace" => sp.topic == .Generic || sp.id == .Dbsize || sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Swapdb
-        "read" => (f & engine.R) != 0 && sp.topic != .Scripting && sp.topic != .Server || sp.id == .Dbsize
+        "keyspace" => (sp.topic == .Generic && sp.id != .Sort && sp.id != .SortRo && sp.id != .Wait && sp.id != .Waitaof) || sp.id == .Dbsize || sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Swapdb
+        "read" => (f & engine.R) != 0 && sp.topic != .Scripting || sp.id == .Dbsize
         "write" => (f & engine.W) != 0
-        "set" => sp.topic == .Set
-        "sortedset" => sp.topic == .SortedSet
-        "list" => sp.topic == .List
+        "set" => sp.topic == .Set || sp.id == .Sort || sp.id == .SortRo
+        "sortedset" => sp.topic == .SortedSet || sp.id == .Sort || sp.id == .SortRo
+        "list" => sp.topic == .List || sp.id == .Sort || sp.id == .SortRo
         "hash" => sp.topic == .Hash
         "string" => sp.topic == .String
         "bitmap" => sp.topic == .Bitmap
         "hyperloglog" => sp.topic == .Hyperloglog
         "geo" => sp.topic == .Geo
         "stream" => sp.topic == .Stream
-        "pubsub" => sp.topic == .Pubsub
-        "admin" => (f & engine.ADM) != 0
+        "pubsub" => (f & engine.PUB) != 0
+        "admin" => (f & engine.ADM) != 0 || sp.id == .Role || sp.id == .Lastsave
         "fast" => (f & engine.FAST) != 0
         "slow" => (f & engine.FAST) == 0
         "blocking" => (f & engine.BLK) != 0
         "dangerous" => (f & engine.ADM) != 0 || sp.id == .Flushall || sp.id == .Flushdb || sp.id == .Keys || sp.id == .Swapdb || sp.id == .Info
-            || sp.id == .Sort || sp.id == .SortRo || sp.id == .Restore || sp.id == .Role || sp.id == .Revert
-        "connection" => sp.topic == .Connection
+            || sp.id == .Sort || sp.id == .SortRo || sp.id == .Restore || sp.id == .Role || sp.id == .Lastsave || sp.id == .Revert
+        "connection" => sp.topic == .Connection || sp.id == .Command || sp.id == .Wait || sp.id == .Waitaof
         "transaction" => sp.topic == .Transactions
         "scripting" => sp.topic == .Scripting
         "json" => sp.topic == .Json
@@ -154,7 +159,15 @@ fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
     if b[0] == '@' {
         let cat = engine.lower(b[1..b.len()])
         if !is_cat(cat) { fail engine.Bad { msg: "Unknown command or category name in ACL" } }
-        for i in 0..engine.COMMANDS { if in_cat(engine.spec(i), cat) { r.on[i] = on; r.forget(i) } }
+        for i in 0..engine.COMMANDS {
+            if !is_shell(i) { if in_cat(i, cat) { r.on[i] = on; r.forget(i) }; continue }
+            let id = engine.spec(i).id
+            let from = engine.sub_base(id)
+            let n = engine.sub_count(id)
+            for j in from..from + n { if in_cat(engine.COMMANDS + j, cat) { r.one(i, engine.sub_name(j).replace("${std.text.from_utf8_lossy(engine.spec(i).name.text())}|", ""), on) } }
+            // All or nothing needs no list.
+            if r.on[i] { if r.count(r.nosubs, i) == n { r.on[i] = false; r.forget(i) } } else if r.count(r.subs, i) == n { r.on[i] = true; r.forget(i) }
+        }
     } else if std.bytes.count_byte(b, '|') > 0 {
         let cut: u64 = 0
         while b[cut] != '|' { cut += 1 }
@@ -163,8 +176,7 @@ fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
         let all = engine.subs_of(engine.spec(i).id)
         if all.len() > 0 && std.bytes.count_byte(sub, '|') > 0 { fail engine.Bad { msg: "Allowing first-arg of a subcommand is not supported" } }
         if std.bytes.count_byte(sub, '|') > 0 || sub.len() == 0 || (all.len() > 0 && !" $all".contains(" $sub:")) { fail engine.Bad { msg: "Unknown command or category name in ACL" } }
-        if on { if !r.on[i] { r.subs.push((i, sub.clone())) } else { r.nosubs.retain { x => !(x.0 == i && x.1 == sub) } } }
-        else { if r.on[i] { r.nosubs.push((i, sub.clone())) } else { r.subs.retain { x => !(x.0 == i && x.1 == sub) } } }
+        r.one(i, sub, on)
     } else {
         let i = cmd_named(srv, body)?
         r.on[i] = on
@@ -173,6 +185,19 @@ fn Rules.apply(mut r: Rules, srv: Server, t: str) fails { engine.Bad } {
     // Keep the record short: a later word on the same thing replaces the earlier one.
     r.said.retain { x => let y: [u8] = x; !y[1..y.len()].eq(b) && !(b[0] != '@' && y.len() > b.len() + 1 && y[1..b.len() + 1].eq(b) && y[b.len() + 1] == '|') }
     r.said.push(if on { "+$body" } else { "-$body" })
+}
+
+/// Allows or refuses a single subcommand.
+fn Rules.one(mut r: Rules, i: u64, sub: str, on: bool) {
+    r.subs.retain { x => !(x.0 == i && x.1 == sub) }
+    r.nosubs.retain { x => !(x.0 == i && x.1 == sub) }
+    if on && !r.on[i] { r.subs.push((i, sub.clone())) } else if !on && r.on[i] { r.nosubs.push((i, sub.clone())) }
+}
+
+fn Rules.count(r: Rules, v: Vec<(u64, str)>, i: u64) -> u64 {
+    let n: u64 = 0
+    for x in v { if x.0 == i { n += 1 } }
+    n
 }
 
 fn Rules.forget(mut r: Rules, i: u64) {
@@ -259,6 +284,7 @@ fn Rules.chan(r: Rules, ch: [u8], pattern: bool) -> bool {
 /// Checks one command. The answer names what stands in the way.
 pub fn User.may(u: User, row: u64, a: engine.Args) -> Denied {
     let sp = engine.spec(row)
+    if (sp.flags & engine.NOAUTH) != 0 { return .No }
     let worst: Denied = .Command
     for r in u.rules {
         if !r.command(row, a) { continue }

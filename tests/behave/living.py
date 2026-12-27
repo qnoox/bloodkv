@@ -418,4 +418,23 @@ def test_unblock_right_after_a_pause():
         eq(c.call("client", "unblock", ids[0]), 0)
 
 
+def test_rules_know_subcommands():
+    """A category goes for single subcommands, not for all of a command or none. `tests/fuzz.py --only acl` compares all of it with Valkey."""
+    with Server() as s:
+        c = s.client()
+        c.call("acl", "setuser", "app", "on", "nopass", "~*", "&*", "+@all", "-@dangerous")
+        c.call("acl", "setuser", "reader", "on", "nopass", "~*", "+@read", "-object|freq", "+config|get")
+        c.call("set", "k", "v")
+        def may(user, *cmds):
+            u = s.client(); u.call("auth", user, "x")
+            return [x for x in cmds if "NOPERM" not in str(u.call(*x.split()))]
+        eq(may("app", "client kill id 0", "client list", "client pause 0", "client id", "client info", "config get port", "function flush", "acl whoami", "acl list", "role"), ["client id", "client info", "function flush", "acl whoami"])
+        eq(may("reader", "object encoding k", "object freq k", "object help", "memory usage k", "memory doctor", "config get port", "config set port 1", "get k", "set k v", "client id"), ["object encoding k", "memory usage k", "config get port", "get k"])
+        info = c.call("command", "info", "client|kill", "xgroup|create", "nope|kill", "object")
+        eq([x and x[0] for x in info], [b"client|kill", b"xgroup|create", None, b"object"])
+        eq((info[1][1], sorted(map(str, info[1][2])), info[1][3:6]), (-5, ["denyoom", "write"], [2, 2, 1]))
+        eq(sorted(x[0] for x in info[3][9]), [b"object|encoding", b"object|freq", b"object|help", b"object|idletime", b"object|refcount"])
+        eq(c.call("client", "capa", "redirect", "whatever"), "OK")
+
+
 if __name__ == "__main__": main(globals())
