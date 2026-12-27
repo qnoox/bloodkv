@@ -44,7 +44,7 @@ fn Desk.feed(mut d: Desk, srv: Server, i: u64) needs { std.sys.Clock, Relief } {
 /// Cuts off a client that is owed too much, or that never said who it is and asks for a lot.
 @inline
 fn Desk.weigh(mut d: Desk, srv: Server, i: u64) {
-    let owed = d.conns[i].o.b.len() + d.conns[i].flying
+    let owed = (d.conns[i].o.b.len() + d.conns[i].flying).saturating_sub(d.conns[i].sent)
     if owed > 1024 || d.conns[i].fat != 0 || d.conns[i].o.over { d.weigh_heavy(srv, i, owed) }
     if owed + d.conns[i].rx.len() + d.conns[i].qd.len() > 16_384 || d.conns[i].share != 0 { d.report(srv, i) }
 }
@@ -52,7 +52,7 @@ fn Desk.weigh(mut d: Desk, srv: Server, i: u64) {
 /// Counts what this connection takes in buffers towards the memory of all clients.
 @cold
 fn Desk.report(mut d: Desk, srv: Server, i: u64) {
-    let owed = d.conns[i].o.b.len() + d.conns[i].flying - d.conns[i].sent
+    let owed = (d.conns[i].o.b.len() + d.conns[i].flying).saturating_sub(d.conns[i].sent)
     let sum = owed + d.conns[i].rx.len() + d.conns[i].qd.len()
     if sum <= 16_384 { sum = 0 }
     let was = d.conns[i].share
@@ -341,8 +341,10 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.s
             T_RECV => ring_recv(srv, mut f.d, mut f.u, at, e.res, e.flags)
             T_SEND => {
                 let b = f.u.take_send_buf()
+                if e.res > 0 && f.d.conns[at].sent + e.res.to_u64() < b.len() { ring_rest(srv, mut f.d, mut f.u, at, move b, e.res.to_u64()); continue }
                 f.d.conns[at].sending = false
                 f.d.conns[at].flying = 0
+                f.d.conns[at].sent = 0
                 if e.res <= 0 { b.clear(); f.d.conns[at].broken = true }
                 else {
                     bump(srv.meters.view_linear()[id], M_OUT, e.res.to_u64())
@@ -364,6 +366,36 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.s
     }
     ring_admit(srv, mut f.d, mut f.u, mut fresh)
     true
+}
+
+/// The kernel took only part of a large reply: sends the rest.
+@cold
+fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64, move b: std.bytes.Bytes, n: u64) needs { std.sys.Net } {
+    bump(srv.meters.view_linear()[d.cx.id], M_OUT, n)
+    d.conns[i].now.put += n
+    let from = d.conns[i].sent + n
+    d.conns[i].sent = from
+    if d.conns[i].share > 0 { d.report(srv, i) }
+    let ud = (i << 3) | T_SEND
+    let back: Vec<std.bytes.Bytes> = [move b]
+    let sent = false
+    with_fd(d.conns[i].fd) { fd =>
+        match u.push_send(fd, back.pop() ?? std.bytes.Bytes.new(), from, ud) {
+            .Queued => sent = true
+            .Empty { .. } => {}
+            .Full { buf } => back.push(move buf)
+        }
+    }
+    if sent { return }
+    // No room in the ring: it goes ahead of what has been added since.
+    let rest = std.bytes.Bytes.new()
+    if back.try_pop() is .Some(x) { rest.push_bytes(x.view_of()[from..x.len()]) }
+    rest.push_bytes(d.conns[i].o.b)
+    d.conns[i].o.b = move rest
+    d.conns[i].sending = false
+    d.conns[i].flying = 0
+    d.conns[i].sent = 0
+    d.dirty.push(i)
 }
 
 /// Clears the bell and listens for it again.
