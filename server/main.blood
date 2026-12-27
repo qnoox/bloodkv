@@ -6,7 +6,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let first = if a.len() > 0 { a[0].clone() } else { "" }
     if first == "--version" || first == "-v" || first == "version" { say("bloodkv $VERSION"); return 0 }
     if first == "--help" || first == "-h" || first == "help" { say(HELP); return 0 }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix } {
         let rest: Vec<str> = []
         let tool = match first { "serve" | "cli" | "bench" | "check" | "rewind" | "export" => first.clone(), _ => "" }
         let skip: u64 = if tool.len() > 0 { 1 } else { 0 }
@@ -122,10 +122,59 @@ fn gather(args: Vec<str>, mut users: Vec<Vec<str>>, mut ignored: Vec<str>, mut n
         if name == "loadmodule" { fail engine.Bad { msg: "'$name' is not supported" } }
         // A file written for another server may set things that do not exist here.
         if at <= from_file && find(v, alias(name)).is_none() { ignored.push(move name); continue }
-        assign(mut v, [(name.clone(), std.text.join(rest, " "))], true)?
+        let .Some(k) = find(v, alias(name)) else {
+            let near = meant(v, name)
+            fail engine.Bad { msg: "there is no setting called '$name'${if near.len() > 0 { ", did you mean '$near'?" } else { ". `bloodkv cli config get '*'` lists them all" }}" }
+        }
+        let val = std.text.join(rest, " ")
+        try { let _ = check(v[k], val)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "$name cannot be '$val': $msg" } }
+        assign(mut v, [(name.clone(), move val)], true)?
     }
     if saved { assign(mut v, [("save", std.text.join(saves, " "))], true)? }
     v
+}
+
+/// The setting whose name is closest to a misspelt one, or nothing when none is close.
+fn meant(v: Vec<Param>, name: str) -> str {
+    let best = ""
+    let least = name.len() / 3 + 1
+    let a: [u8] = name
+    for x in v {
+        if x.quiet || x.hidden { continue }
+        let b: [u8] = x.name
+        let row: Vec<u64> = []
+        for j in 0..b.len() + 1 { row.push(j) }
+        for i in 0..a.len() {
+            let corner = row[0]
+            row[0] = i + 1
+            for j in 0..b.len() {
+                let up = row[j + 1]
+                row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, if a[i] == b[j] { corner } else { corner + 1 })
+                corner = up
+            }
+        }
+        if row[b.len()] < least || (row[b.len()] == least && best.len() == 0) { least = row[b.len()]; best = x.name.clone() }
+    }
+    best
+}
+
+/// A socket in the file system, for programs on this machine. One left behind by a server that is gone is replaced.
+fn listen_at(path: str, mode: u32) -> i32 needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(x) {
+        if (x.mode & 0o170000) != 0o140000 { fail engine.Bad { msg: "$path exists and is not a socket" } }
+        // One that was just killed may still seem to be there for a moment.
+        let live = true
+        for _ in 0..40 {
+            live = try { std.sys.Net.close_quiet(std.sys.Unix.connect(path)?); true } catch { std.sys.IoError { .. } => false }
+            if !live { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+        }
+        if live { fail engine.Bad { msg: "another server listens on $path" } }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let l = try { std.sys.Unix.listen_with_mode(path, 1024, mode)? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "cannot listen on $path: $kind" } }
+    let _ = try std.sys.Net.set_nonblocking(l, true)
+    std.os.into_raw(move l)
 }
 
 /// The kernel may need a moment to take a port back from a server that was just killed.
@@ -138,7 +187,7 @@ fn listen_soon(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.s
     std.sys.Net.listen(addr, how)?
 }
 
-fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
+fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, Posix } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
     let users: Vec<Vec<str>> = []
     let ignored: Vec<str> = []
     let names: Vec<(str, str)> = []
@@ -151,7 +200,10 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
     // Listen first: a taken port should be the first thing to hear about.
     let raw: Vec<i32> = []
     let outside = false
-    for name in words(conf.bind) {
+    keep_private()
+    let files = open_files(conf.maxclients)
+    if conf.sock.len() > 0 { raw.push(listen_at(conf.sock, conf.sock_mode)?) }
+    for name in if conf.port == 0 { [] } else { words(conf.bind) } {
         let quiet = name.starts_with("-")
         let d: [u8] = name
         let host = std.text.from_utf8_lossy(if quiet { d[1..d.len()] } else { d })
@@ -245,6 +297,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
         fail engine.Bad { msg: move why }
     }
     say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}, $n threads, ${srv.db.shards()} shards. Server initialized")
+    if files < conf.maxclients + 256 { say("only $files files may be open at once, so not all ${conf.maxclients} clients that maxclients allows will fit: raise the limit with ulimit -n") }
     say("Ready to accept connections")
     // Before any thread starts, so that all of them leave these signals to us.
     let sigs: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Term])?) } catch { std.sys.IoError { .. } => .None }
@@ -273,6 +326,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc 
     }
     say("bloodkv is now ready to exit, bye bye...")
     for r in raw { shut_raw(r) }
+    if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
     srv.close()
 }
 
