@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""HTTP on the same port: REST in Upstash's shape, streams of events, metrics, the dashboard's files, MCP."""
+import base64, json, os, random, re, socket, threading, time
+from rig import Server, eq, until, main
+
+
+class Web:
+    """A bare HTTP client, so that tests decide what goes over the wire."""
+
+    def __init__(self, port):
+        self.port = port
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.buf = b""
+
+    def raw(self, data):
+        self.s.sendall(data)
+
+    def send(self, verb, path, body=None, **head):
+        h = {"Host": f"127.0.0.1:{self.port}"}
+        h.update({k.replace("_", "-"): v for k, v in head.items()})
+        if body is not None and "Transfer-Encoding" not in h: h["Content-Length"] = str(len(body))
+        self.raw(f"{verb} {path} HTTP/1.1\r\n".encode() + b"".join(f"{k}: {v}\r\n".encode() for k, v in h.items() if v is not None) + b"\r\n" + (body or b""))
+
+    def head(self):
+        while b"\r\n\r\n" not in self.buf:
+            x = self.s.recv(65536)
+            if not x: raise EOFError(self.buf)
+            self.buf += x
+        h, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        lines = h.decode().split("\r\n")
+        return int(lines[0].split(" ")[1]), {k.lower(): v for k, v in (l.split(": ", 1) for l in lines[1:])}
+
+    def reply(self, verb="GET"):
+        code, h = self.head()
+        n = 0 if verb == "HEAD" else int(h.get("content-length", 0))
+        while len(self.buf) < n:
+            x = self.s.recv(1 << 20)
+            if not x: raise EOFError
+            self.buf += x
+        body, self.buf = self.buf[:n], self.buf[n:]
+        self.code, self.h = code, h
+        return code, body
+
+    def ask(self, verb, path, body=None, **head):
+        self.send(verb, path, body, **head)
+        return self.reply(verb)
+
+    def get(self, path, **head):
+        code, b = self.ask("GET", path, **head)
+        return code, json.loads(b)
+
+    def post(self, path, x, **head):
+        code, b = self.ask("POST", path, x if isinstance(x, bytes) else json.dumps(x).encode(), **head)
+        return code, json.loads(b)
+
+    def closed(self):
+        self.s.settimeout(5)
+        try: return self.s.recv(1) == b""
+        except ConnectionResetError: return True
+
+
+def test_commands_as_paths_and_as_json():
+    with Server() as s:
+        w = Web(s.port)
+        eq(w.get("/set/hello/world"), (200, {"result": "OK"}))
+        eq(w.get("/get/hello"), (200, {"result": "world"}))
+        eq(w.get("/get/none"), (200, {"result": None}))
+        eq(w.get("/set/with%20space%2Fslash/%C3%A9?EX=100&NX"), (200, {"result": "OK"}))
+        eq(w.get("/get/with%20space%2Fslash"), (200, {"result": "é"}))
+        eq(w.get("/ttl/with%20space%2Fslash"), (200, {"result": 100}))
+        eq(w.post("/", ["SET", "n", 41]), (200, {"result": "OK"}))
+        eq(w.post("/", ["INCR", "n"]), (200, {"result": 42}))
+        eq(w.post("/", ["MSET", "a", 1.5, "b", True, "c", {"x": [1, None]}]), (200, {"result": "OK"}))
+        eq(w.post("/", ["MGET", "a", "b", "c", "d"]), (200, {"result": ["1.5", "true", '{"x":[1,null]}', None]}))
+        eq(w.ask("POST", "/set/body?EX=50", b"any\x00bytes")[0], 200)
+        eq(w.ask("GET", "/get/body", Accept="application/octet-stream"), (200, b"any\x00bytes"))
+        eq(w.get("/ttl/body"), (200, {"result": 50}))
+        eq(w.ask("PUT", "/set/put", b"v")[0], 200)
+        eq(w.get("/get/put"), (200, {"result": "v"}))
+        eq(w.post("/", ["ZADD", "z", 1, "a", 2.5, "b"]), (200, {"result": 2}))
+        eq(w.get("/zrange/z/0/-1/withscores"), (200, {"result": ["a", "1", "b", "2.5"]}))
+        eq(w.get("/zscore/z/b"), (200, {"result": "2.5"}))
+        eq(w.post("/", ["JSON.SET", "doc", "$", {"a": [1, 2]}]), (200, {"result": "OK"}))
+        eq(w.get("/json.get/doc/$.a%5B1%5D"), (200, {"result": "[2]"}))
+
+
+def test_errors_have_a_status():
+    with Server() as s:
+        w = Web(s.port)
+        eq(w.get("/nope")[0], 400)
+        eq(w.get("/get"), (400, {"error": "ERR wrong number of arguments for 'get' command"}))
+        w.get("/set/s/x")
+        code, x = w.get("/lpush/s/1")
+        assert code == 400 and x["error"].startswith("WRONGTYPE"), x
+        for body in (b"", b"{", b"{}", b"[]", b"3", b'"GET"', b'["GET",null]', b'["GET","a"] x', b'[["GET","a"]', b"\xff"):
+            c, x = Web(s.port).post("/", body)
+            assert c == 400 and "error" in x, (body, c, x)
+        for body in (b"[1]", b"{}", b'["GET","a"]'):
+            eq(Web(s.port).post("/pipeline", body)[0], 400)
+        eq(Web(s.port).post("/pipeline", [])[1], [])
+        eq(w.ask("GET", "/get/none", Accept="text/plain"), (404, b""))
+        eq(w.ask("GET", "/lpush/s/1", Accept="text/plain")[0], 400)
+        eq(Web(s.port).ask("DELETE", "/s")[0], 405)
+        eq(Web(s.port).ask("GET", "/pipeline")[0], 405)
+        eq(Web(s.port).ask("GET", "/get/%zz")[0], 400)
+        for c in (["HELLO", 3], ["AUTH", "x"], ["SELECT", 1], ["MULTI"], ["WATCH", "a"], ["SUBSCRIBE", "a"], ["MONITOR"], ["CLIENT", "REPLY", "OFF"], ["CLIENT", "TRACKING", "ON"], ["RESET"], ["QUIT"]):
+            code, x = w.post("/", c)
+            assert code == 400 and "over HTTP" in x["error"], (c, x)
+        eq(w.get("/get/s"), (200, {"result": "x"}))
+
+
+def test_pipelines_and_transactions():
+    with Server() as s:
+        w = Web(s.port)
+        eq(w.post("/pipeline", [["SET", "x", 1], ["INCR", "x"], ["LPUSH", "x", 1], ["GET", "x"]])[1][1], {"result": 2})
+        r = w.post("/pipeline", [["SET", "x", 1], ["LPUSH", "x", 1], ["GET", "x"]])[1]
+        eq([list(y)[0] for y in r], ["result", "error", "result"])
+        eq(w.post("/multi-exec", [["SET", "k", 5], ["INCR", "k"], ["GET", "k"]]), (200, [{"result": "OK"}, {"result": 6}, {"result": "6"}]))
+        r = w.post("/multi-exec", [["SET", "k", 5], ["LPUSH", "k", 1], ["INCR", "k"]])
+        eq((r[0], [list(y)[0] for y in r[1]]), (200, ["result", "error", "result"]))
+        r = w.post("/multi-exec", [["SET", "k", 99], ["NOPE"]])
+        assert r[0] == 400 and "EXECABORT" in r[1]["error"], r
+        eq(w.get("/get/k"), (200, {"result": "6"}))
+        eq(w.post("/multi-exec", [["SET", "k", 99], ["EXEC"], ["SET", "k", 100]])[0], 400)
+        w = Web(s.port)
+        eq(w.get("/get/k"), (200, {"result": "6"}))
+        # Commands that wait, scripts, and questions about the past all fit in.
+        r = w.post("/pipeline", [["EVAL", "return redis.call('incr', KEYS[1])", 1, "k"], ["BLPOP", "none", 0.05], ["GET", "k"], ["HISTORY", "k", "COUNT", 1], ["EVAL", "return {1,'a',{2}}", 0]])[1]
+        eq(r[0:3], [{"result": 7}, {"result": None}, {"result": "7"}])
+        eq(len(r[3]["result"]), 1)
+        eq(r[4], {"result": [1, "a", [2]]})
+        eq(w.post("/multi-exec", [["EVAL", "return redis.call('incr', KEYS[1])", 1, "k"], ["GET", "k"]]), (200, [{"result": 8}, {"result": "8"}]))
+        big = [["SET", f"k{i}", "v" * (i % 100)] for i in range(5000)]
+        eq(w.post("/pipeline", big)[1], [{"result": "OK"}] * 5000)
+        eq(w.get("/dbsize")[1]["result"], 5002)
+
+
+def test_waiting_for_something():
+    with Server() as s:
+        w, x = Web(s.port), Web(s.port)
+        w.send("POST", "/", b'["BLPOP","q",5]')
+        w.send("GET", "/get/after")  # comes in while the first one waits
+        until(lambda: s.client().call("client", "list").decode().count("cmd=blpop") == 1)
+        x.get("/set/after/1")
+        eq(x.get("/rpush/q/job"), (200, {"result": 1}))
+        eq(json.loads(w.reply()[1]), {"result": ["q", "job"]})
+        eq(json.loads(w.reply()[1]), {"result": "1"})
+        w.send("GET", "/blpop/q/0")
+        until(lambda: b"blocked_clients:1" in s.client().call("info", "clients"))
+        w.s.close()
+        until(lambda: b"blocked_clients:0" in s.client().call("info", "clients"))
+        x.get("/rpush/q/kept")
+        eq(x.get("/llen/q"), (200, {"result": 1}))
+
+
+def test_base64_answers():
+    with Server() as s:
+        w = Web(s.port)
+        e = {"Upstash_Encoding": "base64"}
+        eq(w.get("/set/a/OK", **e), (200, {"result": "OK"}))
+        eq(w.get("/get/a", **e), (200, {"result": base64.b64encode(b"OK").decode()}))
+        w.ask("POST", "/set/b", bytes(range(256)))
+        eq(base64.b64decode(w.get("/get/b", **e)[1]["result"]), bytes(range(256)))
+        eq(w.post("/", ["LRANGE", "none", 0, 1], **e), (200, {"result": []}))
+        w.get("/rpush/l/x/OK")
+        eq(w.get("/lrange/l/0/-1", **e)[1]["result"], ["eA==", "T0s="])
+
+
+def test_bodies_in_pieces():
+    with Server() as s:
+        w = Web(s.port)
+        msg = b'POST /set/k HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhelloGET /get/k HTTP/1.1\r\nHost: localhost\r\n\r\n'
+        for cut in range(1, len(msg)):
+            w.raw(msg[:cut]); time.sleep(0.0005); w.raw(msg[cut:])
+            eq(w.reply()[0], 200)
+            eq(w.reply()[1], b'{"result":"hello"}')
+        chunk = b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4;x=y\r\n[\"EC\r\nA\r\nHO\",\"hey\"]\r\n0\r\nTrailer: 1\r\n\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        for cut in range(1, len(chunk)):
+            w.raw(chunk[:cut]); time.sleep(0.0005); w.raw(chunk[cut:])
+            eq(w.reply()[1], b'{"result":"hey"}')
+            eq(w.reply()[1], b'{"result":"PONG"}')
+        w.send("POST", "/set/big", None, Content_Length="3000000", Expect="100-continue")
+        eq(w.head()[0], 100)
+        w.raw(b"x" * 1_000_000); time.sleep(0.05); w.raw(b"y" * 2_000_000)
+        eq(w.reply(), (200, b'{"result":"OK"}'))
+        eq(len(w.ask("GET", "/get/big", Accept="application/octet-stream")[1]), 3_000_000)
+        eq(w.ask("HEAD", "/get/big"), (200, b""))
+        eq(w.h["content-length"], str(3_000_000 + len('{"result":""}')))
+
+
+def test_connections_stay_or_go():
+    with Server() as s:
+        w = Web(s.port)
+        for i in range(100): eq(w.get(f"/incr/n")[1]["result"], i + 1)
+        eq(w.get("/ping", Connection="close"), (200, {"result": "PONG"}))
+        assert w.closed()
+        w = Web(s.port)
+        w.raw(b"GET /ping HTTP/1.0\r\n\r\n")
+        eq(w.reply()[1], b'{"result":"PONG"}')
+        assert w.closed()
+        w = Web(s.port)
+        w.raw(b"GET /ping HTTP/1.0\r\nConnection: keep-alive\r\nHost: localhost\r\n\r\n" * 2)
+        eq(w.reply()[1], b'{"result":"PONG"}')
+        eq(w.reply()[1], b'{"result":"PONG"}')
+        # The Redis protocol, typed by hand, is still understood.
+        r = socket.create_connection(("127.0.0.1", s.port)); r.sendall(b"GET n\r\nPOST x\r\n")
+        until(lambda: r.recv(100).startswith(b"$3\r\n100\r\n"))
+
+
+def test_nonsense_is_turned_down():
+    with Server() as s:
+        bad = [b"GET /ping HTTP/1.1\r\n\r\n", b"GET ping HTTP/1.1\r\nHost: localhost\r\n\r\n", b"GET /ping HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+               b"GET /ping HTTP/1.1\r\nHost : a\r\n\r\n", b"GET /ping HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n", b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: +5\r\n\r\nhello",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\nfffffffffffffffff\r\n\r\n",
+               b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999999999999\r\n\r\n",
+               b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", b"GET /ping HTTP/1.1\r\nHost: localhost\r\n" + b"X: y\r\n" * 10000 + b"\r\n"]
+        for b in bad:
+            w = Web(s.port); w.raw(b)
+            code, body = w.reply()
+            assert 400 <= code <= 505, (b[:80], code, body)
+            assert "error" in json.loads(body), body
+            assert w.closed(), b[:80]
+        r = random.Random(int(os.environ.get("SEED", 1)))
+        good = b'POST /pipeline HTTP/1.1\r\nHost: localhost\r\nContent-Length: 36\r\nConnection: close\r\n\r\n[["SET","a",1],["GET","a"],["PING"]]'
+        for _ in range(1500):
+            b = bytearray(good)
+            for _ in range(r.randint(1, 4)):
+                i = r.randrange(len(b)); k = r.randrange(3)
+                if k == 0: b[i] = r.randrange(256)
+                elif k == 1: del b[i:i + r.randint(1, 9)]
+                else: b[i:i] = bytes(b[r.randrange(len(b)):][:r.randint(1, 20)])
+            w = Web(s.port); w.raw(bytes(b)); w.s.shutdown(socket.SHUT_WR); w.s.settimeout(5)
+            while w.s.recv(65536): pass
+        eq(Web(s.port).get("/ping")[1], {"result": "PONG"})
+
+
+def test_passwords():
+    with Server("--requirepass", "s3cret") as s:
+        w = Web(s.port)
+        code, x = w.get("/get/a")
+        assert code == 401 and "NOAUTH" in x["error"], x
+        assert w.closed()
+        for h in ("Bearer nope", "Bearer ", "Basic !!!", "Basic " + base64.b64encode(b"default:x").decode(), "s3cret", "Digest s3cret"):
+            eq(Web(s.port).get("/get/a", Authorization=h)[0], 401)
+        w = Web(s.port)
+        ok = {"Authorization": "Bearer s3cret"}
+        eq(w.get("/set/a/1", **ok)[0], 200)
+        eq(w.get("/get/a", **ok), (200, {"result": "1"}))
+        eq(w.get("/get/a", Authorization="Basic " + base64.b64encode(b"default:s3cret").decode()), (200, {"result": "1"}))
+        eq(w.post("/", ["ACL", "SETUSER", "bob", "on", ">pw:1", "~b*", "+get", "+set"], **ok)[0], 200)
+        bob = {"Authorization": "Basic " + base64.b64encode(b"bob:pw:1").decode()}
+        eq(w.get("/set/b1/x", **bob)[0], 200)
+        eq(w.get("/get/a", **bob)[0], 403)
+        eq(w.get("/del/b1", **bob)[0], 403)
+        eq(w.ask("GET", "/metrics", **bob)[0], 403)
+        # For clients that know bearer tokens only, a token can name the user.
+        eq(w.get("/get/b1", Authorization="Bearer bob:pw:1"), (200, {"result": "x"}))
+        eq(w.get("/get/a", Authorization="Bearer bob:pw:1")[0], 403)
+        for t in ("bob:nope", "eve:s3cret", "bob:", ":s3cret"): eq(Web(s.port).get("/get/b1", Authorization="Bearer " + t)[0], 401)
+        # What one request may do says nothing about the next.
+        eq(w.get("/get/b1")[0], 401)
+        w = Web(s.port)
+        eq(w.get("/get/a", **ok)[0], 200)
+        eq(s.client("s3cret").call("config", "set", "requirepass", "other"), "OK")
+        eq(w.get("/get/a", **ok)[0], 401)
+        eq(s.client("other").call("config", "set", "requirepass", "a:b"), "OK")
+        eq(Web(s.port).get("/get/a", Authorization="Bearer a:b")[0], 200)
+        # Where anybody may come in, naming a user with the wrong password still is no way in.
+        eq(s.client("a:b").call("config", "set", "requirepass", ""), "OK")
+        eq(Web(s.port).get("/get/b1", Authorization="Bearer bob:nope")[0], 401)
+        eq(s.client().call("config", "set", "requirepass", "s3cret"), "OK")
+        # The page itself is no secret, and its files are larger than what a stranger may be owed.
+        for p in ("/", "/app.js", "/app.css", "/logo.svg", "/health"):
+            eq(Web(s.port).ask("GET", p, Accept="text/html")[0], 200)
+        # A stranger's body is not even waited for.
+        w = Web(s.port); w.send("POST", "/", None, Content_Length="500000000")
+        eq(w.reply()[0], 401)
+
+
+def test_pages_of_other_sites():
+    with Server() as s:
+        me = f"127.0.0.1:{s.port}"
+        eq(Web(s.port).get("/ping", Origin="http://evil.example")[0], 403)
+        eq(Web(s.port).get("/ping", Origin="null")[0], 403)
+        eq(Web(s.port).get("/ping", Origin=f"http://{me}")[0], 200)
+        eq(Web(s.port).get("/ping", Sec_Fetch_Site="cross-site")[0], 403)
+        eq(Web(s.port).get("/ping", Sec_Fetch_Site="same-origin")[0], 200)
+        eq(Web(s.port).get("/ping", Host="evil.example")[0], 403)
+        for h in ("localhost", "[::1]:80", "10.0.0.7:1", "bloodkv:6379", "db.internal", "nas.local"): eq(Web(s.port).get("/ping", Host=h)[0], 200)
+        mozilla = {"User_Agent": "Mozilla/5.0"}
+        eq(Web(s.port).get("/set/a/1", **mozilla)[0], 405)
+        eq(Web(s.port).get("/eval/return%201/0", **mozilla)[0], 405)
+        eq(Web(s.port).get("/get/a", **mozilla)[0], 200)
+        eq(Web(s.port).post("/", ["SET", "a", 1], **mozilla)[0], 200)
+        c = s.client()
+        c.call("config", "set", "http-origins", "https://app.example")
+        w = Web(s.port)
+        eq(w.ask("OPTIONS", "/", Origin="https://app.example", Access_Control_Request_Headers="authorization, x-y")[0], 204)
+        eq((w.h["access-control-allow-origin"], w.h["access-control-allow-headers"]), ("https://app.example", "authorization, x-y"))
+        eq(w.get("/ping", Origin="https://app.example")[0], 200)
+        eq(w.h["access-control-allow-origin"], "https://app.example")
+        eq(Web(s.port).get("/ping", Origin="https://app.example.evil")[0], 403)
+        c.call("config", "set", "http-hosts", "kv.example")
+        eq(Web(s.port).get("/ping", Host="kv.example:443")[0], 200)
+        c.call("config", "set", "http", "no")
+        eq(Web(s.port).get("/ping")[0], 403)
+        eq(c.call("ping"), "PONG")
+
+
+def test_live_messages():
+    with Server() as s:
+        w = Web(s.port)
+        w.send("GET", "/subscribe/news/more")
+        eq(w.head()[0], 200)
+        def lines(n):
+            while w.buf.count(b"\n\n") < n: w.buf += w.s.recv(65536)
+            *a, w.buf = w.buf.split(b"\n\n", n)
+            return a
+        eq(lines(2), [b"data: subscribe,news,1", b"data: subscribe,more,2"])
+        c = s.client()
+        eq(c.call("publish", "news", "hi"), 1)
+        eq(c.call("publish", "more", "a\nb\r\nc"), 1)
+        eq(lines(2), [b"data: message,news,hi", b"data: message,more,a\ndata: b\ndata: c"])
+        p = Web(s.port)
+        p.send("POST", "/", b'["PSUBSCRIBE","ne*"]', Accept="text/event-stream")
+        eq(p.head()[1]["content-type"], "text/event-stream")
+        eq(Web(s.port).get("/publish/news/x")[1], {"result": 2})
+        until(lambda: b"pmessage,ne*,news,x" in p.s.recv(1000))
+        eq(lines(2), [b"data: message,news,x", b":"]) # a sign of life after five quiet seconds
+        w.s.close(); p.s.close()
+        until(lambda: c.call("pubsub", "numsub", "news") == [b"news", 0] and c.call("pubsub", "numpat") == 0)
+        eq(Web(s.port).get("/subscribe")[0], 400)
+        c.call("acl", "setuser", "deaf", "on", ">p", "+@all", "~*", "resetchannels")
+        eq(Web(s.port).ask("GET", "/subscribe/x", Authorization="Basic " + base64.b64encode(b"deaf:p").decode())[0], 403)
+
+
+def test_databases():
+    with Server() as s:
+        w = Web(s.port)
+        eq(w.get("/set/k/zero")[0], 200)
+        eq(w.get("/set/k/three", X_DB="3")[0], 200)
+        eq(w.get("/get/k"), (200, {"result": "zero"}))
+        eq(w.get("/get/k", X_DB="3"), (200, {"result": "three"}))
+        eq(Web(s.port).get("/get/k", X_DB="99")[0], 400)
+
+
+def test_numbers_for_prometheus():
+    with Server() as s:
+        w = Web(s.port)
+        w.get("/set/a/1"); w.get("/get/a"); w.get("/nope")
+        code, b = w.ask("GET", "/metrics")
+        eq(code, 200)
+        seen = {}
+        for l in b.decode().split("\n")[:-1]:
+            if l.startswith("#"): continue
+            m = re.fullmatch(r'([a-z_:][a-z0-9_:]*)(\{[a-z]+="[^"\\]*"\})? (-?[0-9.e+-]+)', l)
+            assert m, l
+            assert m[1] + (m[2] or "") not in seen, l
+            seen[m[1] + (m[2] or "")] = float(m[3])
+        eq((seen["bloodkv_up"], seen['bloodkv_commands_total{command="set"}'], seen['bloodkv_db_keys{db="0"}'], seen['bloodkv_errors_total{kind="ERR"}']), (1, 1, 1, 1))
+        assert seen["bloodkv_used_memory"] > 0
+
+
+def test_agents():
+    with Server() as s:
+        w = Web(s.port)
+        n = [0]
+        def rpc(method, **params):
+            n[0] += 1
+            code, x = w.post("/mcp", {"jsonrpc": "2.0", "id": n[0], "method": method, "params": params}, Accept="application/json, text/event-stream")
+            eq((code, x["jsonrpc"], x["id"]), (200, "2.0", n[0]))
+            return x
+        def tool(name, **args):
+            r = rpc("tools/call", name=name, arguments=args)["result"]
+            return r["isError"], r["content"][0]["text"]
+        r = rpc("initialize", protocolVersion="2025-03-26", capabilities={}, clientInfo={"name": "t", "version": "1"})["result"]
+        eq((r["protocolVersion"], r["serverInfo"]["name"]), ("2025-03-26", "bloodkv"))
+        eq(rpc("initialize", protocolVersion="1999-01-01")["result"]["protocolVersion"], "2025-06-18")
+        eq(w.ask("POST", "/mcp", b'{"jsonrpc":"2.0","method":"notifications/initialized"}'), (202, b""))
+        eq(rpc("ping")["result"], {})
+        tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
+        eq(set(tools), {"get", "set", "delete", "find_keys", "key_history", "undo", "run_command"})
+        for t in tools.values(): eq(t["inputSchema"]["type"], "object")
+        eq(tool("set", key="note", value="first"), (False, "OK"))
+        time.sleep(1.1)
+        eq(tool("set", key="note", value={"a": 1}), (False, "OK"))
+        eq(tool("get", key="note"), (False, '{"a":1}'))
+        eq(len(json.loads(tool("key_history", key="note")[1])), 2)
+        eq(tool("undo", key="note", when="-1s")[0], False)
+        eq(tool("get", key="note"), (False, "first"))
+        eq(tool("run_command", command=["HSET", "h", "f", "v"]), (False, "1"))
+        eq(tool("run_command", command="HSET h g 'two words'"), (False, "1"))
+        eq(json.loads(tool("get", key="h")[1])[1], ["f", "v", "g", "two words"])
+        eq(tool("run_command", command=["EVAL", "return 'lua'", "0"]), (False, "lua"))
+        for i in range(30): tool("set", key=f"many:{i}", value="x", ttl_seconds=100)
+        eq(len(json.loads(tool("find_keys", pattern="many:*")[1])), 30)
+        eq(len(json.loads(tool("find_keys", pattern="many:*", limit=7)[1])), 7)
+        eq(tool("delete", keys=["note", "h", "none"]), (False, "2"))
+        eq(tool("get")[0], True)
+        eq(tool("run_command", command=["NOPE"])[0], True)
+        eq(rpc("tools/call", name="nope", arguments={})["error"]["code"], -32602)
+        eq(rpc("resources/list")["error"]["code"], -32601)
+        eq(w.post("/mcp", b"{")[1]["error"]["code"], -32700)
+        eq(w.post("/mcp", b"[]")[1]["error"]["code"], -32600)
+        eq(Web(s.port).ask("GET", "/mcp")[0], 405)
+
+
+def test_many_at_once():
+    with Server() as s:
+        bad = []
+        def go(k):
+            try:
+                w = Web(s.port)
+                for i in range(200):
+                    if w.post("/pipeline", [["INCR", "all"], ["SET", f"k{k}", i], ["EVAL", "return redis.call('get', KEYS[1])", 1, f"k{k}"]])[1][2] != {"result": str(i)}: bad.append(k)
+            except Exception as e: bad.append(e)
+        ts = [threading.Thread(target=go, args=(k,)) for k in range(16)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        eq(bad, [])
+        eq(Web(s.port).get("/get/all"), (200, {"result": "3200"}))
+
+
+if __name__ == "__main__": main(globals(), Server)

@@ -1,0 +1,394 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+/** Builds an element: el("button", { class: "go", onclick: f }, "Save"). Text is always text, never markup. */
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "value") e.value = v;
+    else e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const x of kids.flat()) if (x !== null && x !== undefined) e.append(x);
+  return e;
+}
+const fill = (box, ...kids) => { box.replaceChildren(...kids.flat().filter((x) => x !== null && x !== undefined)); return box; };
+
+// ---- talking to the server ----
+
+/** What survives a reload, where the browser lets us keep something. */
+const kept = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
+const keep = (k, v) => { try { sessionStorage.setItem(k, v); } catch { } };
+
+const state = { auth: kept("auth") || "", db: Number(kept("db") || 0), key: null, at: null, cursor: "0", names: 0, words: new Map() };
+
+const strict = new TextDecoder("utf-8", { fatal: true });
+/** Bytes that are no text show like redis-cli shows them. `raw` marks values that must not be edited as text. */
+function text(b64) {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  try { return strict.decode(bytes); } catch { }
+  let s = "";
+  for (const b of bytes) s += b >= 32 && b < 127 && b !== 92 ? String.fromCharCode(b) : "\\x" + b.toString(16).padStart(2, "0");
+  return Object.assign(new String(s), { raw: true });
+}
+const open_up = (x) => (typeof x === "string" ? text(x) : Array.isArray(x) ? x.map((y) => (y && y.error ? new Error(y.error) : open_up(y))) : x);
+
+class Locked extends Error { }
+
+async function post(path, body) {
+  const headers = { "Content-Type": "application/json", "Upstash-Encoding": "base64", "X-DB": String(state.db) };
+  if (state.auth) headers.Authorization = state.auth;
+  let r;
+  try { r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) }); } catch { throw new Error("The server does not answer."); }
+  const x = await r.json();
+  if (r.status === 401) throw new Locked(x.error);
+  return x;
+}
+
+/** Runs one command. Throws what the server objects to. */
+async function run(...cmd) {
+  const x = await post("/", cmd);
+  if (x.error !== undefined) throw new Error(x.error);
+  return x.result === "OK" ? "OK" : open_up(x.result);
+}
+
+/** Runs several commands at once; errors come back in their place. */
+async function all(cmds) {
+  const x = await post("/pipeline", cmds);
+  if (x.error !== undefined) throw new Error(x.error);
+  return x.map((r) => (r.error !== undefined ? new Error(r.error) : r.result === "OK" ? "OK" : open_up(r.result)));
+}
+
+function trouble(e) {
+  if (e instanceof Locked) { ask_in(state.auth ? e.message : ""); return; }
+  $("trouble").textContent = e ? String(e.message || e) : "";
+  $("trouble").hidden = !e;
+}
+/** Wraps a handler so that whatever goes wrong shows at the top. */
+const safe = (f) => async (...a) => { try { trouble(null); await f(...a); } catch (e) { trouble(e); } };
+
+// ---- numbers and times ----
+
+const short = (n) => (n < 10000 ? Math.round(n).toLocaleString("en-US") : n < 1e6 ? (n / 1e3).toFixed(n < 1e5 ? 1 : 0) + "K" : n < 1e9 ? (n / 1e6).toFixed(1) + "M" : (n / 1e9).toFixed(1) + "B");
+const size = (n) => { for (const u of ["B", "KB", "MB", "GB"]) { if (n < 1024) return (u === "B" || n >= 100 ? Math.round(n) : n.toFixed(1)) + " " + u; n /= 1024; } return n.toFixed(1) + " TB"; };
+const span = (s) => (s < 120 ? Math.ceil(s) + " s" : s < 3600 ? Math.round(s / 60) + " min" : s < 86400 ? (s / 3600).toFixed(1) + " h" : (s / 86400).toFixed(1) + " days");
+const clock = (ms) => { const d = new Date(ms), t = d.toLocaleTimeString([], { hour12: false }) + "." + String(ms % 1000).padStart(3, "0"); return d.toDateString() === new Date().toDateString() ? t : d.toLocaleDateString() + " " + t; };
+
+// ---- keys ----
+
+const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors" };
+
+async function load_keys(more) {
+  if (!more) { state.cursor = "0"; state.names = 0; }
+  const pattern = $("pattern").value.trim() || "*";
+  const match = /[*?[]/.test(pattern) ? pattern : `*${pattern}*`;
+  const names = [];
+  for (let i = 0; i < 200 && names.length < 200; i++) {
+    const [cur, list] = await run("SCAN", String(state.cursor), "MATCH", match, "COUNT", 500);
+    names.push(...list);
+    state.cursor = String(cur);
+    if (state.cursor === "0") break;
+  }
+  names.sort((a, b) => String(a).localeCompare(String(b), "en", { numeric: true }));
+  const facts = names.length ? await all(names.flatMap((n) => [["TYPE", String(n)], ["PTTL", String(n)]])) : [];
+  const rows = names.map((n, i) => el("li", {}, el("button", { onclick: safe(() => show(n)), "data-key": String(n), "aria-current": String(n) === state.key ? "true" : null },
+    el("span", { class: "name", title: String(n) }, String(n)), el("span", { class: "ttl" }, facts[i * 2 + 1] > 0 ? span(facts[i * 2 + 1] / 1000) : ""), el("span", { class: "kind" }, WORDS[facts[i * 2]] || String(facts[i * 2])))));
+  if (more) $("list").append(...rows); else fill($("list"), rows);
+  state.names += names.length;
+  const done = state.cursor === "0";
+  fill($("list-note"), el("span", {}, state.names ? `${state.names.toLocaleString("en-US")} ${state.names === 1 ? "key" : "keys"}${done ? "" : " so far"}` : pattern === "*" ? "Nothing here yet" : "No key matches"),
+    done ? null : el("button", { onclick: safe(() => load_keys(true)) }, "Load more"));
+  if (!state.key && !names.length && pattern === "*") welcome();
+}
+
+function welcome() {
+  fill($("view"), el("div", { class: "empty" }, el("p", {}, "This database is empty. Store something from any language, or from a shell:"), el("p", {}, el("code", {}, `curl ${location.host}/set/hello/world`)), el("button", { class: "go", onclick: () => editor(null, "") }, "Add a key here")));
+}
+const nothing = () => fill($("view"), el("p", { class: "empty" }, "Pick a key to see its value, and everything it used to be."));
+
+/** How each type is read: the command, and how its reply turns into rows. */
+const READ = {
+  string: (k) => ["GET", k],
+  "ReJSON-RL": (k) => ["JSON.GET", k],
+  hash: (k) => ["HSCAN", k, "0", "COUNT", "500"],
+  set: (k) => ["SSCAN", k, "0", "COUNT", "500"],
+  list: (k) => ["LRANGE", k, "0", "499"],
+  zset: (k) => ["ZRANGE", k, "0", "499", "WITHSCORES"],
+  stream: (k) => ["XREVRANGE", k, "+", "-", "COUNT", "200"],
+  vectorset: (k) => ["VINFO", k],
+};
+const COUNT = { hash: "HLEN", set: "SCARD", list: "LLEN", zset: "ZCARD", stream: "XLEN", vectorset: "VCARD", string: "STRLEN" };
+const twos = (l) => { const v = []; for (let i = 0; i < l.length; i += 2) v.push([l[i], l[i + 1]]); return v; };
+
+/** Shows a key as it is, or as it was at `at` (milliseconds since 1970). */
+async function show(name, at) {
+  const key = String(name);
+  state.key = key; state.at = at || null;
+  for (const b of $("list").querySelectorAll("button")) if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
+  const [kind, ttl, bytes, past] = await all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key], ["HISTORY", key, "COUNT", "50"]]);
+  const history = Array.isArray(past) ? past : [];
+  // What it was then may have been another type: ask with each until one fits.
+  let type = String(kind), value = null;
+  if (at) {
+    for (const [t, ask] of Object.entries(READ)) {
+      try { value = await run("ASOF", String(at), ...ask(key)); } catch (e) { if (/WRONGTYPE|wrong Redis type|wrong kind/i.test(e.message)) continue; throw e; }
+      type = t; break;
+    }
+    if (value === null || (Array.isArray(value) && !value.flat(3).filter((x) => x !== "0").length)) type = "none";
+  } else if (READ[type]) value = await run(...READ[type](key));
+  if (state.key !== key || state.at !== (at || null)) return;
+  if (type === "none" && !at && !history.length) { state.key = null; nothing(); return; }
+  const many = COUNT[type] && !at ? await run(COUNT[type], key) : null;
+  const now = !at;
+  fill($("view"),
+    el("div", { class: "top" }, el("h1", {}, key),
+      now && type === "string" && !(value && value.raw) ? el("button", { onclick: () => editor(key, String(value), "SET") }, "Edit") : null,
+      now && type === "ReJSON-RL" ? el("button", { onclick: () => editor(key, pretty(String(value)), "JSON.SET") }, "Edit") : null,
+      now && type !== "none" ? el("button", { onclick: safe(async () => { await run("DEL", key); await load_keys(); await show(key); }) }, "Delete") : null),
+    el("p", { class: "facts" }, el("span", {}, type === "none" ? (at ? "did not exist then" : "deleted") : WORDS[type] || type),
+      many !== null ? el("span", {}, type === "string" ? size(many) : `${many.toLocaleString("en-US")} ${many === 1 ? "item" : "items"}`) : null,
+      now && bytes > 0 ? el("span", {}, `${size(bytes)} in memory`) : null, now && type !== "none" ? expiry(key, ttl) : null),
+    el("div", { class: "split" }, el("div", {}, at ? then_bar(key, at, type) : null, type === "none" ? el("p", { class: "none" }, at ? "There was no such key at this time." : "This key is gone, but its past is still here.") : body(key, type, value, now)), past_list(key, history, at)));
+}
+
+function expiry(key, ttl) {
+  const change = (e) => {
+    const s = el("input", { type: "number", min: "1", step: "1", "aria-label": "Seconds until it expires", placeholder: "seconds", value: ttl > 0 ? Math.ceil(ttl / 1000) : "" });
+    const set = safe(async (forever) => { await (forever ? run("PERSIST", key) : run("EXPIRE", key, s.value)); await show(key); });
+    const f = el("form", { class: "expiry", onsubmit: (x) => { x.preventDefault(); if (s.value) set(false); } }, "expires in", s, "s", el("button", {}, "Set"),
+      ttl > 0 ? el("button", { type: "button", onclick: () => set(true) }, "Never") : null, el("button", { type: "button", class: "quiet", onclick: () => safe(show)(key) }, "Cancel"));
+    f.addEventListener("keydown", (x) => { if (x.key === "Escape") safe(show)(key); });
+    e.currentTarget.replaceWith(f); s.focus(); s.select();
+  };
+  return el("button", { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
+}
+
+function pretty(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
+
+function body(key, type, value, now) {
+  const act = (...cmd) => safe(async () => { await run(...cmd); await show(key); await load_keys(); });
+  const gone = (label, ...cmd) => (now ? el("td", { class: "act" }, el("button", { class: "quiet", onclick: act(...cmd), "aria-label": `Remove ${label}` }, "Remove")) : null);
+  if (type === "string" || type === "ReJSON-RL") { const s = String(value ?? ""); return el("pre", {}, /^\s*[[{]/.test(s) ? pretty(s) : s); }
+  if (type === "hash") return [now && add(["field", "value"], (f, v) => run("HSET", key, f, v)), grid(["Field", "Value"], twos(value[1]).map(([f, v]) => [String(f), String(v), gone(f, "HDEL", key, String(f))]))];
+  if (type === "set") return [now && add(["member"], (m) => run("SADD", key, m)), grid(["Member"], value[1].map((m) => [String(m), gone(m, "SREM", key, String(m))]))];
+  if (type === "zset") return [now && add(["score", "member"], (s, m) => run("ZADD", key, s, m)), grid(["Score", "Member"], twos(value).map(([m, s]) => [String(s), String(m), gone(m, "ZREM", key, String(m))]), [0])];
+  if (type === "list") return [now && add(["item"], (x) => run("RPUSH", key, x)), grid(["", "Item"], value.map((x, i) => [String(i), String(x)]), [0])];
+  if (type === "stream") return grid(["ID", "Fields"], value.map(([id, f]) => [String(id), twos(f).map((p) => p.join("=")).join("  ")]));
+  if (Array.isArray(value)) return grid(["", ""], twos(value).map(([a, b]) => [String(a), String(b)]));
+  return el("pre", {}, String(value));
+}
+
+function grid(heads, rows, nums = []) {
+  if (!rows.length) return el("p", { class: "none" }, "Nothing in here.");
+  const cls = (i) => (nums.includes(i) ? "num" : null);
+  return el("div", { class: "scroll" }, el("table", {}, heads.some(Boolean) ? el("thead", {}, el("tr", {}, heads.map((x, i) => el("th", { class: cls(i), scope: "col" }, x)), rows[0].length > heads.length && rows[0][heads.length] ? el("th", {}) : null)) : null,
+    el("tbody", {}, rows.map((r) => el("tr", {}, r.map((x, i) => (x instanceof Node ? x : x === null ? null : el("td", { class: cls(i) }, x))))))));
+}
+
+function add(names, f) {
+  const inputs = names.map((n) => el("input", { placeholder: n, "aria-label": `New ${n}`, spellcheck: "false", autocomplete: "off" }));
+  return el("form", { class: "add", onsubmit: (e) => { e.preventDefault(); safe(async () => { await f(...inputs.map((i) => i.value)); await show(state.key); })(); } }, inputs, el("button", {}, "Add"));
+}
+
+function past_list(key, history, at) {
+  const row = (label, sub, when) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: "did", title: sub }, sub)));
+  return el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, history.length ? "Pick a moment to see what the key was." : "No changes on record."),
+    el("ol", {}, history.length ? row("Now", "as it is", null) : null, history.map(([t, cmd]) => row(clock(t), cmd.map(String).filter((_, i) => i !== 1).join(" ").slice(0, 200), t + 1))));
+}
+
+function then_bar(key, at, type) {
+  return el("div", { class: "then" }, el("span", {}, `As it was at ${clock(at - 1)}`),
+    el("button", { class: "go", onclick: safe(async () => { await run("REVERT", key, String(at)); await load_keys(); await show(key); }) }, type === "none" ? "Delete it again" : "Bring this back"), el("button", { onclick: safe(() => show(key)) }, "Back to now"));
+}
+
+function editor(key, value, verb = "SET") {
+  const name = key === null ? el("input", { placeholder: "name", "aria-label": "Name of the key", spellcheck: "false", autocomplete: "off" }) : null;
+  const area = el("textarea", { "aria-label": "Value", spellcheck: "false" }); area.value = value;
+  const save = safe(async () => {
+    const k = key === null ? name.value : key;
+    if (!k) throw new Error("Give the key a name.");
+    if (verb === "JSON.SET") await run("JSON.SET", k, "$", area.value); else await run("SET", k, area.value, ...(key === null ? [] : ["KEEPTTL"]));
+    await load_keys(); await show(k);
+  });
+  fill($("view"), el("div", { class: "top" }, el("h1", {}, key === null ? "New key" : key)), name ? el("div", { class: "add" }, name) : null, area,
+    el("div", { class: "row" }, el("button", { class: "go", onclick: save }, "Save"), el("button", { onclick: safe(async () => { if (key === null) { state.key = null; nothing(); } else await show(key); }) }, "Cancel")));
+  (name || area).focus();
+}
+
+// ---- console ----
+
+/** Splits a line the way redis-cli does. */
+function split(line) {
+  const out = []; let cur = "", on = false, q = "";
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) {
+      if (c === "\\" && q === '"' && i + 1 < line.length) { const n = line[++i]; cur += n === "n" ? "\n" : n === "t" ? "\t" : n === "r" ? "\r" : n; }
+      else if (c === q) q = ""; else cur += c;
+    } else if (c === '"' || c === "'") { q = c; on = true; } else if (/\s/.test(c)) { if (on) out.push(cur); cur = ""; on = false; } else { cur += c; on = true; }
+  }
+  if (q) throw new Error("A quote is not closed.");
+  if (on) out.push(cur);
+  return out;
+}
+
+function lay(x, pad = "") {
+  if (x === null) return "(nil)";
+  if (x instanceof Error) return `(error) ${x.message}`;
+  if (typeof x === "number") return `(integer) ${x}`;
+  if (Array.isArray(x)) return x.length ? x.map((y, i) => { const n = `${i + 1}) `; return (i ? pad : "") + n + lay(y, pad + " ".repeat(n.length)); }).join("\n") : "(empty)";
+  const s = String(x);
+  return pad || /^\s|\s$|^$/.test(s) ? JSON.stringify(s) : s;
+}
+
+const past = JSON.parse(kept("lines") || "[]"); let place = past.length;
+
+async function submit(line) {
+  const out = $("out");
+  out.append(el("div", { class: "q" }, line));
+  past.push(line); if (past.length > 200) past.shift(); place = past.length;
+  keep("lines", JSON.stringify(past));
+  try { out.append(el("div", {}, lay(await run(...split(line))))); } catch (e) { if (e instanceof Locked) return trouble(e); out.append(el("div", { class: "bad" }, `(error) ${e.message}`)); }
+  out.scrollTop = out.scrollHeight;
+}
+
+async function open_console() {
+  if (!$("out").children.length) $("out").append(el("div", { class: "hint" }, "Any command works here. Try ", el("code", {}, "SET hello world"), ", ", el("code", {}, "HISTORY hello"), " or ", el("code", {}, "ASOF -1m GET hello"), "."));
+  $("line").focus();
+  if (!state.words.size) {
+    try {
+      const docs = twos(await run("COMMAND", "DOCS")).map(([name, d]) => [String(name).toUpperCase(), Object.fromEntries(twos(d.map(String)))]);
+      state.words = new Map(docs.sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+    } catch { }
+    hint();
+  }
+}
+
+/** Under the line: the commands that start like this one, and once one is named, what it takes and does. */
+function hint() {
+  const line = $("line").value.trimStart(), w = line.toUpperCase(), first = w.split(/\s/)[0];
+  const doc = state.words.get(first);
+  if (doc && /\s/.test(w)) {
+    fill($("hints"), el("li", { class: "usage" }, el("p", {}, el("b", {}, first), " ", doc.syntax), el("p", {}, doc.summary)));
+    return;
+  }
+  const list = !w || /\s/.test(w) ? [] : [...state.words.keys()].filter((x) => x.startsWith(w)).slice(0, 14);
+  fill($("hints"), list.map((x) => el("li", {}, el("button", { type: "button", onclick: () => { $("line").value = x + " "; hint(); $("line").focus(); } }, x))));
+}
+
+// ---- activity ----
+
+const samples = [];
+const CHARTS = [["Commands per second", "ops", short], ["Memory", "mem", size], ["Sent per second", "out", size], ["Clients", "clients", short]];
+
+function read_info(t) {
+  const o = {};
+  for (const l of String(t).split("\r\n")) { const i = l.indexOf(":"); if (i > 0 && l[0] !== "#") o[l.slice(0, i)] = l.slice(i + 1); }
+  return o;
+}
+const parts = (s) => Object.fromEntries(s.split(",").map((x) => x.split("=")));
+
+let last = null;
+async function beat() {
+  if (document.hidden) return;
+  const deep = !$("activity").hidden;
+  const [info, slow, clients] = await all(deep ? [["INFO", "everything"], ["SLOWLOG", "GET", "12"], ["CLIENT", "LIST"]] : [["INFO"]]);
+  if (info instanceof Error) throw info;
+  const i = read_info(info), t = Date.now();
+  const n = Number(i.total_commands_processed), out = Number(i.total_net_output_bytes);
+  let keys = 0; for (const [k, v] of Object.entries(i)) if (/^db\d+$/.test(k)) keys += Number(parts(v).keys);
+  const gap = last ? (t - last.t) / 1000 : 0;
+  if (gap > 0.2 && n >= last.n) samples.push({ t, ops: (n - last.n) / gap, mem: Number(i.used_memory), out: (out - last.out) / gap, clients: Number(i.connected_clients) });
+  if (samples.length > 300) samples.shift();
+  last = { t, n, out };
+  const s = samples.at(-1);
+  if (s) $("p-ops").textContent = short(s.ops);
+  $("p-mem").textContent = size(Number(i.used_memory)); $("p-keys").textContent = short(keys); $("p-clients").textContent = short(Number(i.connected_clients));
+  if (!deep) return;
+  $("server").textContent = `BloodKV ${i.bloodkv_version} on ${location.host}, up ${span(Number(i.uptime_in_seconds))}, ${i.threads} threads over ${i.multiplexing_api}`;
+  draw();
+  const cmds = Object.entries(i).filter(([k]) => k.startsWith("cmdstat_")).map(([k, v]) => [k.slice(8).replace("|", " ").toUpperCase(), parts(v)]).sort((a, b) => b[1].calls - a[1].calls).slice(0, 12);
+  fill($("commands"), grid(["Command", "Calls", "Average", "Failed"], cmds.map(([k, v]) => [k, short(Number(v.calls)), `${Number(v.usec_per_call).toFixed(1)} µs`, short(Number(v.failed_calls))]), [1, 2, 3]));
+  fill($("slow"), Array.isArray(slow) && slow.length ? grid(["When", "Took", "Command"], slow.map((x) => [clock(x[1] * 1000).replace(/\.\d+$/, ""), `${(x[2] / 1000).toFixed(1)} ms`, x[3].map(String).join(" ").slice(0, 120)]), [1]) : el("p", { class: "none" }, "None so far."));
+  const list = clients instanceof Error ? [] : String(clients).trim().split("\n").map((l) => Object.fromEntries(l.split(" ").map((x) => { const j = x.indexOf("="); return [x.slice(0, j), x.slice(j + 1)]; })));
+  fill($("clients"), grid(["Address", "Name", "User", "Library", "Last command", "Connected for", "Idle for"], list.slice(0, 50).map((c) => [c.addr, c.name || "–", c.user, c["lib-name"] || "–", c.cmd, span(Number(c.age)), span(Number(c.idle))]), [5, 6]));
+}
+
+const svg = (tag, props, ...kids) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [k, v] of Object.entries(props)) e.setAttribute(k, v); e.append(...kids); return e; };
+/** A round number at or above the highest value. */
+const ceiling = (x, bytes) => { if (x <= 4) return 4; const b = bytes ? 1024 ** Math.floor(Math.log(x) / Math.log(1024)) : 1, p = 10 ** Math.floor(Math.log10(x / b)); for (const m of [1, 2, 4, 5, 8, 10]) if (m * p * b >= x) return m * p * b; return x; };
+
+function draw() {
+  const as_table = $("as-table").checked;
+  $("charts").hidden = as_table; $("samples").hidden = !as_table;
+  if (as_table) { fill($("samples"), el("h2", {}, "The last 20 seconds"), grid(["Time", ...CHARTS.map((c) => c[0])], samples.slice(-20).reverse().map((s) => [clock(s.t).replace(/\.\d+$/, ""), ...CHARTS.map(([, k, f]) => f(s[k]))]), [1, 2, 3, 4])); return; }
+  if (samples.length < 2) { fill($("charts"), el("p", { class: "none" }, "Gathering the first seconds…")); return; }
+  const wide = $("charts").clientWidth, cols = Math.min(CHARTS.length, Math.max(1, Math.floor((wide + 14) / 264)));
+  const W = Math.max(200, Math.floor((wide + 14) / cols) - 14 - 34), H = 120, L = 46, B = 100, T = 10;
+  const t1 = samples.at(-1).t, t0 = Math.min(samples[0].t, t1 - 60000);
+  fill($("charts"), CHARTS.map(([title, k, f]) => {
+    const top = ceiling(Math.max(...samples.map((s) => s[k])) * 1.05, f === size);
+    const x = (t) => L + ((t - t0) / (t1 - t0)) * (W - L - 8), y = (v) => B - (v / top) * (B - T);
+    const line = samples.map((s) => `${x(s.t).toFixed(1)} ${y(s[k]).toFixed(1)}`).join("L");
+    const hair = svg("line", { class: "hair", y1: T, y2: B, visibility: "hidden" }), dot = svg("circle", { class: "dot", r: 4.5, cx: x(t1), cy: y(samples.at(-1)[k]) });
+    const plot = svg("svg", { class: "plot", viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0", "aria-label": `${title}, now ${f(samples.at(-1)[k])}` },
+      ...[0, 0.5, 1].flatMap((p) => { const t = svg("text", { x: L - 6, y: y(top * p) + 3, "text-anchor": "end" }); t.textContent = f(top * p); return [svg("line", { class: "grid", x1: L, x2: W - 8, y1: y(top * p), y2: y(top * p) }), t]; }),
+      ...[[L, "start", span((t1 - t0) / 1000) + " ago"], [W - 8, "end", "now"]].map(([a, b, c]) => { const t = svg("text", { x: a, y: H - 4, "text-anchor": b }); t.textContent = c; return t; }),
+      svg("path", { class: "area", d: `M${x(samples[0].t).toFixed(1)} ${B}L${line}L${x(t1).toFixed(1)} ${B}Z` }), svg("path", { class: "line", d: `M${line}` }), hair, dot);
+    let at = samples.length - 1;
+    const point = (i, cx, cy) => { const s = samples[i]; if (!s) return; at = i; const a = x(s.t); hair.setAttribute("x1", a); hair.setAttribute("x2", a); hair.setAttribute("visibility", "visible"); dot.setAttribute("cx", a); dot.setAttribute("cy", y(s[k])); tip(cx, cy, f(s[k]), clock(s.t).replace(/\.\d+$/, "")); };
+    const rest = () => { hair.setAttribute("visibility", "hidden"); dot.setAttribute("cx", x(samples.at(-1).t)); dot.setAttribute("cy", y(samples.at(-1)[k])); $("tip").hidden = true; };
+    plot.addEventListener("pointermove", (e) => { const r = plot.getBoundingClientRect(), t = t0 + (((e.clientX - r.left) / r.width) * W - L) / (W - L - 8) * (t1 - t0); let b = 0; samples.forEach((s, i) => { if (Math.abs(s.t - t) < Math.abs(samples[b].t - t)) b = i; }); point(b, e.clientX, r.top); });
+    plot.addEventListener("pointerleave", rest); plot.addEventListener("blur", rest);
+    plot.addEventListener("keydown", (e) => { const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key]; if (!d) return; e.preventDefault(); const i = Math.max(0, Math.min(samples.length - 1, at + d)), r = plot.getBoundingClientRect(); point(i, r.left + (x(samples[i].t) / W) * r.width, r.top); });
+    return el("figure", {}, el("figcaption", {}, title), el("strong", {}, f(samples.at(-1)[k])), plot);
+  }));
+}
+function tip(x, y, value, when) { const t = $("tip"); fill(t, el("b", {}, value), el("span", {}, when)); t.hidden = false; const w = t.offsetWidth; t.style.left = Math.max(8, Math.min(innerWidth - w - 8, x - w / 2)) + "px"; t.style.top = y - 30 + "px"; }
+
+// ---- getting around ----
+
+function ask_in(why) {
+  for (const s of document.querySelectorAll("main > section")) s.hidden = true;
+  $("login").hidden = false; $("wrong").textContent = why.replace(/^WRONGPASS /, "").replace(/^./, (c) => c.toUpperCase()); $("pass").value = ""; $("pass").focus();
+}
+
+const go = safe(async () => {
+  const at = ["keys", "console", "activity"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "keys";
+  if (!state.dbs) {
+    const [i, d] = await all([["PING"], ["CONFIG", "GET", "databases"]]);
+    if (i instanceof Error) throw i;
+    state.dbs = d instanceof Error ? 16 : Number(d[1]);
+    fill($("db"), Array.from({ length: state.dbs }, (_, n) => el("option", { value: String(n) }, String(n)))); $("db").value = String(state.db);
+  }
+  $("login").hidden = true; $("leave").hidden = !state.auth;
+  for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== at;
+  for (const a of document.querySelectorAll("nav a")) if (a.hash === "#" + at) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  if (at === "keys") { if (!state.key) nothing(); await load_keys(); }
+  if (at === "console") await open_console();
+  await beat();
+});
+
+$("login").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const bytes = new TextEncoder().encode(`${$("user").value || "default"}:${$("pass").value}`);
+  state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); keep("auth", state.auth); go();
+});
+$("leave").addEventListener("click", () => { try { sessionStorage.clear(); } catch { } location.reload(); });
+$("db").addEventListener("change", () => { state.db = Number($("db").value); keep("db", state.db); state.key = null; nothing(); go(); });
+let soon; $("pattern").addEventListener("input", () => { clearTimeout(soon); soon = setTimeout(safe(() => load_keys()), 200); });
+$("find").addEventListener("submit", (e) => { e.preventDefault(); safe(() => load_keys())(); });
+$("new").addEventListener("click", () => editor(null, ""));
+$("ask").addEventListener("submit", (e) => { e.preventDefault(); const l = $("line").value.trim(); if (l) { $("line").value = ""; hint(); submit(l); } });
+$("line").addEventListener("input", hint);
+$("line").addEventListener("keydown", (e) => {
+  if (e.key === "Tab" && !e.shiftKey && $("hints").querySelector("button")) { e.preventDefault(); $("hints").querySelector("button").click(); }
+  const d = { ArrowUp: -1, ArrowDown: 1 }[e.key]; if (!d) return;
+  e.preventDefault(); place = Math.max(0, Math.min(past.length, place + d)); $("line").value = past[place] || ""; hint();
+});
+$("as-table").addEventListener("change", draw);
+addEventListener("hashchange", go);
+let busy = false;
+setInterval(async () => { if (busy || !$("login").hidden || !state.dbs) return; busy = true; try { await beat(); if ($("trouble").textContent === "The server does not answer.") trouble(null); } catch (e) { trouble(e); } busy = false; }, 1000);
+go();

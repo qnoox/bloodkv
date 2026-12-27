@@ -1,0 +1,735 @@
+/// `bloodkv cli`: talks to any server of this kind from the terminal.
+namespace server
+
+/// Where a tool connects to, and what its arguments left over.
+struct Remote { host: str, port: u64, user: str, pass: str, db: u64, v2: bool, raw: bool, stdin: bool, rest: Vec<str> }
+
+const CLI_HELP: str = "talk to a server
+
+usage:
+  bloodkv cli [options]                 a prompt with history and completion
+  bloodkv cli [options] SET key value   one command
+  bloodkv cli [options] < commands.txt  one command per line, sent in bulk
+
+options:
+  -h HOST        127.0.0.1 by default
+  -p PORT        6379 by default
+  -s PATH        a unix socket instead
+  -u URL         redis://user:password@host:port/db
+  -a PASSWORD    better: BLOODKV_PASSWORD in the environment
+  --user NAME    default by default
+  -n DB          which database
+  -x             read the last argument from standard input
+  -2             speak RESP2
+  --raw          print values as they are, as when the output is no terminal"
+
+/// Reads the options that come before the command.
+fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env } fails { engine.Bad } {
+    let r = Remote { host: "127.0.0.1", port: 6379, user: "default", pass: "", db: 0, v2: false, raw: false, stdin: false, rest: [] }
+    for name in ["REDISCLI_AUTH", "BLOODKV_PASSWORD"] { if std.sys.Env.var_non_empty(name) is .Some(p) { r.pass = move p } }
+    let i: u64 = 0
+    while i < a.len() {
+        if !a[i].starts_with("-") { break }
+        let o = a[i].clone()
+        i += 1
+        match o {
+            "-2" => { r.v2 = true; continue }
+            "-3" => continue
+            "--raw" => { r.raw = true; continue }
+            "-x" => { r.stdin = true; continue }
+            _ => {}
+        }
+        if i == a.len() { fail engine.Bad { msg: "$o needs a value" } }
+        let x = a[i].clone()
+        i += 1
+        match o {
+            "-h" | "--host" => r.host = move x
+            "-s" | "--socket" => r.host = if x.starts_with("/") { move x } else { "./$x" }
+            "-p" | "--port" => r.port = port_of(x)?
+            "-a" | "--pass" => r.pass = move x
+            "--user" => r.user = move x
+            "-n" => r.db = engine.parse_uint(x) ?? fail engine.Bad { msg: "-n takes the number of a database" }
+            "-u" => read_url(x, mut r)?
+            _ => fail engine.Bad { msg: "there is no option $o, see bloodkv $own --help" }
+        }
+    }
+    for j in i..a.len() { r.rest.push(a[j].clone()) }
+    r
+}
+
+fn port_of(t: str) -> u64 fails { engine.Bad } {
+    let n = engine.parse_uint(t) ?? 0
+    if n == 0 || n > 65535 { fail engine.Bad { msg: "'$t' is not a port" } }
+    n
+}
+
+/// `redis://user:password@host:port/db`
+fn read_url(t: str, mut r: Remote) fails { engine.Bad } {
+    let d: [u8] = t
+    let from = std.bytes.find(d, 0, d.len(), b"://")
+    if from == d.len() { fail engine.Bad { msg: "an address looks like redis://user:password@host:port/db" } }
+    if d.starts_with(b"rediss") || d.starts_with(b"valkeys") { fail engine.Bad { msg: "encrypted connections are not supported yet" } }
+    let rest: Vec<u8> = engine.own(d[from + 3..d.len()])
+    if std.bytes.rfind(rest, b"@") is .Some(at) {
+        let who: Vec<u8> = engine.own(rest[0..at])
+        rest = engine.own(rest[at + 1..rest.len()])
+        let c = std.bytes.find_byte_opt(who, ':') ?? who.len()
+        if c > 0 { r.user = std.text.from_utf8_lossy((try std.enc.percent_decode_bytes(who[0..c])).ok() ?? []) }
+        if c < who.len() { r.pass = std.text.from_utf8_lossy((try std.enc.percent_decode_bytes(who[c + 1..who.len()])).ok() ?? []) }
+    }
+    if std.bytes.find_byte_opt(rest, '/') is .Some(at) {
+        if at + 1 < rest.len() { r.db = engine.parse_uint(rest[at + 1..rest.len()]) ?? fail engine.Bad { msg: "the address ends in the number of a database" } }
+        rest = engine.own(rest[0..at])
+    }
+    let c = std.bytes.rfind(rest, b":") ?? rest.len()
+    if c + 1 < rest.len() && rest[rest.len() - 1] != ']' { r.port = port_of(std.text.from_utf8_lossy(rest[c + 1..rest.len()]))?; rest = engine.own(rest[0..c]) }
+    if rest.len() > 1 && rest[0] == '[' { rest = engine.own(rest[1..rest.len() - 1]) }
+    if rest.len() > 0 { r.host = std.text.from_utf8_lossy(rest) }
+}
+
+// ---- the connection ----
+
+/// A connection that waits for its answers. `at` is where the unread part of `rx` starts.
+linear struct Link { fd: std.os.Fd, rx: std.bytes.Bytes, at: u64 }
+
+fn dial(host: str, port: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
+    if host.contains("/") { return try { std.sys.Unix.connect(host)? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "cannot reach $host: $kind" } } }
+    let tries: Vec<str> = []
+    let plain = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
+    if (try std.sys.SocketAddr.parse_bytes(plain)).is_ok() { tries.push(move plain) } else {
+        for ip in (try { std.sys.Dns.resolve(host)? } catch { _ => fail engine.Bad { msg: "there is no host called $host" } }) { tries.push(if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }) }
+    }
+    let why = "no address"
+    for t in tries {
+        let .Ok(addr) = (try std.sys.SocketAddr.parse_bytes(t)) else { continue }
+        let got: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10, nsec: 0 }))?) } catch { std.sys.IoError { kind, .. } => { why = "$kind"; .None } }
+        match move got { .Some(fd) => return fd, .None => {} }
+    }
+    fail engine.Bad { msg: "cannot reach $host:$port: $why" }
+}
+
+fn Remote.name(r: Remote) -> str { if r.host.contains("/") { r.host.clone() } else { "${r.host}:${r.port}" } }
+
+/// Connects and introduces itself. A server that does not know HELLO is spoken to the old way.
+fn link(r: Remote) -> Link needs { std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
+    let l = Link { fd: dial(r.host, r.port)?, rx: std.bytes.Bytes.new(), at: 0 }
+    let bad = ""
+    try { l.greet(r, mut bad)? } catch { engine.Bad { msg } => bad = msg.clone() }
+    if bad.len() > 0 { l.close(); fail engine.Bad { msg: move bad } }
+    l
+}
+
+fn Link.greet(mut l: Link, r: Remote, mut bad: str) needs { std.sys.Net } fails { engine.Bad } {
+    let known = false
+    if !r.v2 {
+        let a: Vec<Vec<u8>> = [engine.own(b"HELLO"), engine.own(b"3")]
+        if r.pass.len() > 0 { a.push(engine.own(b"AUTH")); a.push(engine.own(r.user)); a.push(engine.own(r.pass)) }
+        let x = l.ask(a)?
+        known = x[0] != '-'
+        let d: [u8] = x
+        if !known && !d.starts_with(b"-ERR unknown command") && !d.starts_with(b"-NOAUTH") && r.pass.len() > 0 { bad = line_of(x); return }
+    }
+    if !known && r.pass.len() > 0 {
+        let x = l.ask([engine.own(b"AUTH"), engine.own(r.user), engine.own(r.pass)])?
+        if x[0] == '-' { x = l.ask([engine.own(b"AUTH"), engine.own(r.pass)])? }
+        if x[0] == '-' { bad = line_of(x); return }
+    }
+    if r.db > 0 {
+        let x = l.ask([engine.own(b"SELECT"), engine.own("${r.db}")])?
+        if x[0] == '-' { bad = line_of(x) }
+    }
+}
+
+/// The text of a one-line reply.
+fn line_of(d: [u8]) -> str { std.text.from_utf8_lossy(d[1..std.num.max(d.len(), 3) - 2]) }
+
+fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn put_request(mut b: std.bytes.Bytes, a: [Vec<u8>]) {
+    b.push_bytes("*${a.len()}\r\n")
+    for x in a { b.push_bytes("$$${x.len()}\r\n"); b.push_bytes(x); b.push_bytes(b"\r\n") }
+}
+
+fn Link.send(mut l: Link, d: [u8]) needs { std.sys.Net } fails { engine.Bad } {
+    try { std.sys.Net.send(l.fd, d)? } catch { std.sys.IoError { .. } => fail engine.Bad { msg: "the server closed the connection" } }
+}
+
+/// The next whole reply, as it came.
+fn Link.hear(mut l: Link) -> Vec<u8> needs { std.sys.Net } fails { engine.Bad } {
+    let s = Scan { at: l.at, left: [] }
+    while !s.go(l.rx) {
+        let n = try { std.sys.Net.recv_upto(l.fd, mut l.rx, 262_144)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { fail engine.Bad { msg: "the server closed the connection" } }
+    }
+    let out = engine.own(l.rx.view_of()[l.at..s.at])
+    l.at = s.at
+    if l.at == l.rx.len() { l.rx.clear(); l.at = 0 } else if l.at > 1_048_576 { let n = l.at; l.rx.consume(n); l.at = 0 }
+    out
+}
+
+fn Link.ask(mut l: Link, a: [Vec<u8>]) -> Vec<u8> needs { std.sys.Net } fails { engine.Bad } {
+    let b = std.bytes.Bytes.new()
+    put_request(mut b, a)
+    l.send(b)?
+    l.hear()?
+}
+
+/// Finds the end of a reply that arrives in pieces. `left` counts what open lists still lack.
+struct Scan { at: u64, left: Vec<u64> }
+
+fn Scan.go(mut s: Scan, d: [u8]) -> bool {
+    loop {
+        if s.at >= d.len() { return false }
+        let end = std.bytes.find(d, s.at, d.len(), b"\r\n")
+        if end >= d.len() { return false }
+        let kind = d[s.at]
+        let n = engine.parse_int(d[s.at + 1..end]) ?? 0
+        let next = end + 2
+        if kind == '$' || kind == '=' || kind == '!' {
+            if n >= 0 { next = next + n.to_u64() + 2; if next > d.len() { return false } }
+        }
+        s.at = next
+        let more: u64 = if n <= 0 { 0 } else if kind == '*' || kind == '~' || kind == '>' { n.to_u64() } else if kind == '%' || kind == '|' { n.to_u64() * 2 } else { 0 }
+        // What a `|` says about the next value comes on top of it.
+        if kind == '|' { more += 1 }
+        if more > 0 { s.left.push(more); continue }
+        loop {
+            let k = s.left.len()
+            if k == 0 { return true }
+            s.left[k - 1] -= 1
+            if s.left[k - 1] > 0 { break }
+            s.left.truncate(k - 1)
+        }
+    }
+}
+
+// ---- how replies look ----
+
+struct Look { color: bool, raw: bool }
+
+fn Look.dye(k: Look, mut o: std.bytes.Bytes, code: str, d: [u8]) {
+    if k.color { o.push_bytes("\x1b[${code}m") }
+    o.push_bytes(d)
+    if k.color { o.push_bytes(b"\x1b[0m") }
+}
+
+/// One reply as text. `pad` is how far lists inside lists are moved in.
+fn Look.show(k: Look, d: [u8], mut at: u64, mut o: std.bytes.Bytes, pad: u64) {
+    let end = std.bytes.find(d, at, d.len(), b"\r\n")
+    if end >= d.len() { at = d.len(); return }
+    let kind = d[at]
+    let t = d[at + 1..end]
+    at = end + 2
+    let n = engine.parse_int(t) ?? 0
+    match kind {
+        '+' => o.push_bytes(t)
+        '-' => if k.raw { o.push_bytes(t) } else { k.dye(mut o, "31", b"(error) "); k.dye(mut o, "31", t) }
+        ':' => if k.raw { o.push_bytes(t) } else { k.dye(mut o, "2", b"(integer) "); k.dye(mut o, "36", t) }
+        ',' => if k.raw { o.push_bytes(t) } else { k.dye(mut o, "2", b"(double) "); k.dye(mut o, "36", t) }
+        '(' => if k.raw { o.push_bytes(t) } else { k.dye(mut o, "36", t) }
+        '#' => if k.raw { o.push_byte(if t.len() > 0 && t[0] == 't' { '1' } else { '0' }) } else { k.dye(mut o, "36", (if t.len() > 0 && t[0] == 't' { "(true)" } else { "(false)" })) }
+        '_' => if !k.raw { k.dye(mut o, "2", b"(nil)") }
+        '$' | '=' | '!' => {
+            if n < 0 { if !k.raw { k.dye(mut o, "2", b"(nil)") }; return }
+            let x = d[at..at + n.to_u64()]
+            at = at + n.to_u64() + 2
+            if kind == '!' { if k.raw { o.push_bytes(x) } else { k.dye(mut o, "31", b"(error) "); k.dye(mut o, "31", x) } }
+            else if kind == '=' { o.push_bytes(x[std.num.min(4, x.len())..x.len()]); while !k.raw && o.len() > 0 && (o.view_of()[o.len() - 1] == '\n' || o.view_of()[o.len() - 1] == '\r') { let m = o.len() - 1; o.truncate(m) } }
+            else if k.raw { o.push_bytes(x) } else { show_text(mut o, x) }
+        }
+        '*' | '~' | '>' | '%' => {
+            if n < 0 { if !k.raw { k.dye(mut o, "2", b"(nil)") }; return }
+            if n == 0 { if !k.raw { k.dye(mut o, "2", if kind == '%' { "(empty map)" } else if kind == '~' { "(empty set)" } else { "(empty list)" }) }; return }
+            let wide = "$n".len()
+            for i in 0..n.to_u64() {
+                if i > 0 { o.push_byte('\n'); if !k.raw { for _ in 0..pad { o.push_byte(' ') } } }
+                if k.raw {
+                    k.show(d, mut at, mut o, 0)
+                    if kind == '%' { o.push_byte('\n'); k.show(d, mut at, mut o, 0) }
+                    continue
+                }
+                if kind == '%' {
+                    k.show(d, mut at, mut o, pad + 2)
+                    k.dye(mut o, "2", b" => ")
+                    let deep = at < d.len() && (d[at] == '*' || d[at] == '~' || d[at] == '%') && !(at + 1 < d.len() && d[at + 1] == '0')
+                    if deep { o.push_byte('\n'); for _ in 0..(pad + 4) { o.push_byte(' ') } }
+                    k.show(d, mut at, mut o, pad + 4)
+                } else {
+                    let no = "${i + 1}"
+                    for _ in no.len()..wide { o.push_byte(' ') }
+                    k.dye(mut o, "2", "$no${if kind == '~' { "~" } else { ")" }} ")
+                    k.show(d, mut at, mut o, pad + wide + 2)
+                }
+            }
+        }
+        '|' => { let quiet = std.bytes.Bytes.new(); for _ in 0..(std.num.max(n, 0).to_u64() * 2) { k.show(d, mut at, mut quiet, 0) }; k.show(d, mut at, mut o, pad) }
+        _ => o.push_bytes(t)
+    }
+}
+
+/// In quotes, with what cannot be seen spelled out. Text in other scripts stays readable.
+fn show_text(mut o: std.bytes.Bytes, d: [u8]) {
+    let fine = (try std.text.from_utf8_slice(d)).is_ok()
+    o.push_byte('"')
+    for c in d {
+        match c {
+            '"' => o.push_bytes(b"\\\"")
+            '\\' => o.push_bytes(b"\\\\")
+            '\n' => o.push_bytes(b"\\n")
+            '\r' => o.push_bytes(b"\\r")
+            '\t' => o.push_bytes(b"\\t")
+            _ => if c >= 32 && c != 127 && (c < 128 || fine) { o.push_byte(c) } else { o.push_bytes(b"\\x"); o.push_byte(hex_digit(c >> 4)); o.push_byte(hex_digit(c & 15)) }
+        }
+    }
+    o.push_byte('"')
+}
+
+fn hex_digit(x: u8) -> u8 { if x < 10 { '0' + x } else { 'a' + x - 10 } }
+
+// ---- commands as typed ----
+
+/// Splits a line like a shell would: `"..."` knows `\n` and `\x00`, `'...'` takes all as it is. Nothing
+/// when a quote stays open.
+fn split_words(d: [u8]) -> Option<Vec<Vec<u8>>> {
+    let v: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    loop {
+        while i < d.len() && d[i] <= ' ' { i += 1 }
+        if i >= d.len() { return .Some(move v) }
+        let w: Vec<u8> = []
+        while i < d.len() && d[i] > ' ' {
+            let q = d[i]
+            if q != '"' && q != '\'' { w.push(q); i += 1; continue }
+            i += 1
+            loop {
+                if i >= d.len() { return .None }
+                let c = d[i]
+                i += 1
+                if c == q { break }
+                if c != '\\' || i >= d.len() { w.push(c); continue }
+                let e = d[i]
+                if q == '\'' { if e == '\'' { w.push(e); i += 1 } else { w.push(c) }; continue }
+                i += 1
+                if e == 'x' && i + 1 < d.len() {
+                    let n = try { std.num.parse_u64_radix(std.text.from_utf8_lossy(d[i..i + 2]), 16)? } catch { _ => 256 }
+                    if n < 256 { w.push(n.to_u8()); i += 2; continue }
+                }
+                w.push(match e { 'n' => '\n', 'r' => '\r', 't' => '\t', 'b' => 8, 'a' => 7, x => x })
+            }
+        }
+        v.push(move w)
+    }
+}
+
+/// Whether the server goes on talking after this command.
+fn goes_on(a: [Vec<u8>]) -> bool {
+    match engine.lower(a[0]) { "subscribe" | "psubscribe" | "ssubscribe" | "monitor" => true, _ => false }
+}
+
+pub fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+    if a.len() > 0 && a[0] == "--help" { say("bloodkv cli — $CLI_HELP"); return 0 }
+    let r = read_remote(a, "cli")?
+    let screen = std.sys.Stdio.is_tty(1)
+    let look = Look { color: screen && !r.raw && std.sys.Env.var_non_empty("NO_COLOR").is_none(), raw: r.raw || !screen }
+    if r.rest.len() == 0 && !r.stdin {
+        if std.sys.Stdio.is_tty(0) { return prompt(r, look)? }
+        return from_input(r, look)?
+    }
+    let v: Vec<Vec<u8>> = []
+    for x in r.rest { v.push(engine.own(x)) }
+    if r.stdin { v.push(std.bytes.Bytes.into_vec(try { std.sys.Stdio.read_all_bytes(1_073_741_824)? } catch { std.sys.IoError { .. } => fail engine.Bad { msg: "cannot read the last argument" } })) }
+    let l = link(r)?
+    let code: u8 = 0
+    let bad: Option<str> = .None
+    try {
+        let b = std.bytes.Bytes.new()
+        put_request(mut b, v)
+        l.send(b)?
+        loop {
+            let x = l.hear()?
+            print_reply(look, x)
+            if x[0] == '-' || x[0] == '!' { code = 1 }
+            if !goes_on(v) { break }
+        }
+    } catch { engine.Bad { msg } => bad = .Some(msg.clone()) }
+    l.close()
+    if bad is .Some(msg) { fail engine.Bad { msg } }
+    code
+}
+
+fn print_reply(k: Look, x: [u8]) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.new()
+    let at: u64 = 0
+    k.show(x, mut at, mut o, 0)
+    o.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(o)
+}
+
+/// Commands from a file or a pipe: whatever lines are there go out together. Ends with 1 when one failed.
+fn from_input(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+    let l = link(r)?
+    let code: u8 = 0
+    let bad: Option<str> = .None
+    let b = std.bytes.Bytes.new()
+    let no: u64 = 0
+    let over = false
+    try {
+        while !over {
+            let n = try { std.sys.Stdio.read_in_max(mut b, 65_536)? } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { over = true; if b.len() > 0 { b.push_byte('\n') } }
+            let tx = std.bytes.Bytes.new()
+            let sent: u64 = 0
+            let at: u64 = 0
+            while std.bytes.find_byte_opt(b.view_of()[at..b.len()], '\n') is .Some(e) {
+                no += 1
+                let line: Vec<u8> = engine.own(b.view_of()[at..at + e])
+                at = at + e + 1
+                if line.len() > 0 && line[0] == '#' { continue }
+                let w = split_words(line) ?? fail engine.Bad { msg: "a quote stays open in line $no" }
+                if w.len() == 0 { continue }
+                put_request(mut tx, w)
+                sent += 1
+            }
+            b.consume(at)
+            if sent == 0 { continue }
+            l.send(tx)?
+            for _ in 0..sent { let x = l.hear()?; if x[0] == '-' || x[0] == '!' { code = 1 }; print_reply(look, x) }
+        }
+    } catch { engine.Bad { msg } => bad = .Some(msg.clone()) }
+    l.close()
+    if bad is .Some(msg) { fail engine.Bad { msg } }
+    code
+}
+
+// ---- the prompt ----
+
+/// The terminal, handing over every key as it is pressed. It stays that way between commands, so that
+/// nothing typed ahead is lost.
+struct Screen { mode: Option<std.sys.TtyMode>, raw: bool }
+
+fn Screen.grab(mut s: Screen) needs { std.sys.Tty } {
+    let tty = std.os.from_raw(0)
+    let got: Option<std.sys.TtyMode> = (try std.sys.Tty.raw_mode(tty)).ok()
+    s.raw = got.is_some()
+    if got is .Some(m) { s.mode = .Some(m) }
+    let _ = std.os.into_raw(move tty)
+}
+
+/// Gives it back, so that Ctrl-C ends a command that waits.
+fn Screen.let_go(mut s: Screen) needs { std.sys.Tty } {
+    let tty = std.os.from_raw(0)
+    if s.raw { if s.mode is .Some(m) { let _ = try std.sys.Tty.restore(tty, m) } }
+    s.raw = false
+    let _ = std.os.into_raw(move tty)
+}
+
+fn Screen.print(s: Screen, d: [u8]) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.new()
+    for c in d { if c == '\n' && s.raw { o.push_byte('\r') }; o.push_byte(c) }
+    let _ = try std.sys.Stdio.write_out(o)
+}
+
+fn prompt(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+    let l = link(r)?
+    let db = r.db
+    let past: Vec<Vec<u8>> = []
+    let ahead = std.bytes.Bytes.new()
+    let s = Screen { mode: .None, raw: false }
+    s.grab()
+    let o = std.bytes.Bytes.new()
+    look.dye(mut o, "2", "connected to ${r.name()}. `help` lists commands, `help zadd` explains one, tab completes, `exit` leaves.")
+    o.push_byte('\n')
+    s.print(o)
+    let live = true
+    loop {
+        let ps = "${r.name()}${if db > 0 { "[$db]" } else { "" }}${if live { "" } else { " (not connected)" }}> "
+        let .Some(line) = read_line(ps, past, mut ahead, look.color) else { break }
+        let w = split_words(line) ?? { s.print("(error) a quote stays open\n"); continue }
+        if w.len() == 0 { continue }
+        if past.len() == 0 || past[past.len() - 1] != line { past.push(line.clone()) }
+        let word = engine.lower(w[0])
+        if word == "exit" || word == "quit" { break }
+        if word == "clear" { s.print(b"\x1b[H\x1b[2J"); continue }
+        if word == "help" || word == "?" { print_help(look, w, s); continue }
+        let waits = goes_on(w)
+        for i in 0..engine.COMMANDS { let sp = engine.spec(i); if (sp.flags & engine.BLK) != 0 && std.text.from_utf8_lossy(sp.name.text()) == word { waits = true } }
+        if waits { s.let_go() }
+        // Try once more when the server went away since the last command.
+        for go in 0..2 {
+            let bad = ""
+            let from = std.sys.Clock.now()
+            try { l.talk(w, look, s, mut db)? } catch { engine.Bad { msg } => bad = msg.clone() }
+            if bad.len() == 0 {
+                let ms = (std.sys.Clock.now() - from) / 1_000_000
+                if ms >= 500 { s.print("(${ms / 1000}.${(ms % 1000) / 100} s)\n") }
+                break
+            }
+            let again = Remote { host: r.host.clone(), port: r.port, user: r.user.clone(), pass: r.pass.clone(), db, v2: r.v2, raw: r.raw, stdin: false, rest: [] }
+            let got: Option<Link> = try { .Some(link(again)?) } catch { engine.Bad { msg } => { bad = msg.clone(); .None } }
+            match move got {
+                .Some(n) => { let old = std.mem.replace(mut l, move n); old.close(); live = true }
+                .None => { live = false; s.print("(error) $bad\n"); break }
+            }
+            if go == 1 || word == "shutdown" { s.print("(error) $bad\n"); break }
+        }
+        if waits { s.grab() }
+    }
+    s.let_go()
+    l.close()
+    0
+}
+
+/// Sends one command and prints what comes back.
+fn Link.talk(mut l: Link, w: [Vec<u8>], look: Look, s: Screen, mut db: u64) needs { std.sys.Net, std.sys.Stdio } fails { engine.Bad } {
+    let b = std.bytes.Bytes.new()
+    put_request(mut b, w)
+    l.send(b)?
+    loop {
+        let x = l.hear()?
+        let o = std.bytes.Bytes.new()
+        let at: u64 = 0
+        look.show(x, mut at, mut o, 0)
+        o.push_byte('\n')
+        s.print(o)
+        if x[0] == '>' { continue }
+        if engine.lower(w[0]) == "select" && w.len() == 2 && x[0] == '+' { db = engine.parse_uint(w[1]) ?? db }
+        if !goes_on(w) { return }
+    }
+}
+
+/// `help` alone lists the commands by topic; with a name it explains it.
+fn print_help(k: Look, w: [Vec<u8>], s: Screen) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.new()
+    if w.len() == 1 {
+        let topics: Vec<engine.Topic> = []
+        for i in 0..engine.COMMANDS { let t = engine.spec(i).topic; if !topics.contains(t) { topics.push(t) } }
+        for t in topics {
+            k.dye(mut o, "1", engine.topic_name(t))
+            let col: u64 = 100
+            for i in 0..engine.COMMANDS {
+                let sp = engine.spec(i)
+                if sp.topic != t { continue }
+                let n = sp.name.text()
+                if col + n.len() > 92 { o.push_bytes(b"\n  "); col = 0 } else { o.push_bytes(b"  "); col += 2 }
+                o.push_bytes(n)
+                col += n.len()
+            }
+            o.push_byte('\n')
+        }
+    } else {
+        let name = engine.lower(w[1])
+        let hit = false
+        for i in 0..engine.COMMANDS {
+            let n = std.text.from_utf8_lossy(engine.spec(i).name.text())
+            if n != name { continue }
+            hit = true
+            if w.len() == 2 { explain(k, mut o, n, engine.syntax_of(i), engine.about(i)) }
+            for j in 0..engine.SUBS {
+                let s = engine.sub_name(j).replace("|", " ")
+                if !s.starts_with("$n ") || (w.len() > 2 && s != "$n ${engine.lower(w[2])}") { continue }
+                explain(k, mut o, s, engine.sub_syntax(j), engine.sub_about(j))
+            }
+        }
+        if !hit { o.push_bytes("there is no command called '$name'\n") }
+    }
+    s.print(o)
+}
+
+fn explain(k: Look, mut o: std.bytes.Bytes, name: str, syntax: str, about: str) {
+    k.dye(mut o, "1", upper(name))
+    if syntax.len() > 0 { o.push_byte(' '); o.push_bytes(syntax) }
+    o.push_bytes(b"\n  ")
+    k.dye(mut o, "2", about)
+    o.push_byte('\n')
+}
+
+// ---- typing ----
+
+/// One line from the terminal, with the arrow keys, history and completion. Nothing at the end.
+/// What was pasted beyond the line waits in `ahead`.
+fn read_line(ps: str, past: Vec<Vec<u8>>, mut ahead: std.bytes.Bytes, color: bool) -> Option<Vec<u8>> needs { std.sys.Host } {
+    let tty = std.os.from_raw(0)
+    let e = Typing { d: [], at: 0, when: past.len(), kept: [] }
+    let out: Option<Vec<u8>> = .None
+    let cols: u64 = try { std.sys.Tty.winsize(tty)?.cols.to_u64() } catch { std.sys.IoError { .. } => 80 }
+    if cols < 20 { cols = 80 }
+    loop {
+        // Take what is there already first; ask for more when it ends within a key.
+        let used: u64 = 0
+        let step = Step.More
+        while used < ahead.len() {
+            step = e.key(ahead, mut used, past)
+            if step != .On { break }
+        }
+        ahead.consume(used)
+        if step == .Done { e.at = e.d.len(); e.draw(ps, cols, color, false); out = .Some(e.d.clone()); break }
+        if step == .Bye { e.d.clear(); break }
+        if step == .List { e.offer(ps, color) }
+        if step == .Clear { let _ = try std.sys.Stdio.write_out(b"\x1b[H\x1b[2J") }
+        if (step == .List || step == .Clear) && ahead.len() > 0 { continue }
+        e.draw(ps, cols, color, true)
+        let n = try { std.sys.Stdio.read_in_max(mut ahead, 4096)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    let _ = std.os.into_raw(move tty)
+    let _ = try std.sys.Stdio.write_out(b"\r\n")
+    out
+}
+
+@derive(Copy, Eq) enum Step { On, More, Done, Bye, List, Clear }
+
+/// The line being typed. `when` is the place in the history, `kept` what was typed before looking there.
+struct Typing { d: Vec<u8>, at: u64, when: u64, kept: Vec<u8> }
+
+fn Typing.left(mut e: Typing) { if e.at > 0 { e.at -= 1; while e.at > 0 && (e.d[e.at] & 0xc0) == 0x80 { e.at -= 1 } } }
+fn Typing.right(mut e: Typing) { if e.at < e.d.len() { e.at += 1; while e.at < e.d.len() && (e.d[e.at] & 0xc0) == 0x80 { e.at += 1 } } }
+
+fn Typing.cut(mut e: Typing, from: u64, to: u64) {
+    let v: Vec<u8> = engine.own(e.d[0..from])
+    for i in to..e.d.len() { v.push(e.d[i]) }
+    e.d = move v
+    e.at = from
+}
+
+fn Typing.recall(mut e: Typing, past: Vec<Vec<u8>>, to: u64) {
+    if to > past.len() { return }
+    if e.when == past.len() { e.kept = e.d.clone() }
+    e.when = to
+    e.d = if to == past.len() { e.kept.clone() } else { past[to].clone() }
+    e.at = e.d.len()
+}
+
+/// Handles one key at `at` in `b`. `.More` when only a part of it is there.
+fn Typing.key(mut e: Typing, b: [u8], mut at: u64, past: Vec<Vec<u8>>) -> Step {
+    let c = b[at]
+    if c == 27 {
+        if at + 1 >= b.len() { at += 1; return .On }
+        if b[at + 1] != '[' && b[at + 1] != 'O' { at += 2; return .On }
+        let j = at + 2
+        while j < b.len() && (b[j] == ';' || (b[j] >= '0' && b[j] <= '9')) { j += 1 }
+        if j >= b.len() { return .More }
+        let n = engine.parse_uint(b[at + 2..j]) ?? 0
+        at = j + 1
+        match b[j] {
+            'A' => { let w = e.when; if w > 0 { e.recall(past, w - 1) } }
+            'B' => { let w = e.when; e.recall(past, w + 1) }
+            'C' => e.right()
+            'D' => e.left()
+            'H' => e.at = 0
+            'F' => e.at = e.d.len()
+            '~' => match n { 1 | 7 => e.at = 0, 4 | 8 => e.at = e.d.len(), 3 => if e.at < e.d.len() { let from = e.at; e.right(); let to = e.at; e.cut(from, to) }, _ => {} }
+            _ => {}
+        }
+        return .On
+    }
+    at += 1
+    match c {
+        '\r' | '\n' => return .Done
+        3 => return .Bye
+        4 => { if e.d.len() == 0 { return .Bye }; if e.at < e.d.len() { let from = e.at; e.right(); let to = e.at; e.cut(from, to) } }
+        1 => e.at = 0
+        5 => e.at = e.d.len()
+        2 => e.left()
+        6 => e.right()
+        16 => { let w = e.when; if w > 0 { e.recall(past, w - 1) } }
+        14 => { let w = e.when; e.recall(past, w + 1) }
+        11 => { let from = e.at; let to = e.d.len(); e.cut(from, to) }
+        21 => { let to = e.at; e.cut(0, to) }
+        23 => { let to = e.at; let from = to; while from > 0 && e.d[from - 1] == ' ' { from -= 1 }; while from > 0 && e.d[from - 1] != ' ' { from -= 1 }; e.cut(from, to) }
+        12 => return .Clear
+        8 | 127 => { let to = e.at; e.left(); let from = e.at; e.cut(from, to) }
+        '\t' => return e.complete()
+        _ => if c >= 32 { e.d.insert(e.at, c) ?? (); e.at += 1 }
+    }
+    .On
+}
+
+/// Commands that start like what was typed, in lower case; after a command with subcommands, those.
+fn Typing.fitting(e: Typing) -> Vec<str> {
+    let v: Vec<str> = []
+    let t = engine.lower(e.d[0..e.at])
+    for i in 0..engine.COMMANDS { let n = std.text.from_utf8_lossy(engine.spec(i).name.text()); if n.starts_with(t) && t.len() > 0 { v.push(move n) } }
+    if t.contains(" ") { for i in 0..engine.SUBS { let n = engine.sub_name(i).replace("|", " "); if n.starts_with(t) { v.push(move n) } } }
+    v
+}
+
+fn Typing.complete(mut e: Typing) -> Step {
+    let v = e.fitting()
+    if v.len() == 0 { return .On }
+    // As far as all of them agree, in the case the user types in.
+    let same: Vec<u8> = engine.own(v[0])
+    for x in v { let k: u64 = 0; let d: [u8] = x; while k < same.len() && k < d.len() && d[k] == same[k] { k += 1 }; same.truncate(k) }
+    let big = e.at > 0 && e.d[e.at - 1] >= 'A' && e.d[e.at - 1] <= 'Z'
+    let grown = same.len() > e.at
+    for i in e.at..same.len() { let c = same[i]; e.d.insert(e.at, if big && c >= 'a' && c <= 'z' { c - 32 } else { c }) ?? (); e.at += 1 }
+    if v.len() == 1 { if e.at == e.d.len() { e.d.push(' '); e.at += 1 }; return .On }
+    if grown { .On } else { .List }
+}
+
+/// Shows what tab could mean, below the line.
+fn Typing.offer(e: Typing, ps: str, color: bool) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.new()
+    o.push_bytes("\r$ps")
+    o.push_bytes(e.d)
+    o.push_bytes(b"\r\n")
+    if color { o.push_bytes(b"\x1b[2m") }
+    let col: u64 = 0
+    for x in e.fitting() { if col + x.len() > 76 { o.push_bytes(b"\r\n"); col = 0 }; o.push_bytes(x); o.push_bytes(b"  "); col = col + x.len() + 2 }
+    if color { o.push_bytes(b"\x1b[0m") }
+    o.push_bytes(b"\r\n")
+    let _ = try std.sys.Stdio.write_out(o)
+}
+
+/// What the command in the line still expects, to be shown behind it.
+fn Typing.hint(e: Typing) -> str {
+    let t = engine.lower(e.d)
+    if !t.contains(" ") { return "" }
+    let row: Option<str> = .None
+    let from: u64 = 1
+    for i in 0..engine.COMMANDS { let n = std.text.from_utf8_lossy(engine.spec(i).name.text()); if t.starts_with("$n ") { row = .Some(engine.syntax_of(i)); break } }
+    for i in 0..engine.SUBS { let n = engine.sub_name(i).replace("|", " "); if t.starts_with("$n ") { row = .Some(engine.sub_syntax(i)); from = 2; break } }
+    let .Some(s) = row else { return "" }
+    let w = split_words(e.d) ?? return ""
+    let typed = if w.len() > from { w.len() - from } else { 0 }
+    let v = words(s)
+    // One word typed is one word less to say, up to where options begin.
+    let skip: u64 = 0
+    while skip < typed && skip < v.len() && !v[skip].starts_with("[") && !v[skip].starts_with("<") { skip += 1 }
+    let left: Vec<str> = []
+    for i in skip..v.len() { left.push(v[i].clone()) }
+    let sep = if e.d.len() > 0 && e.d[e.d.len() - 1] == ' ' { "" } else { " " }
+    if left.len() == 0 { "" } else { "$sep${std.text.join(left, " ")}" }
+}
+
+/// Draws the prompt and as much of the line as fits around the cursor.
+fn Typing.draw(e: Typing, ps: str, cols: u64, color: bool, hints: bool) needs { std.sys.Stdio } {
+    let room = if cols > ps.len() + 8 { cols - ps.len() - 1 } else { 8 }
+    let from: u64 = 0
+    while width(e.d[from..e.at]) > room { from += 1; while from < e.at && (e.d[from] & 0xc0) == 0x80 { from += 1 } }
+    let to = e.at
+    while to < e.d.len() && width(e.d[from..to + 1]) <= room { to += 1 }
+    while to < e.d.len() && (e.d[to] & 0xc0) == 0x80 { to += 1 }
+    let o = std.bytes.Bytes.new()
+    o.push_byte('\r')
+    if color { o.push_bytes(b"\x1b[1m") }
+    o.push_bytes(ps)
+    if color { o.push_bytes(b"\x1b[0m") }
+    o.push_bytes(e.d[from..to])
+    let behind = width(e.d[e.at..to])
+    if hints && color && to == e.d.len() {
+        let h = e.hint()
+        let fits = room - std.num.min(room, width(e.d[from..to]))
+        let d: [u8] = h
+        let n = std.num.min(fits, d.len())
+        if n > 0 { o.push_bytes(b"\x1b[2m"); o.push_bytes(d[0..n]); o.push_bytes(b"\x1b[0m"); behind += n }
+    }
+    o.push_bytes(b"\x1b[K")
+    if behind > 0 { o.push_bytes("\x1b[${behind}D") }
+    let _ = try std.sys.Stdio.write_out(o)
+}
+
+/// Characters in a piece of UTF-8.
+fn width(d: [u8]) -> u64 { let n: u64 = 0; for c in d { if (c & 0xc0) != 0x80 { n += 1 } }; n }

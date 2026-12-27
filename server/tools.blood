@@ -1,0 +1,147 @@
+/// The tools that work on a data directory: `check`, `rewind` and `export`.
+namespace server
+
+const TOOL_HELP: str = "  bloodkv check [DIR]                             read all files and verify every checksum
+  bloodkv rewind --to TIME [DIR]                  put everything back to what it was at a time
+  bloodkv export [--at TIME] FILE.rdb [DIR]       write a file Redis and Valkey can load
+
+DIR is ./bloodkv-data by default. A TIME is -5m, -2h, -1d, 2026-01-31T12:00:00Z or Unix seconds."
+
+/// `--name value` out of the arguments; what is left stays in `rest`.
+fn pick_option(a: Vec<str>, name: str, mut rest: Vec<str>) -> str fails { engine.Bad } {
+    let out = ""
+    let i: u64 = 0
+    rest.clear()
+    while i < a.len() {
+        if a[i] == name { if i + 1 == a.len() { fail engine.Bad { msg: "$name needs a value" } }; out = a[i + 1].clone(); i += 2; continue }
+        if a[i].starts_with("--") { fail engine.Bad { msg: "there is no option ${a[i]} here" } }
+        rest.push(a[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn moment_of(t: str) -> i64 needs { std.sys.Clock } fails { engine.Bad } {
+    let now = Watch.start().us()
+    let d: [u8] = t
+    try { store.moment(d, now)? } catch { engine.Bad { msg } => fail engine.Bad { msg: msg.replace("ERR ", "") } }
+}
+
+fn clock_text(us: i64) -> str {
+    if us <= 0 { return "never" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: (us / 1_000_000) * 1_000_000_000 })
+}
+
+/// An empty database to load things into.
+fn blank_db() -> engine.Db needs { std.sys.Random } fails { engine.Bad } {
+    let sk = try { std.crypto.SipKey.random()? } catch { _ => fail engine.Bad { msg: "no random numbers to be had" } }
+    engine.Db.new(16, 255, sk, sk.hash13(b"seed"))
+}
+
+fn count_keys(db: engine.Db) -> u64 {
+    let n: u64 = 0
+    for i in 0..db.shards() { db.on(i) { mut s => for d in s.ks { n += d.len() } } }
+    n
+}
+
+fn need_dir(dir: str) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let v = try { store.files_in(dir)? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "cannot read $dir: $kind" } }
+    if v.len() == 0 { fail engine.Bad { msg: "there is no data in $dir" } }
+}
+
+/// Reads every file and says what is in it. Changes nothing, and works next to a running server.
+pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
+    let rest: Vec<str> = []
+    let _ = pick_option(a, "--dir", mut rest)?
+    let dir = if rest.len() > 0 { rest[0].clone() } else { "bloodkv-data" }
+    need_dir(dir)?
+    let all = store.files_in(dir)?
+    let whole = true
+    for f in all {
+        let r = store.Reader.open(dir, f)?
+        let frames: u64 = 0
+        let first: i64 = 0
+        let last: i64 = 0
+        let x = store.Next.End
+        loop {
+            x = try { r.next()? } catch { std.sys.IoError { .. } => .Broken }
+            if x != .Frame { break }
+            let us = store.time_of(r)
+            if first == 0 { first = us }
+            last = us
+            frames += 1
+        }
+        let at = store.place_of(r)
+        r.close()
+        let when = if f.snap || first == last { clock_text(last) } else { "${clock_text(first)} to ${clock_text(last)}" }
+        say("${f.name()}  ${size_text(f.len)}, $frames frames, $when${if x == .Broken { "  <- unreadable from byte $at" } else { "" }}")
+        if x == .Broken { whole = false }
+    }
+    let db = blank_db()?
+    let why = ""
+    let n: u64 = 0
+    let last: i64 = 0
+    let lost: u64 = 0
+    let hole = false
+    try { let f = store.recover(dir, db, .None, false)?; last = f.us; lost = f.lost; hole = f.hole; n = count_keys(db) } catch {
+        store.Damaged { msg } => why = msg.clone()
+        std.sys.IoError { kind, path } => why = "$path: $kind"
+    }
+    db.close()
+    if why.len() > 0 { say("\nnot good: $why"); return 1 }
+    if whole { say("\nall good: $n keys, last change ${clock_text(last)}"); return 0 }
+    if hole { say("\nnot good: after the damage come more changes that look whole. $n keys can be read, last change ${clock_text(last)}; the next start drops the last $lost bytes and keeps a copy of them."); return 1 }
+    say("\n$n keys can be read, last change ${clock_text(last)}. ${if lost > 0 { "The last $lost bytes were cut short, as happens when the power fails; the next start drops them." } else { "Damaged parts are not needed to start." }}")
+    0
+}
+
+/// Puts the whole data set back to a moment. What came after stays in the history.
+pub fn run_rewind(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
+    let rest: Vec<str> = []
+    let to = pick_option(a, "--to", mut rest)?
+    if to.len() == 0 { fail engine.Bad { msg: "say when: bloodkv rewind --to -10m [DIR]" } }
+    let dir = if rest.len() > 0 { rest[0].clone() } else { "bloodkv-data" }
+    let t = moment_of(to)?
+    need_dir(dir)?
+    let db = blank_db()?
+    let why = ""
+    let n: u64 = 0
+    let last: i64 = 0
+    try { let f = store.rewind(dir, db, t, Watch.start().us())?; last = f.us; n = count_keys(db) } catch {
+        store.Damaged { msg } => why = msg.clone()
+        store.NoPast { msg } => why = msg.clone()
+        std.sys.IoError { kind, path } => why = "$path: $kind"
+    }
+    db.close()
+    if why.len() > 0 { fail engine.Bad { msg: move why } }
+    say("back at ${clock_text(t)}: $n keys, the last change was ${clock_text(last)}")
+    say("nothing is gone: rewind to just before now to undo this")
+    0
+}
+
+/// Writes the data, as it is or as it was, in the format of Redis 7 and Valkey.
+pub fn run_export(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
+    let rest: Vec<str> = []
+    let when = pick_option(a, "--at", mut rest)?
+    if rest.len() == 0 { fail engine.Bad { msg: "say where to: bloodkv export dump.rdb [DIR]" } }
+    let dir = if rest.len() > 1 { rest[1].clone() } else { "bloodkv-data" }
+    let until: Option<i64> = if when.len() > 0 { .Some(moment_of(when)?) } else { .None }
+    need_dir(dir)?
+    if until is .Some(t) { if store.earliest(dir)? > t { fail engine.Bad { msg: "history does not go back that far" } } }
+    let db = blank_db()?
+    let why = ""
+    let b = std.bytes.Bytes.new()
+    let left: u64 = 0
+    let n: u64 = 0
+    try { let _ = store.recover(dir, db, until, false)?; n = db.export_rdb(Watch.start().us() / 1000, mut b, mut left) } catch {
+        store.Damaged { msg } => why = msg.clone()
+        std.sys.IoError { kind, path } => why = "$path: $kind"
+    }
+    db.close()
+    if why.len() > 0 { fail engine.Bad { msg: move why } }
+    let size = size_text(b.len())
+    std.sys.Fs.write(rest[0], std.bytes.Bytes.into_vec(move b))?
+    say("wrote $n keys to ${rest[0]}, $size")
+    if left > 0 { say("left out $left keys of kinds Redis does not have: JSON, vectors, queues, locks, fields with a time to live") }
+    0
+}

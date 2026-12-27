@@ -1,0 +1,96 @@
+/// The timekeeper: a thread that does what no client asked for but all rely on.
+namespace server
+
+pub fn keep(srv: Server, id: u64) needs { std.sys.Clock, std.sys.Fs } {
+    let cx = Cx.new(srv, id)
+    let beat: u64 = 0
+    let last: u64 = 0
+    let paused = false
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 2 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+        beat += 1
+        cx.tick()
+        cx.refresh(srv)
+        let free = enter(srv, id)
+        if free { tick_line(srv, mut cx) }
+        let until = std.sync.Atomic.load(srv.paused, .Relaxed)
+        if until != 0 {
+            paused = true
+            if until <= cx.c.now { std.sync.Atomic.store(srv.paused, 0, .Relaxed); nudge_all(srv); paused = false }
+            else { let n = std.sync.Atomic.load(srv.pause_all, .Relaxed); if n != 0 && n <= cx.c.now { std.sync.Atomic.store(srv.pause_all, 0, .Relaxed); nudge_all(srv) } }
+        } else if paused { nudge_all(srv); paused = false }
+        if !free { continue }
+        if beat % 10 == 0 && std.sync.Atomic.load(srv.sweeping, .Relaxed) != 0 && until == 0 { sweep(srv, mut cx) }
+        if beat % 4 == 0 { let n = srv.db.take_out(); if n > 0 { bump(srv.meters.view_linear()[id], M_FREED, n) } }
+        if beat % 20 == 0 {
+            let none = engine.World.none(srv.db)
+            trim_copies(srv, mut cx, mut none)
+            let used = count_used(srv).to_i64()
+            std.sync.Atomic.store(srv.used, used, .Relaxed)
+            if used > std.sync.Atomic.load(srv.peak, .Relaxed) { std.sync.Atomic.store(srv.peak, used, .Relaxed) }
+            if until == 0 && over(srv, cx) { let _ = make_room(srv, mut cx); if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) } }
+            if beat % 200 == 0 {
+                let n = meter(srv, M_CMDS)
+                std.sync.Atomic.store(srv.ops, if n >= last { n - last } else { 0 }, .Relaxed)
+                last = n
+                std.sync.Atomic.store(srv.rss, resident(), .Relaxed)
+                count_cpu(srv)
+                if cx.conf.http || cx.conf.timeout > 0 || cx.conf.owed_normal.soft > 0 || cx.conf.owed_pubsub.soft > 0 { nudge_all(srv) }
+            }
+        }
+        step_out(srv, id)
+    }
+}
+
+/// Removes keys whose time has come. Goes on for longer when many turn out to be dead.
+fn sweep(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let budget: u64 = 2_000_000
+    loop {
+        let gone: u64 = 0
+        let seen: u64 = 0
+        for i in 0..srv.db.shards() {
+            srv.db.on(i) { mut s =>
+                let any = s.hashes.items.len() > 0
+                for n in s.exps { if n > 0 { any = true } }
+                if any {
+                    if cx.c.now > s.now { s.now = cx.c.now }
+                    gone += s.sweep(mut cx.c, 128)
+                    seen += 128
+                    if s.hooks { s.hand_over(mut cx.c) }
+                }
+            }
+        }
+        cx.c.dirty = 0
+        cx.c.ready.clear()
+        if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+        if gone * 10 > seen { budget = 12_000_000 }
+        let took = std.sys.Clock.now() - from
+        if seen == 0 || gone * 50 < seen || took > budget {
+            if cx.conf.latency_ms > 0 && took.to_i64() / 1_000_000 >= cx.conf.latency_ms { note_lag(srv, "expire-cycle", cx.c.us, (took / 1000).to_i64()) }
+            return
+        }
+    }
+}
+
+/// Processor time used so far.
+fn count_cpu(srv: Server) needs { std.sys.Fs } {
+    if !std.os.linux() { return }
+    let t = try { std.sys.Fs.read("/proc/self/stat")? } catch { std.sys.IoError { .. } => return }
+    // The name, in parentheses, may hold anything: count from its end.
+    let at = t.len()
+    while at > 0 && t[at - 1] != ')' { at -= 1 }
+    let v = words(std.text.from_utf8_lossy(t[at..t.len()]))
+    if v.len() < 13 { return }
+    std.sync.Atomic.store(srv.cpu_user, engine.parse_uint(v[11]) ?? 0, .Relaxed)
+    std.sync.Atomic.store(srv.cpu_sys, engine.parse_uint(v[12]) ?? 0, .Relaxed)
+}
+
+/// Memory the process holds, in bytes.
+fn resident() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0 }
+    let t = try { std.sys.Fs.read("/proc/self/statm")? } catch { std.sys.IoError { .. } => return 0 }
+    let v = words(std.text.from_utf8_lossy(t))
+    if v.len() < 2 { return 0 }
+    (engine.parse_uint(v[1]) ?? 0) * 4096
+}

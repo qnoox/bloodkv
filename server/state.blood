@@ -1,0 +1,292 @@
+/// What all threads share, and how they talk to each other.
+///
+/// Every connection belongs to one reactor thread and only that thread touches it. Anyone else who
+/// has something for it (a published message, the element it waited for) puts a letter in that
+/// reactor's box and rings its bell if it sleeps.
+namespace server
+
+pub const VERSION: str = "0.1.0"
+/// What `INFO` reports as `redis_version`: the command set clients may expect.
+pub const COMPAT: str = "7.4.0"
+
+pub struct Server {
+    db: engine.Db
+    run_id: str
+    conf_path: str // empty without a config file
+    started: i64 // wall clock, µs
+    params: std.sync.Mutex<Vec<Param>>
+    ver: std.sync.Atomic<u64> // moves when settings or accounts change
+    users: std.sync.Mutex<Vec<User>>
+    hub: std.sync.Mutex<Hub>
+    line: std.sync.Mutex<Line>
+    book: std.sync.Mutex<Book>     // scripts and functions
+    texts_full: std.sync.Atomic<u64> // whether scripts have to go for new ones
+    texts_ver: std.sync.Atomic<u64> // moves when scripts are forgotten
+    libs_ver: std.sync.Atomic<u64>  // moves when functions change
+    run: std.sync.Mutex<Running>
+    running: std.sync.Atomic<i64>  // since when a script runs, or 0
+    put_off: std.sync.Atomic<u64>  // something waits for its end
+    busy: std.sync.Atomic<u64>     // and it takes too long
+    kill: std.sync.Atomic<u64>
+    disk: Disk
+    vault: std.sync.Mutex<Vec<store.Store>> // on its way from start-up to the thread that writes
+    boxes: Vec<std.sync.CachePadded<std.sync.Mutex<Post>>>
+    rosters: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Info>>>>
+    meters: Vec<Vec<std.sync.Atomic<u64>>>
+    slow: std.sync.Mutex<SlowLog>
+    tally: std.sync.Mutex<Tally>
+    denied: std.sync.Mutex<Vec<Refusal>>
+    salt: std.sync.Atomic<u64>
+    sweeping: std.sync.Atomic<u64> // 0 when DEBUG turned the expiry sweep off
+    rss: std.sync.Atomic<u64>
+    cpu_user: std.sync.Atomic<u64> // hundredths of a second
+    cpu_sys: std.sync.Atomic<u64>
+    io_uring: bool
+    ringed: std.sync.Atomic<u64>
+    pid: std.sync.Atomic<u64>
+    durable: std.sync.Atomic<u64>  // log frames up to here are safe on disk
+    raw: Vec<i32>                  // listening sockets
+    outside: bool                  // reachable from other machines
+    ids: std.sync.Atomic<u64>
+    clients: std.sync.Atomic<i64>
+    waiting: std.sync.Atomic<u64>  // clients in `line`
+    monitors: std.sync.Atomic<u64>
+    used: std.sync.Atomic<i64>     // bytes held by all shards
+    peak: std.sync.Atomic<i64>
+    owed: std.sync.Atomic<i64>     // bytes in the buffers of clients
+    crowding: std.sync.Atomic<i64> // when clients were last thrown out for that
+    paused: std.sync.Atomic<i64>   // CLIENT PAUSE until this ms
+    pause_all: std.sync.Atomic<i64> // reads as well, until this ms
+    stop: std.sync.Atomic<u64>     // 1 when shutting down
+    ops: std.sync.Atomic<u64>      // per second, for INFO
+}
+
+// ---- meters: counters one thread writes and anyone reads ----
+
+pub const M_CMDS: u64 = 0
+pub const M_CONNS: u64 = 1
+pub const M_IN: u64 = 2
+pub const M_OUT: u64 = 3
+pub const M_REFUSED: u64 = 4
+pub const M_ERRORS: u64 = 5
+pub const M_EVICTED: u64 = 6
+pub const M_CHANGES: u64 = 8
+pub const M_QFULL: u64 = 9  // clients dropped because they sent, or were owed, too much
+pub const M_OFULL: u64 = 10
+pub const M_FREED: u64 = 7   // values freed in the background
+pub const M_CROWDED: u64 = 15
+pub const M_SCRIPTS: u64 = 16
+pub const M_DENIED: u64 = 11 // by reason: login, command, key, channel
+pub const M_AMID: u64 = 17   // not a count: 1 while this thread may lock the data, see `enter`
+pub const M_EACH: u64 = 18 // from here, four per command: calls, µs, rejected, failed
+
+@inline
+pub fn bump(m: Vec<std.sync.Atomic<u64>>, i: u64, by: u64) {
+    let v = m.view_linear()
+    std.sync.Atomic.store(v[i], std.sync.Atomic.load(v[i], .Relaxed).wrapping_add(by), .Relaxed)
+}
+
+pub fn meter(srv: Server, i: u64) -> u64 {
+    let n: u64 = 0
+    let ms = srv.meters.view_linear()
+    for t in 0..ms.len() { let v = ms[t].view_linear(); n = n.wrapping_add(std.sync.Atomic.load(v[i], .Relaxed)) }
+    n
+}
+
+// ---- who may touch the data ----
+//
+// A script holds all data for as long as it runs. Whoever waited for a lock meanwhile could not even
+// pass on SCRIPT KILL. So a thread first says that it is about to touch the data, and only then looks
+// whether a script runs. A script does it the other way around: it says that it runs, then waits until
+// nobody is amid something. One of the two always sees the other.
+
+/// Says that this thread is about to touch the data. False when a script has it; then it must not.
+@inline
+pub fn enter(srv: Server, id: u64) -> bool {
+    let me = srv.meters.view_linear()[id].view_linear()
+    std.sync.Atomic.store(me[M_AMID], 1, .SeqCst)
+    if std.sync.Atomic.load(srv.running, .SeqCst) == 0 { return true }
+    std.sync.Atomic.store(me[M_AMID], 0, .Release)
+    false
+}
+
+@inline
+pub fn step_out(srv: Server, id: u64) { set_amid(srv, id, 0) }
+
+@inline
+pub fn set_amid(srv: Server, id: u64, on: u64) {
+    let me = srv.meters.view_linear()[id].view_linear()
+    std.sync.Atomic.store(me[M_AMID], on, .SeqCst)
+}
+
+/// Takes the data for a script on thread `id`. False when another one runs.
+pub fn claim(srv: Server, id: u64, began: i64) -> bool needs { std.sys.Clock } {
+    if !std.sync.Atomic.compare_exchange(srv.running, 0, std.num.max(began, 1), .SeqCst, .Relaxed).1 { return false }
+    std.sync.Atomic.store(srv.kill, 0, .Release)
+    let ms = srv.meters.view_linear()
+    for t in 0..ms.len() {
+        if t == id { continue }
+        let v = ms[t].view_linear()
+        let tries: u64 = 0
+        while std.sync.Atomic.load(v[M_AMID], .SeqCst) != 0 {
+            tries += 1
+            if tries > 200 { std.sys.Clock.sleep(std.time.Duration { ns: 5_000 }) }
+        }
+    }
+    true
+}
+
+/// Hands the data back. The thread itself may go on touching it.
+pub fn release(srv: Server, id: u64) {
+    std.sync.Atomic.store(srv.busy, 0, .Release)
+    set_amid(srv, id, 1)
+    std.sync.Atomic.store(srv.running, 0, .SeqCst)
+    if std.sync.Atomic.load(srv.put_off, .SeqCst) != 0 { std.sync.Atomic.store(srv.put_off, 0, .Release); nudge_all(srv) }
+}
+
+pub fn reset_meters(srv: Server) {
+    let ms = srv.meters.view_linear()
+    for t in 0..ms.len() { let v = ms[t].view_linear(); for i in 0..v.len() { if i != M_CHANGES && i != M_AMID { std.sync.Atomic.store(v[i], 0, .Relaxed) } } }
+    std.sync.Mutex.with(srv.tally) { mut t => t.errors.clear() }
+}
+
+// ---- letters ----
+
+@derive(Copy, Eq) pub enum Letter { Adopt, Bytes, Done, Kill, Nudge, Safe }
+
+/// `to` is a handle: slot, reactor and generation of a connection.
+pub struct Mail { kind: Letter, to: u64, data: Vec<u8> }
+
+pub struct Post { mail: Vec<Mail>, asleep: bool, bell: Vec<Bell> }
+
+/// Wakes a reactor out of its wait, whichever way it waits.
+pub struct Bell { ring: Vec<std.sys.UringWake>, poll: Vec<std.sys.Waker> }
+
+fn Bell.sound(b: view Bell) {
+    let r = b.ring.view_linear()
+    if r.len() > 0 { r[0].signal() }
+    let p = b.poll.view_linear()
+    if p.len() > 0 { p[0].wake() }
+}
+
+@inline
+pub fn handle_of(reactor: u64, slot: u64, gen: u32) -> u64 { slot | (reactor << 24) | (gen.to_u64() << 32) }
+
+pub fn post(srv: Server, kind: Letter, to: u64, move data: Vec<u8>) {
+    send_to(srv, (to >> 24) & 255, Mail { kind, to, data: move data })
+}
+
+pub fn send_to(srv: Server, reactor: u64, move m: Mail) {
+    let bs = srv.boxes.view_linear()
+    if reactor >= bs.len() { return }
+    std.sync.Mutex.with(bs[reactor].value) { mut b =>
+        b.mail.push(move m)
+        if b.asleep {
+            b.asleep = false
+            let bells = b.bell.view_linear()
+            if bells.len() > 0 { bells[0].sound() }
+        }
+    }
+}
+
+pub fn nudge_all(srv: Server) {
+    for i in 0..srv.boxes.len() { send_to(srv, i, Mail { kind: .Nudge, to: 0, data: [] }) }
+}
+
+// ---- who is connected ----
+
+/// What `CLIENT LIST` shows. Each reactor keeps its own list up to date.
+pub struct Info {
+    id: u64
+    to: u64
+    fd: i32
+    addr: str
+    laddr: str
+    name: str
+    lib: str
+    libver: str
+    user: str
+    born: i64
+    last: i64
+    db: u64
+    subs: u64
+    psubs: u64
+    ssubs: u64
+    multi: i64
+    watch: u64
+    qbuf: u64
+    oll: u64
+    cmd: u64 // row of the last command + 1
+    got: u64    // bytes in, bytes out, commands
+    put: u64
+    ran: u64
+    redir: i64
+    v3: bool
+    blocked: bool
+    held: bool   // waits for CLIENT PAUSE to end
+    monitor: bool
+    track: bool
+    no_evict: bool
+    no_touch: bool
+    http: bool
+}
+
+pub fn Info.new() -> Info {
+    Info { id: 0, to: 0, fd: -1, addr: "", laddr: "", name: "", lib: "", libver: "", user: "default", born: 0, last: 0, db: 0, subs: 0, psubs: 0, ssubs: 0,
+        multi: -1, watch: 0, qbuf: 0, oll: 0, cmd: 0, got: 0, put: 0, ran: 0, redir: -1, v3: false, blocked: false, held: false, monitor: false, track: false, no_evict: false, no_touch: false, http: false }
+}
+
+/// Copies of everybody's line.
+pub fn roll(srv: Server) -> Vec<Info> {
+    let out: Vec<Info> = []
+    let rs = srv.rosters.view_linear()
+    for i in 0..rs.len() { std.sync.Mutex.with(rs[i].value) { mut v => for x in v { if x.id != 0 { out.push(x.clone()) } } } }
+    out.sort_by { a, b => if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal } }
+    out
+}
+
+/// Closes someone else's connection. It is off the list at once, though its thread may need a moment.
+pub fn kill(srv: Server, to: u64) {
+    let rs = srv.rosters.view_linear()
+    let r = (to >> 24) & 255
+    if r < rs.len() { std.sync.Mutex.with(rs[r].value) { mut v => for i in 0..v.len() { if v[i].id != 0 && v[i].to == to { v[i] = Info.new() } } } }
+    post(srv, .Kill, to, [])
+}
+
+/// Closes the connections that take the most memory, until all of them together take at most `max`.
+@cold
+pub fn crowd_out(srv: Server, now: i64, all: i64, max: i64) {
+    let last = std.sync.Atomic.load(srv.crowding, .Relaxed)
+    if now - last < 20 || !std.sync.Atomic.compare_exchange(srv.crowding, last, now, .AcqRel, .Relaxed).1 { return }
+    let v = roll(srv)
+    v.sort_by { a, b => if a.oll + a.qbuf > b.oll + b.qbuf { .Less } else if a.oll + a.qbuf < b.oll + b.qbuf { .Greater } else { .Equal } }
+    let left = all
+    for x in v {
+        let n = (x.oll + x.qbuf).to_i64()
+        if left <= max || n == 0 { break }
+        if x.no_evict { continue }
+        kill(srv, x.to)
+        left -= n
+        bump(srv.meters.view_linear()[0], M_CROWDED, 1)
+    }
+}
+
+// ---- slow log ----
+
+pub struct Slow { id: u64, at: i64, us: i64, args: Vec<Vec<u8>>, addr: str, name: str }
+pub struct SlowLog { list: Vec<Slow>, next: u64 }
+
+/// An entry of `ACL LOG`.
+pub struct Refusal { id: u64, count: u64, why: str, what: str, user: str, place: str, info: str, at: i64, last: i64 }
+
+// ---- time ----
+
+/// Wall clock in µs that never runs backwards within a process.
+@derive(Copy) pub struct Watch { base: i64 }
+
+pub fn Watch.start() -> Watch needs { std.sys.Clock } {
+    Watch { base: std.sys.Clock.wall().ns / 1000 - (std.sys.Clock.now() / 1000).to_i64() }
+}
+
+@inline
+pub fn Watch.us(w: Watch) -> i64 needs { std.sys.Clock } { w.base + (std.sys.Clock.now() / 1000).to_i64() }

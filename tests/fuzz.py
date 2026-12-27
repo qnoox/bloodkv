@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Sends the same random commands to BloodKV and to a real Redis and compares every reply.
+
+    fuzz.py OURS THEIRS [--seed N] [--seconds N] [--workers N] [--only family]
+
+Prints every kind of difference once, with the commands that led there.
+"""
+import argparse
+import multiprocessing
+import random
+import sys
+import time
+
+from resp import Conn, Err
+
+R = random.Random()
+
+INTS = [0, 1, 2, 3, 5, 10, -1, -2, 100, 255, 4096, 9223372036854775807, -9223372036854775808]
+WORDS = [b"", b"a", b"b", b"c", b"foo", b"bar", b"hello world", b"10", b"-5", b"3.5", b"\x00\xff\x01", b"x" * 70, b"y" * 200, b"0", b"007", b"1e3", b"nan"]
+FIELDS = [b"f%d" % i for i in range(12)] + [b"a", b"b", b"1", b"2", b"z" * 80]
+
+
+def pick(*xs):
+    return R.choice(xs)
+
+
+def small():
+    return R.choice([0, 1, 2, 3, 4, 5, -1, -2, -3, 10, 100, -100])
+
+
+def num():
+    return R.choice(INTS) if R.random() < 0.15 else R.randint(-20, 20)
+
+
+def flt():
+    return pick(0, 1, 2, 3, -1, 1.5, 0.1, 2.25, -3.75, 1e10, "inf", "-inf", 1e-7, 123456.789, 3)
+
+
+def val():
+    x = R.random()
+    if x < 0.3:
+        return R.randint(-30, 30)
+    return R.choice(WORDS)
+
+
+def key(kind):
+    """Mostly keys of the right type, sometimes another's."""
+    if R.random() < 0.04:
+        kind = R.choice("shlzexgp")
+    return "%s%d" % (kind, R.randint(0, 4))
+
+
+def rep(f, lo=1, hi=5):
+    return [f() for _ in range(R.randint(lo, hi))]
+
+
+def opt(*xs, p=0.3):
+    return list(xs) if R.random() < p else []
+
+
+def exact():
+    """Floats that add up without rounding: beyond that Redis works in 80 bits, BloodKV in decimals."""
+    return pick(0, 1, 2, -1, 1.5, 0.25, -3.75, 100.125, 4096.5, "inf", "x")
+
+
+def ykey():
+    return "y%d" % R.randint(0, 3)
+
+
+def ttl_opts():
+    return pick([], [], [], ["EX", 100], ["PX", 100000], ["KEEPTTL"], ["EX", 0], ["EX", "x"], ["PX", -5], ["EX", 10, "KEEPTTL"])
+
+
+def pairs(f, g, lo=1, hi=4):
+    out = []
+    for _ in range(R.randint(lo, hi)):
+        out += [f(), g()]
+    return out
+
+
+def field():
+    return R.choice(FIELDS)
+
+
+def bound():
+    return pick("-inf", "+inf", 0, 1, 2, "(1", "(2", -5, 5, "(0.1", "x", "inf")
+
+
+def lex():
+    return pick("-", "+", "[a", "(a", "[b", "[foo", "(foo", "[z", "a", "[")
+
+
+def sid():
+    return pick("-", "+", "1-1", "2-0", "3", "(1-1", "5-5", "0", "(2-0", "100-0", "7")
+
+
+STRINGS = [
+    lambda: ["SET", key("s"), val()] + ttl_opts() + pick([], [], ["NX"], ["XX"], ["GET"], ["NX", "GET"], ["NX", "XX"]),
+    lambda: ["GET", key("s")],
+    lambda: ["GETSET", key("s"), val()],
+    lambda: ["GETDEL", key("s")],
+    lambda: ["GETEX", key("s")] + pick([], ["EX", 100], ["PERSIST"], ["PX", 5000], ["EX", 0], ["FOO"]),
+    lambda: ["SETNX", key("s"), val()],
+    lambda: ["SETEX", key("s"), pick(100, 0, -1, "x"), val()],
+    lambda: ["PSETEX", key("s"), pick(100000, 0), val()],
+    lambda: ["APPEND", key("s"), val()],
+    lambda: ["STRLEN", key("s")],
+    lambda: ["SETRANGE", key("s"), pick(0, 1, 5, 10, 100, -1), val()],
+    lambda: ["GETRANGE", key("s"), small(), small()],
+    lambda: ["SUBSTR", key("s"), small(), small()],
+    lambda: ["INCR", key("s")],
+    lambda: ["DECR", key("s")],
+    lambda: ["INCRBY", key("s"), num()],
+    lambda: ["DECRBY", key("s"), num()],
+    lambda: ["INCRBYFLOAT", "n%d" % R.randint(0, 2), exact()],
+    lambda: ["SET", "n%d" % R.randint(0, 2), exact()],
+    lambda: ["GET", "n%d" % R.randint(0, 2)],
+    lambda: ["MGET"] + rep(lambda: key("s")),
+    lambda: ["MSET"] + pairs(lambda: key("s"), val),
+    lambda: ["MSETNX"] + pairs(lambda: key("s"), val, 1, 2),
+    lambda: ["MSET", key("s")],
+    lambda: ["LCS", key("s"), key("s")] + pick([], ["LEN"], ["IDX"], ["IDX", "WITHMATCHLEN"], ["IDX", "MINMATCHLEN", 2], ["LEN", "IDX"]),
+]
+
+BITS = [
+    lambda: ["SETBIT", key("s"), pick(0, 1, 7, 8, 100, 1000, -1, 4294967296), pick(0, 1, 2)],
+    lambda: ["GETBIT", key("s"), pick(0, 1, 7, 8, 100, 5000, -1)],
+    lambda: ["BITCOUNT", key("s")] + pick([], [0, -1], [small(), small()], [small(), small(), "BIT"], [small(), small(), "BYTE"], [1], [0, 1, "X"]),
+    lambda: ["BITPOS", key("s"), pick(0, 1, 2)] + pick([], [small()], [small(), small()], [small(), small(), "BIT"], [small(), small(), "BYTE"]),
+    lambda: ["BITOP", pick("AND", "OR", "XOR", "NOT", "FOO"), key("s")] + rep(lambda: key("s"), 1, 3),
+    lambda: ["BITFIELD", key("s")] + sum(rep(bitop, 1, 4), []),
+    lambda: ["BITFIELD_RO", key("s"), "GET", pick("u8", "i5", "u63", "i64"), pick(0, 3, "#2")],
+]
+
+
+def bitop():
+    t = pick("u8", "i8", "u4", "i16", "u1", "i64", "u63", "u64", "i65", "i0")
+    o = pick(0, 1, 4, 8, 17, "#1", "#3", 100, -1)
+    # Redis saturates the very lowest numbers upwards, which is not worth copying.
+    return pick(["GET", t, o], ["SET", t, o, max(num(), -5000)], ["INCRBY", t, o, num()], ["OVERFLOW", pick("WRAP", "SAT", "FAIL", "X")])
+
+
+LISTS = [
+    lambda: ["LPUSH", key("l")] + rep(val),
+    lambda: ["RPUSH", key("l")] + rep(val),
+    lambda: ["LPUSHX", key("l")] + rep(val),
+    lambda: ["RPUSHX", key("l")] + rep(val),
+    lambda: ["LPOP", key("l")] + pick([], [], [2], [0], [-1], ["x"]),
+    lambda: ["RPOP", key("l")] + pick([], [], [3], [0]),
+    lambda: ["LLEN", key("l")],
+    lambda: ["LRANGE", key("l"), small(), small()],
+    lambda: ["LRANGE", key("l"), 0, -1],
+    lambda: ["LINDEX", key("l"), small()],
+    lambda: ["LSET", key("l"), small(), val()],
+    lambda: ["LINSERT", key("l"), pick("BEFORE", "AFTER", "X"), val(), val()],
+    lambda: ["LREM", key("l"), pick(0, 1, 2, -1, -2), val()],
+    lambda: ["LTRIM", key("l"), small(), small()],
+    lambda: ["RPOPLPUSH", key("l"), key("l")],
+    lambda: ["LMOVE", key("l"), key("l"), pick("LEFT", "RIGHT"), pick("LEFT", "RIGHT", "UP")],
+    lambda: ["LPOS", key("l"), val()] + opt("RANK", pick(1, -1, 2, 0)) + opt("COUNT", pick(0, 1, 2, -1)) + opt("MAXLEN", pick(0, 3, -1)),
+    lambda: ["LMPOP", pick(1, 2, 0), key("l"), key("l"), pick("LEFT", "RIGHT")] + opt("COUNT", pick(1, 3, 0)),
+    lambda: ["LMPOP", 1, key("l"), pick("LEFT", "RIGHT")] + opt("COUNT", pick(1, 3)),
+]
+
+HASHES = [
+    lambda: ["HSET", key("h")] + pairs(field, val),
+    lambda: ["HSET", key("h"), "f1"],
+    lambda: ["HMSET", key("h")] + pairs(field, val),
+    lambda: ["HSETNX", key("h"), field(), val()],
+    lambda: ["HGET", key("h"), field()],
+    lambda: ["HMGET", key("h")] + rep(field),
+    lambda: ["HGETALL", key("h")],
+    lambda: ["HKEYS", key("h")],
+    lambda: ["HVALS", key("h")],
+    lambda: ["HLEN", key("h")],
+    lambda: ["HEXISTS", key("h"), field()],
+    lambda: ["HSTRLEN", key("h"), field()],
+    lambda: ["HDEL", key("h")] + rep(field, 1, 3),
+    lambda: ["HINCRBY", key("h"), field(), num()],
+    lambda: ["HINCRBYFLOAT", key("h"), pick("n1", "n2"), exact()],
+    lambda: ["HRANDFIELD", key("h"), 1000],
+    lambda: ["HRANDFIELD", key("h"), 1000, "WITHVALUES"],
+]
+
+SETS = [
+    lambda: ["SADD", key("e")] + rep(val),
+    lambda: ["SADD", key("e")] + rep(lambda: R.randint(0, 9)),
+    lambda: ["SREM", key("e")] + rep(val),
+    lambda: ["SISMEMBER", key("e"), val()],
+    lambda: ["SMISMEMBER", key("e")] + rep(val),
+    lambda: ["SCARD", key("e")],
+    lambda: ["SMEMBERS", key("e")],
+    lambda: ["SMOVE", key("e"), key("e"), val()],
+    lambda: ["SINTER"] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SUNION"] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SDIFF"] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SINTERSTORE", key("e")] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SUNIONSTORE", key("e")] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SDIFFSTORE", key("e")] + rep(lambda: key("e"), 1, 3),
+    lambda: ["SINTERCARD", 2, key("e"), key("e")] + opt("LIMIT", pick(0, 1, 2, -1)),
+    lambda: ["SINTERCARD", pick(0, 3, "x"), key("e"), key("e")],
+    lambda: ["SRANDMEMBER", key("e"), 1000],
+    lambda: ["SPOP", key("e"), pick(1000, 0, -1)] if R.random() < 0.2 else ["SCARD", key("e")],
+]
+
+
+def zmem():
+    return pick("a", "b", "c", "d", "e", "foo", "bar", "x1", "x2", "x3", b"z" * 70)
+
+
+ZSETS = [
+    lambda: ["ZADD", key("z")] + opt("NX", p=0.1) + opt("XX", p=0.1) + opt("GT", p=0.1) + opt("LT", p=0.1) + opt("CH", p=0.2) + pairs(flt, zmem),
+    lambda: ["ZADD", key("z")] + pairs(lambda: R.randint(-5, 5), zmem, 1, 6),
+    lambda: ["ZADD", key("z")] + opt("NX", p=0.2) + opt("XX", p=0.2) + ["INCR", flt(), zmem()],
+    lambda: ["ZADD", key("z"), "x", "a"],
+    lambda: ["ZINCRBY", key("z"), flt(), zmem()],
+    lambda: ["ZREM", key("z")] + rep(zmem, 1, 3),
+    lambda: ["ZSCORE", key("z"), zmem()],
+    lambda: ["ZMSCORE", key("z")] + rep(zmem, 1, 3),
+    lambda: ["ZCARD", key("z")],
+    lambda: ["ZRANK", key("z"), zmem()],
+    lambda: ["ZREVRANK", key("z"), zmem()],
+    lambda: ["ZCOUNT", key("z"), bound(), bound()],
+    # Ranges by name only mean something while all scores are equal.
+    lambda: ["ZADD", ykey()] + pairs(lambda: 0, zmem, 1, 6),
+    lambda: ["ZLEXCOUNT", ykey(), lex(), lex()],
+    lambda: ["ZRANGE", key("z"), small(), small()] + opt("REV") + opt("WITHSCORES"),
+    lambda: ["ZRANGE", key("z"), bound(), bound(), "BYSCORE"] + opt("REV") + opt("LIMIT", pick(0, 1), pick(1, 2, -1)) + opt("WITHSCORES"),
+    lambda: ["ZRANGE", ykey(), lex(), lex(), "BYLEX"] + opt("REV") + opt("LIMIT", pick(0, 1), pick(1, 2, -1)),
+    lambda: ["ZREVRANGE", key("z"), small(), small()] + opt("WITHSCORES"),
+    lambda: ["ZRANGEBYSCORE", key("z"), bound(), bound()] + opt("WITHSCORES") + opt("LIMIT", pick(0, 1), pick(1, 2, -1)),
+    lambda: ["ZREVRANGEBYSCORE", key("z"), bound(), bound()] + opt("WITHSCORES") + opt("LIMIT", pick(0, 1), pick(1, 2, -1)),
+    lambda: ["ZRANGEBYLEX", ykey(), lex(), lex()] + opt("LIMIT", 1, 2),
+    lambda: ["ZREVRANGEBYLEX", ykey(), lex(), lex()] + opt("LIMIT", 0, 2),
+    lambda: ["ZREMRANGEBYRANK", key("z"), small(), small()],
+    lambda: ["ZREMRANGEBYSCORE", key("z"), bound(), bound()],
+    lambda: ["ZREMRANGEBYLEX", ykey(), lex(), lex()],
+    lambda: ["ZPOPMIN", key("z")] + pick([], [2], [0], [-1]),
+    lambda: ["ZPOPMAX", key("z")] + pick([], [2]),
+    lambda: ["ZMPOP", 2, key("z"), key("z"), pick("MIN", "MAX")] + opt("COUNT", pick(1, 2, 0)),
+    lambda: zcombine("ZUNION") + opt("WITHSCORES"),
+    lambda: zcombine("ZINTER") + opt("WITHSCORES"),
+    lambda: ["ZDIFF", 2, key("z"), key("z")] + opt("WITHSCORES"),
+    lambda: zcombine("ZUNIONSTORE", key("z")),
+    lambda: zcombine("ZINTERSTORE", key("z")),
+    lambda: ["ZDIFFSTORE", key("z"), 2, key("z"), key("z")],
+    lambda: ["ZINTERCARD", 2, key("z"), key("z")] + opt("LIMIT", pick(0, 1, -1)),
+    lambda: ["ZRANGESTORE", key("z"), key("z"), small(), small()] + opt("REV"),
+    lambda: ["ZRANGESTORE", key("z"), key("z"), bound(), bound(), "BYSCORE"] + opt("LIMIT", 0, 2),
+    lambda: ["ZRANDMEMBER", key("z"), 1000] + opt("WITHSCORES"),
+]
+
+
+def zcombine(cmd, *dst):
+    n = R.randint(1, 3)
+    return [cmd, *dst, n] + [key(pick("z", "z", "e")) for _ in range(n)] + opt("WEIGHTS", *[pick(1, 2, 0.5, -1) for _ in range(n)]) + opt("AGGREGATE", pick("SUM", "MIN", "MAX", "X"))
+
+
+GENERIC = [
+    lambda: ["DEL"] + rep(lambda: key(R.choice("shlzex")), 1, 2),
+    lambda: ["UNLINK", key(R.choice("shlzex"))],
+    lambda: ["EXISTS"] + rep(lambda: key(R.choice("shlzex")), 1, 3),
+    lambda: ["TYPE", key(R.choice("shlzex"))],
+    lambda: ["EXPIRE", key(R.choice("shlzex")), pick(100, 200, -1, 0, "x")] + pick([], [], ["NX"], ["XX"], ["GT"], ["LT"], ["NX", "GT"], ["FOO"]),
+    lambda: ["PEXPIRE", key(R.choice("shlzex")), pick(100000, 200000)] + pick([], ["NX"], ["GT"], ["LT"]),
+    lambda: ["EXPIREAT", key(R.choice("shlzex")), pick(4102444800, 1)],
+    lambda: ["PEXPIREAT", key(R.choice("shlzex")), 4102444800000],
+    lambda: ["EXPIRETIME", key(R.choice("shlzex"))] if R.random() < 0.0 else ["TTL", key(R.choice("shlzex"))],
+    lambda: ["PTTL", key(R.choice("shlzex"))],
+    lambda: ["PERSIST", key(R.choice("shlzex"))],
+    lambda: ["RENAME", key(R.choice("shlzex")), key(R.choice("shlzex"))],
+    lambda: ["RENAMENX", key(R.choice("shlzex")), key(R.choice("shlzex"))],
+    lambda: ["COPY", key(R.choice("shlzex")), key(R.choice("shlzex"))] + opt("REPLACE"),
+    lambda: ["DBSIZE"],
+    lambda: ["KEYS", pick("*", "s*", "?1", "[sl]*", "h[^0-2]", "\\s1")],
+    lambda: ["TOUCH"] + rep(lambda: key("s"), 1, 3),
+    lambda: ["SORT", key(R.choice("lez"))] + pick([], ["ALPHA"]) + opt("LIMIT", pick(0, 1), pick(1, 2, -1)) + pick([], ["DESC"], ["ASC"]),
+    lambda: ["SORT", key(R.choice("lez")), "BY", pick("nosort", "s*", "h*->f1"), "GET", "#", "GET", pick("s*", "h*->f2")],
+    lambda: ["SORT", key(R.choice("lez")), "ALPHA", "STORE", key("l")],
+    lambda: ["OBJECT", "REFCOUNT", key("s")],
+    lambda: ["RANDOMKEY"] if R.random() < 0.0 else ["DBSIZE"],
+]
+
+
+def gid():
+    return "%d-%d" % (R.randint(1, 30), R.randint(0, 3))
+
+
+STREAMS = [
+    lambda: ["XADD", key("x")] + opt("NOMKSTREAM", p=0.1) + opt("MAXLEN", pick(3, "~", "="), p=0.0) + opt("MAXLEN", pick(5, 3, 0), p=0.15) + opt("MINID", gid(), p=0.1) + [pick(gid(), "%d-*" % R.randint(1, 30), gid(), "x-1", "0-0")] + pairs(field, val, 1, 2),
+    lambda: ["XLEN", key("x")],
+    lambda: ["XRANGE", key("x"), sid(), sid()] + opt("COUNT", pick(1, 2, 0, -1)),
+    lambda: ["XREVRANGE", key("x"), sid(), sid()] + opt("COUNT", pick(1, 2)),
+    lambda: ["XDEL", key("x")] + rep(gid, 1, 3),
+    lambda: ["XTRIM", key("x")] + pick(["MAXLEN", pick(2, 5, 0)], ["MINID", gid()], ["MAXLEN", "=", 4], ["FOO", 1]),
+    lambda: ["XREAD"] + opt("COUNT", 2) + ["STREAMS", key("x"), key("x"), gid(), pick("0", "$", gid())],
+    lambda: ["XGROUP", "CREATE", key("x"), pick("g1", "g2"), pick("$", "0", gid())] + opt("MKSTREAM") + opt("ENTRIESREAD", 2, p=0.1),
+    lambda: ["XGROUP", "SETID", key("x"), pick("g1", "g2"), pick("$", "0", gid())],
+    lambda: ["XGROUP", "DESTROY", key("x"), pick("g1", "g2")] if R.random() < 0.3 else ["XLEN", key("x")],
+    lambda: ["XGROUP", "CREATECONSUMER", key("x"), pick("g1", "g2"), pick("c1", "c2")],
+    lambda: ["XGROUP", "DELCONSUMER", key("x"), pick("g1", "g2"), pick("c1", "c2")] if R.random() < 0.3 else ["XLEN", key("x")],
+    lambda: ["XREADGROUP", "GROUP", pick("g1", "g2"), pick("c1", "c2")] + opt("COUNT", pick(1, 2)) + opt("NOACK", p=0.1) + ["STREAMS", key("x"), pick(">", ">", ">", "0", gid())],
+    lambda: ["XACK", key("x"), pick("g1", "g2")] + rep(gid, 1, 3),
+    lambda: ["XPENDING", key("x"), pick("g1", "g2")],
+    lambda: ["XPENDING", key("x"), pick("g1", "g2"), "-", "+", 10] + opt(pick("c1", "c2")),
+    lambda: ["XCLAIM", key("x"), pick("g1", "g2"), pick("c1", "c2"), 0] + rep(gid, 1, 3) + opt("JUSTID") + opt("FORCE", p=0.1) + opt("RETRYCOUNT", 5, p=0.1),
+    lambda: ["XAUTOCLAIM", key("x"), pick("g1", "g2"), pick("c1", "c2"), 0, pick("0", gid())] + opt("COUNT", pick(1, 2)) + opt("JUSTID"),
+    lambda: ["XINFO", "STREAM", key("x")],
+    lambda: ["XINFO", "GROUPS", key("x")],
+    lambda: ["XSETID", key("x"), pick("50-0", gid())],
+]
+
+PLACES = [("13.361389", "38.115556", "Palermo"), ("15.087269", "37.502669", "Catania"), ("2.349014", "48.864716", "Paris"), ("-0.127758", "51.507351", "London"), ("-73.935242", "40.730610", "NY"), ("151.2093", "-33.8688", "Sydney"), ("13.4", "38.2", "near")]
+
+
+def place():
+    return R.choice(PLACES)[2]
+
+
+GEO = [
+    lambda: ["GEOADD", key("g")] + opt("NX", p=0.1) + opt("CH", p=0.2) + list(R.choice(PLACES)) + list(R.choice(PLACES)),
+    lambda: ["GEOADD", key("g"), "200", "10", "bad"],
+    lambda: ["GEOPOS", key("g"), place(), place()],
+    lambda: ["GEOHASH", key("g"), place(), place()],
+    lambda: ["GEODIST", key("g"), place(), place()] + pick([], ["km"], ["mi"], ["ft"], ["m"], ["x"]),
+    lambda: ["GEOSEARCH", key("g"), "FROMLONLAT", 15, 37, "BYRADIUS", pick(100, 200, 2000, 20000), "km"] + pick(["ASC"], ["DESC"]) + opt("COUNT", pick(1, 2)) + opt("WITHDIST") + opt("WITHCOORD") + opt("WITHHASH"),
+    lambda: ["GEOSEARCH", key("g"), "FROMMEMBER", place(), "BYBOX", pick(400, 4000), pick(400, 4000), "km", "ASC"] + opt("WITHDIST"),
+    lambda: ["GEORADIUS", key("g"), 15, 37, pick(200, 3000), "km", "ASC"] + opt("WITHDIST") + opt("COUNT", 2),
+    lambda: ["GEORADIUSBYMEMBER", key("g"), place(), pick(200, 3000), "km", "DESC"] + opt("WITHDIST"),
+    lambda: ["GEOSEARCHSTORE", key("g"), key("g"), "FROMLONLAT", 15, 37, "BYRADIUS", pick(200, 9000), "km", "ASC"] + opt("STOREDIST", p=0.0),
+]
+
+HLL = [
+    lambda: ["PFADD", key("p")] + rep(val, 0, 5),
+    lambda: ["PFADD", key("p")] + ["m%d" % R.randint(0, 5000) for _ in range(60)],
+    lambda: ["PFCOUNT"] + rep(lambda: key("p"), 1, 3),
+    lambda: ["PFMERGE", key("p")] + rep(lambda: key("p"), 0, 2),
+]
+
+
+def in_multi():
+    return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
+
+
+FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL}
+FAMILIES = list(FAMILY.values())
+
+UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
+PAIRED = {"HGETALL"}
+LOOSE_TIME = {"TTL", "PTTL", "XPENDING", "XINFO"}
+# Redis 7.0 words these differently from later versions, which BloodKV follows.
+WORDING = set()
+
+
+def norm(c, r):
+    name = str(c[0]).upper()
+    if isinstance(r, list):
+        if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
+            return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
+        if name in UNORDERED:
+            return sorted(map(rough, r), key=repr)
+    return deep(r)
+
+
+def deep(r):
+    if isinstance(r, list):
+        return [deep(x) for x in r]
+    return rough(r)
+
+
+def rough(x):
+    """Numbers by value: 7.0 prints 0.1 as 0.10000000000000001. In a HyperLogLog, the count Redis
+    keeps in the header may be missing."""
+    if isinstance(x, bytes) and x[:4] == b"HYLL":
+        return x[:8] + x[16:]
+    if x == b"-0":
+        return b"0"
+    if isinstance(x, bytes) and 0 < len(x) < 40 and (b"." in x or b"e" in x):
+        try:
+            return ("f", float("%.15g" % float(x)))
+        except ValueError:
+            pass
+    return x
+
+
+def same(c, a, b):
+    name = str(c[0]).upper()
+    if isinstance(a, Err) and isinstance(b, Err):
+        if a == b:
+            return True
+        return a.split(" ")[0] == b.split(" ")[0] and (loose_words or (name, str(b)[:40]) in WORDING)
+    if name in ("TTL", "PTTL") and isinstance(a, int) and isinstance(b, int):
+        return a == b or (a > 0 and b > 0 and abs(a - b) <= (1 if name == "TTL" else 1500))
+    if name == "XPENDING" and isinstance(a, list) and isinstance(b, list) and len(c) > 4:
+        return [[x[0], x[1], x[3]] for x in a] == [[x[0], x[1], x[3]] for x in b]
+    if name == "XINFO" and isinstance(a, list) and isinstance(b, list):
+        return xinfo(a) == xinfo(b)
+    return norm(c, a) == norm(c, b)
+
+
+def xinfo(r):
+    if r and isinstance(r[0], bytes):
+        d = dict(zip(r[::2], r[1::2]))
+        for k in (b"radix-tree-keys", b"radix-tree-nodes", b"idle", b"inactive"):
+            d.pop(k, None)
+        return sorted(d.items(), key=repr)
+    return [xinfo(x) if isinstance(x, list) else x for x in r]
+
+
+loose_words = False
+HISTORY = 14
+
+
+def dump(conn, k):
+    t = conn.call("TYPE", k)
+    q = {"string": ["GET", k], "list": ["LRANGE", k, 0, -1], "hash": ["HGETALL", k], "set": ["SMEMBERS", k], "zset": ["ZRANGE", k, 0, -1, "WITHSCORES"], "stream": ["XRANGE", k, "-", "+"]}.get(t)
+    return (t, norm(q, conn.call(*q)) if q else None)
+
+
+def worker(db, a, out):
+    global loose_words, HISTORY
+    loose_words, HISTORY = a.loose, a.history
+    seed = a.seed * 1000 + db
+    R.seed(seed)
+    ours, theirs = Conn(a.ours), Conn(a.theirs)
+    for c in (ours, theirs):
+        c.call("SELECT", db)
+        c.call("FLUSHDB")
+    fams = [FAMILY[a.only]] if a.only else FAMILIES
+    log, n, bad, seen = [], 0, [], set()
+    end = time.time() + a.seconds
+    while time.time() < end:
+        batch = [R.choice(R.choice(fams))() for _ in range(50)]
+        if R.random() < 0.2:
+            batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
+        ra, rb = ours.many(batch), theirs.many(batch)
+        for i, c in enumerate(batch):
+            n += 1
+            ok = same(c, ra[i], rb[i])
+            if c[0] == "EXEC" and isinstance(ra[i], list) and isinstance(rb[i], list):
+                ok = len(ra[i]) == len(rb[i]) and all(same(x, p, q) for x, p, q in zip(batch[1:-1], ra[i], rb[i]))
+            if not ok:
+                bad.append((c, ra[i], rb[i], (log + batch[:i])))
+                break
+        log = (log + batch)[-4000:]
+        if bad:
+            c, x, y, hist = bad.pop()
+            kind = (str(c[0]).upper(), str(x)[:30] if isinstance(x, Err) else type(x).__name__, str(y)[:30] if isinstance(y, Err) else type(y).__name__)
+            if kind not in seen:
+                seen.add(kind)
+                out.put((seed, n, c, x, y, related(hist, c)))
+            if len(seen) >= a.most:
+                break
+            for c in (ours, theirs):
+                c.call("FLUSHDB")
+            log = []
+            continue
+        if R.random() < a.check:
+            for kind in "shlzexgp":
+                for j in range(5):
+                    k = "%s%d" % (kind, j)
+                    x, y = dump(ours, k), dump(theirs, k)
+                    if x != y and ("contents", kind) not in seen:
+                        seen.add(("contents", kind))
+                        out.put((seed, n, ["contents of", k], x, y, related(log, ["", k])))
+                        for c in (ours, theirs):
+                            c.call("FLUSHDB")
+                        log = []
+        if R.random() < 0.01:
+            for c in (ours, theirs):
+                c.call("FLUSHDB")
+            log = []
+    out.put((seed, n, None, None, None, None))
+
+
+def related(hist, c):
+    keys = {str(x) for x in c[1:] if isinstance(x, str) and len(x) == 2}
+    h = [x for x in hist if x[0] in ("MULTI", "EXEC") and False or keys & {str(y) for y in x[1:] if isinstance(y, str)}]
+    return h[-HISTORY:]
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("ours", type=int)
+    p.add_argument("theirs", type=int)
+    p.add_argument("--seed", type=int, default=int(time.time()))
+    p.add_argument("--seconds", type=float, default=10)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--most", type=int, default=10, help="stop a worker after this many kinds of difference")
+    p.add_argument("--history", type=int, default=14, help="how many earlier commands to print")
+    p.add_argument("--check", type=float, default=0.02, help="how often to compare all contents, 0 to 1")
+    p.add_argument("--only")
+    p.add_argument("--db", type=int, default=0, help="first database to use")
+    p.add_argument("--loose", action="store_true", help="compare only the first word of errors")
+    a = p.parse_args()
+    out = multiprocessing.Queue()
+    ps = [multiprocessing.Process(target=worker, args=(a.db + i, a, out)) for i in range(a.workers)]
+    for x in ps:
+        x.start()
+    total = bad = 0
+    left = len(ps)
+    while left:
+        seed, n, c, x, y, hist = out.get(timeout=a.seconds + 60)
+        if c is None:
+            left -= 1
+            total += n
+        else:
+            bad += 1
+            print("--- seed %d after %d commands" % (seed, n))
+            for h in hist:
+                print("    ", *h)
+            print("  command:", *c)
+            print("  ours:  ", repr(x)[:600])
+            print("  theirs:", repr(y)[:600])
+    for x in ps:
+        x.join()
+    print("%d commands compared, %d kinds of difference" % (total, bad))
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main()

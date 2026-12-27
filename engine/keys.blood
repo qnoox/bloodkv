@@ -1,0 +1,539 @@
+/// Commands about keys, whatever they hold.
+namespace engine
+
+pub fn kind_name(k: Kind) -> str {
+    match k {
+        .Str => "string"
+        .List => "list"
+        .Hash => "hash"
+        .Set => "set"
+        .ZSet => "zset"
+        .Stream => "stream"
+        .Json => "ReJSON-RL"
+        .Vectors => "vectorset"
+        .Jobs => "jobs"
+        .Lock => "lock"
+    }
+}
+
+fn cmd_del(mut w: World, mut c: Call, a: Args, mut o: Out) {
+    let n: u64 = 0
+    for i in 1..a.n() {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        if w.held[j][0].find(mut c, k) is .Some(e) { w.held[j][0].drop_at(mut c, e, N_GENERIC, "del"); n += 1 }
+    }
+    o.len(n)
+}
+
+fn cmd_exists(mut w: World, mut c: Call, a: Args, mut o: Out, touch: bool) {
+    let n: u64 = 0
+    for i in 1..a.n() {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        if w.held[j][0].find(mut c, k) is .Some(e) {
+            n += 1
+            w.held[j][0].hits += 1
+            if touch { w.held[j][0].used(c.db, e) }
+        } else { w.held[j][0].misses += 1 }
+    }
+    o.len(n)
+}
+
+fn cmd_type(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
+    match s.find(mut c, key_at(c.h, a, 1)) {
+        .Some(i) => o.simple(kind_name(s.ks[c.db].ents[i].kind))
+        .None => o.simple(b"none")
+    }
+}
+
+/// `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` with `NX XX GT LT`.
+fn cmd_expire(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool, name: str) fails { Bad } {
+    let nx = false
+    let xx = false
+    let gt = false
+    let lt = false
+    for i in 3..a.n() {
+        if a.is(i, b"nx") { nx = true } else if a.is(i, b"xx") { xx = true }
+        else if a.is(i, b"gt") { gt = true } else if a.is(i, b"lt") { lt = true }
+        else { let w = std.text.from_utf8_lossy(a.get(i)); fail Bad { msg: "ERR Unsupported option $w" } }
+    }
+    if nx && (xx || gt || lt) { fail Bad { msg: "ERR NX and XX, GT or LT options at the same time are not compatible" } }
+    if gt && lt { fail Bad { msg: "ERR GT and LT options at the same time are not compatible" } }
+    let v = a.int(2)?
+    if secs {
+        if v > std.i64.MAX / 1000 || v < std.i64.MIN / 1000 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+        v *= 1000
+    }
+    if !at {
+        if v > std.i64.MAX - c.now { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+        v += c.now
+    }
+    let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.int(0); return }
+    let old = s.ks[c.db].ents[i].exp
+    if (nx && old != 0) || (xx && old == 0) || (gt && (old == 0 || v <= old)) || (lt && old != 0 && v >= old) { o.int(0); return }
+    if v <= c.now {
+        s.drop_at(mut c, i, N_GENERIC, "del")
+    } else {
+        s.before(c.db, i)
+        s.set_exp(c.db, i, v)
+        s.changed(mut c, i, N_GENERIC, "expire")
+    }
+    o.int(1)
+}
+
+fn cmd_ttl(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool) {
+    let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.int(-2); return }
+    let exp = s.ks[c.db].ents[i].exp
+    if exp == 0 { o.int(-1); return }
+    let v = if at { exp } else { exp - c.now }
+    o.int(if secs { if at { v / 1000 } else { (v + 500) / 1000 } } else { v })
+}
+
+fn cmd_persist(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
+    let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.int(0); return }
+    if s.ks[c.db].ents[i].exp == 0 { o.int(0); return }
+    s.before(c.db, i)
+    s.set_exp(c.db, i, 0)
+    s.changed(mut c, i, N_GENERIC, "persist")
+    o.int(1)
+}
+
+/// A key taken out of a shard whole, to be put into another.
+struct Moved { e: Entry, body: std.bytes.Bytes }
+
+/// Moves or copies the value at `src` to `dst`, across shards and databases. The value goes
+/// through its serialized form unless both sit in one shard.
+fn World.transfer(mut w: World, mut c: Call, src: K, sdb: u64, dst: K, ddb: u64, keep: bool, event: str) {
+    let was = c.db
+    let j = w.pick(src.h)
+    let q = w.pick(dst.h)
+    c.db = sdb
+    let .Some(i) = w.held[j][0].find(mut c, src) else { c.db = was; return }
+    c.db = ddb
+    if w.held[q][0].find(mut c, dst) is .Some(e) { w.held[q][0].replace_at(mut c, e) }
+    c.db = sdb
+    // The delete above may have moved the source's index.
+    let .Some(i2) = w.held[j][0].find(mut c, src) else { c.db = was; return }
+    i = i2
+    let exp = w.held[j][0].ks[sdb].ents[i].exp
+    let flags = w.held[j][0].ks[sdb].ents[i].flags
+    let used = w.held[j][0].ks[sdb].ents[i].used
+    if j == q && !keep {
+        // Same shard: hand the pooled value over without copying it.
+        w.held[j][0].before(sdb, i)
+        let kind = w.held[j][0].ks[sdb].ents[i].kind
+        let id = w.held[j][0].ks[sdb].ents[i].id
+        let val = own(w.held[j][0].ks[sdb].ents[i].val())
+        w.held[j][0].ks[sdb].ents[i].kind = .Str // so that dropping it frees nothing
+        w.held[j][0].drop_at(mut c, i, N_GENERIC, if event.eq("rename") { "rename_from" } else { "move_from" })
+        c.db = ddb
+        i = w.held[q][0].make(mut c, dst, kind, val, id)
+    } else {
+        let body = std.bytes.Bytes.new()
+        w.held[j][0].dump_value(sdb, i, mut body)
+        if !keep { w.held[j][0].drop_at(mut c, i, N_GENERIC, if event.eq("rename") { "rename_from" } else { "move_from" }) }
+        c.db = ddb
+        let at: u64 = 0
+        i = w.held[q][0].load_value(mut c, dst, body, mut at) ?? 0
+    }
+    w.held[q][0].ks[ddb].ents[i].flags = flags
+    w.held[q][0].ks[ddb].ents[i].used = used
+    if exp != 0 { w.held[q][0].set_exp(ddb, i, exp) }
+    w.held[q][0].changed(mut c, i, N_GENERIC, if keep { "copy_to" } else if event.eq("rename") { "rename_to" } else { "move_to" })
+    c.db = was
+}
+
+fn cmd_rename(mut w: World, mut c: Call, a: Args, mut o: Out, nx: bool) fails { Bad } {
+    let src = hashed(w.sk, a.get(1))
+    let dst = hashed(w.sk, a.get(2))
+    let j = w.pick(src.h)
+    if w.held[j][0].find(mut c, src).is_none() { fail Bad { msg: NO_KEY } }
+    let q = w.pick(dst.h)
+    if nx && w.held[q][0].find(mut c, dst).is_some() { o.int(0); return }
+    if !src.k.eq(dst.k) { let db = c.db; w.transfer(mut c, src, db, dst, db, false, "rename") }
+    if nx { o.int(1) } else { o.ok() }
+}
+
+fn db_arg(w: World, d: [u8]) -> u64 fails { Bad } {
+    let v = int_arg(d)?
+    if v < 0 || v.to_u64() >= w.held[0][0].ks.len() { fail Bad { msg: "ERR DB index is out of range" } }
+    v.to_u64()
+}
+
+fn cmd_copy(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let db = c.db
+    let replace = false
+    let i: u64 = 3
+    while i < a.n() {
+        if a.is(i, b"replace") { replace = true }
+        else if a.is(i, b"db") && i + 1 < a.n() { db = db_arg(w, a.get(i + 1))?; i += 1 }
+        else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let src = hashed(w.sk, a.get(1))
+    let dst = hashed(w.sk, a.get(2))
+    if db == c.db && src.k.eq(dst.k) { fail Bad { msg: "ERR source and destination objects are the same" } }
+    let j = w.pick(src.h)
+    if w.held[j][0].find(mut c, src).is_none() { o.int(0); return }
+    let was = c.db
+    c.db = db
+    let q = w.pick(dst.h)
+    let taken = w.held[q][0].find(mut c, dst).is_some()
+    c.db = was
+    if taken && !replace { o.int(0); return }
+    w.transfer(mut c, src, was, dst, db, true, "copy")
+    o.int(1)
+}
+
+fn cmd_move(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let db = db_arg(w, a.get(2))?
+    if db == c.db { fail Bad { msg: "ERR source and destination objects are the same" } }
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    if w.held[j][0].find(mut c, k).is_none() { o.int(0); return }
+    let was = c.db
+    c.db = db
+    let taken = w.held[j][0].find(mut c, k).is_some()
+    c.db = was
+    if taken { o.int(0); return }
+    w.transfer(mut c, k, was, k, db, false, "move")
+    o.int(1)
+}
+
+fn cmd_keys(mut w: World, mut c: Call, a: Args, mut o: Out) {
+    let at = o.b.len()
+    let n: u64 = 0
+    let all = a.get(1).eq(b"*")
+    for v in w.held {
+        for e in v[0].ks[c.db].ents {
+            if e.exp != 0 && e.exp <= c.now { continue }
+            if !all && !glob(a.get(1), Keyed.key(e), false) { continue }
+            o.bulk(Keyed.key(e))
+            n += 1
+        }
+    }
+    o.wrap(at, '*', n)
+}
+
+fn cmd_randomkey(mut w: World, mut c: Call, mut o: Out) {
+    // A shard is chosen by how much it holds, so every key is equally likely.
+    for _ in 0..100 {
+        let total: u64 = 0
+        for v in w.held { total += v[0].ks[c.db].len() }
+        if total == 0 { break }
+        let x = w.held[0][0].rng.below(total)
+        for j in 0..w.held.len() {
+            let n = w.held[j][0].ks[c.db].len()
+            if x >= n { x -= n; continue }
+            let e = w.held[j][0].ks[c.db].ents[x].exp
+            if e != 0 && e <= c.now && !c.frozen { w.held[j][0].expire_at(mut c, x); break }
+            o.bulk(Keyed.key(w.held[j][0].ks[c.db].ents[x]))
+            return
+        }
+    }
+    o.nil()
+}
+
+/// Part of a `SCAN`: walks this shard from `cur` down. Answers where to go on, 0 when done here.
+pub fn Shard.scan_keys(mut s: Shard, mut c: Call, a: Args, q: ScanOpts, cur: u64, mut left: u64, mut n: u64, mut o: Out) -> u64 {
+    let at = if cur > s.ks[c.db].len() { s.ks[c.db].len() } else { cur }
+    while at > 0 && left > 0 {
+        at -= 1
+        left -= 1
+        let e = s.ks[c.db].ents[at]
+        if q.kind > 0 && !ieq(kind_name(e.kind), a.get(q.kind)) { if !(e.kind == .Json && ieq(a.get(q.kind), b"rejson-rl")) { continue } }
+        if q.pat > 0 && !glob(a.get(q.pat), Keyed.key(e), false) { continue }
+        // The last entry moves into the gap; it has been visited already.
+        if e.exp != 0 && e.exp <= c.now { s.expire_at(mut c, at); continue }
+        o.bulk(Keyed.key(e))
+        n += 1
+    }
+    at
+}
+
+fn encoding(s: Shard, db: u64, i: u64) -> str {
+    let f = s.ks[db].ents[i].flags
+    let big = (f & F_BIG) != 0
+    match s.ks[db].ents[i].kind {
+        .Str => {
+            let v = s.ks[db].ents[i].val()
+            if (f & F_RAW) != 0 && parse_int(v).is_none() { "raw" }
+            else if (f & F_RAW) != 0 { "raw" }
+            else if parse_int(v).is_some() { "int" }
+            else if v.len() <= 44 { "embstr" } else { "raw" }
+        }
+        .List => if big { "quicklist" } else { "listpack" }
+        .Hash => if big { "hashtable" } else { "listpack" }
+        .Set => if (f & F_TEXT) == 0 { "intset" } else if big { "hashtable" } else { "listpack" }
+        .ZSet => if big { "skiplist" } else { "listpack" }
+        .Stream => "stream"
+        .Json => "json"
+        .Vectors => "vectors"
+        .Jobs => "jobs"
+        .Lock => "lock"
+    }
+}
+
+fn cmd_object(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() != 3 { fail Bad { msg: "ERR wrong number of arguments for 'object' command" } }
+    let .Some(i) = s.find(mut c, hashed(s.sk, a.get(2))) else {
+        if a.is(1, b"encoding") || a.is(1, b"freq") || a.is(1, b"idletime") || a.is(1, b"refcount") { o.nil(); return }
+        fail Bad { msg: "ERR unknown subcommand. Try OBJECT HELP." }
+    }
+    let used = s.ks[c.db].ents[i].used
+    if a.is(1, b"encoding") { o.bulk(encoding(s, c.db, i)) }
+    else if a.is(1, b"refcount") {
+        // Small numbers are shared in other servers; clients take the largest count as that.
+        let small = s.ks[c.db].ents[i].kind == .Str && !s.cfg.aging && (s.ks[c.db].ents[i].flags & F_RAW) == 0 && (if parse_int(s.ks[c.db].ents[i].val()) is .Some(v) { v >= 0 && v < 10000 } else { false })
+        o.int(if small { 2_147_483_647 } else { 1 })
+    }
+    else if a.is(1, b"idletime") {
+        if s.cfg.lfu { fail Bad { msg: "ERR An LFU maxmemory policy is selected, idle time not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust." } }
+        o.int(std.num.max((s.now / 1000) - used.to_i64(), 0))
+    } else if a.is(1, b"freq") {
+        if !s.cfg.lfu { fail Bad { msg: "ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust." } }
+        o.int(s.lfu_now(used).to_i64())
+    } else { fail Bad { msg: "ERR unknown subcommand. Try OBJECT HELP." } }
+}
+
+pub fn cmd_memory_usage(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
+    match s.find(mut c, hashed(s.sk, a.get(2))) {
+        .Some(i) => o.len(s.weigh(c.db, i))
+        .None => o.nil()
+    }
+}
+
+fn cmd_dump(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
+    let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.nil(); return }
+    o.bulk(s.payload(c.db, i))
+}
+
+
+fn cmd_restore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let ttl = a.int(2)?
+    let d = a.get(3)
+    let replace = false
+    let abs = false
+    let idle: i64 = -1
+    let freq: i64 = -1
+    let i: u64 = 4
+    while i < a.n() {
+        if a.is(i, b"replace") { replace = true } else if a.is(i, b"absttl") { abs = true }
+        else if (a.is(i, b"idletime") || a.is(i, b"freq")) && i + 1 < a.n() {
+            let x = a.int(i + 1)?
+            if a.is(i, b"freq") {
+                if x < 0 || x > 255 { fail Bad { msg: "ERR Invalid FREQ value, must be >= 0 and <= 255" } }
+                freq = x
+            } else {
+                if x < 0 { fail Bad { msg: "ERR Invalid IDLETIME value, must be >= 0" } }
+                idle = x
+            }
+            i += 1
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let old = s.find(mut c, k)
+    if old.is_some() && !replace { fail Bad { msg: "BUSYKEY Target key name already exists." } }
+    if ttl < 0 { fail Bad { msg: "ERR Invalid TTL value, must be >= 0" } }
+    let wrong: str = "ERR DUMP payload version or checksum are wrong"
+    if !good_payload(d) { fail Bad { msg: move wrong } }
+    let n = d.len() - 10
+    if old is .Some(e) { s.replace_at(mut c, e) }
+    let at: u64 = 0
+    let made: Option<u64> = .None
+    if std.bytes.load_u16_le(d, n) == DUMP_VERSION {
+        let .Some(e) = s.load_value(mut c, k, d[0..n], mut at) else { fail Bad { msg: "ERR Bad data format" } }
+        made = .Some(e)
+    } else {
+        at = 1
+        made = try { s.load_rdb(mut c, k, d[0], d[0..n], mut at)? } catch { Cut { .. } => fail Bad { msg: "ERR Bad data format" } }
+    }
+    let .Some(e) = made else { o.ok(); return }
+    if ttl > 0 {
+        let exp = if abs { ttl } else { ttl.checked_add(c.now) ?? std.i64.MAX }
+        if exp <= c.now { s.replace_at(mut c, e); o.ok(); return }
+        s.set_exp(c.db, e, exp)
+    }
+    s.changed(mut c, e, N_GENERIC, "restore")
+    if freq >= 0 && s.cfg.lfu { s.ks[c.db].ents[e].used = (((s.now / 60000) & 0xffff).to_u32() << 8) | freq.to_u32() }
+    if idle >= 0 && !s.cfg.lfu { s.ks[c.db].ents[e].used = std.num.max(s.now / 1000 - idle, 0).to_u32() }
+    o.ok()
+}
+
+fn cmd_flush(mut w: World, mut c: Call, a: Args, mut o: Out, all: bool) fails { Bad } {
+    if a.n() > 2 || (a.n() == 2 && !a.is(1, b"async") && !a.is(1, b"sync")) { fail Bad { msg: SYNTAX } }
+    let db = c.db
+    for v in mut w.held { v[0].flush(mut c, if all { .None } else { .Some(db) }) }
+    c.dirty = 1
+    o.ok()
+}
+
+fn cmd_swapdb(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if parse_int(a.get(2)).is_none() && parse_int(a.get(1)).is_some() { fail Bad { msg: "ERR invalid second DB index" } }
+    let x = try { db_arg(w, a.get(1))? } catch { Bad { msg } => fail Bad { msg: if msg.eq(NOT_INT) { "ERR invalid first DB index" } else { msg.clone() } } }
+    let y = try { db_arg(w, a.get(2))? } catch { Bad { msg } => fail Bad { msg: if msg.eq(NOT_INT) { "ERR invalid second DB index" } else { msg.clone() } } }
+    if x != y {
+        for v in mut w.held {
+            if v[0].snapping { for d in [x, y] { for i in 0..v[0].ks[d].len() { v[0].before(d, i) } } }
+            for i in 0..v[0].watch.len() {
+                // A watched key changed if it lives in either database. One whose time is up counts
+                // as gone, before and after.
+                let d = v[0].watch.ents[i].k[0].to_u64()
+                if d != x && d != y { continue }
+                let k = v[0].watch.ents[i].k.clone()
+                let other = if d == x { y } else { x }
+                if v[0].lives(d, k[1..k.len()], c.now) || v[0].lives(other, k[1..k.len()], c.now) { v[0].watch.ents[i].ver += 1; v[0].watch.ents[i].stale = false }
+                else { v[0].watch.ents[i].stale = v[0].holds(other, k[1..k.len()]) }
+            }
+            v[0].ks.swap(x, y)
+            v[0].exps.swap(x, y)
+            // Clients waiting on either database may now find their key there.
+            for i in 0..v[0].wait.len() {
+                let d = v[0].wait.ents[i].k[0].to_u64()
+                if d == x || d == y { let k = v[0].wait.ents[i].k.clone(); c.ready.push(move k) }
+            }
+        }
+        c.dirty = 1
+    }
+    o.ok()
+}
+
+/// Whether the key is there at all, its time up or not.
+fn Shard.holds(s: Shard, db: u64, k: [u8]) -> bool { s.ks[db].find_h(k, hashed(s.sk, k).h).is_some() }
+
+fn Shard.lives(s: Shard, db: u64, k: [u8], now: i64) -> bool {
+    let .Some(i) = s.ks[db].find_h(k, hashed(s.sk, k).h) else { return false }
+    let exp = s.ks[db].ents[i].exp
+    exp == 0 || exp > now
+}
+
+/// `SORT key [BY pattern] [LIMIT off n] [GET pattern ...] [ASC|DESC] [ALPHA] [STORE dst]`
+fn cmd_sort(mut w: World, mut c: Call, a: Args, mut o: Out, readonly: bool) fails { Bad } {
+    let by: u64 = 0
+    let desc = false
+    let alpha = false
+    let store: u64 = 0
+    let gets: Vec<u64> = []
+    let off: i64 = 0
+    let lim: i64 = -1
+    let i: u64 = 2
+    while i < a.n() {
+        if a.is(i, b"asc") { desc = false } else if a.is(i, b"desc") { desc = true } else if a.is(i, b"alpha") { alpha = true }
+        else if a.is(i, b"limit") && i + 2 < a.n() { off = a.int(i + 1)?; lim = a.int(i + 2)?; i += 2 }
+        else if a.is(i, b"store") && !readonly && i + 1 < a.n() { store = i + 1; i += 1 }
+        else if a.is(i, b"by") && i + 1 < a.n() { by = i + 1; i += 1 }
+        else if a.is(i, b"get") && i + 1 < a.n() { gets.push(i + 1); i += 1 }
+        else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let skip = by > 0 && std.bytes.count_byte(a.get(by), '*') == 0
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    let items: Vec<Vec<u8>> = []
+    if w.held[j][0].find(mut c, k) is .Some(e) {
+        let id = w.held[j][0].hid(c.db, e)
+        match w.held[j][0].ks[c.db].ents[e].kind {
+            .List => for x in 0..w.held[j][0].lists.items[id].len() { items.push(own(w.held[j][0].lists.items[id].at(x))) }
+            .Set => {
+                for x in w.held[j][0].sets.items[id].d.ents { items.push(x.m.clone()) }
+                // A set has no order of its own, and what is stored should not depend on luck.
+                if skip && (store > 0 || c.nested) { skip = false; by = 0; alpha = true }
+            }
+            .ZSet => {
+                // In score order, so that BY nosort keeps it.
+                for b in w.held[j][0].zsets.items[id].b { for x in b.id { items.push(w.held[j][0].zsets.items[id].d.ents[x].m.clone()) } }
+                if skip && desc { items.reverse() }
+            }
+            _ => fail Bad { msg: WRONGTYPE }
+        }
+    }
+    let rows: Vec<SortRow> = []
+    for x in move items {
+        let row = SortRow { x: move x, num: 0.0, text: [], none: false }
+        if !skip {
+            let v: Vec<u8> = []
+            if by > 0 {
+                if w.follow(mut c, a.get(by), row.x) is .Some(y) { v = move y } else { row.none = true }
+            } else { v = row.x.clone() }
+            if alpha { row.text = move v }
+            else if !row.none {
+                let .Some(y) = parse_float(v) else { fail Bad { msg: "ERR One or more scores can't be converted into double" } }
+                row.num = y
+            }
+        }
+        rows.push(move row)
+    }
+    if !skip {
+        rows.sort_by { p, q =>
+            let d: i64 = 0
+            if alpha {
+                d = if p.none && q.none { 0 } else if p.none { -1 } else if q.none { 1 } else { cmp_bytes(p.text, q.text) }
+            } else { d = if p.num < q.num { -1 } else if p.num > q.num { 1 } else { 0 } }
+            // Equal keys fall back to the element itself, which keeps the order stable everywhere.
+            if d == 0 && (by == 0 || !alpha) { d = cmp_bytes(p.x, q.x) }
+            if desc { d = 0 - d }
+            if d < 0 { .Less } else if d > 0 { .Greater } else { .Equal }
+        }
+    }
+    let n = rows.len()
+    let from = if off < 0 { 0 } else { std.num.min(off.to_u64(), n) }
+    let to = if lim < 0 { n } else { std.num.min(from.wrapping_add(lim.to_u64()), n) }
+    if to < from { to = from }
+    let width = if gets.len() == 0 { 1 } else { gets.len() }
+    let out: Vec<Option<Vec<u8>>> = []
+    for x in from..to {
+        if gets.len() == 0 { out.push(.Some(rows[x].x.clone())) }
+        for g in gets {
+            if a.get(g).eq(b"#") { out.push(.Some(rows[x].x.clone())) } else { out.push(w.follow(mut c, a.get(g), rows[x].x)) }
+        }
+    }
+    let _ = width
+    if store == 0 {
+        o.arr(out.len())
+        for x in out { if x is .Some(y) { o.bulk(y) } else { o.nil() } }
+        return
+    }
+    let dst = hashed(w.sk, a.get(store))
+    let q = w.pick(dst.h)
+    let old = w.held[q][0].find(mut c, dst)
+    let count = out.len()
+    if count == 0 {
+        if old is .Some(e) { w.held[q][0].drop_at(mut c, e, N_GENERIC, "del") }
+    } else {
+        if old is .Some(e) { w.held[q][0].replace_at(mut c, e) }
+        let e = w.held[q][0].list_for(mut c, dst)?
+        let r = w.held[q][0].ring(c.db, e)
+        for x in out { w.held[q][0].lists.items[r].push_back(if x is .Some(y) { y.clone() } else { [] }) }
+        w.held[q][0].list_grew(c.db, e)
+        w.held[q][0].changed(mut c, e, N_LIST, "sortstore")
+    }
+    o.len(count)
+}
+
+struct SortRow { x: Vec<u8>, num: f64, text: Vec<u8>, none: bool }
+
+/// Reads `weight_*` or `obj_*->field` with `*` replaced by the element.
+fn World.follow(mut w: World, mut c: Call, pat: [u8], x: [u8]) -> Option<Vec<u8>> {
+    let star = pat.len()
+    for i in 0..pat.len() { if pat[i] == '*' { star = i; break } }
+    if star == pat.len() { return .None }
+    let arrow = pat.len()
+    for i in star..pat.len() { if i + 2 < pat.len() && pat[i] == '-' && pat[i + 1] == '>' { arrow = i; break } }
+    let name: Vec<u8> = Vec.with_capacity(pat.len() + x.len())
+    name.push_bytes(pat[0..star])
+    name.push_bytes(x)
+    name.push_bytes(pat[star + 1..arrow])
+    let k = hashed(w.sk, name)
+    let j = w.pick(k.h)
+    if arrow == pat.len() {
+        let hit = w.held[j][0].look(mut c, k, .Str) catch { _ => .None }
+        let .Some(i) = hit else { return .None }
+        return .Some(own(w.held[j][0].ks[c.db].ents[i].val()))
+    }
+    let hit = w.held[j][0].look_hash(mut c, k) catch { _ => .None }
+    let .Some(id) = hit else { return .None }
+    let .Some(f) = w.held[j][0].hashes.items[id].d.find(w.sk, pat[arrow + 2..pat.len()]) else { return .None }
+    .Some(own(w.held[j][0].hashes.items[id].d.ents[f].val()))
+}

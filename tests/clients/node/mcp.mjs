@@ -1,0 +1,16 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { eq, ok, done, port } from "./check.mjs";
+const c = new Client({ name: "check", version: "1" });
+await c.connect(new StreamableHTTPClientTransport(new URL(`http://localhost:${port}/mcp`)));
+eq(c.getServerVersion().name, "bloodkv");
+const { tools } = await c.listTools(); ok(tools.length > 3); for (const t of tools) ok(t.description && t.inputSchema.type === "object");
+const say = async (name, args) => { const r = await c.callTool({ name, arguments: args }); ok(!r.isError, JSON.stringify(r)); return r.content.map((x) => x.text).join("\n"); };
+await say("set", { key: "note", value: { milk: 2 } }); eq(JSON.parse(await say("get", { key: "note" })), { milk: 2 });
+await new Promise((yes) => setTimeout(yes, 1100)); await say("set", { key: "note", value: "gone" }); ok((await say("key_history", { key: "note" })).includes("milk"));
+await say("undo", { key: "note", when: "-1s" }); eq(JSON.parse(await say("get", { key: "note" })), { milk: 2 });
+ok((await say("find_keys", { pattern: "no*" })).includes("note"));
+ok((await say("run_command", { command: ["ZADD", "scores", "10", "ann"] })).includes("1"));
+ok((await c.callTool({ name: "run_command", arguments: { command: ["LPUSH", "note", "1"] } })).isError);
+await c.close();
+done("@modelcontextprotocol/sdk");

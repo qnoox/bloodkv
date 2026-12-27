@@ -1,0 +1,952 @@
+/// Lua scripting: EVAL, SCRIPT, FUNCTION and FCALL.
+///
+/// Every reactor keeps its own Lua machines and runs scripts itself. While a script runs it holds
+/// all shards, so nobody else sees its work half done, and its changes enter the log as one record.
+namespace server
+
+const F_NO_WRITES: u64 = 1
+const F_ALLOW_OOM: u64 = 2
+const F_ALLOW_STALE: u64 = 4
+const F_NO_CLUSTER: u64 = 8
+const F_CROSS: u64 = 16
+const F_PLAIN: u64 = 32 // no `#!lua` line: the rules of old
+const FLAG_NAMES: [str; 5] = ["no-writes", "allow-oom", "allow-stale", "no-cluster", "allow-cross-slot-keys"]
+
+/// What every thread's machines are built from.
+/// `loose` names the scripts that came with EVAL, longest unused first; SCRIPT LOAD keeps its own.
+pub struct Book { texts: Map<str, Text>, loose: Vec<str>, libs: Vec<Lib> }
+struct Text { body: Vec<u8>, flags: u64 }
+struct Lib { name: str, code: Vec<u8>, funcs: Vec<Func> }
+struct Func { name: str, desc: Option<Vec<u8>>, flags: u64 }
+
+/// The script that runs now, for `SCRIPT KILL` and `FUNCTION STATS`.
+pub struct Running { name: str, args: Vec<Vec<u8>>, function: bool, wrote: bool }
+
+pub fn Book.new() -> Book { Book { texts: Map.new(), loose: [], libs: [] } }
+
+/// How many scripts sent with EVAL are remembered.
+const MAX_LOOSE: u64 = 500
+
+/// One Lua machine: scripts and functions each get their own.
+pub struct Machine { vm: lua.Vm, have: Map<str, u64>, ver: u64, json: JsonCfg, floor: u64, job: Vec<Job> }
+
+const HOSTED: [str; 32] = [
+    "__call", "__pcall", "__sha1hex", "__log", "__error_reply", "__status_reply", "__setresp", "__set_repl", "__replicate", "__no", "__none", "__acl", "__clock",
+    "cjson_encode", "cjson_decode", "cjson_encode_max_depth", "cjson_decode_max_depth", "cjson_encode_keep_buffer", "cjson_encode_invalid_numbers",
+    "cjson_decode_invalid_numbers", "cjson_encode_sparse_array", "cjson_encode_number_precision", "cjson_encode_empty_table_as_object",
+    "cmsgpack_pack", "cmsgpack_unpack", "cmsgpack_unpack_one", "cmsgpack_unpack_limit", "struct_pack", "struct_unpack", "struct_size", "__reg", "__null"
+]
+
+const PRELUDE: str = """
+local facts = { LOG_DEBUG = 0, LOG_VERBOSE = 1, LOG_NOTICE = 2, LOG_WARNING = 3, REPL_NONE = 0, REPL_AOF = 1, REPL_SLAVE = 2, REPL_REPLICA = 2, REPL_ALL = 3,
+  REDIS_VERSION = '7.4.0', REDIS_VERSION_NUM = 0x070400, SERVER_NAME = 'bloodkv', SERVER_VERSION = '7.4.0', SERVER_VERSION_NUM = 0x070400 }
+__run_api = { call = __call, pcall = __pcall, sha1hex = __sha1hex, log = __log, error_reply = __error_reply, status_reply = __status_reply, setresp = __setresp,
+  set_repl = __set_repl, replicate_commands = __replicate, breakpoint = __no, debug = __none, acl_check_cmd = __acl }
+__load_api = { log = __log }
+for k, v in pairs(facts) do __run_api[k] = v; __load_api[k] = v end
+cjson = { encode = cjson_encode, decode = cjson_decode, encode_max_depth = cjson_encode_max_depth, decode_max_depth = cjson_decode_max_depth,
+  encode_keep_buffer = cjson_encode_keep_buffer, encode_invalid_numbers = cjson_encode_invalid_numbers, decode_invalid_numbers = cjson_decode_invalid_numbers,
+  encode_sparse_array = cjson_encode_sparse_array, encode_number_precision = cjson_encode_number_precision,
+  encode_empty_table_as_object = cjson_encode_empty_table_as_object, null = __null, _NAME = 'cjson', _VERSION = '2.1.0' }
+cmsgpack = { pack = cmsgpack_pack, unpack = cmsgpack_unpack, unpack_one = cmsgpack_unpack_one, unpack_limit = cmsgpack_unpack_limit }
+struct = { pack = struct_pack, unpack = struct_unpack, size = struct_size }
+os = { clock = __clock }
+
+-- Errors of commands are tables; whoever catches one with pcall gets its text.
+local try = pcall
+local function plain(ok, e, ...)
+  if not ok and type(e) == 'table' and type(e.err) == 'string' then return ok, e.err end
+  return ok, e, ...
+end
+function pcall(...) return plain(try(...)) end
+
+local function missing(_, k) error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2) end
+local fns, reg = {}, __reg
+__fns = fns
+local function bad(m) error({ err = 'ERR ' .. m }, 2) end
+function __load_api.register_function(...)
+  local n, a, b = select('#', ...), ...
+  local name, desc, cb, flags = nil, nil, nil, {}
+  if n < 1 or n > 2 then bad('wrong number of arguments to server.register_function') end
+  if n == 2 then
+    if type(a) ~= 'string' and type(a) ~= 'number' then bad('first argument to server.register_function must be a string') end
+    if type(b) ~= 'function' then bad('second argument to server.register_function must be a function') end
+    name, cb = tostring(a), b
+  else
+    if type(a) ~= 'table' then bad('calling server.register_function with a single argument is only applicable to Lua table (representing named arguments).') end
+    for k, v in pairs(a) do
+      if type(k) ~= 'string' then bad('named argument key given to server.register_function is not a string') end
+      k = string.lower(k)
+      if k == 'function_name' then
+        if type(v) ~= 'string' then bad('function_name argument given to server.register_function must be a string') end
+        name = v
+      elseif k == 'description' then
+        if type(v) ~= 'string' then bad('description argument given to server.register_function must be a string') end
+        desc = v
+      elseif k == 'callback' then
+        if type(v) ~= 'function' then bad('callback argument given to server.register_function must be a function') end
+        cb = v
+      elseif k == 'flags' then
+        if type(v) ~= 'table' then bad('flags argument to server.register_function must be a table representing function flags') end
+        flags = v
+      else bad('unknown argument given to server.register_function') end
+    end
+    if not name then bad('server.register_function must get a function name argument') end
+    if not cb then bad('server.register_function must get a callback argument') end
+  end
+  reg(name, desc or false, flags)
+  fns[name] = cb
+end
+setmetatable(__load_api, { __index = missing })
+setmetatable(_G, { __index = missing })
+function __fcall(name, keys, args) return fns[name](keys, args) end
+"""
+
+/// Far more than any sane script needs; the clock is what stops the others.
+fn script_limits() -> lua.Limits { lua.Limits { max_steps: std.u64.MAX / 4, max_depth: 8000, max_tables: 8_000_000, max_mem_bytes: 536_870_912 } }
+
+fn Machine.new(srv: Server, fns: bool) -> Machine fails { engine.Bad } {
+    try {
+        let vm = lua.Vm.with_hash_key(srv.db.sk, script_limits())?
+        for n in HOSTED { if n != "__null" { vm.register_fn(n)? } }
+        vm.set_global("__null", .Null)?
+        vm.run(lua.compile(PRELUDE)?)?
+        for n in HOSTED { vm.set_global(n, .Nil)? }
+        vm.seal_but("__fns")
+        vm.set_global("__fns", .Nil)?
+        vm.alias("redis", "__run_api")?
+        vm.alias("server", "__run_api")?
+        vm.set_global("print", .Nil)?
+        vm.loosen()
+        vm.set_chunk_name(if fns { "user_function" } else { "user_script" })
+        vm.collect()
+        let floor = vm.mem_bytes()
+        Machine { vm: move vm, have: Map.new(), ver: 0, json: JsonCfg.new(), floor, job: [] }
+    } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Lua did not start: $message" } }
+}
+
+/// Collects garbage once there is a good amount of it.
+fn Machine.tidy(mut m: Machine) {
+    let _ = m.vm.take_output()
+    if m.vm.mem_bytes() > m.floor * 2 + 4_194_304 { m.vm.collect(); m.floor = m.vm.mem_bytes() }
+}
+
+fn sha1_hex(d: [u8]) -> str {
+    let h: [u8; 20] = [0; 20]
+    std.crypto.sha1_into(d, mut h)
+    let v: Vec<u8> = Vec.with_capacity(40)
+    for x in h { v.push(HEX[(x >> 4).to_u64()]); v.push(HEX[(x & 15).to_u64()]) }
+    std.text.from_utf8_lossy(v)
+}
+
+// ---- the bridge from Lua to commands ----
+
+/// What a script works with. It is moved in here for the time the script runs.
+struct Job {
+    w: engine.World
+    cx: Cx
+    cn: Conn
+    o: engine.Out
+    json: JsonCfg
+    ro: bool
+    tight: bool    // memory was over the limit when the script began
+    wrote: bool
+    loading: bool  // a library registers its functions
+    slow: bool     // others know that this script takes long
+    eased: i64     // when other clients were last looked after
+    regs: Vec<Func>
+    began: i64
+    who: str
+    said: str
+    function: bool
+    bare: bool     // `said` stands on its own, without a line number
+}
+
+priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Vec<Job>>): lua.Host needs { std.sys.Clock, Relief } {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        locked_host(srv, job, name, args)?
+    }
+    fn print(_line: str) {}
+    fn tick() -> bool { locked_pulse(srv, job) }
+}
+
+fn locked_host(srv: Server, job: std.sync.Mutex<Vec<Job>>, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+    let out: Vec<lua.Value> = []
+    let bad: Option<lua.Error> = .None
+    std.sync.Mutex.with(job) { mut j =>
+        match (try { host(srv, mut j[0], name, args)? }) { .Ok(v) => out = v, .Err(e) => bad = .Some(e) }
+    }
+    if bad is .Some(e) { fail e }
+    out
+}
+
+fn locked_pulse(srv: Server, job: std.sync.Mutex<Vec<Job>>) -> bool needs { std.sys.Clock, Relief } {
+    let go = true
+    std.sync.Mutex.with(job) { mut j => go = pulse(srv, mut j[0]) }
+    go
+}
+
+/// Called every so often while a script runs. False stops it.
+fn pulse(srv: Server, mut j: Job) -> bool needs { std.sys.Clock, Relief } {
+    let ms = (j.cx.clock.us() - j.began) / 1000
+    if j.loading {
+        if ms > 500 { j.said = "ERR FUNCTION LOAD timeout"; return false }
+        return true
+    }
+    if std.sync.Atomic.load(srv.stop, .Relaxed) != 0 { j.said = "The server is shutting down."; return false }
+    if !j.wrote && std.sync.Atomic.load(srv.kill, .Relaxed) != 0 { j.said = "Script killed by user with ${if j.function { "FUNCTION" } else { "SCRIPT" }} KILL."; j.bare = true; return false }
+    if !j.slow && j.cx.conf.busy_ms > 0 && ms >= j.cx.conf.busy_ms { j.slow = true; std.sync.Mutex.with(srv.run) { mut r => r.wrote = j.wrote }; std.sync.Atomic.store(srv.busy, 1, .Release) }
+    if j.slow { let us = j.cx.clock.us(); if us - j.eased > 1000 { Relief.ease(); j.eased = j.cx.clock.us() } }
+    true
+}
+
+fn host_err(msg: str) -> lua.Error { lua.Error.host(msg) }
+
+fn host(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+    if name == "__call" || name == "__pcall" {
+        let v = command(srv, mut j, args)
+        if name == "__call" { if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { fail host_err(std.text.from_utf8_lossy(m)) } } } }
+        return [move v]
+    }
+    host_rest(srv, mut j, name, args)?
+}
+
+/// Everything but commands. Apart, so that a command does not pay for the room these need.
+@cold
+fn host_rest(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+    match name {
+        "__reg" => { if !j.loading { fail host_err("ERR server.register_function can only be called on FUNCTION LOAD command") }; register(mut j, args)?; [] }
+        "__sha1hex" => {
+            if args.len() != 1 { fail host_err("ERR wrong number of arguments") }
+            [lua.Value.from_str(sha1_hex(arg_text(args, 0, "sha1hex")?))]
+        }
+        "__error_reply" | "__status_reply" => {
+            let ok = args.len() == 1 && (args[0] is .Str(_))
+            if !ok { return [.Table([entry("err", lua.Value.from_str("ERR wrong number or type of arguments"))])] }
+            let t = arg_text(args, 0, "error_reply")?
+            if name == "__status_reply" { return [.Table([entry("ok", .Str(move t))])] }
+            let d: [u8] = if t.len() > 0 && t[0] == '-' { t[1..t.len()] } else { t[..] }
+            let spaced = std.bytes.count_byte(d, ' ') > 0
+            let m: Vec<u8> = if spaced { [] } else { engine.own(b"ERR ") }
+            m.push_bytes(d)
+            while m.len() > 0 && (m[m.len() - 1] == '\n' || m[m.len() - 1] == '\r') { let _ = m.try_pop() }
+            [.Table([entry("err", .Str(move m))])]
+        }
+        "__setresp" => {
+            if args.len() != 1 { fail host_err("ERR server.setresp() requires one argument.") }
+            let x = lua.Value.as_num(args[0]) ?? 0.0
+            if x != 2.0 && x != 3.0 { fail host_err("ERR RESP version must be 2 or 3.") }
+            j.o.v3 = x == 3.0
+            []
+        }
+        "__set_repl" => {
+            if args.len() != 1 { fail host_err("ERR server.set_repl() requires one argument.") }
+            let x = lua.Value.as_num(args[0]) ?? -1.0
+            if x < 0.0 || x > 3.0 { fail host_err("ERR Invalid replication flags. Please use REPL_AOF, REPL_REPLICA, REPL_ALL or REPL_NONE.") }
+            []
+        }
+        "__replicate" => [.Bool(true)]
+        "__no" => [.Bool(false)]
+        "__none" => []
+        "__log" => {
+            if args.len() < 2 { fail host_err("ERR server.log() requires two arguments or more.") }
+            let l = lua.Value.as_num(args[0]) ?? fail host_err("ERR First argument must be a number (log level).")
+            if l < 0.0 || l > 3.0 { fail host_err("ERR Invalid log level.") }
+            []
+        }
+        "__clock" => [.Num((j.cx.clock.us() - srv.started).to_f64() / 1.0e6)]
+        "__acl" => {
+            if args.len() < 1 { fail host_err("ERR Please specify at least one argument for this server.acl_check_cmd() call") }
+            let (d, v) = as_command(args)?
+            let a = engine.Args { d, v }
+            let .Some(row) = srv.db.lookup(a.get(0)) else { fail host_err("ERR Invalid command passed to server.acl_check_cmd()") }
+            let .Some(i) = j.cx.user(j.cn.user) else { return [.Bool(false)] }
+            [.Bool(j.cn.free || (j.cx.users[i].may(row, a) is .No))]
+        }
+        "cjson_encode" => {
+            if args.len() != 1 { fail lerr("bad argument #1 to 'encode' (expected 1 argument)") }
+            let b = std.bytes.Bytes.new()
+            json_encode(args[0], j.json, 1, mut b)?
+            [.Str(std.bytes.Bytes.into_vec(move b))]
+        }
+        "cjson_decode" => {
+            if args.len() != 1 { fail lerr("bad argument #1 to 'decode' (expected 1 argument)") }
+            let t = arg_text(args, 0, "decode")?
+            let at: u64 = 0
+            let v = json_decode(t, mut at, j.json, 1)?
+            json_blank(t, mut at)
+            if at < t.len() { fail json_odd("the end", t, at) }
+            [move v]
+        }
+        "cjson_encode_max_depth" => { if args.len() > 0 { j.json.encode_depth = depth_arg(args)? }; [.Num(j.json.encode_depth.to_f64())] }
+        "cjson_decode_max_depth" => { if args.len() > 0 { j.json.decode_depth = depth_arg(args)? }; [.Num(j.json.decode_depth.to_f64())] }
+        "cjson_encode_keep_buffer" | "cjson_decode_invalid_numbers" | "cjson_encode_empty_table_as_object" => [if args.len() > 0 { args[0].clone() } else { .Bool(true) }]
+        "cjson_encode_invalid_numbers" => { if args.len() > 0 { j.json.odd = lua.Value.as_bool(args[0]) ?? true }; [.Bool(j.json.odd)] }
+        "cjson_encode_number_precision" => {
+            if args.len() > 0 {
+                let x = arg_num(args, 0, "encode_number_precision")?
+                if x < 1.0 || x > 17.0 { fail lerr("bad argument #1 to 'encode_number_precision' (expected integer between 1 and 17)") }
+                j.json.precision = x.to_u64()
+            }
+            [.Num(j.json.precision.to_f64())]
+        }
+        "cjson_encode_sparse_array" => {
+            if args.len() > 0 { j.json.convert = lua.Value.as_bool(args[0]) ?? false }
+            if args.len() > 1 { j.json.ratio = small(arg_num(args, 1, "encode_sparse_array")?) }
+            if args.len() > 2 { j.json.safe = small(arg_num(args, 2, "encode_sparse_array")?) }
+            [.Bool(j.json.convert), .Num(j.json.ratio.to_f64()), .Num(j.json.safe.to_f64())]
+        }
+        "cmsgpack_pack" => {
+            if args.len() == 0 { fail lerr("bad argument #0 to 'pack' (MessagePack pack needs input.)") }
+            let b = std.bytes.Bytes.new()
+            for v in args { mp_write(v, 0, mut b) }
+            [.Str(std.bytes.Bytes.into_vec(move b))]
+        }
+        "cmsgpack_unpack" => unpack_some(arg_text(args, 0, "unpack")?, 0, 0.0)?
+        "cmsgpack_unpack_one" => unpack_some(arg_text(args, 0, "unpack_one")?, 1, if args.len() > 1 { arg_num(args, 1, "unpack_one")? } else { 0.0 })?
+        "cmsgpack_unpack_limit" => {
+            let n = arg_num(args, 1, "unpack_limit")?
+            unpack_some(arg_text(args, 0, "unpack_limit")?, small(n), if args.len() > 2 { arg_num(args, 2, "unpack_limit")? } else { 0.0 })?
+        }
+        "struct_pack" => [.Str(struct_pack(args)?)]
+        "struct_unpack" => struct_unpack(args)?
+        "struct_size" => [.Num(struct_size(args)?.to_f64())]
+        _ => fail host_err("ERR no such function")
+    }
+}
+
+fn small(x: f64) -> u64 { if x >= 0.0 && x < 1.0e9 { x.to_u64() } else { 0 } }
+
+fn depth_arg(args: [lua.Value]) -> u64 fails { lua.Error } {
+    let x = arg_num(args, 0, "max_depth")?
+    if x < 1.0 || x > 16000.0 { fail lerr("bad argument #1 to 'max_depth' (expected integer between 1 and 16000)") }
+    x.to_u64()
+}
+
+/// `max` 0 takes all there is; otherwise the place to go on from comes first, -1 at the end.
+fn unpack_some(d: [u8], max: u64, from: f64) -> Vec<lua.Value> fails { lua.Error } {
+    if from < 0.0 || from > d.len().to_f64() { fail lerr("Start offset ${whole(from)} greater than input length ${d.len()}.") }
+    let at = from.to_u64()
+    let v: Vec<lua.Value> = []
+    if max > 0 { v.push(.Nil) }
+    let n: u64 = 0
+    while at < d.len() && (max == 0 || n < max) { v.push(mp_read(d, mut at)?); n += 1 }
+    if max > 0 { v[0] = .Num(if at >= d.len() { -1.0 } else { at.to_f64() }) }
+    v
+}
+
+/// The arguments of `redis.call` as a command.
+fn as_command(args: [lua.Value]) -> (Vec<u8>, Vec<engine.Span>) fails { lua.Error } {
+    let d: Vec<u8> = []
+    let v: Vec<engine.Span> = Vec.with_capacity(args.len())
+    for x in args {
+        let at = d.len()
+        match x {
+            .Str(s) => d.push_bytes(s)
+            .Num(n) => if std.f64.trunc(n) == n && std.f64.abs(n) < 1.0e17 { d.push_bytes(std.bytes.of_str("${n.to_i64()}")) } else { d.push_bytes(lua.num_text_exact(n)) }
+            _ => fail host_err("ERR Command arguments must be strings or integers")
+        }
+        v.push(engine.Span { a: at.to_u32(), b: d.len().to_u32() })
+    }
+    (d, v)
+}
+
+fn failed(msg: str) -> lua.Value { .Table([entry("err", lua.Value.from_str(msg))]) }
+
+/// A command that does not even start counts as rejected, as it does outside of scripts.
+fn turn_down(srv: Server, mut j: Job, row: u64, msg: str) -> lua.Value {
+    bump(srv.meters.view_linear()[j.cx.id], M_EACH + row * 4 + 2, 1)
+    let d: [u8] = msg
+    note_error(srv, "-$msg", false)
+    j.cx.told.clear()
+    j.cx.told.push_byte('-')
+    j.cx.told.push_bytes(d)
+    failed(msg)
+}
+
+/// Runs one command for a script; a failure comes back as a table with `err`.
+fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.sys.Clock, Relief } {
+    if args.len() == 0 { return failed("ERR Please specify at least one argument for this call") }
+    match (try { as_command(args)? }) {
+        .Err(e) => failed(e.message)
+        .Ok((d, v)) => {
+            let a = engine.Args { d, v }
+            let .Some(row) = srv.db.lookup(a.get(0)) else { return failed("ERR Unknown command called from script") }
+            let sp = engine.spec(row)
+            if !engine.arity_ok(sp, a.n()) { return turn_down(srv, mut j, row, "ERR Wrong number of args calling command from script") }
+            if a.n() > 1 && sub_named(sp.id) { let r: u64 = 0; let why = engine.sub_fault(sp, a, mut r); if why.len() > 0 { return turn_down(srv, mut j, row, if why.starts_with("ERR unknown") { "ERR Unknown command called from script" } else { "ERR Wrong number of args calling command from script" }) } }
+            if ((sp.flags & (engine.NOS | engine.SCR)) != 0 && sp.id != .Debug) || (sp.id == .Cluster && a.is(1, b"reset")) { return turn_down(srv, mut j, row, "ERR This command is not allowed from script") }
+            if !j.cn.free { let why = refusal(srv, j.cx, j.cn, row, a, "lua"); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
+            if j.ro && (sp.flags & (engine.W | engine.PUB)) != 0 { return turn_down(srv, mut j, row, "ERR Write commands are not allowed from read-only scripts.") }
+            if j.tight && !j.wrote && (sp.flags & engine.OOM) != 0 { return turn_down(srv, mut j, row, OOM_MSG) }
+            if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
+            j.o.b.truncate(0)
+            j.cx.in_script = true
+            run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
+            j.cx.in_script = false
+            let at: u64 = 0
+            from_reply(j.o.b, mut at)
+        }
+    }
+}
+
+fn plain_name(d: [u8]) -> bool {
+    for c in d { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false } }
+    d.len() > 0
+}
+
+const BAD_NAME: str = "names can only contain letters, numbers, or underscores(_) and must be at least one character long"
+
+fn register(mut j: Job, args: [lua.Value]) fails { lua.Error } {
+    let name = std.text.from_utf8_lossy(arg_text(args, 0, "register_function")?)
+    if !plain_name(name) { fail host_err("ERR Library $BAD_NAME") }
+    for f in j.regs { if engine.lower(f.name) == engine.lower(name) { fail host_err("ERR Function already exists in the library") } }
+    let flags: u64 = 0
+    if args[2] is .Table(t) {
+        for e in t {
+            let hit = false
+            if e.value is .Str(s) { for i in 0..FLAG_NAMES.len() { if s.view_of().eq(FLAG_NAMES[i]) { flags = flags | (1u64 << i); hit = true } } }
+            if !hit { fail host_err("ERR unknown flag given") }
+        }
+    }
+    let desc: Option<Vec<u8>> = if args[1] is .Str(s) { .Some(s.clone()) } else { .None }
+    j.regs.push(Func { name: move name, desc: move desc, flags })
+}
+
+// ---- running ----
+
+/// The part of `d` that follows `#!`, split at blanks.
+fn shebang(d: [u8]) -> Option<Vec<Vec<u8>>> {
+    let e: u64 = 2
+    while e < d.len() && d[e] != '\n' { e += 1 }
+    if e == d.len() { return .None }
+    let v: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    let quote: u8 = 0
+    for i in 2..e {
+        let c = d[i]
+        if quote != 0 { if c == quote { quote = 0 } else { cur.push(c) } }
+        else if c == '"' || c == '\'' { quote = c }
+        else if c == ' ' || c == '\t' || c == '\r' { if cur.len() > 0 || v.len() == 0 { v.push(std.mem.take(mut cur)) } }
+        else { cur.push(c) }
+    }
+    if quote != 0 { return .None }
+    if cur.len() > 0 || v.len() == 0 { v.push(move cur) }
+    .Some(move v)
+}
+
+fn starts(d: [u8], w: [u8]) -> bool { d.len() >= w.len() && d[0..w.len()].eq(w) }
+
+fn script_flags(d: [u8]) -> u64 fails { engine.Bad } {
+    if !starts(d, b"#!") { return F_PLAIN }
+    let .Some(v) = shebang(d) else { fail engine.Bad { msg: "ERR Invalid script shebang" } }
+    if v.len() == 0 { fail engine.Bad { msg: "ERR Invalid engine in script shebang" } }
+    if !v[0].view_of().eq(b"lua") { fail engine.Bad { msg: "ERR Unexpected engine in script shebang: #!${std.text.from_utf8_lossy(v[0])}" } }
+    let flags: u64 = 0
+    for i in 1..v.len() {
+        if !starts(v[i], b"flags=") { fail engine.Bad { msg: "ERR Unknown lua shebang option: ${std.text.from_utf8_lossy(v[i])}" } }
+        let cur: Vec<u8> = []
+        let n = v[i].len()
+        for k in 6..n + 1 {
+            if k < n && v[i][k] != ',' { cur.push(v[i][k]); continue }
+            let hit = n == 6
+            for b in 0..FLAG_NAMES.len() { if cur.view_of().eq(FLAG_NAMES[b]) { flags = flags | (1u64 << b); hit = true } }
+            if !hit { fail engine.Bad { msg: "ERR Unexpected flag in script shebang: ${std.text.from_utf8_lossy(cur)}" } }
+            cur.clear()
+        }
+    }
+    flags
+}
+
+/// Whether running this script or function may change data. One that will not even start does not.
+pub fn script_writes(srv: Server, sp: engine.Spec, a: engine.Args) -> bool {
+    let flags: Option<u64> = .None
+    match sp.id {
+        .Eval => flags = (try script_flags(a.get(1))).ok()
+        .Evalsha => std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(engine.lower(a.get(1)))) is .Ok(t) { flags = .Some(t.flags) } }
+        .Fcall => {
+            let name = engine.lower(a.get(1))
+            std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { for f in l.funcs { if engine.lower(f.name) == name { flags = .Some(f.flags) } } } }
+        }
+        _ => {}
+    }
+    if flags is .Some(f) { (f & F_NO_WRITES) == 0 } else { false }
+}
+
+/// Syntax errors speak of `[string]`; people know their script by another name.
+fn compile_as(d: [u8], name: str) -> lua.Chunk fails { lua.Error } {
+    try { lua.compile(d, script_limits())? } catch {
+        lua.Error { kind, message } => fail lua.Error { kind, message: message.replace("[string]", name) }
+    }
+}
+
+/// Remembers a script and answers its flags. One from EVAL may be forgotten again, one from SCRIPT
+/// LOAD stays.
+fn keep_text(srv: Server, sha: str, d: [u8], stay: bool) -> u64 fails { engine.Bad } {
+    let flags = script_flags(d)?
+    let known = false
+    std.sync.Mutex.with(srv.book) { mut b =>
+        known = b.texts.contains(sha)
+        if known && stay { b.loose.retain { x => x != sha }; if b.loose.len() < MAX_LOOSE { std.sync.Atomic.store(srv.texts_full, 0, .Release) } }
+    }
+    if known { return flags }
+    try { let _ = compile_as(d, "user_script")? } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling script (new function): $message" } }
+    std.sync.Mutex.with(srv.book) { mut b =>
+        if !stay && !b.texts.contains(sha) {
+            if b.loose.len() >= MAX_LOOSE { b.texts.remove(b.loose[0]); b.loose.drop_front(1); bump(srv.meters.view_linear()[srv.meters.len() - 1], M_SCRIPTS, 1) }
+            b.loose.push(sha.clone())
+            if b.loose.len() >= MAX_LOOSE { std.sync.Atomic.store(srv.texts_full, 1, .Release) }
+        }
+        b.texts.insert(sha.clone(), Text { body: engine.own(d), flags })
+    }
+    flags
+}
+
+/// Notes that a script was used, which only matters once some have to go. False when it is gone.
+fn touch_text(srv: Server, sha: str) -> bool {
+    let here = false
+    std.sync.Mutex.with(srv.book) { mut b =>
+        here = b.texts.contains(sha)
+        let i: u64 = 0
+        while i < b.loose.len() && b.loose[i] != sha { i += 1 }
+        if i + 1 < b.loose.len() { let _ = b.loose.try_remove(i); b.loose.push(sha.clone()) }
+    }
+    here
+}
+
+pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let by_sha = sp.id == .Evalsha || sp.id == .EvalshaRo
+    let nk = key_count(a, "ERR value is not an integer or out of range")?
+    let sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) }
+    let ver = std.sync.Atomic.load(srv.texts_ver, .Acquire)
+    let kept = std.mem.replace(mut cx.scripts, .None)
+    let m: Machine = match kept { .Some(x) if x.ver == ver && x.have.len() < MAX_LOOSE * 4 => x, _ => { let x = Machine.new(srv, false)?; x.ver = ver; x } }
+    // Whatever happens, the machine goes back where it was.
+    let bad: Option<str> = .None
+    let flags: u64 = m.have.get_cloned(sha) ?? 0
+    if flags == 0 {
+        match (try { ready(srv, mut m, sha, if by_sha { .None } else { .Some(a.get(1)) })? }) { .Ok(f) => flags = f, .Err(e) => bad = .Some(e.msg) }
+    }
+    if bad.is_none() && std.sync.Atomic.load(srv.texts_full, .Acquire) != 0 && !touch_text(srv, sha) {
+        if by_sha { bad = .Some("NOSCRIPT No matching script.") } else { let _ = try keep_text(srv, sha, a.get(1), false) }
+    }
+    if bad.is_none() {
+        let c = Launch { call: "f_$sha", who: sha.clone(), fname: "", nk, flags: flags & 63, ro: sp.id == .EvalRo || sp.id == .EvalshaRo }
+        match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
+    }
+    cx.scripts = .Some(move m)
+    if bad is .Some(msg) { fail engine.Bad { msg } }
+}
+
+/// Loads the script into this thread's machine and returns its flags, with a bit that marks them as known.
+fn ready(srv: Server, mut m: Machine, sha: str, src: Option<[u8]>) -> u64 fails { engine.Bad } {
+    let body: Vec<u8> = []
+    let flags: u64 = 0
+    if src is .Some(d) { flags = keep_text(srv, sha, d, false)?; body = engine.own(d) } else {
+        let hit = false
+        std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(sha)) is .Ok(t) { body = t.body.clone(); flags = t.flags; hit = true } }
+        if !hit { fail engine.Bad { msg: "NOSCRIPT No matching script." } }
+    }
+    try { m.vm.define("f_$sha", compile_as(body, "user_script")?)? } catch {
+        lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling script (new function): $message" }
+    }
+    m.have.insert(sha.clone(), flags | 64)
+    flags | 64
+}
+
+fn key_count(a: engine.Args, wrong: str) -> u64 fails { engine.Bad } {
+    let nk = engine.parse_int(a.get(2)) ?? fail engine.Bad { msg: wrong.clone() }
+    if nk > a.n().to_i64() - 3 { fail engine.Bad { msg: "ERR Number of keys can't be greater than number of args" } }
+    if nk < 0 { fail engine.Bad { msg: "ERR Number of keys can't be negative" } }
+    nk.to_u64()
+}
+
+/// How to start a script: the global to call, its name in errors, and its rules.
+struct Launch { call: str, who: str, fname: str, nk: u64, flags: u64, ro: bool }
+
+fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let plain = (l.flags & F_PLAIN) != 0
+    if !plain && (l.flags & F_NO_WRITES) == 0 && l.ro { fail engine.Bad { msg: "ERR Can not execute a script with write flag using *_ro command." } }
+    let inside = w.held.len() > 0
+    let tight = cx.conf.maxmemory > 0 && over(srv, cx) && (inside || !make_room(srv, mut cx))
+    if tight && !plain && (l.flags & (F_ALLOW_OOM | F_NO_WRITES)) == 0 { fail engine.Bad { msg: "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'" } }
+    if (l.flags & F_ALLOW_OOM) != 0 { tight = false }
+    if inside { perform(srv, mut cx, mut cn, mut m, l, a, mut w, mut o, tight); return }
+    // Everybody else has stopped, so no shard can be ahead of this moment.
+    cx.tick()
+    srv.db.loosely { mut v =>
+        v.batch_begin()
+        perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
+        srv.db.batch_end(mut v, mut cx.c)
+    }
+    cx.c.nested = false
+    wrote(srv, mut cx, mut cn)
+    cx.tick()
+    if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+    if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+}
+
+/// Runs a script whose shards are held and writes its reply.
+fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out, tight: bool) needs { std.sys.Clock, Relief } {
+    let db = cn.db
+    let keys = text_list(a, 3, 3 + l.nk)
+    let argv = text_list(a, 3 + l.nk, a.n())
+    let began = cx.clock.us()
+    let function = l.fname.len() > 0
+    // A connection and a thread's state are large, so the room for them is kept from script to script.
+    let t: Vec<Job> = std.mem.take(mut m.job)
+    if t.len() == 0 { t.push(Job {
+        w: engine.World.none(srv.db), cx: Cx.blank(), cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: false, tight: false, wrote: false,
+        loading: false, slow: false, eased: 0, regs: [], began: 0, who: "", said: "", function: false, bare: false
+    }) }
+    std.mem.swap(mut t[0].w, mut w)
+    std.mem.swap(mut t[0].cx, mut cx)
+    std.mem.swap(mut t[0].cn, mut cn)
+    std.mem.swap(mut t[0].json, mut m.json)
+    t[0].ro = l.ro || (l.flags & F_NO_WRITES) != 0
+    t[0].tight = tight
+    t[0].wrote = false
+    t[0].slow = false
+    t[0].eased = 0
+    t[0].began = began
+    t[0].who = l.who.clone()
+    t[0].said = ""
+    t[0].function = function
+    t[0].bare = false
+    t[0].o.v3 = false
+    t[0].o.b.clear()
+    let job = std.sync.Mutex.new(move t)
+    std.sync.Mutex.with(srv.run) { mut r =>
+        r.name = if function { l.fname.clone() } else { "f_${l.who}" }
+        r.function = function
+        r.wrote = false
+        r.args.clear()
+        for i in 0..std.num.min(a.n(), 32) { let d = a.get(i); r.args.push(engine.own(d[0..std.num.min(d.len(), 256)])) }
+    }
+    let res: Result<lua.Value, lua.Error> = provide { Bridge(srv, job) } {
+        try {
+            if function { m.vm.call_with_host("__fcall", [lua.Value.from_str(l.fname), move keys, move argv])? } else {
+                m.vm.set_global("KEYS", keys)?
+                m.vm.set_global("ARGV", argv)?
+                m.vm.call_with_host(l.call, [])?
+            }
+        }
+    }
+    std.sync.Atomic.store(srv.busy, 0, .Release)
+    std.sync.Atomic.store(srv.kill, 0, .Release)
+    let j = std.sync.Mutex.into_inner(move job)
+    std.mem.swap(mut j[0].w, mut w)
+    std.mem.swap(mut j[0].cx, mut cx)
+    std.mem.swap(mut j[0].cn, mut cn)
+    std.mem.swap(mut j[0].json, mut m.json)
+    cn.db = db
+    cx.c.db = db
+    cx.c.v3 = o.v3
+    match res {
+        .Ok(v) => to_reply(v, mut o, j[0].o.v3, 0)
+        .Err(lua.Error { kind, message }) => {
+            let line = m.vm.error_line()
+            let src = if function { "user_function" } else { "user_script" }
+            let msg = if kind == .Host { move message } else if j[0].bare { "ERR ${j[0].said}" } else if j[0].said.len() > 0 { "ERR $src:$line: ${j[0].said}" } else if kind == .Limit { "ERR $src:$line: $message" } else if message.starts_with("table: 0x") { "ERR unknown error" } else { "ERR $message" }
+            o.err(one_line("$msg script: ${if function { l.fname.clone() } else { l.who.clone() }}, on @$src:$line."))
+        }
+    }
+    // Do not sit on the room a huge reply took.
+    if j[0].o.b.cap() < 1_048_576 { m.job = move j }
+    m.tidy()
+}
+
+/// While somebody else's script holds the data: waits for it to end. False once it takes too long.
+@cold
+pub fn wait_turn(srv: Server, id: u64, cn: Conn, sp: engine.Spec, a: engine.Args) -> bool needs { std.sys.Clock } {
+    match sp.id {
+        .Script => if a.is(1, b"kill") { return true }
+        .Function => if a.is(1, b"kill") || a.is(1, b"stats") { return true }
+        .Shutdown | .Auth | .Hello | .Quit | .Multi => return true
+        // These may have to touch the data, which the script holds.
+        .Reset | .Discard | .Unwatch => if cn.eyes.len() == 0 && !cn.track { return true }
+        _ => {}
+    }
+    if sp.scope == .Server && !wants_all(sp) && std.sync.Atomic.load(srv.busy, .Acquire) == 0 { return true }
+    let me = srv.meters.view_linear()[id].view_linear()
+    let nap: u64 = 5_000
+    loop {
+        std.sync.Atomic.store(me[M_AMID], 0, .Release)
+        let tries: u64 = 0
+        while std.sync.Atomic.load(srv.running, .Acquire) != 0 {
+            if std.sync.Atomic.load(srv.busy, .Acquire) != 0 { std.sync.Atomic.store(me[M_AMID], 1, .SeqCst); return false }
+            tries += 1
+            if tries < 500 { continue }
+            std.sys.Clock.sleep(std.time.Duration { ns: nap.to_i64() })
+            // Most scripts take no time at all.
+            if nap < if tries < 700 { 40_000 } else { 1_000_000 } { nap *= 2 }
+        }
+        std.sync.Atomic.store(me[M_AMID], 1, .SeqCst)
+        if std.sync.Atomic.load(srv.running, .SeqCst) == 0 { return true }
+    }
+}
+
+pub fn busy_msg(srv: Server) -> str {
+    let f = false
+    std.sync.Mutex.with(srv.run) { mut r => f = r.function }
+    "BUSY Redis is busy running a script. You can only call ${if f { "FUNCTION" } else { "SCRIPT" }} KILL or SHUTDOWN NOSAVE."
+}
+
+fn stop_script(srv: Server, function: bool, mut o: engine.Out) fails { engine.Bad } {
+    if std.sync.Atomic.load(srv.running, .Acquire) == 0 { fail engine.Bad { msg: "NOTBUSY No scripts in execution right now." } }
+    let f = false
+    let wrote = false
+    std.sync.Mutex.with(srv.run) { mut r => f = r.function; wrote = r.wrote }
+    if f != function { fail engine.Bad { msg: busy_msg(srv) } }
+    if wrote { fail engine.Bad { msg: "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait the script termination or kill the server in a hard way using the SHUTDOWN NOSAVE command." } }
+    std.sync.Atomic.store(srv.kill, 1, .Release)
+    o.ok()
+}
+
+pub fn cmd_script(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"load") && a.n() == 3 {
+        let sha = sha1_hex(a.get(2))
+        let _ = keep_text(srv, sha, a.get(2), true)?
+        o.bulk(sha)
+    } else if a.is(1, b"exists") && a.n() > 2 {
+        o.arr(a.n() - 2)
+        std.sync.Mutex.with(srv.book) { mut b => for i in 2..a.n() { o.int(if b.texts.contains(engine.lower(a.get(i))) { 1 } else { 0 }) } }
+    } else if a.is(1, b"flush") && a.n() < 4 {
+        if a.n() == 3 && !a.is(2, b"sync") && !a.is(2, b"async") { fail engine.Bad { msg: "ERR SCRIPT FLUSH only support SYNC|ASYNC option" } }
+        std.sync.Mutex.with(srv.book) { mut b => b.texts = Map.new(); b.loose.clear() }
+        std.sync.Atomic.store(srv.texts_full, 0, .Release)
+        let _ = std.sync.Atomic.fetch_add(srv.texts_ver, 1, .AcqRel)
+        o.ok()
+    } else if a.is(1, b"show") && a.n() == 3 {
+        let hit = false
+        std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(engine.lower(a.get(2)))) is .Ok(t) { o.bulk(t.body); hit = true } }
+        if !hit { fail engine.Bad { msg: "NOSCRIPT No matching script." } }
+    } else if a.is(1, b"kill") && a.n() == 2 { stop_script(srv, false, mut o)? }
+    else if a.is(1, b"debug") && a.n() == 3 { fail engine.Bad { msg: "ERR there is no script debugger" } }
+    else if a.is(1, b"help") {
+        helps(mut o, "SCRIPT", ["EXISTS <sha1> [<sha1> ...]", "    Tell which scripts are known.", "FLUSH [ASYNC|SYNC]", "    Forget all scripts.", "KILL", "    Stop the script that runs now.",
+            "LOAD <script>", "    Remember a script without running it.", "SHOW <sha1>", "    The source of a known script."])
+    } else { fail bad_sub(a) }
+}
+
+// ---- functions ----
+
+/// Reads the `#!lua name=...` line of a library.
+fn lib_name(d: [u8]) -> str fails { engine.Bad } {
+    if !starts(d, b"#!") { fail engine.Bad { msg: "ERR Missing library metadata" } }
+    let .Some(v) = shebang(d) else { fail engine.Bad { msg: "ERR Invalid library metadata" } }
+    if v.len() == 0 { fail engine.Bad { msg: "ERR Invalid library metadata" } }
+    let name: Option<str> = .None
+    for i in 1..v.len() {
+        if v[i].len() < 5 || !engine.ieq(v[i][0..5], b"name=") { fail engine.Bad { msg: "ERR Invalid metadata value given: ${std.text.from_utf8_lossy(v[i])}" } }
+        if name.is_some() { fail engine.Bad { msg: "ERR Invalid metadata value, name argument was given multiple times" } }
+        name = .Some(std.text.from_utf8_lossy(v[i][5..v[i].len()]))
+    }
+    let .Some(n) = name else { fail engine.Bad { msg: "ERR Library name was not given" } }
+    if !plain_name(n) { fail engine.Bad { msg: "ERR Library $BAD_NAME" } }
+    if !engine.ieq(v[0], b"lua") { fail engine.Bad { msg: "ERR Engine '${std.text.from_utf8_lossy(v[0])}' not found" } }
+    n
+}
+
+/// Runs a library's code so that it registers its functions with the machine.
+fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let chunk = try { compile_as(code, "user_function")? } catch { lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling function: $message" } }
+    let blank = Cx.blank()
+    blank.clock = cx.clock
+    let one: Vec<Job> = [Job {
+        w: engine.World.none(srv.db), cx: move blank, cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: true, tight: false, wrote: false, loading: true, slow: false, eased: 0,
+        regs: [], began: cx.clock.us(), who: "", said: "", function: true, bare: false
+    }]
+    let job = std.sync.Mutex.new(move one)
+    let res: Result<(), lua.Error> = provide { Bridge(srv, job) } {
+        try {
+            m.vm.alias("redis", "__load_api")?
+            m.vm.alias("server", "__load_api")?
+            for w in ["math", "getmetatable"] { m.vm.alias("__$w", w)?; m.vm.set_global(w, .Nil)? }
+            let _ = m.vm.run_with_host(chunk)?
+            for w in ["math", "getmetatable"] { m.vm.alias(w, "__$w")?; m.vm.set_global("__$w", .Nil)? }
+            m.vm.alias("redis", "__run_api")?
+            m.vm.alias("server", "__run_api")?
+        }
+    }
+    let j = std.sync.Mutex.into_inner(move job)
+    if res is .Err(e) {
+        if j[0].said.len() > 0 { fail engine.Bad { msg: j[0].said.clone() } }
+        let m = if e.message.starts_with("ERR ") { e.message } else { "ERR ${e.message}" }
+        fail engine.Bad { msg: "ERR Error registering functions: $m" }
+    }
+    std.mem.take(mut j[0].regs)
+}
+
+/// This thread's machine for functions, brought up to date with the libraries.
+fn function_machine(srv: Server, mut cx: Cx) -> Machine needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let ver = std.sync.Atomic.load(srv.libs_ver, .Acquire)
+    let kept = std.mem.replace(mut cx.functions, .None)
+    if kept is .Some(x) { if x.ver == ver { return x } }
+    let m = Machine.new(srv, true)?
+    let codes: Vec<Vec<u8>> = []
+    std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { codes.push(l.code.clone()) } }
+    for c in codes { let _ = load_lib(srv, mut m, cx, c)? }
+    m.ver = ver
+    m
+}
+
+pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let name = std.text.from_utf8_lossy(a.get(1))
+    let real = ""
+    let flags: Option<u64> = .None
+    std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { for f in l.funcs { if f.name == name || engine.lower(f.name) == engine.lower(name) { flags = .Some(f.flags); real = f.name.clone() } } } }
+    let .Some(fl) = flags else { fail engine.Bad { msg: "ERR Function not found" } }
+    let nk = key_count(a, "ERR Bad number of keys provided")?
+    let m = function_machine(srv, mut cx)?
+    let c = Launch { call: "__fcall", who: "", fname: real, nk, flags: fl, ro: sp.id == .FcallRo }
+    let bad: Option<str> = .None
+    match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
+    cx.functions = .Some(move m)
+    if bad is .Some(msg) { fail engine.Bad { msg } }
+}
+
+/// Checks `code` and puts it among `libs`.
+fn add_lib(srv: Server, cx: Cx, mut libs: Vec<Lib>, code: [u8], replace: bool) -> str needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    let name = lib_name(code)?
+    let old: Option<u64> = .None
+    for i in 0..libs.len() { if libs[i].name == name { old = .Some(i) } }
+    if old.is_some() && !replace { fail engine.Bad { msg: "ERR Library '$name' already exists" } }
+    let m = Machine.new(srv, true)?
+    let funcs = load_lib(srv, mut m, cx, code)?
+    if funcs.len() == 0 { fail engine.Bad { msg: "ERR No functions registered" } }
+    for i in 0..libs.len() {
+        if old is .Some(j) { if j == i { continue } }
+        for f in libs[i].funcs { for g in funcs { if engine.lower(f.name) == engine.lower(g.name) { fail engine.Bad { msg: "ERR Function ${f.name} already exists" } } } }
+    }
+    let l = Lib { name: name.clone(), code: engine.own(code), funcs: move funcs }
+    if old is .Some(j) { libs[j] = move l } else { libs.push(move l) }
+    name
+}
+
+fn libs_now(srv: Server) -> Vec<Lib> { let v: Vec<Lib> = []; std.sync.Mutex.with(srv.book) { mut b => v = b.libs.clone() }; v }
+
+fn set_libs(srv: Server, move libs: Vec<Lib>) {
+    std.sync.Mutex.with(srv.book) { mut b => b.libs = move libs }
+    let _ = std.sync.Atomic.fetch_add(srv.libs_ver, 1, .AcqRel)
+}
+
+const LIB_TAG: u8 = 245
+
+pub fn cmd_function(srv: Server, mut cx: Cx, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
+    if a.is(1, b"load") && a.n() > 2 {
+        if over(srv, cx) && !make_room(srv, mut cx) { fail engine.Bad { msg: OOM_MSG } }
+        let replace = false
+        for i in 2..a.n() - 1 { if a.is(i, b"replace") { replace = true } else { fail engine.Bad { msg: "ERR Unknown option given: ${std.text.from_utf8_lossy(a.get(i))}" } } }
+        if a.n() == 3 && a.is(2, b"replace") { fail engine.Bad { msg: "ERR Function code is missing" } }
+        let libs = libs_now(srv)
+        let name = add_lib(srv, cx, mut libs, a.get(a.n() - 1), replace)?
+        set_libs(srv, move libs)
+        o.bulk(name)
+    } else if a.is(1, b"delete") && a.n() == 3 {
+        let libs = libs_now(srv)
+        let n = libs.len()
+        let name = std.text.from_utf8_lossy(a.get(2))
+        libs.retain { l => l.name != name }
+        if libs.len() == n { fail engine.Bad { msg: "ERR Library not found" } }
+        set_libs(srv, move libs)
+        o.ok()
+    } else if a.is(1, b"flush") && a.n() < 4 {
+        if a.n() == 3 && !a.is(2, b"sync") && !a.is(2, b"async") { fail engine.Bad { msg: "ERR FUNCTION FLUSH only supports SYNC|ASYNC option" } }
+        set_libs(srv, [])
+        o.ok()
+    } else if a.is(1, b"list") {
+        let code = false
+        let like: Option<u64> = .None
+        let i: u64 = 2
+        while i < a.n() {
+            if !code && a.is(i, b"withcode") { code = true }
+            else if like.is_none() && a.is(i, b"libraryname") {
+                if i + 1 == a.n() { fail engine.Bad { msg: "ERR library name argument was not given" } }
+                like = .Some(i + 1)
+                i += 1
+            } else { fail engine.Bad { msg: "ERR Unknown argument ${std.text.from_utf8_lossy(a.get(i))}" } }
+            i += 1
+        }
+        let libs = libs_now(srv)
+        if like is .Some(p) { libs.retain { l => engine.glob(a.get(p), l.name, true) } }
+        o.arr(libs.len())
+        for l in libs {
+            o.map(if code { 4 } else { 3 })
+            o.bulk(b"library_name")
+            o.bulk(l.name)
+            o.bulk(b"engine")
+            o.bulk(b"LUA")
+            o.bulk(b"functions")
+            o.arr(l.funcs.len())
+            for f in l.funcs {
+                o.map(3)
+                o.bulk(b"name")
+                o.bulk(f.name)
+                o.bulk(b"description")
+                if f.desc is .Some(d) { o.bulk(d) } else { o.nil() }
+                o.bulk(b"flags")
+                let n: u64 = 0
+                for b in 0..FLAG_NAMES.len() { if ((f.flags >> b) & 1) == 1 { n += 1 } }
+                o.set(n)
+                for b in 0..FLAG_NAMES.len() { if ((f.flags >> b) & 1) == 1 { o.simple(FLAG_NAMES[b]) } }
+            }
+            if code { o.bulk(b"library_code"); o.bulk(l.code) }
+        }
+    } else if a.is(1, b"stats") && a.n() == 2 {
+        o.map(2)
+        o.bulk(b"running_script")
+        let began = std.sync.Atomic.load(srv.running, .Acquire)
+        if began == 0 { o.nil() } else {
+            o.map(3)
+            std.sync.Mutex.with(srv.run) { mut r =>
+                o.bulk(b"name")
+                o.bulk(r.name)
+                o.bulk(b"command")
+                o.arr(r.args.len())
+                for x in r.args { o.bulk(x) }
+            }
+            o.bulk(b"duration_ms")
+            o.int((cx.clock.us() - began) / 1000)
+        }
+        let libs = libs_now(srv)
+        let n: u64 = 0
+        for l in libs { n += l.funcs.len() }
+        o.bulk(b"engines")
+        o.map(1)
+        o.bulk(b"LUA")
+        o.map(2)
+        o.bulk(b"libraries_count")
+        o.len(libs.len())
+        o.bulk(b"functions_count")
+        o.len(n)
+    } else if a.is(1, b"dump") && a.n() == 2 {
+        let b = std.bytes.Bytes.new()
+        for l in libs_now(srv) { b.push_byte(LIB_TAG); b.push_u32_le(l.code.len().to_u32()); b.push_bytes(l.code) }
+        b.push_u64_le(std.hash.xxh64(b, 7))
+        o.bulk(b)
+    } else if a.is(1, b"restore") && (a.n() == 3 || a.n() == 4) {
+        let how: u8 = 0
+        if a.n() == 4 { how = if a.is(3, b"append") { 0 } else if a.is(3, b"replace") { 1 } else if a.is(3, b"flush") { 2 } else { fail engine.Bad { msg: "ERR Wrong restore policy given, value should be either FLUSH, APPEND or REPLACE." } } }
+        if over(srv, cx) && !make_room(srv, mut cx) { fail engine.Bad { msg: OOM_MSG } }
+        let d = a.get(2)
+        if d.len() < 8 || std.bytes.load_u64_le(d, d.len() - 8) != std.hash.xxh64(d[0..d.len() - 8], 7) { fail engine.Bad { msg: "ERR DUMP payload version or checksum are wrong" } }
+        let libs: Vec<Lib> = if how == 2 { [] } else { libs_now(srv) }
+        let at: u64 = 0
+        while at + 5 <= d.len() - 8 {
+            if d[at] != LIB_TAG { fail engine.Bad { msg: "ERR given type is not a function" } }
+            let n = std.bytes.load_u32_le(d, at + 1).to_u64()
+            if at + 5 + n > d.len() - 8 { fail engine.Bad { msg: "ERR failed loading the given functions payload" } }
+            let _ = try { add_lib(srv, cx, mut libs, d[at + 5..at + 5 + n], how == 1)? } catch { engine.Bad { msg } => fail engine.Bad { msg: msg.replace("Library '", "Library ").replace("' already", " already") } }
+            at += 5 + n
+        }
+        set_libs(srv, move libs)
+        o.ok()
+    } else if a.is(1, b"kill") && a.n() == 2 { stop_script(srv, true, mut o)? }
+    else if a.is(1, b"help") {
+        helps(mut o, "FUNCTION", ["LOAD [REPLACE] <FUNCTION CODE>", "    Create a new library with the given library name and code.", "DELETE <LIBRARY NAME>", "    Delete the given library.",
+            "LIST [LIBRARYNAME PATTERN] [WITHCODE]", "    Return general information on all the libraries.", "STATS", "    Return information about the current function running.",
+            "KILL", "    Kill the current running function.", "FLUSH [ASYNC|SYNC]", "    Delete all the libraries.", "DUMP", "    Return a serialized payload representing the current libraries.",
+            "RESTORE <PAYLOAD> [FLUSH|APPEND|REPLACE]", "    Restore the libraries represented by the given payload."])
+    } else { fail engine.Bad { msg: "ERR unknown subcommand or wrong number of arguments for '${std.text.from_utf8_lossy(a.get(1))}'. Try FUNCTION HELP." } }
+}

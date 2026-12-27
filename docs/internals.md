@@ -1,0 +1,65 @@
+# How it works
+
+```mermaid
+flowchart TB
+  subgraph port["one port"]
+    direction LR
+    R["Redis clients"] ~~~ H["HTTP, SSE"] ~~~ M["MCP"] ~~~ D["dashboard"]
+  end
+  port --> T["one thread per core<br/>io_uring or epoll"]
+  C["C, Python, ..."] --> E1["embed"]
+  W["browsers, edge"] --> W1["wasm"]
+  T --> E
+  E1 --> P["pocket"] --> E
+  W1 --> P
+  E["engine: 64 shards, each behind its own lock<br/>no files, no sockets, no clock"]
+  E --> S["store: log, snapshots, recovery, history"]
+  E1 --> S
+```
+
+| Package | | May touch |
+|---|---|---|
+| [`engine/`](../engine) | Every data type and command | nothing (`caps: []`) |
+| [`lua/`](../lua) | The Lua interpreter for scripts | nothing |
+| [`pocket/`](../pocket) | The engine behind one call | nothing |
+| [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
+| [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
+| [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; nothing |
+
+These limits are not a convention. The compiler refuses code in `engine` that would open a file.
+
+## A command's way
+
+The thread that reads a request runs it and writes the reply. There is no hand-over, so nothing waits for another thread to wake up. A key's hash says which of 64 shards it lives in. A command on one key locks that shard, for well under a microsecond. A command that changes several keys, or a transaction, locks the shards it needs in ascending order, so there can be no deadlock. `MGET`, `EXISTS` and `TOUCH` get by without holding them all: each shard counts its changes, the command looks at one shard after another, and if no count has moved in the end, everything it read was true at one moment. Otherwise it starts over, and after three tries it does lock them all. A script has the data to itself for as long as it runs, as in Redis: the other threads let it pass first. One that runs for too long does not freeze the server: others are told `BUSY`, and `SCRIPT KILL` ends it.
+
+What wants to wait (`BLPOP`, `LOCK ... WAIT`, `FETCH`) leaves its name with the shard. Whoever brings the thing it waits for serves it, first come, first served.
+
+## On the disk
+
+Each shard writes what changed into a buffer of its own, while the command still holds its lock. A writer thread collects these buffers: it locks all shards at once for a few microseconds, swaps the buffers for empty ones, and writes them as **one frame** with a checksum. A frame is there or it is not. So a transaction over many shards survives a crash whole or not at all, although no two shards share a log.
+
+With `appendfsync always`, replies wait until their frame is synced. All clients that wrote meanwhile share the same sync, so it costs a client some latency but the server little throughput.
+
+The log holds commands together with the time they ran at. Nothing in the engine depends on anything but its input and that time, so replaying the log gives the same state, down to stream ids and lock tokens. This is what makes the past readable: `ASOF` loads the keys in question from the last snapshot before the moment and replays the log up to it.
+
+**Snapshots** need no `fork` and no spare memory for one. One begins at a frame boundary and walks through the keys in small steps. A write to a key that has not been visited yet puts the old value aside first. What comes out is exactly the state at the boundary.
+
+After a crash, an incomplete frame at the end of the log is cut off. Damage anywhere else, which a crash cannot cause but a bad disk can, stops the server from starting: it says which file and where, rather than going on without what follows. `bloodkv check` reads all files and verifies every checksum.
+
+## Memory
+
+A key with a small value takes a slot of a flat array and one allocation. Small hashes, lists, sets and sorted sets are packed into one block each and become proper structures when they grow. Hash tables are flat and open-addressed, sorted sets a tree with counts for ranks, keys are hashed with SipHash and a random key so that nobody can choose names that collide.
+
+## Tests
+
+`tests/run.sh build/bloodkv` runs all of it; name parts to run only those.
+
+| Part | |
+|---|---|
+| `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write |
+| `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command |
+| `embed` | The C library from C and Python, the WebAssembly module from Node |
+| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared |
+| `valkey` | The test suite of Valkey 8.0.6 |
+| `clients` | Client libraries in eight languages, and a shell |

@@ -1,0 +1,764 @@
+/// Every command: its name, how many arguments it takes, where its keys are, and how much of the
+/// keyspace it needs. Dispatch, ACLs, `COMMAND`, key extraction and locking all read this table.
+namespace engine
+
+pub const W: u32 = 1 // writes
+pub const R: u32 = 2 // only reads
+pub const OOM: u32 = 4 // refused when out of memory
+pub const ADM: u32 = 8
+pub const PUB: u32 = 16
+pub const NOS: u32 = 32 // not from a script
+pub const BLK: u32 = 64 // may wait
+pub const FAST: u32 = 128
+pub const MOV: u32 = 256 // keys depend on other arguments
+pub const NOAUTH: u32 = 512 // allowed before a password
+pub const SCR: u32 = 1024 // runs a script
+
+/// What a command locks. `Asks` finds its keys with `keys_of`.
+@derive(Copy, Eq) pub enum Scope { One, Many, All, Server, Asks }
+
+@derive(Copy, Eq) pub enum Cmd {
+    Get, Set, Setnx, Setex, Psetex, Getset, Getdel, Getex, Delifeq, Mget, Mset, Msetnx, Append, Strlen, Incr, Decr,
+    Incrby, Decrby, Incrbyfloat, Getrange, Substr, Setrange, Lcs, Setbit, Getbit, Bitcount, Bitpos, Bitop, Bitfield,
+    BitfieldRo, Pfadd, Pfcount, Pfmerge, Pfdebug, Pfselftest, Del, Unlink, Exists, Touch, Type, Expire, Pexpire,
+    Expireat, Pexpireat, Ttl, Pttl, Expiretime, Pexpiretime, Persist, Rename, Renamenx, Copy, Move, Keys, Randomkey,
+    Scan, Dbsize, Object, Dump, Restore, Sort, SortRo, Flushdb, Flushall, Swapdb, Memory, Lpush, Rpush, Lpushx,
+    Rpushx, Lpop, Rpop, Llen, Lrange, Lindex, Lset, Linsert, Lrem, Ltrim, Lpos, Lmove, Rpoplpush, Lmpop, Blpop,
+    Brpop, Blmove, Brpoplpush, Blmpop, Hset, Hsetnx, Hmset, Hget, Hmget, Hgetall, Hkeys, Hvals, Hdel, Hexists, Hlen,
+    Hstrlen, Hincrby, Hincrbyfloat, Hrandfield, Hscan, Hexpire, Hpexpire, Hexpireat, Hpexpireat, Httl, Hpttl,
+    Hexpiretime, Hpexpiretime, Hpersist, Hgetdel, Hgetex, Hsetex, Sadd, Srem, Smembers, Sismember, Smismember,
+    Scard, Spop, Srandmember, Sscan, Smove, Sinter, Sunion, Sdiff, Sinterstore, Sunionstore, Sdiffstore, Sintercard,
+    Zadd, Zincrby, Zrem, Zscore, Zmscore, Zcard, Zcount, Zlexcount, Zrank, Zrevrank, Zrange, Zrevrange,
+    Zrangebyscore, Zrevrangebyscore, Zrangebylex, Zrevrangebylex, Zrangestore, Zremrangebyrank, Zremrangebyscore,
+    Zremrangebylex, Zpopmin, Zpopmax, Bzpopmin, Bzpopmax, Zmpop, Bzmpop, Zrandmember, Zscan, Zunion, Zinter, Zdiff,
+    Zunionstore, Zinterstore, Zdiffstore, Zintercard, Geoadd, Geopos, Geodist, Geohash, Geosearch, Geosearchstore,
+    Georadius, GeoradiusRo, Georadiusbymember, GeoradiusbymemberRo, Xadd, Xlen, Xrange, Xrevrange, Xread,
+    Xreadgroup, Xgroup, Xack, Xpending, Xclaim, Xautoclaim, Xinfo, Xdel, Xtrim, Xsetid, Qpush, Qpop, Qack, Qnack,
+    Qextend, Qretry, Qinfo, Qlist, Lock, Unlock, Renew, Throttle, ClThrottle, Fetch, Fill, JsonSet, JsonGet,
+    JsonMget, JsonMset, JsonMerge, JsonDel, JsonForget, JsonType, JsonNumincrby, JsonNummultby, JsonStrappend,
+    JsonStrlen, JsonArrappend, JsonArrindex, JsonArrinsert, JsonArrlen, JsonArrpop, JsonArrtrim, JsonObjkeys,
+    JsonObjlen, JsonToggle, JsonClear, Vadd, Vsim, Vrem, Vcard, Vdim, Vemb, Vinfo, Vismember, Vrandmember, Vsetattr,
+    Vgetattr, Vlinks, Vrange, Ping, Echo, Hello, Auth, Quit, Reset, Select, Client, Command, Info, Config, Time,
+    Save, Bgsave, Bgrewriteaof, Lastsave, Shutdown, Debug, Slowlog, Latency, Monitor, Role, Wait, Waitaof, Acl,
+    Multi, Exec, Discard, Watch, Unwatch, Subscribe, Unsubscribe, Psubscribe, Punsubscribe, Ssubscribe,
+    Sunsubscribe, Publish, Spublish, Pubsub, Eval, Evalsha, EvalRo, EvalshaRo, Script, Fcall, FcallRo, Function,
+    History, Asof, Revert, Cluster, Readonly, Readwrite, Module
+}
+
+@derive(Copy, Eq) pub enum Topic { String, Bitmap, Hyperloglog, Generic, Server, List, Hash, Set, SortedSet, Geo, Stream, Queue, Primitive, Json, Vector, Connection, Transactions, Pubsub, Scripting, History }
+
+pub fn topic_name(g: Topic) -> str {
+    match g {
+        .String => "string"
+        .Bitmap => "bitmap"
+        .Hyperloglog => "hyperloglog"
+        .Generic => "generic"
+        .Server => "server"
+        .List => "list"
+        .Hash => "hash"
+        .Set => "set"
+        .SortedSet => "sorted-set"
+        .Geo => "geo"
+        .Stream => "stream"
+        .Queue => "queue"
+        .Primitive => "primitive"
+        .Json => "json"
+        .Vector => "vector"
+        .Connection => "connection"
+        .Transactions => "transactions"
+        .Pubsub => "pubsub"
+        .Scripting => "scripting"
+        .History => "history"
+    }
+}
+
+/// A command name in lower case, packed into three words: compared and hashed without a loop.
+@derive(Copy, Eq) pub struct Name { a: u64, b: u64, c: u64 }
+
+@inline
+pub fn pack_name(d: [u8]) -> Name {
+    let w: [u64; 3] = [0; 3]
+    if d.len() > 24 { return Name { a: 0, b: 0, c: 0 } }
+    for i in 0..d.len() {
+        let c = d[i]
+        let l = if c >= 'A' && c <= 'Z' { c | 32 } else { c }
+        w[i >> 3] = w[i >> 3] | (l.to_u64() << ((i & 7) * 8))
+    }
+    Name { a: w[0], b: w[1], c: w[2] }
+}
+
+pub fn Name.text(n: Name) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(24)
+    for w in [n.a, n.b, n.c] {
+        let x = w
+        while x != 0 { v.push((x & 255).to_u8()); x = x >> 8 }
+    }
+    v
+}
+
+@derive(Copy) pub struct Spec { id: Cmd, name: Name, arity: i64, flags: u32, first: i64, last: i64, step: i64, topic: Topic, scope: Scope }
+
+pub const COMMANDS: u64 = 297
+
+pub fn spec(i: u64) -> Spec { TABLE[i] }
+
+const TABLE: [Spec; 297] = [
+    // get
+    Spec { id: .Get, name: Name { a: 0x746567, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // set
+    Spec { id: .Set, name: Name { a: 0x746573, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // setnx
+    Spec { id: .Setnx, name: Name { a: 0x786e746573, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // setex
+    Spec { id: .Setex, name: Name { a: 0x7865746573, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // psetex
+    Spec { id: .Psetex, name: Name { a: 0x786574657370, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // getset
+    Spec { id: .Getset, name: Name { a: 0x746573746567, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // getdel
+    Spec { id: .Getdel, name: Name { a: 0x6c6564746567, b: 0x0, c: 0x0 }, arity: 2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // getex
+    Spec { id: .Getex, name: Name { a: 0x7865746567, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // delifeq
+    Spec { id: .Delifeq, name: Name { a: 0x716566696c6564, b: 0x0, c: 0x0 }, arity: 3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // mget
+    Spec { id: .Mget, name: Name { a: 0x7465676d, b: 0x0, c: 0x0 }, arity: -2, flags: R | FAST, first: 1, last: -1, step: 1, topic: .String, scope: .Many },
+    // mset
+    Spec { id: .Mset, name: Name { a: 0x7465736d, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: -1, step: 2, topic: .String, scope: .Many },
+    // msetnx
+    Spec { id: .Msetnx, name: Name { a: 0x786e7465736d, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: -1, step: 2, topic: .String, scope: .Many },
+    // append
+    Spec { id: .Append, name: Name { a: 0x646e65707061, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // strlen
+    Spec { id: .Strlen, name: Name { a: 0x6e656c727473, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // incr
+    Spec { id: .Incr, name: Name { a: 0x72636e69, b: 0x0, c: 0x0 }, arity: 2, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // decr
+    Spec { id: .Decr, name: Name { a: 0x72636564, b: 0x0, c: 0x0 }, arity: 2, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // incrby
+    Spec { id: .Incrby, name: Name { a: 0x796272636e69, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // decrby
+    Spec { id: .Decrby, name: Name { a: 0x796272636564, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // incrbyfloat
+    Spec { id: .Incrbyfloat, name: Name { a: 0x6c66796272636e69, b: 0x74616f, c: 0x0 }, arity: 3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // getrange
+    Spec { id: .Getrange, name: Name { a: 0x65676e6172746567, b: 0x0, c: 0x0 }, arity: 4, flags: R, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // substr
+    Spec { id: .Substr, name: Name { a: 0x727473627573, b: 0x0, c: 0x0 }, arity: 4, flags: R, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // setrange
+    Spec { id: .Setrange, name: Name { a: 0x65676e6172746573, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .String, scope: .One },
+    // lcs
+    Spec { id: .Lcs, name: Name { a: 0x73636c, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 2, step: 1, topic: .String, scope: .Many },
+    // setbit
+    Spec { id: .Setbit, name: Name { a: 0x746962746573, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // getbit
+    Spec { id: .Getbit, name: Name { a: 0x746962746567, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // bitcount
+    Spec { id: .Bitcount, name: Name { a: 0x746e756f63746962, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // bitpos
+    Spec { id: .Bitpos, name: Name { a: 0x736f70746962, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // bitop
+    Spec { id: .Bitop, name: Name { a: 0x706f746962, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM, first: 2, last: -1, step: 1, topic: .Bitmap, scope: .Many },
+    // bitfield
+    Spec { id: .Bitfield, name: Name { a: 0x646c656966746962, b: 0x0, c: 0x0 }, arity: -2, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // bitfield_ro
+    Spec { id: .BitfieldRo, name: Name { a: 0x646c656966746962, b: 0x6f725f, c: 0x0 }, arity: -2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Bitmap, scope: .One },
+    // pfadd
+    Spec { id: .Pfadd, name: Name { a: 0x6464616670, b: 0x0, c: 0x0 }, arity: -2, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hyperloglog, scope: .One },
+    // pfcount
+    Spec { id: .Pfcount, name: Name { a: 0x746e756f636670, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: -1, step: 1, topic: .Hyperloglog, scope: .Many },
+    // pfmerge
+    Spec { id: .Pfmerge, name: Name { a: 0x656772656d6670, b: 0x0, c: 0x0 }, arity: -2, flags: W | OOM, first: 1, last: -1, step: 1, topic: .Hyperloglog, scope: .Many },
+    // pfdebug
+    Spec { id: .Pfdebug, name: Name { a: 0x67756265646670, b: 0x0, c: 0x0 }, arity: -3, flags: W, first: 2, last: 2, step: 1, topic: .Hyperloglog, scope: .One },
+    // pfselftest
+    Spec { id: .Pfselftest, name: Name { a: 0x6574666c65736670, b: 0x7473, c: 0x0 }, arity: 1, flags: R, first: 0, last: 0, step: 0, topic: .Hyperloglog, scope: .All },
+    // del
+    Spec { id: .Del, name: Name { a: 0x6c6564, b: 0x0, c: 0x0 }, arity: -2, flags: W, first: 1, last: -1, step: 1, topic: .Generic, scope: .Many },
+    // unlink
+    Spec { id: .Unlink, name: Name { a: 0x6b6e696c6e75, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: -1, step: 1, topic: .Generic, scope: .Many },
+    // exists
+    Spec { id: .Exists, name: Name { a: 0x737473697865, b: 0x0, c: 0x0 }, arity: -2, flags: R | FAST, first: 1, last: -1, step: 1, topic: .Generic, scope: .Many },
+    // touch
+    Spec { id: .Touch, name: Name { a: 0x6863756f74, b: 0x0, c: 0x0 }, arity: -2, flags: R | FAST, first: 1, last: -1, step: 1, topic: .Generic, scope: .Many },
+    // type
+    Spec { id: .Type, name: Name { a: 0x65707974, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // expire
+    Spec { id: .Expire, name: Name { a: 0x657269707865, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // pexpire
+    Spec { id: .Pexpire, name: Name { a: 0x65726970786570, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // expireat
+    Spec { id: .Expireat, name: Name { a: 0x7461657269707865, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // pexpireat
+    Spec { id: .Pexpireat, name: Name { a: 0x6165726970786570, b: 0x74, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // ttl
+    Spec { id: .Ttl, name: Name { a: 0x6c7474, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // pttl
+    Spec { id: .Pttl, name: Name { a: 0x6c747470, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // expiretime
+    Spec { id: .Expiretime, name: Name { a: 0x6974657269707865, b: 0x656d, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // pexpiretime
+    Spec { id: .Pexpiretime, name: Name { a: 0x7465726970786570, b: 0x656d69, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // persist
+    Spec { id: .Persist, name: Name { a: 0x74736973726570, b: 0x0, c: 0x0 }, arity: 2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // rename
+    Spec { id: .Rename, name: Name { a: 0x656d616e6572, b: 0x0, c: 0x0 }, arity: 3, flags: W, first: 1, last: 2, step: 1, topic: .Generic, scope: .Many },
+    // renamenx
+    Spec { id: .Renamenx, name: Name { a: 0x786e656d616e6572, b: 0x0, c: 0x0 }, arity: 3, flags: W | FAST, first: 1, last: 2, step: 1, topic: .Generic, scope: .Many },
+    // copy
+    Spec { id: .Copy, name: Name { a: 0x79706f63, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: 2, step: 1, topic: .Generic, scope: .Many },
+    // move
+    Spec { id: .Move, name: Name { a: 0x65766f6d, b: 0x0, c: 0x0 }, arity: 3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Generic, scope: .Many },
+    // keys
+    Spec { id: .Keys, name: Name { a: 0x7379656b, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 0, last: 0, step: 0, topic: .Generic, scope: .All },
+    // randomkey
+    Spec { id: .Randomkey, name: Name { a: 0x656b6d6f646e6172, b: 0x79, c: 0x0 }, arity: 1, flags: R, first: 0, last: 0, step: 0, topic: .Generic, scope: .All },
+    // scan
+    Spec { id: .Scan, name: Name { a: 0x6e616373, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 0, last: 0, step: 0, topic: .Generic, scope: .Server },
+    // dbsize
+    Spec { id: .Dbsize, name: Name { a: 0x657a69736264, b: 0x0, c: 0x0 }, arity: 1, flags: R | FAST, first: 0, last: 0, step: 0, topic: .Server, scope: .All },
+    // object
+    Spec { id: .Object, name: Name { a: 0x7463656a626f, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 2, last: 2, step: 1, topic: .Generic, scope: .One },
+    // dump
+    Spec { id: .Dump, name: Name { a: 0x706d7564, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // restore
+    Spec { id: .Restore, name: Name { a: 0x65726f74736572, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Generic, scope: .One },
+    // sort
+    Spec { id: .Sort, name: Name { a: 0x74726f73, b: 0x0, c: 0x0 }, arity: -2, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .Generic, scope: .All },
+    // sort_ro
+    Spec { id: .SortRo, name: Name { a: 0x6f725f74726f73, b: 0x0, c: 0x0 }, arity: -2, flags: R | MOV, first: 1, last: 1, step: 1, topic: .Generic, scope: .All },
+    // flushdb
+    Spec { id: .Flushdb, name: Name { a: 0x62646873756c66, b: 0x0, c: 0x0 }, arity: -1, flags: W, first: 0, last: 0, step: 0, topic: .Server, scope: .All },
+    // flushall
+    Spec { id: .Flushall, name: Name { a: 0x6c6c616873756c66, b: 0x0, c: 0x0 }, arity: -1, flags: W, first: 0, last: 0, step: 0, topic: .Server, scope: .All },
+    // swapdb
+    Spec { id: .Swapdb, name: Name { a: 0x626470617773, b: 0x0, c: 0x0 }, arity: 3, flags: W | FAST, first: 0, last: 0, step: 0, topic: .Server, scope: .All },
+    // memory
+    Spec { id: .Memory, name: Name { a: 0x79726f6d656d, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 2, last: 2, step: 1, topic: .Server, scope: .Server },
+    // lpush
+    Spec { id: .Lpush, name: Name { a: 0x687375706c, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // rpush
+    Spec { id: .Rpush, name: Name { a: 0x6873757072, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lpushx
+    Spec { id: .Lpushx, name: Name { a: 0x78687375706c, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // rpushx
+    Spec { id: .Rpushx, name: Name { a: 0x786873757072, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lpop
+    Spec { id: .Lpop, name: Name { a: 0x706f706c, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // rpop
+    Spec { id: .Rpop, name: Name { a: 0x706f7072, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // llen
+    Spec { id: .Llen, name: Name { a: 0x6e656c6c, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lrange
+    Spec { id: .Lrange, name: Name { a: 0x65676e61726c, b: 0x0, c: 0x0 }, arity: 4, flags: R, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lindex
+    Spec { id: .Lindex, name: Name { a: 0x7865646e696c, b: 0x0, c: 0x0 }, arity: 3, flags: R, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lset
+    Spec { id: .Lset, name: Name { a: 0x7465736c, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // linsert
+    Spec { id: .Linsert, name: Name { a: 0x747265736e696c, b: 0x0, c: 0x0 }, arity: 5, flags: W | OOM, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lrem
+    Spec { id: .Lrem, name: Name { a: 0x6d65726c, b: 0x0, c: 0x0 }, arity: 4, flags: W, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // ltrim
+    Spec { id: .Ltrim, name: Name { a: 0x6d6972746c, b: 0x0, c: 0x0 }, arity: 4, flags: W, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lpos
+    Spec { id: .Lpos, name: Name { a: 0x736f706c, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .List, scope: .One },
+    // lmove
+    Spec { id: .Lmove, name: Name { a: 0x65766f6d6c, b: 0x0, c: 0x0 }, arity: 5, flags: W | OOM, first: 1, last: 2, step: 1, topic: .List, scope: .Many },
+    // rpoplpush
+    Spec { id: .Rpoplpush, name: Name { a: 0x7375706c706f7072, b: 0x68, c: 0x0 }, arity: 3, flags: W | OOM, first: 1, last: 2, step: 1, topic: .List, scope: .Many },
+    // lmpop
+    Spec { id: .Lmpop, name: Name { a: 0x706f706d6c, b: 0x0, c: 0x0 }, arity: -4, flags: W | MOV, first: 0, last: 0, step: 0, topic: .List, scope: .Asks },
+    // blpop
+    Spec { id: .Blpop, name: Name { a: 0x706f706c62, b: 0x0, c: 0x0 }, arity: -3, flags: W | BLK, first: 1, last: -2, step: 1, topic: .List, scope: .Many },
+    // brpop
+    Spec { id: .Brpop, name: Name { a: 0x706f707262, b: 0x0, c: 0x0 }, arity: -3, flags: W | BLK, first: 1, last: -2, step: 1, topic: .List, scope: .Many },
+    // blmove
+    Spec { id: .Blmove, name: Name { a: 0x65766f6d6c62, b: 0x0, c: 0x0 }, arity: 6, flags: W | OOM | BLK, first: 1, last: 2, step: 1, topic: .List, scope: .Many },
+    // brpoplpush
+    Spec { id: .Brpoplpush, name: Name { a: 0x75706c706f707262, b: 0x6873, c: 0x0 }, arity: 4, flags: W | OOM | BLK, first: 1, last: 2, step: 1, topic: .List, scope: .Many },
+    // blmpop
+    Spec { id: .Blmpop, name: Name { a: 0x706f706d6c62, b: 0x0, c: 0x0 }, arity: -5, flags: W | BLK | MOV, first: 0, last: 0, step: 0, topic: .List, scope: .Asks },
+    // hset
+    Spec { id: .Hset, name: Name { a: 0x74657368, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hsetnx
+    Spec { id: .Hsetnx, name: Name { a: 0x786e74657368, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hmset
+    Spec { id: .Hmset, name: Name { a: 0x7465736d68, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hget
+    Spec { id: .Hget, name: Name { a: 0x74656768, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hmget
+    Spec { id: .Hmget, name: Name { a: 0x7465676d68, b: 0x0, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hgetall
+    Spec { id: .Hgetall, name: Name { a: 0x6c6c6174656768, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hkeys
+    Spec { id: .Hkeys, name: Name { a: 0x7379656b68, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hvals
+    Spec { id: .Hvals, name: Name { a: 0x736c617668, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hdel
+    Spec { id: .Hdel, name: Name { a: 0x6c656468, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hexists
+    Spec { id: .Hexists, name: Name { a: 0x73747369786568, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hlen
+    Spec { id: .Hlen, name: Name { a: 0x6e656c68, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hstrlen
+    Spec { id: .Hstrlen, name: Name { a: 0x6e656c72747368, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hincrby
+    Spec { id: .Hincrby, name: Name { a: 0x796272636e6968, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hincrbyfloat
+    Spec { id: .Hincrbyfloat, name: Name { a: 0x66796272636e6968, b: 0x74616f6c, c: 0x0 }, arity: 4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hrandfield
+    Spec { id: .Hrandfield, name: Name { a: 0x656966646e617268, b: 0x646c, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hscan
+    Spec { id: .Hscan, name: Name { a: 0x6e61637368, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hexpire
+    Spec { id: .Hexpire, name: Name { a: 0x65726970786568, b: 0x0, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hpexpire
+    Spec { id: .Hpexpire, name: Name { a: 0x6572697078657068, b: 0x0, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hexpireat
+    Spec { id: .Hexpireat, name: Name { a: 0x6165726970786568, b: 0x74, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hpexpireat
+    Spec { id: .Hpexpireat, name: Name { a: 0x6572697078657068, b: 0x7461, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // httl
+    Spec { id: .Httl, name: Name { a: 0x6c747468, b: 0x0, c: 0x0 }, arity: -5, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hpttl
+    Spec { id: .Hpttl, name: Name { a: 0x6c74747068, b: 0x0, c: 0x0 }, arity: -5, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hexpiretime
+    Spec { id: .Hexpiretime, name: Name { a: 0x7465726970786568, b: 0x656d69, c: 0x0 }, arity: -5, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hpexpiretime
+    Spec { id: .Hpexpiretime, name: Name { a: 0x6572697078657068, b: 0x656d6974, c: 0x0 }, arity: -5, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hpersist
+    Spec { id: .Hpersist, name: Name { a: 0x7473697372657068, b: 0x0, c: 0x0 }, arity: -5, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hgetdel
+    Spec { id: .Hgetdel, name: Name { a: 0x6c656474656768, b: 0x0, c: 0x0 }, arity: -5, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hgetex
+    Spec { id: .Hgetex, name: Name { a: 0x786574656768, b: 0x0, c: 0x0 }, arity: -5, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // hsetex
+    Spec { id: .Hsetex, name: Name { a: 0x786574657368, b: 0x0, c: 0x0 }, arity: -6, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Hash, scope: .One },
+    // sadd
+    Spec { id: .Sadd, name: Name { a: 0x64646173, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // srem
+    Spec { id: .Srem, name: Name { a: 0x6d657273, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // smembers
+    Spec { id: .Smembers, name: Name { a: 0x737265626d656d73, b: 0x0, c: 0x0 }, arity: 2, flags: R, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // sismember
+    Spec { id: .Sismember, name: Name { a: 0x65626d656d736973, b: 0x72, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // smismember
+    Spec { id: .Smismember, name: Name { a: 0x626d656d73696d73, b: 0x7265, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // scard
+    Spec { id: .Scard, name: Name { a: 0x6472616373, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // spop
+    Spec { id: .Spop, name: Name { a: 0x706f7073, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // srandmember
+    Spec { id: .Srandmember, name: Name { a: 0x6d656d646e617273, b: 0x726562, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // sscan
+    Spec { id: .Sscan, name: Name { a: 0x6e61637373, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Set, scope: .One },
+    // smove
+    Spec { id: .Smove, name: Name { a: 0x65766f6d73, b: 0x0, c: 0x0 }, arity: 4, flags: W | FAST, first: 1, last: 2, step: 1, topic: .Set, scope: .Many },
+    // sinter
+    Spec { id: .Sinter, name: Name { a: 0x7265746e6973, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sunion
+    Spec { id: .Sunion, name: Name { a: 0x6e6f696e7573, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sdiff
+    Spec { id: .Sdiff, name: Name { a: 0x6666696473, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sinterstore
+    Spec { id: .Sinterstore, name: Name { a: 0x74737265746e6973, b: 0x65726f, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sunionstore
+    Spec { id: .Sunionstore, name: Name { a: 0x74736e6f696e7573, b: 0x65726f, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sdiffstore
+    Spec { id: .Sdiffstore, name: Name { a: 0x6f74736666696473, b: 0x6572, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: -1, step: 1, topic: .Set, scope: .Many },
+    // sintercard
+    Spec { id: .Sintercard, name: Name { a: 0x61637265746e6973, b: 0x6472, c: 0x0 }, arity: -3, flags: R | MOV, first: 0, last: 0, step: 0, topic: .Set, scope: .Asks },
+    // zadd
+    Spec { id: .Zadd, name: Name { a: 0x6464617a, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zincrby
+    Spec { id: .Zincrby, name: Name { a: 0x796272636e697a, b: 0x0, c: 0x0 }, arity: 4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrem
+    Spec { id: .Zrem, name: Name { a: 0x6d65727a, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zscore
+    Spec { id: .Zscore, name: Name { a: 0x65726f63737a, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zmscore
+    Spec { id: .Zmscore, name: Name { a: 0x65726f63736d7a, b: 0x0, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zcard
+    Spec { id: .Zcard, name: Name { a: 0x647261637a, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zcount
+    Spec { id: .Zcount, name: Name { a: 0x746e756f637a, b: 0x0, c: 0x0 }, arity: 4, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zlexcount
+    Spec { id: .Zlexcount, name: Name { a: 0x6e756f6378656c7a, b: 0x74, c: 0x0 }, arity: 4, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrank
+    Spec { id: .Zrank, name: Name { a: 0x6b6e61727a, b: 0x0, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrevrank
+    Spec { id: .Zrevrank, name: Name { a: 0x6b6e61727665727a, b: 0x0, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrange
+    Spec { id: .Zrange, name: Name { a: 0x65676e61727a, b: 0x0, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrevrange
+    Spec { id: .Zrevrange, name: Name { a: 0x676e61727665727a, b: 0x65, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrangebyscore
+    Spec { id: .Zrangebyscore, name: Name { a: 0x796265676e61727a, b: 0x65726f6373, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrevrangebyscore
+    Spec { id: .Zrevrangebyscore, name: Name { a: 0x676e61727665727a, b: 0x65726f6373796265, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrangebylex
+    Spec { id: .Zrangebylex, name: Name { a: 0x796265676e61727a, b: 0x78656c, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrevrangebylex
+    Spec { id: .Zrevrangebylex, name: Name { a: 0x676e61727665727a, b: 0x78656c796265, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zrangestore
+    Spec { id: .Zrangestore, name: Name { a: 0x747365676e61727a, b: 0x65726f, c: 0x0 }, arity: -5, flags: W | OOM, first: 1, last: 2, step: 1, topic: .SortedSet, scope: .Many },
+    // zremrangebyrank
+    Spec { id: .Zremrangebyrank, name: Name { a: 0x676e61726d65727a, b: 0x6b6e6172796265, c: 0x0 }, arity: 4, flags: W, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zremrangebyscore
+    Spec { id: .Zremrangebyscore, name: Name { a: 0x676e61726d65727a, b: 0x65726f6373796265, c: 0x0 }, arity: 4, flags: W, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zremrangebylex
+    Spec { id: .Zremrangebylex, name: Name { a: 0x676e61726d65727a, b: 0x78656c796265, c: 0x0 }, arity: 4, flags: W, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zpopmin
+    Spec { id: .Zpopmin, name: Name { a: 0x6e696d706f707a, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zpopmax
+    Spec { id: .Zpopmax, name: Name { a: 0x78616d706f707a, b: 0x0, c: 0x0 }, arity: -2, flags: W | FAST, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // bzpopmin
+    Spec { id: .Bzpopmin, name: Name { a: 0x6e696d706f707a62, b: 0x0, c: 0x0 }, arity: -3, flags: W | BLK | FAST, first: 1, last: -2, step: 1, topic: .SortedSet, scope: .Many },
+    // bzpopmax
+    Spec { id: .Bzpopmax, name: Name { a: 0x78616d706f707a62, b: 0x0, c: 0x0 }, arity: -3, flags: W | BLK | FAST, first: 1, last: -2, step: 1, topic: .SortedSet, scope: .Many },
+    // zmpop
+    Spec { id: .Zmpop, name: Name { a: 0x706f706d7a, b: 0x0, c: 0x0 }, arity: -4, flags: W | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // bzmpop
+    Spec { id: .Bzmpop, name: Name { a: 0x706f706d7a62, b: 0x0, c: 0x0 }, arity: -5, flags: W | BLK | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // zrandmember
+    Spec { id: .Zrandmember, name: Name { a: 0x6d656d646e61727a, b: 0x726562, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zscan
+    Spec { id: .Zscan, name: Name { a: 0x6e6163737a, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .One },
+    // zunion
+    Spec { id: .Zunion, name: Name { a: 0x6e6f696e757a, b: 0x0, c: 0x0 }, arity: -3, flags: R | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // zinter
+    Spec { id: .Zinter, name: Name { a: 0x7265746e697a, b: 0x0, c: 0x0 }, arity: -3, flags: R | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // zdiff
+    Spec { id: .Zdiff, name: Name { a: 0x666669647a, b: 0x0, c: 0x0 }, arity: -3, flags: R | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // zunionstore
+    Spec { id: .Zunionstore, name: Name { a: 0x74736e6f696e757a, b: 0x65726f, c: 0x0 }, arity: -4, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .Asks },
+    // zinterstore
+    Spec { id: .Zinterstore, name: Name { a: 0x74737265746e697a, b: 0x65726f, c: 0x0 }, arity: -4, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .Asks },
+    // zdiffstore
+    Spec { id: .Zdiffstore, name: Name { a: 0x6f7473666669647a, b: 0x6572, c: 0x0 }, arity: -4, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .SortedSet, scope: .Asks },
+    // zintercard
+    Spec { id: .Zintercard, name: Name { a: 0x61637265746e697a, b: 0x6472, c: 0x0 }, arity: -3, flags: R | MOV, first: 0, last: 0, step: 0, topic: .SortedSet, scope: .Asks },
+    // geoadd
+    Spec { id: .Geoadd, name: Name { a: 0x6464616f6567, b: 0x0, c: 0x0 }, arity: -5, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Geo, scope: .One },
+    // geopos
+    Spec { id: .Geopos, name: Name { a: 0x736f706f6567, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .One },
+    // geodist
+    Spec { id: .Geodist, name: Name { a: 0x747369646f6567, b: 0x0, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .One },
+    // geohash
+    Spec { id: .Geohash, name: Name { a: 0x687361686f6567, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .One },
+    // geosearch
+    Spec { id: .Geosearch, name: Name { a: 0x63726165736f6567, b: 0x68, c: 0x0 }, arity: -7, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .One },
+    // geosearchstore
+    Spec { id: .Geosearchstore, name: Name { a: 0x63726165736f6567, b: 0x65726f747368, c: 0x0 }, arity: -8, flags: W | OOM, first: 1, last: 2, step: 1, topic: .Geo, scope: .Many },
+    // georadius
+    Spec { id: .Georadius, name: Name { a: 0x75696461726f6567, b: 0x73, c: 0x0 }, arity: -6, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .Geo, scope: .Asks },
+    // georadius_ro
+    Spec { id: .GeoradiusRo, name: Name { a: 0x75696461726f6567, b: 0x6f725f73, c: 0x0 }, arity: -6, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .Asks },
+    // georadiusbymember
+    Spec { id: .Georadiusbymember, name: Name { a: 0x75696461726f6567, b: 0x65626d656d796273, c: 0x72 }, arity: -5, flags: W | OOM | MOV, first: 1, last: 1, step: 1, topic: .Geo, scope: .Asks },
+    // georadiusbymember_ro
+    Spec { id: .GeoradiusbymemberRo, name: Name { a: 0x75696461726f6567, b: 0x65626d656d796273, c: 0x6f725f72 }, arity: -5, flags: R, first: 1, last: 1, step: 1, topic: .Geo, scope: .Asks },
+    // xadd
+    Spec { id: .Xadd, name: Name { a: 0x64646178, b: 0x0, c: 0x0 }, arity: -5, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xlen
+    Spec { id: .Xlen, name: Name { a: 0x6e656c78, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xrange
+    Spec { id: .Xrange, name: Name { a: 0x65676e617278, b: 0x0, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xrevrange
+    Spec { id: .Xrevrange, name: Name { a: 0x676e617276657278, b: 0x65, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xread
+    Spec { id: .Xread, name: Name { a: 0x6461657278, b: 0x0, c: 0x0 }, arity: -4, flags: R | BLK | MOV, first: 0, last: 0, step: 0, topic: .Stream, scope: .Asks },
+    // xreadgroup
+    Spec { id: .Xreadgroup, name: Name { a: 0x6f72676461657278, b: 0x7075, c: 0x0 }, arity: -7, flags: W | BLK | MOV, first: 0, last: 0, step: 0, topic: .Stream, scope: .Asks },
+    // xgroup
+    Spec { id: .Xgroup, name: Name { a: 0x70756f726778, b: 0x0, c: 0x0 }, arity: -2, flags: W | OOM, first: 2, last: 2, step: 1, topic: .Stream, scope: .One },
+    // xack
+    Spec { id: .Xack, name: Name { a: 0x6b636178, b: 0x0, c: 0x0 }, arity: -4, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xpending
+    Spec { id: .Xpending, name: Name { a: 0x676e69646e657078, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xclaim
+    Spec { id: .Xclaim, name: Name { a: 0x6d69616c6378, b: 0x0, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xautoclaim
+    Spec { id: .Xautoclaim, name: Name { a: 0x616c636f74756178, b: 0x6d69, c: 0x0 }, arity: -6, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xinfo
+    Spec { id: .Xinfo, name: Name { a: 0x6f666e6978, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 2, last: 2, step: 1, topic: .Stream, scope: .One },
+    // xdel
+    Spec { id: .Xdel, name: Name { a: 0x6c656478, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xtrim
+    Spec { id: .Xtrim, name: Name { a: 0x6d69727478, b: 0x0, c: 0x0 }, arity: -4, flags: W, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // xsetid
+    Spec { id: .Xsetid, name: Name { a: 0x646974657378, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Stream, scope: .One },
+    // qpush
+    Spec { id: .Qpush, name: Name { a: 0x6873757071, b: 0x0, c: 0x0 }, arity: -3, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qpop
+    Spec { id: .Qpop, name: Name { a: 0x706f7071, b: 0x0, c: 0x0 }, arity: -2, flags: W | BLK | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qack
+    Spec { id: .Qack, name: Name { a: 0x6b636171, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qnack
+    Spec { id: .Qnack, name: Name { a: 0x6b63616e71, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qextend
+    Spec { id: .Qextend, name: Name { a: 0x646e6574786571, b: 0x0, c: 0x0 }, arity: 4, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qretry
+    Spec { id: .Qretry, name: Name { a: 0x797274657271, b: 0x0, c: 0x0 }, arity: -3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qinfo
+    Spec { id: .Qinfo, name: Name { a: 0x6f666e6971, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // qlist
+    Spec { id: .Qlist, name: Name { a: 0x7473696c71, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Queue, scope: .One },
+    // lock
+    Spec { id: .Lock, name: Name { a: 0x6b636f6c, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM | BLK | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // unlock
+    Spec { id: .Unlock, name: Name { a: 0x6b636f6c6e75, b: 0x0, c: 0x0 }, arity: 3, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // renew
+    Spec { id: .Renew, name: Name { a: 0x77656e6572, b: 0x0, c: 0x0 }, arity: 4, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // throttle
+    Spec { id: .Throttle, name: Name { a: 0x656c74746f726874, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // cl.throttle
+    Spec { id: .ClThrottle, name: Name { a: 0x746f7268742e6c63, b: 0x656c74, c: 0x0 }, arity: -5, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // fetch
+    Spec { id: .Fetch, name: Name { a: 0x6863746566, b: 0x0, c: 0x0 }, arity: -2, flags: W | BLK | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // fill
+    Spec { id: .Fill, name: Name { a: 0x6c6c6966, b: 0x0, c: 0x0 }, arity: 5, flags: W | OOM | FAST, first: 1, last: 1, step: 1, topic: .Primitive, scope: .One },
+    // json.set
+    Spec { id: .JsonSet, name: Name { a: 0x7465732e6e6f736a, b: 0x0, c: 0x0 }, arity: -4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.get
+    Spec { id: .JsonGet, name: Name { a: 0x7465672e6e6f736a, b: 0x0, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.mget
+    Spec { id: .JsonMget, name: Name { a: 0x65676d2e6e6f736a, b: 0x74, c: 0x0 }, arity: -3, flags: R, first: 1, last: -2, step: 1, topic: .Json, scope: .Many },
+    // json.mset
+    Spec { id: .JsonMset, name: Name { a: 0x65736d2e6e6f736a, b: 0x74, c: 0x0 }, arity: -4, flags: W | OOM, first: 1, last: -1, step: 3, topic: .Json, scope: .Many },
+    // json.merge
+    Spec { id: .JsonMerge, name: Name { a: 0x72656d2e6e6f736a, b: 0x6567, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.del
+    Spec { id: .JsonDel, name: Name { a: 0x6c65642e6e6f736a, b: 0x0, c: 0x0 }, arity: -2, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.forget
+    Spec { id: .JsonForget, name: Name { a: 0x726f662e6e6f736a, b: 0x746567, c: 0x0 }, arity: -2, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.type
+    Spec { id: .JsonType, name: Name { a: 0x7079742e6e6f736a, b: 0x65, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.numincrby
+    Spec { id: .JsonNumincrby, name: Name { a: 0x6d756e2e6e6f736a, b: 0x796272636e69, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.nummultby
+    Spec { id: .JsonNummultby, name: Name { a: 0x6d756e2e6e6f736a, b: 0x7962746c756d, c: 0x0 }, arity: 4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.strappend
+    Spec { id: .JsonStrappend, name: Name { a: 0x7274732e6e6f736a, b: 0x646e65707061, c: 0x0 }, arity: -3, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.strlen
+    Spec { id: .JsonStrlen, name: Name { a: 0x7274732e6e6f736a, b: 0x6e656c, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrappend
+    Spec { id: .JsonArrappend, name: Name { a: 0x7272612e6e6f736a, b: 0x646e65707061, c: 0x0 }, arity: -4, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrindex
+    Spec { id: .JsonArrindex, name: Name { a: 0x7272612e6e6f736a, b: 0x7865646e69, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrinsert
+    Spec { id: .JsonArrinsert, name: Name { a: 0x7272612e6e6f736a, b: 0x747265736e69, c: 0x0 }, arity: -5, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrlen
+    Spec { id: .JsonArrlen, name: Name { a: 0x7272612e6e6f736a, b: 0x6e656c, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrpop
+    Spec { id: .JsonArrpop, name: Name { a: 0x7272612e6e6f736a, b: 0x706f70, c: 0x0 }, arity: -2, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.arrtrim
+    Spec { id: .JsonArrtrim, name: Name { a: 0x7272612e6e6f736a, b: 0x6d697274, c: 0x0 }, arity: 5, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.objkeys
+    Spec { id: .JsonObjkeys, name: Name { a: 0x6a626f2e6e6f736a, b: 0x7379656b, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.objlen
+    Spec { id: .JsonObjlen, name: Name { a: 0x6a626f2e6e6f736a, b: 0x6e656c, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.toggle
+    Spec { id: .JsonToggle, name: Name { a: 0x676f742e6e6f736a, b: 0x656c67, c: 0x0 }, arity: 3, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // json.clear
+    Spec { id: .JsonClear, name: Name { a: 0x656c632e6e6f736a, b: 0x7261, c: 0x0 }, arity: -2, flags: W, first: 1, last: 1, step: 1, topic: .Json, scope: .One },
+    // vadd
+    Spec { id: .Vadd, name: Name { a: 0x64646176, b: 0x0, c: 0x0 }, arity: -5, flags: W | OOM, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vsim
+    Spec { id: .Vsim, name: Name { a: 0x6d697376, b: 0x0, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vrem
+    Spec { id: .Vrem, name: Name { a: 0x6d657276, b: 0x0, c: 0x0 }, arity: 3, flags: W, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vcard
+    Spec { id: .Vcard, name: Name { a: 0x6472616376, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vdim
+    Spec { id: .Vdim, name: Name { a: 0x6d696476, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vemb
+    Spec { id: .Vemb, name: Name { a: 0x626d6576, b: 0x0, c: 0x0 }, arity: -3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vinfo
+    Spec { id: .Vinfo, name: Name { a: 0x6f666e6976, b: 0x0, c: 0x0 }, arity: 2, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vismember
+    Spec { id: .Vismember, name: Name { a: 0x65626d656d736976, b: 0x72, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vrandmember
+    Spec { id: .Vrandmember, name: Name { a: 0x6d656d646e617276, b: 0x726562, c: 0x0 }, arity: -2, flags: R, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vsetattr
+    Spec { id: .Vsetattr, name: Name { a: 0x7274746174657376, b: 0x0, c: 0x0 }, arity: 4, flags: W | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vgetattr
+    Spec { id: .Vgetattr, name: Name { a: 0x7274746174656776, b: 0x0, c: 0x0 }, arity: 3, flags: R | FAST, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vlinks
+    Spec { id: .Vlinks, name: Name { a: 0x736b6e696c76, b: 0x0, c: 0x0 }, arity: -3, flags: R, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // vrange
+    Spec { id: .Vrange, name: Name { a: 0x65676e617276, b: 0x0, c: 0x0 }, arity: -4, flags: R, first: 1, last: 1, step: 1, topic: .Vector, scope: .One },
+    // ping
+    Spec { id: .Ping, name: Name { a: 0x676e6970, b: 0x0, c: 0x0 }, arity: -1, flags: FAST, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // echo
+    Spec { id: .Echo, name: Name { a: 0x6f686365, b: 0x0, c: 0x0 }, arity: 2, flags: FAST, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // hello
+    Spec { id: .Hello, name: Name { a: 0x6f6c6c6568, b: 0x0, c: 0x0 }, arity: -1, flags: FAST | NOS | NOAUTH, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // auth
+    Spec { id: .Auth, name: Name { a: 0x68747561, b: 0x0, c: 0x0 }, arity: -2, flags: FAST | NOS | NOAUTH, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // quit
+    Spec { id: .Quit, name: Name { a: 0x74697571, b: 0x0, c: 0x0 }, arity: -1, flags: FAST | NOS | NOAUTH, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // reset
+    Spec { id: .Reset, name: Name { a: 0x7465736572, b: 0x0, c: 0x0 }, arity: 1, flags: FAST | NOS | NOAUTH, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // select
+    Spec { id: .Select, name: Name { a: 0x7463656c6573, b: 0x0, c: 0x0 }, arity: 2, flags: FAST, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // client
+    Spec { id: .Client, name: Name { a: 0x746e65696c63, b: 0x0, c: 0x0 }, arity: -2, flags: NOS, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // command
+    Spec { id: .Command, name: Name { a: 0x646e616d6d6f63, b: 0x0, c: 0x0 }, arity: -1, flags: 0, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // info
+    Spec { id: .Info, name: Name { a: 0x6f666e69, b: 0x0, c: 0x0 }, arity: -1, flags: 0, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // config
+    Spec { id: .Config, name: Name { a: 0x6769666e6f63, b: 0x0, c: 0x0 }, arity: -2, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // time
+    Spec { id: .Time, name: Name { a: 0x656d6974, b: 0x0, c: 0x0 }, arity: 1, flags: FAST, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // save
+    Spec { id: .Save, name: Name { a: 0x65766173, b: 0x0, c: 0x0 }, arity: -1, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // bgsave
+    Spec { id: .Bgsave, name: Name { a: 0x657661736762, b: 0x0, c: 0x0 }, arity: -1, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // bgrewriteaof
+    Spec { id: .Bgrewriteaof, name: Name { a: 0x7469727765726762, b: 0x666f6165, c: 0x0 }, arity: 1, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // lastsave
+    Spec { id: .Lastsave, name: Name { a: 0x657661737473616c, b: 0x0, c: 0x0 }, arity: 1, flags: FAST, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // shutdown
+    Spec { id: .Shutdown, name: Name { a: 0x6e776f6474756873, b: 0x0, c: 0x0 }, arity: -1, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // debug
+    Spec { id: .Debug, name: Name { a: 0x6775626564, b: 0x0, c: 0x0 }, arity: -2, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // slowlog
+    Spec { id: .Slowlog, name: Name { a: 0x676f6c776f6c73, b: 0x0, c: 0x0 }, arity: -2, flags: ADM, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // latency
+    Spec { id: .Latency, name: Name { a: 0x79636e6574616c, b: 0x0, c: 0x0 }, arity: -2, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // monitor
+    Spec { id: .Monitor, name: Name { a: 0x726f74696e6f6d, b: 0x0, c: 0x0 }, arity: 1, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // role
+    Spec { id: .Role, name: Name { a: 0x656c6f72, b: 0x0, c: 0x0 }, arity: 1, flags: FAST | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // wait
+    Spec { id: .Wait, name: Name { a: 0x74696177, b: 0x0, c: 0x0 }, arity: 3, flags: BLK, first: 0, last: 0, step: 0, topic: .Generic, scope: .Server },
+    // waitaof
+    Spec { id: .Waitaof, name: Name { a: 0x666f6174696177, b: 0x0, c: 0x0 }, arity: 4, flags: BLK, first: 0, last: 0, step: 0, topic: .Generic, scope: .Server },
+    // acl
+    Spec { id: .Acl, name: Name { a: 0x6c6361, b: 0x0, c: 0x0 }, arity: -2, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // multi
+    Spec { id: .Multi, name: Name { a: 0x69746c756d, b: 0x0, c: 0x0 }, arity: 1, flags: FAST | NOS, first: 0, last: 0, step: 0, topic: .Transactions, scope: .Server },
+    // exec
+    Spec { id: .Exec, name: Name { a: 0x63657865, b: 0x0, c: 0x0 }, arity: 1, flags: NOS, first: 0, last: 0, step: 0, topic: .Transactions, scope: .Server },
+    // discard
+    Spec { id: .Discard, name: Name { a: 0x64726163736964, b: 0x0, c: 0x0 }, arity: 1, flags: FAST | NOS, first: 0, last: 0, step: 0, topic: .Transactions, scope: .Server },
+    // watch
+    Spec { id: .Watch, name: Name { a: 0x6863746177, b: 0x0, c: 0x0 }, arity: -2, flags: FAST | NOS, first: 1, last: -1, step: 1, topic: .Transactions, scope: .Server },
+    // unwatch
+    Spec { id: .Unwatch, name: Name { a: 0x68637461776e75, b: 0x0, c: 0x0 }, arity: 1, flags: FAST | NOS, first: 0, last: 0, step: 0, topic: .Transactions, scope: .Server },
+    // subscribe
+    Spec { id: .Subscribe, name: Name { a: 0x6269726373627573, b: 0x65, c: 0x0 }, arity: -2, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // unsubscribe
+    Spec { id: .Unsubscribe, name: Name { a: 0x7263736275736e75, b: 0x656269, c: 0x0 }, arity: -1, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // psubscribe
+    Spec { id: .Psubscribe, name: Name { a: 0x6972637362757370, b: 0x6562, c: 0x0 }, arity: -2, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // punsubscribe
+    Spec { id: .Punsubscribe, name: Name { a: 0x63736275736e7570, b: 0x65626972, c: 0x0 }, arity: -1, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // ssubscribe
+    Spec { id: .Ssubscribe, name: Name { a: 0x6972637362757373, b: 0x6562, c: 0x0 }, arity: -2, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // sunsubscribe
+    Spec { id: .Sunsubscribe, name: Name { a: 0x63736275736e7573, b: 0x65626972, c: 0x0 }, arity: -1, flags: PUB | NOS, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // publish
+    Spec { id: .Publish, name: Name { a: 0x6873696c627570, b: 0x0, c: 0x0 }, arity: 3, flags: PUB | FAST, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // spublish
+    Spec { id: .Spublish, name: Name { a: 0x6873696c62757073, b: 0x0, c: 0x0 }, arity: 3, flags: PUB | FAST, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // pubsub
+    Spec { id: .Pubsub, name: Name { a: 0x627573627570, b: 0x0, c: 0x0 }, arity: -2, flags: PUB, first: 0, last: 0, step: 0, topic: .Pubsub, scope: .Server },
+    // eval
+    Spec { id: .Eval, name: Name { a: 0x6c617665, b: 0x0, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // evalsha
+    Spec { id: .Evalsha, name: Name { a: 0x6168736c617665, b: 0x0, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // eval_ro
+    Spec { id: .EvalRo, name: Name { a: 0x6f725f6c617665, b: 0x0, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // evalsha_ro
+    Spec { id: .EvalshaRo, name: Name { a: 0x5f6168736c617665, b: 0x6f72, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // script
+    Spec { id: .Script, name: Name { a: 0x747069726373, b: 0x0, c: 0x0 }, arity: -2, flags: NOS, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // fcall
+    Spec { id: .Fcall, name: Name { a: 0x6c6c616366, b: 0x0, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // fcall_ro
+    Spec { id: .FcallRo, name: Name { a: 0x6f725f6c6c616366, b: 0x0, c: 0x0 }, arity: -3, flags: NOS | MOV | SCR, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // function
+    Spec { id: .Function, name: Name { a: 0x6e6f6974636e7566, b: 0x0, c: 0x0 }, arity: -2, flags: NOS, first: 0, last: 0, step: 0, topic: .Scripting, scope: .Server },
+    // history
+    Spec { id: .History, name: Name { a: 0x79726f74736968, b: 0x0, c: 0x0 }, arity: -2, flags: R | NOS, first: 1, last: 1, step: 1, topic: .History, scope: .Server },
+    // asof
+    Spec { id: .Asof, name: Name { a: 0x666f7361, b: 0x0, c: 0x0 }, arity: -3, flags: R | NOS, first: 0, last: 0, step: 0, topic: .History, scope: .Server },
+    // revert
+    Spec { id: .Revert, name: Name { a: 0x747265766572, b: 0x0, c: 0x0 }, arity: 3, flags: W | OOM | NOS, first: 1, last: 1, step: 1, topic: .History, scope: .Server },
+    // cluster
+    Spec { id: .Cluster, name: Name { a: 0x72657473756c63, b: 0x0, c: 0x0 }, arity: -2, flags: 0, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+    // readonly
+    Spec { id: .Readonly, name: Name { a: 0x796c6e6f64616572, b: 0x0, c: 0x0 }, arity: 1, flags: FAST, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // readwrite
+    Spec { id: .Readwrite, name: Name { a: 0x7469727764616572, b: 0x65, c: 0x0 }, arity: 1, flags: FAST, first: 0, last: 0, step: 0, topic: .Connection, scope: .Server },
+    // module
+    Spec { id: .Module, name: Name { a: 0x656c75646f6d, b: 0x0, c: 0x0 }, arity: -2, flags: ADM | NOS, first: 0, last: 0, step: 0, topic: .Server, scope: .Server },
+]
+
+/// The subcommands of a command, each with how many arguments it takes. Empty for commands without.
+pub fn subs_of(id: Cmd) -> str {
+    match id {
+        .Acl => "users:2 deluser:-3 setuser:-3 save:2 load:2 getuser:3 whoami:2 genpass:-2 log:-2 dryrun:-4 cat:-2 help:2 list:2"
+        .Client => "tracking:-3 kill:-3 pause:-3 unpause:2 reply:3 setinfo:4 unblock:-3 trackinginfo:2 id:2 caching:3 setname:3 no-touch:3 info:2 no-evict:3 getname:2 help:2 capa:-3 list:-2 getredir:2"
+        .Module => "load:-3 unload:3 help:2 list:2 loadex:-3"
+        .Script => "flush:-2 load:3 debug:3 exists:-3 show:3 kill:2 help:2"
+        .Cluster => "nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2 myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2"
+        .Function => "restore:-3 stats:2 flush:-2 load:-3 dump:2 delete:3 help:2 kill:2 list:-2"
+        .Slowlog => "len:2 reset:2 help:2 get:-2"
+        .Object => "freq:3 encoding:3 help:2 idletime:3 refcount:3"
+        .Xinfo => "help:2 consumers:4 stream:-3 groups:3"
+        .Config => "rewrite:2 set:-4 resetstat:2 get:-3 help:2"
+        .Latency => "history:3 graph:3 doctor:2 reset:-2 latest:2 help:2 histogram:-2"
+        .Memory => "purge:2 doctor:2 malloc-stats:2 help:2 usage:-3 stats:2"
+        .Xgroup => "setid:-5 createconsumer:5 create:-5 destroy:4 delconsumer:5 help:2"
+        .Command => "info:-2 getkeysandflags:-3 count:2 help:2 list:-2 docs:-2 getkeys:-3"
+        .Pubsub => "numpat:2 shardnumsub:-2 help:2 shardchannels:-2 channels:-2 numsub:-2"
+        _ => ""
+    }
+}
+
+/// All subcommands in one row, those of a command side by side.
+pub const SUBS: u64 = 115
+
+pub fn sub_name(i: u64) -> str { SUB_NAMES[i] }
+
+const SUB_NAMES: [str; 115] = [
+    "acl|users", "acl|deluser", "acl|setuser", "acl|save", "acl|load", "acl|getuser", "acl|whoami", "acl|genpass", "acl|log", "acl|dryrun",
+    "acl|cat", "acl|help", "acl|list", "client|tracking", "client|kill", "client|pause", "client|unpause", "client|reply", "client|setinfo", "client|unblock",
+    "client|trackinginfo", "client|id", "client|caching", "client|setname", "client|no-touch", "client|info", "client|no-evict", "client|getname", "client|help", "client|capa",
+    "client|list", "client|getredir", "module|load", "module|unload", "module|help", "module|list", "module|loadex", "script|flush", "script|load", "script|debug",
+    "script|exists", "script|show", "script|kill", "script|help", "cluster|nodes", "cluster|shards", "cluster|getkeysinslot", "cluster|slots", "cluster|reset", "cluster|myshardid",
+    "cluster|countkeysinslot", "cluster|keyslot", "cluster|myid", "cluster|help", "cluster|links", "cluster|info", "function|restore", "function|stats", "function|flush", "function|load",
+    "function|dump", "function|delete", "function|help", "function|kill", "function|list", "slowlog|len", "slowlog|reset", "slowlog|help", "slowlog|get", "object|freq",
+    "object|encoding", "object|help", "object|idletime", "object|refcount", "xinfo|help", "xinfo|consumers", "xinfo|stream", "xinfo|groups", "config|rewrite", "config|set",
+    "config|resetstat", "config|get", "config|help", "latency|history", "latency|graph", "latency|doctor", "latency|reset", "latency|latest", "latency|help", "latency|histogram",
+    "memory|purge", "memory|doctor", "memory|malloc-stats", "memory|help", "memory|usage", "memory|stats", "xgroup|setid", "xgroup|createconsumer", "xgroup|create", "xgroup|destroy",
+    "xgroup|delconsumer", "xgroup|help", "command|info", "command|getkeysandflags", "command|count", "command|help", "command|list", "command|docs", "command|getkeys", "pubsub|numpat",
+    "pubsub|shardnumsub", "pubsub|help", "pubsub|shardchannels", "pubsub|channels", "pubsub|numsub",
+]
+
+/// Where the subcommands of a command start.
+pub fn sub_base(id: Cmd) -> u64 {
+    match id {
+        .Acl => 0
+        .Client => 13
+        .Module => 32
+        .Script => 37
+        .Cluster => 44
+        .Function => 56
+        .Slowlog => 65
+        .Object => 69
+        .Xinfo => 74
+        .Config => 78
+        .Latency => 83
+        .Memory => 90
+        .Xgroup => 96
+        .Command => 102
+        .Pubsub => 109
+        _ => 0
+    }
+}

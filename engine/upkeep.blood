@@ -1,0 +1,159 @@
+/// Housekeeping: making room, checksums, and what `DEBUG` shows.
+namespace engine
+
+@derive(Copy, Eq) pub enum Policy { Keep, Lru, Lfu, Random, Ttl }
+
+/// Evicts the best of a few keys picked at random; answers the bytes freed. `expiring` only looks
+/// at keys that have an expiry.
+pub fn Shard.evict(mut s: Shard, mut c: Call, policy: Policy, expiring: bool, samples: u64) -> u64 {
+    if policy == .Keep { return 0 }
+    if c.now > s.now { s.now = c.now }
+    let best: Option<(u64, u64)> = .None
+    let rank: i64 = std.i64.MIN
+    for d in 0..s.ks.len() {
+        let n = s.ks[d].len()
+        if n == 0 || (expiring && s.exps[d] == 0) { continue }
+        let found: u64 = 0
+        let start = s.rng.below(n)
+        let left = if expiring { std.num.min(n, 400) } else { std.num.min(n, samples) }
+        for j in 0..left {
+            let i = if expiring { (start + j) % n } else { s.rng.below(n) }
+            let e = s.ks[d].ents[i]
+            if expiring && e.exp == 0 { continue }
+            let r = match policy {
+                .Ttl => 0 - e.exp
+                .Lfu => 255 - s.lfu_now(e.used).to_i64()
+                .Random => s.rng.below(1000).to_i64()
+                _ => (s.now / 1000) - e.used.to_i64()
+            }
+            if r > rank || best.is_none() { rank = r; best = .Some((d, i)) }
+            found += 1
+            if found >= samples { break }
+        }
+    }
+    let .Some(b) = best else { return 0 }
+    let was = c.db
+    c.db = b.0
+    let before = s.mem
+    let name = own(Keyed.key(s.ks[b.0].ents[b.1]))
+    c.dirty = 0
+    s.drop_at(mut c, b.1, N_EVICTED, "evicted")
+    s.evicted += 1
+    if s.logging {
+        c.fx_begin(2)
+        c.fx_arg(b"DEL")
+        c.fx_arg(name)
+        s.clk += 1
+        let t = s.clk
+        s.record(mut c, t, Args { d: b"", v: [] })
+        c.fx_on = false
+    }
+    c.dirty = 0
+    c.db = was
+    before - s.mem
+}
+
+/// One line about a key for `DEBUG OBJECT`; empty when there is no such key.
+pub fn Shard.describe(mut s: Shard, mut c: Call, k: K) -> str {
+    // Also shows a key whose time is up, as long as it is still there.
+    let .Some(i) = s.ks[c.db].find_h(k.k, k.h) else { return "" }
+    let b = std.bytes.Bytes.new()
+    s.dump_value(c.db, i, mut b)
+    let used = s.ks[c.db].ents[i].used
+    let kind = encoding(s, c.db, i)
+    let idle = if s.cfg.lfu { 0 } else { std.num.max((s.now / 1000) - used.to_i64(), 0) }
+    if kind.eq("quicklist") {
+        let n = s.lists.items[s.hid(c.db, i)].len()
+        return "Value at:0x7f0000000000 refcount:1 encoding:$kind serializedlength:${b.len()} lru:$used lru_seconds_idle:$idle ql_nodes:${n / 128 + 1} ql_avg_node:${std.num.min(n, 128)}.00 ql_listpack_max:${s.cfg.list_max} ql_compressed:${if s.cfg.squeeze { "1" } else { "0" }} ql_uncompressed_size:${b.len()}"
+    }
+    "Value at:0x7f0000000000 refcount:1 encoding:$kind serializedlength:${b.len()} lru:$used lru_seconds_idle:$idle"
+}
+
+/// A checksum of one key that does not depend on the order its members happen to sit in.
+pub fn Shard.digest_key(mut s: Shard, mut c: Call, k: K) -> (u64, u64) {
+    let .Some(i) = s.find(mut c, k) else { return (0, 0) }
+    let r = s.digest_of(c.db, i, c.now)
+    if s.ks[c.db].ents[i].exp != 0 { (~r.0, r.1) } else { r }
+}
+
+/// The checksum of a value alone, without its name.
+@overflow(wrap)
+fn Shard.digest_of(s: Shard, db: u64, i: u64, now: i64) -> (u64, u64) {
+    let b = std.bytes.Bytes.new()
+    let e = s.ks[db].ents[i]
+    let id = e.id.to_u64()
+    let x: u64 = 0
+    let y: u64 = 0
+    match e.kind {
+        .Hash => for f in s.hashes.items[id].d.ents {
+            if f.exp != 0 && f.exp <= now { continue }
+            b.clear()
+            put_bytes(mut b, Keyed.key(f))
+            put_bytes(mut b, f.val())
+            b.push_u64_le(f.exp.to_u64())
+            x += std.hash.xxh64(b, 1)
+            y += std.hash.xxh64(b, 2)
+        }
+        .Set => for m in s.sets.items[id].d.ents { x += std.hash.xxh64(m.m, 1); y += std.hash.xxh64(m.m, 2) }
+        .ZSet => for m in s.zsets.items[id].d.ents {
+            b.clear()
+            put_bytes(mut b, m.m)
+            b.push_u64_le(m.score.to_bits())
+            x += std.hash.xxh64(b, 1)
+            y += std.hash.xxh64(b, 2)
+        }
+        .Str | .Lock => { x = std.hash.xxh64(e.val(), 1); y = std.hash.xxh64(e.val(), 2) }
+        _ => { s.dump_value(db, i, mut b); x = std.hash.xxh64(b, 1); y = std.hash.xxh64(b, 2) }
+    }
+    (x, y)
+}
+
+fn Shard.digest_at(s: Shard, db: u64, i: u64, now: i64) -> (u64, u64) {
+    let (x, y) = s.digest_of(db, i, now)
+    // A hash whose fields have all expired is as good as gone.
+    if x == 0 && y == 0 && s.ks[db].ents[i].kind == .Hash { return (0, 0) }
+    let e = s.ks[db].ents[i]
+    let b = std.bytes.Bytes.new()
+    b.push_byte(db.to_u8())
+    b.push_byte(kind_tag(e.kind))
+    put_bytes(mut b, Keyed.key(e))
+    b.push_u64_le(e.exp.to_u64())
+    b.push_u64_le(x)
+    b.push_u64_le(y)
+    (std.hash.xxh64(b, 3), std.hash.xxh64(b, 4))
+}
+
+/// A checksum of everything alive in the shard; those of all shards add up by xor.
+pub fn Shard.digest(s: Shard, now: i64) -> (u64, u64) {
+    let x: u64 = 0
+    let y: u64 = 0
+    for d in 0..s.ks.len() {
+        for i in 0..s.ks[d].len() {
+            let exp = s.ks[d].ents[i].exp
+            if exp != 0 && exp <= now { continue }
+            let r = s.digest_at(d, i, now)
+            x = x ^ r.0
+            y = y ^ r.1
+        }
+    }
+    (x, y)
+}
+
+// ---- transactions in the log ----
+
+/// Everything logged until `batch_end` becomes one record: after a crash all of it is there or none.
+pub fn World.batch_begin(mut w: World) { w.batch = true; w.batched.clear(); w.parts = 0 }
+
+pub fn World.batch_end(mut w: World, mut c: Call) {
+    w.batch = false
+    if w.parts == 0 { return }
+    let t = w.next_clk()
+    c.epoch = w.held[0][0].epoch
+    let n = w.batched.len() + 17
+    w.held[0][0].log.push_u32_le(n.to_u32())
+    w.held[0][0].log.push_u64_le(t)
+    w.held[0][0].log.push_u64_le(c.us.to_u64())
+    w.held[0][0].log.push_byte(255)
+    w.held[0][0].log.push_bytes(w.batched)
+    w.batched.clear()
+}

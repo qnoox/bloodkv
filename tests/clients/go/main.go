@@ -1,0 +1,95 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+)
+
+var checks int
+
+func eq(got, want any) {
+	checks++
+	if !reflect.DeepEqual(got, want) {
+		panic(fmt.Sprintf("got %#v, want %#v", got, want))
+	}
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}
+
+func main() {
+	ctx := context.Background()
+	for _, protocol := range []int{2, 3} {
+		r := redis.NewClient(&redis.Options{Addr: "localhost:" + os.Getenv("PORT"), Protocol: protocol})
+		r.FlushAll(ctx)
+		eq(must(r.Set(ctx, "k", "é ✓", time.Minute).Result()), "OK")
+		eq(must(r.Get(ctx, "k").Result()), "é ✓")
+		eq(must(r.TTL(ctx, "k").Result()), time.Minute)
+		_, err := r.Get(ctx, "nothing").Result()
+		eq(err, redis.Nil)
+		p := r.Pipeline()
+		var last *redis.IntCmd
+		for i := 0; i < 1000; i++ {
+			last = p.Incr(ctx, "n")
+		}
+		must(p.Exec(ctx))
+		eq(last.Val(), int64(1000))
+		r.HSet(ctx, "h", "a", 1, "b", "two")
+		eq(must(r.HGetAll(ctx, "h").Result()), map[string]string{"a": "1", "b": "two"})
+		var h struct {
+			A int    `redis:"a"`
+			B string `redis:"b"`
+		}
+		eq(r.HGetAll(ctx, "h").Scan(&h), nil)
+		eq(h.A, 1)
+		r.RPush(ctx, "l", 1, 2, 3)
+		eq(must(r.LRange(ctx, "l", 0, -1).Result()), []string{"1", "2", "3"})
+		r.ZAdd(ctx, "z", redis.Z{Score: 1.5, Member: "a"}, redis.Z{Score: 2, Member: "b"})
+		eq(must(r.ZRangeWithScores(ctx, "z", 0, -1).Result()), []redis.Z{{Score: 1.5, Member: "a"}, {Score: 2, Member: "b"}})
+		cmds := must(r.TxPipelined(ctx, func(p redis.Pipeliner) error { p.Set(ctx, "t", 1, 0); p.Incr(ctx, "t"); return nil }))
+		eq(cmds[1].(*redis.IntCmd).Val(), int64(2))
+		err = r.Watch(ctx, func(tx *redis.Tx) error {
+			r.Set(ctx, "t", 9, 0)
+			_, err := tx.TxPipelined(ctx, func(p redis.Pipeliner) error { p.Incr(ctx, "t"); return nil })
+			return err
+		}, "t")
+		eq(errors.Is(err, redis.TxFailedErr), true)
+		eq(must(redis.NewScript("return {KEYS[1], ARGV[1] + 1}").Run(ctx, r, []string{"k"}, 41).Slice()), []any{"k", int64(42)})
+		sub := r.Subscribe(ctx, "news")
+		must(sub.Receive(ctx))
+		eq(must(r.Publish(ctx, "news", "hi").Result()), int64(1))
+		eq((<-sub.Channel()).Payload, "hi")
+		sub.Close()
+		go func() { time.Sleep(50 * time.Millisecond); r.LPush(ctx, "q", "x") }()
+		eq(must(r.BLPop(ctx, 5*time.Second, "q").Result()), []string{"q", "x"})
+		r.XGroupCreateMkStream(ctx, "st", "g", "$")
+		id := must(r.XAdd(ctx, &redis.XAddArgs{Stream: "st", Values: []string{"f", "v"}}).Result())
+		got := must(r.XReadGroup(ctx, &redis.XReadGroupArgs{Group: "g", Consumer: "me", Streams: []string{"st", ">"}}).Result())
+		eq(got[0].Messages[0].ID, id)
+		eq(got[0].Messages[0].Values, map[string]any{"f": "v"})
+		eq(must(r.XAck(ctx, "st", "g", id).Result()), int64(1))
+		eq(must(r.JSONSet(ctx, "doc", "$", `{"a":[1,2]}`).Result()), "OK")
+		eq(must(r.JSONGet(ctx, "doc", "$.a[1]").Result()), "[2]")
+		eq(strings.HasPrefix(r.LPush(ctx, "k", 1).Err().Error(), "WRONGTYPE"), true)
+		keys := 0
+		for it := r.Scan(ctx, 0, "?", 0).Iterator(); it.Next(ctx); {
+			keys++
+		}
+		eq(keys >= 6, true)
+		eq(len(must(r.Do(ctx, "HISTORY", "k").Slice())) >= 1, true)
+		eq(must(r.Do(ctx, "LOCK", "mutex", "me", 1000).Int64()) > 0, true)
+		r.Close()
+	}
+	fmt.Printf("go-redis %s: %d checks\n", redis.Version(), checks)
+}

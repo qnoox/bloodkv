@@ -1,0 +1,604 @@
+/// Lua values on their way in and out: replies, `cjson`, `cmsgpack` and `struct`.
+namespace server
+
+fn lerr(msg: str) -> lua.Error { lua.Error { kind: .Runtime, message: msg.clone() } }
+
+fn text(d: [u8]) -> lua.Value { .Str(engine.own(d)) }
+
+fn entry(k: str, move v: lua.Value) -> lua.Entry { lua.Entry { key: lua.Value.from_str(k), value: move v } }
+
+fn nth(i: u64, move v: lua.Value) -> lua.Entry { lua.Entry { key: .Num(i.to_f64()), value: move v } }
+
+/// A list of byte strings as a Lua array.
+fn text_list(a: engine.Args, from: u64, to: u64) -> lua.Value {
+    let v: Vec<lua.Entry> = Vec.with_capacity(to - from)
+    for i in from..to { v.push(nth(i - from + 1, text(a.get(i)))) }
+    .Table(move v)
+}
+
+// ---- replies ----
+
+/// Reads one reply at `at` as the Lua value scripts expect.
+fn from_reply(d: [u8], mut at: u64) -> lua.Value {
+    let tag = d[at]
+    let end = at + 1
+    while d[end] != '\r' { end += 1 }
+    let line = d[at + 1..end]
+    at = end + 2
+    match tag {
+        ':' => .Num((engine.parse_int(line) ?? 0).to_f64())
+        '+' => .Table([entry("ok", text(line))])
+        '-' => .Table([entry("err", text(line))])
+        '$' | '=' => {
+            let n = engine.parse_int(line) ?? -1
+            if n < 0 { return .Bool(false) }
+            let body = d[at..at + n.to_u64()]
+            at += n.to_u64() + 2
+            if tag == '$' { return text(body) }
+            .Table([entry("verbatim_string", .Table([entry("format", text(body[0..3])), entry("string", text(body[4..body.len()]))]))])
+        }
+        '*' | '>' => {
+            let n = engine.parse_int(line) ?? -1
+            if n < 0 { return .Bool(false) }
+            let v: Vec<lua.Entry> = Vec.with_capacity(n.to_u64())
+            for i in 0..n.to_u64() { let x = from_reply(d, mut at); v.push(nth(i + 1, move x)) }
+            .Table(move v)
+        }
+        '%' => {
+            let v: Vec<lua.Entry> = []
+            for _ in 0..(engine.parse_int(line) ?? 0).to_u64() {
+                let k = from_reply(d, mut at)
+                let x = from_reply(d, mut at)
+                v.push(lua.Entry { key: move k, value: move x })
+            }
+            .Table([entry("map", .Table(move v))])
+        }
+        '~' => {
+            let v: Vec<lua.Entry> = []
+            for _ in 0..(engine.parse_int(line) ?? 0).to_u64() { let k = from_reply(d, mut at); v.push(lua.Entry { key: move k, value: .Bool(true) }) }
+            .Table([entry("set", .Table(move v))])
+        }
+        ',' => .Table([entry("double", .Num(engine.parse_float(line) ?? 0.0))])
+        '#' => .Bool(line.len() > 0 && line[0] == 't')
+        '|' => {
+            // Attributes say something about the reply after them; scripts only get that.
+            for _ in 0..(engine.parse_int(line) ?? 0).to_u64() * 2 { let _ = from_reply(d, mut at) }
+            from_reply(d, mut at)
+        }
+        '(' => .Table([entry("big_number", text(line))])
+        _ => .Nil
+    }
+}
+
+fn field(v: [lua.Entry], name: [u8]) -> Option<u64> {
+    for i in 0..v.len() { if v[i].key is .Str(k) { if k.view_of().eq(name) { return .Some(i) } } }
+    .None
+}
+
+/// Where element `i` of an array is; tables keep arrays in order, so look there first.
+fn element(v: [lua.Entry], i: u64) -> Option<u64> {
+    let want = i.to_f64()
+    if i >= 1 && i <= v.len() { if v[i - 1].key is .Num(x) { if x == want { return .Some(i - 1) } } }
+    for j in 0..v.len() { if v[j].key is .Num(x) { if x == want { return .Some(j) } } }
+    .None
+}
+
+fn one_line(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { v.push(if c == '\r' || c == '\n' { ' ' } else { c }) }
+    v
+}
+
+/// Writes what a script returned as a reply. `three`: the script asked for RESP3 values itself.
+fn to_reply(v: lua.Value, mut o: engine.Out, three: bool, depth: u64) {
+    if depth > 200 { o.err("ERR reached lua stack limit"); return }
+    match v {
+        .Str(s) => o.bulk(s)
+        .Num(x) => o.int(whole(x))
+        .Bool(b) => if three && o.v3 { o.b.push_bytes(if b { b"#t\r\n"[..] } else { b"#f\r\n"[..] }) } else if b { o.int(1) } else if three { o.int(0) } else { o.nil() }
+        .Table(t) => {
+            if field(t, b"err") is .Some(i) { if t[i].value is .Str(m) { let l = one_line(m); o.err(if l.len() > 0 && l[0] == '-' { l[1..l.len()] } else { l[..] }); return } }
+            if field(t, b"ok") is .Some(i) { if t[i].value is .Str(m) { o.simple(one_line(m)); return } }
+            if field(t, b"double") is .Some(i) { if t[i].value is .Num(x) { o.float(x); return } }
+            if field(t, b"map") is .Some(i) {
+                if t[i].value is .Table(m) { o.map(m.len()); for e in m { to_reply(e.key, mut o, three, depth + 1); to_reply(e.value, mut o, three, depth + 1) }; return }
+            }
+            if field(t, b"set") is .Some(i) {
+                if t[i].value is .Table(m) { o.set(m.len()); for e in m { to_reply(e.key, mut o, three, depth + 1) }; return }
+            }
+            if field(t, b"big_number") is .Some(i) {
+                if t[i].value is .Str(m) { let l = one_line(m); if o.v3 { o.b.push_byte('('); o.b.push_bytes(l); o.b.push_bytes(b"\r\n") } else { o.bulk(l) }; return }
+            }
+            if field(t, b"verbatim_string") is .Some(i) {
+                if t[i].value is .Table(m) {
+                    if field(m, b"string") is .Some(j) && field(m, b"format") is .Some(k) {
+                        if m[j].value is .Str(body) && m[k].value is .Str(kind) {
+                            if o.v3 && kind.len() == 3 {
+                                let b: Vec<u8> = kind.clone()
+                                b.push(':')
+                                b.push_bytes(body)
+                                o.b.push_byte('=')
+                                o.b.push_u64(b.len())
+                                o.b.push_bytes(b"\r\n")
+                                o.b.push_bytes(b)
+                                o.b.push_bytes(b"\r\n")
+                            } else { o.bulk(body) }
+                            return
+                        }
+                    }
+                }
+            }
+            let n: u64 = 0
+            let spots: Vec<u64> = []
+            while element(t, n + 1) is .Some(j) { spots.push(j); n += 1 }
+            o.arr(n)
+            for j in spots { to_reply(t[j].value, mut o, three, depth + 1) }
+        }
+        _ => o.nil()
+    }
+}
+
+fn whole(x: f64) -> i64 {
+    if x.is_nan() { return 0 }
+    if x >= 9.2233720368547758e18 { return std.i64.MAX }
+    if x <= -9.2233720368547758e18 { return std.i64.MIN }
+    x.to_i64()
+}
+
+// ---- cjson ----
+
+pub struct JsonCfg { encode_depth: u64, decode_depth: u64, convert: bool, ratio: u64, safe: u64, odd: bool, precision: u64 }
+
+fn JsonCfg.new() -> JsonCfg { JsonCfg { encode_depth: 1000, decode_depth: 1000, convert: false, ratio: 2, safe: 10, odd: false, precision: 14 } }
+
+const HEX: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+fn json_text(d: [u8], mut b: std.bytes.Bytes) {
+    b.push_byte('"')
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        if c >= 32 && c != '"' && c != '\\' && c != '/' && c != 127 { continue }
+        b.push_bytes(d[from..i])
+        from = i + 1
+        match c {
+            '"' => b.push_bytes(b"\\\"")
+            '\\' => b.push_bytes(b"\\\\")
+            '/' => b.push_bytes(b"\\/")
+            8 => b.push_bytes(b"\\b")
+            9 => b.push_bytes(b"\\t")
+            10 => b.push_bytes(b"\\n")
+            12 => b.push_bytes(b"\\f")
+            13 => b.push_bytes(b"\\r")
+            _ => { b.push_bytes(b"\\u00"); b.push_byte(HEX[(c >> 4).to_u64()]); b.push_byte(HEX[(c & 15).to_u64()]) }
+        }
+    }
+    b.push_bytes(d[from..d.len()])
+    b.push_byte('"')
+}
+
+fn json_num(x: f64, cfg: JsonCfg, mut b: std.bytes.Bytes) fails { lua.Error } {
+    if x.is_nan() || x.is_infinite() {
+        if !cfg.odd { fail lerr("Cannot serialise number: must not be NaN or Inf") }
+        b.push_bytes(if x.is_nan() { b"nan"[..] } else if x > 0.0 { b"inf"[..] } else { b"-inf"[..] })
+        return
+    }
+    b.push_bytes(if cfg.precision > 14 { lua.num_text_exact(x) } else { lua.num_text(x) })
+}
+
+fn json_encode(v: lua.Value, cfg: JsonCfg, depth: u64, mut b: std.bytes.Bytes) fails { lua.Error } {
+    match v {
+        .Nil | .Null => b.push_bytes(b"null")
+        .Bool(x) => b.push_bytes(if x { b"true"[..] } else { b"false"[..] })
+        .Num(x) => json_num(x, cfg, mut b)?
+        .Str(s) => json_text(s, mut b)
+        .Function => fail lerr("Cannot serialise function: type not supported")
+        .Table(t) => {
+            if depth > cfg.encode_depth { fail lerr("Cannot serialise, excessive depth ($depth)") }
+            // An array when every key is a positive whole number.
+            let max: f64 = 0.0
+            let plain = t.len() > 0
+            for e in t { if e.key is .Num(x) && x >= 1.0 && std.f64.trunc(x) == x { if x > max { max = x } } else { plain = false; break } }
+            if plain && cfg.ratio > 0 && max > t.len().to_f64() * cfg.ratio.to_f64() && max > cfg.safe.to_f64() {
+                if !cfg.convert { fail lerr("Cannot serialise table: excessively sparse array") }
+                plain = false
+            }
+            if plain {
+                b.push_byte('[')
+                for i in 1..max.to_u64() + 1 {
+                    if i > 1 { b.push_byte(',') }
+                    match element(t, i) { .Some(j) => json_encode(t[j].value, cfg, depth + 1, mut b)?, .None => b.push_bytes(b"null") }
+                }
+                b.push_byte(']')
+                return
+            }
+            b.push_byte('{')
+            for i in 0..t.len() {
+                if i > 0 { b.push_byte(',') }
+                match t[i].key {
+                    .Str(s) => json_text(s, mut b)
+                    .Num(x) => { b.push_byte('"'); json_num(x, cfg, mut b)?; b.push_byte('"') }
+                    _ => fail lerr("Cannot serialise table: table key must be a number or string")
+                }
+                b.push_byte(':')
+                json_encode(t[i].value, cfg, depth + 1, mut b)?
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+fn json_blank(d: [u8], mut at: u64) { while at < d.len() && (d[at] == ' ' || d[at] == '\n' || d[at] == '\t' || d[at] == '\r') { at += 1 } }
+
+fn json_odd(what: str, d: [u8], at: u64) -> lua.Error { lerr("Expected $what but found ${if at >= d.len() { "T_END" } else { "invalid token" }} at character ${at + 1}") }
+
+fn json_decode(d: [u8], mut at: u64, cfg: JsonCfg, depth: u64) -> lua.Value fails { lua.Error } {
+    json_blank(d, mut at)
+    if at >= d.len() { fail json_odd("value", d, at) }
+    let c = d[at]
+    if c == '"' { return .Str(json_string(d, mut at)?) }
+    if c == '{' || c == '[' {
+        if depth > cfg.decode_depth { fail lerr("Found too many nested data structures ($depth)") }
+        let t: Vec<lua.Entry> = []
+        at += 1
+        json_blank(d, mut at)
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        if at < d.len() && d[at] == close { at += 1; return .Table(move t) }
+        while true {
+            if c == '{' {
+                json_blank(d, mut at)
+                if at >= d.len() || d[at] != '"' { fail json_odd("object key string", d, at) }
+                let k = json_string(d, mut at)?
+                json_blank(d, mut at)
+                if at >= d.len() || d[at] != ':' { fail json_odd("colon", d, at) }
+                at += 1
+                let v = json_decode(d, mut at, cfg, depth + 1)?
+                t.push(lua.Entry { key: .Str(move k), value: move v })
+            } else {
+                let v = json_decode(d, mut at, cfg, depth + 1)?
+                t.push(nth(t.len() + 1, move v))
+            }
+            json_blank(d, mut at)
+            if at < d.len() && d[at] == ',' { at += 1; continue }
+            if at < d.len() && d[at] == close { at += 1; return .Table(move t) }
+            fail json_odd(if c == '{' { "comma or object end" } else { "comma or array end" }, d, at)
+        }
+    }
+    let end = at
+    while end < d.len() && d[end] != ',' && d[end] != ']' && d[end] != '}' && d[end] > 32 && d[end] != ':' { end += 1 }
+    let w = d[at..end]
+    let from = at
+    at = end
+    if w == b"null"[..] { return .Null }
+    if w == b"true"[..] { return .Bool(true) }
+    if w == b"false"[..] { return .Bool(false) }
+    if w.len() > 0 && (w[0] == '-' || w[0] >= '0' && w[0] <= '9') { if engine.parse_float(w) is .Some(x) { return .Num(x) } }
+    if engine.ieq(w, b"nan") || engine.ieq(w, b"inf") || engine.ieq(w, b"infinity") { if engine.parse_float(w) is .Some(x) { return .Num(x) } }
+    fail json_odd("value", d, from)
+}
+
+fn json_string(d: [u8], mut at: u64) -> Vec<u8> fails { lua.Error } {
+    let out: Vec<u8> = []
+    let from = at
+    at += 1
+    while at < d.len() {
+        let c = d[at]
+        if c == '"' { at += 1; return out }
+        if c < 32 { fail lerr("Expected value but found invalid token at character ${from + 1}") }
+        if c != '\\' { out.push(c); at += 1; continue }
+        at += 1
+        if at >= d.len() { break }
+        let e = d[at]
+        at += 1
+        match e {
+            'n' => out.push(10)
+            't' => out.push(9)
+            'r' => out.push(13)
+            'b' => out.push(8)
+            'f' => out.push(12)
+            '"' | '\\' | '/' => out.push(e)
+            'u' => {
+                let x = hex4(d, at) ?? fail lerr("Expected value but found invalid unicode escape code at character ${at}")
+                at += 4
+                if x >= 0xd800 && x < 0xdc00 && at + 1 < d.len() && d[at] == '\\' && d[at + 1] == 'u' {
+                    let y = hex4(d, at + 2) ?? 0
+                    if y >= 0xdc00 && y < 0xe000 { x = 0x10000 + ((x - 0xd800) << 10) + (y - 0xdc00); at += 6 }
+                }
+                push_utf8(mut out, x)
+            }
+            _ => fail lerr("Expected value but found invalid escape code at character ${at}")
+        }
+    }
+    fail lerr("Expected value but found unexpected end of string at character ${at + 1}")
+}
+
+fn hex4(d: [u8], at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    let x: u32 = 0
+    for c in d[at..at + 4] {
+        let v: u8 = if c >= '0' && c <= '9' { c - 48 } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { return .None }
+        x = x * 16 + v.to_u32()
+    }
+    .Some(x)
+}
+
+pub fn push_utf8(mut o: Vec<u8>, x: u32) {
+    if x < 0x80 { o.push(x.to_u8()) }
+    else if x < 0x800 { o.push((0xc0 | (x >> 6)).to_u8()); o.push((0x80 | (x & 63)).to_u8()) }
+    else if x < 0x10000 { o.push((0xe0 | (x >> 12)).to_u8()); o.push((0x80 | ((x >> 6) & 63)).to_u8()); o.push((0x80 | (x & 63)).to_u8()) }
+    else { o.push((0xf0 | (x >> 18)).to_u8()); o.push((0x80 | ((x >> 12) & 63)).to_u8()); o.push((0x80 | ((x >> 6) & 63)).to_u8()); o.push((0x80 | (x & 63)).to_u8()) }
+}
+
+// ---- cmsgpack ----
+
+fn be(mut b: std.bytes.Bytes, x: u64, n: u64) { for i in 0..n { b.push_byte(((x >> ((n - 1 - i) * 8)) & 255).to_u8()) } }
+
+fn pack_head(mut b: std.bytes.Bytes, n: u64, small: u8, max: u64, t16: u8, t32: u8) {
+    if n <= max { b.push_byte(small | n.to_u8()) } else if n < 65536 { b.push_byte(t16); be(mut b, n, 2) } else { b.push_byte(t32); be(mut b, n, 4) }
+}
+
+fn mp_write(v: lua.Value, depth: u64, mut b: std.bytes.Bytes) {
+    match v {
+        .Bool(x) => b.push_byte(if x { 0xc3 } else { 0xc2 })
+        .Num(x) => {
+            if std.f64.trunc(x) == x && x >= -9.2233720368547758e18 && x < 9.2233720368547758e18 {
+                let i = x.to_i64()
+                if i >= 0 {
+                    let u = i.to_u64()
+                    if u < 128 { b.push_byte(u.to_u8()) } else if u < 256 { b.push_byte(0xcc); be(mut b, u, 1) } else if u < 65536 { b.push_byte(0xcd); be(mut b, u, 2) }
+                    else if u < 4_294_967_296 { b.push_byte(0xce); be(mut b, u, 4) } else { b.push_byte(0xcf); be(mut b, u, 8) }
+                } else if i >= -32 { b.push_byte((i & 255).to_u8()) } else if i >= -128 { b.push_byte(0xd0); be(mut b, (i & 255).to_u64(), 1) }
+                else if i >= -32768 { b.push_byte(0xd1); be(mut b, (i & 65535).to_u64(), 2) } else if i >= -2_147_483_648 { b.push_byte(0xd2); be(mut b, (i & 0xffffffff).to_u64(), 4) }
+                else { b.push_byte(0xd3); be(mut b, i.to_u64(), 8) }
+            } else {
+                let f = x.to_f32()
+                if f.to_f64() == x { b.push_byte(0xca); be(mut b, f.to_bits().to_u64(), 4) } else { b.push_byte(0xcb); be(mut b, x.to_bits(), 8) }
+            }
+        }
+        .Str(s) => {
+            if s.len() < 32 { b.push_byte(0xa0 | s.len().to_u8()) } else if s.len() < 256 { b.push_byte(0xd9); be(mut b, s.len(), 1) }
+            else if s.len() < 65536 { b.push_byte(0xda); be(mut b, s.len(), 2) } else { b.push_byte(0xdb); be(mut b, s.len(), 4) }
+            b.push_bytes(s)
+        }
+        .Table(t) => {
+            if depth == 16 { b.push_byte(0xc0); return }
+            let plain = true
+            for i in 0..t.len() { if element(t, i + 1).is_none() { plain = false; break } }
+            if plain {
+                pack_head(mut b, t.len(), 0x90, 15, 0xdc, 0xdd)
+                for i in 0..t.len() { if element(t, i + 1) is .Some(j) { mp_write(t[j].value, depth + 1, mut b) } }
+            } else {
+                pack_head(mut b, t.len(), 0x80, 15, 0xde, 0xdf)
+                for e in t { mp_write(e.key, depth + 1, mut b); mp_write(e.value, depth + 1, mut b) }
+            }
+        }
+        _ => b.push_byte(0xc0)
+    }
+}
+
+fn read_be(d: [u8], mut at: u64, n: u64) -> u64 fails { lua.Error } {
+    if at + n > d.len() { fail lerr("Missing bytes in input.") }
+    let x: u64 = 0
+    for c in d[at..at + n] { x = (x << 8) | c.to_u64() }
+    at += n
+    x
+}
+
+fn signed(x: u64, n: u64) -> f64 { let sh = 64 - n * 8; ((x << sh).to_i64() >> sh.to_i64()).to_f64() }
+
+fn mp_read(d: [u8], mut at: u64) -> lua.Value fails { lua.Error } {
+    let t = read_be(d, mut at, 1)?
+    if t < 0x80 { return .Num(t.to_f64()) }
+    if t >= 0xe0 { return .Num(signed(t, 1)) }
+    if t < 0x90 { return unpack_map(d, mut at, t & 15)? }
+    if t < 0xa0 { return unpack_arr(d, mut at, t & 15)? }
+    if t < 0xc0 { return unpack_str(d, mut at, t & 31)? }
+    match t {
+        0xc0 => .Nil
+        0xc2 => .Bool(false)
+        0xc3 => .Bool(true)
+        0xc4 | 0xd9 => { let n = read_be(d, mut at, 1)?; unpack_str(d, mut at, n)? }
+        0xc5 | 0xda => { let n = read_be(d, mut at, 2)?; unpack_str(d, mut at, n)? }
+        0xc6 | 0xdb => { let n = read_be(d, mut at, 4)?; unpack_str(d, mut at, n)? }
+        0xca => .Num(std.f32.from_bits(read_be(d, mut at, 4)?.to_u32()).to_f64())
+        0xcb => .Num(std.f64.from_bits(read_be(d, mut at, 8)?))
+        0xcc => .Num(read_be(d, mut at, 1)?.to_f64())
+        0xcd => .Num(read_be(d, mut at, 2)?.to_f64())
+        0xce => .Num(read_be(d, mut at, 4)?.to_f64())
+        0xcf => .Num(read_be(d, mut at, 8)?.to_f64())
+        0xd0 => .Num(signed(read_be(d, mut at, 1)?, 1))
+        0xd1 => .Num(signed(read_be(d, mut at, 2)?, 2))
+        0xd2 => .Num(signed(read_be(d, mut at, 4)?, 4))
+        0xd3 => .Num(read_be(d, mut at, 8)?.to_i64().to_f64())
+        0xdc => { let n = read_be(d, mut at, 2)?; unpack_arr(d, mut at, n)? }
+        0xdd => { let n = read_be(d, mut at, 4)?; unpack_arr(d, mut at, n)? }
+        0xde => { let n = read_be(d, mut at, 2)?; unpack_map(d, mut at, n)? }
+        0xdf => { let n = read_be(d, mut at, 4)?; unpack_map(d, mut at, n)? }
+        _ => fail lerr("Bad data format in input.")
+    }
+}
+
+fn unpack_str(d: [u8], mut at: u64, n: u64) -> lua.Value fails { lua.Error } {
+    if at + n > d.len() { fail lerr("Missing bytes in input.") }
+    at += n
+    text(d[at - n..at])
+}
+
+fn unpack_arr(d: [u8], mut at: u64, n: u64) -> lua.Value fails { lua.Error } {
+    let v: Vec<lua.Entry> = []
+    for i in 0..n { let x = mp_read(d, mut at)?; v.push(nth(i + 1, move x)) }
+    .Table(move v)
+}
+
+fn unpack_map(d: [u8], mut at: u64, n: u64) -> lua.Value fails { lua.Error } {
+    let v: Vec<lua.Entry> = []
+    for _ in 0..n { let k = mp_read(d, mut at)?; let x = mp_read(d, mut at)?; v.push(lua.Entry { key: move k, value: move x }) }
+    .Table(move v)
+}
+
+// ---- struct ----
+
+/// One item of a format string: its letter, size and the padding before it.
+struct Slot { op: u8, size: u64, pad: u64, little: bool }
+
+/// Reads the next item of `f` at `i`, given that `at` bytes came before.
+fn slot(f: [u8], mut i: u64, at: u64, mut little: bool, mut align: u64) -> Option<Slot> fails { lua.Error } {
+    while i < f.len() {
+        let c = f[i]
+        i += 1
+        let n: u64 = 0
+        let given = false
+        if c == 'i' || c == 'I' || c == 's' || c == 'c' || c == '!' {
+            while i < f.len() && f[i] >= '0' && f[i] <= '9' {
+                if n > 100_000_000 { fail lerr("integral size overflow") }
+                n = n * 10 + (f[i] - 48).to_u64()
+                i += 1
+                given = true
+            }
+        }
+        let size: u64 = match c {
+            'b' | 'B' | 'x' => 1
+            'h' | 'H' => 2
+            'l' | 'L' | 'T' | 'd' | 'n' => 8
+            'f' => 4
+            'i' | 'I' => if given { n } else { 4 }
+            'c' => if given { n } else { 1 }
+            's' => 0
+            ' ' => { continue }
+            '<' => { little = true; continue }
+            '>' => { little = false; continue }
+            '!' => {
+                align = if given { n } else { 8 }
+                if align == 0 || (align & (align - 1)) != 0 { fail lerr("alignment is not a power of 2") }
+                continue
+            }
+            _ => fail lerr("invalid format option '${std.text.from_utf8_lossy([c])}'")
+        }
+        if (c == 'i' || c == 'I') && size > 32 { fail lerr("integral size $size is larger than limit of 32") }
+        let a = std.num.min(size, align)
+        let pad: u64 = if a <= 1 || c == 'c' || c == 's' { 0 } else { (a - (at & (a - 1))) & (a - 1) }
+        return .Some(Slot { op: c, size, pad, little })
+    }
+    .None
+}
+
+fn put_int(mut b: std.bytes.Bytes, x: u64, neg: bool, n: u64, little: bool) {
+    for j in 0..n {
+        let k = if little { j } else { n - 1 - j }
+        b.push_byte(if k < 8 { ((x >> (k * 8)) & 255).to_u8() } else if neg { 255 } else { 0 })
+    }
+}
+
+fn arg_num(a: [lua.Value], i: u64, name: str) -> f64 fails { lua.Error } {
+    if i < a.len() { if lua.Value.as_num(a[i]) is .Some(x) { return x } }
+    fail lerr("bad argument #${i + 1} to '$name' (number expected, got ${if i < a.len() { lua.Value.type_name(a[i]) } else { "no value" }})")
+}
+
+fn arg_text(a: [lua.Value], i: u64, name: str) -> Vec<u8> fails { lua.Error } {
+    if i < a.len() { if a[i] is .Str(s) { return s.clone() }; if a[i] is .Num(x) { return lua.num_text(x) } }
+    fail lerr("bad argument #${i + 1} to '$name' (string expected, got ${if i < a.len() { lua.Value.type_name(a[i]) } else { "no value" }})")
+}
+
+fn struct_pack(a: [lua.Value]) -> Vec<u8> fails { lua.Error } {
+    let f = arg_text(a, 0, "pack")?
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let little = true
+    let align: u64 = 1
+    let k: u64 = 1
+    while slot(f, mut i, b.len(), mut little, mut align)? is .Some(s) {
+        for _ in 0..s.pad { b.push_byte(0) }
+        match s.op {
+            'x' => b.push_byte(0)
+            'f' => { put_int(mut b, arg_num(a, k, "pack")?.to_f32().to_bits().to_u64(), false, 4, s.little); k += 1 }
+            'd' | 'n' => { put_int(mut b, arg_num(a, k, "pack")?.to_bits(), false, 8, s.little); k += 1 }
+            'c' | 's' => {
+                let t = arg_text(a, k, "pack")?
+                let n = if s.op == 's' || s.size == 0 { t.len() } else { s.size }
+                if t.len() < n { fail lerr("bad argument #${k + 1} to 'pack' (string too short)") }
+                b.push_bytes(t[0..n])
+                if s.op == 's' { b.push_byte(0) }
+                k += 1
+            }
+            _ => {
+                let x = arg_num(a, k, "pack")?
+                put_int(mut b, if x < 0.0 { whole(x).to_u64() } else if x >= 9.2233720368547758e18 { x.to_u64() } else { whole(x).to_u64() }, x < 0.0, s.size, s.little)
+                k += 1
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn get_int(d: [u8], little: bool, sign: bool) -> f64 {
+    let x: u64 = 0
+    for j in 0..std.num.min(d.len(), 8) { x = x | (d[if little { j } else { d.len() - 1 - j }].to_u64() << (j * 8)) }
+    if !sign { return x.to_f64() }
+    if d.len() >= 8 { return x.to_i64().to_f64() }
+    signed(x, d.len())
+}
+
+fn struct_unpack(a: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let f = arg_text(a, 0, "unpack")?
+    let d = arg_text(a, 1, "unpack")?
+    let first: f64 = if a.len() > 2 { arg_num(a, 2, "unpack")? } else { 1.0 }
+    if first < 1.0 { fail lerr("offset must be 1 or greater") }
+    let at = (if first > 1.0e15 { 1.0e15 } else { first }).to_u64() - 1
+    let out: Vec<lua.Value> = []
+    let i: u64 = 0
+    let little = true
+    let align: u64 = 1
+    while slot(f, mut i, at, mut little, mut align)? is .Some(s) {
+        at += s.pad
+        if at + s.size > d.len() { fail lerr("data string too short") }
+        match s.op {
+            'x' => {}
+            'f' => out.push(.Num(std.f32.from_bits(bits_of(d[at..at + 4], s.little).to_u32()).to_f64()))
+            'd' | 'n' => out.push(.Num(std.f64.from_bits(bits_of(d[at..at + 8], s.little))))
+            'c' => {
+                let n = s.size
+                if n == 0 {
+                    // The length came just before.
+                    if out.len() == 0 { fail lerr("format 'c0' needs a previous size") }
+                    let .Some(x) = lua.Value.as_num(out[out.len() - 1]) else { fail lerr("format 'c0' needs a previous size") }
+                    let _ = out.try_pop()
+                    if x < 0.0 || at.to_f64() + x > d.len().to_f64() { fail lerr("data string too short") }
+                    n = x.to_u64()
+                }
+                out.push(text(d[at..at + n]))
+                at += n - s.size
+            }
+            's' => {
+                let e = at
+                while e < d.len() && d[e] != 0 { e += 1 }
+                if e >= d.len() { fail lerr("unfinished string in data") }
+                out.push(text(d[at..e]))
+                at = e + 1
+            }
+            _ => out.push(.Num(get_int(d[at..at + s.size], s.little, s.op == 'i' || s.op == 'b' || s.op == 'h' || s.op == 'l')))
+        }
+        at += s.size
+    }
+    out.push(.Num((at + 1).to_f64()))
+    out
+}
+
+fn bits_of(d: [u8], little: bool) -> u64 {
+    let x: u64 = 0
+    for j in 0..d.len() { x = x | (d[if little { j } else { d.len() - 1 - j }].to_u64() << (j * 8)) }
+    x
+}
+
+fn struct_size(a: [lua.Value]) -> u64 fails { lua.Error } {
+    let f = arg_text(a, 0, "size")?
+    let at: u64 = 0
+    let i: u64 = 0
+    let little = true
+    let align: u64 = 1
+    while slot(f, mut i, at, mut little, mut align)? is .Some(s) {
+        if s.op == 's' { fail lerr("variable-size format in 'size'") }
+        if s.op == 'c' && s.size == 0 { fail lerr("variable-length format in 'size'") }
+        at += s.pad + s.size
+    }
+    at
+}
