@@ -223,6 +223,7 @@ qlist -3 r 1 1 1 queue o
 lock -4 wdbF 1 1 1 primitive o
 unlock 3 wF 1 1 1 primitive o
 renew 4 wF 1 1 1 primitive o
+lockinfo 2 rF 1 1 1 primitive o
 throttle -4 wdF 1 1 1 primitive o
 cl.throttle -5 wdF 1 1 1 primitive o
 fetch -2 wbF 1 1 1 primitive o

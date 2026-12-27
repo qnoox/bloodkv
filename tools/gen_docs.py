@@ -10,7 +10,7 @@ for l in open(os.path.join(here, "words.txt")):
     p = l.rstrip("\n").split(" | ")
     words[p[0].strip()] = (" | ".join(p[1:-1]).strip(), p[-1].strip())
 
-OURS = set("qpush qpop qack qnack qextend qretry qinfo qlist lock unlock renew throttle fetch fill history asof revert".split())
+OURS = set("qpush qpop qack qnack qextend qretry qinfo qlist lock unlock renew lockinfo throttle fetch fill history asof revert".split())
 TITLES = [("string", "Strings"), ("bitmap", "Bitmaps"), ("hash", "Hashes"), ("list", "Lists"), ("set", "Sets"), ("sorted-set", "Sorted sets"), ("stream", "Streams"), ("json", "JSON documents"),
           ("vector", "Vectors"), ("geo", "Places on a map"), ("hyperloglog", "Counting without keeping"), ("queue", "Job queues"), ("primitive", "Locks, limits and caches"), ("history", "The past"), ("generic", "Keys"),
           ("pubsub", "Messages"), ("transactions", "Transactions"), ("scripting", "Scripts"), ("connection", "Connections"), ("server", "The server"), ("cluster", "Cluster")]

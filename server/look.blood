@@ -153,7 +153,7 @@ const clock = (ms) => { const d = new Date(ms), t = d.toLocaleTimeString([], { h
 
 // ---- keys ----
 
-const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors" };
+const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors", jobs: "job queue", lock: "lock" };
 
 async function load_keys(more) {
   if (!more) { state.cursor = "0"; state.names = 0; }
@@ -183,49 +183,76 @@ function welcome() {
 }
 const nothing = () => fill($("view"), el("p", { class: "empty" }, "Pick a key to see its value, and everything it used to be."));
 
-/** How each type is read: the command, and how its reply turns into rows. */
-const READ = {
-  string: (k) => ["GET", k],
-  "ReJSON-RL": (k) => ["JSON.GET", k],
-  hash: (k) => ["HSCAN", k, "0", "COUNT", "500"],
-  set: (k) => ["SSCAN", k, "0", "COUNT", "500"],
-  list: (k) => ["LRANGE", k, "0", "499"],
-  zset: (k) => ["ZRANGE", k, "0", "499", "WITHSCORES"],
-  stream: (k) => ["XREVRANGE", k, "+", "-", "COUNT", "200"],
-  vectorset: (k) => ["VINFO", k],
-};
-const COUNT = { hash: "HLEN", set: "SCARD", list: "LLEN", zset: "ZCARD", stream: "XLEN", vectorset: "VCARD", string: "STRLEN" };
 const twos = (l) => { const v = []; for (let i = 0; i < l.length; i += 2) v.push([l[i], l[i + 1]]); return v; };
+const facts = (l) => Object.fromEntries(twos(l));
+
+/** How each type is read. Those with many entries come a page at a time: `ask` makes the command for the page that starts at `from`,
+ *  `take` turns its reply into entries and says where the next page starts (null: there is none), and `count` counts all of them. */
+const PAGE = 500;
+const scan = (cmd, count, cut) => ({ count, ask: (k, from = "0") => [cmd, k, from, "COUNT", String(PAGE)], take: ([next, l]) => [cut(l), String(next) === "0" ? null : String(next)] });
+const range = (cmd, count, cut, ...more) => ({ count, ask: (k, from = "0") => [cmd, k, from, String(Number(from) + PAGE - 1), ...more], take: (l, from = "0") => { const x = cut(l); return [x, x.length < PAGE ? null : String(Number(from) + PAGE)]; } });
+const READ = {
+  string: { ask: (k) => ["GET", k], count: "STRLEN" },
+  "ReJSON-RL": { ask: (k) => ["JSON.GET", k] },
+  hash: scan("HSCAN", "HLEN", twos),
+  set: scan("SSCAN", "SCARD", (l) => l.map((m) => [m])),
+  list: range("LRANGE", "LLEN", (l) => l.map((x) => [x])),
+  zset: range("ZRANGE", "ZCARD", twos, "WITHSCORES"),
+  stream: { count: "XLEN", ask: (k, from = "+") => ["XREVRANGE", k, from, "-", "COUNT", String(PAGE)], take: (l) => [l, l.length < PAGE ? null : `(${l.at(-1)[0]}`] },
+  vectorset: { ask: (k) => ["VINFO", k], count: "VCARD" },
+  jobs: { ask: (k) => ["QINFO", k] },
+  lock: { ask: (k) => ["LOCKINFO", k] },
+};
+
+/** Reads one page more of what `got` holds so far. */
+async function next_page(got) {
+  const how = READ[got.type], [rows, next] = how.take(await got.run(...how.ask(got.key, got.next)), got.next);
+  got.next = next; got.pages++;
+  // A hash or set that grows between two pages may give an entry twice.
+  const fresh = how.ask(got.key)[0].endsWith("SCAN") ? rows.filter(([x]) => !got.seen.has(String(x)) && got.seen.add(String(x))) : rows;
+  got.shown += fresh.length;
+  return fresh;
+}
+
+const STATES = ["ready", "delayed", "active", "dead"];
+
+/** Reads a key of a known type, as it is or as it was at `at`: a value, or the first `pages` pages of its entries. */
+async function read(key, type, at, pages) {
+  const how = READ[type], got = { key, type, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", String(at), ...c) : run(...c)) };
+  if (!how) return got;
+  if (how.count) got.total = await got.run(how.count, key);
+  if (how.take) { do got.rows.push(...await next_page(got)); while (got.next !== null && got.pages < pages); return got; }
+  got.value = await got.run(...how.ask(key));
+  if (type === "jobs") {
+    got.value = facts(got.value); got.pages = pages;
+    got.total = STATES.reduce((n, s) => n + got.value[s], 0);
+    for (const s of STATES) if (got.value[s]) got.rows.push(...(await got.run("QLIST", key, s, "COUNT", String(PAGE * pages))).map(facts));
+    got.shown = got.rows.length;
+  }
+  return got;
+}
 
 /** Shows a key as it is, or as it was at `at` (milliseconds since 1970). */
-async function show(name, at) {
+async function show(name, at, pages = 1) {
   const key = String(name);
   state.key = key; state.at = at || null;
   for (const b of $("list").querySelectorAll("button")) if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
   const [kind, ttl, bytes, past] = await all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key], ["HISTORY", key, "COUNT", "50"]]);
   const history = Array.isArray(past) ? past : [];
-  // What it was then may have been another type: ask with each until one fits.
-  let type = String(kind), value = null;
-  if (at) {
-    for (const [t, ask] of Object.entries(READ)) {
-      try { value = await run("ASOF", String(at), ...ask(key)); } catch (e) { if (/WRONGTYPE|wrong Redis type|wrong kind/i.test(e.message)) continue; throw e; }
-      type = t; break;
-    }
-    if (value === null || (Array.isArray(value) && !value.flat(3).filter((x) => x !== "0").length)) type = "none";
-  } else if (READ[type]) value = await run(...READ[type](key));
+  // What it was then may have been another type.
+  const type = String(at ? await run("ASOF", String(at), "TYPE", key) : kind), got = await read(key, type, at, pages);
   if (state.key !== key || state.at !== (at || null)) return;
   if (type === "none" && !at && !history.length) { state.key = null; nothing(); return; }
-  const many = COUNT[type] && !at ? await run(COUNT[type], key) : null;
-  const now = !at;
+  const now = !at, value = got.value, many = got.total ?? null;
   fill($("view"),
     el("div", { class: "top" }, el("h1", {}, key),
       now && type === "string" && !(value && value.raw) ? el("button", { onclick: () => editor(key, String(value), "SET") }, "Edit") : null,
       now && type === "ReJSON-RL" ? el("button", { onclick: () => editor(key, pretty(String(value)), "JSON.SET") }, "Edit") : null,
       now && type !== "none" ? el("button", { onclick: safe(async () => { await run("DEL", key); await load_keys(); await show(key); }) }, "Delete") : null),
     el("p", { class: "facts" }, el("span", {}, type === "none" ? (at ? "did not exist then" : "deleted") : WORDS[type] || type),
-      many !== null ? el("span", {}, type === "string" ? size(many) : `${many.toLocaleString("en-US")} ${many === 1 ? "item" : "items"}`) : null,
+      many !== null ? el("span", {}, type === "string" ? size(many) : `${many.toLocaleString("en-US")} ${type === "jobs" ? "job" : "item"}${many === 1 ? "" : "s"}`) : null,
       now && bytes > 0 ? el("span", {}, `${size(bytes)} in memory`) : null, now && type !== "none" ? expiry(key, ttl) : null),
-    el("div", { class: "split" }, el("div", {}, at ? then_bar(key, at, type) : null, type === "none" ? el("p", { class: "none" }, at ? "There was no such key at this time." : "This key is gone, but its past is still here.") : body(key, type, value, now)), past_list(key, history, at)));
+    el("div", { class: "split" }, el("div", {}, at ? then_bar(key, at, type) : null, type === "none" ? el("p", { class: "none" }, at ? "There was no such key at this time." : "This key is gone, but its past is still here.") : body(got, now)), past_list(key, history, at)));
 }
 
 function expiry(key, ttl) {
@@ -242,29 +269,62 @@ function expiry(key, ttl) {
 
 function pretty(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
 
-function body(key, type, value, now) {
-  const act = (...cmd) => safe(async () => { await run(...cmd); await show(key); await load_keys(); });
+function body(got, now) {
+  const { key, type, value } = got;
+  const again = () => show(key, null, got.pages);
+  const act = (...cmd) => safe(async () => { await run(...cmd); await again(); await load_keys(); });
   const gone = (label, ...cmd) => (now ? el("td", { class: "act" }, el("button", { class: "quiet", onclick: act(...cmd), "aria-label": `Remove ${label}` }, "Remove")) : null);
-  if (type === "string" || type === "ReJSON-RL") { const s = String(value ?? ""); return el("pre", {}, /^\s*[[{]/.test(s) ? pretty(s) : s); }
-  if (type === "hash") return [now && add(["field", "value"], (f, v) => run("HSET", key, f, v)), grid(["Field", "Value"], twos(value[1]).map(([f, v]) => [String(f), String(v), gone(f, "HDEL", key, String(f))]))];
-  if (type === "set") return [now && add(["member"], (m) => run("SADD", key, m)), grid(["Member"], value[1].map((m) => [String(m), gone(m, "SREM", key, String(m))]))];
-  if (type === "zset") return [now && add(["score", "member"], (s, m) => run("ZADD", key, s, m)), grid(["Score", "Member"], twos(value).map(([m, s]) => [String(s), String(m), gone(m, "ZREM", key, String(m))]), [0])];
-  if (type === "list") return [now && add(["item"], (x) => run("RPUSH", key, x)), grid(["", "Item"], value.map((x, i) => [String(i), String(x)]), [0])];
-  if (type === "stream") return grid(["ID", "Fields"], value.map(([id, f]) => [String(id), twos(f).map((p) => p.join("=")).join("  ")]));
+  const form = (names, f) => now && add(names, f, again);
+  if (type === "hash") return [form(["field", "value"], (f, v) => run("HSET", key, f, v)), pages(got, ["Field", "Value"], ([f, v]) => [String(f), String(v), gone(f, "HDEL", key, String(f))])];
+  if (type === "set") return [form(["member"], (m) => run("SADD", key, m)), pages(got, ["Member"], ([m]) => [String(m), gone(m, "SREM", key, String(m))])];
+  if (type === "zset") return [form(["score", "member"], (s, m) => run("ZADD", key, s, m)), pages(got, ["Score", "Member"], ([m, s]) => [String(s), String(m), gone(m, "ZREM", key, String(m))], [0])];
+  if (type === "list") return [form(["item"], (x) => run("RPUSH", key, x)), pages(got, ["", "Item"], ([x], i) => [String(i), String(x)], [0])];
+  if (type === "stream") return pages(got, ["ID", "Fields"], ([id, f]) => [String(id), twos(f).map((p) => p.join("=")).join("  ")]);
+  if (type === "jobs") return [
+    form(["job"], (x) => run("QPUSH", key, x)),
+    el("p", { class: "facts" }, [...STATES, "done"].map((s) => el("span", {}, `${value[s].toLocaleString("en-US")} ${s}`)), now && value.dead ? el("button", { onclick: act("QRETRY", key, "ALL") }, "Retry the dead") : null),
+    grid(["State", "Job", "ID", "Tries", "Due in"], got.rows.map((j) => [el("td", { class: "whole" }, String(j.state)), el("td", { class: "wide" }, String(j.body)), el("td", { class: "wide" }, String(j.id)), String(j.tries),
+      now && String(j.state) === "dead" ? el("td", { class: "act" }, el("button", { class: "quiet", onclick: act("QRETRY", key, String(j.id)), "aria-label": `Retry ${j.id}` }, "Retry")) : j["due-in"] ? span(j["due-in"] / 1000) : ""]), [3, 4]),
+    rest(got, safe(() => show(key, state.at, got.pages + 1)))];
+  if (type === "lock") {
+    if (!value) return el("p", { class: "none" }, "Nobody holds this lock any more.");
+    const l = facts(value);
+    return grid(["", ""], [["Held by", String(l.owner)], ["Token", String(l.token)], ["Ends", l.ttl < 0 ? "never" : `in ${span(l.ttl / 1000)}`]]);
+  }
   if (Array.isArray(value)) return grid(["", ""], twos(value).map(([a, b]) => [String(a), String(b)]));
-  return el("pre", {}, String(value));
+  const s = String(value ?? "");
+  return el("pre", {}, /^\s*[[{]/.test(s) ? pretty(s) : s);
+}
+
+/** Under a table that does not show everything: how much it shows, and a button for more. */
+function rest(got, more) {
+  if (got.shown >= got.total || got.next === null) return null;
+  return el("div", { class: "row rest" }, el("span", { class: "none" }, `${got.shown.toLocaleString("en-US")} of ${got.total.toLocaleString("en-US")}`), el("button", { onclick: more }, "Show more"));
+}
+
+/** A table that grows by a page at a time. */
+function pages(got, heads, row, nums) {
+  const table = grid(heads, got.rows.map(row), nums), box = el("div", {}, table);
+  const note = () => rest(got, safe(async () => {
+    const from = got.shown, rows = await next_page(got);
+    table.querySelector("tbody")?.append(...lines(rows.map((r, i) => row(r, from + i)), nums));
+    box.lastChild.remove(); box.append(note() || "");
+  }));
+  box.append(note() || "");
+  return box;
 }
 
 function grid(heads, rows, nums = []) {
   if (!rows.length) return el("p", { class: "none" }, "Nothing in here.");
   const cls = (i) => (nums.includes(i) ? "num" : null);
   return el("div", { class: "scroll" }, el("table", {}, heads.some(Boolean) ? el("thead", {}, el("tr", {}, heads.map((x, i) => el("th", { class: cls(i), scope: "col" }, x)), rows[0].length > heads.length && rows[0][heads.length] ? el("th", {}) : null)) : null,
-    el("tbody", {}, rows.map((r) => el("tr", {}, r.map((x, i) => (x instanceof Node ? x : x === null ? null : el("td", { class: cls(i) }, x))))))));
+    el("tbody", {}, lines(rows, nums))));
 }
+const lines = (rows, nums = []) => rows.map((r) => el("tr", {}, r.map((x, i) => (x instanceof Node ? x : x === null ? null : el("td", { class: nums.includes(i) ? "num" : null }, x)))));
 
-function add(names, f) {
+function add(names, f, then) {
   const inputs = names.map((n) => el("input", { placeholder: n, "aria-label": `New ${n}`, spellcheck: "false", autocomplete: "off" }));
-  return el("form", { class: "add", onsubmit: (e) => { e.preventDefault(); safe(async () => { await f(...inputs.map((i) => i.value)); await show(state.key); })(); } }, inputs, el("button", {}, "Add"));
+  return el("form", { class: "add", onsubmit: (e) => { e.preventDefault(); safe(async () => { await f(...inputs.map((i) => i.value)); await then(); })(); } }, inputs, el("button", {}, "Add"));
 }
 
 function past_list(key, history, at) {
@@ -543,6 +603,8 @@ th, td { padding: 6px 12px; border-bottom: 1px solid var(--edge); vertical-align
 tr:last-child td { border-bottom: 0; }
 td { font-family: var(--mono); overflow-wrap: anywhere; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.whole { white-space: nowrap; }
+td.wide { min-width: 19ch; }
 td.act { width: 1%; white-space: nowrap; text-align: right; }
 td.act button { padding: 0 6px; font-size: 12px; }
 .add { display: flex; gap: 8px; margin: 0 0 10px; }
