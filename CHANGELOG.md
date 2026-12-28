@@ -7,6 +7,7 @@
 - With `appendfsync always`, nobody sees a change before it is on the disk. Before, only the client that made it waited, and others could read a value that a power cut then took back. Messages about the change and `REVERT` wait as well.
 - With `appendfsync always`, a client that waits in `BLPOP`, `XREAD BLOCK`, `LOCK ... WAIT` and the like gets its answer once the change is on the disk. Before, it could get it a moment earlier, and a crash in that moment took the change back.
 - A script frees what it no longer uses while it runs. Before, a loop that made more than about two million tables, or read that many replies with several values, ended with "exceeded maximum memory limit", however little it held at a time.
+- `INFO` says that a rewrite is going on after `BGREWRITEAOF` with `appendonly no`, too, and from the first moment. Right after `SAVE` another one is no longer refused, and `SAVE` never takes a snapshot that began before it for its own.
 - `math.random()` in scripts gives different numbers on every thread and after every start. Before, each began with the same ones. **If you make tokens or ids that way, they may have repeated.**
 - `WAITAOF` no longer claims that a change is on the disk while the disk is full or broken.
 - `min-replicas-to-write` was accepted without doing anything. It works now.
