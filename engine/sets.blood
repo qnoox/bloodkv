@@ -1,4 +1,6 @@
 /// Sets, and their algebra across shards.
+///
+/// Small ones are packed (see `pack.blood`). The functions from `s_len` to `s_cut` hide which.
 namespace engine
 
 pub struct Mem { m: Vec<u8> }
@@ -12,41 +14,132 @@ pub fn MSet.mem(m: MSet) -> u64 { m.bytes + m.d.overhead() }
 @inline
 pub fn MSet.has(m: MSet, sk: std.crypto.SipKey, x: [u8]) -> bool { m.d.find(sk, x).is_some() }
 
-pub fn MSet.add(mut m: MSet, sk: std.crypto.SipKey, x: [u8]) -> bool {
-    if m.d.find(sk, x).is_some() { return false }
+/// Adds a member that is not there yet.
+fn MSet.add_new(mut m: MSet, sk: std.crypto.SipKey, x: [u8]) {
     let e = Mem { m: own(x) }
     m.bytes += room(e.m)
     let _ = m.d.add(sk, move e)
+}
+
+pub fn MSet.add(mut m: MSet, sk: std.crypto.SipKey, x: [u8]) -> bool {
+    if m.d.find(sk, x).is_some() { return false }
+    m.add_new(sk, x)
     true
 }
 
-pub fn MSet.remove(mut m: MSet, sk: std.crypto.SipKey, i: u64) -> Vec<u8> {
-    let .Some(e) = m.d.remove(sk, i) else { return [] }
-    m.bytes -= room(e.m)
-    let Mem { m: x } = move e
-    x
+fn MSet.remove(mut m: MSet, sk: std.crypto.SipKey, i: u64) {
+    if m.d.remove(sk, i) is .Some(e) { m.bytes -= room(e.m) }
 }
 
-fn Shard.set_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
-    if s.edit(mut c, k, .Set)? is .Some(i) { return i }
-    let id = s.sets.put(MSet.new())
-    s.make(mut c, k, .Set, b"", id)
-}
-
-/// Keeps what `OBJECT ENCODING` reports in step with what went in.
 @inline
-fn Shard.set_grew(mut s: Shard, db: u64, i: u64, x: [u8]) {
+fn Shard.s_len(s: Shard, db: u64, i: u64) -> u64 {
+    if s.is_packed(db, i) { s.packed_len(db, i) } else { s.sets.items[s.hid(db, i)].d.len() }
+}
+
+/// Where a member is. Good until the set changes.
+@inline
+fn Shard.s_find(s: Shard, db: u64, i: u64, x: [u8]) -> Option<Slot> {
+    let e = s.ks[db].ents[i]
+    if e.id >= PACKED { return e.find(x) }
+    match s.sets.items[e.id].d.find(s.sk, x) { .Some(j) => .Some(Slot { j, at: 0 }), .None => .None }
+}
+
+@inline
+fn Shard.s_slot(s: Shard, db: u64, i: u64, j: u64) -> Slot {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED { Slot { j, at: 0 } } else { e.slot(j) }
+}
+
+/// The member in a slot.
+@inline
+fn Shard.s_at(s: Shard, db: u64, i: u64, x: Slot) -> [u8] from { s } {
+    if s.is_packed(db, i) { s.ks[db].ents[i].item(x) } else { s.sets.items[s.hid(db, i)].d.ents[x.j].m }
+}
+
+fn Shard.each_in(s: Shard, db: u64, i: u64, f: ([u8]) -> ()) {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED {
+        for x in s.sets.items[e.id].d.ents { f(x.m) }
+        return
+    }
+    e.each(0, e.count(), f)
+}
+
+fn Shard.s_table(mut s: Shard, db: u64, i: u64) {
+    if !s.is_packed(db, i) { return }
+    let m = MSet.new()
+    let sk = s.sk
+    s.each_in(db, i) { x => m.add_new(sk, x) }
+    let id = s.sets.put(move m)
+    s.unpacked(db, i, id)
+}
+
+/// How many members a set may have before it counts as large: more when all are whole numbers.
+@inline
+fn Shard.set_most(s: Shard, text: bool) -> u64 { if text { s.cfg.set_max } else { s.cfg.set_ints } }
+
+/// Adds a member. False when it is there already.
+fn Shard.s_add(mut s: Shard, db: u64, i: u64, x: [u8]) -> bool {
+    if s.s_find(db, i, x).is_some() { return false }
     let f = s.ks[db].ents[i].flags
-    if (f & F_BIG) != 0 { return }
     if (f & F_TEXT) == 0 && parse_int(x).is_none() { f = f | F_TEXT; s.flag(db, i, F_TEXT) }
-    let n = s.sets.items[s.hid(db, i)].d.len()
-    if (f & F_TEXT) == 0 {
-        if n > s.cfg.set_ints { s.flag(db, i, F_BIG | F_TEXT) }
-    } else if n > s.cfg.set_max || x.len() > s.cfg.set_val { s.flag(db, i, F_BIG) }
+    let text = (f & F_TEXT) != 0
+    let fits = !text || x.len() <= s.cfg.set_val
+    if s.is_packed(db, i) {
+        let n = s.packed_len(db, i)
+        if fits && n < s.set_most(text) && s.ks[db].ents[i].packed_size() + item_size(x.len()) <= PACK_MAX {
+            s.ks[db].ents[i].put(n, Parts { lead: b"", name: x, tail: b"" })
+            return true
+        }
+        s.s_table(db, i)
+    }
+    let id = s.ks[db].ents[i].id
+    s.sets.items[id].add_new(s.sk, x)
+    // `OBJECT ENCODING` reports what went in.
+    if (f & F_BIG) == 0 && (!fits || s.sets.items[id].d.len() > s.set_most(text)) { s.flag(db, i, F_BIG | F_TEXT) }
+    true
+}
+
+/// Takes a member out. Others may change their place.
+fn Shard.s_cut(mut s: Shard, db: u64, i: u64, x: Slot) {
+    if !s.is_packed(db, i) { s.sets.items[s.ks[db].ents[i].id].remove(s.sk, x.j); return }
+    s.ks[db].ents[i].cut(x)
+}
+
+/// Creates `k`, which must be absent, from a set that was put together elsewhere.
+fn Shard.enter_set(mut s: Shard, mut c: Call, k: K, move r: MSet) -> u64 {
+    let n = r.d.len()
+    let text = false
+    let longest: u64 = 0
+    let bytes: u64 = 0
+    for e in r.d.ents {
+        if !text && parse_int(e.m).is_none() { text = true }
+        longest = std.num.max(longest, e.m.len())
+        bytes += item_size(e.m.len())
+    }
+    let fits = n <= s.set_most(text) && (!text || longest <= s.cfg.set_val)
+    let i: u64 = 0
+    if fits && bytes + index_size(n) <= PACK_MAX {
+        let p = packer(.Set, k.k, n, bytes)
+        for e in r.d.ents { let _ = p.add(Parts { lead: b"", name: e.m, tail: b"" }) }
+        i = s.enter_packed(mut c, k, move p)
+    } else {
+        let id = s.sets.put(move r)
+        i = s.make(mut c, k, .Set, b"", id)
+    }
+    if text { s.flag(c.db, i, F_TEXT) }
+    if !fits { s.flag(c.db, i, F_BIG | F_TEXT) }
+    i
+}
+
+/// The set at `k`, or a new one with room for `more` bytes.
+fn Shard.set_for(mut s: Shard, mut c: Call, k: K, more: u64) -> u64 fails { Bad } {
+    if s.edit(mut c, k, .Set)? is .Some(i) { return i }
+    s.make_packed(mut c, k, .Set, more)
 }
 
 fn Shard.set_done(mut s: Shard, mut c: Call, i: u64, name: str) {
-    if s.sets.items[s.hid(c.db, i)].d.len() == 0 {
+    if s.s_len(c.db, i) == 0 {
         if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_SET, name) }
         s.drop_at(mut c, i, N_GENERIC, "del")
     } else { s.changed(mut c, i, N_SET, name) }
@@ -54,22 +147,20 @@ fn Shard.set_done(mut s: Shard, mut c: Call, i: u64, name: str) {
 
 @inline
 fn cmd_sadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let i = s.set_for(mut c, key_at(c.h, a, 1))?
-    let id = s.hid(c.db, i)
+    let more = index_size(a.n() - 2)
+    for j in 2..a.n() { more += item_size(a.get(j).len()) }
+    let i = s.set_for(mut c, key_at(c.h, a, 1), more)?
     let n: u64 = 0
-    for j in 2..a.n() {
-        if s.sets.items[id].add(s.sk, a.get(j)) { n += 1; s.set_grew(c.db, i, a.get(j)) }
-    }
+    for j in 2..a.n() { if s.s_add(c.db, i, a.get(j)) { n += 1 } }
     if n > 0 { s.changed(mut c, i, N_SET, "sadd") }
     o.len(n)
 }
 
 fn cmd_srem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
-    let id = s.hid(c.db, i)
     let n: u64 = 0
     for j in 2..a.n() {
-        if s.sets.items[id].d.find(s.sk, a.get(j)) is .Some(e) { let _ = s.sets.items[id].remove(s.sk, e); n += 1 }
+        if s.s_find(c.db, i, a.get(j)) is .Some(x) { s.s_cut(c.db, i, x); n += 1 }
     }
     if n > 0 { s.set_done(mut c, i, "srem") }
     o.len(n)
@@ -77,14 +168,13 @@ fn cmd_srem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 fn cmd_smembers(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.set(0); return }
-    let id = s.hid(c.db, i)
-    o.set(s.sets.items[id].d.len())
-    for e in s.sets.items[id].d.ents { o.bulk(e.m) }
+    o.set(s.s_len(c.db, i))
+    s.each_in(c.db, i) { x => o.bulk(x) }
 }
 
 fn cmd_sismember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
-    o.int(if s.sets.items[s.hid(c.db, i)].has(s.sk, a.get(2)) { 1 } else { 0 })
+    o.int(if s.s_find(c.db, i, a.get(2)).is_some() { 1 } else { 0 })
 }
 
 fn cmd_smismember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -92,13 +182,13 @@ fn cmd_smismember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } 
     o.arr(a.n() - 2)
     for j in 2..a.n() {
         let .Some(i) = found else { o.int(0); continue }
-        o.int(if s.sets.items[s.hid(c.db, i)].has(s.sk, a.get(j)) { 1 } else { 0 })
+        o.int(if s.s_find(c.db, i, a.get(j)).is_some() { 1 } else { 0 })
     }
 }
 
 fn cmd_scard(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.int(0); return }
-    o.len(s.sets.items[s.hid(c.db, i)].d.len())
+    o.len(s.s_len(c.db, i))
 }
 
 fn cmd_spop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -108,8 +198,7 @@ fn cmd_spop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         if count < 0 { fail Bad { msg: "ERR value is out of range, must be positive" } }
     }
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Set)? else { if count < 0 { o.nil() } else { o.set(0) }; return }
-    let id = s.hid(c.db, i)
-    let n = if count < 0 { 1 } else { std.num.min(count.to_u64(), s.sets.items[id].d.len()) }
+    let n = if count < 0 { 1 } else { std.num.min(count.to_u64(), s.s_len(c.db, i)) }
     if count >= 0 { o.set(n) }
     if n == 0 { return }
     // The choice is random, so the log gets the members that went.
@@ -117,10 +206,11 @@ fn cmd_spop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     c.fx_arg(b"SREM")
     c.fx_arg(a.get(1))
     for _ in 0..n {
-        let j = s.rng.below(s.sets.items[id].d.len())
-        let x = s.sets.items[id].remove(s.sk, j)
-        o.bulk(x)
-        c.fx_arg(x)
+        let j = s.rng.below(s.s_len(c.db, i))
+        let at = s.s_slot(c.db, i, j)
+        o.bulk(s.s_at(c.db, i, at))
+        c.fx_arg(s.s_at(c.db, i, at))
+        s.s_cut(c.db, i, at)
     }
     s.set_done(mut c, i, "spop")
 }
@@ -128,17 +218,16 @@ fn cmd_spop(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 fn cmd_srandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let count = if a.n() == 3 { rand_count(a.get(2))? } else { 1 }
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
-    let id = s.hid(c.db, i)
-    let n = s.sets.items[id].d.len()
-    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.sets.items[id].d.ents[j].m); return }
+    let n = s.s_len(c.db, i)
+    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.s_at(c.db, i, s.s_slot(c.db, i, j))); return }
     if count < 0 {
         o.arr((0 - count).to_u64())
-        for _ in 0..(0 - count) { if o.full() { return }; let j = s.rng.below(n); o.bulk(s.sets.items[id].d.ents[j].m) }
+        for _ in 0..(0 - count) { if o.full() { return }; let j = s.rng.below(n); o.bulk(s.s_at(c.db, i, s.s_slot(c.db, i, j))) }
         return
     }
     let picks = distinct(mut s.rng, n, std.num.min(count.to_u64(), n))
     o.arr(picks.len())
-    for j in picks { o.bulk(s.sets.items[id].d.ents[j].m) }
+    for j in picks { o.bulk(s.s_at(c.db, i, s.s_slot(c.db, i, j))) }
 }
 
 fn cmd_sscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -146,15 +235,20 @@ fn cmd_sscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let q = scan_opts(a, 3)?
     o.arr(2)
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Set)? else { o.bulk(b"0"); o.arr(0); return }
-    let id = s.hid(c.db, i)
-    let at = s.sets.items[id].d.scan_from(cur)
-    let end = if at > q.count && s.sets.items[id].d.len() > SMALL { at - q.count } else { 0 }
+    let at = s.s_len(c.db, i)
+    let end: u64 = 0
+    // A packed one is small enough to go out in one piece.
+    if !s.is_packed(c.db, i) {
+        at = s.sets.items[s.hid(c.db, i)].d.scan_from(cur)
+        if at > q.count && s.s_len(c.db, i) > SMALL { end = at - q.count }
+    }
     put_cursor(mut o, end)
     let mark = o.b.len()
     let n: u64 = 0
     for j in end..at {
-        if q.pat > 0 && !glob(a.get(q.pat), s.sets.items[id].d.ents[j].m, false) { continue }
-        o.bulk(s.sets.items[id].d.ents[j].m)
+        let x = s.s_at(c.db, i, s.s_slot(c.db, i, j))
+        if q.pat > 0 && !glob(a.get(q.pat), x, false) { continue }
+        o.bulk(x)
         n += 1
     }
     o.wrap(mark, '*', n)
@@ -172,33 +266,35 @@ fn cmd_smove(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         if w.held[q][0].ks[c.db].ents[e].kind != .Set { fail Bad { msg: WRONGTYPE } }
     }
     let .Some(i) = from else { o.int(0); return }
-    let id = w.held[j][0].hid(c.db, i)
-    let .Some(e) = w.held[j][0].sets.items[id].d.find(w.sk, x) else { o.int(0); return }
+    let .Some(at) = w.held[j][0].s_find(c.db, i, x) else { o.int(0); return }
     if src.k.eq(dst.k) { o.int(1); return }
-    let _ = w.held[j][0].sets.items[id].remove(w.sk, e)
+    w.held[j][0].s_cut(c.db, i, at)
     w.held[j][0].set_done(mut c, i, "srem")
-    let t = w.held[q][0].set_for(mut c, dst)?
-    let tid = w.held[q][0].hid(c.db, t)
-    if w.held[q][0].sets.items[tid].add(w.sk, x) { w.held[q][0].set_grew(c.db, t, x); w.held[q][0].changed(mut c, t, N_SET, "sadd") }
+    let t = w.held[q][0].set_for(mut c, dst, item_size(x.len()))?
+    if w.held[q][0].s_add(c.db, t, x) { w.held[q][0].changed(mut c, t, N_SET, "sadd") }
     o.int(1)
 }
 
 /// A value in some held shard.
-@derive(Copy) pub struct Ref { j: u64, id: u64, n: u64 }
+@derive(Copy) struct Ref { j: u64, db: u64, e: u64, n: u64 }
+
+@inline
+fn World.member(w: World, f: Ref, i: u64) -> [u8] from { w } { w.held[f.j][0].s_at(f.db, f.e, w.held[f.j][0].s_slot(f.db, f.e, i)) }
+
+@inline
+fn World.has(w: World, f: Ref, x: [u8]) -> bool { w.held[f.j][0].s_find(f.db, f.e, x).is_some() }
 
 @derive(Copy, Eq) enum Algebra { Union, Inter, Diff }
 
 /// The sets named by arguments `from..to`; a missing key is `.None`.
 fn World.sets_at(mut w: World, mut c: Call, a: Args, from: u64, to: u64) -> Vec<Option<Ref>> fails { Bad } {
     let v: Vec<Option<Ref>> = Vec.with_capacity(to - from)
+    w.settle(mut c, a, from, to)
     for i in from..to {
         let k = hashed(w.sk, a.get(i))
         let j = w.pick(k.h)
         match w.held[j][0].look(mut c, k, .Set)? {
-            .Some(e) => {
-                let id = w.held[j][0].hid(c.db, e)
-                v.push(.Some(Ref { j, id, n: w.held[j][0].sets.items[id].d.len() }))
-            }
+            .Some(e) => v.push(.Some(Ref { j, db: c.db, e, n: w.held[j][0].s_len(c.db, e) }))
             .None => v.push(.None)
         }
     }
@@ -210,7 +306,7 @@ fn World.combine(w: World, v: [Option<Ref>], op: Algebra, limit: u64) -> MSet {
     if op == .Union {
         for x in v {
             let .Some(f) = x else { continue }
-            for e in w.held[f.j][0].sets.items[f.id].d.ents { let _ = r.add(w.sk, e.m) }
+            for e in 0..f.n { let _ = r.add(w.sk, w.member(f, e)) }
         }
         return r
     }
@@ -223,15 +319,16 @@ fn World.combine(w: World, v: [Option<Ref>], op: Algebra, limit: u64) -> MSet {
         }
     }
     let .Some(b) = v[base] else { return r }
-    for e in w.held[b.j][0].sets.items[b.id].d.ents {
+    for e in 0..b.n {
+        let x = w.member(b, e)
         let keep = true
         for i in 0..v.len() {
             if i == base { continue }
-            let has = if v[i] is .Some(f) { w.held[f.j][0].sets.items[f.id].has(w.sk, e.m) } else { false }
+            let has = if v[i] is .Some(f) { w.has(f, x) } else { false }
             if has != (op == .Inter) { keep = false; break }
         }
         if keep {
-            let _ = r.add(w.sk, e.m)
+            r.add_new(w.sk, x)
             if limit > 0 && r.d.len() == limit { break }
         }
     }
@@ -263,17 +360,7 @@ fn Shard.store_set(mut s: Shard, mut c: Call, k: K, move r: MSet, name: str) {
         return
     }
     if old is .Some(i) { s.replace_at(mut c, i) }
-    let text = false
-    let big = false
-    for e in r.d.ents {
-        if !text && parse_int(e.m).is_none() { text = true }
-        if e.m.len() > s.cfg.set_val { big = true }
-    }
-    let n = r.d.len()
-    let id = s.sets.put(move r)
-    let i = s.make(mut c, k, .Set, b"", id)
-    if text { s.flag(c.db, i, F_TEXT) }
-    if (text && (big || n > s.cfg.set_max)) || n > s.cfg.set_ints { s.flag(c.db, i, F_BIG | F_TEXT) }
+    let i = s.enter_set(mut c, k, move r)
     s.changed(mut c, i, N_SET, name)
 }
 

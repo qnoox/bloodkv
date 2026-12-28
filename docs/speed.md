@@ -70,10 +70,11 @@ What a key takes of the machine's memory, its name included, with a million of t
 | | BloodKV | Redis 7.0.15 | Valkey 8.0.6 |
 |---|---:|---:|---:|
 | hash with 4 short fields | 156 bytes | 149 bytes | 169 bytes |
+| set of 3 short members | 144 bytes | 313 bytes | 137 bytes |
+| sorted set of 5 | 157 bytes | 130 bytes | 151 bytes |
+| list of 5 | 147 bytes | 225 bytes | 137 bytes |
 | string of 32 bytes | 152 bytes | 149 bytes | 121 bytes |
 | member of a large sorted set | 116 bytes | 117 bytes | 126 bytes |
-
-Small sets, sorted sets and lists still take three to six times as much here as in Valkey.
 
 ## Durability has a price
 

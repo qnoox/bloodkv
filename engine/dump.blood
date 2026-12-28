@@ -56,8 +56,8 @@ pub fn Shard.dump_value(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
     match kind {
         .Str | .Lock => put_bytes(mut b, s.ks[db].ents[i].val())
         .List => {
-            push_varint(mut b, s.lists.items[id].len())
-            for j in 0..s.lists.items[id].len() { put_bytes(mut b, s.lists.items[id].at(j)) }
+            push_varint(mut b, s.l_len(db, i))
+            s.l_each(db, i, 0, s.l_len(db, i)) { x => put_bytes(mut b, x) }
         }
         .Hash => {
             push_varint(mut b, s.fields(db, i))
@@ -68,12 +68,12 @@ pub fn Shard.dump_value(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
             }
         }
         .Set => {
-            push_varint(mut b, s.sets.items[id].d.len())
-            for e in s.sets.items[id].d.ents { put_bytes(mut b, e.m) }
+            push_varint(mut b, s.s_len(db, i))
+            s.each_in(db, i) { x => put_bytes(mut b, x) }
         }
         .ZSet => {
-            push_varint(mut b, s.zsets.items[id].len())
-            for e in s.zsets.items[id].d.ents { put_bytes(mut b, e.m); b.push_u64_le(e.score.to_bits()) }
+            push_varint(mut b, s.z_len(db, i))
+            s.each_member(db, i) { m, x => put_bytes(mut b, m); b.push_u64_le(x.to_bits()) }
         }
         .Stream => s.streams.items[id].dump(mut b)
         .Json => s.docs.items[id].dump(mut b)
@@ -108,6 +108,51 @@ fn Shard.load_packed(mut s: Shard, mut c: Call, k: K, n: u64, d: [u8], mut at: u
     .Some(s.enter_packed(mut c, k, move p))
 }
 
+/// The same for a sorted set, if its members come in order.
+fn Shard.load_ranked(mut s: Shard, mut c: Call, k: K, n: u64, d: [u8], mut at: u64) -> Option<u64> {
+    if n > s.cfg.zset_max { return .None }
+    let bytes: u64 = 0
+    let q = at
+    let last = d[0..0]
+    let score: f64 = 0.0
+    for j in 0..n {
+        let m = take_bytes(d, mut q)
+        let x = std.f64.from_bits(take_u64(d, mut q))
+        if q == std.u64.MAX || m.len() > s.cfg.zset_val || x.is_nan() || (j > 0 && !before(score, last, x, m)) { return .None }
+        bytes += member_size(m)
+        last = m
+        score = x
+    }
+    if bytes + index_size(n) > PACK_MAX { return .None }
+    let p = packer(.ZSet, k.k, n, bytes)
+    q = at
+    for _ in 0..n {
+        let m = take_bytes(d, mut q)
+        let lead = score_bytes(std.f64.from_bits(take_u64(d, mut q)))
+        if !p.add(Parts { lead: lead[0..8], name: m, tail: b"" }) { return .None }
+    }
+    at = q
+    .Some(s.enter_packed(mut c, k, move p))
+}
+
+/// The same for a list or a set.
+fn Shard.load_plain(mut s: Shard, mut c: Call, k: K, kind: Kind, n: u64, text: bool, d: [u8], mut at: u64) -> Option<u64> {
+    if n > (if kind == .List { LIST_PACK } else { s.set_most(text) }) { return .None }
+    let bytes: u64 = 0
+    let q = at
+    for _ in 0..n {
+        let x = take_bytes(d, mut q)
+        if q == std.u64.MAX || (text && x.len() > s.cfg.set_val) { return .None }
+        bytes += item_size(x.len())
+    }
+    if bytes + index_size(n) > PACK_MAX || (kind == .List && !s.list_packs(n, bytes)) { return .None }
+    let p = packer(kind, k.k, n, bytes)
+    q = at
+    for _ in 0..n { if !p.add(Parts { lead: b"", name: take_bytes(d, mut q), tail: b"" }) { return .None } }
+    at = q
+    .Some(s.enter_packed(mut c, k, move p))
+}
+
 /// Creates `k`, which must be absent, from bytes `dump_value` wrote. Nothing when they are damaged.
 pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -> Option<u64> {
     if at + 2 > d.len() { return .None }
@@ -125,9 +170,13 @@ pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -
             return .Some(i)
         }
         .List => {
-            let r = Ring.new()
             let n = read_varint(d, mut at)
             if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            if (flags & F_BIG) == 0 && s.load_plain(mut c, k, .List, n, false, d, mut at) is .Some(i) {
+                s.ks[c.db].ents[i].flags = flags
+                return .Some(i)
+            }
+            let r = Ring.new()
             for _ in 0..n { let x = take_bytes(d, mut at); if at == std.u64.MAX { return .None }; r.push_back(own(x)) }
             id = s.lists.put(move r)
         }
@@ -151,21 +200,34 @@ pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -
             id = s.hashes.put(move h)
         }
         .Set => {
-            let m = MSet.new()
             let n = read_varint(d, mut at)
             if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            if (flags & F_BIG) == 0 && s.load_plain(mut c, k, .Set, n, (flags & F_TEXT) != 0, d, mut at) is .Some(i) {
+                s.ks[c.db].ents[i].flags = flags
+                return .Some(i)
+            }
+            let m = MSet.new()
             for _ in 0..n { let x = take_bytes(d, mut at); if at == std.u64.MAX || !m.add(sk, x) { return .None } }
             id = s.sets.put(move m)
         }
         .ZSet => {
-            let z = ZSet.new()
             let n = read_varint(d, mut at)
             if at == std.u64.MAX || n == 0 || n > d.len() { return .None }
+            if (flags & F_BIG) == 0 && s.load_ranked(mut c, k, n, d, mut at) is .Some(i) {
+                s.ks[c.db].ents[i].flags = flags
+                return .Some(i)
+            }
+            let z = ZSet.new()
             for _ in 0..n {
                 let x = take_bytes(d, mut at)
                 let score = std.f64.from_bits(take_u64(d, mut at))
                 if at == std.u64.MAX || score.is_nan() || z.d.find(sk, x).is_some() { return .None }
                 z.add(sk, own(x), score)
+            }
+            if (flags & F_BIG) == 0 {
+                let i = s.enter_zset(mut c, k, move z)
+                s.ks[c.db].ents[i].flags = flags
+                return .Some(i)
             }
             id = s.zsets.put(move z)
         }

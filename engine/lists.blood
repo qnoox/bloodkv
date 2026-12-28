@@ -1,27 +1,116 @@
 /// Lists and the commands that wait for them.
+///
+/// Small ones are packed (see `pack.blood`), large ones a `Ring`. The functions from `l_len` to
+/// `l_cut` hide which.
 namespace engine
 
-@inline
-fn Shard.ring(s: Shard, db: u64, i: u64) -> u64 { s.ks[db].ents[i].id.to_u64() }
+/// A packed list has no more than this: at its front everything has to move.
+const LIST_PACK: u64 = 128
+const LIST_BYTES: u64 = 4096
 
-fn Shard.list_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+@inline
+fn Shard.l_len(s: Shard, db: u64, i: u64) -> u64 {
+    if s.is_packed(db, i) { s.packed_len(db, i) } else { s.lists.items[s.hid(db, i)].len() }
+}
+
+@inline
+fn Shard.l_at(s: Shard, db: u64, i: u64, j: u64) -> [u8] from { s } {
+    if s.is_packed(db, i) { s.ks[db].ents[i].item(s.ks[db].ents[i].slot(j)) } else { s.lists.items[s.hid(db, i)].at(j) }
+}
+
+/// Hands over the elements from `x` up to `y`.
+fn Shard.l_each(s: Shard, db: u64, i: u64, x: u64, y: u64, f: ([u8]) -> ()) {
+    let e = s.ks[db].ents[i]
+    if e.id >= PACKED { e.each(x, y, f); return }
+    for j in x..y { f(s.lists.items[e.id].at(j)) }
+}
+
+/// Whether a list of `n` elements in `bytes` bytes is beyond what the settings call small.
+@inline
+fn Shard.list_big(s: Shard, n: u64, bytes: u64) -> bool {
+    let max = s.cfg.list_max
+    if max >= 0 { return n > max.to_u64() }
+    let lim: u64 = 2048u64 << (if max < -5 { 5 } else { (0 - max).to_u64() })
+    bytes + n * 2 > lim
+}
+
+@inline
+fn Shard.list_packs(s: Shard, n: u64, bytes: u64) -> bool { n <= LIST_PACK && bytes <= LIST_BYTES && !s.list_big(n, bytes) }
+
+fn Shard.l_ring(mut s: Shard, db: u64, i: u64) {
+    if !s.is_packed(db, i) { return }
+    let r = Ring.new()
+    s.l_each(db, i, 0, s.l_len(db, i)) { x => r.push_back(own(x)) }
+    let id = s.lists.put(move r)
+    s.unpacked(db, i, id)
+}
+
+/// Puts `x` before the element at `j` if the list is packed and stays so. If not, it is a ring now.
+fn Shard.l_pack(mut s: Shard, db: u64, i: u64, j: u64, x: [u8]) -> bool {
+    if !s.is_packed(db, i) { return false }
+    if !s.list_packs(s.packed_len(db, i) + 1, s.ks[db].ents[i].packed_size() + item_size(x.len())) { s.l_ring(db, i); return false }
+    s.ks[db].ents[i].put(j, Parts { lead: b"", name: x, tail: b"" })
+    true
+}
+
+/// Puts `x` before the element at `j`, or at the end.
+@inline
+fn Shard.l_put(mut s: Shard, db: u64, i: u64, j: u64, x: [u8]) {
+    if s.l_pack(db, i, j, x) { return }
+    let id = s.ks[db].ents[i].id
+    s.lists.items[id].insert(j, own(x))
+}
+
+fn Shard.l_set(mut s: Shard, db: u64, i: u64, j: u64, x: [u8]) {
+    if s.is_packed(db, i) {
+        let at = s.ks[db].ents[i].slot(j)
+        let was = past(s.ks[db].ents[i].blob, at.at) - at.at
+        if s.list_packs(s.packed_len(db, i), s.ks[db].ents[i].packed_size() - was + item_size(x.len())) {
+            s.ks[db].ents[i].set(at, Parts { lead: b"", name: x, tail: b"" })
+            return
+        }
+        s.l_ring(db, i)
+    }
+    let id = s.ks[db].ents[i].id
+    s.lists.items[id].set(j, own(x))
+}
+
+/// Takes the element at `j` out.
+@inline
+fn Shard.l_cut(mut s: Shard, db: u64, i: u64, j: u64) {
+    if !s.is_packed(db, i) { let _ = s.lists.items[s.ks[db].ents[i].id].remove(j); return }
+    let at = s.ks[db].ents[i].slot(j)
+    s.ks[db].ents[i].cut(at)
+}
+
+/// Creates `k`, which must be absent, from a list that was put together elsewhere.
+fn Shard.enter_list(mut s: Shard, mut c: Call, k: K, move r: Ring) -> u64 {
+    let n = r.len()
+    let bytes: u64 = 0
+    for j in 0..n { bytes += item_size(r.at(j).len()) }
+    if s.list_packs(n, bytes) {
+        let p = packer(.List, k.k, n, bytes)
+        for j in 0..n { let _ = p.add(Parts { lead: b"", name: r.at(j), tail: b"" }) }
+        return s.enter_packed(mut c, k, move p)
+    }
+    let id = s.lists.put(move r)
+    let i = s.make(mut c, k, .List, b"", id)
+    s.list_grew(c.db, i)
+    i
+}
+
+/// The list at `k`, or a new one with room for `more` bytes.
+fn Shard.list_for(mut s: Shard, mut c: Call, k: K, more: u64) -> u64 fails { Bad } {
     if s.edit(mut c, k, .List)? is .Some(i) { return i }
-    let id = s.lists.put(Ring.new())
-    s.make(mut c, k, .List, b"", id)
+    s.make_packed(mut c, k, .List, more)
 }
 
 /// Marks a list that outgrew the compact encoding, for `OBJECT ENCODING`.
 @inline
 fn Shard.list_grew(mut s: Shard, db: u64, i: u64) {
-    if (s.ks[db].ents[i].flags & F_BIG) != 0 { return }
-    let r = s.ring(db, i)
-    let n = s.lists.items[r].len()
-    let max = s.cfg.list_max
-    let big = if max >= 0 { n > max.to_u64() } else {
-        let lim: u64 = 2048u64 << (if max < -5 { 5 } else { (0 - max).to_u64() })
-        s.lists.items[r].bytes + n * 2 > lim
-    }
-    if big { s.flag(db, i, F_BIG) }
+    if (s.ks[db].ents[i].flags & F_BIG) != 0 || s.is_packed(db, i) { return }
+    let id = s.ks[db].ents[i].id
+    if s.list_big(s.lists.items[id].len(), s.lists.items[id].bytes) { s.flag(db, i, F_BIG) }
 }
 
 @inline
@@ -31,23 +120,41 @@ fn cmd_push(mut s: Shard, mut c: Call, a: Args, mut o: Out, left: bool, only: bo
     if only {
         let .Some(e) = s.edit(mut c, k, .List)? else { o.int(0); return }
         i = e
-    } else { i = s.list_for(mut c, k)? }
-    let r = s.ring(c.db, i)
-    for j in 2..a.n() {
-        if left { s.lists.items[r].push_front(own(a.get(j))) } else { s.lists.items[r].push_back(own(a.get(j))) }
+    } else {
+        let more = index_size(a.n() - 2)
+        for j in 2..a.n() { more += item_size(a.get(j).len()) }
+        i = s.list_for(mut c, k, more)?
     }
+    for j in 2..a.n() { s.l_put(c.db, i, if left { 0 } else { s.l_len(c.db, i) }, a.get(j)) }
     s.list_grew(c.db, i)
     s.changed(mut c, i, N_LIST, if left { "lpush" } else { "rpush" })
-    o.len(s.lists.items[r].len())
+    o.len(s.l_len(c.db, i))
 }
 
 /// Deletes a list that ran empty, or records the change.
 fn Shard.list_done(mut s: Shard, mut c: Call, i: u64, name: str) {
-    let r = s.ring(c.db, i)
-    if s.lists.items[r].len() == 0 {
+    if s.l_len(c.db, i) == 0 {
         if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_LIST, name) }
         s.drop_at(mut c, i, N_GENERIC, "del")
     } else { s.changed(mut c, i, N_LIST, name) }
+}
+
+/// Replies with `n` elements from one end and takes them out.
+fn Shard.l_pop(mut s: Shard, mut c: Call, i: u64, n: u64, left: bool, mut o: Out) {
+    if s.is_packed(c.db, i) {
+        for _ in 0..n {
+            let at = s.ks[c.db].ents[i].slot(if left { 0 } else { s.packed_len(c.db, i) - 1 })
+            o.bulk(s.ks[c.db].ents[i].item(at))
+            s.ks[c.db].ents[i].cut(at)
+        }
+    } else {
+        let id = s.ks[c.db].ents[i].id
+        for _ in 0..n {
+            let x = if left { s.lists.items[id].pop_front() } else { s.lists.items[id].pop_back() }
+            o.bulk(x)
+        }
+    }
+    s.list_done(mut c, i, if left { "lpop" } else { "rpop" })
 }
 
 @inline
@@ -63,19 +170,14 @@ fn cmd_pop(mut s: Shard, mut c: Call, a: Args, mut o: Out, left: bool) fails { B
         return
     }
     if count == 0 { o.arr(0); return }
-    let r = s.ring(c.db, i)
-    let n = if count < 0 { 1 } else { std.num.min(count.to_u64(), s.lists.items[r].len()) }
+    let n = if count < 0 { 1 } else { std.num.min(count.to_u64(), s.l_len(c.db, i)) }
     if count > 0 { o.arr(n) }
-    for _ in 0..n {
-        let x = if left { s.lists.items[r].pop_front() } else { s.lists.items[r].pop_back() }
-        o.bulk(x)
-    }
-    s.list_done(mut c, i, if left { "lpop" } else { "rpop" })
+    s.l_pop(mut c, i, n, left, mut o)
 }
 
 fn cmd_llen(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     match s.look(mut c, key_at(c.h, a, 1), .List)? {
-        .Some(i) => o.len(s.lists.items[s.ring(c.db, i)].len())
+        .Some(i) => o.len(s.l_len(c.db, i))
         .None => o.int(0)
     }
 }
@@ -84,10 +186,9 @@ fn cmd_lrange(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let from = a.int(2)?
     let to = a.int(3)?
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .List)? else { o.arr(0); return }
-    let r = s.ring(c.db, i)
-    let (x, y) = clip(from, to, s.lists.items[r].len())
+    let (x, y) = clip(from, to, s.l_len(c.db, i))
     o.arr(y - x)
-    for j in x..y { o.bulk(s.lists.items[r].at(j)) }
+    s.l_each(c.db, i, x, y) { v => o.bulk(v) }
 }
 
 /// An index counted from either end, or nothing when it is outside.
@@ -100,9 +201,8 @@ fn pick_index(i: i64, n: u64) -> Option<u64> {
 fn cmd_lindex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .List)? else { o.nil(); return }
     let at = a.int(2)?
-    let r = s.ring(c.db, i)
-    match pick_index(at, s.lists.items[r].len()) {
-        .Some(x) => o.bulk(s.lists.items[r].at(x))
+    match pick_index(at, s.l_len(c.db, i)) {
+        .Some(x) => o.bulk(s.l_at(c.db, i, x))
         .None => o.nil()
     }
 }
@@ -110,9 +210,8 @@ fn cmd_lindex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 fn cmd_lset(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .List)? else { fail Bad { msg: NO_KEY } }
     let at = a.int(2)?
-    let r = s.ring(c.db, i)
-    let .Some(x) = pick_index(at, s.lists.items[r].len()) else { fail Bad { msg: "ERR index out of range" } }
-    s.lists.items[r].set(x, own(a.get(3)))
+    let .Some(x) = pick_index(at, s.l_len(c.db, i)) else { fail Bad { msg: "ERR index out of range" } }
+    s.l_set(c.db, i, x, a.get(3))
     s.list_grew(c.db, i)
     s.changed(mut c, i, N_LIST, "lset")
     o.ok()
@@ -122,11 +221,10 @@ fn cmd_linsert(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let after = a.is(2, b"after")
     if !after && !a.is(2, b"before") { fail Bad { msg: SYNTAX } }
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .List)? else { o.int(0); return }
-    let r = s.ring(c.db, i)
-    let n = s.lists.items[r].len()
+    let n = s.l_len(c.db, i)
     for j in 0..n {
-        if s.lists.items[r].at(j).eq(a.get(3)) {
-            s.lists.items[r].insert(if after { j + 1 } else { j }, own(a.get(4)))
+        if s.l_at(c.db, i, j).eq(a.get(3)) {
+            s.l_put(c.db, i, if after { j + 1 } else { j }, a.get(4))
             s.list_grew(c.db, i)
             s.changed(mut c, i, N_LIST, "linsert")
             o.len(n + 1)
@@ -139,12 +237,22 @@ fn cmd_linsert(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 fn cmd_lrem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let want = a.int(2)?
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .List)? else { o.int(0); return }
-    let r = s.ring(c.db, i)
     let max = if want == 0 { std.u64.MAX } else if want < 0 { 0u64.wrapping_sub(want.to_u64()) } else { want.to_u64() }
-    let n = s.lists.items[r].len()
+    let n = s.l_len(c.db, i)
     let v = a.get(3)
-    // One pass that keeps what stays, so many removals cost no more than one.
     let gone: u64 = 0
+    if s.is_packed(c.db, i) {
+        let j = if want < 0 { n } else { 0 }
+        while gone < max && (if want < 0 { j > 0 } else { j < n - gone }) {
+            if want < 0 { j -= 1 }
+            if s.l_at(c.db, i, j).eq(v) { s.l_cut(c.db, i, j); gone += 1 } else if want >= 0 { j += 1 }
+        }
+        if gone > 0 { s.list_done(mut c, i, "lrem") }
+        o.len(gone)
+        return
+    }
+    let r = s.hid(c.db, i)
+    // One pass that keeps what stays, so many removals cost no more than one.
     let kept: Vec<Vec<u8>> = []
     for j in 0..n {
         let x = if want < 0 { s.lists.items[r].pop_back() } else { s.lists.items[r].pop_front() }
@@ -162,11 +270,11 @@ fn cmd_ltrim(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let from = a.int(2)?
     let to = a.int(3)?
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .List)? else { o.ok(); return }
-    let r = s.ring(c.db, i)
-    let n = s.lists.items[r].len()
+    let n = s.l_len(c.db, i)
     let (x, y) = clip(from, to, n)
-    for _ in 0..(if x == y { n } else { x }) { let _ = s.lists.items[r].pop_front() }
-    if x != y { for _ in y..n { let _ = s.lists.items[r].pop_back() } }
+    if x == y { y = n; x = n }
+    while n > y { n -= 1; s.l_cut(c.db, i, n) }
+    for _ in 0..x { s.l_cut(c.db, i, 0) }
     s.list_done(mut c, i, "ltrim")
     o.ok()
 }
@@ -197,8 +305,7 @@ fn cmd_lpos(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         if count < 0 { o.nil() } else { o.arr(0) }
         return
     }
-    let r = s.ring(c.db, e)
-    let n = s.lists.items[r].len()
+    let n = s.l_len(c.db, e)
     let skip = (if rank < 0 { 0 - rank } else { rank }).to_u64() - 1
     let at = o.b.len()
     let hits: u64 = 0
@@ -206,7 +313,7 @@ fn cmd_lpos(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     for j in 0..n {
         if max > 0 && j >= max.to_u64() { break }
         let p = if rank < 0 { n - 1 - j } else { j }
-        if !s.lists.items[r].at(p).eq(a.get(2)) { continue }
+        if !s.l_at(c.db, e, p).eq(a.get(2)) { continue }
         if skip > 0 { skip -= 1; continue }
         o.len(p)
         hits += 1
@@ -262,14 +369,14 @@ fn cmd_lmove(mut w: World, mut c: Call, a: Args, mut o: Out, from_left: bool, to
     if w.held[q][0].find(mut c, dst) is .Some(e) {
         if w.held[q][0].ks[c.db].ents[e].kind != .List { fail Bad { msg: WRONGTYPE } }
     }
-    let r = w.held[j][0].ring(c.db, i)
-    let x = if from_left { w.held[j][0].lists.items[r].pop_front() } else { w.held[j][0].lists.items[r].pop_back() }
+    let at = if from_left { 0 } else { w.held[j][0].l_len(c.db, i) - 1 }
+    let x = own(w.held[j][0].l_at(c.db, i, at))
+    w.held[j][0].l_cut(c.db, i, at)
     o.bulk(x)
     let same = src.k.eq(dst.k)
     if !same { w.held[j][0].list_done(mut c, i, if from_left { "lpop" } else { "rpop" }) }
-    let e = w.held[q][0].list_for(mut c, dst)?
-    let t = w.held[q][0].ring(c.db, e)
-    if to_left { w.held[q][0].lists.items[t].push_front(move x) } else { w.held[q][0].lists.items[t].push_back(move x) }
+    let e = if same { i } else { w.held[q][0].list_for(mut c, dst, item_size(x.len()))? }
+    w.held[q][0].l_put(c.db, e, if to_left { 0 } else { w.held[q][0].l_len(c.db, e) }, x)
     w.held[q][0].list_grew(c.db, e)
     if same { w.held[q][0].also(c, dst.k, N_LIST, if from_left { "lpop" } else { "rpop" }) }
     w.held[q][0].changed(mut c, e, N_LIST, if to_left { "lpush" } else { "rpush" })
@@ -283,12 +390,9 @@ fn cmd_bpop(mut w: World, mut c: Call, a: Args, mut o: Out, left: bool) fails { 
         let k = hashed(w.sk, a.get(i))
         let j = w.pick(k.h)
         let .Some(e) = w.held[j][0].edit(mut c, k, .List)? else { continue }
-        let r = w.held[j][0].ring(c.db, e)
-        let x = if left { w.held[j][0].lists.items[r].pop_front() } else { w.held[j][0].lists.items[r].pop_back() }
         o.arr(2)
         o.bulk(k.k)
-        o.bulk(x)
-        w.held[j][0].list_done(mut c, e, if left { "lpop" } else { "rpop" })
+        w.held[j][0].l_pop(mut c, e, 1, left, mut o)
         return
     }
     c.or_wait(mut o, ms)
@@ -309,16 +413,11 @@ fn cmd_lmpop(mut w: World, mut c: Call, a: Args, mut o: Out, at: u64, wait: Opti
         let k = hashed(w.sk, a.get(i))
         let j = w.pick(k.h)
         let .Some(e) = w.held[j][0].edit(mut c, k, .List)? else { continue }
-        let r = w.held[j][0].ring(c.db, e)
-        let m = std.num.min(count.to_u64(), w.held[j][0].lists.items[r].len())
+        let m = std.num.min(count.to_u64(), w.held[j][0].l_len(c.db, e))
         o.arr(2)
         o.bulk(k.k)
         o.arr(m)
-        for _ in 0..m {
-            let x = if left { w.held[j][0].lists.items[r].pop_front() } else { w.held[j][0].lists.items[r].pop_back() }
-            o.bulk(x)
-        }
-        w.held[j][0].list_done(mut c, e, if left { "lpop" } else { "rpop" })
+        w.held[j][0].l_pop(mut c, e, m, left, mut o)
         return
     }
     if wait is .Some(ms) { c.or_wait(mut o, ms) } else { o.nil_arr() }
