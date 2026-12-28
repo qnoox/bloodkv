@@ -547,6 +547,10 @@ def deep(r):
     return rough(r)
 
 
+# Decimals, and what has more digits than fit in a float and so ends in zeros. Never other whole numbers: those are exact.
+LONG = re.compile(rb"-?\d+\.\d+(e[+-]\d+)?|-?\d{15,17}0{3,}")
+
+
 def rough(x):
     """In a HyperLogLog, the count Redis keeps in the header may be missing. BloodKV has no minus
     zero. Numbers have to be the same to the letter, except next to Redis 7.0, which prints 0.1 as
@@ -554,8 +558,8 @@ def rough(x):
     if isinstance(x, bytes) and x[:4] == b"HYLL":
         return x[:8] + x[16:]
     if to_the_letter and x != b"-0":
-        # With this many digits, two spellings can be equally short and mean the same.
-        return ("f", float(x)) if isinstance(x, bytes) and re.fullmatch(rb"-?\d+\.\d+", x) and len(x) > 16 else x
+        # With this many digits, two spellings can mean the same: Redis does not always find the shortest one.
+        return ("f", float(x)) if isinstance(x, bytes) and len(x) > 16 and LONG.fullmatch(x) else x
     return number(x)
 
 

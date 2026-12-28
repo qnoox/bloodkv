@@ -16,6 +16,11 @@ def resp(*args):
     return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in (x if isinstance(x, bytes) else str(x).encode() for x in args))
 
 
+def fill(c, n, size):
+    """Gives the server something to write down."""
+    eq(c.call("eval", "local v = string.rep('x', tonumber(ARGV[2])) for i = 1, tonumber(ARGV[1]) do redis.call('set', 'key:' .. i, v) end return redis.call('dbsize')", 0, n, size), n)
+
+
 def both(f):
     """The same test with both ways to wait for the network."""
     def ring(): DRIVER[1] = "yes"; f()
@@ -348,6 +353,74 @@ def test_a_script_is_all_or_nothing():
     s.stop()
 
 
+def test_whether_a_snapshot_is_being_made_is_told_right():
+    """Whoever waits as INFO says, or for the answer to SAVE, can ask for the next one at once."""
+    def busy(c):
+        t = c.call("info", "persistence").decode()
+        return "rdb_bgsave_in_progress:1" in t, "aof_rewrite_in_progress:1" in t
+
+    with Server("--appendonly", "no", "--save", "") as s:
+        c = s.client()
+        fill(c, 100_000, 100)
+        for i in range(150):
+            word = ("bgsave", "bgrewriteaof")[i % 2]
+            c.call(word)
+            if i < 10: eq(busy(c), (True, word == "bgrewriteaof"))
+            while any(busy(c)): time.sleep(0.0002)
+            if i == 10: c.call("flushall"); c.call("set", "a", 1)
+            eq((c.call("save"), c.call("save")), ("OK", "OK"))
+
+
+def test_save_covers_everything_before_it():
+    """Also when another snapshot has just begun: that one does not have what was written last."""
+    s = Server("--appendonly", "no", "--save", "")
+    c = s.client(); fill(c, 100_000, 50); hits = 0
+    for i in range(20):
+        stop = False
+
+        def others():
+            d = s.conn()
+            while not stop: d.call("bgsave", "schedule"); time.sleep(random.random() * 0.03)
+
+        ts = [threading.Thread(target=others)]
+        for t in ts: t.start()
+        c, n, end = s.client(), 0, time.time() + 0.5
+        while time.time() < end:
+            n += 1
+            c.call("set", "n", "%d.%d" % (i, n))
+            if c.call("save") == "OK": break
+        else: n = 0  # there was always one going on
+        stop = True
+        for t in ts: t.join()
+        s.kill(); s.start()
+        if n: eq(s.client().call("get", "n"), b"%d.%d" % (i, n)); hits += 1
+    s.stop()
+    assert hits > 3, hits
+
+
+@both
+def test_the_last_word_counts():
+    """Whoever says that nothing more will come gets all answers, also those of scripts, and also while one runs."""
+    script, slow = ("eval", "return 7", 0), ("eval", "local n = 0 for i = 1, 3000000 do n = n + 1 end return n", 0)
+
+    def ask(*parts):
+        with socket.create_connection(("127.0.0.1", s.port), 5) as c:
+            for i, p in enumerate(parts):
+                if i: time.sleep(0.03)
+                c.sendall(b"".join(resp(*x) for x in p))
+            c.shutdown(socket.SHUT_WR); got = b""
+            while d := c.recv(65536): got += d
+        return got
+
+    with Server() as s:
+        for i in range(20):
+            eq(ask([("set", "a", 1), ("get", "a")]), b"+OK\r\n$1\r\n1\r\n")
+            eq(ask([script]), b":7\r\n")
+            eq(ask([script, ("get", "a"), script, script, ("incr", "n")]), b":7\r\n$1\r\n1\r\n:7\r\n:7\r\n:%d\r\n" % (i + 1))
+        for _ in range(3): eq(ask([slow], [("set", "b", 2), script, ("get", "b")]), b":3000000\r\n+OK\r\n:7\r\n$1\r\n2\r\n")
+        eq(s.client().call("get", "n"), b"20")
+
+
 def test_several_keys_are_read_at_one_moment():
     """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
     many = ["m%d" % i for i in range(10)]
@@ -448,6 +521,22 @@ def test_random_numbers_in_scripts():
     eq(len(set(seen)), 160)
     with Server("--save", "") as s:
         eq(len({s.conn().call("EVAL", "math.randomseed(5) return tostring(math.random())", 0) for _ in range(20)}), 1)
+
+
+def test_scripts_free_what_they_no_longer_use():
+    """Each loop makes more than a script may hold at once, but holds little at any time."""
+    with Server("--threads", "2", "--save", "") as s:
+        c = s.client(); c.call("rpush", "l", *range(100)); c.call("set", "k", "v")
+        eq(c.call("eval", "local t for i = 1, 3000000 do t = {i} end return t[1]", 0), 3000000)
+        eq(c.call("eval", "local n = 0 for i = 1, 200000 do n = n + #redis.call('LRANGE', KEYS[1], 0, -1) end return n", 1, "l"), 20000000)
+        eq(c.call("eval", "return select(2, pcall(function() local t for i = 1, 200000 do t = redis.call('LRANGE', KEYS[1], 0, -1) end return t[100] end))", 1, "l"), b"99")
+        eq(c.call("eval", "local t for i = 1, 200000 do t = cjson.decode(ARGV[1]) end return t.a[3] .. t.b.c", 0, '{"a":[1,2,3],"b":{"c":"d"}}'), b"3d")
+        if os.path.exists("/proc/self/status"):
+            peak = [int(l.split()[1]) for l in open(f"/proc/{s.p.pid}/status") if l.startswith("VmHWM")][0] // 1024
+            assert peak < 150, f"{peak} MB"
+        # What a script does hold still has a limit, and the next one starts afresh.
+        fails(c.call("eval", "local t = {} for i = 1, 10000000 do t[i] = {i} end return 1", 0), "ERR")
+        eq(c.call("eval", "local t = {} for i = 1, 100000 do t[i] = {i} end return #t", 0), 100000)
 
 
 if __name__ == "__main__": main(globals())
