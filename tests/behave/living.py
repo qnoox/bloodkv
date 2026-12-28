@@ -398,6 +398,29 @@ def test_save_covers_everything_before_it():
     assert hits > 3, hits
 
 
+@both
+def test_the_last_word_counts():
+    """Whoever says that nothing more will come gets all answers, also those of scripts, and also while one runs."""
+    script, slow = ("eval", "return 7", 0), ("eval", "local n = 0 for i = 1, 3000000 do n = n + 1 end return n", 0)
+
+    def ask(*parts):
+        with socket.create_connection(("127.0.0.1", s.port), 5) as c:
+            for i, p in enumerate(parts):
+                if i: time.sleep(0.03)
+                c.sendall(b"".join(resp(*x) for x in p))
+            c.shutdown(socket.SHUT_WR); got = b""
+            while d := c.recv(65536): got += d
+        return got
+
+    with Server() as s:
+        for i in range(20):
+            eq(ask([("set", "a", 1), ("get", "a")]), b"+OK\r\n$1\r\n1\r\n")
+            eq(ask([script]), b":7\r\n")
+            eq(ask([script, ("get", "a"), script, script, ("incr", "n")]), b":7\r\n$1\r\n1\r\n:7\r\n:7\r\n:%d\r\n" % (i + 1))
+        for _ in range(3): eq(ask([slow], [("set", "b", 2), script, ("get", "b")]), b":3000000\r\n+OK\r\n:7\r\n$1\r\n2\r\n")
+        eq(s.client().call("get", "n"), b"20")
+
+
 def test_several_keys_are_read_at_one_moment():
     """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
     many = ["m%d" % i for i in range(10)]
