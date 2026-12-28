@@ -383,6 +383,7 @@ fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
         return
     }
     if a.is(1, b"no-evict") && a.n() == 3 { cn.now.no_evict = on_off(a, 2)?; cn.fresh = true; o.ok(); return }
+    if a.is(1, b"capa") && a.n() > 2 { o.ok(); return } // nothing here depends on what a client can do
     if a.is(1, b"no-touch") && a.n() == 3 { cn.now.no_touch = on_off(a, 2)?; cn.fresh = true; o.ok(); return }
     if a.is(1, b"getredir") && a.n() == 2 { o.int(if cn.track { cn.redirect.to_i64() } else { -1 }); return }
     if a.is(1, b"caching") && a.n() == 3 {
@@ -572,11 +573,16 @@ fn cmd_pubsub(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad
 
 // ---- COMMAND ----
 
+/// One line of COMMAND INFO, for a command or, after them, a subcommand.
 fn describe(row: u64, mut o: engine.Out) {
-    let sp = engine.spec(row)
+    let sp = engine.any_spec(row)
+    // What needs a subcommand says nothing about itself; its subcommands do.
+    if is_shell(row) { sp.flags = 0; sp.first = 0; sp.last = 0; sp.step = 0 }
+    // For clusters: these go where their channels are, though channels are no keys.
+    if sp.id == .Spublish || sp.id == .Ssubscribe || sp.id == .Sunsubscribe { sp.first = 1; sp.last = if sp.id == .Spublish { 1 } else { -1 }; sp.step = 1 }
     let f: Vec<str> = []
     if (sp.flags & engine.W) != 0 { f.push("write") }
-    if (sp.flags & engine.R) != 0 { f.push("readonly") }
+    if (sp.flags & engine.R) != 0 || sp.id == .EvalRo || sp.id == .EvalshaRo || sp.id == .FcallRo { f.push("readonly") }
     if (sp.flags & engine.OOM) != 0 { f.push("denyoom") }
     if (sp.flags & engine.ADM) != 0 { f.push("admin") }
     if (sp.flags & engine.PUB) != 0 { f.push("pubsub") }
@@ -594,12 +600,21 @@ fn describe(row: u64, mut o: engine.Out) {
     o.int(sp.last)
     o.int(sp.step)
     let cats: Vec<str> = []
-    for c in CATS { if in_cat(sp, c) { cats.push("@$c") } }
+    for c in CATS { if in_cat(row, c) { cats.push("@$c") } }
     o.set(cats.len())
     for x in cats { o.simple(x) }
     o.arr(0)
     o.arr(0)
-    o.arr(0)
+    let n = if row < engine.COMMANDS { engine.sub_count(sp.id) } else { 0 }
+    o.arr(n)
+    for i in 0..n { describe(engine.COMMANDS + engine.sub_base(sp.id) + i, mut o) }
+}
+
+/// The number of a command, or of a subcommand written like `client|kill`.
+fn row_of(srv: Server, name: [u8]) -> Option<u64> {
+    if std.bytes.count_byte(name, '|') == 0 { return srv.db.lookup(name) }
+    for i in 0..engine.SUBS { if engine.ieq(name, engine.sub_name(i)) { return .Some(engine.COMMANDS + i) } }
+    .None
 }
 
 fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
@@ -608,7 +623,7 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
     if a.is(1, b"info") {
         if a.n() == 2 { o.arr(engine.COMMANDS); for i in 0..engine.COMMANDS { describe(i, mut o) }; return }
         o.arr(a.n() - 2)
-        for i in 2..a.n() { if srv.db.lookup(a.get(i)) is .Some(r) { describe(r, mut o) } else { o.nil_arr() } }
+        for i in 2..a.n() { if row_of(srv, a.get(i)) is .Some(r) { describe(r, mut o) } else { o.nil_arr() } }
         return
     }
     if a.is(1, b"list") {
@@ -620,7 +635,7 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
             let sp = engine.spec(i)
             let name = sp.name.text()
             if by {
-                if a.is(3, b"aclcat") { if !is_cat(engine.lower(a.get(4))) || !in_cat(sp, engine.lower(a.get(4))) { continue } }
+                if a.is(3, b"aclcat") { if !is_cat(engine.lower(a.get(4))) || !in_cat(i, engine.lower(a.get(4))) { continue } }
                 else if a.is(3, b"pattern") { if !engine.glob(a.get(4), name, true) { continue } }
                 else if a.is(3, b"module") { continue } else { fail engine.Bad { msg: engine.SYNTAX } }
             }
@@ -631,7 +646,7 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
             let name = engine.sub_name(i)
             if by {
                 if a.is(3, b"pattern") { if !engine.glob(a.get(4), name, true) { continue } }
-                else if a.is(3, b"aclcat") { let c = engine.lower(a.get(4)); if !is_cat(c) || !in_cat(engine.spec(srv.db.known(std.text.split(name, "|")[0]) ?? 0), c) { continue } }
+                else if a.is(3, b"aclcat") { let c = engine.lower(a.get(4)); if !is_cat(c) || !in_cat(engine.COMMANDS + i, c) { continue } }
                 else { continue }
             }
             o.bulk(name)
@@ -930,8 +945,7 @@ fn cmd_acl(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.
         if !is_cat(c) { fail engine.Bad { msg: "ERR Unknown category '${std.text.from_utf8_lossy(a.get(2))}'" } }
         let mark = o.b.len()
         let n: u64 = 0
-        for i in 0..engine.COMMANDS { if in_cat(engine.spec(i), c) { o.bulk(engine.spec(i).name.text()); n += 1 } }
-        for i in 0..engine.SUBS { let s = engine.sub_name(i); if in_cat(engine.spec(srv.db.known(std.text.split(s, "|")[0]) ?? 0), c) { o.bulk(s); n += 1 } }
+        for i in 0..engine.COMMANDS + engine.SUBS { if in_cat(i, c) { o.bulk(engine.any_spec(i).name.text()); n += 1 } }
         o.wrap(mark, '*', n)
         return
     }
