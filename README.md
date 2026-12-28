@@ -193,7 +193,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 43 units, 2,659 tests |
+| **Valkey's own test suite** | 49 units, 2,830 tests |
 | **Side by side with Valkey** | Random commands to both; every reply has to be the same |
 | **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
