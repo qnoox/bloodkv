@@ -348,6 +348,51 @@ def test_a_script_is_all_or_nothing():
     s.stop()
 
 
+def test_whether_a_snapshot_is_being_made_is_told_right():
+    """Whoever waits as INFO says, or for the answer to SAVE, can ask for the next one at once."""
+    def busy(c):
+        t = c.call("info", "persistence").decode()
+        return "rdb_bgsave_in_progress:1" in t, "aof_rewrite_in_progress:1" in t
+
+    with Server("--appendonly", "no", "--save", "") as s:
+        c = s.client()
+        c.call("debug", "populate", 100_000, "key", 100)
+        for i in range(150):
+            word = ("bgsave", "bgrewriteaof")[i % 2]
+            c.call(word)
+            if i < 10: eq(busy(c), (True, word == "bgrewriteaof"))
+            while any(busy(c)): time.sleep(0.0002)
+            if i == 10: c.call("flushall"); c.call("set", "a", 1)
+            eq((c.call("save"), c.call("save")), ("OK", "OK"))
+
+
+def test_save_covers_everything_before_it():
+    """Also when another snapshot has just begun: that one does not have what was written last."""
+    s = Server("--appendonly", "no", "--save", "")
+    c = s.client(); c.call("debug", "populate", 30_000, "key", 50); hits = 0
+    for i in range(20):
+        stop = False
+
+        def others():
+            d = s.conn()
+            while not stop: d.call("bgsave", "schedule"); time.sleep(random.random() * 0.03)
+
+        ts = [threading.Thread(target=others)]
+        for t in ts: t.start()
+        c, n, end = s.client(), 0, time.time() + 0.5
+        while time.time() < end:
+            n += 1
+            c.call("set", "n", "%d.%d" % (i, n))
+            if c.call("save") == "OK": break
+        else: n = 0  # there was always one going on
+        stop = True
+        for t in ts: t.join()
+        s.kill(); s.start()
+        if n: eq(s.client().call("get", "n"), b"%d.%d" % (i, n)); hits += 1
+    s.stop()
+    assert hits > 3, hits
+
+
 def test_several_keys_are_read_at_one_moment():
     """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
     many = ["m%d" % i for i in range(10)]
