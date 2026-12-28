@@ -4,6 +4,7 @@
 
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
 - Stopping a server waits until its replicas have everything, `shutdown-timeout` seconds at most. `SHUTDOWN NOW` does not wait, and `SHUTDOWN ABORT` calls it off.
+- With `appendfsync always`, nobody sees a change before it is on the disk. Before, only the client that made it waited, and others could read a value that a power cut then took back. Messages about the change and `REVERT` wait as well.
 - With `appendfsync always`, a client that waits in `BLPOP`, `XREAD BLOCK`, `LOCK ... WAIT` and the like gets its answer once the change is on the disk. Before, it could get it a moment earlier, and a crash in that moment took the change back.
 - `math.random()` in scripts gives different numbers on every thread and after every start. Before, each began with the same ones. **If you make tokens or ids that way, they may have repeated.**
 - `WAITAOF` no longer claims that a change is on the disk while the disk is full or broken.
