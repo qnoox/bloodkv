@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-298 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+301 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -398,6 +398,9 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **LATENCY** | A container for latency diagnostics commands. |
 | **MONITOR** | Listens for all requests received by the server in real-time. |
 | **ROLE** | Returns the replication role. |
+| **REPLICAOF** host port \| NO ONE | Makes this server a copy of another one, or lets it stand on its own again. |
+| **SLAVEOF** host port \| NO ONE | The old name of REPLICAOF. |
+| **FOLLOW** version port epoch us sum | Used by a replica to get the log of this server. |
 | **ACL** | A container for Access List Control commands. |
 | **CLUSTER** | A container for Cluster commands. |
 | **MODULE** | A container for module commands. |

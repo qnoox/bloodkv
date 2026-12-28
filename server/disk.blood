@@ -165,11 +165,18 @@ pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
         std.sync.Atomic.store(srv.disk.rung, 0, .Release)
         cx.refresh(srv)
         let calls = std.sync.Atomic.load(srv.disk.calls, .Acquire)
-        if !cx.conf.persist && cx.conf.save.len() == 0 && std.sync.Atomic.load(srv.disk.want_snap, .Acquire) == 0 { report(srv, calls, true, 0); continue }
+        let role = std.sync.Atomic.load(srv.pair.ver, .Acquire) != std.sync.Atomic.load(srv.pair.done, .Acquire) || stand(srv) != ALONE
+        if !cx.conf.persist && cx.conf.save.len() == 0 && !role && std.sync.Atomic.load(srv.disk.want_snap, .Acquire) == 0 { report(srv, calls, true, 0); continue }
         let got: Option<store.Store> = try open_store(srv, cx, cx.conf.dir, false)
         match move got {
-            .Some(s) => { note_fault(srv, ""); write_on(srv, mut cx, move s); return }
+            .Some(s) => {
+                note_fault(srv, "")
+                if stand(srv) != ALONE { s.follow(srv.db, cx.clock.us(), true) }
+                write_on(srv, mut cx, move s)
+                return
+            }
             .None => {
+                if role && stand(srv) == ALONE { refuse_role(srv, "cannot use ${cx.conf.dir}") }
                 note_fault(srv, "cannot use ${cx.conf.dir}")
                 std.sync.Atomic.store(srv.disk.snapping, 0, .Release)
                 report(srv, calls, false, meter(srv, M_CHANGES))
@@ -177,8 +184,6 @@ pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
         }
     }
 }
-
-fn floor(srv: Server) -> u64 { std.u64.MAX }
 
 /// Answers a call to make everything safe.
 fn report(srv: Server, calls: u64, safe: bool, unsaved: u64) {
@@ -208,16 +213,24 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
     let call: u64 = 0         // the call that is being answered
     let parting = Parting.Done
     let missed = false        // its snapshot failed
+    let reins = Reins.new(srv)
+    let fed: u64 = 0          // what the followers have been told of
+    let busy = false          // more has come from the other server
     loop {
         let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
-        if !last && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
+        if !last && !busy && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
         std.sync.Atomic.store(srv.disk.rung, 0, .Release)
         cx.tick()
         cx.refresh(srv)
         let us = cx.c.us
         let want_snap = std.sync.Atomic.load(srv.disk.want_snap, .Acquire)
         if cx.conf.persist && !s.logging { let base = s.base; s.base = false; s.start(srv.db, us, base); std.sync.Atomic.store(srv.disk.on, 1, .Release) }
-        if !cx.conf.persist && s.logging { s.stop(srv.db, us); s.base = true; std.sync.Atomic.store(srv.disk.on, 0, .Release) }
+        if !cx.conf.persist && s.logging { scatter(srv); s.stop(srv.db, us); s.base = true; std.sync.Atomic.store(srv.disk.on, 0, .Release) }
+        change_role(srv, mut cx, mut s, mut reins)
+        busy = s.follows && take_in(srv, mut cx, mut s, mut reins, false)
+        cx.tick()
+        us = cx.c.us
+        let beating = !s.follows && std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 && us - reins.beat >= 100_000
         let changes = meter(srv, M_CHANGES)
         let always = cx.conf.fsync == "always"
         let asked = std.sync.Atomic.load(srv.disk.asked, .Acquire)
@@ -240,7 +253,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         }
         let was = s.synced
         let whole = false // nothing is in memory only any more
-        if last || snap || changes != seen || always || need || called || (sync && s.synced < s.written) {
+        if last || snap || changes != seen || beating || always || need || called || (sync && s.synced < s.written) {
             seen = changes
             // What did not fit into the log gets a last chance.
             s.turn(srv.db, us, sync, snap || (last && s.owes))
@@ -280,6 +293,10 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         std.sync.Atomic.store(srv.disk.written, s.written, .Release)
         std.sync.Atomic.store(srv.disk.synced, s.synced, .Release)
         if s.broken.len() == 0 { std.sync.Atomic.store(srv.disk.answered, asked, .Release) }
+        if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 {
+            if s.written != fed { fed = s.written; ring_herald(srv) }
+            if whole || s.follows { tell_time(srv, s, mut reins, us) }
+        }
         let bad = s.broken.len() > 0
         if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, s.broken) }
         let safe = if always && s.logging { s.synced } else { std.u64.MAX }
@@ -400,6 +417,9 @@ fn settle(srv: Server) needs { std.sys.Clock } {
 pub fn reload(srv: Server, cx: Cx, files: bool) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
     let twin = engine.Db.new(srv.db.shards(), cx.conf.databases, srv.db.sk, 1)
     let why = ""
+    // What comes in from another server meanwhile must not get lost: nobody sends it twice.
+    let alone = stand(srv) == ALONE
+    if !alone { while !claim(srv, cx.id, cx.clock.us()) { std.sys.Clock.sleep(std.time.Duration { ns: 200_000 }) } }
     if files && std.sync.Atomic.load(srv.disk.on, .Acquire) != 0 {
         settle(srv)
         try { let _ = store.recover(cx.conf.dir, twin, .None, false)? } catch { store.Damaged { msg } => why = msg.clone(), std.sys.IoError { path, .. } => why = "cannot read $path" }
@@ -409,6 +429,7 @@ pub fn reload(srv: Server, cx: Cx, files: bool) needs { std.sys.Fs, std.sys.Cloc
         if twin.load(mut c, b, .None).is_none() { why = "the snapshot cannot be read" }
     }
     if why == "" { srv.db.trade(twin) }
+    if !alone { release(srv, cx.id); step_out(srv, cx.id) }
     twin.close()
     if why != "" { fail engine.Bad { msg: "ERR $why" } }
 }
