@@ -29,6 +29,7 @@ pub struct Server {
     busy: std.sync.Atomic<u64>     // and it takes too long
     kill: std.sync.Atomic<u64>
     disk: Disk
+    pair: Pair
     vault: std.sync.Mutex<Vec<store.Store>> // on its way from start-up to the thread that writes
     boxes: Vec<std.sync.CachePadded<std.sync.Mutex<Post>>>
     rosters: Vec<std.sync.CachePadded<std.sync.Mutex<Vec<Info>>>>
@@ -67,6 +68,8 @@ pub const Q_ASK: u64 = 1
 pub const Q_FORCE: u64 = 2
 pub const Q_SAVE: u64 = 4
 pub const Q_NOSAVE: u64 = 8
+pub const Q_NOW: u64 = 16   // without waiting for replicas
+pub const Q_ABORT: u64 = 32 // or rather not
 
 // ---- meters: counters one thread writes and anyone reads ----
 
@@ -159,10 +162,11 @@ pub fn reset_meters(srv: Server) {
 
 // ---- letters ----
 
-@derive(Copy, Eq) pub enum Letter { Adopt, Bytes, Done, Kill, Nudge, Safe, Unblock }
+@derive(Copy, Eq) pub enum Letter { Adopt, Anew, Bytes, Done, Kill, Nudge, Safe, Unblock }
 
-/// `to` is a handle: slot, reactor and generation of a connection.
-pub struct Mail { kind: Letter, to: u64, data: Vec<u8> }
+/// `to` is a handle: slot, reactor and generation of a connection. `epoch` is the frame that has to be
+/// safe before the client may see this, 0 for none.
+pub struct Mail { kind: Letter, to: u64, data: Vec<u8>, epoch: u64 = 0 }
 
 pub struct Post { mail: Vec<Mail>, asleep: bool, bell: Vec<Bell> }
 
@@ -183,6 +187,11 @@ pub fn post(srv: Server, kind: Letter, to: u64, move data: Vec<u8>) {
     send_to(srv, (to >> 24) & 255, Mail { kind, to, data: move data })
 }
 
+/// The answer to a client that waited, with the frame that holds what was changed on its behalf.
+pub fn post_done(srv: Server, to: u64, epoch: u64, move data: Vec<u8>) {
+    send_to(srv, (to >> 24) & 255, Mail { kind: .Done, to, data: move data, epoch })
+}
+
 pub fn send_to(srv: Server, reactor: u64, move m: Mail) {
     let bs = srv.boxes.view_linear()
     if reactor >= bs.len() { return }
@@ -194,6 +203,11 @@ pub fn send_to(srv: Server, reactor: u64, move m: Mail) {
             if bells.len() > 0 { bells[0].sound() }
         }
     }
+}
+
+/// The log counts from somewhere else now: the frames that answers still wait for will never be on disk.
+pub fn count_anew(srv: Server) {
+    for i in 0..srv.boxes.len() { send_to(srv, i, Mail { kind: .Anew, to: 0, data: [] }) }
 }
 
 pub fn nudge_all(srv: Server) {
@@ -232,6 +246,7 @@ pub struct Info {
     blocked: bool
     held: bool   // waits for CLIENT PAUSE to end
     monitor: bool
+    follower: bool // a server that follows this one
     track: bool
     no_evict: bool
     no_touch: bool
@@ -240,7 +255,7 @@ pub struct Info {
 
 pub fn Info.new() -> Info {
     Info { id: 0, to: 0, fd: -1, addr: "", laddr: "", name: "", lib: "", libver: "", user: "default", born: 0, last: 0, db: 0, subs: 0, psubs: 0, ssubs: 0,
-        multi: -1, watch: 0, qbuf: 0, oll: 0, cmd: 0, got: 0, put: 0, ran: 0, redir: -1, v3: false, blocked: false, held: false, monitor: false, track: false, no_evict: false, no_touch: false, http: false }
+        multi: -1, watch: 0, qbuf: 0, oll: 0, cmd: 0, got: 0, put: 0, ran: 0, redir: -1, v3: false, blocked: false, held: false, monitor: false, follower: false, track: false, no_evict: false, no_touch: false, http: false }
 }
 
 /// Copies of everybody's line.
@@ -279,7 +294,7 @@ pub fn crowd_out(srv: Server, now: i64, all: i64, max: i64) {
     for x in v {
         let n = (x.oll + x.qbuf).to_i64()
         if left <= max || n == 0 { break }
-        if x.no_evict { continue }
+        if x.no_evict || x.follower { continue }
         kill(srv, x.to)
         left -= n
         bump(srv.meters.view_linear()[0], M_CROWDED, 1)

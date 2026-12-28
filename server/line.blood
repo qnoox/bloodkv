@@ -18,14 +18,20 @@ pub struct Waiter {
     d: Vec<u8>
     v: Vec<engine.Span>
     keys: Vec<Vec<u8>> // database and key together
+    wish: Option<Wish> = .None
 }
+
+/// What `WAIT` and `WAITAOF` wait for: frame `epoch` on `copies` replicas, or in their files, and in
+/// the files here.
+@derive(Copy) pub struct Wish { epoch: u64, copies: u64, files: bool, local: bool }
 
 pub struct Line { all: Map<u64, Waiter> }
 
 /// The answer when time runs out.
-fn give_up(row: u64, v3: bool) -> Vec<u8> {
-    let o = engine.Out.new(v3)
-    match engine.spec(row).id {
+fn give_up(srv: Server, w: Waiter) -> Vec<u8> {
+    if w.wish is .Some(x) { let n: u64 = 0; let here = false; let _ = come_true(srv, x, mut n, mut here); return count_out(x, n, here) }
+    let o = engine.Out.new(w.v3)
+    match engine.spec(w.row).id {
         .Blmove | .Brpoplpush | .Lock => o.nil()
         .Qpop => o.arr(0)
         _ => o.nil_arr()
@@ -88,7 +94,8 @@ pub fn unpack(b: [u8], mut d: Vec<u8>, mut v: Vec<engine.Span>) {
 }
 
 /// Serves everyone who waited for the keys that just got something. Serving one client can make
-/// another key ready (BLMOVE), so this goes on until nothing changes.
+/// another key ready (BLMOVE), so this goes on until nothing changes. Nobody hears of it before what
+/// they were served, and what was done to serve them, is as safe as `appendfsync` asks for.
 pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
     if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { cx.c.ready.clear(); return }
     let was = (cx.c.db, cx.c.v3, cx.c.client, cx.c.nested, cx.c.track)
@@ -143,7 +150,7 @@ pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
                     // Counted before the client can hear of it and ask.
                     if cx.c.changes != 0 { bump(srv.meters.view_linear()[cx.id], M_CHANGES, cx.c.changes); cx.c.changes = 0 }
                     if us >= cx.conf.slow_us && cx.conf.slow_us >= 0 { note_slow(srv, cx, w.addr, w.name, us, a) }
-                    post(srv, .Done, id, std.bytes.Bytes.into_vec(move out.b))
+                    post_done(srv, id, cx.c.epoch, std.bytes.Bytes.into_vec(move out.b))
                     // This client is out; whoever is next may find more.
                     if !later(cx.c.ready, at, name) { cx.c.ready.push(name.clone()) }
                     if cx.c.ready.len() > at + 1 { break }
@@ -171,6 +178,7 @@ fn shard_of(srv: Server, name: [u8]) -> u64 { srv.db.shard_of(name[1..name.len()
 /// Takes a client out of line. Call with the line held.
 fn leave(srv: Server, mut l: Line, id: u64) {
     if l.all.remove(id) is .Some(w) {
+        if w.wish.is_some() { let _ = std.sync.Atomic.fetch_sub(srv.pair.wishes, 1, .AcqRel) }
         for k in w.keys { srv.db.on(shard_of(srv, k)) { mut s => s.unlist(k, id) } }
     }
     std.sync.Atomic.store(srv.waiting, l.all.len(), .Relaxed)
@@ -194,7 +202,7 @@ pub fn unblock(srv: Server, id: u64, error: bool) -> bool {
             if w.id != id { continue }
             hit = true
             leave(srv, mut l, w.to)
-            let bye: Vec<u8> = if error { engine.own(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n") } else { give_up(w.row, w.v3) }
+            let bye: Vec<u8> = if error { engine.own(b"-UNBLOCKED client unblocked via CLIENT UNBLOCK\r\n") } else { give_up(srv, w) }
             if error { note_error(srv, bye, false) }
             note_late(srv, w.row, 0, error)
             post(srv, .Done, w.to, move bye)
@@ -203,18 +211,104 @@ pub fn unblock(srv: Server, id: u64, error: bool) -> bool {
     hit
 }
 
+/// Ends every wait with an error.
+pub fn send_away(srv: Server, why: str) {
+    std.sync.Mutex.with(srv.line) { mut l =>
+        let v: Vec<(u64, u64)> = []
+        l.all.for_each { to, w => v.push((to, w.row)) }
+        for x in v {
+            leave(srv, mut l, x.0)
+            note_late(srv, x.1, 0, true)
+            post(srv, .Done, x.0, engine.own("-$why\r\n"))
+        }
+    }
+}
+
 /// Sends away everyone whose time is up, and serves those whom time itself can serve.
 pub fn tick_line(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
     if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { return }
     std.sync.Mutex.with(srv.line) { mut l =>
-        let late: Vec<(u64, u64, bool)> = []
-        l.all.for_each { to, w => if w.until != 0 && w.until <= cx.c.now { late.push((to, w.row, w.v3)) } }
+        let late: Vec<(u64, u64, Vec<u8>)> = []
+        l.all.for_each { to, w => if w.until != 0 && w.until <= cx.c.now { late.push((to, w.row, give_up(srv, w))) } }
         for x in late {
             leave(srv, mut l, x.0)
-            post(srv, .Done, x.0, give_up(x.1, x.2))
+            post(srv, .Done, x.0, x.2.clone())
             note_late(srv, x.1, 0, false)
         }
     }
     for i in 0..srv.db.shards() { srv.db.on(i) { mut s => if s.wait.len() > 0 { s.due(mut cx.c) } } }
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+}
+
+// ---- WAIT and WAITAOF ----
+
+/// Whether a wish has come true. `n` becomes the number of replicas that have it, `here` whether the
+/// files here do.
+fn come_true(srv: Server, x: Wish, mut n: u64, mut here: bool) -> bool {
+    n = 0
+    std.sync.Mutex.with(srv.pair.flock) { mut f => for r in f { if r.stage == .Log && (if x.files { r.synced } else { r.applied }) >= x.epoch { n += 1 } } }
+    here = x.files && std.sync.Atomic.load(srv.disk.on, .Acquire) != 0 && std.sync.Atomic.load(srv.disk.synced, .Acquire) >= x.epoch && logs(srv)
+    n >= x.copies && (here || !x.local)
+}
+
+/// Whether there is a log because somebody wants one, not only for the replicas.
+fn logs(srv: Server) -> bool { setting(srv, "appendonly") == YES }
+
+fn count_out(x: Wish, n: u64, here: bool) -> Vec<u8> {
+    let o = engine.Out.new(false)
+    if x.files { o.arr(2); o.int(if here { 1 } else { 0 }) }
+    o.int(n.to_i64())
+    std.bytes.Bytes.into_vec(move o.b)
+}
+
+const NO_LOG: str = "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled."
+
+/// `WAIT replicas timeout`: answers once that many replicas have all this client has written.
+/// `WAITAOF local replicas timeout`: once it is safely in that many files. Asking is enough to have it
+/// written to the files here at once.
+pub fn cmd_wait(srv: Server, cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, held: bool, mut o: engine.Out) fails { engine.Bad } {
+    let files = sp.id == .Waitaof
+    let i: u64 = if files { 2 } else { 1 }
+    let x = Wish { epoch: std.num.max(cn.hold, if held { cx.c.epoch } else { 0 }), copies: 0, files, local: false }
+    if files { let n = a.int(1)?; if n < 0 || n > 1 { fail engine.Bad { msg: "ERR value is out of range, must be between 0 and 1" } }; x.local = n == 1 }
+    let copies = a.int(i)?
+    if copies < 0 && files { fail engine.Bad { msg: "ERR value is out of range, must be positive" } }
+    x.copies = std.num.max(copies, 0).to_u64()
+    let .Some(ms) = engine.parse_int(a.get(i + 1)) else { fail engine.Bad { msg: "ERR timeout is not an integer or out of range" } }
+    if ms < 0 { fail engine.Bad { msg: "ERR timeout is negative" } }
+    if ms > std.i64.MAX - cx.c.now { fail engine.Bad { msg: "ERR timeout is out of range" } }
+    if stand(srv) != ALONE { fail engine.Bad { msg: "ERR ${if files { "WAITAOF" } else { "WAIT" }} cannot be used with replica instances: nothing is written here" } }
+    if x.local && !logs(srv) { fail engine.Bad { msg: NO_LOG } }
+    let n: u64 = 0
+    let here = false
+    if come_true(srv, x, mut n, mut here) || held { o.b.push_bytes(count_out(x, n, here)); return }
+    let w = Waiter { to: cn.to, id: cn.now.id, row: srv.db.lookup(a.get(0)) ?? 0, user: cn.now.user.clone(), addr: cn.now.addr.clone(), name: cn.now.name.clone(), db: cn.db, v3: cn.o.v3, until: if ms > 0 { cx.c.now + ms } else { 0 }, d: [], v: [], keys: [], wish: .Some(x) }
+    std.sync.Mutex.with(srv.line) { mut l =>
+        l.all.insert(cn.to, w.clone())
+        std.sync.Atomic.store(srv.waiting, l.all.len(), .Relaxed)
+        let _ = std.sync.Atomic.fetch_add(srv.pair.wishes, 1, .AcqRel)
+    }
+    cn.blocked = true
+    if x.local { let _ = std.sync.Atomic.fetch_add(srv.disk.asked, 1, .AcqRel) }
+    ring(srv)
+}
+
+/// Answers those whose wish has come true. Somebody calls this whenever a replica or the thread that
+/// writes has got further, and that thread every few milliseconds, so nobody is forgotten.
+pub fn grant(srv: Server) {
+    if std.sync.Atomic.load(srv.pair.wishes, .Acquire) == 0 { return }
+    std.sync.Mutex.with(srv.line) { mut l =>
+        let v: Vec<(u64, u64, Vec<u8>)> = []
+        l.all.for_each { to, w => if w.wish is .Some(x) {
+            let n: u64 = 0
+            let here = false
+            if come_true(srv, x, mut n, mut here) { v.push((to, w.row, count_out(x, n, here))) }
+            else if x.local && !logs(srv) { v.push((to, w.row, engine.own("-$NO_LOG\r\n"))) }
+        } }
+        for y in v {
+            leave(srv, mut l, y.0)
+            post(srv, .Done, y.0, y.2.clone())
+            note_late(srv, y.1, 0, y.2.view_of().starts_with(b"-"))
+        }
+    }
 }

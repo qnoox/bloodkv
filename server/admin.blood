@@ -92,9 +92,10 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 o.ok()
             }
             .Acl => cmd_acl(srv, mut cx, mut cn, a, mut o)?
-            .Role => { o.arr(3); o.bulk(b"master"); o.int(0); o.arr(0) }
-            .Wait => o.int(0)
-            .Waitaof => cmd_waitaof(srv, mut cn, a, w.held.len() > 0, mut o)?
+            .Role => cmd_role(srv, mut w, mut o)
+            .Replicaof | .Slaveof => cmd_replicaof(srv, mut cx, mut cn, a, mut o)?
+            .Follow => cmd_follow(srv, cx, mut cn, a, mut o)?
+            .Wait | .Waitaof => cmd_wait(srv, cx, mut cn, sp, a, cx.c.nested, mut o)?
             .Readonly | .Readwrite => o.ok()
             .Cluster => cmd_cluster(srv, a, mut o)?
             .Module => if a.is(1, b"list") { o.arr(0) } else { fail engine.Bad { msg: "ERR modules are not supported" } }
@@ -108,10 +109,15 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 if was != std.sync.Atomic.load(srv.libs_ver, .Relaxed) { cx.libs_new = true }
             }
             .Shutdown => {
-                if a.n() == 2 && a.is(1, b"abort") { fail engine.Bad { msg: "ERR No shutdown in progress." } }
+                if a.n() == 2 && a.is(1, b"abort") {
+                    if std.sync.Atomic.load(srv.closing, .SeqCst) == 0 && std.sync.Atomic.load(srv.quit, .Acquire) == 0 { fail engine.Bad { msg: "ERR No shutdown in progress." } }
+                    let _ = std.sync.Atomic.fetch_or(srv.quit, Q_ABORT, .AcqRel)
+                    o.ok()
+                    return
+                }
                 for i in 1..a.n() { if !a.is(i, b"nosave") && !a.is(i, b"save") && !a.is(i, b"now") && !a.is(i, b"force") { fail engine.Bad { msg: engine.SYNTAX } } }
                 let how = Q_ASK
-                for i in 1..a.n() { how = how | if a.is(i, b"force") { Q_FORCE } else if a.is(i, b"save") { Q_SAVE } else if a.is(i, b"nosave") { Q_NOSAVE } else { 0 } }
+                for i in 1..a.n() { how = how | if a.is(i, b"force") { Q_FORCE } else if a.is(i, b"now") { Q_NOW } else if a.is(i, b"save") { Q_SAVE } else if a.is(i, b"nosave") { Q_NOSAVE } else { 0 } }
                 if (how & (Q_SAVE | Q_NOSAVE)) == (Q_SAVE | Q_NOSAVE) { fail engine.Bad { msg: engine.SYNTAX } }
                 // No answer when all goes well: the connection closes once everything is on disk.
                 std.sync.Mutex.with(srv.disk.leaving) { mut l => l.push(cn.to) }
@@ -172,7 +178,7 @@ const FLOOR: u64 = 262_144
 
 /// Whether the data has outgrown `maxmemory`.
 @inline
-pub fn over(srv: Server, cx: Cx) -> bool { cx.conf.maxmemory > 0 && std.sync.Atomic.load(srv.used, .Relaxed) + owed_most(srv, cx) > cx.conf.maxmemory.to_i64() }
+pub fn over(srv: Server, cx: Cx) -> bool { cx.conf.maxmemory > 0 && stand(srv) == ALONE && std.sync.Atomic.load(srv.used, .Relaxed) + owed_most(srv, cx) > cx.conf.maxmemory.to_i64() }
 
 /// What clients take in buffers. When there is a limit to that, whatever is above it goes away with
 /// the clients it belongs to, and no key has to make room for it.
@@ -280,7 +286,7 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
     o.bulk(b"mode")
     o.bulk(b"standalone")
     o.bulk(b"role")
-    o.bulk(b"master")
+    o.bulk(if stand(srv) == ALONE { b"master"[..] } else { b"replica"[..] })
     o.bulk(b"modules")
     o.arr(0)
 }
@@ -292,6 +298,7 @@ fn clean_name(d: [u8]) -> bool { for c in d { if c < 33 || c > 126 { return fals
 fn info_line(x: Info, now: i64) -> str {
     let t = std.bytes.Bytes.new()
     let flags = std.bytes.Bytes.new()
+    if x.follower { flags.push_byte('S') }
     if x.monitor { flags.push_byte('O') }
     if x.subs + x.psubs + x.ssubs > 0 { flags.push_byte('P') }
     if x.multi >= 0 { flags.push_byte('x') }
@@ -377,7 +384,7 @@ fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
         o.ok()
         return
     }
-    if a.is(1, b"unpause") && a.n() == 2 { std.sync.Atomic.store(srv.paused, 0, .Relaxed); std.sync.Atomic.store(srv.pause_all, 0, .Relaxed); nudge_all(srv); o.ok(); return }
+    if a.is(1, b"unpause") && a.n() == 2 { std.sync.Atomic.store(srv.paused, 0, .Relaxed); std.sync.Atomic.store(srv.pause_all, 0, .Relaxed); nudge_all(srv); ring(srv); o.ok(); return }
     if a.is(1, b"reply") && a.n() == 3 {
         if a.is(2, b"on") { cn.mute = 0; o.ok() } else if a.is(2, b"off") { cn.mute = 1 } else if a.is(2, b"skip") { if cn.mute != 1 { cn.mute = 2 } } else { fail engine.Bad { msg: engine.SYNTAX } }
         return
@@ -432,7 +439,7 @@ fn on_off(a: engine.Args, i: u64) -> bool fails { engine.Bad } {
 
 fn of_type(x: Info, kind: str) -> bool {
     let sub = x.subs + x.psubs + x.ssubs > 0
-    match kind { "normal" => !sub, "pubsub" => sub, _ => false }
+    match kind { "normal" => !sub && !x.follower, "pubsub" => sub && !x.follower, "replica" | "slave" => x.follower, _ => false }
 }
 
 fn cmd_client_kill(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out, now: i64) fails { engine.Bad } {
@@ -768,6 +775,7 @@ pub fn apply_conf(srv: Server, mut cx: Cx, pairs: Vec<(str, str)>, mut w: engine
     each_shard(srv, mut w) { mut s => s.cfg = cfg; s.rehook() }
     if cx.conf.maxmemory > 0 && w.held.len() == 0 { std.sync.Atomic.store(srv.used, count_used(srv).to_i64(), .Relaxed); if over(srv, cx) { let _ = make_room(srv, mut cx) } }
     trim_copies(srv, mut cx, mut w)
+    count_good(srv, cx)
 }
 
 // ---- MEMORY ----

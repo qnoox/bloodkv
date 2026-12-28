@@ -7,8 +7,9 @@
 #   unit     the tests inside the packages, with the Blood toolchain
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
 #   embed    the C library from C and Python, and the WebAssembly module
-#   crash    SIGKILL while clients write, then: is everything there that was acknowledged?
-#   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path)
+#   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
+#   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), and a
+#            replica that has to end up with the same data
 #   valkey   the test suite of Valkey 8.0.6
 #   clients  client libraries in eight languages, and a shell
 set -u
@@ -32,12 +33,18 @@ unit() {
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 embed() { tests/embed/run.sh "$bin"; }
-crash() { file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)"; }
+crash() {
+  local r=0
+  file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)" || r=1
+  file failover python3 tests/failover.py "$bin" "${FAILOVER_SECONDS:-30}" || r=1
+  return $r
+}
 fuzz() {
-  local ref=${REFERENCE:-$(command -v valkey-server || command -v redis-server)} a b r
+  local ref=${REFERENCE:-$(command -v valkey-server || command -v redis-server)} a b c r
   [ -n "$ref" ] || { echo "left out: neither valkey-server nor redis-server found"; return; }
-  a=$(port); b=$(port)
-  "$bin" --port "$a" --dir "$(mktemp -d)" --appendonly no > "$out/fuzz-ours.txt" 2>&1 & local ours=$!
+  a=$(port); b=$(port); c=$(port)
+  "$bin" --port "$a" --dir "$(mktemp -d)" --enable-debug-command yes > "$out/fuzz-ours.txt" 2>&1 & local ours=$!
+  "$bin" --port "$c" --dir "$(mktemp -d)" --enable-debug-command yes --appendonly no --replicaof 127.0.0.1 "$a" > "$out/fuzz-replica.txt" 2>&1 & local replica=$!
   "$ref" --port "$b" --save '' > "$out/fuzz-theirs.txt" 2>&1 & local theirs=$!
   sleep 1
   "$ref" --version | cut -c1-60
@@ -45,7 +52,8 @@ fuzz() {
   echo strings bits lists hashes sets zsets generic streams geo hll small acl | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
     'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
-  kill $ours $theirs; wait $ours $theirs 2> /dev/null; return $r
+  file fuzz-same python3 tests/same.py "$a" "$c" || r=1
+  kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null; return $r
 }
 valkey() { tests/valkey/run.sh "$bin"; }
 clients() { tests/clients/run.sh "$bin"; }

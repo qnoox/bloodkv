@@ -1,0 +1,319 @@
+/// Two servers on a simulated disk, one following the other, through everything that can go wrong.
+namespace store
+
+linear struct Node { dir: str, st: Store, db: engine.Db }
+
+fn Node.open(dir: str, leads: bool, us: i64, mut why: str) -> Node needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let lock = claim(dir)?
+    let db = blank_of(((us + if dir == "/a" { 0 } else { 1 }) % 251).to_u8())
+    let f = nothing()
+    try { f = recover(dir, db, .None, true)? } catch { Damaged { msg } => why = "$dir refused: $msg", std.sys.IoError { kind, path } => why = "io: $path $kind" }
+    let st = Store.new(dir, move lock, f)
+    st.base = f.base
+    if !leads { st.follow(db, us, true) }
+    st.start(db, us, f.base)
+    st.base = false
+    Node { dir: dir.clone(), st: move st, db: move db }
+}
+
+fn Node.close(move n: Node) needs { std.sys.Fs } {
+    let Node { st, db, .. } = move n
+    st.close()
+    engine.Db.close(move db)
+}
+
+fn Node.turn(mut n: Node, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } { n.st.turn(n.db, us, sync, snap) }
+fn Node.snap_step(mut n: Node, us: i64) -> bool needs { std.sys.Fs } { n.st.snap_step(n.db, us, b"note") }
+fn Node.lead(mut n: Node, us: i64) needs { std.sys.Fs } { n.st.lead(n.db, us) }
+fn Node.follow(mut n: Node, us: i64) needs { std.sys.Fs } { n.st.follow(n.db, us, false) }
+fn Node.adopt(mut n: Node, epoch: u64, keep: bool) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } { let notes: Vec<Vec<u8>> = []; n.st.adopt(n.db, epoch, keep, mut notes)? }
+
+/// Has a follower take in what came. Answers what went wrong.
+fn Node.take_in(mut n: Node, d: [u8]) -> str needs { std.sys.Fs } {
+    let at: u64 = 0
+    let c = engine.Call.new(0)
+    let v: Vec<engine.Span> = []
+    let o = engine.Out.new(false)
+    let notes: Vec<Vec<u8>> = []
+    while at < d.len() {
+        let len: u64 = 0
+        let .Some(m) = frame_at(d, at, mut len) else { return "half a frame came" }
+        if !sound(d, at, len) { return "a damaged frame came" }
+        if m.epoch != n.st.next { return "frame ${m.epoch} came, not ${n.st.next}" }
+        // The rest has to come again.
+        if !n.st.take(d[at..at + len], m, false) { return "" }
+        let body = d[at + HEAD..at + len]
+        for r in engine.records(body) ?? [] { if !n.db.replay(mut c, body, r, mut v, mut o, mut notes) { return "a record makes no sense" } }
+        n.db.arrived(m.us / 1000)
+        at += len
+    }
+    ""
+}
+
+/// Fetches a copy for the follower. False when there is none to be had now.
+fn copy_over(mut a: Node, mut b: Node, mut f: Feed, from: u64, keep: bool, mut why: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(epoch) = f.start_copy(from)? else { return false }
+    let fd = std.sys.Fs.open(copy_name(b.dir), .Truncate)?
+    let bad: Option<std.sys.IoError> = .None
+    try {
+        loop {
+            let x = std.bytes.Bytes.new()
+            let done = f.more_copy(700, mut x)?
+            std.sys.Fs.write_all(fd, x)?
+            if done { break }
+        }
+    } catch { std.sys.IoError { kind, path } => bad = .Some(std.sys.IoError { kind, path }) }
+    keep_or_close(move fd)
+    if bad is .Some(e) { fail e }
+    let notes: Vec<Vec<u8>> = []
+    try { b.st.adopt(b.db, epoch, keep, mut notes)? } catch { Damaged { msg } => why = msg.clone(), std.sys.IoError { kind, path } => { b.st.last = NOWHERE; fail std.sys.IoError { kind, path } } }
+    true
+}
+
+/// Connects a follower that is not, and hands it what there is. Answers whether it now has everything.
+fn pass_on(mut a: Node, mut b: Node, mut f: Feed, mut on: bool, mut copies: u64, max: u64, mut why: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let gap: u64 = 0
+    let keep = false
+    let whole = true
+    if !on {
+        let p = f.find(b.st.last, a.st.written)?
+        whole = p != .Here
+        keep = p == .Parted
+        if p == .Here && f.next != b.st.next { why = "place ${f.next}, but it has all before ${b.st.next}"; return false }
+        on = true
+    } else { whole = false }
+    for _ in 0..200 {
+        if whole {
+            // It may only have what the files hold by now.
+            if !copy_over(mut a, mut b, mut f, gap, keep, mut why)? { on = false; a.st.vital = a.st.vital; return false }
+            copies += 1
+            whole = false
+            if why != "" { return false }
+        }
+        let x = std.bytes.Bytes.new()
+        let r = f.more_log(a.st.written, max, mut x)?
+        why = b.take_in(x)
+        if why != "" { return false }
+        if b.st.next != f.next { on = false; return false } // its disk is full
+        if r == .Level { return true }
+        if r == .Gap { gap = f.next + 1; whole = true }
+    }
+    false
+}
+
+/// What to try: how many disk operations until one fails, how many bytes there are.
+@derive(Copy) struct Bad { eio: u64, space: u64, short: u64 }
+
+fn start(dir: str, leads: bool, us: i64, mut into: Vec<Node>, mut why: str) needs { std.sys.Fs } {
+    let n: Option<Node> = try Node.open(dir, leads, us, mut why)
+    match move n { .Some(x) => into.push_linear(move x), .None => why = "$dir does not start" }
+}
+
+fn stop(mut v: Vec<Node>) needs { std.sys.Fs } {
+    let old: Vec<Node> = Vec.new_linear()
+    std.mem.swap(mut old, mut v)
+    old.drain_with { move n => n.close() }
+}
+
+fn chase(seed: u64, bad: Bad, mut tally: [u64]) -> str needs { std.sys.Fs, std.sim.Disk } {
+    let r = std.rand.seeded(seed)
+    let us: i64 = 1_700_000_000_000_000
+    let why = ""
+    let a: Vec<Node> = Vec.new_linear()
+    let b: Vec<Node> = Vec.new_linear()
+    start("/p", true, us, mut a, mut why)
+    start("/r", false, us, mut b, mut why)
+    let f = Feed.new("/p")
+    let on = false
+    let copies: u64 = 0
+    let faulty = bad.eio + bad.space > 0
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: bad.eio, space: bad.space, short_write_at: bad.short })
+    let c = engine.Call.new(us)
+    for step in 0..120 {
+        if why != "" { break }
+        let calm = step >= 100
+        if calm { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 }) }
+        for _ in 0..r.below(6) { us += r.below(9000).to_i64(); c.us = us; c.now = us / 1000; c.db = r.below(2); let _ = say(a[0].db, mut c, any_line(mut r)) }
+        for n in [0u64, 1] {
+            let sync = r.below(3) == 0
+            let snap = r.below(12) == 0
+            let look = r.below(2) == 0
+            let keep = [0i64, 100_000_000][r.below(2)]
+            if n == 0 { a[0].turn(us, sync, snap || (a[0].st.broken.len() > 0 && !a[0].st.snapping())); if look { let _ = a[0].snap_step(us) }; if snap { let _ = try tidy(a[0].dir, us, keep, 2000, if on { f.next } else { std.u64.MAX }) } }
+            else { b[0].turn(us, sync, snap || (b[0].st.broken.len() > 0 && !b[0].st.snapping())); if look { let _ = b[0].snap_step(us) }; if snap { let _ = try tidy(b[0].dir, us, keep, 2000, std.u64.MAX) } }
+        }
+        let level = false
+        if on || r.below(3) > 0 {
+            try { level = pass_on(mut a[0], mut b[0], mut f, mut on, mut copies, [1u64, 300, 100_000][r.below(3)], mut why)? } catch { std.sys.IoError { kind, path } => { on = false; if !faulty { why = "io: $path $kind" } } }
+            if why != "" { why = "step $step: $why"; break }
+            // Nothing to copy: a snapshot has to be made.
+            if !on && a[0].st.broken.len() == 0 && !a[0].st.snapping() { a[0].turn(us, false, true) }
+        }
+        if level && a[0].st.broken.len() == 0 {
+            a[0].turn(us, false, false)
+            try { level = pass_on(mut a[0], mut b[0], mut f, mut on, mut copies, 100_000, mut why)? } catch { std.sys.IoError { .. } => level = false }
+            if why == "" && level && a[0].st.broken.len() == 0 && a[0].st.written + 1 == a[0].st.next {
+                tally[0] += 1
+                if a[0].db.digest(us / 1000) != b[0].db.digest(us / 1000) { why = "states differ: ${unlike(a[0].db, b[0].db, us)}" }
+            }
+            if why != "" { why = "step $step: $why"; break }
+        }
+        let event = r.below(40)
+        if event == 0 { on = false }
+        else if event == 1 && !faulty {
+            // The follower takes over, whatever it has; the other one comes back as its follower.
+            tally[1] += 1
+            std.mem.swap(mut a, mut b)
+            a[0].lead(us)
+            b[0].follow(us)
+            f.close()
+            f = Feed.new(a[0].dir)
+            on = false
+        } else if event <= 4 && !faulty {
+            // One of them starts anew, or the power goes for both.
+            let power = event == 4
+            tally[2] += 1
+            let (x, y) = (a[0].dir.clone(), b[0].dir.clone())
+            // A power cut takes everything open with it, so nothing may be.
+            f.close()
+            f = Feed.new(x)
+            if power || event == 2 { stop(mut a) }
+            if power || event == 3 { stop(mut b) }
+            if power { std.sim.Disk.crash(r.below(1_000_000_007)) }
+            if a.len() == 0 { start(x, true, us, mut a, mut why) }
+            if b.len() == 0 { start(y, false, us, mut b, mut why) }
+            on = false
+            if why != "" { why = "step $step: $why" }
+        }
+    }
+    // In the end all is well, and the follower's files hold as much as those of the other one.
+    if why == "" {
+        let level = false
+        for _ in 0..400 {
+            a[0].turn(us, true, a[0].st.broken.len() > 0 || (!on && !a[0].st.snapping()))
+            while a[0].snap_step(us) || a[0].st.snapping() {}
+            b[0].turn(us, true, b[0].st.broken.len() > 0)
+            while b[0].snap_step(us) || b[0].st.snapping() {}
+            try { level = pass_on(mut a[0], mut b[0], mut f, mut on, mut copies, 100_000, mut why)? } catch { std.sys.IoError { kind, path } => why = "io: $path $kind" }
+            if why != "" || (level && a[0].st.broken.len() + b[0].st.broken.len() == 0 && a[0].st.written + 1 == a[0].st.next) { break }
+        }
+        if why == "" && !level { why = "never level: ${a[0].st.broken} / ${b[0].st.broken}" }
+        if why == "" && a[0].db.digest(us / 1000) != b[0].db.digest(us / 1000) { why = "in the end states differ: ${unlike(a[0].db, b[0].db, us)}" }
+        b[0].turn(us, true, false)
+        let want = a[0].db.digest(us / 1000)
+        let mark = b[0].st.last
+        let dir = b[0].dir.clone()
+        stop(mut b)
+        if why == "" {
+            let twin = blank_of(3)
+            let g = nothing()
+            try { g = recover(dir, twin, .None, true)? } catch { Damaged { msg } => why = "in the end refused: $msg", std.sys.IoError { kind, path } => why = "io: $path $kind" }
+            if why == "" && twin.digest(us / 1000) != want { why = "the follower's files hold something else" }
+            if why == "" && g.last != mark && mark != NOWHERE { why = "the mark differs" }
+            twin.close()
+        }
+    }
+    tally[3] += copies
+    f.close()
+    a.drain_with { move n => n.close() }
+    b.drain_with { move n => n.close() }
+    why
+}
+
+test "a follower's files and data keep up with the other server, whatever happens to either" (seed: u64) {
+    let tally: [u64; 4] = [0; 4]
+    for i in 0..25 {
+        let s = seed * 1000 + i
+        assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${chase(s, Bad { eio: 0, space: 0, short: 0 }, mut tally)}" } }
+    }
+    for i in 0..4 { assert tally[i] > 0 }
+}
+
+test "a disk that fails or is full does not break the bond" (seed: u64) {
+    let tally: [u64; 4] = [0; 4]
+    for i in 0..25 {
+        let s = seed * 1000 + i
+        assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${chase(s, Bad { eio: 20 + i * 9, space: 0, short: if i % 3 == 0 { 1 + i } else { 0 } }, mut tally)}" } }
+        assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${chase(s, Bad { eio: 0, space: 3000 + i * 700, short: 0 }, mut tally)}" } }
+    }
+}
+
+/// Writes a copy as it comes from the network, with nothing done for its safety.
+fn put_down(d: [u8]) needs { std.sys.Fs } {
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(copy_name("/r"), .Truncate)
+    match move fd { .Some(x) => { let _ = try std.sys.Fs.write_all(x, d); keep_or_close(move x) }, .None => {} }
+}
+
+/// Lets a copy take the place of a server's data and cuts the power at disk operation `at`. Answers what
+/// is wrong, and in `past` whether the copy was in place before that.
+fn cut_short(at: u64, seed: u64, keep: bool, mut past: bool) -> str needs { std.sys.Fs, std.sim.Disk } {
+    let us: i64 = 1_700_000_000_000_000
+    let why = ""
+    let v: Vec<Node> = Vec.new_linear()
+    start("/p", true, us, mut v, mut why)
+    start("/r", true, us, mut v, mut why)
+    let r = std.rand.seeded(seed)
+    let c = engine.Call.new(us)
+    for n in 0..2 {
+        for i in 0..60 { let _ = say(v[n].db, mut c, any_line(mut r)); if i % 20 == 19 { v[n].turn(us, true, i == 39); while v[n].snap_step(us) || v[n].st.snapping() {} } }
+        v[n].turn(us, true, false)
+    }
+    let old = v[1].db.digest(us / 1000)
+    let new = v[0].db.digest(us / 1000)
+    v[0].turn(us, true, true)
+    while v[0].snap_step(us) || v[0].st.snapping() {}
+    v[1].follow(us)
+    let f = Feed.new("/p")
+    let epoch = (try f.start_copy(0)).ok() ?? .None
+    if epoch.is_none() { why = "nothing to copy" }
+    let whole = false
+    if epoch is .Some(e) {
+        let x = std.bytes.Bytes.new()
+        while !((try f.more_copy(5000, mut x)).ok() ?? true) {}
+        let part: [u8] = x
+        // Half of it will not do, and nothing is lost by trying.
+        put_down(part[0..part.len() - 1])
+        let half = false
+        try { v[1].adopt(e, keep)?; half = true } catch { _ => {} }
+        if half || v[1].db.digest(us / 1000) != old { why = "took half a copy" }
+        put_down(part)
+        let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at, before: seed % 2 == 0 })
+        try { v[1].adopt(e, keep)?; whole = true } catch { _ => {} }
+        if whole && v[1].db.digest(us / 1000) != new { why = "the copy is something else" }
+    }
+    past = whole
+    f.close()
+    v.drain_with { move n => n.close() }
+    let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })
+    // And once more, while the next one cleans up.
+    let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 1 + r.below(8), before: r.below(2) == 0 })
+    try { let lock = claim("/r")?; keep_or_close(move lock) } catch { _ => {} }
+    let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: r.below(1_000_000) })
+    let twin = blank_of(4)
+    try { let lock = claim("/r")?; keep_or_close(move lock); let _ = recover("/r", twin, .None, true)? } catch { Damaged { msg } => why = msg.clone(), std.sys.IoError { kind, path } => why = "io: $path $kind" }
+    let got = twin.digest(us / 1000)
+    twin.close()
+    if why == "" && got != new && (whole || got != old) { why = "neither the old data nor the new" }
+    if why == "" && got == new {
+        // What was there before is kept.
+        let rest = blank_of(5)
+        let there = (try std.sys.Fs.exists("/r/aside")).ok() ?? false
+        if keep && !there { why = "nothing was put aside" }
+        if keep && there { try { let _ = recover("/r/aside", rest, .None, true)?; if rest.digest(us / 1000) != old { why = "what was put aside is not what there was" } } catch { _ => why = "what was put aside cannot be read" } }
+        rest.close()
+    }
+    why
+}
+
+test "a copy takes the place of all data at once, whenever the power goes" (seed: u64) {
+    for keep in [false, true] {
+        let past = false
+        let at: u64 = 1
+        while !past {
+            let s = seed * 100 + at
+            assert "$at $keep: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$at $keep: ${cut_short(at, s, keep, mut past)}" } }
+            at += 1
+        }
+        assert at > 8
+    }
+}
