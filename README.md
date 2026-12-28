@@ -127,7 +127,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [297 commands](docs/commands.md), no modules to install for JSON or vectors.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [298 commands](docs/commands.md), no modules to install for JSON or vectors.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -136,7 +136,7 @@ curl localhost:6379/json.get/user:1/name
 | | |
 |---|---|
 | `QPUSH` `QPOP` `QACK` … | Job queues with delays, priorities, retries, once-per-id, and a place for jobs that keep failing |
-| `LOCK` `RENEW` `UNLOCK` | Locks with fencing tokens, which stay safe when their holder is paused |
+| `LOCK` `RENEW` `UNLOCK` `LOCKINFO` | Locks with fencing tokens, which stay safe when their holder is paused |
 | `THROTTLE` | Rate limits without bursts at the full minute |
 | `FETCH` `FILL` | A cache in which one caller computes and the rest wait, instead of a stampede |
 | `JSON.SET` `JSON.GET` … | Documents, with JSONPath |
