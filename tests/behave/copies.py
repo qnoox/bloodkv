@@ -374,6 +374,19 @@ def test_wait():
         fails(cx.read(), "UNBLOCKED force unblock from blocking operation, instance state changed")
 
 
+def test_waiting_for_files_when_the_log_is_turned_off():
+    no_log = "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled."
+    with Server(*DEBUG) as s:
+        c, other = s.conn(), s.conn()
+        c.call("INCR", "n")
+        # It waits for a replica that never comes; what it wants to know of the files cannot be said any more.
+        c.send("WAITAOF", 1, 1, 0)
+        until(lambda: b"blocked_clients:1" in other.call("INFO", "clients"))
+        eq(other.call("CONFIG", "SET", "appendonly", "no"), "OK")
+        fails(c.read(), no_log); fails(c.call("WAITAOF", 1, 0, 0), no_log)
+        eq(c.call("WAITAOF", 0, 1, 50), [0, 0])
+
+
 def test_wait_does_not_count_old_data():
     """A replica that comes from elsewhere may be further along there. That says nothing about what it has from here."""
     x, y, z = Server(*DEBUG), Server(*DEBUG), Server(*DEBUG)
@@ -447,6 +460,21 @@ def test_what_a_replica_says_of_itself():
         p.sendall(b"h" + bytes(4))
         while (r := f.read())[3] == b"0": pass
         eq(r, [b"FOLLOW", b"ACK", b"0", hello[3], hello[3]])
+
+
+def test_answers_go_on_after_a_copy():
+    """With `always` an answer waits until what its client wrote is on disk. The numbers of a copy may be
+    lower than those of the data that was here, and then nothing is left to wait for."""
+    always = DEBUG + ("--appendfsync", "always")
+    with Server(*always) as a, Server(*always) as b:
+        c, other = b.conn(), b.conn()
+        for i in range(30): eq(c.call("SET", "own", i), "OK")
+        a.conn().call("SET", "k", 1)
+        c.send("REPLICAOF", "127.0.0.1", a.port)
+        until(lambda: other.call("GET", "k") == b"1")
+        eq([c.read(), c.call("GET", "k"), c.call("GET", "own")], ["OK", b"1", None])
+        eq(c.call("REPLICAOF", "NO", "ONE"), "OK")
+        eq([c.call("SET", "own", 1), c.call("WAITAOF", 1, 0, 3000)], ["OK", [1, 0]])
 
 
 def test_no_changes_without_replicas():
