@@ -11,6 +11,9 @@
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
 - Small sorted sets take 144 bytes less.
+- The dashboard shows job queues and locks. Before, it said `null`.
+- The dashboard says when a key has more entries than it shows, and a button shows more. Before, it stopped at 500 without a word.
+- `LOCKINFO key` tells who holds a lock, its token, and how much longer.
 - `PFCOUNT` is no longer off by one now and then.
 - `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.
 
