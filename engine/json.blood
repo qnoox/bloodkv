@@ -25,7 +25,10 @@ const DEEPEST: u64 = 128 // how far values may nest
 const NO_ROOT: u32 = 0xffff_ffff
 
 pub fn Doc.new() -> Doc { Doc { cells: [], loose: [], texts: [], loose_texts: [], lists: [], loose_lists: [], none: [], root: NO_ROOT, bytes: 0 } }
-pub fn Doc.mem(d: Doc) -> u64 { d.bytes + 160 }
+pub fn Doc.mem(d: Doc) -> u64 {
+    d.bytes + block(d.cells.cap() * std.mem.size_of<Cell>()) + block(d.texts.cap() * std.mem.size_of<Vec<u8>>()) + block(d.lists.cap() * std.mem.size_of<Vec<Kid>>())
+        + block(d.loose.cap() * 4) + block(d.loose_texts.cap() * 4) + block(d.loose_lists.cap() * 4)
+}
 
 // ---- for those who only read ----
 
@@ -62,29 +65,47 @@ pub fn quote_json(mut b: std.bytes.Bytes, t: [u8]) {
 // ---- the tree ----
 
 fn Doc.cell(mut d: Doc, c: Cell) -> u32 {
-    d.bytes += 16
     if d.loose.try_pop() is .Some(i) { d.cells[i.to_u64()] = c; return i }
     d.cells.push(c)
     (d.cells.len() - 1).to_u32()
 }
 
 fn Doc.text(mut d: Doc, move t: Vec<u8>) -> u32 {
-    d.bytes += t.cap() + 24
+    d.bytes += room(t)
     if d.loose_texts.try_pop() is .Some(i) { d.texts[i.to_u64()] = move t; return i }
     d.texts.push(move t)
     (d.texts.len() - 1).to_u32()
 }
 
 fn Doc.list(mut d: Doc) -> u32 {
-    d.bytes += 24
     if d.loose_lists.try_pop() is .Some(i) { return i }
     d.lists.push([])
     (d.lists.len() - 1).to_u32()
 }
 
+@inline
+fn Doc.list_mem(d: Doc, i: u64) -> u64 { block(d.lists[i].cap() * std.mem.size_of<Kid>()) }
+
+fn Doc.add_kid(mut d: Doc, i: u64, k: Kid) {
+    let was = d.list_mem(i)
+    d.lists[i].push(k)
+    d.bytes = d.bytes + d.list_mem(i) - was
+}
+
+fn Doc.take_list(mut d: Doc, i: u64) -> Vec<Kid> {
+    d.bytes -= d.list_mem(i)
+    std.mem.take(mut d.lists[i])
+}
+
+fn Doc.put_list(mut d: Doc, i: u64, move l: Vec<Kid>) {
+    d.bytes -= d.list_mem(i)
+    d.lists[i] = move l
+    d.bytes += d.list_mem(i)
+}
+
 fn Doc.drop_text(mut d: Doc, i: u32) {
     let t = std.mem.take(mut d.texts[i.to_u64()])
-    d.bytes -= t.cap() + 24
+    d.bytes -= room(t)
     d.loose_texts.push(i)
 }
 
@@ -94,8 +115,7 @@ fn Doc.empty(mut d: Doc, at: u32) {
     d.cells[at.to_u64()] = Cell { tag: .Null, v: 0 }
     if c.tag == .Str { d.drop_text(c.v.to_u32()) }
     if c.tag != .Arr && c.tag != .Obj { return }
-    let l = std.mem.take(mut d.lists[c.v])
-    d.bytes -= l.len() * 12 + 24
+    let l = d.take_list(c.v)
     d.loose_lists.push(c.v.to_u32())
     for k in l {
         if c.tag == .Obj { d.drop_text(k.name) }
@@ -107,7 +127,6 @@ fn Doc.free(mut d: Doc, at: u32) {
     d.empty(at)
     d.cells[at.to_u64()] = Cell { tag: .Dead, v: 0 }
     d.loose.push(at)
-    d.bytes -= 16
 }
 
 fn name_tag(d: [u8]) -> u32 {
@@ -139,8 +158,7 @@ fn Doc.link(mut d: Doc, at: u32, name: [u8], kid: u32) {
     let c = d.cells[at.to_u64()]
     let k = Kid { name: 0, hash: 0, at: kid }
     if c.tag == .Obj { k.name = d.text(own(name)); k.hash = name_tag(name) }
-    d.lists[c.v].push(k)
-    d.bytes += 12
+    d.add_kid(c.v, k)
 }
 
 /// Takes entry `i` out of the list of `at`, and the value with it.
@@ -148,7 +166,6 @@ fn Doc.unlink(mut d: Doc, at: u32, i: u64) {
     let c = d.cells[at.to_u64()]
     let k = d.lists[c.v][i]
     let _ = d.lists[c.v].try_remove(i)
-    d.bytes -= 12
     if c.tag == .Obj { d.drop_text(k.name) }
     d.free(k.at)
 }
@@ -164,8 +181,7 @@ fn Doc.copy_in(mut d: Doc, s: Doc, from: u32) -> Cell {
         let x = d.copy_in(s, k.at)
         let at = d.cell(x)
         let name = if c.tag == .Obj { d.text(s.texts[k.name.to_u64()].clone()) } else { 0 }
-        d.lists[l].push(Kid { name, hash: k.hash, at })
-        d.bytes += 12
+        d.add_kid(l, Kid { name, hash: k.hash, at })
     }
     Cell { tag: c.tag, v: l }
 }
@@ -271,8 +287,7 @@ fn read_value(mut d: Doc, t: [u8], mut at: u64, depth: u64) -> Cell fails { Bad 
                 if old is .Some(x) { d.empty(x); d.cells[x.to_u64()] = c } else {
                     let kid = d.cell(c)
                     let n = d.text(move name)
-                    d.lists[me.v].push(Kid { name: n, hash: h, at: kid })
-                    d.bytes += 12
+                    d.add_kid(me.v, Kid { name: n, hash: h, at: kid })
                 }
                 blank_at(t, mut at)
                 if at >= t.len() { fail odd("EOF while parsing an object", t, at) }
@@ -290,8 +305,7 @@ fn read_value(mut d: Doc, t: [u8], mut at: u64, depth: u64) -> Cell fails { Bad 
             loop {
                 let c = read_value(mut d, t, mut at, depth + 1)?
                 let kid = d.cell(c)
-                d.lists[me.v].push(Kid { name: 0, hash: 0, at: kid })
-                d.bytes += 12
+                d.add_kid(me.v, Kid { name: 0, hash: 0, at: kid })
                 blank_at(t, mut at)
                 if at >= t.len() { fail odd("EOF while parsing a list", t, at) }
                 if t[at] == ',' { at += 1; continue }
