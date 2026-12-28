@@ -24,7 +24,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `maxmemory-clients` | no limit | What all connections together may take |
 | `dir` | `bloodkv-data` | |
 | `appendonly` | `yes` | Whether there is a log. Without one there is no history either |
-| `appendfsync` | `everysec` | `always` answers only once the change is on the disk |
+| `appendfsync` | `everysec` | `always` answers only once the change is on the disk, and shows it to nobody before that |
 | `save` | none | Snapshots happen by themselves as the log grows. `save 60 1000` asks for more |
 | `shutdown-on-sigterm`, `shutdown-on-sigint` | `default` | `force` stops even if something cannot be written, `nosave` skips the last snapshot, `now` does not wait for replicas. See [below](#when-the-disk-is-full) |
 | `hash-max-listpack-entries`, `hash-max-listpack-value` | `128`, `64` | Hashes with no more fields, and no longer ones, are kept in one piece, which takes much less memory. The same for `set-` and `zset-` |

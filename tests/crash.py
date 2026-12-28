@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Kills the server with SIGKILL while clients write, starts it again, and checks that nothing that was
-acknowledged is lost. Usage: crash.py path/to/bloodkv [rounds] [port]"""
-import os, random, signal, socket, subprocess, sys, tempfile, threading, time
+"""Kills the server with SIGKILL while clients write, starts it again, and checks that nothing is lost that was
+acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]"""
+import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn
 
@@ -10,8 +10,18 @@ ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 6
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 7391
 
 
-def start(d, fsync):
-    p = subprocess.Popen([BIN, "--port", str(PORT), "--dir", d, "--threads", "2", "--appendfsync", fsync], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def slowly():
+    """What makes the disk take its time in every other round: what is not on it yet is then easy to catch. Nothing without strace."""
+    if not shutil.which("strace"): return []
+    cmd = ["strace", "-D", "-f", "-qq", "-o", os.devnull, "-e", "trace=fsync,fdatasync", "-e", "inject=fsync,fdatasync:delay_exit=8000"]
+    return cmd if subprocess.run([*cmd, "true"], capture_output=True).returncode == 0 else []
+
+
+SLOWLY = slowly()
+
+
+def start(d, fsync, within=()):
+    p = subprocess.Popen([*within, BIN, "--port", str(PORT), "--dir", d, "--threads", "4", "--appendfsync", fsync], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for _ in range(400):
         try:
             socket.create_connection(("127.0.0.1", PORT), 1).close()
@@ -42,13 +52,27 @@ def client(i, base, acked, stop):
         pass
 
 
+def witness(i, seen, stop):
+    """Looks at what the others write, each time another way."""
+    c, k = Conn(PORT), i
+    ways = [lambda j: c.call("GET", f"n{j}"), lambda j: c.call("MGET", "x", f"n{j}")[1], lambda j: c.call("EVAL", "return redis.call('GET', KEYS[1])", 1, f"n{j}"), lambda j: c.call("LINDEX", f"l{j}", -1)]
+    try:
+        while not stop.is_set():
+            k += 1
+            j = random.randrange(8)
+            n = int(ways[k % 4](j) or 0)
+            seen[i][j] = max(seen[i][j], n)
+    except (OSError, EOFError, ConnectionError):
+        pass
+
+
 def main():
     bad = 0
     for mode in ("always", "everysec"):
         d = tempfile.mkdtemp(prefix="crash-")
-        acked = [0] * 8
+        acked, seen, looks = [0] * 8, [[0] * 8 for _ in range(3)], 0
         for r in range(ROUNDS):
-            p = start(d, mode)
+            p = start(d, mode, SLOWLY if r % 2 else [])
             c = Conn(PORT)
             for i in range(8):
                 n = int(c.call("GET", f"n{i}") or 0)
@@ -58,20 +82,27 @@ def main():
                 # everysec hands the log to the system a few milliseconds after the reply.
                 if mode == "always" and n < acked[i]:
                     print(f"{mode} round {r}: client {i} had {acked[i]}, found {n}"); bad += 1
+                most = max(s[i] for s in seen)
+                looks += most > acked[i]
+                if mode == "always" and n < most:
+                    print(f"{mode} round {r}: somebody has seen {most} of client {i}, found {n}"); bad += 1
                 if a != b or l != list(range(1, len(l) + 1)) or not (len(l) in (n, n - 1)) or not a in (n, n - 1):
                     print(f"{mode} round {r}: torn state {n} {a} {b} {l[-3:]}"); bad += 1
                 for _ in range(n - len(l)): c.call("RPUSH", f"l{i}", len(l) + 1)
                 acked[i] = n
+                for s in seen: s[i] = n
             if r % 2: c.call("BGSAVE")
             stop = threading.Event()
-            ts = [threading.Thread(target=client, args=(i, acked[i], acked, stop)) for i in range(8)]
+            # A thread that writes itself waits for the disk anyway. So there are rounds with two writers, and most only look.
+            ts = [threading.Thread(target=client, args=(i, acked[i], acked, stop)) for i in (range(8) if r % 2 == 0 else [r // 2 % 8, (r // 2 + 1) % 8])]
+            ts += [threading.Thread(target=witness, args=(i, seen, stop)) for i in range(3)]
             for t in ts: t.start()
             time.sleep(0.2 + random.random() * 0.5)
             p.send_signal(signal.SIGKILL)
             p.wait()
             stop.set()
             for t in ts: t.join()
-        print(f"{mode}: {ROUNDS} kills, {sum(acked)} rounds of writes, {bad} problems")
+        print(f"{mode}: {ROUNDS} kills, {sum(acked)} rounds of writes, {looks} times somebody saw more than was acknowledged, {bad} problems")
     sys.exit(1 if bad else 0)
 
 

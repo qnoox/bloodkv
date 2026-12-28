@@ -46,6 +46,11 @@ priv struct VmState {
     pub placed: bool      // the error on its way up already says where it happened
     pub err_line: u32
     pub tick_at: u64      // the step count at which to ask `Host.tick` next
+    pub gc_tables: u64 = 0 // from this many tables on, a running script is to be rid of what it no longer uses
+    pub gc_often: bool = false // do that before every instruction, for tests
+    pub held: u64 = 0     // built-in functions that called back and hold values where the collector cannot see them
+    pub kept: Vec<Val>    // what such a function has put where it can
+    pub lent: u64 = 0     // bytes charged for arguments of built-in functions that have not returned
 }
 
 @derive(Copy, Eq)
@@ -555,10 +560,12 @@ priv fn VmState.call_native_at(
     mode: CallMode,
 ) needs { Host } fails { LuaErr } {
     let (args, arg_bytes) = vm.take_call_args(fn_slot, argc)?
+    vm.lent += arg_bytes
     let done: Result<(), LuaErr> = try {
         let cv: ChargedVals = call_native(mut vm, native, closure_id, move args)?
         vm.finish_charged_call(fn_slot, retc, mode, move cv)?
     }
+    vm.lent -= arg_bytes
     budget_release_mem(mut vm.budget, arg_bytes)
     done?
 }
@@ -752,12 +759,17 @@ priv fn VmState.enter_call(
     }
 }
 
+/// Calls a function from within a built-in one. That may hold values in variables of its own, which
+/// the collector does not see, so nothing is collected before the call is over.
 priv fn call_sync(
     mut vm: VmState,
     callee: Val,
     move args: Vec<Val>,
 ) -> ChargedVals needs { Host } fails { LuaErr } {
-    call_sync_releasing_args(mut vm, callee, move args, 0)?
+    vm.held += 1
+    let r: Result<ChargedVals, LuaErr> = try { call_sync_releasing_args(mut vm, callee, move args, 0)? }
+    vm.held -= 1
+    r?
 }
 
 priv fn call_sync_releasing_args(
@@ -815,6 +827,7 @@ priv fn VmState.unwind_frames_to(mut vm: VmState, saved_frames: u64) {
     vm.frames.truncate(saved_frames)
 }
 
+/// The caller must not hold on to any value but in `kept`.
 priv fn pcall_sync(
     mut vm: VmState,
     callee: Val,
@@ -824,7 +837,7 @@ priv fn pcall_sync(
     let saved_stack: u64 = vm.stack.len()
     let saved_host: u64 = vm.host_depth
     try {
-        let cv: ChargedVals = call_sync(mut vm, callee, move args)?
+        let cv: ChargedVals = call_sync_releasing_args(mut vm, callee, move args, 0)?
         .Ok(move cv)
     } catch {
         LuaErr { kind, msg } => {
@@ -922,13 +935,39 @@ priv fn VmState.run_until(mut vm: VmState, target_depth: u64) needs { Host } fai
 /// How many steps pass between two calls of `Host.tick`.
 priv const TICK_STEPS: u64 = 50_000
 
+/// What comes up now and then between two instructions.
+@inline(never)
+priv fn VmState.look_after(mut vm: VmState) needs { Host } fails { LuaErr } {
+    if vm.held == 0 && (vm.gc_often || vm.budget.mem_bytes > vm.budget.gc_mem || vm.tables.len() >= vm.gc_tables) {
+        vm.budget.mem_bytes = collect_running(mut vm)
+        vm.plan_gc()
+    }
+    if vm.budget.steps >= vm.tick_at {
+        vm.tick_at = vm.budget.steps + TICK_STEPS
+        if !Host.tick() { vm.error_val = .None; fail limit_err("script stopped") }
+    }
+    vm.budget.pause_at = if vm.gc_often { 0 } else { vm.tick_at }
+}
+
+/// Says when to collect next: once there is twice as much as now, but in time before a limit.
+priv fn VmState.plan_gc(mut vm: VmState) {
+    vm.budget.gc_mem = gc_point(vm.budget.mem_bytes, GC_MIN_BYTES, vm.budget.max_mem_bytes)
+    vm.gc_tables = gc_point(vm.tables.len(), GC_MIN_TABLES, std.num.min(vm.max_tables, MAX_ARENA_LEN))
+}
+
+priv fn gc_point(live: u64, least: u64, max: u64) -> u64 {
+    let room = std.u64.saturating_sub(max, live)
+    let step = std.num.max(live, least)
+    if step <= room / 2 { live + step }
+    // When next to nothing is left, collecting over and over would only draw out the end.
+    else if room > max / 32 { live + room / 2 }
+    else { max }
+}
+
 priv fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails { LuaErr } {
     while vm.frames.len() > target_depth {
         budget_charge_steps(mut vm.budget, 1)?
-        if vm.budget.steps >= vm.tick_at {
-            vm.tick_at = vm.budget.steps + TICK_STEPS
-            if !Host.tick() { vm.error_val = .None; fail limit_err("script stopped") }
-        }
+        if vm.budget.steps >= vm.budget.pause_at { vm.look_after()? }
         let fi: u64 = vm.frames.len() - 1
         let pi: u64 = vm.frames[fi].proto.to_u64()
         let pc: u64 = vm.frames[fi].pc
@@ -1285,7 +1324,13 @@ priv fn mark_id(id: u32, mut mark: Vec<bool>, mut wl: Vec<u32>) {
     }
 }
 
+/// A script that makes less than this is never held up.
+priv const GC_MIN_BYTES: u64 = 16_777_216
+priv const GC_MIN_TABLES: u64 = 65_536
+
 priv struct GcMark {
+    /// Deleted entries of tables keep their keys, for a loop that is going through them.
+    pub tombs: bool = false
     pub tbl: Vec<bool>
     pub cls: Vec<bool>
     pub uv: Vec<bool>
@@ -1352,7 +1397,7 @@ priv fn GcMark.drain(mut m: GcMark, vm: VmState) {
                 if !(ev is .Nil) {
                     m.key(vm.tables[ti].entries[ei].key)
                     m.value(ev)
-                }
+                } else if m.tombs { m.key(vm.tables[ti].entries[ei].key) }
             }
         }
         while m.wl_cls.len() > 0 {
@@ -1657,6 +1702,104 @@ priv fn VmState.collect_gc(mut vm: VmState) -> u64 {
     std.u64.saturating_add(live_bytes, vm.output_bytes)
 }
 
+/// Frees what a running script can no longer get at; call it between two instructions. Everything in
+/// use is then on the stack, in the frames, or reachable from the globals, as long as no built-in
+/// function has called back (see `held`); an error on its way to a `pcall` passes no instruction. Things get new numbers, but no table changes its order: a
+/// loop may be going through it. Answers how many bytes are in use.
+priv fn collect_running(mut vm: VmState) -> u64 {
+    let n_tbl: u64 = vm.tables.len()
+    let n_cls: u64 = vm.closures.len()
+    let n_str: u64 = vm.strings.len()
+    let n_proto: u64 = vm.protos.len()
+
+    let marks: GcMark = GcMark.new(vm)
+    marks.tombs = true
+    marks.value(.Table(vm.globals))
+    marks.value(.Table(vm.string_mt))
+    for v in vm.stack { marks.value(v) }
+    for v in vm.kept { marks.value(v) }
+    if vm.last_nil is .Some(hint) { marks.str_id(hint.field) }
+    for f in vm.frames {
+        marks.value(.Closure(f.closure))
+        mark_id(f.proto, mut marks.proto, mut marks.wl_proto)
+        for v in f.varargs { marks.value(v) }
+    }
+    marks.drain(vm)
+
+    let (tbl, new_n_tbl) = build_remap(marks.tbl)
+    let (cls, new_n_cls) = build_remap(marks.cls)
+    let (uv, new_n_uv) = build_remap(marks.uv)
+    let (str_r, new_n_str) = build_remap(marks.str_m)
+    let (proto, new_n_proto) = build_remap(marks.proto)
+    compact_arena(mut vm.tables, marks.tbl, new_n_tbl, empty_table)
+    compact_arena(mut vm.closures, marks.cls, new_n_cls, empty_closure)
+    compact_arena(mut vm.upvals, marks.uv, new_n_uv, empty_upval)
+    compact_arena(mut vm.strings, marks.str_m, new_n_str, empty_bytes)
+    compact_arena(mut vm.protos, marks.proto, new_n_proto, empty_proto)
+    let r: GcRemap = GcRemap { tbl: move tbl, cls: move cls, uv: move uv, str_r: move str_r, proto: move proto }
+    let moved: bool = new_n_tbl != n_tbl || new_n_cls != n_cls || new_n_str != n_str
+
+    if new_n_str != n_str { let _ = rehash_strings(mut vm, min_buckets(new_n_str), .Unmetered) }
+    let bytes: u64 = std.u64.saturating_add(vm.output_bytes, vm.lent)
+    bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(vm.stack_peak, 32))
+    bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(vm.frame_peak, FRAME_BYTES))
+    bytes = std.u64.saturating_add(bytes, std.u64.saturating_mul(vm.str_buckets.len(), BUCKET_BYTES))
+    for s in vm.strings { bytes += 32 + s.len() }
+
+    let sip: std.crypto.SipKey = vm.hash_key
+    let free: Budget = vm.budget
+    for t in mut vm.tables {
+        bytes += TABLE_BYTES + table_array_bytes(t.array.len()) + t.entries.len() * TABLE_ENTRY_BYTES + t.buckets.len() * BUCKET_BYTES
+        if !moved { continue }
+        if t.metatable is .Some(mt) { t.metatable = .Some(r.tbl[mt.to_u64()]) }
+        for i in 0..t.array.len() { t.array[i] = r.value(t.array[i]) }
+        // Where an entry is looked for depends on the number of its key.
+        let turned = false
+        for i in 0..t.entries.len() {
+            let e = t.entries[i]
+            let k = r.key(e.key)
+            if k != e.key { turned = true }
+            t.entries[i] = TableEntry { key: k, val: r.value(e.val) }
+        }
+        if turned { let _ = rehash_table(mut t, sip, t.buckets.len(), mut free, .Unmetered, .Keep) }
+    }
+    for c in mut vm.closures {
+        bytes += 32 + c.upvals.len() * 4
+        if c.kind is .Lua(p) { c.kind = .Lua(r.proto[p.to_u64()]) }
+        for i in 0..c.upvals.len() { c.upvals[i] = r.uv[c.upvals[i].to_u64()] }
+    }
+    bytes += vm.upvals.len() * 32
+    if moved { for i in 0..vm.upvals.len() { if vm.upvals[i] is .Closed(v) { vm.upvals[i] = .Closed(r.value(v)) } } }
+    for p in mut vm.protos {
+        bytes += loaded_proto_bytes(p)
+        for i in 0..p.consts.len() { p.consts[i] = r.value(p.consts[i]) }
+        if new_n_proto != n_proto { for i in 0..p.code.len() { if p.code[i] is .Closure(s) { p.code[i] = .Closure(r.proto[s.to_u64()]) } } }
+    }
+    if new_n_proto != n_proto { vm.last_chunk_len = 0 }
+
+    vm.globals = r.tbl[vm.globals.to_u64()]
+    vm.string_mt = r.tbl[vm.string_mt.to_u64()]
+    if moved {
+        for i in 0..vm.stack.len() { vm.stack[i] = r.value(vm.stack[i]) }
+        for i in 0..vm.kept.len() { vm.kept[i] = r.value(vm.kept[i]) }
+    }
+    if vm.last_nil is .Some(hint) { vm.last_nil = .Some(NilFieldHint { slot: hint.slot, frame: hint.frame, field: r.str_r[hint.field.to_u64()] }) }
+    for f in mut vm.frames {
+        bytes = std.u64.saturating_add(bytes, f.vararg_bytes)
+        f.closure = r.cls[f.closure.to_u64()]
+        f.proto = r.proto[f.proto.to_u64()]
+        for i in 0..f.varargs.len() { f.varargs[i] = r.value(f.varargs[i]) }
+    }
+    // A variable that no function shares any more needs no closing.
+    let n: u64 = 0
+    for i in 0..vm.open_upvals.len() {
+        let u = r.uv[vm.open_upvals[i].to_u64()]
+        if u != EMPTY_SLOT { vm.open_upvals[n] = u; n += 1 }
+    }
+    vm.open_upvals.truncate(n)
+    bytes
+}
+
 // ============================================================================
 // Boundary conversions and VM lifecycle
 // ============================================================================
@@ -1666,6 +1809,7 @@ priv fn VmState.apply_limits(mut vm: VmState, raw: Limits, base_tables: u64, bas
     vm.budget.max_mem_bytes = std.u64.saturating_add(raw.max_mem_bytes, base_mem)
     vm.max_depth = raw.max_depth
     vm.max_tables = std.u64.saturating_add(raw.max_tables, base_tables)
+    vm.plan_gc()
 }
 
 priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
@@ -1709,6 +1853,7 @@ priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
         placed: false,
         err_line: 0,
         tick_at: TICK_STEPS,
+        kept: [],
     }
 }
 
@@ -1727,6 +1872,9 @@ priv fn VmState.reset_quiescent(mut vm: VmState) {
     budget_release_mem(mut vm.budget, std.u64.saturating_mul(vm.stack_peak, 32))
     budget_release_mem(mut vm.budget, std.u64.saturating_mul(vm.frame_peak, FRAME_BYTES))
     vm.host_depth = 0
+    vm.held = 0
+    vm.lent = 0
+    vm.kept.clear()
     vm.stack_peak = 0
     vm.frame_peak = 0
     vm.error_val = .None
@@ -2160,12 +2308,13 @@ priv fn run_chunk(
     vm.reset_quiescent()
     vm.budget.steps = 0
     vm.tick_at = TICK_STEPS
+    vm.budget.pause_at = 0
     vm.placed = false
     vm.err_line = 0
     let res: Result<Vec<Value>, Error> = try {
         let main_proto: u32 = load_chunk(mut vm, chunk)?
         let main_cid: u32 = push_closure(mut vm, .Lua(main_proto), [])?
-        let cv: ChargedVals = call_sync(mut vm, .Closure(main_cid), [])?
+        let cv: ChargedVals = call_sync_releasing_args(mut vm, .Closure(main_cid), [], 0)?
         .Ok(vm.finish_convert(move cv, mode)?)
     } catch {
         LuaErr { kind, msg } => .Err(vm.format_err(kind, msg, user_limits)),
@@ -2183,6 +2332,7 @@ priv fn VmState.call_global(
     vm.reset_quiescent()
     vm.budget.steps = 0
     vm.tick_at = TICK_STEPS
+    vm.budget.pause_at = 0
     vm.placed = false
     vm.err_line = 0
     let res: Result<Vec<Value>, Error> = try {
@@ -2220,6 +2370,7 @@ priv fn VmState.call_global(
 priv fn run_gc(mut vm: VmState) {
     vm.reset_quiescent()
     vm.budget.mem_bytes = vm.collect_gc()
+    vm.plan_gc()
 }
 
 priv fn first_value(move vals: Vec<Value>) -> Value {

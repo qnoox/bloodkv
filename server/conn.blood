@@ -31,8 +31,10 @@ pub struct Conn {
     fat: i64       // since when it is owed more than it should be
     parked: bool   // has a script to run
     away: bool     // stands in for one that runs a script
+    ended: bool    // the other side has said its last word, and there is still a script to run
     reading: bool
     hold: u64      // replies wait for this log frame to be on disk
+    steps: Vec<Ripe> // what of them needs less than that, in order
     db: u64
     authed: bool
     user: str
@@ -65,12 +67,75 @@ pub struct Conn {
 pub fn Conn.new(slot: u64, gen: u32) -> Conn {
     Conn {
         fd: -1, slot, gen, id: 0, to: 0, open: false, quit: false, dead: false, talk: .Unknown, web: [], nodded: false, badge: [],
-        rx: std.bytes.Bytes.new(), o: engine.Out.new(false), sending: false, broken: false, sent: 0, asked: 0, deaf: false, flying: 0, fat: 0, parked: false, away: false, reading: false, hold: 0,
+        rx: std.bytes.Bytes.new(), o: engine.Out.new(false), sending: false, broken: false, sent: 0, asked: 0, deaf: false, flying: 0, fat: 0, parked: false, away: false, ended: false, reading: false, hold: 0, steps: [],
         db: 0, authed: false, user: "default", free: false, seen: 0,
         multi: false, bad: false, qd: std.bytes.Bytes.new(), qv: [], qn: [], heavy: false, eyes: [], torn: false,
         subs: [], psubs: [], ssubs: [], blocked: false, track: false, mode: 0, caching: 0, redirect: 0, loud: false, share: 0, stray: false, mute: 0,
         now: Info.new(), fresh: true
     }
+}
+
+/// The first `to` bytes of what a client is owed can go once log frame `epoch` is on disk.
+@derive(Copy) pub struct Ripe { to: u64, epoch: u64 }
+
+/// What was added to the replies from byte `at` on must not be seen before log frame `epoch` is safe.
+@inline
+pub fn Conn.owe(mut cn: Conn, srv: Server, epoch: u64, at: u64) { if epoch > cn.hold { cn.owe_later(srv, epoch, at) } }
+
+@inline(never)
+fn Conn.owe_later(mut cn: Conn, srv: Server, epoch: u64, at: u64) {
+    let safe = std.sync.Atomic.load(srv.durable, .Acquire)
+    // The replies of a request over HTTP are put together elsewhere, so `at` says nothing there.
+    if at > 0 && safe != std.u64.MAX && cn.talk != .Http {
+        while cn.steps.len() > 1 && cn.steps[1].epoch <= safe { let _ = cn.steps.try_remove(0) }
+        cn.steps.push(Ripe { to: at, epoch: cn.hold })
+    }
+    cn.hold = epoch
+}
+
+/// How much of what the client is owed can go out by now.
+pub fn Conn.ripe(mut cn: Conn, srv: Server) -> u64 {
+    let n = cn.o.b.len()
+    if cn.hold == 0 { return n }
+    let safe = std.sync.Atomic.load(srv.durable, .Acquire)
+    if cn.hold <= safe { if cn.steps.len() > 0 { cn.steps.clear() }; return n }
+    while cn.steps.len() > 1 && cn.steps[1].epoch <= safe { let _ = cn.steps.try_remove(0) }
+    if cn.steps.len() > 0 && cn.steps[0].epoch <= safe { std.num.min(cn.steps[0].to, n) } else { 0 }
+}
+
+/// The first `n` bytes have gone.
+pub fn Conn.gone(mut cn: Conn, n: u64) {
+    cn.o.b.consume(n)
+    while cn.steps.len() > 0 && cn.steps[0].to <= n { let _ = cn.steps.try_remove(0) }
+    for s in mut cn.steps { s.to -= n }
+}
+
+/// Takes out the first `n` bytes, to be sent.
+pub fn Conn.portion(mut cn: Conn, n: u64) -> std.bytes.Bytes {
+    if n == cn.o.b.len() { cn.steps.clear(); return std.mem.take(mut cn.o.b) }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(cn.o.b.view_of()[0..n])
+    cn.gone(n)
+    b
+}
+
+/// Bytes that could have gone but did not come before everything else again.
+pub fn Conn.unsend(mut cn: Conn, d: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(d.len() + cn.o.b.len())
+    b.push_bytes(d)
+    b.push_bytes(cn.o.b)
+    cn.o.b = move b
+    for s in mut cn.steps { s.to += d.len() }
+    if cn.hold > 0 && d.len() > 0 { cn.steps.insert(0, Ripe { to: d.len(), epoch: 0 }) ?? () }
+}
+
+/// Adds what another connection, which stood in for this one, has gathered.
+pub fn Conn.take_from(mut cn: Conn, srv: Server, s: Conn) {
+    let base = cn.o.b.len()
+    let at: u64 = 0
+    for x in s.steps { cn.owe(srv, x.epoch, base + at); at = x.to }
+    cn.owe(srv, s.hold, base + at)
+    cn.o.b.push_bytes(s.o.b.view_of())
 }
 
 /// What one reactor thread carries from command to command.
@@ -488,6 +553,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         return
     }
     let start = mark
+    cx.c.epoch = 0
     if cx.conf.maxmemory > 0 && !cx.c.frozen && over(srv, cx) && std.sync.Atomic.load(srv.running, .Relaxed) == 0 {
         let near: Vec<u8> = []
         let fits = make_room_near(srv, mut cx, cn.to, mut near)
@@ -508,7 +574,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if (sp.flags & engine.BLK) != 0 {
             if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true; cx.tick(); return }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
-        wrote(srv, mut cx, mut cn)
+        wrote(srv, mut cx)
         if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv); if sp.id == .Flushall { save_now(srv, cx) } }
         if cx.c.ready.len() > 0 { serve(srv, mut cx) }
         if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
@@ -520,8 +586,9 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         cn.o = move o
         if script { release(srv, cx.id) }
         if sp.id == .Exec && std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 { show_monitors(srv, started, cn.db, cn.now.addr, a) }
-        if cx.libs_new { cx.libs_new = false; note_libs(srv, mut cx, mut cn) }
+        if cx.libs_new { cx.libs_new = false; note_libs(srv, mut cx) }
     }
+    cn.owe(srv, cx.c.epoch, mark)
     let failed = cn.o.b.len() > start && cn.o.b.view_of()[start] == '-'
     cx.tick()
     ran(srv, cx, cn, full, sp, cx.c.us - started, failed, a)
@@ -597,8 +664,7 @@ fn sub_named(id: engine.Cmd) -> bool {
 
 /// Bookkeeping after a change.
 @inline
-pub fn wrote(srv: Server, mut cx: Cx, mut cn: Conn) {
-    if cx.c.epoch > cn.hold { cn.hold = cx.c.epoch }
+pub fn wrote(srv: Server, mut cx: Cx) {
     if cx.c.changes != 0 { bump(srv.meters.view_linear()[cx.id], M_CHANGES, cx.c.changes); cx.c.changes = 0 }
     if cx.c.grew != 0 {
         if cx.conf.maxmemory > 0 { let _ = std.sync.Atomic.fetch_add(srv.used, cx.c.grew, .Relaxed) }
@@ -700,7 +766,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
             w.batch_end(mut cx.c)
         }
     }
-    wrote(srv, mut cx, mut cn)
+    wrote(srv, mut cx)
     cx.c.nested = false
     cx.tick()
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }

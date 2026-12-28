@@ -38,7 +38,7 @@ What wants to wait (`BLPOP`, `LOCK ... WAIT`, `FETCH`) leaves its name with the 
 
 Each shard writes what changed into a buffer of its own, while the command still holds its lock. A writer thread collects these buffers: it locks all shards at once for a few microseconds, swaps the buffers for empty ones, and writes them as **one frame** with a checksum. A frame is there or it is not. So a transaction over many shards survives a crash whole or not at all, although no two shards share a log.
 
-With `appendfsync always`, replies wait until their frame is synced. All clients that wrote meanwhile share the same sync, so it costs a client some latency but the server little throughput.
+With `appendfsync always`, replies wait until their frame is synced. All clients that wrote meanwhile share the same sync, so it costs a client some latency but the server little throughput. Whoever reads waits, too, if what they read has just changed: every shard knows the frame of its newest change. So nobody ever sees something that a power cut can take back, and reads of other shards go on at full speed. Messages about a change (`PUBLISH` after a write, keyspace events) wait in the same way.
 
 The log holds commands together with the time they ran at. Nothing in the engine depends on anything but its input and that time, so replaying the log gives the same state, down to stream ids and lock tokens. This is what makes the past readable: `ASOF` loads the keys in question from the last snapshot before the moment and replays the log up to it.
 

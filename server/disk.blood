@@ -12,6 +12,8 @@ pub struct Disk {
     answered: std.sync.Atomic<u64>   // and how many of those are done
     want_snap: std.sync.Atomic<u64>  // snapshots asked for
     snaps: std.sync.Atomic<u64>      // snapshots finished
+    covered: std.sync.Atomic<u64>    // and how many of those asked for they cover: they began later
+    rewrite: std.sync.Atomic<u64>    // the last one asked for came from BGREWRITEAOF
     snapping: std.sync.Atomic<u64>
     last_snap: std.sync.Atomic<i64>  // seconds
     snap_ok: std.sync.Atomic<u64>
@@ -39,7 +41,7 @@ pub struct Errand { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>> }
 pub fn Disk.new() -> Disk {
     Disk {
         synced: std.sync.Atomic.new(0), written: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0),
-        turn: std.sync.Mutex.new(0), asked: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), want_snap: std.sync.Atomic.new(0), snaps: std.sync.Atomic.new(0), snapping: std.sync.Atomic.new(0),
+        turn: std.sync.Mutex.new(0), asked: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), want_snap: std.sync.Atomic.new(0), snaps: std.sync.Atomic.new(0), covered: std.sync.Atomic.new(0), rewrite: std.sync.Atomic.new(0), snapping: std.sync.Atomic.new(0),
         last_snap: std.sync.Atomic.new(0), snap_ok: std.sync.Atomic.new(1), on: std.sync.Atomic.new(0), broken: std.sync.Atomic.new(0), why: std.sync.Mutex.new(""),
         log_bytes: std.sync.Atomic.new(0), snap_bytes: std.sync.Atomic.new(0), settled: std.sync.Atomic.new(0), syncs: std.sync.Atomic.new(0), misses: std.sync.Atomic.new(0), calls: std.sync.Atomic.new(0), called: std.sync.Atomic.new(0),
         safe: std.sync.Atomic.new(1), parting: std.sync.Atomic.new(0), unsaved: std.sync.Atomic.new(0), leaving: std.sync.Mutex.new([]), until: std.sync.Atomic.new(0), errands: std.sync.Channel.unbounded()
@@ -47,7 +49,7 @@ pub fn Disk.new() -> Disk {
 }
 
 pub fn Disk.close(move d: Disk) {
-    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, snapping, last_snap, snap_ok, on, broken, why, log_bytes, snap_bytes, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands } = move d
+    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, covered, rewrite, snapping, last_snap, snap_ok, on, broken, why, log_bytes, snap_bytes, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands } = move d
     let _ = std.sync.Mutex.into_inner(move why)
     let _ = std.sync.Atomic.into_inner(move synced)
     let _ = std.sync.Atomic.into_inner(move written)
@@ -57,6 +59,8 @@ pub fn Disk.close(move d: Disk) {
     let _ = std.sync.Atomic.into_inner(move answered)
     let _ = std.sync.Atomic.into_inner(move want_snap)
     let _ = std.sync.Atomic.into_inner(move snaps)
+    let _ = std.sync.Atomic.into_inner(move covered)
+    let _ = std.sync.Atomic.into_inner(move rewrite)
     let _ = std.sync.Atomic.into_inner(move snapping)
     let _ = std.sync.Atomic.into_inner(move last_snap)
     let _ = std.sync.Atomic.into_inner(move snap_ok)
@@ -84,13 +88,12 @@ pub fn ring(srv: Server) {
 }
 
 /// Notes the libraries of functions in the log. Whoever changed them last writes them down last.
-pub fn note_libs(srv: Server, mut cx: Cx, mut cn: Conn) {
+pub fn note_libs(srv: Server, mut cx: Cx) {
     if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { return }
     std.sync.Mutex.with(srv.disk.turn) { mut n =>
         n += 1
         srv.db.note(mut cx.c, book_note(srv))
     }
-    if cx.c.epoch > cn.hold { cn.hold = cx.c.epoch }
     ring(srv)
 }
 
@@ -289,11 +292,14 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
                 snap_at = us
                 std.sync.Atomic.store(srv.disk.settled, snap_from, .Relaxed)
                 std.sync.Atomic.store(srv.disk.last_snap, std.sys.Clock.wall().ns / 1_000_000_000, .Relaxed)
+                // First that it is over, then that it is there: whoever waits for it may ask for the next at once.
+                show_busy(srv, s, taken)
+                std.sync.Atomic.store(srv.disk.covered, taken, .Release)
                 let _ = std.sync.Atomic.fetch_add(srv.disk.snaps, 1, .AcqRel)
                 let _ = try store.tidy(cx.conf.dir, us, cx.conf.retain_ms.saturating_mul(1000), cx.conf.retain_bytes, floor(srv))
             }
         }
-        std.sync.Atomic.store(srv.disk.snapping, if s.snapping() { 1 } else { 0 }, .Release)
+        show_busy(srv, s, taken)
         if s.misses != misses {
             misses = s.misses
             retry = us + if s.broken.len() > 0 { 1_000_000 } else { REST }
@@ -385,6 +391,13 @@ fn note_fault(srv: Server, why: str) needs { std.sys.Stdio } {
 
 pub fn fault(srv: Server) -> str { let w = ""; std.sync.Mutex.with(srv.disk.why) { mut x => w = x.clone() }; w }
 
+/// Whether a snapshot is being made, or about to be. One asked for a moment ago counts, too.
+fn show_busy(srv: Server, s: store.Store, taken: u64) {
+    let on = s.snapping()
+    std.sync.Atomic.store(srv.disk.snapping, if on { 1 } else { 0 }, .Release)
+    if !on && s.broken.len() == 0 && std.sync.Atomic.load(srv.disk.want_snap, .Acquire) != taken { std.sync.Atomic.store(srv.disk.snapping, 1, .Release) }
+}
+
 // ---- commands ----
 
 /// After FLUSHALL the last snapshot is worse than none: without a log, make a new one.
@@ -402,6 +415,7 @@ pub fn cmd_save(srv: Server, sp: engine.Spec, a: engine.Args, mut o: engine.Out)
     if sp.id == .Bgrewriteaof {
         if busy { fail engine.Bad { msg: "ERR Background append only file rewriting already in progress" } }
         let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
+        std.sync.Atomic.store(srv.disk.rewrite, 1, .Release)
         std.sync.Atomic.store(srv.disk.snapping, 1, .Release)
         ring(srv)
         o.simple("Background append only file rewriting started")
@@ -411,17 +425,17 @@ pub fn cmd_save(srv: Server, sp: engine.Spec, a: engine.Args, mut o: engine.Out)
         if a.n() > 2 || (a.n() == 2 && !a.is(1, b"schedule")) { fail engine.Bad { msg: engine.SYNTAX } }
         if busy && a.n() == 1 { fail engine.Bad { msg: "ERR Background save already in progress" } }
         let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
-        if !busy { std.sync.Atomic.store(srv.disk.snapping, 1, .Release) }
+        if !busy { std.sync.Atomic.store(srv.disk.rewrite, 0, .Release); std.sync.Atomic.store(srv.disk.snapping, 1, .Release) }
         ring(srv)
         o.simple(if busy { "Background saving scheduled" } else { "Background saving started" })
         return
     }
     if busy { fail engine.Bad { msg: "ERR Background save already in progress" } }
-    let was = std.sync.Atomic.load(srv.disk.snaps, .Acquire)
     let misses = std.sync.Atomic.load(srv.disk.misses, .Acquire)
-    let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel)
+    // One that has just begun by itself will not do: it may lack what this client wrote last.
+    let mine = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel) + 1
     ring(srv)
-    while std.sync.Atomic.load(srv.disk.snaps, .Acquire) == was {
+    while std.sync.Atomic.load(srv.disk.covered, .Acquire) < mine {
         if std.sync.Atomic.load(srv.disk.broken, .Acquire) != 0 || std.sync.Atomic.load(srv.disk.misses, .Acquire) != misses { fail engine.Bad { msg: "ERR ${fault(srv)}" } }
         std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
     }
@@ -486,13 +500,14 @@ pub fn librarian(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
         let .Ok(e) = (try std.sync.Channel.recv(srv.disk.errands)) else { break }
         cx.tick()
         cx.refresh(srv)
+        cx.c.epoch = 0
         settle(srv)
         let o = engine.Out.new(e.v3)
         try { answer(srv, mut cx, e, mut o)? } catch {
             engine.Bad { msg } => { o.b.clear(); o.err(msg) }
             std.sys.IoError { path, .. } => { o.b.clear(); o.err("ERR cannot read $path") }
         }
-        post(srv, .Done, e.to, std.bytes.Bytes.into_vec(move o.b))
+        post_done(srv, e.to, cx.c.epoch, std.bytes.Bytes.into_vec(move o.b))
     }
 }
 

@@ -6,5 +6,6 @@ This is `pkg/lua` of [Blood](https://github.com/anomalyco/blood) v0.0.23 with a 
 - **Errors say where.** They carry the name of the source and the line, and name the variable that was nil, in the words of Lua 5.1: programs look for them.
 - **`Vm.define`** loads a script as a function to be called again and again. Tables can be frozen, so that one script cannot change what the next one finds.
 - **Tables that contain themselves** can be turned into replies, with an error in the place where they would repeat.
+- **A running script frees what it no longer uses.** Before, that happened only between two scripts, and a loop that made two million tables hit the memory limit. `collect_running` in `vm.blood` does it between two instructions, once there is twice as much as the last time. It waits while a built-in function such as `table.sort` calls back, since that may hold values in variables of its own.
 
 `README.md` is the original's.

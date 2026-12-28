@@ -124,11 +124,19 @@ fn Desk.settle(mut d: Desk, srv: Server, move l: Loan) needs { std.sys.Clock, Re
     if s.broken { d.conns[i].broken = true }
     if s.quit { d.conns[i].quit = true }
     d.conns[i].rx.push_bytes(s.rx.view_of())
-    d.conns[i].o.b.push_bytes(s.o.b.view_of())
+    d.conns[i].take_from(srv, s)
     if d.conns[i].rx.len() > 0 { d.feed(srv, i) }
+    if s.ended || d.conns[i].ended { d.last_word(i) }
     d.weigh(srv, i)
     d.dirty.push(i)
     for j in std.mem.take(mut d.after) { d.dirty.push(j) }
+}
+
+/// The other side has nothing more to say. It still gets the replies it is owed, and what it asked for
+/// before counts: a script may still have to run.
+fn Desk.last_word(mut d: Desk, i: u64) {
+    d.conns[i].ended = d.conns[i].parked || d.conns[i].away
+    if !d.conns[i].ended { d.conns[i].quit = true }
 }
 
 /// Counts a new connection in, or turns it away. Answers whether it may stay.
@@ -151,7 +159,7 @@ fn shut_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.fro
 fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs { std.sys.Clock, Relief } {
     if m.kind == .Adopt { fresh.push(m.to.to_i64().to_i32()); return }
     if m.kind == .Safe { for i in std.mem.take(mut d.late) { d.dirty.push(i) }; return }
-    if m.kind == .Anew { d.cx.c.epoch = 0; for i in 0..d.conns.len() { d.conns[i].hold = 0; if d.conns[i].open && !d.conns[i].away { d.dirty.push(i) } }; return }
+    if m.kind == .Anew { d.cx.c.epoch = 0; for i in 0..d.conns.len() { d.conns[i].hold = 0; d.conns[i].steps.clear(); if d.conns[i].open && !d.conns[i].away { d.dirty.push(i) } }; return }
     if m.kind == .Nudge {
         d.cx.tick()
         d.cx.refresh(srv)
@@ -175,12 +183,15 @@ fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs 
     if slot >= d.conns.len() || d.conns[slot].to != m.to || !d.conns[slot].open { return }
     match m.kind {
         .Bytes => {
+            let at = d.conns[slot].o.b.len()
+            d.conns[slot].owe(srv, m.epoch, at)
             d.conns[slot].o.b.push_bytes(m.data)
             d.weigh(srv, slot)
         }
         .Done => {
             d.conns[slot].blocked = false
-            if m.epoch > d.conns[slot].hold { d.conns[slot].hold = m.epoch }
+            let at = d.conns[slot].o.b.len()
+            d.conns[slot].owe(srv, m.epoch, at)
             d.conns[slot].now.ran += 1
             if d.conns[slot].talk == .Http { d.conns[slot].web_reply(m.data) } else { d.conns[slot].o.b.push_bytes(m.data) }
             d.cx.tick()
@@ -213,12 +224,17 @@ fn Desk.next(mut d: Desk, srv: Server, i: u64, easing: bool) -> Next {
     if d.conns[i].broken || d.conns[i].dead { return d.part_now(srv, i) }
     if d.conns[i].sending { return .Rest }
     if d.conns[i].o.b.len() > 0 {
-        if may_send(srv, d.conns[i]) { return .Send }
-        d.late.push(i)
-        ring(srv)
+        if d.conns[i].ripe(srv) > d.conns[i].sent { return .Send }
+        d.wait_for_disk(srv, i)
         return .Rest
     }
     if d.conns[i].quit { d.part_now(srv, i) } else { .Rest }
+}
+
+/// The rest of what this connection is owed has to wait until more is safe on disk.
+fn Desk.wait_for_disk(mut d: Desk, srv: Server, i: u64) {
+    d.late.push(i)
+    ring(srv)
 }
 
 /// Lets a connection go, unless that has to touch the data while a script somewhere holds it. The end
@@ -249,10 +265,6 @@ fn hand_on(srv: Server, mut d: Desk, raw: i32, mut fresh: Vec<i32>) {
     d.turn += 1
     if to == d.cx.id { fresh.push(raw) } else { send_to(srv, to, Mail { kind: .Adopt, to: raw.to_i64().to_u64(), data: [] }) }
 }
-
-/// The start of a reply can go out once everything it depends on is safe on disk.
-@inline
-fn may_send(srv: Server, cn: Conn) -> bool { cn.hold == 0 || cn.hold <= std.sync.Atomic.load(srv.durable, .Acquire) }
 
 // ---- io_uring ----
 
@@ -411,10 +423,7 @@ fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64, move b: std
     }
     if sent { return }
     // No room in the ring: it goes ahead of what has been added since.
-    let rest = std.bytes.Bytes.new()
-    if back.try_pop() is .Some(x) { rest.push_bytes(x.view_of()[from..x.len()]) }
-    rest.push_bytes(d.conns[i].o.b)
-    d.conns[i].o.b = move rest
+    if back.try_pop() is .Some(x) { d.conns[i].unsend(x.view_of()[from..x.len()]) }
     d.conns[i].sending = false
     d.conns[i].flying = 0
     d.conns[i].sent = 0
@@ -463,9 +472,8 @@ fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, 
         // The kernel ran out of buffers; they are back by now.
         ring_arm(mut u, mut d.conns[at])
     } else {
-        // The end of what it had to say: it still gets the replies it is owed.
         d.conns[at].reading = false
-        if res == 0 { d.conns[at].quit = true } else { d.conns[at].broken = true }
+        if res == 0 { d.last_word(at) } else { d.conns[at].broken = true }
     }
     d.dirty.push(at)
 }
@@ -479,8 +487,8 @@ fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) need
             .Rest => {}
             .Part => { ring_part(srv, mut d, mut u, i); step_out(srv, d.cx.id) }
             .Send => {
-                let t = std.mem.take(mut d.conns[i].o.b)
-                let size = t.len()
+                let size = d.conns[i].ripe(srv)
+                let t = d.conns[i].portion(size)
                 let ud = (i << 3) | T_SEND
                 let sent = false
                 let back: Vec<std.bytes.Bytes> = [move t]
@@ -492,7 +500,7 @@ fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) need
                         .Full { buf } => back.push(move buf)
                     }
                 }
-                if back.try_pop() is .Some(b) { d.conns[i].o.b = move b; d.dirty.push(i) }
+                if back.try_pop() is .Some(b) { d.conns[i].unsend(b); d.dirty.push(i) }
                 d.conns[i].sending = sent
                 if sent { d.conns[i].flying = size }
             }
@@ -662,7 +670,7 @@ fn poll_recv(srv: Server, mut d: Desk, at: u64) needs { std.sys.Net, std.sys.Clo
         std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, .UnexpectedEof => state = 1, _ => state = 2 }
     }
     let _ = std.os.into_raw(move fd)
-    if state == 1 { d.conns[at].quit = true; d.conns[at].deaf = true } else if state == 2 { d.conns[at].broken = true }
+    if state == 1 { d.last_word(at); d.conns[at].deaf = true } else if state == 2 { d.conns[at].broken = true }
     if n > 0 {
         bump(srv.meters.view_linear()[d.cx.id], M_IN, n)
         d.conns[at].now.got += n
@@ -678,9 +686,13 @@ fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) nee
         if step == .Send {
             let fd = std.os.from_raw(d.conns[i].fd)
             let full = false
-            while d.conns[i].sent < d.conns[i].o.b.len() && !full {
+            let end = d.conns[i].ripe(srv)
+            while d.conns[i].sent < end && !full {
                 let n: u64 = 0
-                try { n = std.sys.Net.send_from(fd, d.conns[i].o.b, d.conns[i].sent)? } catch {
+                try {
+                    n = if end == d.conns[i].o.b.len() { std.sys.Net.send_from(fd, d.conns[i].o.b, d.conns[i].sent)? }
+                        else { std.sys.Net.send_vectored2(fd, d.conns[i].o.b.view_of()[d.conns[i].sent..end], b"")? }
+                } catch {
                     std.sys.IoError { kind, .. } => match kind { .WouldBlock => full = true, _ => { d.conns[i].broken = true; full = true } }
                 }
                 d.conns[i].sent += n
@@ -691,9 +703,14 @@ fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) nee
             let _ = std.os.into_raw(move fd)
             if d.conns[i].sent >= d.conns[i].o.b.len() {
                 d.conns[i].sent = 0
+                d.conns[i].steps.clear()
                 if d.conns[i].o.b.cap() > 1_048_576 { d.conns[i].o.b = std.bytes.Bytes.new() } else { d.conns[i].o.b.clear() }
                 full = false
-            } else if d.conns[i].sent > 1_048_576 { let n = d.conns[i].sent; d.conns[i].o.b.consume(n); d.conns[i].sent = 0 }
+            } else {
+                let n = d.conns[i].sent
+                if n > 1_048_576 || n == end { d.conns[i].gone(n); d.conns[i].sent = 0 }
+                if n == end { d.wait_for_disk(srv, i) }
+            }
             if d.conns[i].share > 0 { d.report(srv, i) }
             // Hear about room to send only while there is something to send, and stop listening to one who hung up.
             let want = if full && !d.conns[i].broken { 1 } else { 0 }
