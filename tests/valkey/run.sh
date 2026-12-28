@@ -47,6 +47,8 @@ one() { # number, unit
   sed -i '/CLIENT KILL close the client connection during bgsave/,/r bgsave/s/r config set rdb-key-save-delay 10000000/r eval {for i = 1, 500000 do redis.call("set", i, string.rep("x", 100)) end} 0/' "$d"/tests/unit/introspection.tcl
   # A copy is loaded within milliseconds here, which this one does not expect: wait until that is done.
   sed -i '/assert_error {EXECABORT Transaction discarded because of: READONLY \*} {$rr exec}/i wait_for_condition 50 100 {[string match {*master_link_status:up*} [r info replication]]} else {fail "no link"}' "$d"/tests/unit/scripting.tcl
+  # The score of Linux's OOM killer is no business of ours. The rest of this test is.
+  sed -i '/CONFIG SET rollback on apply error/,/^    }/s/set oom_adj_avail .*/set oom_adj_avail 0/' "$d"/tests/unit/introspection.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
   # What this unit expects of the memory in use holds only where clients that left are gone before the next command.
   [ "$2" != unit/maxmemory ] || grep -q '^threads 1' "$d/tests/assets/default.conf" || echo "threads 1" >> "$d/tests/assets/default.conf"

@@ -12,7 +12,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 
 | Setting | Default | |
 |---|---|---|
-| `port`, `bind` | `6379`, `127.0.0.1` | `port 0` listens on no network port |
+| `port`, `bind` | `6379`, `127.0.0.1` | `port 0` listens on no network port. `bind` takes several addresses, `*` for all of IPv4 and `::*` for all of IPv6. One with a `-` in front may be missing |
 | `unixsocket`, `unixsocketperm` | none, `700` | A socket in the file system, for programs on the same machine |
 | `tls-port`, `tls-cert-file`, `tls-key-file` and others | none | See [encrypted connections](tls.md) |
 | `requirepass` | none | The password of the user `default`. Other machines are only let in with one |
@@ -39,6 +39,20 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `slowlog-log-slower-than` | `10000` | In microseconds |
 
 A misspelt setting on the command line is an error that names the one you probably meant. In a file it is ignored, so that files made for Redis or Valkey work, and the server says so at the start.
+
+## Other ports and addresses while it runs
+
+```sh
+bloodkv cli config set port 7000
+bloodkv cli config set requirepass secret bind '* -::*'     # from this machine only to everybody with the password
+bloodkv cli config set port 0 tls-port 6379                 # encrypted from now on, on the same port
+```
+
+- Whoever is connected stays connected. Those who connect again, replicas too, have to know the new address.
+- When a port is taken or an address is not there, the answer says so, and nothing has changed: neither this setting nor the others in the same command.
+- To go from one address to all of them on the same port, the old one has to close first. For a moment nobody gets in.
+- `bind ''` or `port 0` lets nobody else in. Keep a connection open, or a `unixsocket`, to change it back.
+- `config rewrite` keeps it for the next start.
 
 ## When the disk is full
 

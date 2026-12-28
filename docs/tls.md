@@ -85,7 +85,7 @@ It always checks that the primary's certificate comes from one of those authorit
 
 | Setting | Default | |
 |---|---|---|
-| `tls-port` | `0` | Off. Can only be given at start |
+| `tls-port` | `0` | Off |
 | `tls-cert-file`, `tls-key-file` | none | The server's certificate, with its chain, and the private key |
 | `tls-key-file-pass` | none | The key's password, if it has one |
 | `tls-ca-cert-file`, `tls-ca-cert-dir` | none | The authorities to trust |
@@ -98,4 +98,4 @@ It always checks that the primary's certificate comes from one of those authorit
 | `tls-session-caching`, `tls-session-cache-size`, `tls-session-cache-timeout` | `yes`, `20480`, `300` | Whoever comes back within so many seconds connects faster |
 | `tls-auto-reload-interval` | `60` | Seconds between two looks at the files, `0` never looks |
 
-All but `tls-port` can be changed with `CONFIG SET` while the server runs. When something is wrong, the server says what: at the start, in the answer to `CONFIG SET`, and for connections that failed in `INFO stats` under `tls_last_handshake_failure`.
+All of them can be changed with `CONFIG SET` while the server runs, also from plain to encrypted on the same port: `CONFIG SET port 0 tls-port 6379`. When something is wrong, the server says what: at the start, in the answer to `CONFIG SET`, and for connections that failed in `INFO stats` under `tls_last_handshake_failure`.

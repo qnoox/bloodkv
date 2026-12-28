@@ -30,11 +30,13 @@ pub service Relief default Relief.None {
     fn ease();
     /// Has the settings about TLS take effect. Answers what is wrong with them.
     fn tls(c: TlsConf) -> str;
+    /// Listens where the settings say. Answers why that cannot be.
+    fn doors(c: Conf) -> str;
 }
-pub layer Relief.None: Relief { fn ease() {} fn tls(c: TlsConf) -> str { "not now" } }
+pub layer Relief.None: Relief { fn ease() {} fn tls(c: TlsConf) -> str { "not now" } fn doors(c: Conf) -> str { "not now" } }
 
 /// For what runs inside of a round that is itself inside of one.
-priv layer Inner(srv: view Server): Relief needs { Crypt, std.sys.Fs } { fn ease() {} fn tls(c: TlsConf) -> str { renewed(srv, c) } }
+priv layer Inner(srv: view Server): Relief needs { Crypt, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } { fn ease() {} fn tls(c: TlsConf) -> str { renewed(srv, c) } fn doors(c: Conf) -> str { move_doors(srv, c) } }
 
 /// Sets up a connection for a socket and answers its slot.
 fn Desk.admit(mut d: Desk, srv: Server, f: Fresh) -> u64 needs { std.sys.Clock, std.os.Libc, Crypt } {
@@ -367,11 +369,21 @@ fn with_fd(raw: i32, f: (std.sys.NativeSocketFd) -> ()) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
+fn tend_ring(srv: Server, mut u: std.sys.Uring, at: u64) needs { std.sys.Net } {
+    let (what, raw) = chore(srv, at, true)
+    match what {
+        .Wait => with_fd(raw) { n => let _ = u.push_accept(n, (at << 3) | T_ACCEPT) }
+        .Close => { shut_raw(raw); forget(srv, at) }
+        .Nothing => {}
+    }
+}
+
 linear struct RingFloor { d: Desk, u: std.sys.Uring }
 
 priv layer OnRing(srv: view Server, floor: view std.sync.Mutex<RingFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     fn ease() { ease_ring(srv, floor) }
     fn tls(c: TlsConf) -> str { renewed(srv, c) }
+    fn doors(c: Conf) -> str { move_doors(srv, c) }
 }
 
 fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
@@ -380,16 +392,18 @@ fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.s
 
 /// Serves clients through a ring until the server stops. False when there is no ring to be had.
 pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
-    let first = std.os.from_raw(srv.raw[0])
-    let .Some(nl) = std.sys.Net.native_fd(first) else { let _ = std.os.into_raw(move first); return false }
-    let .Some(w) = std.sys.UringWake.open(nl) else { let _ = std.os.into_raw(move first); return false }
-    let .Some(u) = std.sys.Uring.open(nl) else { std.sys.UringWake.close(move w); let _ = std.os.into_raw(move first); return false }
-    let _ = std.os.into_raw(move first)
+    // Any socket will do to ask for a ring.
+    let raw: i32 = try { std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?) } catch { std.sys.IoError { .. } => return false }
+    let any = std.os.from_raw(raw)
+    let .Some(nl) = std.sys.Net.native_fd(any) else { std.sys.Net.close_quiet(move any); return false }
+    let .Some(w) = std.sys.UringWake.open(nl) else { std.sys.Net.close_quiet(move any); return false }
+    let .Some(u) = std.sys.Uring.open(nl) else { std.sys.UringWake.close(move w); std.sys.Net.close_quiet(move any); return false }
+    std.sys.Net.close_quiet(move any)
     std.sync.Atomic.store(srv.ringed, 1, .Relaxed)
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: [move w], poll: [] }) }
     ring_bell(srv, id, mut u)
-    if id == 0 { for i in 0..srv.raw.len() { with_fd(srv.raw[i]) { n => let _ = u.push_accept(n, (i << 3) | T_ACCEPT) } } }
+    if id == 0 { for i in 0..doors_of(srv) { tend_ring(srv, mut u, i) } }
     let floor = std.sync.Mutex.new(RingFloor { d: Desk.new(srv, id), u: move u })
     provide { OnRing(srv, floor) } { ring_loop(srv, floor) }
     let RingFloor { d, u } = std.sync.Mutex.into_inner(move floor)
@@ -447,7 +461,7 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt
     let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
     if mail.len() > 0 {
         f.d.cx.tick()
-        for m in mail { f.d.open_mail(srv, m, mut fresh) }
+        for m in mail { if m.kind == .Doors { for i in 0..doors_of(srv) { tend_ring(srv, mut f.u, i) } } else { f.d.open_mail(srv, m, mut fresh) } }
         ring_admit(srv, mut f.d, mut f.u, mut fresh)
         ring_flush(srv, mut f.d, mut f.u, easing)
     }
@@ -480,9 +494,10 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt
                 f.d.dirty.push(at)
             }
             T_ACCEPT => {
-                let tls = at >= srv.first_tls
+                let go = std.sync.Atomic.load(srv.stop, .Relaxed) == 0
+                let tls = came_in(srv, at, go)
                 if e.res >= 0 { if greet(srv, f.d.cx, e.res, tls) { hand_on(srv, mut f.d, Fresh { raw: e.res, tls }, mut fresh) } }
-                if std.sync.Atomic.load(srv.stop, .Relaxed) == 0 { with_fd(srv.raw[at]) { n => let _ = f.u.push_accept(n, (at << 3) | T_ACCEPT) } }
+                if go { tend_ring(srv, mut f.u, at) }
             }
             T_WAKE => ring_bell(srv, id, mut f.u)
             _ => {}
@@ -678,6 +693,7 @@ struct PollFloor { d: Desk, p: std.sys.Poller }
 priv layer OnPoll(srv: view Server, floor: view std.sync.Mutex<PollFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     fn ease() { ease_poll(srv, floor) }
     fn tls(c: TlsConf) -> str { renewed(srv, c) }
+    fn doors(c: Conf) -> str { move_doors(srv, c) }
 }
 
 fn ease_poll(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
@@ -690,7 +706,7 @@ pub fn run_poll(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sy
     let w = try { p.waker(std.sys.Token { raw: T_WAKE })? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Poll.close(mut p); return false } }
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: Vec.new_linear(), poll: [move w] }) }
-    if id == 0 { for i in 0..srv.raw.len() { let _ = try std.sys.Poll.register(mut p, srv.raw[i], std.sys.Token { raw: (i << 3) | T_ACCEPT }, std.sys.Interest.of(.Readable)) } }
+    if id == 0 { for i in 0..doors_of(srv) { tend_poll(srv, mut p, i) } }
     let floor = std.sync.Mutex.new(PollFloor { d: Desk.new(srv, id), p: move p })
     provide { OnPoll(srv, floor) } { poll_loop(srv, floor) }
     let PollFloor { d, p } = std.sync.Mutex.into_inner(move floor)
@@ -733,7 +749,7 @@ fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { Crypt
     let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
     if mail.len() > 0 {
         f.d.cx.tick()
-        for m in mail { f.d.open_mail(srv, m, mut fresh) }
+        for m in mail { if m.kind == .Doors { for i in 0..doors_of(srv) { tend_poll(srv, mut f.p, i) } } else { f.d.open_mail(srv, m, mut fresh) } }
         poll_admit(srv, mut f.d, mut f.p, mut fresh)
         poll_flush(srv, mut f.d, mut f.p, easing)
     }
@@ -745,7 +761,7 @@ fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { Crypt
     for e in got {
         let at = e.token.raw >> 3
         match e.token.raw & 7 {
-            T_ACCEPT => poll_accept(srv, mut f.d, at, mut fresh)
+            T_ACCEPT => { let raw = open_at(srv, at); if raw >= 0 { poll_accept(srv, mut f.d, at, raw, mut fresh) } }
             T_RECV => {
                 if at >= f.d.conns.len() || f.d.conns[at].fd < 0 { continue }
                 if e.readable || e.hangup || e.error { poll_recv(srv, mut f.d, at) }
@@ -758,13 +774,22 @@ fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { Crypt
     true
 }
 
-fn poll_accept(srv: Server, mut d: Desk, at: u64, mut fresh: Vec<Fresh>) needs { std.sys.Net } {
-    let tls = at >= srv.first_tls
-    let l = std.os.from_raw(srv.raw[at])
+fn tend_poll(srv: Server, mut p: std.sys.Poller, at: u64) needs { std.sys.Net, std.sys.Poll } {
+    let (what, raw) = chore(srv, at, false)
+    match what {
+        .Wait => { let _ = try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: (at << 3) | T_ACCEPT }, std.sys.Interest.of(.Readable)) }
+        .Close => { let _ = try std.sys.Poll.deregister(mut p, raw); shut_raw(raw); forget(srv, at) }
+        .Nothing => {}
+    }
+}
+
+fn poll_accept(srv: Server, mut d: Desk, at: u64, raw: i32, mut fresh: Vec<Fresh>) needs { std.sys.Net } {
+    let tls = came_in(srv, at, false)
+    let l = std.os.from_raw(raw)
     for _ in 0..64 {
         let fd: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
-        let .Some(raw) = fd else { break }
-        if greet(srv, d.cx, raw, tls) { hand_on(srv, mut d, Fresh { raw, tls }, mut fresh) }
+        let .Some(new) = fd else { break }
+        if greet(srv, d.cx, new, tls) { hand_on(srv, mut d, Fresh { raw: new, tls }, mut fresh) }
     }
     let _ = std.os.into_raw(move l)
 }

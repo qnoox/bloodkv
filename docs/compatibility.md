@@ -2,7 +2,7 @@
 
 Compatible with Redis 7.2 and Valkey 8 as clients see them. This is how that is tested, all of it by `tests/run.sh`:
 
-- **Valkey's own test suite.** 49 units of the suite of Valkey 8.0.6, 2,830 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
+- **Valkey's own test suite.** 51 units of the suite of Valkey 8.0.6, about 2,840 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
 - **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey and compares every reply, in ten families of commands. A run counts as passed at zero differences, and if a replica holds the same data in the end.
 - **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
 
@@ -34,12 +34,12 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 |---|---|
 | **Replication** | Between BloodKV servers only, with the same commands and settings: `REPLICAOF`, `ROLE`, `WAIT`, `INFO replication`. [What is different](replication.md#what-is-different-from-redis). |
 | **Sentinel, Cluster, `FAILOVER`, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
-| **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. `tls-port` can only be given at start. [More](tls.md). |
+| **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
 | **Modules** | None can be loaded. JSON documents and vector sets are built in; search indexes, time series and Bloom filters are not there. |
 | **JSON paths** | Everything of RedisJSON's JSONPath but regular expressions (`=~`). |
 | **Scripts** | Lua 5.1 with `cjson`, `cmsgpack`, `struct` and `bit`. There is no `loadstring` and there are no coroutines. |
 | **Persistence** | BloodKV's own log and snapshots, under the same settings: `appendonly`, `appendfsync`, `save`. The log is on unless you turn it off. |
 | **Order between keys** | Commands run on several threads. Each command, transaction and script is atomic, and each connection sees its own commands in order, just as with Redis. But two connections working on different keys do so at the same time. |
-| **`CONFIG SET`** | `dir`, `port`, `tls-port`, `bind` and `databases` can only be given at start. |
+| **`CONFIG SET`** | `dir`, `databases` and `unixsocket` can only be given at start. `bind` never opens a server without a password to other machines, unless `protected-mode` is `no`. |
 | **Signals** | `SIGTERM` and `SIGINT` write everything down and stop, or go on if that fails, as Redis does. `shutdown-on-sigterm` and `shutdown-on-sigint` work. |
 | **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |

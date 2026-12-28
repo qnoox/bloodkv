@@ -504,5 +504,55 @@ def test_a_replica_checks_whom_it_follows():
             until(lambda: linked(b))
 
 
+def speaks(port, tls):
+    """Whether somebody answers there in this way, and not in the other one."""
+    def ask(tls):
+        try:
+            c = Secure(port, timeout=3) if tls else Conn(port, timeout=3)
+            return c.call("ping") == "PONG"
+        except (OSError, EOFError, ConnectionError): return False
+    return ask(tls) and not ask(not tls)
+
+
+@both
+def test_from_plain_to_encrypted_and_back():
+    with Server() as s:
+        c, p = s.client(), s.port
+        old = s.secure()
+        # The same port, in one step and in two. Whoever is there goes on the way they came.
+        for _ in range(5):
+            eq(c.call("config", "set", "port", 0, "tls-port", p), "OK"); assert speaks(p, True)
+            eq(c.call("config", "set", "tls-port", 0, "port", p), "OK"); assert speaks(p, False)
+        eq(c.call("config", "set", "port", 0), "OK"); eq(c.call("config", "set", "tls-port", p), "OK"); assert speaks(p, True)
+        assert b"tcp_port:0\r\n" in c.call("info", "server") and b"tls_port:%d\r\n" % p in c.call("info", "server")
+        eq(c.call("config", "set", "tls-port", 0), "OK"); eq(c.call("config", "set", "port", p), "OK"); assert speaks(p, False)
+        eq((c.call("ping"), old.call("ping")), ("PONG", "PONG"))
+        eq(c.call("config", "set", "port", s.tls, "tls-port", p), "OK"); assert speaks(p, True) and speaks(s.tls, False)  # they trade places
+
+
+@both
+def test_encrypted_only_from_now_on():
+    """A server that knew nothing of TLS when it started."""
+    with rig.Server(*DRIVER) as s:
+        c, p = s.client(), free_port()
+        fails(c.call("config", "set", "tls-port", p), "ERR CONFIG SET failed (possibly related to argument 'tls-port') - Unable to update TLS configuration")
+        eq((c.call("config", "get", "tls-port")[1], c.call("ping")), (b"0", "PONG"))
+        eq(c.call("config", "set", "tls-cert-file", at("server.crt"), "tls-key-file", at("server.key"), "tls-auth-clients", "no", "tls-port", p), "OK")
+        assert speaks(p, True) and speaks(s.port, False)
+
+
+@both
+def test_no_half_changes():
+    certificate("one", serial=11); certificate("two", serial=12)
+    with Server(cert="one") as s, socket.create_server(("127.0.0.1", 0)) as other:
+        c, number = s.client(), lambda: int(s.secure().s.getpeercert()["serialNumber"], 16)
+        new = ["tls-cert-file", at("two.crt"), "tls-key-file", at("two.key")]
+        e = c.call("config", "set", *new, "tls-port", other.getsockname()[1])
+        fails(e, "ERR CONFIG SET failed (possibly related to argument 'tls-port') - Unable to listen on this port")
+        eq((number(), c.call("config", "get", "tls-cert-file")[1]), (11, at("one.crt").encode()))
+        fails(c.call("config", "set", *new[:2], "port", free_port()), "ERR CONFIG SET failed"); assert speaks(s.port, False); eq(number(), 11)
+        eq(c.call("config", "set", *new, "port", 0), "OK"); eq(number(), 12)
+
+
 if __name__ == "__main__":
     main(globals())

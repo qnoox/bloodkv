@@ -177,16 +177,6 @@ fn listen_at(path: str, mode: u32) -> i32 needs { std.sys.Net, std.sys.Unix, std
     std.os.into_raw(move l)
 }
 
-/// The kernel may need a moment to take a port back from a server that was just killed.
-fn listen_soon(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let how = std.sys.ListenOptions { reuse_addr: true, backlog: 1024 }
-    for _ in 0..40 {
-        let l: Option<std.os.Fd> = (try std.sys.Net.listen(addr, how)).ok()
-        match move l { .Some(fd) => return fd, .None => std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 }) }
-    }
-    std.sys.Net.listen(addr, how)?
-}
-
 fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, Posix, Crypt, Relief } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
     let users: Vec<Vec<str>> = []
     let ignored: Vec<str> = []
@@ -198,35 +188,16 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
     let shards = engine.parse_uint(table[find(table, "shards") ?? 0].val) ?? 64
 
     // Listen first: a taken port should be the first thing to hear about.
-    let raw: Vec<i32> = []
-    let outside = false
+    let doors: Vec<Door> = []
     keep_private()
     let files = open_files(conf.maxclients)
-    if conf.sock.len() > 0 { raw.push(listen_at(conf.sock, conf.sock_mode)?) }
-    let first_tls: u64 = 0
-    for safe in [false, true] {
-    let port = if safe { conf.tls.port } else { conf.port }
-    if safe { first_tls = raw.len(); if port > 0 { let why = conf.tls.lacks(); if why.len() > 0 { fail engine.Bad { msg: "tls-port is set, but $why" } } } }
-    for name in if port == 0 { [] } else { words(conf.bind) } {
-        let quiet = name.starts_with("-")
-        let d: [u8] = name
-        let host = std.text.from_utf8_lossy(if quiet { d[1..d.len()] } else { d })
-        if host == "*" { host = "0.0.0.0" }
-        if host == "localhost" { host = "127.0.0.1" }
-        if !(host == "::1" || host.starts_with("127.")) { outside = true }
-        let text = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
-        let addr = std.sys.SocketAddr.parse_bytes(text) ?? fail engine.Bad { msg: "cannot understand the address '$host'" }
-        if outside && conf.protected && conf.requirepass.len() == 0 && users.len() == 0 && conf.aclfile.len() == 0 {
-            fail engine.Bad { msg: "refusing to listen on $host without a password: set --requirepass, or --protected-mode no if the network is safe" }
-        }
-        let l = try { listen_soon(addr)? } catch {
-            std.sys.IoError { kind, .. } => { if quiet { continue }; fail engine.Bad { msg: "cannot listen on $text: $kind" } }
-        }
-        let _ = try std.sys.Net.set_nonblocking(l, true)
-        raw.push(std.os.into_raw(move l))
+    if conf.tls.port > 0 { let why = conf.tls.lacks(); if why.len() > 0 { fail engine.Bad { msg: "tls-port is set, but $why" } } }
+    if conf.protected && conf.requirepass.len() == 0 && users.len() == 0 && conf.aclfile.len() == 0 {
+        if conf.outside() is .Some(host) { fail engine.Bad { msg: "refusing to listen on $host without a password: set --requirepass, or --protected-mode no if the network is safe" } }
     }
-    }
-    if raw.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
+    if conf.sock.len() > 0 { doors.push(Door { spot: Spot { at: conf.sock.clone() }, raw: listen_at(conf.sock, conf.sock_mode)? }) }
+    open_doors(conf, mut doors)?
+    if doors.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
 
     let sk = std.crypto.SipKey.random()?
     let seed = sk.hash13(b"seed")
@@ -272,10 +243,8 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         ringed: std.sync.Atomic.new(0)
         pid: std.sync.Atomic.new(std.sys.Process.pid().to_u64())
         durable: std.sync.Atomic.new(std.u64.MAX)
-        raw: raw.clone()
-        first_tls
+        doors: std.sync.Mutex.new(move doors)
         tls: std.sync.Mutex.new(Tls.new())
-        outside
         ids: std.sync.Atomic.new(1)
         clients: std.sync.Atomic.new(0)
         waiting: std.sync.Atomic.new(0)
@@ -309,7 +278,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
     if why.len() == 0 && conf.tls.wanted() { why = renewed(srv, conf.tls); if why.len() > 0 { why = "TLS cannot start: $why" } }
     if why.len() == 0 { why = bring_back(srv, conf) }
     if why.len() > 0 {
-        for r in raw { shut_raw(r) }
+        close_all(srv)
         srv.close()
         fail engine.Bad { msg: move why }
     }
@@ -336,7 +305,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         how = wait_for_end(srv, move sigs)
         std.sync.Atomic.store(srv.stop, 2, .Release)
         // Let go of the ports now, so that a successor can have them.
-        for r in raw { let _ = try std.os.Libc.shutdown(r, 2) }
+        turn_all_away(srv)
         nudge_all(srv)
         jobs.drain_with { move t => t.join_ok() }
         // Nobody changes anything any more: write the rest.
@@ -349,7 +318,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
     let left = if (how & Q_NOSAVE) != 0 { 0 } else { std.sync.Atomic.load(srv.disk.unsaved, .Acquire) }
     let why = fault(srv)
     if left == 0 { say("bloodkv is now ready to exit, bye bye...") }
-    for r in raw { shut_raw(r) }
+    close_all(srv)
     if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
     srv.close()
     if left > 0 { fail engine.Bad { msg: "stopped, and lost what could not be written: ${changes(left)}. $why" } }
@@ -370,7 +339,7 @@ fn accounts(srv: Server, conf: Conf, lines: Vec<Vec<str>>) -> str needs { std.sy
         if !has { v.push(default_user(conf.requirepass)) }
     }
     for u in v {
-        if u.name == "default" && u.on && u.nopass && srv.outside && conf.protected { return "refusing to serve other machines while the default user has no password: give it one, or set --protected-mode no if the network is safe" }
+        if u.name == "default" && u.on && u.nopass && conf.outside().is_some() && conf.protected { return "refusing to serve other machines while the default user has no password: give it one, or set --protected-mode no if the network is safe" }
     }
     set_users(srv, v)
     ""
@@ -495,8 +464,9 @@ fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 nee
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, tls, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, tls, doors, .. } = move srv
     let _ = std.sync.Mutex.into_inner(move tls)
+    let _ = std.sync.Mutex.into_inner(move doors)
     db.close()
     let _ = std.sync.Mutex.into_inner(move params)
     let _ = std.sync.Mutex.into_inner(move users)

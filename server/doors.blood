@@ -1,0 +1,220 @@
+/// The addresses BloodKV listens on. They can change while it runs.
+///
+/// Any thread may open and shut doors. Only the first one, which lets everybody in, closes their
+/// sockets: it alone knows when the kernel has let go of one, so a number is never used twice.
+namespace server
+
+pub struct Door {
+    spot: Spot
+    raw: i32          // -1 when nothing is here any more
+    shut: bool = false // nobody else comes in here, and the socket can be closed
+    on: bool = false   // the first thread waits for clients here
+}
+
+/// An address to listen on.
+pub struct Spot {
+    at: str            // address and port, or a path
+    host: str = ""
+    port: u64 = 0      // 0 for a socket in the file system
+    tls: bool = false
+    quiet: bool = false // it does not matter if this one is not to be had
+    only: bool = false  // `::` without IPv4, which has an address of its own
+}
+
+fn Spot.same(a: Spot, b: Spot) -> bool { a.at == b.at && a.only == b.only }
+
+/// The addresses in `bind`: what to listen on, and whether it matters if that fails.
+fn hosts(c: Conf) -> Vec<(str, bool)> {
+    let v: Vec<(str, bool)> = []
+    for name in words(c.bind) {
+        let quiet = name.starts_with("-")
+        let d: [u8] = name
+        let host = std.text.from_utf8_lossy(if quiet { d[1..d.len()] } else { d })
+        if host == "*" { host = "0.0.0.0" }
+        if host == "::*" { host = "::" }
+        if host == "localhost" { host = "127.0.0.1" }
+        v.push((move host, quiet))
+    }
+    v
+}
+
+/// The first address that other machines can reach, if there is one.
+pub fn Conf.outside(c: Conf) -> Option<str> {
+    if c.port == 0 && c.tls.port == 0 { return .None }
+    for h in hosts(c) { if !(h.0 == "::1" || h.0.starts_with("127.")) { return .Some(h.0.clone()) } }
+    .None
+}
+
+/// Where the settings want us to listen.
+fn spots(c: Conf) -> Vec<Spot> fails { engine.Bad } {
+    let v: Vec<Spot> = []
+    if c.port > 0 && c.port == c.tls.port { fail engine.Bad { msg: "port and tls-port cannot be the same" } }
+    let all = hosts(c)
+    let four = false
+    for h in all { if !h.0.contains(":") { four = true } }
+    for tls in [false, true] {
+        let port = if tls { c.tls.port } else { c.port }
+        if port == 0 { continue }
+        for h in all {
+            let six = h.0.contains(":")
+            let at = if six { "[${h.0}]:$port" } else { "${h.0}:$port" }
+            if (try std.sys.SocketAddr.parse_bytes(at)).is_err() { fail engine.Bad { msg: "cannot understand the address '${h.0}'" } }
+            let twice = false
+            for x in v { if x.at == at { twice = true } }
+            if !twice { v.push(Spot { at: move at, host: h.0.clone(), port, tls, quiet: h.1, only: four && h.0 == "::" }) }
+        }
+    }
+    v
+}
+
+fn listen_on(s: Spot) -> i32 needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse_bytes(s.at) ?? fail std.sys.IoError { kind: .Invalid, path: s.at.clone() }
+    let l = if s.only { listen_six(addr)? } else { std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, backlog: 1024 })? }
+    let _ = try std.sys.Net.set_nonblocking(l, true)
+    std.os.into_raw(move l)
+}
+
+/// Listens for IPv6 and leaves IPv4 to others.
+fn listen_six(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
+    let l = std.sys.Net.socket(.V6, .Stream)?
+    let raw = std.os.into_raw(move l)
+    let code: i32 = try {
+        let _ = std.os.Libc.setsockopt(raw, if std.os.linux() { 1 } else { 0xffff }, std.os.SO_REUSEADDR, std.os.SockOpt { value: 1 }, 4)?
+        let _ = std.os.Libc.setsockopt(raw, 41, if std.os.linux() { 26 } else { 27 }, std.os.SockOpt { value: 1 }, 4)?
+        0
+    } catch { std.os.Errno { code } => code }
+    let fd = std.os.from_raw(raw)
+    if code == 0 {
+        code = try { std.os.bind(fd, addr)?; let _ = std.os.Libc.listen(raw, 1024)?; 0 } catch { std.os.Errno { code } => code }
+    }
+    if code != 0 { std.sys.Net.close_quiet(move fd); fail std.sys.io_of(code, "") }
+    fd
+}
+
+fn taken(k: std.sys.IoKind) -> bool { if k is .Other { code } { code == if std.os.linux() { 98 } else { 48 } } else { false } }
+
+fn cannot(s: Spot, k: std.sys.IoKind) -> str {
+    if taken(k) { return "cannot listen on ${s.at}: the address is in use" }
+    if k is .Other { code } {
+        if code == if std.os.linux() { 99 } else { 49 } { return "cannot listen on ${s.at}: this machine has no such address" }
+        if code == if std.os.linux() { 97 } else { 47 } { return "cannot listen on ${s.at}: this machine has no IPv6" }
+    }
+    if k == .Denied { return "cannot listen on ${s.at}: not allowed" }
+    "cannot listen on ${s.at}: $k"
+}
+
+/// The kernel may need a moment to take a port back from a server that was just killed.
+fn listen_soon(s: Spot) -> i32 needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError } {
+    for _ in 0..40 {
+        try { return listen_on(s)? } catch { std.sys.IoError { kind, .. } => if !taken(kind) { fail std.sys.IoError { kind, path: "" } } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    listen_on(s)?
+}
+
+/// Opens what the settings ask for, at the start.
+fn open_doors(c: Conf, mut v: Vec<Door>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { engine.Bad } {
+    for s in spots(c)? {
+        try { v.push(Door { spot: s.clone(), raw: listen_soon(s)? }) } catch { std.sys.IoError { kind, .. } => if !s.quiet { fail engine.Bad { msg: cannot(s, kind) } } }
+    }
+}
+
+/// Moves to where the settings say now. Whoever is connected stays connected. When an address is
+/// not to be had everything stays as it was, and the answer says why.
+pub fn move_doors(srv: Server, c: Conf) -> str needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let want: Vec<Spot> = []
+    try { want = spots(c)? } catch { engine.Bad { msg } => return msg.clone() }
+    let why = ""
+    std.sync.Mutex.with(srv.doors) { mut v => why = rehang(mut v, want) }
+    send_to(srv, 0, Mail { kind: .Doors, to: 0, data: [] })
+    why
+}
+
+fn rehang(mut v: Vec<Door>, want: Vec<Spot>) -> str needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let old: Vec<u64> = [] // the ones to close
+    let fresh: Vec<Spot> = []
+    for s in want { fresh.push(s.clone()) }
+    for i in 0..v.len() {
+        if v[i].raw < 0 || v[i].shut || v[i].spot.port == 0 { continue }
+        let stays = false
+        for s in want { if s.same(v[i].spot) { stays = true } }
+        if !stays { old.push(i); continue }
+        let rest: Vec<Spot> = []
+        for s in fresh { if !s.same(v[i].spot) { rest.push(s.clone()) } }
+        fresh = move rest
+    }
+    let made: Vec<Door> = []
+    let early: Vec<u64> = [] // had to go first, because the new address includes theirs
+    let why = ""
+    for s in fresh {
+        let bad: Option<std.sys.IoKind> = .None
+        try { made.push(Door { spot: s.clone(), raw: listen_on(s)? }) } catch { std.sys.IoError { kind, .. } => bad = .Some(kind) }
+        if bad is .Some(k) {
+            let more = false
+            if taken(k) { for i in old { if v[i].spot.port == s.port && !early.contains(i) { turn_away(v[i].raw); early.push(i); more = true } } }
+            if more { try { made.push(Door { spot: s.clone(), raw: listen_on(s)? }); bad = .None } catch { std.sys.IoError { kind, .. } => bad = .Some(kind) } }
+        }
+        if bad is .Some(k) { if !s.quiet { why = cannot(s, k); break } }
+    }
+    if why.len() > 0 {
+        for d in made { shut_raw(d.raw) }
+        made = []
+        for i in early {
+            let s = v[i].spot.clone()
+            try { made.push(Door { spot: s.clone(), raw: listen_soon(s)? }) } catch { std.sys.IoError { kind, .. } => why = "$why. And now nobody listens on ${s.at} any more: ${cannot(s, kind)}" }
+        }
+        old = early.clone()
+    } else {
+        // A port that only changes between plain and TLS stays open.
+        for i in 0..v.len() { for s in want { if v[i].raw >= 0 && !v[i].shut && s.same(v[i].spot) { v[i].spot = s.clone() } } }
+    }
+    for i in old {
+        v[i].shut = true
+        if !early.contains(i) { turn_away(v[i].raw) }
+    }
+    for d in made {
+        let to = v.len()
+        for i in 0..v.len() { if v[i].raw < 0 { to = i } }
+        if to == v.len() { v.push(d.clone()) } else { v[to] = d.clone() }
+    }
+    why
+}
+
+/// What the first thread has to do at a door.
+@derive(Copy) enum Chore { Nothing, Wait, Close }
+
+/// Whether those who come in at `at` speak TLS. `again` when somebody has to go and wait there again.
+fn came_in(srv: Server, at: u64, again: bool) -> bool {
+    let tls = false
+    std.sync.Mutex.with(srv.doors) { mut v => if at < v.len() { tls = v[at].spot.tls; if again { v[at].on = false } } }
+    tls
+}
+
+/// Has the first thread wait at a new door and close an old one: not before the kernel has let go
+/// of it, when it `holds` on to those we wait at.
+fn chore(srv: Server, at: u64, holds: bool) -> (Chore, i32) {
+    let r: (Chore, i32) = (.Nothing, -1)
+    std.sync.Mutex.with(srv.doors) { mut v =>
+        if v[at].raw >= 0 {
+            if v[at].shut { if !(holds && v[at].on) { r = (.Close, v[at].raw) } }
+            else if !v[at].on { v[at].on = true; r = (.Wait, v[at].raw) }
+        }
+    }
+    r
+}
+
+fn doors_of(srv: Server) -> u64 { let n: u64 = 0; std.sync.Mutex.with(srv.doors) { mut v => n = v.len() }; n }
+
+/// The socket at `at`, -1 when nobody can come in there.
+fn open_at(srv: Server, at: u64) -> i32 { let r: i32 = -1; std.sync.Mutex.with(srv.doors) { mut v => if at < v.len() && !v[at].shut { r = v[at].raw } }; r }
+
+/// Nothing is at `at` any more, so that another one can have the place.
+fn forget(srv: Server, at: u64) { std.sync.Mutex.with(srv.doors) { mut v => v[at].raw = -1; v[at].shut = false; v[at].on = false } }
+
+/// Lets nobody else in, and has whoever waits there wake up.
+fn turn_away(raw: i32) needs { std.os.Libc } { let _ = try std.os.Libc.shutdown(raw, 2) }
+
+/// Lets go of all of them, so that a successor can have the ports.
+fn turn_all_away(srv: Server) needs { std.os.Libc } { std.sync.Mutex.with(srv.doors) { mut v => for d in v { if d.raw >= 0 && !d.shut { turn_away(d.raw) } } } }
+
+fn close_all(srv: Server) needs { std.sys.Net } { std.sync.Mutex.with(srv.doors) { mut v => for i in 0..v.len() { if v[i].raw >= 0 { shut_raw(v[i].raw); v[i].raw = -1 } } } }
