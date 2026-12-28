@@ -49,7 +49,7 @@ A replica never shows half a transaction, nor half an `MSET`.
 
 A replica is sent the log, the same one that is on the disk. When the connection breaks, or the replica is restarted, it says how far it has got, and is sent what followed. That works for as long as the log goes back: a day or 1 GB, unless [`history-hours` and `history-bytes`](configuration.md) say otherwise. There is no buffer in memory to be sized, and a slow replica costs the primary 8 MB of memory at most.
 
-If it was away for longer, or has changes that the primary does not have, it gets a copy of everything. It answers with its old data until the copy is complete, and then has the new data from one moment to the next.
+If it was away for longer, or has changes that the primary does not have, it gets a copy of everything. It answers with its old data until the copy has arrived. While it loads that, it answers `LOADING`, as Redis does: a few milliseconds for a small amount of data, longer for a large one. Nobody ever sees half a copy.
 
 Replicas keep their own log, so [time travel](time-travel.md) works there, too: `HISTORY` and `ASOF` need not burden the primary. A copy brings no past with it; from then on they remember.
 
@@ -76,5 +76,6 @@ The names with `slave` and, for the password, `primary` work as well.
 - Replicas never take changes: `replica-read-only no` is refused.
 - What is published with `PUBLISH` stays on the server where it was published.
 - Users and settings are not copied. Functions are.
+- A replica clears away keys whose time is up by itself, as soon as it has every change from before that time. It does not wait for the primary to do so.
 - There is no Sentinel support and no `FAILOVER` command yet.
 - The connection is not encrypted. Between machines, use a private network or a tunnel.

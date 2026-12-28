@@ -477,6 +477,36 @@ def test_answers_go_on_after_a_copy():
         eq([c.call("SET", "own", 1), c.call("WAITAOF", 1, 0, 3000)], ["OK", [1, 0]])
 
 
+def test_nothing_gets_between_the_messages():
+    """What a replica says is never answered: anything that is no message would end the connection."""
+    x, y, cx, cy = pair("--busy-reply-threshold", "20", "--min-replicas-to-write", "1")
+    with x, y:
+        other, ops = x.conn(), x.conn()
+        slow = "redis.call('SET', KEYS[1], 1) for i = 1, 1500000 do redis.call('GET', KEYS[1]) end return redis.call('INCR', KEYS[1])"
+        until(lambda: not isinstance(cx.call("SET", "a", 1), Err))
+        cx.send("EVAL", slow, 1, "k")
+        until(lambda: isinstance(other.call("GET", "a"), Err)); fails(other.call("GET", "a"), "BUSY")
+        eq(cx.read(), 2); eq(cx.call("WAIT", 1, 3000), 1); eq(cy.call("GET", "k"), b"2")
+        eq(y.output().count("connected to"), 1)
+        # nor when its user may do less than before, or it asks for something
+        ops.call("ACL", "SETUSER", "default", "-follow"); time.sleep(0.7)
+        eq([cx.call("SET", "a", 2), cx.call("WAIT", 1, 3000)], ["OK", 1])
+        eq(y.output().count("connected to"), 1)
+        ops.call("ACL", "SETUSER", "default", "+follow")
+        with socket.create_connection(("127.0.0.1", x.port), 3) as s:
+            f = Conn.__new__(Conn); f.s, f.buf = s, b""
+            f.send("FOLLOW", 1, 7777, 0, 0, 0); assert f.read().startswith("BLOODKV 1 ")
+            for bad in (["PING"], ["NOSUCH"], ["GET", "a"], ["FOLLOW", "ACK"], ["FOLLOW", 1, 7777, 0, 0, 0], ["MULTI"], ["SUBSCRIBE", "x"]): f.send(*bad)
+            got, end = b"", time.time() + 1.5
+            while time.time() < end:
+                s.settimeout(0.2)
+                try: got += f.buf + s.recv(65536); f.buf = b""
+                except TimeoutError: pass
+            kinds, at = [], 0
+            while at + 5 <= len(got): kinds.append(got[at:at + 1]); at += 5 + int.from_bytes(got[at + 1:at + 5], "little")
+            eq((at, set(kinds) <= {b"c", b"s", b"e", b"l", b"t"}, b"e" in kinds), (len(got), True, True))
+
+
 def test_no_changes_without_replicas():
     x, y, cx, cy = pair()
     with x, y:

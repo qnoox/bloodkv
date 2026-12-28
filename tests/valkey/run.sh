@@ -31,6 +31,12 @@ one() { # number, unit
   # No MIGRATE, and no step by step debugger for scripts: leave out just those lines and blocks.
   sed -i '/ACL DRYRUN command-test MIGRATE/d' "$d"/tests/unit/acl-v2.tcl
   sed -i '/script_compatibility_api == "redis"} {/{n;s/scripting external:skip/scripting debugger external:skip/}; s/scripting needs:debug external:skip/scripting debugger external:skip/' "$d"/tests/unit/scripting.tcl
+  # WAITAOF does not wait for the files here, it has them written: let it wait for a replica that never comes as well.
+  sed -i '/WAITAOF local wait and then stop aof/,/^        }/s/waitaof 1 0 0/waitaof 1 1 0/' "$d"/tests/unit/wait.tcl
+  # A replica clears away keys by itself once their time is up and everything from before has come: turn that off there, too.
+  sed -i "/PFCOUNT doesn't use expired key/,/^        }/s/^ *r debug set-active-expire \\([01]\\)\$/&; r -1 debug set-active-expire \\1/" "$d"/tests/integration/replication-3.tcl
+  # A copy is loaded within milliseconds here, which this one does not expect: wait until that is done.
+  sed -i '/assert_error {EXECABORT Transaction discarded because of: READONLY \*} {$rr exec}/i wait_for_condition 50 100 {[string match {*master_link_status:up*} [r info replication]]} else {fail "no link"}' "$d"/tests/unit/scripting.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
   # What this unit expects of the memory in use holds only where clients that left are gone before the next command.
   [ "$2" != unit/maxmemory ] || grep -q '^threads 1' "$d/tests/assets/default.conf" || echo "threads 1" >> "$d/tests/assets/default.conf"
