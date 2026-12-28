@@ -14,7 +14,7 @@ tests/run.sh build/bloodkv             # everything; whatever needs a tool you d
 ## What a change needs
 
 - **A test that fails without it.** For a command that Redis has too, the best test is usually a line in `tests/fuzz.py`: it compares with the real thing.
-- **All tests pass.** That includes Valkey's suite for whatever you touched: `tests/valkey/run.sh build/bloodkv unit/type/zset`.
+- **All tests pass.** That includes Valkey's suite for whatever you touched: `tests/valkey/run.sh build/bloodkv unit/type/zset`. With `TLS=1` in front, every connection is encrypted.
 - **Numbers for claims about speed**, from `tools/compare.py` or `bloodkv bench`, before and after.
 - **No new dependencies.**
 

@@ -6,7 +6,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let first = if a.len() > 0 { a[0].clone() } else { "" }
     if first == "--version" || first == "-v" || first == "version" { say("bloodkv $VERSION"); return 0 }
     if first == "--help" || first == "-h" || first == "help" { say(HELP); return 0 }
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix } {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, Libssl, Crypt.Real, Relief.None } {
         let rest: Vec<str> = []
         let tool = match first { "serve" | "cli" | "bench" | "check" | "rewind" | "export" => first.clone(), _ => "" }
         let skip: u64 = if tool.len() > 0 { 1 } else { 0 }
@@ -26,7 +26,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
             std.sys.IoError { kind, path } => { complain("bloodkv: $path: $kind"); 1 }
             std.os.Errno { code } => { complain("bloodkv: system error $code"); 1 }
         }
-    }
+    } }
 }
 
 const HELP: str = "bloodkv — a key-value store that speaks everything
@@ -187,7 +187,7 @@ fn listen_soon(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.s
     std.sys.Net.listen(addr, how)?
 }
 
-fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, Posix } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
+fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc, Posix, Crypt, Relief } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
     let users: Vec<Vec<str>> = []
     let ignored: Vec<str> = []
     let names: Vec<(str, str)> = []
@@ -203,14 +203,18 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
     keep_private()
     let files = open_files(conf.maxclients)
     if conf.sock.len() > 0 { raw.push(listen_at(conf.sock, conf.sock_mode)?) }
-    for name in if conf.port == 0 { [] } else { words(conf.bind) } {
+    let first_tls: u64 = 0
+    for safe in [false, true] {
+    let port = if safe { conf.tls.port } else { conf.port }
+    if safe { first_tls = raw.len(); if port > 0 { let why = conf.tls.lacks(); if why.len() > 0 { fail engine.Bad { msg: "tls-port is set, but $why" } } } }
+    for name in if port == 0 { [] } else { words(conf.bind) } {
         let quiet = name.starts_with("-")
         let d: [u8] = name
         let host = std.text.from_utf8_lossy(if quiet { d[1..d.len()] } else { d })
         if host == "*" { host = "0.0.0.0" }
         if host == "localhost" { host = "127.0.0.1" }
         if !(host == "::1" || host.starts_with("127.")) { outside = true }
-        let text = if host.contains(":") { "[$host]:${conf.port}" } else { "$host:${conf.port}" }
+        let text = if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
         let addr = std.sys.SocketAddr.parse_bytes(text) ?? fail engine.Bad { msg: "cannot understand the address '$host'" }
         if outside && conf.protected && conf.requirepass.len() == 0 && users.len() == 0 && conf.aclfile.len() == 0 {
             fail engine.Bad { msg: "refusing to listen on $host without a password: set --requirepass, or --protected-mode no if the network is safe" }
@@ -220,6 +224,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         }
         let _ = try std.sys.Net.set_nonblocking(l, true)
         raw.push(std.os.into_raw(move l))
+    }
     }
     if raw.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
 
@@ -268,6 +273,8 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         pid: std.sync.Atomic.new(std.sys.Process.pid().to_u64())
         durable: std.sync.Atomic.new(std.u64.MAX)
         raw: raw.clone()
+        first_tls
+        tls: std.sync.Mutex.new(Tls.new())
         outside
         ids: std.sync.Atomic.new(1)
         clients: std.sync.Atomic.new(0)
@@ -299,13 +306,14 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         std.sync.Atomic.store(srv.pair.since, clock.us() / 1000, .Relaxed)
         srv.db.follow()
     }
+    if why.len() == 0 && conf.tls.wanted() { why = renewed(srv, conf.tls); if why.len() > 0 { why = "TLS cannot start: $why" } }
     if why.len() == 0 { why = bring_back(srv, conf) }
     if why.len() > 0 {
         for r in raw { shut_raw(r) }
         srv.close()
         fail engine.Bad { msg: move why }
     }
-    say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}, $n threads, ${srv.db.shards()} shards. Server initialized")
+    say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}${if conf.tls.port > 0 { ", TLS port ${conf.tls.port}" } else { "" }}, $n threads, ${srv.db.shards()} shards. Server initialized")
     if files < conf.maxclients + 256 { say("only $files files may be open at once, so not all ${conf.maxclients} clients that maxclients allows will fit: raise the limit with ulimit -n") }
     say("Ready to accept connections")
     // Before any thread starts, so that all of them leave these signals to us.
@@ -423,7 +431,7 @@ fn bring_over(srv: Server, mut cx: Cx, path: str) -> str needs { std.sys.Fs, std
     ""
 }
 
-fn reactor(srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
+fn reactor(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Stdio, std.os.Libc, Relief } {
     if srv.io_uring { if run_ring(srv, id) { return } }
     if !run_poll(srv, id) { complain("cannot wait for connections"); let _ = std.sync.Atomic.fetch_or(srv.quit, Q_ASK | Q_FORCE, .AcqRel) }
 }
@@ -487,7 +495,8 @@ fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 nee
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, tls, .. } = move srv
+    let _ = std.sync.Mutex.into_inner(move tls)
     db.close()
     let _ = std.sync.Mutex.into_inner(move params)
     let _ = std.sync.Mutex.into_inner(move users)

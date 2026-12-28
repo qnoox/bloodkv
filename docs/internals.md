@@ -34,6 +34,8 @@ The thread that reads a request runs it and writes the reply. There is no hand-o
 
 What wants to wait (`BLPOP`, `LOCK ... WAIT`, `FETCH`) leaves its name with the shard. Whoever brings the thing it waits for serves it, first come, first served.
 
+An encrypted connection takes the same way, with OpenSSL in between (`server/tls.blood`). It never sees a socket: what has arrived is handed to it in memory, and what it wants sent is taken from there, so `io_uring` and `epoll` do their work as always. Replies are encrypted in portions, each once the last one has gone, so a large one is not in memory twice. OpenSSL is loaded with `dlopen` when a setting asks for TLS. Everything else in the server knows only the service `Crypt`, and the functions behind it can be called from nowhere else.
+
 ## On the disk
 
 Each shard writes what changed into a buffer of its own, while the command still holds its lock. A writer thread collects these buffers: it locks all shards at once for a few microseconds, swaps the buffers for empty ones, and writes them as **one frame** with a checksum. A frame is there or it is not. So a transaction over many shards survives a crash whole or not at all, although no two shards share a log.

@@ -193,15 +193,15 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 49 units, 2,830 tests |
+| **Valkey's own test suite** | 49 units, about 2,820 tests, and once more with every connection encrypted |
 | **Side by side with Valkey** | Random commands to both; every reply has to be the same |
 | **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
 | **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
 
-By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. More in [SECURITY.md](SECURITY.md).
+By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) are one setting away and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
-**What is missing:** automatic failover, clustering and TLS. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+**What is missing:** automatic failover and clustering. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
 ## Documentation
 
@@ -212,6 +212,7 @@ By default it listens on your machine only, and it refuses to start on a network
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Replicas](docs/replication.md)
+- [Encrypted connections](docs/tls.md)
 - [Settings](docs/configuration.md)
 - [Compatibility](docs/compatibility.md)
 - [Speed](docs/speed.md)
@@ -220,6 +221,6 @@ By default it listens on your machine only, and it refuses to start on a network
 
 ## Taking part
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. Good places to start: TLS, a binding for your language on top of the C library, or a client that `tests/clients` does not have yet.
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. Good places to start: a binding for your language on top of the C library, or a client that `tests/clients` does not have yet.
 
 MIT licence. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis or Valkey.

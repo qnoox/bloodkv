@@ -3,6 +3,7 @@
 #
 #   tests/valkey/run.sh path/to/bloodkv [unit ...]     e.g. unit/type/zset; without units: all of units.txt
 #
+# With TLS=1 every connection is encrypted; that needs the tcl-tls package and openssl.
 # VALKEY_SRC may point to an existing, built Valkey source tree. JOBS sets how many units run at once,
 # LIMIT the seconds a unit may take. What is skipped, and why, is in skip.txt.
 set -u
@@ -21,11 +22,18 @@ fi
 units=("$@"); [ ${#units[@]} -gt 0 ] || mapfile -t units < <(grep -v '^#\|^$' "$here/units.txt")
 grep -v '^#\|^$' "$here/skip.txt" > "$work/skip.txt"
 base=${BASEPORT:-21111}
+tags="-debugger -cluster -large-memory -tls"
+if [ -n "${TLS:-}" ]; then
+  echo 'package require tls' | tclsh || { echo "TLS=1 needs the package tcl-tls"; exit 2; }
+  [ -f "$work/certs/tests/tls/valkey.crt" ] || { mkdir -p "$work/certs"; (cd "$work/certs" && bash "$src/utils/gen-test-certs.sh" > "$work/out/certs.txt" 2>&1) || { cat "$work/out/certs.txt"; exit 2; }; }
+  tags="-debugger -cluster -large-memory"
+fi
 
 one() { # number, unit
   local d="$work/run$1" out; out="$work/out/$(echo "$2" | tr / _).txt"
   mkdir -p "$d/src"
   [ -d "$d/tests" ] || { cp -r "$src/tests" "$d/"; cp "$src/runtest" "$d/"; }
+  [ -z "${TLS:-}" ] || { mkdir -p "$d/tests/tls"; cp "$work"/certs/tests/tls/* "$d/tests/tls/"; }
   # The second way Valkey has to send a copy, and a line in its log. Ours is on the other output.
   sed -i '/dual-channel-replication-enabled/d; /Unable to AUTH to PRIMARY/d' "$d"/tests/unit/auth.tcl
   # No MIGRATE, and no step by step debugger for scripts: leave out just those lines and blocks.
@@ -35,6 +43,8 @@ one() { # number, unit
   sed -i '/WAITAOF local wait and then stop aof/,/^        }/s/waitaof 1 0 0/waitaof 1 1 0/' "$d"/tests/unit/wait.tcl
   # A replica clears away keys by itself once their time is up and everything from before has come: turn that off there, too.
   sed -i "/PFCOUNT doesn't use expired key/,/^        }/s/^ *r debug set-active-expire \\([01]\\)\$/&; r -1 debug set-active-expire \\1/" "$d"/tests/integration/replication-3.tcl
+  # A snapshot of one key is done before a client has come back, and a setting that slows it down does nothing here: have more.
+  sed -i '/CLIENT KILL close the client connection during bgsave/,/r bgsave/s/r config set rdb-key-save-delay 10000000/r eval {for i = 1, 500000 do redis.call("set", i, string.rep("x", 100)) end} 0/' "$d"/tests/unit/introspection.tcl
   # A copy is loaded within milliseconds here, which this one does not expect: wait until that is done.
   sed -i '/assert_error {EXECABORT Transaction discarded because of: READONLY \*} {$rr exec}/i wait_for_condition 50 100 {[string match {*master_link_status:up*} [r info replication]]} else {fail "no link"}' "$d"/tests/unit/scripting.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
@@ -42,12 +52,12 @@ one() { # number, unit
   [ "$2" != unit/maxmemory ] || grep -q '^threads 1' "$d/tests/assets/default.conf" || echo "threads 1" >> "$d/tests/assets/default.conf"
   local from=$SECONDS
   (cd "$d" && timeout "${LIMIT:-600}" ./runtest --single "$2" --clients 1 --baseport $((base + $1 * 200)) --portcount 150 \
-    --tags "-debugger -cluster -large-memory -tls" --ignore-encoding --skipfile "$work/skip.txt" ${ARGS:-} > "$out" 2>&1)
+    --tags "$tags" ${TLS:+--tls} --ignore-encoding --skipfile "$work/skip.txt" ${ARGS:-} > "$out" 2>&1)
   local code=$?
   printf '%-28s %4s passed %3s failed  %3ss  %s\n' "$2" "$(grep -ac '^\[ok\]' "$out")" "$(grep -ac '^\[err\]' "$out")" $((SECONDS - from)) \
     "$([ $code = 0 ] && echo ok || grep -a 'exception\|TIMEOUT\|Can.t start' "$out" | head -1 | cut -c1-160)"
   [ $code = 0 ] || grep -a -A4 '^\[err\]\|^\[exception\]\|^\[TIMEOUT\]' "$out" | cut -c1-400 | head -60 | sed 's/^/    /'
   return $code
 }
-export -f one; export bin work src base
+export -f one; export bin work src base tags; export TLS=${TLS:-}
 i=0; for u in "${units[@]}"; do echo "$i $u"; i=$((i + 1)); done | xargs -P "${JOBS:-4}" -L 1 bash -c 'one "$0" "$1"' || { echo "some units failed"; exit 1; }

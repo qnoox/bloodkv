@@ -3,6 +3,8 @@ import assert from "node:assert";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
 export const port = Number(process.env.PORT);
+export const tls = Number(process.env.TLS_PORT || 0); // the encrypted port, if there is one
+export const authority = () => readFileSync(process.env.CA);
 let n = 0;
 export const eq = (got, want) => { n++; assert.deepEqual(got, want); };
 export const ok = (x, why) => { n++; assert.ok(x, why); };

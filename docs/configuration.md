@@ -14,6 +14,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 |---|---|---|
 | `port`, `bind` | `6379`, `127.0.0.1` | `port 0` listens on no network port |
 | `unixsocket`, `unixsocketperm` | none, `700` | A socket in the file system, for programs on the same machine |
+| `tls-port`, `tls-cert-file`, `tls-key-file` and others | none | See [encrypted connections](tls.md) |
 | `requirepass` | none | The password of the user `default`. Other machines are only let in with one |
 | `aclfile` | none | Users, as `ACL SAVE` writes them |
 | `maxclients` | `10000` | |

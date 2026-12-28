@@ -3,6 +3,7 @@
 ## Next
 
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
+- **Encrypted connections.** `tls-port` and the other settings of Redis and Valkey: certificates for clients, HTTPS for the dashboard and the HTTP interface, encrypted links to replicas, and `rediss://` for `bloodkv cli` and `bloodkv bench`. Renewed certificates are taken without a restart. It uses the system's OpenSSL, which is only loaded when TLS is on. [More](docs/tls.md)
 - Stopping a server waits until its replicas have everything, `shutdown-timeout` seconds at most. `SHUTDOWN NOW` does not wait, and `SHUTDOWN ABORT` calls it off.
 - With `appendfsync always`, nobody sees a change before it is on the disk. Before, only the client that made it waited, and others could read a value that a power cut then took back. Messages about the change and `REVERT` wait as well.
 - With `appendfsync always`, a client that waits in `BLPOP`, `XREAD BLOCK`, `LOCK ... WAIT` and the like gets its answer once the change is on the disk. Before, it could get it a moment earlier, and a crash in that moment took the change back.

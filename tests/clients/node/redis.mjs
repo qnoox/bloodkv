@@ -1,5 +1,5 @@
 import { createClient } from "redis";
-import { eq, ok, fails, done, port } from "./check.mjs";
+import { eq, ok, fails, done, port, tls, authority } from "./check.mjs";
 for (const RESP of [2, 3]) {
   const r = await createClient({ url: `redis://localhost:${port}`, RESP }).connect(), other = await r.duplicate().connect();
   await r.flushAll();
@@ -26,4 +26,10 @@ for (const RESP of [2, 3]) {
 const c = await createClient({ url: `redis://localhost:${port}`, RESP: 3, clientSideCache: { ttl: 0, maxEntries: 0 } }).connect(), w = await c.duplicate({ clientSideCache: undefined }).connect();
 await w.set("cached", "1"); eq(await c.get("cached"), "1"); eq(await c.get("cached"), "1"); await w.set("cached", "2");
 await new Promise((yes) => setTimeout(yes, 50)); eq(await c.get("cached"), "2");
+if (tls) {
+  const s = await createClient({ url: `rediss://localhost:${tls}`, socket: { ca: authority() }, RESP: 3 }).connect(), big = "é".repeat(150000);
+  eq(await s.set("big", big), "OK"); eq(await s.get("big"), big);
+  eq((await Promise.all(Array.from({ length: 1000 }, () => s.incr("m")))).at(-1), 1000);
+  await fails(createClient({ url: `rediss://localhost:${tls}`, socket: { reconnectStrategy: false } }).on("error", () => {}).connect(), "certificate");
+}
 done("redis");

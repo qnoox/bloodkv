@@ -4,12 +4,23 @@
 #   tests/clients/run.sh path/to/bloodkv [node|bun|python|go|ruby|php|java|rust|c|shell ...]
 #
 # Languages that are not installed are left out. Everything downloaded goes to build/clients.
+# With openssl there is also an encrypted port, TLS_PORT, with a certificate signed by CA.
 set -u
 export PIP_DISABLE_PIP_VERSION_CHECK=1
 here=$(cd "$(dirname "$0")" && pwd)
 bin=$(realpath "$1"); shift
 work=${WORK:-$here/../../build/clients}; mkdir -p "$work"; work=$(realpath "$work")
 langs=("$@"); [ ${#langs[@]} -gt 0 ] || langs=(node bun python go ruby php java rust c shell)
+
+ca=$work/tls; mkdir -p "$ca"
+if command -v openssl > /dev/null; then
+  ec=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30)
+  (cd "$ca" && openssl req -x509 "${ec[@]}" -keyout ca.key -out ca.crt -subj /CN=ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
+    && printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' > server.ext \
+    && openssl req -new "${ec[@]:0:5}" -keyout server.key -subj /CN=server -out server.csr \
+    && openssl x509 -req -CA ca.crt -CAkey ca.key -set_serial 0x$(openssl rand -hex 8) -days 30 -extfile server.ext -in server.csr -out server.crt) > "$ca/log.txt" 2>&1 \
+    && export CA=$ca/ca.crt || { cat "$ca/log.txt"; exit 2; }
+fi
 
 need() { command -v "$1" > /dev/null || { echo "$1 is not installed"; return 3; }; }
 each() { for f in "$@"; do timeout 120 $run "$f" || return 1; done; }
@@ -27,12 +38,15 @@ in_c() {
 }
 in_shell() { need curl && timeout 60 bash check.sh; }
 
+free() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 one() {
   local d="$work/$1" src="$here/$1" data; [ "$1" = bun ] && src="$here/node"
   mkdir -p "$d"; cp -r "$src/." "$d/"; [ "$1" = bun ] && cp -r "$here/bun/." "$d/"
   data=$(mktemp -d "$work/data-XXXXXX")
-  export PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-  "$bin" --port "$PORT" --dir "$data" > "$d/server.txt" 2>&1 & local server=$!
+  export PORT=$(free)
+  export TLS_PORT=; local tls=()
+  [ -z "${CA:-}" ] || { TLS_PORT=$(free); tls=(--tls-port "$TLS_PORT" --tls-cert-file "${CA%ca.crt}server.crt" --tls-key-file "${CA%ca.crt}server.key" --tls-auth-clients no); }
+  "$bin" --port "$PORT" "${tls[@]}" --dir "$data" > "$d/server.txt" 2>&1 & local server=$!
   for _ in $(seq 100); do "$bin" cli -p "$PORT" ping > /dev/null 2>&1 && break; sleep 0.05; done
   local from=$SECONDS out code
   out=$(cd "$d" && "in_$1" 2>&1); code=$?
@@ -42,5 +56,5 @@ one() {
   printf '%-7s %-7s %3ss  %s\n' "$how" "$1" $((SECONDS - from)) "$(if [ $how = FAILED ]; then echo "$out" | tail -40; else echo "$out" | grep 'checks$\|installed$\|built-in' | paste -sd'|' | sed 's/|/, /g'; fi)"
   [ $how != FAILED ]
 }
-export -f one need each; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
+export -f one need each free; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
 printf '%s\n' "${langs[@]}" | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' || { echo "some clients failed"; exit 1; }

@@ -1,6 +1,8 @@
 # docker build -t bloodkv .                   builds from source
 # docker build --target ready -t bloodkv .    takes build/bloodkv as it is
 FROM debian:trixie-slim AS base
+# libssl3 is only used with --tls-port.
+RUN apt-get update -q && apt-get install -qy --no-install-recommends libssl3 && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 6379 --home-dir /data bloodkv && install -d -o bloodkv -m 700 /data
 VOLUME /data
 WORKDIR /data
