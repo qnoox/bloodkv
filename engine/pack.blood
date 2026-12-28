@@ -103,6 +103,19 @@ fn slot(d: [u8], key: u64, n: u64, j: u64) -> Slot {
     Slot { j, at }
 }
 
+/// How many of `n` items come before the place where `below` stops being true. It has to hold for the
+/// first ones and for none after.
+fn seek_item(d: [u8], key: u64, n: u64, below: ([u8]) -> bool from { below }) -> u64 {
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = slot(d, key, n, mid).at
+        if below(item(d, mut at)) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
 /// Finds an item by its name.
 @inline
 fn find_item(kind: Kind, d: [u8], key: u64, n: u64, x: [u8]) -> Option<Slot> {
@@ -147,14 +160,19 @@ fn trim(mut v: Vec<u8>) {
     v = move w
 }
 
+/// Adds bytes at the end that say nothing yet.
+@inline
+fn lengthen(mut v: Vec<u8>, more: u64) {
+    let left = more
+    while left > 64 { v.push_bytes(ZEROS); left -= 64 }
+    v.push_bytes(ZEROS[0..left])
+}
+
 /// Turns the `was` bytes at `at` into `now` bytes and moves what follows. The new ones say nothing yet.
 fn stretch(mut v: Vec<u8>, at: u64, was: u64, now: u64) {
     if was == now { return }
     let n = v.len() - at - was
-    if now > was {
-        let left = now - was
-        while left > 0 { let k = std.num.min(left, 64); v.push_bytes(ZEROS[0..k]); left -= k }
-    }
+    if now > was { lengthen(mut v, now - was) }
     v.copy_within(at + now, at + was, n)
     v.truncate(at + now + n)
 }
@@ -171,18 +189,38 @@ fn write_item(mut v: Vec<u8>, at: u64, x: Parts) {
     while n >= 128 { v[p] = (n & 127).to_u8() | 128; p += 1; n = n >> 7 }
     v[p] = n.to_u8()
     p += 1
-    v.copy_from_slice(p, x.lead, 0, x.lead.len())
-    p += x.lead.len()
+    if x.lead.len() > 0 { v.copy_from_slice(p, x.lead, 0, x.lead.len()); p += x.lead.len() }
     v.copy_from_slice(p, x.name, 0, x.name.len())
-    v.copy_from_slice(p + x.name.len(), x.tail, 0, x.tail.len())
+    if x.tail.len() > 0 { v.copy_from_slice(p + x.name.len(), x.tail, 0, x.tail.len()) }
 }
 
-/// Moves the places from the `j`-th on by the difference of two sizes.
+/// Appends an item where no index follows.
+@inline
+fn push_item(mut v: Vec<u8>, x: Parts) {
+    let n = x.len()
+    while n >= 128 { v.push((n & 127).to_u8() | 128); n = n >> 7 }
+    v.push(n.to_u8())
+    if x.lead.len() > 0 { v.push_bytes(x.lead) }
+    v.push_bytes(x.name)
+    if x.tail.len() > 0 { v.push_bytes(x.tail) }
+}
+
+/// Moves the places from the `j`-th on by the difference of two sizes. Four at a time: none of them
+/// can leave its two bytes, so they do not get in each other's way.
+@overflow(wrap)
 fn shift(mut v: Vec<u8>, places: u64, n: u64, j: u64, was: u64, now: u64) {
-    for i in j..n {
+    let i = j
+    if now >= was {
+        let four = (now - was) * 0x0001_0001_0001_0001
+        while i + 4 <= n { let p = places + i * 2; v.put_u64_le(p, std.bytes.load_u64_le(v, p) + four); i += 4 }
+    } else {
+        let four = (was - now) * 0x0001_0001_0001_0001
+        while i + 4 <= n { let p = places + i * 2; v.put_u64_le(p, std.bytes.load_u64_le(v, p) - four); i += 4 }
+    }
+    while i < n {
         let p = places + i * 2
-        let x = std.bytes.load_u16_le(v, p).to_u64() + now - was
-        v.put_u16_le(p, x.to_u16())
+        v.put_u16_le(p, (std.bytes.load_u16_le(v, p).to_u64() + now - was).to_u16())
+        i += 1
     }
 }
 
@@ -204,17 +242,30 @@ fn add_index(kind: Kind, mut v: Vec<u8>, key: u64, n: u64) {
 fn put_item(kind: Kind, mut v: Vec<u8>, key: u64, n: u64, j: u64, x: Parts) {
     let size = item_size(x.len())
     make_room(mut v, size + index_size(n + 1) - index_size(n))
-    let end = v.len() - index_size(n)
-    let at = if j == n { end } else { slot(v, key, n, j).at }
-    stretch(mut v, at, 0, size)
+    let len = v.len()
+    if n <= FEW {
+        if j == n { push_item(mut v, x) } else {
+            let at = slot(v, key, n, j).at
+            lengthen(mut v, size)
+            v.copy_within(at + size, at, len - at)
+            write_item(mut v, at, x)
+        }
+        if n == FEW { add_index(kind, mut v, key, n + 1) }
+        return
+    }
+    // From the back: the places from the j-th on, those before, the marks likewise, the items.
+    let marks = len - n * PLACED
+    let places = marks + n
+    let at = if j == n { marks } else { start_of(v, key, places, j) }
+    lengthen(mut v, size + PLACED)
+    if j < n { v.copy_within(places + j * 2 + size + PLACED, places + j * 2, (n - j) * 2) }
+    if j > 0 { v.copy_within(places + size + 1, places, j * 2) }
+    if j < n { v.copy_within(marks + j + size + 1, marks + j, n - j) }
+    if j > 0 { v.copy_within(marks + size, marks, j) }
+    if j < n { v.copy_within(at + size, at, marks - at) }
     write_item(mut v, at, x)
-    if n < FEW { return }
-    if n == FEW { add_index(kind, mut v, key, n + 1); return }
-    let marks = end + size
-    stretch(mut v, marks + n + j * 2, 0, 2)
-    stretch(mut v, marks + j, 0, 1)
-    v[marks + j] = mark(x.name)
-    let places = marks + n + 1
+    v[marks + size + j] = mark(x.name)
+    places += size + 1
     v.put_u16_le(places + j * 2, (at - key).to_u16())
     shift(mut v, places, n + 1, j + 1, 0, size)
 }
@@ -234,14 +285,25 @@ fn set_item(mut v: Vec<u8>, key: u64, n: u64, s: Slot, x: Parts) {
 /// Takes one of `n` items out.
 fn cut_item(mut v: Vec<u8>, key: u64, n: u64, s: Slot) {
     let size = past(v, s.at) - s.at
-    if n == FEW + 1 { v.truncate(v.len() - n * PLACED) }
-    else if n > FEW {
-        let places = v.len() - n * 2
-        shift(mut v, places, n, s.j + 1, size, 0)
-        stretch(mut v, places + s.j * 2, 2, 0)
-        stretch(mut v, places - n + s.j, 1, 0)
+    let len = v.len()
+    if n <= FEW + 1 {
+        if n > FEW { len -= n * PLACED }
+        v.copy_within(s.at, s.at + size, len - s.at - size)
+        v.truncate(len - size)
+        trim(mut v)
+        return
     }
-    stretch(mut v, s.at, size, 0)
+    let j = s.j
+    let marks = len - n * PLACED
+    let places = marks + n
+    shift(mut v, places, n, j + 1, size, 0)
+    // From the front: the items, the marks before and after, the places likewise.
+    v.copy_within(s.at, s.at + size, marks - s.at - size)
+    if j > 0 { v.copy_within(marks - size, marks, j) }
+    if j + 1 < n { v.copy_within(marks - size + j, marks + j + 1, n - j - 1) }
+    if j > 0 { v.copy_within(places - size - 1, places, j * 2) }
+    if j + 1 < n { v.copy_within(places - size - 1 + j * 2, places + j * 2 + 2, (n - j - 1) * 2) }
+    v.truncate(len - size - PLACED)
     trim(mut v)
 }
 
@@ -257,15 +319,15 @@ fn packer(kind: Kind, key: [u8], total: u64, bytes: u64) -> Packer {
     Packer { v: move v, kind, key: key.len(), total, n: 0, at: key.len() }
 }
 
-/// Adds an item behind the others. False when there is one with this name already.
+/// Adds an item behind the others. False when there is one with this name already, except in a list.
 fn Packer.add(mut p: Packer, x: Parts) -> bool {
     if p.total <= FEW {
-        if find_item(p.kind, p.v, p.key, p.n, x.name).is_some() { return false }
+        if p.kind != .List && find_item(p.kind, p.v, p.key, p.n, x.name).is_some() { return false }
     } else {
         let marks = p.v.len() - p.total * PLACED
         let places = marks + p.total
         let m = mark(x.name)
-        let q = marks
+        let q = if p.kind == .List { marks + p.n } else { marks }
         loop {
             q = std.bytes.find_byte(p.v, q, marks + p.n, m)
             if q == marks + p.n { break }
@@ -287,7 +349,47 @@ fn Shard.is_packed(s: Shard, db: u64, i: u64) -> bool { s.ks[db].ents[i].id >= P
 
 /// How many items a packed value holds.
 @inline
-fn Shard.packed_len(s: Shard, db: u64, i: u64) -> u64 { (s.ks[db].ents[i].id - PACKED).to_u64() }
+fn Shard.packed_len(s: Shard, db: u64, i: u64) -> u64 { s.ks[db].ents[i].count() }
+
+@inline
+fn Entry.count(e: Entry) -> u64 { (e.id - PACKED).to_u64() }
+
+/// Bytes of the items, without the key and the index.
+@inline
+fn Entry.packed_size(e: Entry) -> u64 { e.blob.len() - e.klen.to_u64() - index_size(e.count()) }
+
+@inline
+fn Entry.find(e: Entry, x: [u8]) -> Option<Slot> { find_item(e.kind, e.blob, e.klen.to_u64(), e.count(), x) }
+
+@inline
+fn Entry.slot(e: Entry, j: u64) -> Slot { slot(e.blob, e.klen.to_u64(), e.count(), j) }
+
+@inline
+fn Entry.item(e: Entry, s: Slot) -> [u8] from { e } { let at = s.at; item(e.blob, mut at) }
+
+/// Hands over the items from the `x`-th up to the `y`-th.
+fn Entry.each(e: Entry, x: u64, y: u64, f: ([u8]) -> ()) {
+    if x >= y { return }
+    let at = e.slot(x).at
+    for _ in x..y { f(item(e.blob, mut at)) }
+}
+
+@inline
+fn Entry.put(mut e: Entry, j: u64, x: Parts) {
+    let n = e.count()
+    put_item(e.kind, mut e.blob, e.klen.to_u64(), n, j, x)
+    e.id += 1
+}
+
+@inline
+fn Entry.set(mut e: Entry, s: Slot, x: Parts) { let n = e.count(); set_item(mut e.blob, e.klen.to_u64(), n, s, x) }
+
+@inline
+fn Entry.cut(mut e: Entry, s: Slot) {
+    let n = e.count()
+    cut_item(mut e.blob, e.klen.to_u64(), n, s)
+    e.id -= 1
+}
 
 /// Creates a packed value that holds nothing yet but has room for `more` bytes.
 fn Shard.make_packed(mut s: Shard, mut c: Call, k: K, kind: Kind, more: u64) -> u64 {
