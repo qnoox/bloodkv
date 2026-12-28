@@ -115,7 +115,8 @@ pub fn read_note(srv: Server, cx: Cx, note: [u8]) -> bool needs { std.sys.Clock 
     if !a.is(0, b"libs") { return true }
     let libs: Vec<Lib> = []
     for i in 1..a.n() { if (provide { Relief.None } { try add_lib(srv, cx, mut libs, a.get(i), true) }).is_err() { return false } }
-    if a.n() > 1 { set_libs(srv, move libs) }
+    // None at all is news too, on a server that follows this one.
+    set_libs(srv, move libs)
     true
 }
 
@@ -165,7 +166,7 @@ pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
         std.sync.Atomic.store(srv.disk.rung, 0, .Release)
         cx.refresh(srv)
         let calls = std.sync.Atomic.load(srv.disk.calls, .Acquire)
-        let role = std.sync.Atomic.load(srv.pair.ver, .Acquire) != std.sync.Atomic.load(srv.pair.done, .Acquire) || stand(srv) != ALONE
+        let role = std.sync.Atomic.load(srv.pair.ver, .Acquire) != std.sync.Atomic.load(srv.pair.done, .Acquire) || stand(srv) != ALONE || std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0
         if !cx.conf.persist && cx.conf.save.len() == 0 && !role && std.sync.Atomic.load(srv.disk.want_snap, .Acquire) == 0 { report(srv, calls, true, 0); continue }
         let got: Option<store.Store> = try open_store(srv, cx, cx.conf.dir, false)
         match move got {
@@ -201,6 +202,19 @@ const REST: i64 = 60_000_000
 /// What the last call to make everything safe still needs.
 @derive(Copy, Eq) enum Parting { Done, Due, Begun }
 
+/// Whether there has to be a log only because other servers follow this one, or did until recently and
+/// may come back for the rest.
+fn taped(srv: Server, cx: Cx, mut alone: i64) -> bool {
+    if std.sync.Atomic.load(srv.pair.count, .Acquire) > 0 {
+        std.sync.Atomic.store(srv.pair.tape, 1, .Release)
+        alone = 0
+    } else if std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0 {
+        if alone == 0 { alone = cx.c.us }
+        if cx.conf.tape_us > 0 && cx.c.us - alone > cx.conf.tape_us { std.sync.Atomic.store(srv.pair.tape, 0, .Release); alone = 0 }
+    }
+    std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0
+}
+
 fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let seen: u64 = 0
     let taken: u64 = 0
@@ -215,6 +229,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
     let missed = false        // its snapshot failed
     let reins = Reins.new(srv)
     let fed: u64 = 0          // what the followers have been told of
+    let alone: i64 = 0        // since when there have been none, µs
     let busy = false          // more has come from the other server
     loop {
         let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
@@ -224,8 +239,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         cx.refresh(srv)
         let us = cx.c.us
         let want_snap = std.sync.Atomic.load(srv.disk.want_snap, .Acquire)
-        if cx.conf.persist && !s.logging { let base = s.base; s.base = false; s.start(srv.db, us, base); std.sync.Atomic.store(srv.disk.on, 1, .Release) }
-        if !cx.conf.persist && s.logging { scatter(srv); s.stop(srv.db, us); s.base = true; std.sync.Atomic.store(srv.disk.on, 0, .Release) }
+        let keep = cx.conf.persist || taped(srv, cx, mut alone)
+        if keep && !s.logging { let base = s.base; s.base = false; s.start(srv.db, us, base); std.sync.Atomic.store(srv.disk.on, 1, .Release) }
+        if !keep && s.logging { scatter(srv); s.stop(srv.db, us); s.base = true; std.sync.Atomic.store(srv.disk.on, 0, .Release) }
         change_role(srv, mut cx, mut s, mut reins)
         busy = s.follows && take_in(srv, mut cx, mut s, mut reins, false)
         cx.tick()
@@ -293,13 +309,15 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         std.sync.Atomic.store(srv.disk.written, s.written, .Release)
         std.sync.Atomic.store(srv.disk.synced, s.synced, .Release)
         if s.broken.len() == 0 { std.sync.Atomic.store(srv.disk.answered, asked, .Release) }
+        if s.synced != was && s.follows { wake_follower(srv) }
+        grant(srv)
         if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 {
             if s.written != fed { fed = s.written; ring_herald(srv) }
             if whole || s.follows { tell_time(srv, s, mut reins, us) }
         }
         let bad = s.broken.len() > 0
         if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, s.broken) }
-        let safe = if always && s.logging { s.synced } else { std.u64.MAX }
+        let safe = if always && s.logging && cx.conf.persist { s.synced } else { std.u64.MAX }
         let before = std.sync.Atomic.swap(srv.durable, safe, .AcqRel)
         if safe != before || s.synced != was { for i in 0..srv.boxes.len() { send_to(srv, i, Mail { kind: .Safe, to: 0, data: [] }) } }
         // On the way out a snapshot under way is finished only if it is what holds the data.
@@ -442,19 +460,6 @@ fn hand_over(srv: Server, mut cn: Conn, a: engine.Args) {
     let _ = std.sync.Channel.send(srv.disk.errands, Errand { to: cn.to, v3: cn.o.v3, db: cn.db, args: move v })
 }
 
-/// `WAITAOF`: answers once everything written so far survives a power cut.
-pub fn cmd_waitaof(srv: Server, mut cn: Conn, a: engine.Args, held: bool, mut o: engine.Out) fails { engine.Bad } {
-    let local = a.int(1)?
-    let copies = a.int(2)?
-    let ms = a.int(3)?
-    if local < 0 || local > 1 || copies < 0 { fail engine.Bad { msg: "ERR value is out of range, must be positive" } }
-    if ms < 0 { fail engine.Bad { msg: "ERR timeout is negative" } }
-    let on = std.sync.Atomic.load(srv.disk.on, .Acquire) != 0
-    if local > 0 && !on { fail engine.Bad { msg: "ERR WAITAOF cannot be used when numlocal is set but appendonly is disabled." } }
-    if held || !on { o.arr(2); o.int(0); o.int(0); return }
-    hand_over(srv, mut cn, a)
-}
-
 /// Hands a question about the past to the thread for it.
 pub fn send_errand(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args) fails { engine.Bad } {
     if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail engine.Bad { msg: "ERR the past is only kept with appendonly yes" } }
@@ -488,7 +493,6 @@ fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys
     let dir = cx.conf.dir.clone()
     let d: [Vec<u8>] = e.args
     let word = engine.lower(d[0])
-    if word == "waitaof" { o.arr(2); o.int(1); o.int(0); return }
     if word == "acl" { if engine.ieq(d[1], b"load") { acl_load(srv, mut cx)? } else { acl_save(srv, cx)? }; o.ok(); return }
     if word == "config" || (word == "debug" && engine.ieq(d[1], b"config-rewrite-force-all")) { rewrite(srv, cx, word == "debug")?; o.ok(); return }
     if word == "debug" { reload(srv, cx, engine.ieq(d[1], b"loadaof"))?; o.ok(); return }

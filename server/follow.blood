@@ -26,19 +26,41 @@ const MASTERDOWN: str = "MASTERDOWN Link with MASTER is down and replica-serve-s
 pub fn held_off(srv: Server, cx: Cx, cn: Conn, sp: engine.Spec, full: u64, a: engine.Args, stand: u64) -> str {
     if !works_blind(sp.id) {
         if stand == BUSY { return LOADING }
-        if !cx.conf.stale && std.sync.Atomic.load(srv.pair.link, .Acquire) != 3 && !((sp.flags & engine.SCR) != 0 && bears_stale(srv, sp, a)) { return MASTERDOWN }
+        if cut_loose(srv, cx) && !((sp.flags & engine.SCR) != 0 && bears_stale(srv, sp, a)) { return MASTERDOWN }
     }
     if sp.id == .Exec {
         if stand == BUSY && cn.multi { return LOADING }
+        if alters_any(srv, cn, sp, full, a) { return engine.READONLY }
         let at: u64 = 0
         for n in cn.qn {
             let q = engine.Args { d: cn.qd, v: cn.qv[at..at + n] }
             at += n
-            if srv.db.lookup(q.get(0)) is .Some(r) { let qs = engine.spec(r); if alters(srv, qs, r, q) { return engine.READONLY } }
+            if srv.db.lookup(q.get(0)) is .Some(r) {
+                let qs = engine.spec(r)
+                if cut_loose(srv, cx) && !works_blind(qs.id) && !((qs.flags & engine.SCR) != 0 && bears_stale(srv, qs, q)) { return MASTERDOWN }
+            }
         }
         return ""
     }
-    if !alters(srv, sp, full, a) { "" } else if (sp.flags & engine.SCR) != 0 { "READONLY Can not run script with write flag on readonly replica." } else { engine.READONLY }
+    if alters(srv, sp, full, a) { engine.READONLY } else { "" }
+}
+
+/// Whether what is here may be old, and nobody may see it then.
+fn cut_loose(srv: Server, cx: Cx) -> bool { !cx.conf.stale && stand(srv) != ALONE && std.sync.Atomic.load(srv.pair.link, .Acquire) != 3 }
+
+/// The same for what a script calls.
+pub fn out_of_date(srv: Server, cx: Cx, sp: engine.Spec) -> bool { cut_loose(srv, cx) && !works_blind(sp.id) }
+
+/// The same as `alters`, and for `EXEC` whether anything in line would.
+pub fn alters_any(srv: Server, cn: Conn, sp: engine.Spec, full: u64, a: engine.Args) -> bool {
+    if sp.id != .Exec { return alters(srv, sp, full, a) }
+    let at: u64 = 0
+    for n in cn.qn {
+        let q = engine.Args { d: cn.qd, v: cn.qv[at..at + n] }
+        at += n
+        if srv.db.lookup(q.get(0)) is .Some(r) { if alters(srv, engine.spec(r), r, q) { return true } }
+    }
+    false
 }
 
 /// Whether a command would change data that comes from the other server.
@@ -66,8 +88,8 @@ pub fn cmd_replicaof(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut 
     let port: u64 = 0
     if !(a.is(1, b"no") && a.is(2, b"one")) {
         host = std.text.from_utf8_lossy(a.get(1))
-        port = engine.parse_uint(a.get(2)) ?? 0
-        if port == 0 || port > 65_535 { fail engine.Bad { msg: "ERR Invalid master port" } }
+        port = engine.parse_uint(a.get(2)) ?? 65_536
+        if port > 65_535 { fail engine.Bad { msg: "ERR Invalid master port" } }
         if !names_host(host) { fail engine.Bad { msg: "ERR Invalid master host" } }
     }
     let same = false
@@ -97,8 +119,8 @@ pub fn names_host(t: str) -> bool {
     d.len() > 0 && d.len() < 256
 }
 
-pub fn cmd_role(srv: Server, mut o: engine.Out) {
-    let at = offset(srv)
+pub fn cmd_role(srv: Server, mut w: engine.World, mut o: engine.Out) {
+    let at = offset(srv, mut w)
     if stand(srv) == ALONE {
         o.arr(3)
         o.bulk(b"master")
@@ -119,22 +141,23 @@ pub fn cmd_role(srv: Server, mut o: engine.Out) {
 }
 
 /// The part of `INFO` about other servers.
-pub fn show_pair(srv: Server, cx: Cx, mut t: std.bytes.Bytes) {
+pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Bytes) {
     let alone = stand(srv) == ALONE
-    let at = offset(srv)
+    let at = offset(srv, mut w)
     t.push_bytes("role:${if alone { "master" } else { "slave" }}\r\n")
     if !alone {
         let link = std.sync.Atomic.load(srv.pair.link, .Acquire)
         std.sync.Mutex.with(srv.pair.goal) { mut g => t.push_bytes("master_host:${g.host}\r\nmaster_port:${g.port}\r\n") }
         let heard = std.sync.Atomic.load(srv.pair.heard, .Relaxed)
         t.push_bytes("master_link_status:${if link == 3 { "up" } else { "down" }}\r\nmaster_last_io_seconds_ago:${if link == 0 || heard == 0 { -1 } else { std.num.max(cx.c.now - heard, 0) / 1000 }}\r\nmaster_sync_in_progress:${if link == 2 { "1" } else { "0" }}\r\n")
-        t.push_bytes("slave_read_repl_offset:$at\r\nslave_repl_offset:$at\r\n")
+        t.push_bytes("slave_read_repl_offset:${std.num.max(at, std.sync.Atomic.load(srv.pair.read, .Acquire))}\r\nslave_repl_offset:$at\r\n")
         if link == 2 { t.push_bytes("master_sync_left_bytes:${std.num.max(std.sync.Atomic.load(srv.pair.left, .Relaxed), 0)}\r\n") }
         if link != 3 { t.push_bytes("master_link_down_since_seconds:${std.num.max(cx.c.now - std.sync.Atomic.load(srv.pair.since, .Relaxed), 0) / 1000}\r\n") }
         t.push_bytes("slave_priority:${cx.conf.priority}\r\nslave_read_only:1\r\nreplica_announced:1\r\n")
     }
     std.sync.Mutex.with(srv.pair.flock) { mut f =>
         t.push_bytes("connected_slaves:${f.len()}\r\n")
+        if alone && cx.conf.min_copies > 0 && cx.conf.max_lag > 0 { t.push_bytes("min_slaves_good_slaves:${std.sync.Atomic.load(srv.pair.good, .Relaxed)}\r\n") }
         for i in 0..f.len() {
             let state = match f[i].stage { .Log => "online", .Copy => "send_bulk", _ => "wait_bgsave" }
             t.push_bytes("slave$i:ip=${f[i].addr},port=${f[i].port},state=$state,offset=${f[i].applied},lag=${std.num.max(cx.c.now - f[i].seen, 0) / 1000}\r\n")
@@ -218,6 +241,9 @@ fn wake_follower(srv: Server) { std.sync.Mutex.with(srv.pair.waker) { mut w => l
 /// last time: then changes are made even if they cannot be written down at the moment. True when
 /// there is more to do at once.
 pub fn take_in(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, parting: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // `CLIENT PAUSE` keeps the data as it is.
+    let still = std.sync.Atomic.load(srv.paused, .Relaxed)
+    if !parting && still != 0 && still > cx.c.now { return false }
     let from = std.sys.Clock.now()
     let any = false
     loop {
@@ -464,9 +490,12 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         t.step = 0
         if cx.conf.master_user.len() > 0 { t.ask(["AUTH", cx.conf.master_user.clone(), cx.conf.master_pass.clone()]) } else { t.ask(["AUTH", cx.conf.master_pass.clone()]) }
     }
-    t.ask(["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"])
+    let hello: Vec<str> = ["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
+    if cx.conf.announce_ip.len() > 0 { hello.push(cx.conf.announce_ip.clone()) }
+    t.ask(hello)
     let events: Vec<std.sys.PollEvent> = []
     cx.tick()
+    std.sync.Atomic.store(srv.pair.read, 0, .Release)
     let heard = cx.c.now
     let acked = cx.c.now
     let last: (u64, u64, u64) = (0, 0, 0)
@@ -477,7 +506,9 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         cx.refresh(srv)
         cx.tick()
         if t.step == 2 {
-            let ack = (t.got.saturating_sub(std.sync.Atomic.load(srv.pair.owing, .Acquire)), std.sync.Atomic.load(srv.pair.applied, .Acquire), std.sync.Atomic.load(srv.disk.synced, .Acquire))
+            // While a copy is on its way, what is here comes from some other time, or some other server.
+            let old = std.sync.Atomic.load(srv.pair.link, .Acquire) == 2
+            let ack = (t.got.saturating_sub(std.sync.Atomic.load(srv.pair.owing, .Acquire)), if old { 0 } else { std.sync.Atomic.load(srv.pair.applied, .Acquire) }, if old { 0 } else { std.sync.Atomic.load(srv.disk.synced, .Acquire) })
             if t.tx.len() == 0 && (ack.1 != last.1 || ack.2 != last.2 || ack.0.saturating_sub(last.0) >= PIECE || cx.c.now - acked >= 500) {
                 t.ask(["FOLLOW", "ACK", "${ack.0}", "${ack.1}", "${ack.2}"])
                 last = ack
@@ -604,6 +635,7 @@ fn Stay.hear(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, kind: u8,
                 t.part.consume(at)
                 if t.part.len() == 0 && t.part.cap() > 4_194_304 { t.part = std.bytes.Bytes.new() }
                 hand_in(srv, ver, session, .Frames, move d)
+                std.sync.Atomic.store(srv.pair.read, t.next - 1, .Release)
             }
         }
         _ => {}

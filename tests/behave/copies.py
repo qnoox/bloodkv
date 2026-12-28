@@ -255,15 +255,12 @@ def test_passwords():
 
 
 def test_what_goes_wrong_is_said():
-    a, b = Server(*DEBUG, "--appendonly", "no", "--save", ""), Server(*DEBUG)
+    a, b = Server(*DEBUG), Server(*DEBUG)
     with a, b:
         y = b.conn()
         y.call("SET", "k", 1)
-        y.call("REPLICAOF", "127.0.0.1", a.port)
-        until(lambda: "can only be followed with appendonly yes" in b.output())
-        eq(y.call("GET", "k"), b"1")
-        a.conn().call("CONFIG", "SET", "appendonly", "yes")
         a.conn().call("SET", "k", 2)
+        eq(y.call("REPLICAOF", "127.0.0.1", a.port), "OK")
         until(lambda: y.call("GET", "k") == b"2")
         eq(y.call("REPLICAOF", "127.0.0.1", a.port), "OK Already connected to specified master")
         y.call("REPLICAOF", "127.0.0.1", b.port)
@@ -285,7 +282,7 @@ def test_what_goes_wrong_is_said():
             c.recv(1000); c.sendall(b"+BLOODKV 1 a b\r\nc\xff\xff\xff\xff")
             until(lambda: b.output().count("makes no sense") >= 2)
         eq(y.call("GET", "k"), b"2")
-        for bad in [("localhost", "x"), ("localhost", 0), ("localhost", 70000), ("", 5), ("a b", 5)]:
+        for bad in [("localhost", "x"), ("localhost", 70000), ("", 5), ("a b", 5)]:
             fails(y.call("REPLICAOF", *bad), "ERR Invalid master")
         fails(y.call("REPLICAOF", "x"), "ERR wrong number")
         y.call("MULTI"); fails(y.call("REPLICAOF", "NO", "ONE"), "ERR"); y.call("DISCARD")
@@ -309,6 +306,142 @@ def test_what_clients_hold_on_to_when_a_copy_comes():
         eq(w.call("EXEC"), None)
         eq(list(t.read()), [b"invalidate", None])
         eq(y.call("GET", "k"), b"1")
+
+
+def test_a_pause_keeps_a_replica_as_it_is():
+    x, y, cx, cy = pair()
+    with x, y:
+        cx.call("SET", "a", 1)
+        same(cx, cy)
+        eq(cy.call("CLIENT", "PAUSE", 60000, "WRITE"), "OK")
+        was = info(cy, "slave_repl_offset")
+        cx.call("SET", "a", 2)
+        until(lambda: info(cy, "slave_read_repl_offset") == info(cx, "master_repl_offset"))
+        time.sleep(0.2)
+        eq((cy.call("GET", "a"), info(cy, "slave_repl_offset")), (b"1", was))
+        eq(cy.call("CLIENT", "UNPAUSE"), "OK")
+        until(lambda: cy.call("GET", "a") == b"2", 1)
+        # one that ends by itself, and one with a takeover in the middle: that still counts what has arrived
+        cy.call("CLIENT", "PAUSE", 300, "WRITE"); cx.call("SET", "a", 3)
+        until(lambda: cy.call("GET", "a") == b"3", 2)
+        cy.call("CLIENT", "PAUSE", 60000, "WRITE"); cx.call("SET", "a", 4)
+        until(lambda: info(cy, "slave_read_repl_offset") == info(cx, "master_repl_offset"))
+        eq(cy.call("REPLICAOF", "NO", "ONE"), "OK")
+        eq(cy.call("GET", "a"), b"4")
+
+
+def test_wait():
+    with Server(*DEBUG) as s:
+        c = s.conn()
+        eq((c.call("WAIT", 0, 0), c.call("WAITAOF", 0, 0, 0)), (0, [1, 0]))
+        c.call("SET", "a", 1)
+        t = time.time(); eq(c.call("WAIT", 1, 100), 0); assert 0.09 < time.time() - t < 0.5, time.time() - t
+        eq(c.call("WAITAOF", 1, 0, 0), [1, 0]); eq(c.call("WAITAOF", 1, 1, 50), [1, 0])
+        for bad in (("x", 1), (1, "x"), (1, -1), (1, 2**63 - 1), (1, 2**63)):
+            fails(c.call("WAIT", *bad), "ERR")
+        for bad in ((2, 0, 0), (-1, 0, 0), (0, -1, 0), (0, 0, -1), (0, 0)):
+            fails(c.call("WAITAOF", *bad), "ERR")
+    x, y, cx, cy = pair()
+    with x, y:
+        # What WAIT confirms can be read there.
+        for i in range(200):
+            cx.call("SET", "k", i)
+            eq(cx.call("WAIT", 1, 0), 1); eq(cy.call("GET", "k"), str(i).encode())
+        eq(cx.call("WAITAOF", 1, 1, 0), [1, 1])
+        fails(cy.call("WAIT", 1, 0), "ERR WAIT cannot be used with replica instances"); fails(cy.call("WAITAOF", 0, 1, 0), "ERR WAITAOF cannot be used with replica instances")
+        # one that has nothing to wait for, although the replica is behind
+        y.p.send_signal(signal.SIGSTOP)
+        other = x.conn(); eq(other.call("INCR", "n"), 1)
+        eq(cx.call("WAIT", 1, 50), 1)
+        # in a script or a transaction it only counts
+        eq(cx.call("INCR", "n"), 2); eq(cx.call("EVAL", "return redis.call('WAIT', 1, 0)", 0), 0)
+        cx.call("MULTI"); cx.call("INCR", "n"); cx.call("WAIT", 1, 0); cx.call("WAITAOF", 0, 1, 0); eq(cx.call("EXEC")[:2], [3, 0])
+        # ways to end it
+        id = cx.call("CLIENT", "ID")
+        blocked = lambda n: until(lambda: b"blocked_clients:%d\r" % n in other.call("INFO", "clients"))
+        cx.send("WAIT", 1, 0); blocked(1); eq(other.call("CLIENT", "UNBLOCK", id), 1); eq(cx.read(), 0)
+        cx.send("WAITAOF", 0, 1, 0); blocked(1); eq(other.call("CLIENT", "UNBLOCK", id, "ERROR"), 1); fails(cx.read(), "UNBLOCKED")
+        gone = x.conn(); gone.call("INCR", "n"); gone.send("WAIT", 1, 0); blocked(1); gone.s.close(); blocked(0)
+        many = [x.conn() for _ in range(30)]
+        for i, c in enumerate(many): c.call("INCR", "n"); c.send(*(("WAIT", 1, 0) if i % 2 else ("WAITAOF", 0, 1, 0)))
+        blocked(30)
+        y.p.send_signal(signal.SIGCONT)
+        for i, c in enumerate(many): eq(c.read(), 1 if i % 2 else [1, 1])
+        eq(cy.call("GET", "n"), b"34")
+        # and its own demotion
+        cx.call("INCR", "n"); cx.send("WAIT", 2, 0); blocked(1)
+        cy.call("REPLICAOF", "NO", "ONE"); eq(other.call("REPLICAOF", "127.0.0.1", y.port), "OK")
+        fails(cx.read(), "UNBLOCKED force unblock from blocking operation, instance state changed")
+
+
+def test_wait_does_not_count_old_data():
+    """A replica that comes from elsewhere may be further along there. That says nothing about what it has from here."""
+    x, y, z = Server(*DEBUG), Server(*DEBUG), Server(*DEBUG)
+    with x, y, z:
+        cx, cy, cz = x.conn(), y.conn(), z.conn()
+        for i in range(200): cy.call("SET", "y%d" % i, "y" * 5000); cz.call("SET", "z%d" % i, "z" * 5000); time.sleep(0.001)
+        for i in range(12):
+            to, c = ((x, cx), (y, cy))[i % 2] if i else (x, cx)
+            c.call("SET", "k", i)
+            cz.call("REPLICAOF", "127.0.0.1", to.port)
+            eq(c.call("WAIT", 1, 10000), 1)
+            eq((cz.call("GET", "k"), cz.call("EXISTS", "z1")), (str(i).encode(), 0))
+            cz.call("REPLICAOF", "NO", "ONE")
+            for j in range(30): cz.call("INCR", "n"); time.sleep(0.0005)
+
+
+def test_no_changes_without_replicas():
+    x, y, cx, cy = pair()
+    with x, y:
+        NO = "NOREPLICAS Not enough good replicas to write."
+        eq(cx.call("CONFIG", "SET", "min-slaves-to-write", 1, "min-slaves-max-lag", 1), "OK"); eq(cx.call("CONFIG", "GET", "min-replicas-to-write")[1], b"1")
+        until(lambda: cx.call("SET", "a", 1) == "OK"); eq(info(cx, "min_slaves_good_slaves"), "1")
+        # it does not apply on a replica, and what comes from the primary is no change of its own
+        cy.call("CONFIG", "SET", "min-replicas-to-write", 3); cx.call("SET", "a", 2); until(lambda: cy.call("GET", "a") == b"2"); fails(cy.call("SET", "a", 3), "READONLY")
+        y.p.send_signal(signal.SIGSTOP)
+        until(lambda: cx.call("INCR", "n") == NO, 5)
+        eq(info(cx, "min_slaves_good_slaves"), "0")
+        eq(cx.call("GET", "a"), b"2")
+        eq(cx.call("EVAL", "return redis.call('GET', KEYS[1])", 1, "a"), b"2"); fails(cx.call("EVAL", "return redis.call('SET', KEYS[1], 5)", 1, "a"), NO); fails(cx.call("EVAL", "#!lua\nreturn 1", 0), NO)
+        fails(cx.call("FUNCTION", "FLUSH"), NO); fails(cx.call("BLPOP", "l", 1), NO)
+        cx.call("MULTI"); cx.call("GET", "a"); eq(cx.call("EXEC"), [b"2"])
+        cx.call("MULTI"); fails(cx.call("SET", "a", 3), NO); fails(cx.call("EXEC"), "EXECABORT")
+        try:
+            urllib.request.urlopen("http://127.0.0.1:%d/set/a/5" % x.port)
+            raise AssertionError("written")
+        except urllib.error.HTTPError as e:
+            assert NO in e.read().decode()
+        eq(cx.call("CONFIG", "SET", "min-replicas-max-lag", 0), "OK"); eq(cx.call("SET", "a", 4), "OK"); cx.call("CONFIG", "SET", "min-replicas-max-lag", 1)
+        # one that leaves between a command and its EXEC
+        y.p.send_signal(signal.SIGCONT)
+        good = lambda n: until(lambda: info(x.conn(), "min_slaves_good_slaves") == n)
+        good("1")
+        cx.call("MULTI"); eq(cx.call("SET", "a", 5), "QUEUED"); y.kill()
+        good("0")
+        fails(cx.call("EXEC"), "EXECABORT Transaction discarded because of: " + NO); eq(cx.call("GET", "a"), b"4")
+        fails(cx.call("SET", "a", 5), NO)
+        eq(cx.call("CONFIG", "SET", "min-replicas-to-write", 0), "OK"); eq(cx.call("SET", "a", 5), "OK")
+        y.start(); y.conn().call("REPLICAOF", "127.0.0.1", x.port); same(cx, y.conn())
+
+
+def test_functions_come_and_go():
+    x, y, cx, cy = pair()
+    with x, y:
+        lib = "#!lua name=lib\nredis.register_function{function_name='one', callback=function() return 1 end%s}"
+        cx.call("FUNCTION", "LOAD", lib % ", flags={'no-writes'}")
+        until(lambda: cy.call("FCALL", "one", 0) == 1)
+        cx.call("FUNCTION", "LOAD", "REPLACE", lib % "")
+        until(lambda: isinstance(cy.call("FCALL", "one", 0), Err))
+        fails(cy.call("FCALL", "one", 0), "READONLY You can't write against a read only replica.")
+        d = cx.call("FUNCTION", "DUMP")
+        cx.call("FUNCTION", "DELETE", "lib")
+        until(lambda: cy.call("FUNCTION", "LIST") == [])
+        cx.call("FUNCTION", "RESTORE", d)
+        until(lambda: len(cy.call("FUNCTION", "LIST")) == 1)
+        cx.call("FUNCTION", "FLUSH")
+        until(lambda: cy.call("FUNCTION", "LIST") == [])
+        for bad in (("LOAD", lib % ""), ("DELETE", "lib"), ("FLUSH",), ("RESTORE", d)):
+            fails(cy.call("FUNCTION", *bad), "READONLY")
 
 
 def test_reload_on_a_replica():
@@ -345,6 +478,8 @@ def test_settings():
         role = cy.call("ROLE")
         eq(role[:4], [b"slave", b"127.0.0.1", x.port, b"connected"])
         eq([i[:2] for i in cx.call("ROLE")[2]], [[b"127.0.0.1", str(y.port).encode()]])
+        cy.call("CONFIG", "SET", "replica-announce-ip", "db2.example", "slave-announce-port", 7777, "primaryuser", "", "primaryauth", ""); cut_off(cx)
+        until(lambda: [i[:2] for i in cx.call("ROLE")[2]] == [[b"db2.example", b"7777"]])
         cx.call("SET", "a", 1)
         until(lambda: cx.call("ROLE")[1] == cy.call("ROLE")[4] == int(cx.call("ROLE")[2][0][2]))
         eq(cy.call("HELLO", 3)[b"role"], b"replica")
@@ -354,7 +489,12 @@ def test_settings():
         x.kill()
         until(lambda: not up(cy))
         fails(cy.call("GET", "a"), "MASTERDOWN"); eq(cy.call("INFO", "replication")[:13], b"# Replication")
-        fails(cy.call("EVAL", "return 1", 0), "MASTERDOWN")
+        fails(cy.call("EVAL", "return 1", 0), "MASTERDOWN"); fails(cy.call("PING"), "MASTERDOWN")
+        eq(cy.call("EVAL", "#!lua flags=allow-stale,no-writes\nreturn 1", 0), 1)
+        fails(cy.call("EVAL", "#!lua flags=allow-stale,no-writes\nreturn redis.call('GET', KEYS[1])", 1, "a"), "ERR Can not execute the command on a stale replica")
+        cy.call("CONFIG", "SET", "replica-serve-stale-data", "yes")
+        cy.call("MULTI"); cy.call("GET", "a"); y.conn().call("CONFIG", "SET", "replica-serve-stale-data", "no")
+        fails(cy.call("EXEC"), "EXECABORT Transaction discarded because of: MASTERDOWN"); fails(cy.call("EXEC"), "ERR EXEC without MULTI")
         cy.call("CONFIG", "SET", "replica-serve-stale-data", "yes")
         eq(cy.call("GET", "a"), b"1")
         assert int(info(cy, "master_link_down_since_seconds")) >= 0
@@ -387,7 +527,44 @@ def test_without_files_of_its_own():
         assert not [f for f in os.listdir(y.dir) if f.endswith(".log")], os.listdir(y.dir)
         cy.call("REPLICAOF", "NO", "ONE")
         eq(cy.call("SET", "own", 1), "OK")
-        fails(Server.conn(y).call("FOLLOW", 1, 1, 0, 0, 0), "ERR a server can only be followed")
+
+
+def test_a_primary_without_a_log():
+    """`appendonly no` stands in many a redis.conf. A log for the replicas is kept all the same, as long as there are any."""
+    off = ("--appendonly", "no", "--save", "")
+    x, y, z = Server(*DEBUG, *off), Server(*DEBUG, *off), Server(*DEBUG)
+    with x, y, z:
+        cx, cy, cz = x.conn(), y.conn(), z.conn()
+        fill(cx, 100)
+        logs = lambda s: [f for f in os.listdir(s.dir) if f.startswith("log-")]
+        eq(logs(x), [])
+        eq(cy.call("REPLICAOF", "127.0.0.1", x.port), "OK")
+        same(cx, cy)
+        eq(cz.call("REPLICAOF", "127.0.0.1", y.port), "OK")
+        same(cx, cy, cz)
+        assert b"aof_enabled:0" in cx.call("INFO", "persistence")
+        fill(cx, 50, "more")
+        same(cx, cy, cz)
+        assert logs(x) and logs(y)
+        cut_off(cx); cut_off(cy)
+        fill(cx, 50, "again")
+        same(cx, cy, cz)
+        eq([s.output().count("getting a copy") for s in (y, z)], [1, 1])
+        # Switching it off now makes no difference to them.
+        eq(cx.call("CONFIG", "SET", "appendonly", "yes"), "OK"); cx.call("SET", "a", 1); time.sleep(0.1)
+        eq(cx.call("CONFIG", "SET", "appendonly", "no"), "OK"); cx.call("SET", "a", 2)
+        same(cx, cy, cz)
+        # Once they have all left for good, so does the log.
+        eq(cx.call("CONFIG", "SET", "repl-backlog-ttl", 1), "OK")
+        cy.call("REPLICAOF", "NO", "ONE")
+        time.sleep(1.5)
+        size = lambda: sum(os.path.getsize(os.path.join(x.dir, f)) for f in logs(x))
+        n = size()
+        fill(cx, 50, "alone")
+        time.sleep(0.2)
+        eq(size(), n)
+        cy.call("REPLICAOF", "127.0.0.1", x.port)
+        same(cx, cy, cz)
 
 
 def test_a_primary_with_a_limit():

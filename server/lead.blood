@@ -28,6 +28,9 @@ pub struct Pair {
     count: std.sync.Atomic<u64>
     bell: std.sync.Semaphore
     rung: std.sync.Atomic<u64>
+    good: std.sync.Atomic<u64>         // how many of them are up to date, `min-replicas-max-lag` seconds at most
+    wishes: std.sync.Atomic<u64>       // how many clients wait for one of them, or for the disk
+    tape: std.sync.Atomic<u64>         // followers need the log, whatever `appendonly` says
     beat: std.sync.Mutex<(i64, u64)>   // all changes from before this time are in frames up to this one
     // for the one that follows
     inbox: std.sync.Mutex<Inbox>
@@ -39,6 +42,7 @@ pub struct Pair {
     owing: std.sync.Atomic<u64>        // bytes in the inbox
     bad: std.sync.Atomic<u64>          // the last session that made no sense
     applied: std.sync.Atomic<u64>
+    read: std.sync.Atomic<u64>         // the last frame that has come in, whether applied yet or not
     copies: std.sync.Atomic<u64>       // taken over since the start
     waker: std.sync.Mutex<Vec<std.sys.Waker>>
 }
@@ -59,6 +63,7 @@ pub struct Sheep {
     got: u64
     applied: u64
     synced: u64
+    need: u64      // what it says counts once it has got this far: before that it may speak of older data
     seen: i64      // ms
     next: u64      // what it needs next
     stage: Stage
@@ -69,14 +74,14 @@ pub struct Sheep {
 pub fn Pair.new() -> Pair {
     Pair {
         stand: std.sync.Atomic.new(ALONE), goal: std.sync.Mutex.new(Goal { host: "", port: 0, asked: [] }), ver: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0),
-        flock: std.sync.Mutex.new([]), count: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0), beat: std.sync.Mutex.new((0, 0)),
+        flock: std.sync.Mutex.new([]), count: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0), good: std.sync.Atomic.new(0), wishes: std.sync.Atomic.new(0), tape: std.sync.Atomic.new(0), beat: std.sync.Mutex.new((0, 0)),
         inbox: std.sync.Mutex.new(Inbox { list: [], busy: false, mark: store.NOWHERE }), origin: std.sync.Mutex.new(""), link: std.sync.Atomic.new(0), heard: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0),
-        left: std.sync.Atomic.new(0), owing: std.sync.Atomic.new(0), bad: std.sync.Atomic.new(0), applied: std.sync.Atomic.new(0), copies: std.sync.Atomic.new(0), waker: std.sync.Mutex.new(Vec.new_linear())
+        left: std.sync.Atomic.new(0), owing: std.sync.Atomic.new(0), bad: std.sync.Atomic.new(0), applied: std.sync.Atomic.new(0), read: std.sync.Atomic.new(0), copies: std.sync.Atomic.new(0), waker: std.sync.Mutex.new(Vec.new_linear())
     }
 }
 
 pub fn Pair.close(move p: Pair) {
-    let Pair { stand, goal, ver, done, flock, count, bell, rung, beat, inbox, origin, link, heard, since, left, owing, bad, applied, copies, waker } = move p
+    let Pair { stand, goal, ver, done, flock, count, bell, rung, good, wishes, tape, beat, inbox, origin, link, heard, since, left, owing, bad, applied, read, copies, waker } = move p
     let _ = std.sync.Atomic.into_inner(move stand)
     let _ = std.sync.Mutex.into_inner(move goal)
     let _ = std.sync.Atomic.into_inner(move ver)
@@ -84,6 +89,9 @@ pub fn Pair.close(move p: Pair) {
     let _ = std.sync.Mutex.into_inner(move flock)
     let _ = std.sync.Atomic.into_inner(move count)
     let _ = std.sync.Atomic.into_inner(move rung)
+    let _ = std.sync.Atomic.into_inner(move good)
+    let _ = std.sync.Atomic.into_inner(move wishes)
+    let _ = std.sync.Atomic.into_inner(move tape)
     let _ = std.sync.Mutex.into_inner(move beat)
     let _ = std.sync.Mutex.into_inner(move inbox)
     let _ = std.sync.Mutex.into_inner(move origin)
@@ -94,6 +102,7 @@ pub fn Pair.close(move p: Pair) {
     let _ = std.sync.Atomic.into_inner(move owing)
     let _ = std.sync.Atomic.into_inner(move bad)
     let _ = std.sync.Atomic.into_inner(move applied)
+    let _ = std.sync.Atomic.into_inner(move read)
     let _ = std.sync.Atomic.into_inner(move copies)
     { let v = std.sync.Mutex.into_inner(move waker); v.drain_with { move w => std.sys.Waker.release(move w) } }
     let _ = bell
@@ -110,51 +119,79 @@ pub fn origin(srv: Server) -> str {
 }
 
 /// How far the data here has got, counted in log frames.
-pub fn offset(srv: Server) -> u64 { if stand(srv) == ALONE { srv.db.newest() } else { std.sync.Atomic.load(srv.pair.applied, .Acquire) } }
+pub fn offset(srv: Server, mut w: engine.World) -> u64 {
+    if stand(srv) != ALONE { return std.sync.Atomic.load(srv.pair.applied, .Acquire) }
+    let n: u64 = 0
+    each_shard(srv, mut w) { mut s => n = std.num.max(n, s.newest()) }
+    n
+}
 
 // ---- followers ----
 
 fn ring_herald(srv: Server) { if std.sync.Atomic.swap(srv.pair.rung, 1, .AcqRel) == 0 { std.sync.Semaphore.release(srv.pair.bell, 1) } }
 
-/// `FOLLOW 1 port epoch us sum` from a replica, and later on `FOLLOW ACK bytes applied synced`.
+/// `FOLLOW 1 port epoch us sum [address]` from a replica, and later on `FOLLOW ACK bytes applied synced`.
 pub fn cmd_follow(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
     if a.is(1, b"ack") {
         if a.n() != 5 || !cn.now.follower { return }
         let v: [u64; 3] = [0; 3]
         for i in 0..3 { v[i] = engine.parse_uint(a.get(i + 2)) ?? 0 }
         std.sync.Mutex.with(srv.pair.flock) { mut f => for x in mut f { if x.to == cn.to { x.got = v[0]; x.applied = v[1]; x.synced = v[2]; x.seen = cx.c.now } } }
+        count_good(srv, cx)
+        grant(srv)
         ring_herald(srv)
         return
     }
-    if a.n() != 6 { fail engine.Bad { msg: "ERR wrong number of arguments for 'follow' command" } }
+    if a.n() != 6 && a.n() != 7 { fail engine.Bad { msg: "ERR wrong number of arguments for 'follow' command" } }
     if !a.is(1, b"1") { fail engine.Bad { msg: "ERR this server speaks version 1 of FOLLOW only" } }
     if cn.now.follower || cn.talk != .Resp { fail engine.Bad { msg: "ERR FOLLOW does not fit here" } }
     if stand(srv) == BUSY { fail engine.Bad { msg: LOADING } }
-    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail engine.Bad { msg: "ERR a server can only be followed with appendonly yes" } }
     let n: [u64; 4] = [0; 4]
     for i in 0..4 { let .Some(x) = engine.parse_uint(a.get(i + 2)) else { fail engine.Bad { msg: engine.NOT_INT } }; n[i] = x }
     let mark = store.Mark { epoch: n[1], us: std.num.min(n[2], std.i64.MAX.to_u64()).to_i64(), sum: (n[3] & 0xffff_ffff).to_u32() }
     let ip = cn.now.addr.clone()
-    if (try ip.rfind(":")) is .Ok(at) { ip = ip[0..at].clone() }
+    if a.n() == 7 && names_host(std.text.from_utf8_lossy(a.get(6))) { ip = std.text.from_utf8_lossy(a.get(6)) }
+    else if (try ip.rfind(":")) is .Ok(at) { ip = ip[0..at].clone() }
     cn.now.follower = true
     cn.fresh = true
-    let x = Sheep { to: cn.to, addr: ip.replace("[", "").replace("]", ""), port: n[0], mark, got: 0, applied: mark.epoch, synced: mark.epoch, seen: cx.c.now, next: mark.epoch + 1, stage: .New }
+    let x = Sheep { to: cn.to, addr: ip.replace("[", "").replace("]", ""), port: n[0], mark, got: 0, need: 0, applied: mark.epoch, synced: mark.epoch, seen: cx.c.now, next: mark.epoch + 1, stage: .New }
     std.sync.Mutex.with(srv.pair.flock) { mut f => f.push(move x); std.sync.Atomic.store(srv.pair.count, f.len(), .Release) }
+    if !cx.conf.persist { std.sync.Atomic.store(srv.pair.tape, 1, .Release); ring(srv) }
     o.simple("BLOODKV 1 ${srv.run_id} ${origin(srv)}")
     ring_herald(srv)
 }
 
 /// A follower's connection has ended.
 pub fn stray(srv: Server, to: u64) {
-    std.sync.Mutex.with(srv.pair.flock) { mut f => f.retain { x => x.to != to }; std.sync.Atomic.store(srv.pair.count, f.len(), .Release) }
+    std.sync.Mutex.with(srv.pair.flock) { mut f =>
+        for x in f { if x.to == to && std.sync.Atomic.load(srv.pair.good, .Relaxed) > 0 { let _ = std.sync.Atomic.fetch_sub(srv.pair.good, 1, .AcqRel) } }
+        f.retain { x => x.to != to }
+        std.sync.Atomic.store(srv.pair.count, f.len(), .Release)
+    }
     ring_herald(srv)
 }
+
+/// Counts the replicas that keep up.
+fn count_good(srv: Server, cx: Cx) {
+    if cx.conf.min_copies == 0 { return }
+    std.sync.Mutex.with(srv.pair.flock) { mut f =>
+        let n: u64 = 0
+        for x in f { if x.stage == .Log && x.got >= x.need && (cx.c.now - x.seen) / 1000 <= cx.conf.max_lag { n += 1 } }
+        std.sync.Atomic.store(srv.pair.good, n, .Release)
+    }
+}
+
+/// Whether there are not enough of them for a change to be allowed.
+@cold
+pub fn too_few(srv: Server, cx: Cx) -> bool { cx.conf.max_lag > 0 && stand(srv) == ALONE && std.sync.Atomic.load(srv.pair.good, .Acquire) < cx.conf.min_copies }
+
+pub const TOO_FEW: str = "NOREPLICAS Not enough good replicas to write."
 
 /// Sends all followers away: the files they read are about to be replaced, or to end. They come back
 /// by themselves and see where they stand.
 pub fn scatter(srv: Server) {
     let v: Vec<u64> = []
-    std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { v.push(x.to) }; f.clear(); std.sync.Atomic.store(srv.pair.count, 0, .Release) }
+    std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { v.push(x.to) }; f.clear(); std.sync.Atomic.store(srv.pair.count, 0, .Release); std.sync.Atomic.store(srv.pair.good, 0, .Release) }
     for to in v { kill(srv, to) }
 }
 
@@ -180,6 +217,7 @@ linear struct Charge {
     rest: std.bytes.Bytes // read, but not sent yet
     at: u64
     sent: u64
+    need: u64             // see `Sheep.need`
     asked: u64            // how many snapshots there were when it asked for one, + 1
     asked_at: i64
     beat: i64
@@ -213,13 +251,14 @@ pub fn herald(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
             herd = keep_known(move herd, list)
             for i in 0..list.len() {
                 let (to, got, seen, mark) = list[i]
-                if i >= herd.len() { herd.push_linear(Charge { to, feed: store.Feed.new(cx.conf.dir), stage: .New, mark, from: 0, parted: false, rest: std.bytes.Bytes.new(), at: 0, sent: 0, asked: 0, asked_at: 0, beat: 0, spoke: cx.c.now }) }
+                if i >= herd.len() { herd.push_linear(Charge { to, feed: store.Feed.new(cx.conf.dir), stage: .New, mark, from: 0, parted: false, rest: std.bytes.Bytes.new(), at: 0, sent: 0, need: 0, asked: 0, asked_at: 0, beat: 0, spoke: cx.c.now }) }
                 if cx.c.now - seen > cx.conf.link_ms { say("a replica has not been heard of for ${cx.conf.link_ms / 1000} seconds: disconnecting it"); kill(srv, to); stray(srv, to); continue }
                 try { if herd[i].tend(srv, cx, got)? { more = true } } catch { std.sys.IoError { kind, path } => { complain("cannot read $path for a replica: $kind"); kill(srv, to); stray(srv, to) } }
             }
-            let now: Vec<(u64, u64, Stage)> = []
-            for x in herd.view_linear() { now.push((x.to, x.feed.next, x.stage)) }
-            std.sync.Mutex.with(srv.pair.flock) { mut f => for x in mut f { for n in now { if n.0 == x.to { if n.2 != .New { x.next = n.1 }; x.stage = n.2 } } } }
+            let now: Vec<(u64, u64, Stage, u64)> = []
+            for x in herd.view_linear() { now.push((x.to, x.feed.next, x.stage, x.need)) }
+            std.sync.Mutex.with(srv.pair.flock) { mut f => for x in mut f { for n in now { if n.0 == x.to { if n.2 != .New { x.next = n.1 }; x.stage = n.2; x.need = n.3 } } } }
+            count_good(srv, cx)
         }
     }
     herd.drain_with { move x => x.end() }
@@ -248,6 +287,8 @@ fn Charge.say(mut x: Charge, srv: Server, now: i64, kind: u8, d: [u8]) {
 fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let now = cx.c.now
     let top = std.sync.Atomic.load(srv.disk.written, .Acquire)
+    // With `appendonly no` the log only begins now.
+    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { if now - x.spoke >= 1000 { x.say(srv, now, 't', b"") }; return false }
     if x.stage == .New {
         let p = x.feed.find(x.mark, top)?
         x.parted = p == .Parted
@@ -264,6 +305,7 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
                 b.push_byte(if x.parted { 1 } else { 0 })
                 x.say(srv, now, 'c', b)
                 x.stage = .Copy
+                x.need = std.u64.MAX
                 x.asked = 0
             }
             .None => {
@@ -287,7 +329,7 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
                 x.sent += x.rest.len()
                 if x.rest.len() > 0 { let d = message('s', x.rest); x.spoke = now; post(srv, .Bytes, x.to, move d) }
                 x.rest.clear()
-                if done { x.say(srv, now, 'e', b""); x.stage = .Log }
+                if done { x.say(srv, now, 'e', b""); x.need = x.sent; x.stage = .Log }
                 idle = false
             } else if x.stage == .Log {
                 let r = x.feed.more_log(top, PIECE, mut x.rest)?
