@@ -437,4 +437,17 @@ def test_rules_know_subcommands():
         eq(c.call("client", "capa", "redirect", "whatever"), "OK")
 
 
+def test_random_numbers_in_scripts():
+    """Not the same ones on every thread, nor after every start."""
+    seen = []
+    for _ in range(2):
+        with Server("--threads", "4", "--save", "") as s:
+            seen += [s.conn().call("EVAL", "return tostring(math.random())", 0) for _ in range(40)]
+            c = s.conn(); c.call("FUNCTION", "LOAD", "#!lua name=l\nredis.register_function('f', function() return tostring(math.random()) end)")
+            seen += [s.conn().call("FCALL", "f", 0) for _ in range(40)]
+    eq(len(set(seen)), 160)
+    with Server("--save", "") as s:
+        eq(len({s.conn().call("EVAL", "math.randomseed(5) return tostring(math.random())", 0) for _ in range(20)}), 1)
+
+
 if __name__ == "__main__": main(globals())
