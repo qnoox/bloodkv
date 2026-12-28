@@ -16,6 +16,11 @@ def resp(*args):
     return b"*%d\r\n" % len(args) + b"".join(b"$%d\r\n%s\r\n" % (len(a), a) for a in (x if isinstance(x, bytes) else str(x).encode() for x in args))
 
 
+def fill(c, n, size):
+    """Gives the server something to write down."""
+    eq(c.call("eval", "local v = string.rep('x', tonumber(ARGV[2])) for i = 1, tonumber(ARGV[1]) do redis.call('set', 'key:' .. i, v) end return redis.call('dbsize')", 0, n, size), n)
+
+
 def both(f):
     """The same test with both ways to wait for the network."""
     def ring(): DRIVER[1] = "yes"; f()
@@ -356,7 +361,7 @@ def test_whether_a_snapshot_is_being_made_is_told_right():
 
     with Server("--appendonly", "no", "--save", "") as s:
         c = s.client()
-        c.call("debug", "populate", 100_000, "key", 100)
+        fill(c, 100_000, 100)
         for i in range(150):
             word = ("bgsave", "bgrewriteaof")[i % 2]
             c.call(word)
@@ -369,7 +374,7 @@ def test_whether_a_snapshot_is_being_made_is_told_right():
 def test_save_covers_everything_before_it():
     """Also when another snapshot has just begun: that one does not have what was written last."""
     s = Server("--appendonly", "no", "--save", "")
-    c = s.client(); c.call("debug", "populate", 30_000, "key", 50); hits = 0
+    c = s.client(); fill(c, 100_000, 50); hits = 0
     for i in range(20):
         stop = False
 
