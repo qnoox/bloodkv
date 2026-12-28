@@ -59,6 +59,7 @@ Replicas keep their own log, so [time travel](time-travel.md) works there, too: 
 |---|---|---|
 | `replicaof` | none | `"host port"`: whom to follow |
 | `masterauth`, `masteruser` | none | The password for that server, and the user. It has to be allowed the command `FOLLOW` |
+| `tls-replication` | `no` | Whether to [encrypt](tls.md#replicas) the connection to that server |
 | `replica-serve-stale-data` | `yes` | `no` refuses to answer while the connection is down |
 | `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | See above |
 | `shutdown-timeout` | `10` | Seconds to wait for replicas when stopping. `SHUTDOWN NOW` does not wait |

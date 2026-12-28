@@ -1,5 +1,5 @@
 import Redis from "ioredis";
-import { eq, ok, fails, done, port } from "./check.mjs";
+import { eq, ok, fails, done, port, tls, authority } from "./check.mjs";
 const r = new Redis(port), other = new Redis(port);
 await r.flushall();
 eq(await r.set("k", "é ✓"), "OK"); eq(await r.get("k"), "é ✓");
@@ -19,4 +19,10 @@ const all = []; for await (const ks of r.scanStream({ match: "?" })) all.push(..
 await fails(r.lpush("k", 1), "WRONGTYPE");
 await r.call("JSON.SET", "doc", "$", '{"a":[1,2]}'); eq(await r.call("JSON.GET", "doc", "$.a[1]"), "[2]");
 ok((await r.call("HISTORY", "k")).length >= 1);
+if (tls) {
+  const s = new Redis(`rediss://localhost:${tls}`, { tls: { ca: authority() } }), big = Buffer.alloc(300000, "é");
+  eq(await s.ping(), "PONG"); eq(s.stream.encrypted, true); eq(await s.set("big", big), "OK"); eq(await s.getBuffer("big"), big);
+  const q = s.pipeline(); for (let i = 0; i < 1000; i++) q.incr("m"); eq((await q.exec()).at(-1), [null, 1000]);
+  const distrusts = new Redis(`rediss://localhost:${tls}`, { retryStrategy: null, maxRetriesPerRequest: 0 }), why = new Promise((yes) => distrusts.on("error", yes)); ok(/certificate/.test((await why).message));
+}
 done("ioredis");

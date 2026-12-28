@@ -17,20 +17,102 @@ pub struct Desk {
     late: Vec<u64>   // connections whose replies wait for the disk
     parked: Vec<u64> // connections with a script to run
     after: Vec<u64>  // put off until the script that runs now is through
+    lib: Ossl
 }
 
-fn Desk.new(srv: Server, id: u64) -> Desk needs { std.sys.Clock } { Desk { cx: Cx.new(srv, id), conns: [], free: [], dirty: [], turn: 0, late: [], parked: [], after: [] } }
+/// A connection that has just come in.
+@derive(Copy) struct Fresh { raw: i32, tls: bool }
+
+fn Desk.new(srv: Server, id: u64) -> Desk needs { std.sys.Clock } { Desk { cx: Cx.new(srv, id), conns: [], free: [], dirty: [], turn: 0, late: [], parked: [], after: [], lib: Ossl {} } }
 
 /// Lets a thread look after its other clients while one of them keeps it busy.
-pub service Relief default Relief.None { fn ease(); }
-pub layer Relief.None: Relief { fn ease() {} }
+pub service Relief default Relief.None {
+    fn ease();
+    /// Has the settings about TLS take effect. Answers what is wrong with them.
+    fn tls(c: TlsConf) -> str;
+}
+pub layer Relief.None: Relief { fn ease() {} fn tls(c: TlsConf) -> str { "not now" } }
+
+/// For what runs inside of a round that is itself inside of one.
+priv layer Inner(srv: view Server): Relief needs { Crypt, std.sys.Fs } { fn ease() {} fn tls(c: TlsConf) -> str { renewed(srv, c) } }
 
 /// Sets up a connection for a socket and answers its slot.
-fn Desk.admit(mut d: Desk, srv: Server, raw: i32) -> u64 needs { std.sys.Clock, std.os.Libc } {
+fn Desk.admit(mut d: Desk, srv: Server, f: Fresh) -> u64 needs { std.sys.Clock, std.os.Libc, Crypt } {
     let slot = d.free.try_pop() ?? d.conns.len()
     if slot == d.conns.len() { d.conns.push(Conn.new(slot, 0)) } else { let g = d.conns[slot].gen; d.conns[slot] = Conn.new(slot, g.wrapping_add(1)) }
-    d.conns[slot].start(srv, mut d.cx, raw)
+    d.conns[slot].start(srv, mut d.cx, f.raw)
+    if f.tls {
+        // While we hold the lock nobody puts another context in the place of this one.
+        std.sync.Mutex.with(srv.tls) { mut t =>
+            d.lib = t.lib
+            if t.server != 0 { if Crypt.open(t.lib, t.server, false) is .Some(v) { d.conns[slot].veil.push(v) } }
+        }
+        if d.conns[slot].veil.len() == 0 { d.conns[slot].broken = true; d.dirty.push(slot) }
+    }
     slot
+}
+
+/// Takes in what has arrived on an encrypted connection. True when it was the last.
+fn Desk.unveil(mut d: Desk, srv: Server, i: u64) -> bool needs { Crypt } {
+    let why = ""
+    if !d.conns[i].veil[0].heard {
+        d.conns[i].veil[0].heard = true
+        if speaks_http(d.conns[i].veil[0].raw) == .Some(true) {
+            // A browser that was sent to the wrong address: tell it, as it cannot find out by itself.
+            d.conns[i].veil[0].wire.push_bytes(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 45\r\nConnection: close\r\n\r\nThis port is for https:// only, not http://.\n")
+            d.conns[i].quit = true
+            return false
+        }
+    }
+    let l = d.lib
+    let rx = std.mem.take(mut d.conns[i].rx)
+    let was = rx.len()
+    let seen = Crypt.unveil(l, mut d.conns[i].veil[0], mut rx, mut why)
+    d.conns[i].now.got += rx.len() - was
+    bump(srv.meters.view_linear()[d.cx.id], M_IN, rx.len() - was)
+    d.conns[i].rx = move rx
+    // Replies are encrypted a portion at a time. More than that are answers of OpenSSL's own, as to requests
+    // for new keys, for somebody who does not read them.
+    if d.conns[i].veil[0].wire.len() > 1_048_576 { d.conns[i].broken = true; return false }
+    match seen {
+        .Fine => false
+        .Ended => true
+        .Failed => {
+            // There may be an alert to send, which says what we did not like.
+            d.conns[i].veil[0].up = false
+            d.conns[i].rx = std.bytes.Bytes.new()
+            d.conns[i].quit = true
+            let who = d.conns[i].now.addr.clone()
+            std.sync.Mutex.with(srv.tls) { mut t => t.bad += 1; t.last = "$who: $why" }
+            false
+        }
+    }
+}
+
+/// The same as `next`, for an encrypted connection.
+fn Desk.next_veiled(mut d: Desk, srv: Server, i: u64) -> Next needs { Crypt } {
+    if d.conns[i].veil[0].wire.len() > 0 { return .Send }
+    if d.conns[i].veil[0].up {
+        let done = d.conns[i].veil[0].done
+        if d.conns[i].o.b.len() > done {
+            if d.conns[i].ripe(srv) > done { return .Send }
+            d.wait_for_disk(srv, i)
+            return .Rest
+        }
+        if d.conns[i].quit {
+            let l = d.lib
+            Crypt.bye(l, mut d.conns[i].veil[0])
+            if d.conns[i].veil[0].wire.len() > 0 { return .Send }
+        }
+    }
+    if d.conns[i].quit { d.part_now(srv, i) } else { .Rest }
+}
+
+/// Gives back what OpenSSL holds for a connection.
+fn Desk.unwrap(mut d: Desk, i: u64) needs { Crypt } {
+    let l = d.lib
+    for v in mut d.conns[i].veil { Crypt.drop(l, mut v) }
+    d.conns[i].veil.clear()
 }
 
 /// Runs what a connection has sent.
@@ -46,7 +128,7 @@ fn Desk.feed(mut d: Desk, srv: Server, i: u64) needs { std.sys.Clock, Relief } {
 fn Desk.weigh(mut d: Desk, srv: Server, i: u64) {
     // What goes to another server is measured out by the one that feeds it.
     if d.conns[i].now.follower { return }
-    let owed = (d.conns[i].o.b.len() + d.conns[i].flying).saturating_sub(d.conns[i].sent)
+    let owed = d.conns[i].owed()
     if owed > 1024 || d.conns[i].fat != 0 || d.conns[i].o.over { d.weigh_heavy(srv, i, owed) }
     if owed + d.conns[i].rx.len() + d.conns[i].qd.len() > 16_384 || d.conns[i].share != 0 { d.report(srv, i) }
 }
@@ -54,7 +136,7 @@ fn Desk.weigh(mut d: Desk, srv: Server, i: u64) {
 /// Counts what this connection takes in buffers towards the memory of all clients.
 @cold
 fn Desk.report(mut d: Desk, srv: Server, i: u64) {
-    let owed = (d.conns[i].o.b.len() + d.conns[i].flying).saturating_sub(d.conns[i].sent)
+    let owed = d.conns[i].owed()
     let sum = owed + d.conns[i].rx.len() + d.conns[i].qd.len()
     if sum <= 16_384 { sum = 0 }
     let was = d.conns[i].share
@@ -102,6 +184,9 @@ fn Desk.lend(mut d: Desk) -> Option<Loan> {
         s.sending = d.conns[i].sending
         s.flying = d.conns[i].flying
         s.sent = d.conns[i].sent
+        // This goes with the socket, not with the commands.
+        d.conns[i].drop_sealed()
+        s.veil = std.mem.take(mut d.conns[i].veil)
         let blank = Cx.blank()
         blank.id = d.cx.id
         let l = Loan { slot: i, cn: std.mem.replace(mut d.conns[i], move s), cx: std.mem.replace(mut d.cx, move blank) }
@@ -119,6 +204,7 @@ fn Desk.settle(mut d: Desk, srv: Server, move l: Loan) needs { std.sys.Clock, Re
     d.conns[i].sending = s.sending
     d.conns[i].flying = s.flying
     d.conns[i].sent = s.sent
+    d.conns[i].veil = std.mem.take(mut s.veil)
     d.conns[i].now.got += s.now.got
     d.conns[i].now.put += s.now.put
     if s.broken { d.conns[i].broken = true }
@@ -140,7 +226,7 @@ fn Desk.last_word(mut d: Desk, i: u64) {
 }
 
 /// Counts a new connection in, or turns it away. Answers whether it may stay.
-fn greet(srv: Server, cx: Cx, raw: i32) -> bool needs { std.sys.Net } {
+fn greet(srv: Server, cx: Cx, raw: i32, tls: bool) -> bool needs { std.sys.Net } {
     let n = std.sync.Atomic.fetch_add(srv.clients, 1, .Relaxed)
     if n < cx.conf.maxclients.to_i64() && std.sync.Atomic.load(srv.stop, .Relaxed) == 0 { return true }
     let _ = std.sync.Atomic.fetch_sub(srv.clients, 1, .Relaxed)
@@ -148,7 +234,7 @@ fn greet(srv: Server, cx: Cx, raw: i32) -> bool needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
     let b = std.bytes.Bytes.new()
     b.push_bytes(b"-ERR max number of clients reached\r\n")
-    let _ = try std.sys.Net.send_from(fd, b, 0)
+    if !tls { let _ = try std.sys.Net.send_from(fd, b, 0) }
     std.sys.Net.close_quiet(move fd)
     false
 }
@@ -156,8 +242,8 @@ fn greet(srv: Server, cx: Cx, raw: i32) -> bool needs { std.sys.Net } {
 fn shut_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 
 /// Handles one letter for a connection of this reactor. New sockets come back through `fresh`.
-fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs { std.sys.Clock, Relief } {
-    if m.kind == .Adopt { fresh.push(m.to.to_i64().to_i32()); return }
+fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<Fresh>) needs { std.sys.Clock, Relief } {
+    if m.kind == .Adopt { fresh.push(Fresh { raw: (m.to & 0xffff_ffff).to_i64().to_i32(), tls: (m.to >> 32) != 0 }); return }
     if m.kind == .Safe { for i in std.mem.take(mut d.late) { d.dirty.push(i) }; return }
     if m.kind == .Anew { d.cx.c.epoch = 0; for i in 0..d.conns.len() { d.conns[i].hold = 0; d.conns[i].steps.clear(); if d.conns[i].open && !d.conns[i].away { d.dirty.push(i) } }; return }
     if m.kind == .Nudge {
@@ -217,12 +303,13 @@ fn Desk.open_mail(mut d: Desk, srv: Server, m: Mail, mut fresh: Vec<i32>) needs 
 /// What to do about a connection now: nothing, send what it is owed, or see it off.
 @derive(Copy, Eq) enum Next { Rest, Send, Part }
 
-fn Desk.next(mut d: Desk, srv: Server, i: u64, easing: bool) -> Next {
+fn Desk.next(mut d: Desk, srv: Server, i: u64, easing: bool) -> Next needs { Crypt } {
     if d.conns[i].fd < 0 { return .Rest }
     // Taking leave touches the data, which the script that runs now holds.
     if d.conns[i].away || (easing && (d.conns[i].broken || d.conns[i].quit)) { d.after.push(i); return .Rest }
     if d.conns[i].broken || d.conns[i].dead { return d.part_now(srv, i) }
     if d.conns[i].sending { return .Rest }
+    if d.conns[i].veil.len() > 0 { return d.next_veiled(srv, i) }
     if d.conns[i].o.b.len() > 0 {
         if d.conns[i].ripe(srv) > d.conns[i].sent { return .Send }
         d.wait_for_disk(srv, i)
@@ -259,11 +346,11 @@ fn collect(srv: Server, id: u64, sleep: bool) -> Vec<Mail> {
     got
 }
 
-fn hand_on(srv: Server, mut d: Desk, raw: i32, mut fresh: Vec<i32>) {
+fn hand_on(srv: Server, mut d: Desk, f: Fresh, mut fresh: Vec<Fresh>) {
     let n = srv.boxes.len()
     let to = d.turn % n
     d.turn += 1
-    if to == d.cx.id { fresh.push(raw) } else { send_to(srv, to, Mail { kind: .Adopt, to: raw.to_i64().to_u64(), data: [] }) }
+    if to == d.cx.id { fresh.push(f) } else { send_to(srv, to, Mail { kind: .Adopt, to: f.raw.to_i64().to_u64() | if f.tls { 1 << 32 } else { 0 }, data: [] }) }
 }
 
 // ---- io_uring ----
@@ -282,16 +369,17 @@ fn with_fd(raw: i32, f: (std.sys.NativeSocketFd) -> ()) needs { std.sys.Net } {
 
 linear struct RingFloor { d: Desk, u: std.sys.Uring }
 
-priv layer OnRing(srv: view Server, floor: view std.sync.Mutex<RingFloor>): Relief needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+priv layer OnRing(srv: view Server, floor: view std.sync.Mutex<RingFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     fn ease() { ease_ring(srv, floor) }
+    fn tls(c: TlsConf) -> str { renewed(srv, c) }
 }
 
-fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
-    std.sync.Mutex.with(floor) { mut f => provide { Relief.None } { let _ = ring_round(srv, mut f, true) } }
+fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
+    std.sync.Mutex.with(floor) { mut f => provide { Inner(srv) } { let _ = ring_round(srv, mut f, true) } }
 }
 
 /// Serves clients through a ring until the server stops. False when there is no ring to be had.
-pub fn run_ring(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     let first = std.os.from_raw(srv.raw[0])
     let .Some(nl) = std.sys.Net.native_fd(first) else { let _ = std.os.into_raw(move first); return false }
     let .Some(w) = std.sys.UringWake.open(nl) else { let _ = std.os.into_raw(move first); return false }
@@ -311,7 +399,7 @@ pub fn run_ring(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Clock
     true
 }
 
-fn ring_loop(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
+fn ring_loop(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
     loop {
         let go = true
         let loan: Vec<Loan> = []
@@ -352,9 +440,9 @@ fn silence(srv: Server, id: u64) {
 
 /// Once around: send what is ready, read the letters, wait for the kernel, do what came in. False
 /// when it is time to stop. `easing` is set when a script further up the stack holds the data.
-fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
+fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt, std.sys.Net, std.sys.Clock, std.os.Libc, Relief } {
     if easing && f.d.cx.ver == std.u64.MAX { let id = f.d.cx.id; f.d.cx = Cx.new(srv, id) }
-    let fresh: Vec<i32> = []
+    let fresh: Vec<Fresh> = []
     ring_flush(srv, mut f.d, mut f.u, easing)
     let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
     if mail.len() > 0 {
@@ -382,17 +470,18 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.s
                 f.d.conns[at].sent = 0
                 if e.res <= 0 { b.clear(); f.d.conns[at].broken = true }
                 else {
-                    bump(srv.meters.view_linear()[id], M_OUT, e.res.to_u64())
-                    f.d.conns[at].now.put += e.res.to_u64()
+                    f.d.count_out(srv, at, e.res.to_u64())
                     // Keep the emptied buffer for the next reply unless it grew large.
                     b.clear()
-                    if f.d.conns[at].o.b.len() == 0 && b.cap() <= 1_048_576 { f.d.conns[at].o.b = move b }
+                    if b.cap() > 1_048_576 {} else if f.d.conns[at].veil.len() > 0 { if f.d.conns[at].veil[0].wire.len() == 0 { f.d.conns[at].veil[0].wire = move b } }
+                    else if f.d.conns[at].o.b.len() == 0 { f.d.conns[at].o.b = move b }
                     if f.d.conns[at].share > 0 { f.d.report(srv, at) }
                 }
                 f.d.dirty.push(at)
             }
             T_ACCEPT => {
-                if e.res >= 0 { if greet(srv, f.d.cx, e.res) { hand_on(srv, mut f.d, e.res, mut fresh) } }
+                let tls = at >= srv.first_tls
+                if e.res >= 0 { if greet(srv, f.d.cx, e.res, tls) { hand_on(srv, mut f.d, Fresh { raw: e.res, tls }, mut fresh) } }
                 if std.sync.Atomic.load(srv.stop, .Relaxed) == 0 { with_fd(srv.raw[at]) { n => let _ = f.u.push_accept(n, (at << 3) | T_ACCEPT) } }
             }
             T_WAKE => ring_bell(srv, id, mut f.u)
@@ -403,11 +492,18 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { std.s
     true
 }
 
+/// Bytes have gone out. Those of encrypted connections were counted when they were encrypted.
+@inline
+fn Desk.count_out(mut d: Desk, srv: Server, i: u64, n: u64) {
+    if d.conns[i].veil.len() > 0 { return }
+    bump(srv.meters.view_linear()[d.cx.id], M_OUT, n)
+    d.conns[i].now.put += n
+}
+
 /// The kernel took only part of a large reply: sends the rest.
 @cold
 fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64, move b: std.bytes.Bytes, n: u64) needs { std.sys.Net } {
-    bump(srv.meters.view_linear()[d.cx.id], M_OUT, n)
-    d.conns[i].now.put += n
+    d.count_out(srv, i, n)
     let from = d.conns[i].sent + n
     d.conns[i].sent = from
     if d.conns[i].share > 0 { d.report(srv, i) }
@@ -423,7 +519,13 @@ fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64, move b: std
     }
     if sent { return }
     // No room in the ring: it goes ahead of what has been added since.
-    if back.try_pop() is .Some(x) { d.conns[i].unsend(x.view_of()[from..x.len()]) }
+    if back.try_pop() is .Some(x) {
+        if d.conns[i].veil.len() == 0 { d.conns[i].unsend(x.view_of()[from..x.len()]) } else {
+            x.consume(from)
+            x.push_bytes(d.conns[i].veil[0].wire)
+            d.conns[i].veil[0].wire = move x
+        }
+    }
     d.conns[i].sending = false
     d.conns[i].flying = 0
     d.conns[i].sent = 0
@@ -441,11 +543,11 @@ fn ring_bell(srv: Server, id: u64, mut u: std.sys.Uring) {
     }
 }
 
-fn ring_admit(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut fresh: Vec<i32>) needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+fn ring_admit(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut fresh: Vec<Fresh>) needs { Crypt, std.sys.Net, std.sys.Clock, std.os.Libc } {
     if fresh.len() == 0 { return }
-    for raw in std.mem.take(mut fresh) {
-        let slot = d.admit(srv, raw)
-        with_fd(raw) { n => u.tune_tcp(n) }
+    for f in std.mem.take(mut fresh) {
+        let slot = d.admit(srv, f)
+        with_fd(f.raw) { n => u.tune_tcp(n) }
         ring_arm(mut u, mut d.conns[slot])
     }
 }
@@ -459,14 +561,21 @@ fn ring_arm(mut u: std.sys.Uring, mut cn: Conn) needs { std.sys.Net } {
 }
 
 @inline
-fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { std.sys.Net, std.sys.Clock, Relief } {
+fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { Crypt, std.sys.Net, std.sys.Clock, Relief } {
     if res > 0 {
         let bid = (flags >> 16).to_u16()
-        if !d.conns[at].quit { u.copy_buf_into(bid, res.to_u32(), mut d.conns[at].rx) }
+        let last = false
+        if !d.conns[at].quit {
+            if d.conns[at].veil.len() == 0 { u.copy_buf_into(bid, res.to_u32(), mut d.conns[at].rx) }
+            else { u.copy_buf_into(bid, res.to_u32(), mut d.conns[at].veil[0].raw); last = d.unveil(srv, at) }
+        }
         u.recycle_buf(bid)
-        bump(srv.meters.view_linear()[d.cx.id], M_IN, res.to_u64())
-        d.conns[at].now.got += res.to_u64()
+        if d.conns[at].veil.len() == 0 {
+            bump(srv.meters.view_linear()[d.cx.id], M_IN, res.to_u64())
+            d.conns[at].now.got += res.to_u64()
+        }
         if !d.conns[at].away { d.feed(srv, at) }
+        if last { d.last_word(at) }
         if (flags & std.sys.URING_CQE_F_MORE) == 0 { ring_arm(mut u, mut d.conns[at]) }
     } else if res == -105 {
         // The kernel ran out of buffers; they are back by now.
@@ -479,7 +588,7 @@ fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, 
 }
 
 /// Sends what is ready, and lets go of connections that are done.
-fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) needs { std.sys.Net, std.sys.Clock } {
+fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) needs { Crypt, std.sys.Net, std.sys.Clock } {
     if d.dirty.len() == 0 { return }
     let list = std.mem.take(mut d.dirty)
     for i in list {
@@ -487,8 +596,10 @@ fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) need
             .Rest => {}
             .Part => { ring_part(srv, mut d, mut u, i); step_out(srv, d.cx.id) }
             .Send => {
-                let size = d.conns[i].ripe(srv)
-                let t = d.conns[i].portion(size)
+                let veiled = d.conns[i].veil.len() > 0
+                let size = if veiled { let l = d.lib; d.conns[i].seal(srv, d.cx.id, l); d.conns[i].veil[0].wire.len() } else { d.conns[i].ripe(srv) }
+                if size == 0 { d.dirty.push(i); continue }
+                let t = if veiled { std.mem.take(mut d.conns[i].veil[0].wire) } else { d.conns[i].portion(size) }
                 let ud = (i << 3) | T_SEND
                 let sent = false
                 let back: Vec<std.bytes.Bytes> = [move t]
@@ -500,7 +611,7 @@ fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) need
                         .Full { buf } => back.push(move buf)
                     }
                 }
-                if back.try_pop() is .Some(b) { d.conns[i].unsend(b); d.dirty.push(i) }
+                if back.try_pop() is .Some(b) { if veiled { d.conns[i].veil[0].wire = move b } else { d.conns[i].unsend(b) }; d.dirty.push(i) }
                 d.conns[i].sending = sent
                 if sent { d.conns[i].flying = size }
             }
@@ -510,13 +621,14 @@ fn ring_flush(srv: Server, mut d: Desk, mut u: std.sys.Uring, easing: bool) need
 
 /// Takes a connection that has ended through its last steps. The socket can only be closed once the
 /// kernel neither reads from nor writes to it any more.
-fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { std.sys.Net, std.sys.Clock } {
+fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { Crypt, std.sys.Net, std.sys.Clock } {
     if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
     if (d.conns[i].reading || d.conns[i].sending) && !d.conns[i].dead {
         d.conns[i].dead = true
         with_fd(d.conns[i].fd) { n => u.shutdown_rdwr(n) }
     }
     if !d.conns[i].reading && !d.conns[i].sending {
+        d.unwrap(i)
         shut_raw(d.conns[i].fd)
         d.conns[i].fd = -1
         d.free.push(i)
@@ -524,7 +636,7 @@ fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { std
 }
 
 /// Lets go of every connection when the server stops.
-fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net, std.sys.Clock } {
+fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { Crypt, std.sys.Net, std.sys.Clock } {
     let _ = u.push_cancel_any(T_OTHER)
     let _ = u.submit_and_wait(0)
     for i in 0..d.conns.len() {
@@ -556,23 +668,24 @@ fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { std.sys.Net,
         }
         if timed && tries > 8 { break }
     }
-    for i in 0..d.conns.len() { if d.conns[i].fd >= 0 { shut_raw(d.conns[i].fd); d.conns[i].fd = -1 } }
+    for i in 0..d.conns.len() { d.unwrap(i); if d.conns[i].fd >= 0 { shut_raw(d.conns[i].fd); d.conns[i].fd = -1 } }
 }
 
 // ---- polling ----
 
 struct PollFloor { d: Desk, p: std.sys.Poller }
 
-priv layer OnPoll(srv: view Server, floor: view std.sync.Mutex<PollFloor>): Relief needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+priv layer OnPoll(srv: view Server, floor: view std.sync.Mutex<PollFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     fn ease() { ease_poll(srv, floor) }
+    fn tls(c: TlsConf) -> str { renewed(srv, c) }
 }
 
-fn ease_poll(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
-    std.sync.Mutex.with(floor) { mut f => provide { Relief.None } { let _ = poll_round(srv, mut f, true) } }
+fn ease_poll(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
+    std.sync.Mutex.with(floor) { mut f => provide { Inner(srv) } { let _ = poll_round(srv, mut f, true) } }
 }
 
 /// Serves clients by asking the system which sockets are ready. False when even that fails.
-pub fn run_poll(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+pub fn run_poll(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, Relief } {
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
     let w = try { p.waker(std.sys.Token { raw: T_WAKE })? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Poll.close(mut p); return false } }
     let boxes = srv.boxes.view_linear()
@@ -584,6 +697,7 @@ pub fn run_poll(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Poll,
     for i in 0..d.conns.len() {
         if d.conns[i].fd < 0 { continue }
         if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
+        d.unwrap(i)
         shut_raw(d.conns[i].fd)
         d.conns[i].fd = -1
     }
@@ -592,7 +706,7 @@ pub fn run_poll(srv: Server, id: u64) -> bool needs { std.sys.Net, std.sys.Poll,
     true
 }
 
-fn poll_loop(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
+fn poll_loop(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
     loop {
         let go = true
         let loan: Vec<Loan> = []
@@ -612,9 +726,9 @@ fn poll_loop(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { std.sys.Net,
     }
 }
 
-fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
+fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, Relief } {
     if easing && f.d.cx.ver == std.u64.MAX { let id = f.d.cx.id; f.d.cx = Cx.new(srv, id) }
-    let fresh: Vec<i32> = []
+    let fresh: Vec<Fresh> = []
     poll_flush(srv, mut f.d, mut f.p, easing)
     let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
     if mail.len() > 0 {
@@ -644,41 +758,64 @@ fn poll_round(srv: Server, mut f: PollFloor, easing: bool) -> bool needs { std.s
     true
 }
 
-fn poll_accept(srv: Server, mut d: Desk, at: u64, mut fresh: Vec<i32>) needs { std.sys.Net } {
+fn poll_accept(srv: Server, mut d: Desk, at: u64, mut fresh: Vec<Fresh>) needs { std.sys.Net } {
+    let tls = at >= srv.first_tls
     let l = std.os.from_raw(srv.raw[at])
     for _ in 0..64 {
         let fd: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(l)?)) } catch { std.sys.IoError { .. } => .None }
         let .Some(raw) = fd else { break }
-        if greet(srv, d.cx, raw) { hand_on(srv, mut d, raw, mut fresh) }
+        if greet(srv, d.cx, raw, tls) { hand_on(srv, mut d, Fresh { raw, tls }, mut fresh) }
     }
     let _ = std.os.into_raw(move l)
 }
 
-fn poll_admit(srv: Server, mut d: Desk, mut p: std.sys.Poller, mut fresh: Vec<i32>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
-    for raw in std.mem.take(mut fresh) {
-        let slot = d.admit(srv, raw)
-        let ok = (try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: (slot << 3) | T_RECV }, std.sys.Interest.of(.Readable))).is_ok()
+fn poll_admit(srv: Server, mut d: Desk, mut p: std.sys.Poller, mut fresh: Vec<Fresh>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } {
+    for f in std.mem.take(mut fresh) {
+        let slot = d.admit(srv, f)
+        let ok = (try std.sys.Poll.register(mut p, f.raw, std.sys.Token { raw: (slot << 3) | T_RECV }, std.sys.Interest.of(.Readable))).is_ok()
         if !ok { d.conns[slot].broken = true; d.dirty.push(slot) }
     }
 }
 
-fn poll_recv(srv: Server, mut d: Desk, at: u64) needs { std.sys.Net, std.sys.Clock, Relief } {
+fn poll_recv(srv: Server, mut d: Desk, at: u64) needs { Crypt, std.sys.Net, std.sys.Clock, Relief } {
     let fd = std.os.from_raw(d.conns[at].fd)
     let n: u64 = 0
     let state: u64 = 0
-    try { n = std.sys.Net.recv_upto(fd, mut d.conns[at].rx, 65_536)?; if n == 0 { state = 1 } } catch {
+    let veiled = d.conns[at].veil.len() > 0
+    try { n = if veiled { std.sys.Net.recv_upto(fd, mut d.conns[at].veil[0].raw, 65_536)? } else { std.sys.Net.recv_upto(fd, mut d.conns[at].rx, 65_536)? }; if n == 0 { state = 1 } } catch {
         std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, .UnexpectedEof => state = 1, _ => state = 2 }
     }
     let _ = std.os.into_raw(move fd)
     if state == 1 { d.last_word(at); d.conns[at].deaf = true } else if state == 2 { d.conns[at].broken = true }
     if n > 0 {
-        bump(srv.meters.view_linear()[d.cx.id], M_IN, n)
-        d.conns[at].now.got += n
+        if !veiled { bump(srv.meters.view_linear()[d.cx.id], M_IN, n); d.conns[at].now.got += n }
+        let last = false
+        if veiled { if d.conns[at].quit { d.conns[at].veil[0].raw.clear() } else { last = d.unveil(srv, at) } }
         if !d.conns[at].away { d.feed(srv, at) }
+        if last { d.last_word(at) }
     }
 }
 
-fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Encrypts and sends until everything has gone or the socket takes no more, which it answers.
+fn Desk.send_veiled(mut d: Desk, srv: Server, i: u64, fd: std.os.Fd) -> bool needs { std.sys.Net, Crypt } {
+    let l = d.lib
+    loop {
+        d.conns[i].seal(srv, d.cx.id, l)
+        if d.conns[i].broken || d.conns[i].veil[0].wire.len() == 0 { return false }
+        while d.conns[i].veil[0].at < d.conns[i].veil[0].wire.len() {
+            let n: u64 = 0
+            try { n = std.sys.Net.send_from(fd, d.conns[i].veil[0].wire, d.conns[i].veil[0].at)? } catch {
+                std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => { d.conns[i].broken = true; return false } }
+            }
+            if n == 0 { return true }
+            d.conns[i].veil[0].at += n
+        }
+        d.conns[i].veil[0].at = 0
+        d.conns[i].veil[0].wire.clear()
+    }
+}
+
+fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if d.dirty.len() == 0 { return }
     let list = std.mem.take(mut d.dirty)
     for i in list {
@@ -686,7 +823,9 @@ fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) nee
         if step == .Send {
             let fd = std.os.from_raw(d.conns[i].fd)
             let full = false
-            let end = d.conns[i].ripe(srv)
+            let veiled = d.conns[i].veil.len() > 0
+            if veiled { full = d.send_veiled(srv, i, fd) }
+            let end = if veiled { 0 } else { d.conns[i].ripe(srv) }
             while d.conns[i].sent < end && !full {
                 let n: u64 = 0
                 try {
@@ -701,7 +840,7 @@ fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) nee
                 if n == 0 { full = true }
             }
             let _ = std.os.into_raw(move fd)
-            if d.conns[i].sent >= d.conns[i].o.b.len() {
+            if veiled {} else if d.conns[i].sent >= d.conns[i].o.b.len() {
                 d.conns[i].sent = 0
                 d.conns[i].steps.clear()
                 if d.conns[i].o.b.cap() > 1_048_576 { d.conns[i].o.b = std.bytes.Bytes.new() } else { d.conns[i].o.b.clear() }
@@ -720,12 +859,14 @@ fn poll_flush(srv: Server, mut d: Desk, mut p: std.sys.Poller, easing: bool) nee
                 if want == 1 { w = w.with(.Writable) }
                 let _ = try std.sys.Poll.modify(mut p, d.conns[i].fd, std.sys.Token { raw: (i << 3) | T_RECV }, w)
             }
-            if d.conns[i].broken || (d.conns[i].quit && d.conns[i].o.b.len() == 0) { step = d.next(srv, i, easing) }
+            if veiled && !full { step = d.next(srv, i, easing); if step == .Send { d.dirty.push(i) } }
+            else if d.conns[i].broken || (d.conns[i].quit && d.conns[i].o.b.len() == 0) { step = d.next(srv, i, easing) }
         }
         if step == .Part {
             if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
             step_out(srv, d.cx.id)
             let _ = try std.sys.Poll.deregister(mut p, d.conns[i].fd)
+            d.unwrap(i)
             shut_raw(d.conns[i].fd)
             d.conns[i].fd = -1
             d.free.push(i)

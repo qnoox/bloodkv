@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [clients]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [clients]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
@@ -10,12 +10,12 @@
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), and a
 #            replica that has to end up with the same data
-#   valkey   the test suite of Valkey 8.0.6
+#   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   clients  client libraries in eight languages, and a shell
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey clients)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls clients)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -56,6 +56,10 @@ fuzz() {
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null; return $r
 }
 valkey() { tests/valkey/run.sh "$bin"; }
+valkey-tls() {
+  echo "package require tls" | tclsh > /dev/null 2>&1 || { echo "left out: no tcl-tls"; return; }
+  TLS=1 tests/valkey/run.sh "$bin"
+}
 clients() { tests/clients/run.sh "$bin"; }
 
 for p in "${parts[@]}"; do say "$p"; "$p" || bad+=("$p"); done

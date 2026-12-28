@@ -29,7 +29,7 @@ Teams reach for a key-value server for caches, sessions, queues, rate limits, lo
 ## 4. Principles
 
 1. **Compatible first.** If Redis has a command for it, we use its name, its arguments and its replies. New commands only where Redis has no answer.
-2. **Zero dependencies.** Only the Blood standard library and Blood's own first-party packages. No C sources, no `unsafe`.
+2. **Zero dependencies.** Only the Blood standard library and Blood's own first-party packages. No C sources, no `unsafe`. One exception, for those who ask for it: with `tls-port` the system's OpenSSL is loaded.
 3. **Safe by default.** Persistence on. Loopback only until a password is set. Bounded input everywhere.
 4. **Measured claims only.** Every performance or durability statement in the README has a script in the repo that reproduces it.
 5. **Small modules with sealed powers.** The engine package declares `caps: []`, so the compiler guarantees it cannot open a file or a socket.
@@ -127,7 +127,7 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 | Risk | Mitigation |
 |---|---|
 | Blood is pre-alpha and changes often | Pin the toolchain version. Keep the code in plain forms. Say so in the README |
-| Blood's crypto and TLS are unaudited | No TLS claim. Recommend a proxy or a private network. Use only hashing |
+| Blood's crypto and TLS are unaudited | Use only its hashing. For TLS load OpenSSL, which has been under attack for decades, and only where TLS is wanted |
 | Compatibility is endless | The differential fuzzer and Valkey suite decide what is done, not opinion |
 | Scripts are slower than in Redis, whose interpreter is C | Say so. The built-in primitives remove most reasons to script |
 

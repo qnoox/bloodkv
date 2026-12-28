@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -89,6 +91,25 @@ func main() {
 		eq(keys >= 6, true)
 		eq(len(must(r.Do(ctx, "HISTORY", "k").Slice())) >= 1, true)
 		eq(must(r.Do(ctx, "LOCK", "mutex", "me", 1000).Int64()) > 0, true)
+		r.Close()
+	}
+	if port := os.Getenv("TLS_PORT"); port != "" {
+		trusted := x509.NewCertPool()
+		eq(trusted.AppendCertsFromPEM(must(os.ReadFile(os.Getenv("CA")))), true)
+		r := redis.NewClient(&redis.Options{Addr: "localhost:" + port, TLSConfig: &tls.Config{RootCAs: trusted, ServerName: "localhost"}})
+		big := strings.Repeat("x", 300000)
+		eq(must(r.Set(ctx, "big", big, 0).Result()), "OK")
+		eq(must(r.Get(ctx, "big").Result()), big)
+		cmds := must(r.Pipelined(ctx, func(p redis.Pipeliner) error {
+			for i := 0; i < 1000; i++ {
+				p.Incr(ctx, "m")
+			}
+			return nil
+		}))
+		eq(cmds[999].(*redis.IntCmd).Val(), int64(1000))
+		r.Close()
+		r = redis.NewClient(&redis.Options{Addr: "localhost:" + port, TLSConfig: &tls.Config{}, MaxRetries: -1})
+		eq(strings.Contains(r.Ping(ctx).Err().Error(), "certificate"), true)
 		r.Close()
 	}
 	fmt.Printf("go-redis %s: %d checks\n", redis.Version(), checks)
