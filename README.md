@@ -11,20 +11,26 @@
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-d1293d" alt="written in Blood"></a>
   <img src="https://img.shields.io/badge/dependencies-0-d1293d" alt="no dependencies">
   <a href="docs/compatibility.md"><img src="https://img.shields.io/badge/speaks-Redis_·_HTTP_·_MCP-d1293d" alt="speaks Redis, HTTP and MCP"></a>
+  <a href="#help-wanted"><img src="https://img.shields.io/badge/help-wanted-2e7d32" alt="help wanted"></a>
 </p>
 
 <p align="center">
   <a href="#start">Start</a> ·
   <a href="#any-language">Any language</a> ·
   <a href="#what-is-in-it">What is in it</a> ·
+  <a href="#examples">Examples</a> ·
   <a href="#speed">Speed</a> ·
   <a href="#can-i-trust-it">Can I trust it?</a> ·
-  <a href="#documentation">Documentation</a>
+  <a href="#documentation">Documentation</a> ·
+  <a href="#help-wanted"><b>Help wanted</b></a>
 </p>
 
 BloodKV is a database in one 4 MB file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
+
+> [!IMPORTANT]
+> **Help is wanted!** BloodKV is young, and there is more to do than one pair of hands can. Ten minutes are enough to be of use, and much of it needs no code: [here is what you could do](#help-wanted).
 
 ## Start
 
@@ -142,10 +148,10 @@ curl localhost:6379/json.get/user:1/name
 | `JSON.SET` `JSON.GET` … | Documents, with JSONPath |
 | `VADD` `VSIM` … | Vector search, with filters on attributes |
 
-**[One port for everything.](docs/http.md)** The Redis protocol, commands over HTTP in the shape of Upstash's API, live events for browsers, `/metrics` for Prometheus, and `/mcp` for agents, who get a memory with an undo button:
+**[One port for everything.](docs/http.md)** The Redis protocol, commands over HTTP in the shape of Upstash's API, live events for browsers, `/metrics` for Prometheus, and `/mcp` for AI agents, who get a memory with an undo button:
 
-```sh
-claude mcp add --transport http bloodkv http://localhost:6379/mcp
+```json
+{ "mcpServers": { "bloodkv": { "type": "http", "url": "http://localhost:6379/mcp" } } }
 ```
 
 **A dashboard,** part of the binary, with a timeline next to every key:
@@ -172,6 +178,8 @@ claude mcp add --transport http bloodkv http://localhost:6379/mcp
 
 **[Takeover by itself.](docs/failover.md)** Three `bloodkv sentinel` watch over them. When the first server dies, hangs or runs out of disk, a replica takes over within seconds, and clients find it. It is the protocol of Redis Sentinel, so your client library already knows it.
 
+![The first server is killed while somebody writes. After three seconds writing goes on with another one, and nothing that was confirmed is lost.](docs/images/failover.svg)
+
 **[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
@@ -179,6 +187,34 @@ import { open } from "./bloodkv.mjs";
 const db = await open();
 db("ZADD", "scores", 10, "ann");
 ```
+
+## Examples
+
+A board that several people move cards on at once, with a slider that shows it as it was. It is [one HTML file](examples/board.html) without a backend:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/board-dark.gif">
+  <img src="docs/images/board-light.gif" alt="Cards move in both of two windows. Then the slider in one goes back in time, and the board as it was is brought back.">
+</picture>
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="examples/seats.php"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/seats-dark.png">
+  <img src="docs/images/seats-light.png" alt="A plan of the seats in a cinema">
+</picture></a><br><b><a href="examples/seats.php">Seats</a></b> that nobody gets twice. PHP</td>
+<td width="50%" valign="top"><a href="examples/chat.html"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/chat-dark.png">
+  <img src="docs/images/chat-light.png" alt="Two people chat">
+</picture></a><br><b><a href="examples/chat.html">A chat</a></b> without a backend. HTML</td>
+</tr>
+<tr>
+<td valign="top"><a href="examples/leaderboard.go"><img src="docs/images/leaderboard.svg" alt="Eight players with their scores, and how many places each has gone up or down"></a><br><b><a href="examples/leaderboard.go">A leaderboard</a></b> that knows who is climbing. Go</td>
+<td valign="top"><a href="examples/orders.rs"><img src="docs/images/orders.svg" alt="Three workers make nine orders. Bob drops one and is gone, and somebody else makes it."></a><br><b><a href="examples/orders.rs">Orders</a></b> that survive the worker who drops them. Rust</td>
+</tr>
+</table>
+
+[All of them](examples), with a search that forgives typing errors, an agent's memory, a job queue, a rate-limited API, switches for features, a visitor counter, a deployment lock and the engine inside your own program.
 
 ## Speed
 
@@ -205,10 +241,25 @@ By default it listens on your machine only, and it refuses to start on a network
 
 **What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
+## Help wanted
+
+I would love to have company here. Pick whatever fits, and if you get stuck, [ask](https://github.com/qnoox/bloodkv/issues).
+
+| You have | You could |
+|---|---|
+| **Ten minutes** | Run it with a program of yours, and [say how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml). Give the [issues](https://github.com/qnoox/bloodkv/issues) you care about a thumbs-up |
+| **A machine I do not have** | [Windows](https://github.com/qnoox/bloodkv/issues/3), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
+| **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
+| **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22): [a few commands](https://github.com/qnoox/bloodkv/issues/9), [Bloom filters](https://github.com/qnoox/bloodkv/issues/6), [npm and PyPI](https://github.com/qnoox/bloodkv/issues/18). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [backups](https://github.com/qnoox/bloodkv/issues/12), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **A suspicious mind** | Try to make it lose data |
+
+You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).
+
 ## Documentation
 
 - [Commands](docs/commands.md)
-- [Examples](examples): a web API, a job queue, a deployment lock, a chat without a backend
+- [Examples](examples) in nine languages
 - [Time travel](docs/time-travel.md)
 - [Queues, locks, limits, caches](docs/building-blocks.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
@@ -221,8 +272,6 @@ By default it listens on your machine only, and it refuses to start on a network
 - [How it works](docs/internals.md)
 - [The plan it was built from](docs/PRD.md)
 
-## Taking part
+## Licence
 
-[CONTRIBUTING.md](CONTRIBUTING.md) says how to build and test. Good places to start: a binding for your language on top of the C library, or a client that `tests/clients` does not have yet.
-
-MIT licence. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis or Valkey.
+MIT. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis or Valkey.

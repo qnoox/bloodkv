@@ -42,9 +42,13 @@ Open `http://localhost:6379` in a browser: keys of every type, a timeline for ea
 
 `/mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over streamable HTTP:
 
-```sh
-claude mcp add --transport http bloodkv http://localhost:6379/mcp
+```json
+{ "mcpServers": { "bloodkv": { "type": "http", "url": "http://localhost:6379/mcp" } } }
 ```
+
+Most agents read a file like that; others ask for the address only.
+
+![The calls of an agent: it writes a note, spoils it, looks at its history and brings the first version back](images/agent.svg)
 
 | Tool | |
 |---|---|
@@ -52,7 +56,7 @@ claude mcp add --transport http bloodkv http://localhost:6379/mcp
 | `key_history`, `undo` | What a key used to be, and a way back when the agent gets it wrong |
 | `run_command` | Everything else, vector search and JSON documents included |
 
-Add `--header "Authorization: Bearer PASSWORD"` when there is a password. To keep an agent to its own keys, give it a user: `ACL SETUSER agent on >secret ~agent:* +@all -@admin`, and `Bearer agent:secret`.
+When there is a password, add `"headers": { "Authorization": "Bearer PASSWORD" }`. To keep an agent to its own keys, give it a user: `ACL SETUSER agent on >secret ~agent:* +@all -@admin`, and `Bearer agent:secret`.
 
 ## Web pages from elsewhere
 
