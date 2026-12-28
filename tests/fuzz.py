@@ -8,6 +8,7 @@ Prints every kind of difference once, with the commands that led there.
 import argparse
 import multiprocessing
 import random
+import re
 import sys
 import time
 
@@ -33,7 +34,7 @@ def num():
 
 
 def flt():
-    return pick(0, 1, 2, 3, -1, 1.5, 0.1, 2.25, -3.75, 1e10, "inf", "-inf", 1e-7, 123456.789, 3)
+    return pick(0, 1, 2, 3, -1, 1.5, 0.1, 2.25, -3.75, 1e10, "inf", "-inf", 1e-7, 123456.789, 3, 1766890000000000, 1e18)
 
 
 def val():
@@ -197,7 +198,33 @@ def wkey():
     return "w%d" % R.randint(0, 3)
 
 
-# Hashes that stay small enough for the compact form, or just outgrow it.
+def skey():
+    return "%s%d" % (pick("t", "t", "n"), R.randint(0, 2))
+
+
+def smem(k):
+    """Sets called n hold whole numbers, with an exception now and then."""
+    return (lambda: R.randint(-5, pick(9, 40, 300))) if k[0] == "n" and R.random() < 0.99 else wide
+
+
+def with_set(name, f):
+    k = skey()
+    return [name, k] + f(smem(k))
+
+
+def lkey():
+    return "v%d" % R.randint(0, 2)
+
+
+def ukey():
+    return "u%d" % R.randint(0, 2)
+
+
+def score():
+    return pick(num(), R.randint(0, 9), R.randint(0, 200) / 2, R.randint(0, 100000), "inf", "-inf") if R.random() < 0.9 else 5
+
+
+# Collections that stay small enough for the compact form, or just outgrow it.
 SMALL = [
     lambda: ["HSET", wkey()] + pairs(wide, short, 1, 12),
     lambda: ["HSET", wkey()] + pairs(wide, short, 1, 40),
@@ -222,6 +249,69 @@ SMALL = [
     lambda: ["SORT", wkey() + "l", "BY", "w*->field:1", "GET", "w*->f1", "GET", "#"] + opt("ALPHA"),
     lambda: ["RPUSH", wkey() + "l", R.randint(0, 3)] if R.random() < 0.2 else ["DEL", wkey() + "l"],
     lambda: ["DEL", wkey()],
+]
+
+SMALL_SETS = [
+    lambda: with_set("SADD", lambda f: rep(f, 1, 12)),
+    lambda: with_set("SADD", lambda f: rep(f, 1, 60)),
+    lambda: with_set("SADD", lambda f: [f()]),
+    lambda: with_set("SREM", lambda f: rep(f, 1, 6)),
+    lambda: with_set("SREM", lambda f: rep(f, 1, 60)),
+    lambda: with_set("SISMEMBER", lambda f: [f()]),
+    lambda: with_set("SMISMEMBER", lambda f: rep(f, 1, 9)),
+    lambda: ["SMEMBERS", skey()],
+    lambda: ["SCARD", skey()],
+    lambda: ["SPOP", skey(), 1000] if R.random() < 0.3 else ["SRANDMEMBER", skey(), 1000],
+    lambda: ["SSCAN", skey(), 0, "COUNT", 1000] + opt("MATCH", pick("*1*", "f*", "field:?")),
+    lambda: ["SMOVE", skey(), skey(), wide()],
+    lambda: [pick("SINTER", "SUNION", "SDIFF"), skey(), skey()],
+    lambda: [pick("SINTERSTORE", "SUNIONSTORE", "SDIFFSTORE"), "t%d" % R.randint(0, 2), skey(), skey()],
+    lambda: ["SINTERCARD", 2, skey(), skey()],
+    lambda: ["SORT", skey(), "ALPHA"],
+    lambda: ["OBJECT", "ENCODING", "n%d" % R.randint(0, 2)],
+    lambda: ["DEL", skey()],
+]
+
+SMALL_LISTS = [
+    lambda: [pick("LPUSH", "RPUSH"), lkey()] + rep(pick(wide, short), 1, 5),
+    lambda: [pick("LPUSH", "RPUSH"), lkey()] + rep(wide, 1, 40),
+    lambda: [pick("LPUSH", "RPUSH"), lkey(), b"z" * pick(100, 1000, 5000, 9000)] if R.random() < 0.1 else ["LLEN", lkey()],
+    lambda: [pick("LPOP", "RPOP"), lkey()] + opt(R.randint(1, 60)),
+    lambda: [pick("LPOP", "RPOP"), lkey()],
+    lambda: ["LRANGE", lkey(), R.randint(-9, 60), R.randint(-9, 200)],
+    lambda: ["LRANGE", lkey(), 0, -1],
+    lambda: ["LINDEX", lkey(), R.randint(-140, 140)],
+    lambda: ["LSET", lkey(), R.randint(-140, 140), pick(wide, short)()],
+    lambda: ["LINSERT", lkey(), pick("BEFORE", "AFTER"), wide(), short()],
+    lambda: ["LREM", lkey(), R.randint(-3, 3), wide()],
+    lambda: ["LTRIM", lkey(), R.randint(0, 5), R.randint(-20, 127)],
+    lambda: ["LPOS", lkey(), wide(), "RANK", pick(1, 2, -1, -2), "COUNT", R.randint(0, 3)],
+    lambda: ["LMOVE", lkey(), lkey(), pick("LEFT", "RIGHT"), pick("LEFT", "RIGHT")],
+    lambda: ["LMPOP", 2, lkey(), lkey(), pick("LEFT", "RIGHT"), "COUNT", R.randint(1, 9)],
+    lambda: ["COPY", lkey(), lkey(), "REPLACE"],
+]
+
+SMALL_ZSETS = [
+    lambda: ["ZADD", ukey()] + pairs(score, wide, 1, 12),
+    lambda: ["ZADD", ukey()] + pairs(score, wide, 1, 60),
+    lambda: ["ZADD", ukey()] + pick([], ["NX"], ["XX"], ["GT"], ["LT", "CH"]) + [score(), wide()],
+    lambda: ["ZINCRBY", ukey(), pick(1, -3, 0.5, 1000), wide()],
+    lambda: ["ZREM", ukey()] + rep(wide, 1, 6),
+    lambda: ["ZREM", ukey()] + rep(wide, 1, 60),
+    lambda: ["ZSCORE", ukey(), wide()],
+    lambda: [pick("ZRANK", "ZREVRANK"), ukey(), wide()] + opt("WITHSCORE"),
+    lambda: ["ZRANGE", ukey(), R.randint(-9, 60), R.randint(-9, 200)] + opt("REV") + opt("WITHSCORES"),
+    lambda: ["ZRANGE", ukey(), 0, -1, "WITHSCORES"],
+    lambda: ["ZRANGEBYSCORE", ukey(), score(), score(), "WITHSCORES"] + opt("LIMIT", R.randint(0, 5), R.randint(-1, 20)),
+    lambda: ["ZCOUNT", ukey(), score(), score()],
+    lambda: [pick("ZPOPMIN", "ZPOPMAX"), ukey()] + opt(R.randint(1, 60)),
+    lambda: ["ZREMRANGEBYRANK", ukey(), R.randint(0, 100), R.randint(-9, 120)],
+    lambda: ["ZREMRANGEBYSCORE", ukey(), R.randint(0, 9), R.randint(0, 20)],
+    lambda: ["ZSCAN", ukey(), 0, "COUNT", 1000] + opt("MATCH", pick("*1*", "f*", "field:?")),
+    lambda: [pick("ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"), ukey(), 2, ukey(), pick(ukey, skey)()],
+    lambda: ["ZRANGESTORE", ukey(), ukey(), R.randint(0, 9), R.randint(0, 200)],
+    lambda: ["OBJECT", "ENCODING", ukey()],
+    lambda: ["COPY", ukey(), ukey(), "REPLACE"],
 ]
 
 SETS = [
@@ -424,7 +514,7 @@ def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
 
-FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL, "small": SMALL}
+FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL, "small": SMALL + SMALL_SETS + SMALL_LISTS + SMALL_ZSETS}
 FAMILIES = list(FAMILY.values())
 FAMILY["acl"] = ACL  # by itself only: it has no keys
 
@@ -440,6 +530,10 @@ def norm(c, r):
     if isinstance(r, list):
         if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
             return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
+        if name == "SSCAN":
+            return r[0], sorted(r[1])
+        if name == "ZSCAN":  # Valkey has a spelling of its own here once the set is large
+            return r[0], sorted(zip(r[1][::2], map(number, r[1][1::2])), key=repr)
         if name == "HSCAN":
             return r[0], sorted(zip(r[1][::2], map(rough, r[1][1::2])), key=repr)
         if name in UNORDERED:
@@ -454,13 +548,22 @@ def deep(r):
 
 
 def rough(x):
-    """Numbers by value: 7.0 prints 0.1 as 0.10000000000000001. In a HyperLogLog, the count Redis
-    keeps in the header may be missing."""
+    """In a HyperLogLog, the count Redis keeps in the header may be missing. BloodKV has no minus
+    zero. Numbers have to be the same to the letter, except next to Redis 7.0, which prints 0.1 as
+    0.10000000000000001."""
     if isinstance(x, bytes) and x[:4] == b"HYLL":
         return x[:8] + x[16:]
+    if to_the_letter and x != b"-0":
+        # With this many digits, two spellings can be equally short and mean the same.
+        return ("f", float(x)) if isinstance(x, bytes) and re.fullmatch(rb"-?\d+\.\d+", x) and len(x) > 16 else x
+    return number(x)
+
+
+def number(x):
+    """By value where it looks like a number."""
     if x == b"-0":
         return b"0"
-    if isinstance(x, bytes) and 0 < len(x) < 40 and (b"." in x or b"e" in x):
+    if isinstance(x, bytes) and 0 < len(x) < 40 and (b"." in x or b"e" in x or len(x) > 15):
         try:
             return ("f", float("%.15g" % float(x)))
         except ValueError:
@@ -502,6 +605,7 @@ def xinfo(r):
 
 
 loose_words = False
+to_the_letter = False
 HISTORY = 14
 
 
@@ -512,11 +616,12 @@ def dump(conn, k):
 
 
 def worker(db, a, out):
-    global loose_words, HISTORY
+    global loose_words, to_the_letter, HISTORY
     loose_words, HISTORY = a.loose, a.history
     seed = a.seed * 1000 + db
     R.seed(seed)
     ours, theirs = Conn(a.ours), Conn(a.theirs)
+    to_the_letter = b"valkey_version" in theirs.call("INFO", "server")
     for c in (ours, theirs):
         c.call("SELECT", db)
         c.call("FLUSHDB")
