@@ -182,6 +182,48 @@ HASHES = [
     lambda: ["HRANDFIELD", key("h"), 1000, "WITHVALUES"],
 ]
 
+
+
+def wide():
+    """One of many short names: collections that grow up to and past the size where they change shape."""
+    return b"%s%d" % (pick(b"", b"f", b"field:"), R.randint(0, pick(9, 9, 40, 170)))
+
+
+def short():
+    return pick(num(), b"v" * R.randint(0, 9), b"w" * pick(1, 30, 64), b"q" * (65 if R.random() < 0.01 else 3))
+
+
+def wkey():
+    return "w%d" % R.randint(0, 3)
+
+
+# Hashes that stay small enough for the compact form, or just outgrow it.
+SMALL = [
+    lambda: ["HSET", wkey()] + pairs(wide, short, 1, 12),
+    lambda: ["HSET", wkey()] + pairs(wide, short, 1, 40),
+    lambda: ["HSET", wkey(), wide(), short()],
+    lambda: ["HSETNX", wkey(), wide(), short()],
+    lambda: ["HGET", wkey(), wide()],
+    lambda: ["HMGET", wkey()] + rep(wide, 1, 20),
+    lambda: ["HGETALL", wkey()],
+    lambda: ["HVALS", wkey()],
+    lambda: ["HLEN", wkey()],
+    lambda: ["HEXISTS", wkey(), wide()],
+    lambda: ["HSTRLEN", wkey(), wide()],
+    lambda: ["HDEL", wkey()] + rep(wide, 1, 6),
+    lambda: ["HDEL", wkey()] + rep(wide, 1, 60),
+    lambda: ["HINCRBY", wkey(), wide(), pick(1, -7, 100000)],
+    lambda: ["HINCRBYFLOAT", wkey(), pick("n1", "n2"), exact()],
+    lambda: ["HRANDFIELD", wkey(), 1000, "WITHVALUES"],
+    lambda: ["HSCAN", wkey(), 0, "COUNT", 1000] + opt("MATCH", pick("*1*", "f*", "field:?")),
+    lambda: ["OBJECT", "ENCODING", wkey()],
+    lambda: ["COPY", wkey(), wkey(), "REPLACE"],
+    lambda: ["RENAME", wkey(), wkey()],
+    lambda: ["SORT", wkey() + "l", "BY", "w*->field:1", "GET", "w*->f1", "GET", "#"] + opt("ALPHA"),
+    lambda: ["RPUSH", wkey() + "l", R.randint(0, 3)] if R.random() < 0.2 else ["DEL", wkey() + "l"],
+    lambda: ["DEL", wkey()],
+]
+
 SETS = [
     lambda: ["SADD", key("e")] + rep(val),
     lambda: ["SADD", key("e")] + rep(lambda: R.randint(0, 9)),
@@ -382,7 +424,7 @@ def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
 
-FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL}
+FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL, "small": SMALL}
 FAMILIES = list(FAMILY.values())
 FAMILY["acl"] = ACL  # by itself only: it has no keys
 
@@ -398,6 +440,8 @@ def norm(c, r):
     if isinstance(r, list):
         if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
             return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
+        if name == "HSCAN":
+            return r[0], sorted(zip(r[1][::2], map(rough, r[1][1::2])), key=repr)
         if name in UNORDERED:
             return sorted(map(rough, r), key=repr)
     return deep(r)

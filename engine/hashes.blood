@@ -1,4 +1,7 @@
 /// Hashes, with an optional expiry on every field.
+///
+/// Small ones are packed (see `pack.blood`): a field, its value, the next field, and so on. Large
+/// ones, and all whose fields expire, are a `Hash`. The functions from `fields` to `cut` hide which.
 namespace engine
 
 pub struct HEnt { b: Vec<u8>, n: u32, exp: i64 } // field ++ value
@@ -34,13 +37,15 @@ pub fn Hash.put(mut h: Hash, sk: std.crypto.SipKey, f: [u8], v: [u8], keep: bool
             if !keep { h.d.ents[i].exp = 0 }
             false
         }
-        .None => {
-            let b = field_pair(f, v)
-            h.bytes += room(b)
-            let _ = h.d.add(sk, HEnt { b: move b, n: f.len().to_u32(), exp: 0 })
-            true
-        }
+        .None => { h.add(sk, f, v); true }
     }
+}
+
+/// Adds a field that is not there yet.
+fn Hash.add(mut h: Hash, sk: std.crypto.SipKey, f: [u8], v: [u8]) {
+    let b = field_pair(f, v)
+    h.bytes += room(b)
+    let _ = h.d.add(sk, HEnt { b: move b, n: f.len().to_u32(), exp: 0 })
 }
 
 pub fn Hash.remove(mut h: Hash, sk: std.crypto.SipKey, i: u64) {
@@ -56,6 +61,113 @@ fn Hash.retime(mut h: Hash) {
 
 @inline
 fn Shard.hid(s: Shard, db: u64, i: u64) -> u64 { s.ks[db].ents[i].id.to_u64() }
+
+/// How many fields the hash at `i` has.
+@inline
+fn Shard.fields(s: Shard, db: u64, i: u64) -> u64 {
+    if s.is_packed(db, i) { s.packed_len(db, i) } else { s.hashes.items[s.hid(db, i)].d.len() }
+}
+
+/// Where a field is, by its index among the others. Good until the hash changes.
+@inline
+fn Shard.field(s: Shard, db: u64, i: u64, f: [u8]) -> Option<Slot> {
+    let e = s.ks[db].ents[i]
+    if e.id >= PACKED { return find_item(.Hash, e.blob, e.klen.to_u64(), (e.id - PACKED).to_u64(), f) }
+    match s.hashes.items[e.id].d.find(s.sk, f) { .Some(j) => .Some(Slot { j, at: 0 }), .None => .None }
+}
+
+/// The value of a field.
+@inline
+fn Shard.value(s: Shard, db: u64, i: u64, x: Slot) -> [u8] from { s } {
+    if s.is_packed(db, i) {
+        let at = x.at
+        return value_of(item(s.ks[db].ents[i].blob, mut at))
+    }
+    s.hashes.items[s.hid(db, i)].d.ents[x.j].val()
+}
+
+/// The value in a field's item.
+@inline
+fn value_of(x: [u8]) -> [u8] from { x } { x[1 + x[0].to_u64()..x.len()] }
+
+/// When a field expires, 0 for never.
+@inline
+fn Shard.field_exp(s: Shard, db: u64, i: u64, x: Slot) -> i64 {
+    if s.is_packed(db, i) { 0 } else { s.hashes.items[s.hid(db, i)].d.ents[x.j].exp }
+}
+
+/// Hands over every field, its value and when it expires.
+fn Shard.each_field(s: Shard, db: u64, i: u64, f: ([u8], [u8], i64) -> ()) {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED {
+        for x in s.hashes.items[e.id].d.ents { f(Keyed.key(x), x.val(), x.exp) }
+        return
+    }
+    let at = e.klen.to_u64()
+    for _ in 0..(e.id - PACKED).to_u64() {
+        let x = item(e.blob, mut at)
+        f(name_of(.Hash, x), value_of(x), 0)
+    }
+}
+
+/// Bytes of a field and its value in a packed hash.
+@inline
+fn field_size(f: [u8], v: [u8]) -> u64 { item_size(1 + f.len() + v.len()) }
+
+/// Whether this field may go into a packed hash.
+@inline
+fn Shard.field_fits(s: Shard, f: [u8], v: [u8]) -> bool {
+    f.len() <= s.cfg.hash_val && v.len() <= s.cfg.hash_val && f.len() < 256
+}
+
+/// Moves a packed hash into a table.
+fn Shard.hash_table(mut s: Shard, db: u64, i: u64) {
+    if !s.is_packed(db, i) { return }
+    let h = Hash.new()
+    let sk = s.sk
+    s.each_field(db, i) { f, v, _ => h.add(sk, f, v) }
+    let id = s.hashes.put(move h)
+    s.unpacked(db, i, id)
+}
+
+/// Sets a field and clears its expiry unless `keep`. True when the field is new.
+fn Shard.put_field(mut s: Shard, db: u64, i: u64, f: [u8], v: [u8], keep: bool) -> bool {
+    if s.is_packed(db, i) {
+        let n = s.packed_len(db, i)
+        let key = s.ks[db].ents[i].klen.to_u64()
+        if s.field_fits(f, v) && s.ks[db].ents[i].blob.len() - key + field_size(f, v) <= PACK_MAX {
+            let lead: [u8; 1] = [f.len().to_u8()]
+            let x = Parts { lead: lead[0..1], name: f, tail: v }
+            if find_item(.Hash, s.ks[db].ents[i].blob, key, n, f) is .Some(at) {
+                set_item(mut s.ks[db].ents[i].blob, key, n, at, x)
+                return false
+            }
+            if n < s.cfg.hash_max {
+                put_item(.Hash, mut s.ks[db].ents[i].blob, key, n, n, x)
+                s.ks[db].ents[i].id += 1
+                return true
+            }
+        }
+        s.hash_table(db, i)
+    }
+    s.hashes.items[s.ks[db].ents[i].id].put(s.sk, f, v, keep)
+}
+
+/// Takes a field out. Others may change their places.
+fn Shard.cut(mut s: Shard, db: u64, i: u64, x: Slot) {
+    if !s.is_packed(db, i) { s.hashes.items[s.ks[db].ents[i].id].remove(s.sk, x.j); return }
+    let n = s.packed_len(db, i)
+    let key = s.ks[db].ents[i].klen.to_u64()
+    cut_item(mut s.ks[db].ents[i].blob, key, n, x)
+    s.ks[db].ents[i].id -= 1
+}
+
+/// Sets when a field expires, which only a table can keep.
+fn Shard.time_field(mut s: Shard, db: u64, i: u64, f: [u8], exp: i64) {
+    s.hash_table(db, i)
+    let id = s.hid(db, i)
+    if s.hashes.items[id].d.find(s.sk, f) is .Some(j) { s.hashes.items[id].set_exp(j, exp) }
+}
 
 /// Drops fields whose time is up. False when that emptied the hash and the key is gone.
 fn Shard.expire_fields(mut s: Shard, mut c: Call, i: u64) -> bool {
@@ -85,7 +197,7 @@ fn Shard.expire_fields(mut s: Shard, mut c: Call, i: u64) -> bool {
 fn Shard.look_hash(mut s: Shard, mut c: Call, k: K) -> Option<u64> fails { Bad } {
     let .Some(i) = s.look(mut c, k, .Hash)? else { return .None }
     if (s.ks[c.db].ents[i].flags & F_TTL) != 0 && !s.expire_fields(mut c, i) { return .None }
-    .Some(s.hid(c.db, i))
+    .Some(i)
 }
 
 @inline
@@ -95,20 +207,20 @@ fn Shard.edit_hash(mut s: Shard, mut c: Call, k: K) -> Option<u64> fails { Bad }
     .Some(i)
 }
 
-fn Shard.hash_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+/// The hash at `k`, or a new one with room for `more` bytes.
+fn Shard.hash_for(mut s: Shard, mut c: Call, k: K, more: u64) -> u64 fails { Bad } {
     if s.edit_hash(mut c, k)? is .Some(i) { return i }
-    let id = s.hashes.put(Hash.new())
-    s.make(mut c, k, .Hash, b"", id)
+    s.make_packed(mut c, k, .Hash, more)
 }
 
 @inline
 fn Shard.hash_grew(mut s: Shard, db: u64, i: u64, longest: u64) {
     if (s.ks[db].ents[i].flags & F_BIG) != 0 { return }
-    if longest > s.cfg.hash_val || s.hashes.items[s.hid(db, i)].d.len() > s.cfg.hash_max { s.flag(db, i, F_BIG) }
+    if longest > s.cfg.hash_val || s.fields(db, i) > s.cfg.hash_max { s.flag(db, i, F_BIG) }
 }
 
 fn Shard.hash_done(mut s: Shard, mut c: Call, i: u64, name: str) {
-    if s.hashes.items[s.hid(c.db, i)].d.len() == 0 {
+    if s.fields(c.db, i) == 0 {
         if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_HASH, name) }
         s.drop_at(mut c, i, N_GENERIC, "del")
     } else { s.changed(mut c, i, N_HASH, name) }
@@ -119,16 +231,18 @@ fn cmd_hset(mut s: Shard, mut c: Call, a: Args, mut o: Out, old_style: bool) fai
     if a.n() % 2 != 0 {
         fail Bad { msg: if old_style { "ERR wrong number of arguments for 'hmset' command" } else { "ERR wrong number of arguments for 'hset' command" } }
     }
-    let i = s.hash_for(mut c, key_at(c.h, a, 1))?
-    let id = s.hid(c.db, i)
-    let fresh: u64 = 0
     let longest: u64 = 0
+    let more = index_size(a.n() / 2 - 1)
+    for j in 2..a.n() {
+        let n = a.get(j).len()
+        longest = std.num.max(longest, n)
+        more += n + 1
+    }
+    let i = s.hash_for(mut c, key_at(c.h, a, 1), more)?
+    let fresh: u64 = 0
     let j: u64 = 2
     while j < a.n() {
-        let f = a.get(j)
-        let v = a.get(j + 1)
-        longest = std.num.max(longest, std.num.max(f.len(), v.len()))
-        if s.hashes.items[id].put(s.sk, f, v, false) { fresh += 1 }
+        if s.put_field(c.db, i, a.get(j), a.get(j + 1), false) { fresh += 1 }
         j += 2
     }
     s.hash_grew(c.db, i, longest)
@@ -139,10 +253,10 @@ fn cmd_hset(mut s: Shard, mut c: Call, a: Args, mut o: Out, old_style: bool) fai
 fn cmd_hsetnx(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let k = key_at(c.h, a, 1)
     if s.edit_hash(mut c, k)? is .Some(i) {
-        if s.hashes.items[s.hid(c.db, i)].d.find(s.sk, a.get(2)).is_some() { o.int(0); return }
+        if s.field(c.db, i, a.get(2)).is_some() { o.int(0); return }
     }
-    let i = s.hash_for(mut c, k)?
-    let _ = s.hashes.items[s.hid(c.db, i)].put(s.sk, a.get(2), a.get(3), false)
+    let i = s.hash_for(mut c, k, field_size(a.get(2), a.get(3)))?
+    let _ = s.put_field(c.db, i, a.get(2), a.get(3), false)
     s.hash_grew(c.db, i, std.num.max(a.get(2).len(), a.get(3).len()))
     s.changed(mut c, i, N_HASH, "hset")
     o.int(1)
@@ -150,9 +264,9 @@ fn cmd_hsetnx(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 @inline
 fn cmd_hget(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let .Some(id) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.nil(); return }
-    match s.hashes.items[id].d.find(s.sk, a.get(2)) {
-        .Some(j) => o.bulk(s.hashes.items[id].d.ents[j].val())
+    let .Some(i) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.nil(); return }
+    match s.field(c.db, i, a.get(2)) {
+        .Some(p) => o.bulk(s.value(c.db, i, p))
         .None => o.nil()
     }
 }
@@ -160,10 +274,10 @@ fn cmd_hget(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 fn cmd_hmget(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let found = s.look_hash(mut c, key_at(c.h, a, 1))?
     o.arr(a.n() - 2)
-    for i in 2..a.n() {
-        let .Some(id) = found else { o.nil(); continue }
-        match s.hashes.items[id].d.find(s.sk, a.get(i)) {
-            .Some(j) => o.bulk(s.hashes.items[id].d.ents[j].val())
+    for j in 2..a.n() {
+        let .Some(i) = found else { o.nil(); continue }
+        match s.field(c.db, i, a.get(j)) {
+            .Some(p) => o.bulk(s.value(c.db, i, p))
             .None => o.nil()
         }
     }
@@ -172,22 +286,21 @@ fn cmd_hmget(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 /// `HGETALL`, `HKEYS` and `HVALS`.
 fn cmd_hgetall(mut s: Shard, mut c: Call, a: Args, mut o: Out, keys: bool, vals: bool) fails { Bad } {
     let found = s.look_hash(mut c, key_at(c.h, a, 1))?
-    let n = if found is .Some(id) { s.hashes.items[id].d.len() } else { 0 }
+    let n = if found is .Some(i) { s.fields(c.db, i) } else { 0 }
     if keys && vals { o.map(n) } else { o.arr(n) }
-    let .Some(id) = found else { return }
-    for j in 0..n {
-        if keys { o.bulk(Keyed.key(s.hashes.items[id].d.ents[j])) }
-        if vals { o.bulk(s.hashes.items[id].d.ents[j].val()) }
+    let .Some(i) = found else { return }
+    s.each_field(c.db, i) { f, v, _ =>
+        if keys { o.bulk(f) }
+        if vals { o.bulk(v) }
     }
 }
 
 fn cmd_hdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.edit_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
-    let id = s.hid(c.db, i)
     let gone: u64 = 0
     for j in 2..a.n() {
-        if s.hashes.items[id].d.find(s.sk, a.get(j)) is .Some(f) {
-            s.hashes.items[id].remove(s.sk, f)
+        if s.field(c.db, i, a.get(j)) is .Some(p) {
+            s.cut(c.db, i, p)
             gone += 1
         }
     }
@@ -196,30 +309,29 @@ fn cmd_hdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 }
 
 fn cmd_hexists(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let .Some(id) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
-    o.int(if s.hashes.items[id].d.find(s.sk, a.get(2)).is_some() { 1 } else { 0 })
+    let .Some(i) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
+    o.int(if s.field(c.db, i, a.get(2)).is_some() { 1 } else { 0 })
 }
 
 fn cmd_hlen(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let .Some(id) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
-    o.len(s.hashes.items[id].d.len())
+    let .Some(i) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
+    o.len(s.fields(c.db, i))
 }
 
 fn cmd_hstrlen(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let .Some(id) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
-    match s.hashes.items[id].d.find(s.sk, a.get(2)) {
-        .Some(j) => o.len(s.hashes.items[id].d.ents[j].val().len())
+    let .Some(i) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.int(0); return }
+    match s.field(c.db, i, a.get(2)) {
+        .Some(p) => o.len(s.value(c.db, i, p).len())
         .None => o.int(0)
     }
 }
 
 fn cmd_hincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let by = a.int(3)?
-    let i = s.hash_for(mut c, key_at(c.h, a, 1))?
-    let id = s.hid(c.db, i)
+    let i = s.hash_for(mut c, key_at(c.h, a, 1), field_size(a.get(2), a.get(3)))?
     let old: i64 = 0
-    if s.hashes.items[id].d.find(s.sk, a.get(2)) is .Some(j) {
-        let .Some(x) = parse_int(s.hashes.items[id].d.ents[j].val()) else { fail Bad { msg: "ERR hash value is not an integer" } }
+    if s.field(c.db, i, a.get(2)) is .Some(p) {
+        let .Some(x) = parse_int(s.value(c.db, i, p)) else { fail Bad { msg: "ERR hash value is not an integer" } }
         old = x
     }
     if (by > 0 && old > std.i64.MAX - by) || (by < 0 && old < std.i64.MIN - by) {
@@ -227,7 +339,7 @@ fn cmd_hincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     }
     let buf: [u8; 24] = [0; 24]
     let at = put_int(mut buf, old + by)
-    let _ = s.hashes.items[id].put(s.sk, a.get(2), buf[at..24], true)
+    let _ = s.put_field(c.db, i, a.get(2), buf[at..24], true)
     s.hash_grew(c.db, i, a.get(2).len())
     s.changed(mut c, i, N_HASH, "hincrby")
     o.int(old + by)
@@ -240,15 +352,14 @@ fn cmd_hincrbyfloat(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad 
     let v: Vec<u8> = []
     let had = false
     if s.edit_hash(mut c, k)? is .Some(i) {
-        let id = s.hid(c.db, i)
-        if s.hashes.items[id].d.find(s.sk, a.get(2)) is .Some(j) {
-            v = add_float(s.hashes.items[id].d.ents[j].val(), a.get(3), "ERR hash value is not a float")?
+        if s.field(c.db, i, a.get(2)) is .Some(p) {
+            v = add_float(s.value(c.db, i, p), a.get(3), "ERR hash value is not a float")?
             had = true
         }
     }
     if !had { v = add_float(b"0", a.get(3), "")? }
-    let i = s.hash_for(mut c, k)?
-    let _ = s.hashes.items[s.hid(c.db, i)].put(s.sk, a.get(2), v, true)
+    let i = s.hash_for(mut c, k, field_size(a.get(2), v))?
+    let _ = s.put_field(c.db, i, a.get(2), v, true)
     s.hash_grew(c.db, i, std.num.max(a.get(2).len(), v.len()))
     s.changed(mut c, i, N_HASH, "hincrbyfloat")
     o.bulk(v)
@@ -278,15 +389,30 @@ fn rand_count(d: [u8]) -> i64 fails { Bad } {
     n
 }
 
+/// The `j`-th field of a hash and, when asked for, its value.
+fn Shard.show_field(s: Shard, c: Call, i: u64, j: u64, with: bool, mut o: Out) {
+    let e = s.ks[c.db].ents[i]
+    if e.id < PACKED {
+        let x = s.hashes.items[e.id].d.ents[j]
+        o.bulk(Keyed.key(x))
+        if with { o.bulk(x.val()) }
+        return
+    }
+    let at = slot(e.blob, e.klen.to_u64(), (e.id - PACKED).to_u64(), j).at
+    let x = item(e.blob, mut at)
+    o.bulk(name_of(.Hash, x))
+    if with { o.bulk(value_of(x)) }
+}
+
 fn cmd_hrandfield(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let with = false
     if a.n() == 4 { if a.is(3, b"withvalues") { with = true } else { fail Bad { msg: SYNTAX } } }
     if a.n() > 4 { fail Bad { msg: SYNTAX } }
     let count = if a.n() > 2 { rand_count(a.get(2))? } else { 1 }
     let found = s.look_hash(mut c, key_at(c.h, a, 1))?
-    let .Some(id) = found else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
-    let n = s.hashes.items[id].d.len()
-    if a.n() == 2 { let j = s.rng.below(n); o.bulk(Keyed.key(s.hashes.items[id].d.ents[j])); return }
+    let .Some(i) = found else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
+    let n = s.fields(c.db, i)
+    if a.n() == 2 { let j = s.rng.below(n); s.show_field(c, i, j, false, mut o); return }
     if count < 0 {
         let k = (0 - count).to_u64()
         o.arr(if with && !o.v3 { k * 2 } else { k })
@@ -294,8 +420,7 @@ fn cmd_hrandfield(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } 
             if o.full() { return }
             let j = s.rng.below(n)
             if with && o.v3 { o.arr(2) }
-            o.bulk(Keyed.key(s.hashes.items[id].d.ents[j]))
-            if with { o.bulk(s.hashes.items[id].d.ents[j].val()) }
+            s.show_field(c, i, j, with, mut o)
         }
         return
     }
@@ -303,8 +428,7 @@ fn cmd_hrandfield(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } 
     if with && !o.v3 { o.arr(picks.len() * 2) } else { o.arr(picks.len()) }
     for j in picks {
         if with && o.v3 { o.arr(2) }
-        o.bulk(Keyed.key(s.hashes.items[id].d.ents[j]))
-        if with { o.bulk(s.hashes.items[id].d.ents[j].val()) }
+        s.show_field(c, i, j, with, mut o)
     }
 }
 
@@ -325,6 +449,13 @@ fn Hash.set_exp(mut h: Hash, j: u64, exp: i64) {
     if old != 0 && old == h.next && exp != old { h.retime() }
 }
 
+/// Fields of a hash got or lost their time.
+fn Shard.retimed(mut s: Shard, db: u64, i: u64) {
+    if s.is_packed(db, i) { return }
+    s.hashes.items[s.ks[db].ents[i].id].retime()
+    s.flag(db, i, F_TTL)
+}
+
 /// `HEXPIRE key time [NX|XX|GT|LT] FIELDS n field ...` and its three siblings.
 fn cmd_hexpire(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool, name: str) fails { Bad } {
     let v = a.int(2)?
@@ -340,20 +471,18 @@ fn cmd_hexpire(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: b
     let found = s.edit_hash(mut c, key_at(c.h, a, 1))?
     o.arr(a.n() - from)
     let .Some(i) = found else { for _ in from..a.n() { o.int(-2) }; return }
-    let id = s.hid(c.db, i)
     let hits: u64 = 0
     for f in from..a.n() {
-        let .Some(j) = s.hashes.items[id].d.find(s.sk, a.get(f)) else { o.int(-2); continue }
-        let old = s.hashes.items[id].d.ents[j].exp
+        let .Some(p) = s.field(c.db, i, a.get(f)) else { o.int(-2); continue }
+        let old = s.field_exp(c.db, i, p)
         let no = (cond == 1 && old != 0) || (cond == 2 && old == 0) || (cond == 3 && (old == 0 || v <= old)) || (cond == 4 && old != 0 && v >= old)
         if no { o.int(0); continue }
         hits += 1
-        if v <= c.now { s.hashes.items[id].remove(s.sk, j); o.int(2) }
-        else { s.hashes.items[id].set_exp(j, v); o.int(1) }
+        if v <= c.now { s.cut(c.db, i, p); o.int(2) }
+        else { s.time_field(c.db, i, a.get(f), v); o.int(1) }
     }
     if hits == 0 { return }
-    s.hashes.items[id].retime()
-    s.flag(c.db, i, F_TTL)
+    s.retimed(c.db, i)
     s.hash_done(mut c, i, if v <= c.now { "hdel" } else { "hexpire" })
 }
 
@@ -363,9 +492,9 @@ fn cmd_httl(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool
     let found = s.look_hash(mut c, key_at(c.h, a, 1))?
     o.arr(a.n() - from)
     for f in from..a.n() {
-        let .Some(id) = found else { o.int(-2); continue }
-        let .Some(j) = s.hashes.items[id].d.find(s.sk, a.get(f)) else { o.int(-2); continue }
-        let exp = s.hashes.items[id].d.ents[j].exp
+        let .Some(i) = found else { o.int(-2); continue }
+        let .Some(p) = s.field(c.db, i, a.get(f)) else { o.int(-2); continue }
+        let exp = s.field_exp(c.db, i, p)
         if exp == 0 { o.int(-1); continue }
         let v = if at { exp } else { exp - c.now }
         o.int(if secs { if at { v / 1000 } else { (v + 999) / 1000 } } else { v })
@@ -379,10 +508,9 @@ fn cmd_hpersist(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let hits: u64 = 0
     for f in from..a.n() {
         let .Some(i) = found else { o.int(-2); continue }
-        let id = s.hid(c.db, i)
-        let .Some(j) = s.hashes.items[id].d.find(s.sk, a.get(f)) else { o.int(-2); continue }
-        if s.hashes.items[id].d.ents[j].exp == 0 { o.int(-1); continue }
-        s.hashes.items[id].set_exp(j, 0)
+        let .Some(p) = s.field(c.db, i, a.get(f)) else { o.int(-2); continue }
+        if s.field_exp(c.db, i, p) == 0 { o.int(-1); continue }
+        s.time_field(c.db, i, a.get(f), 0)
         hits += 1
         o.int(1)
     }
@@ -397,10 +525,9 @@ fn cmd_hgetdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let gone: u64 = 0
     for f in from..a.n() {
         let .Some(i) = found else { o.nil(); continue }
-        let id = s.hid(c.db, i)
-        let .Some(j) = s.hashes.items[id].d.find(s.sk, a.get(f)) else { o.nil(); continue }
-        o.bulk(s.hashes.items[id].d.ents[j].val())
-        s.hashes.items[id].remove(s.sk, j)
+        let .Some(p) = s.field(c.db, i, a.get(f)) else { o.nil(); continue }
+        o.bulk(s.value(c.db, i, p))
+        s.cut(c.db, i, p)
         gone += 1
     }
     if gone > 0 { if found is .Some(i) { s.hash_done(mut c, i, "hdel") } }
@@ -418,17 +545,16 @@ fn cmd_hgetex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let hits: u64 = 0
     for f in from..a.n() {
         let .Some(i) = found else { o.nil(); continue }
-        let id = s.hid(c.db, i)
-        let .Some(j) = s.hashes.items[id].d.find(s.sk, a.get(f)) else { o.nil(); continue }
-        o.bulk(s.hashes.items[id].d.ents[j].val())
+        let .Some(p) = s.field(c.db, i, a.get(f)) else { o.nil(); continue }
+        o.bulk(s.value(c.db, i, p))
         if exp < 0 { continue }
-        if exp == 0 && s.hashes.items[id].d.ents[j].exp == 0 { continue }
+        if exp == 0 && s.field_exp(c.db, i, p) == 0 { continue }
         hits += 1
-        if exp != 0 && exp <= c.now { s.hashes.items[id].remove(s.sk, j) } else { s.hashes.items[id].set_exp(j, exp) }
+        if exp != 0 && exp <= c.now { s.cut(c.db, i, p) } else { s.time_field(c.db, i, a.get(f), exp) }
     }
     if hits == 0 { return }
     let .Some(i) = found else { return }
-    if exp > 0 { s.flag(c.db, i, F_TTL) }
+    if exp > 0 { s.retimed(c.db, i) }
     s.hash_done(mut c, i, if exp == 0 { "hpersist" } else { "hexpire" })
 }
 
@@ -453,27 +579,22 @@ fn cmd_hsetex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         let found = s.edit_hash(mut c, k)?
         let j = from
         while j < a.n() {
-            let has = if found is .Some(i) { s.hashes.items[s.hid(c.db, i)].d.find(s.sk, a.get(j)).is_some() } else { false }
+            let has = if found is .Some(i) { s.field(c.db, i, a.get(j)).is_some() } else { false }
             if has == nx { o.int(0); return }
             j += 2
         }
     }
-    let i = s.hash_for(mut c, k)?
-    let id = s.hid(c.db, i)
+    let i = s.hash_for(mut c, k, 0)?
     let longest: u64 = 0
     let j = from
     while j < a.n() {
         longest = std.num.max(longest, std.num.max(a.get(j).len(), a.get(j + 1).len()))
-        let _ = s.hashes.items[id].put(s.sk, a.get(j), a.get(j + 1), keep)
-        if exp != 0 {
-            if s.hashes.items[id].d.find(s.sk, a.get(j)) is .Some(e) {
-                if exp <= c.now { s.hashes.items[id].remove(s.sk, e) } else { s.hashes.items[id].set_exp(e, exp) }
-            }
-        }
+        let _ = s.put_field(c.db, i, a.get(j), a.get(j + 1), keep)
+        if exp > c.now { s.time_field(c.db, i, a.get(j), exp) }
+        else if exp != 0 { if s.field(c.db, i, a.get(j)) is .Some(p) { s.cut(c.db, i, p) } }
         j += 2
     }
-    s.hashes.items[id].retime()
-    if exp != 0 { s.flag(c.db, i, F_TTL) }
+    if exp != 0 { s.retimed(c.db, i) } else if !s.is_packed(c.db, i) { s.hashes.items[s.ks[c.db].ents[i].id].retime() }
     s.hash_grew(c.db, i, longest)
     s.hash_done(mut c, i, "hset")
     o.int(1)
@@ -521,12 +642,27 @@ fn cmd_hscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let cur = cursor(a.get(2))?
     let q = scan_opts(a, 3)?
     o.arr(2)
-    let .Some(id) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.bulk(b"0"); o.arr(0); return }
+    let .Some(i) = s.look_hash(mut c, key_at(c.h, a, 1))? else { o.bulk(b"0"); o.arr(0); return }
+    let n: u64 = 0
+    if s.is_packed(c.db, i) {
+        // A packed hash is small enough to go out in one piece.
+        o.bulk(b"0")
+        let mark = o.b.len()
+        s.each_field(c.db, i) { f, v, _ =>
+            if q.pat == 0 || glob(a.get(q.pat), f, false) {
+                o.bulk(f)
+                n += 1
+                if !q.novalues { o.bulk(v); n += 1 }
+            }
+        }
+        o.wrap(mark, '*', n)
+        return
+    }
+    let id = s.hid(c.db, i)
     let at = s.hashes.items[id].d.scan_from(cur)
     let end = if at > q.count && (s.hashes.items[id].d.len() > SMALL) { at - q.count } else { 0 }
     put_cursor(mut o, end)
     let mark = o.b.len()
-    let n: u64 = 0
     for j in end..at {
         let f = Keyed.key(s.hashes.items[id].d.ents[j])
         if q.pat > 0 && !glob(a.get(q.pat), f, false) { continue }
