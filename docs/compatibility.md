@@ -2,7 +2,7 @@
 
 Compatible with Redis 7.2 and Valkey 8 as clients see them. This is how that is tested, all of it by `tests/run.sh`:
 
-- **Valkey's own test suite.** 43 units of the suite of Valkey 8.0.6, 2,659 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
+- **Valkey's own test suite.** 49 units of the suite of Valkey 8.0.6, 2,830 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
 - **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey and compares every reply, in ten families of commands. A run counts as passed at zero differences, and if a replica holds the same data in the end.
 - **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
 
