@@ -243,8 +243,8 @@ def test_a_replica_on_a_full_disk():
         d.fill(spare=100_000)
         for i in range(200):
             x.call("set", "k%d" % i, str(i) * 1000)
-        x.call("set", "last", 1)
         until(lambda: "No space left on device" in d.s.output())
+        x.call("set", "last", 1)
         time.sleep(1.2)
         eq(y.call("get", "first"), b"1"); eq(y.call("get", "last"), None)
         assert y.call("role")[4] < x.call("role")[1]
