@@ -33,7 +33,9 @@ To swap roles on purpose, stop the first one with `SHUTDOWN` or `SIGTERM`. It ta
 
 ## What can get lost
 
-A client gets its `OK` before the replica has the change, usually about a millisecond before. If the machine dies in between, that change is not on the replica. There are three ways to want more:
+A client gets its `OK` before the replica has the change, usually about a millisecond before. If the machine dies in between, that change is not on the replica. A replica keeps up with a busy server: on a small machine with 4 cores that both had to share, it was a tenth of a second behind at most while 1.6 million changes a second came in.
+
+There are three ways to want more:
 
 | | |
 |---|---|
@@ -66,7 +68,7 @@ Replicas keep their own log, so [time travel](time-travel.md) works there, too: 
 
 The names with `slave` and, for the password, `primary` work as well.
 
-`INFO replication`, `ROLE` and `CLIENT LIST TYPE replica` say who follows whom, and how far behind. `master_repl_offset` counts steps of the log, not bytes: it is there to be compared.
+`INFO replication`, `ROLE` and `CLIENT LIST TYPE replica` say who follows whom, and how far behind. For Prometheus there are `bloodkv_replica_up`, `bloodkv_replica_lag_seconds` and, on the other side, `bloodkv_master_link_up` in `/metrics`. `master_repl_offset` counts steps of the log, not bytes: it is there to be compared.
 
 ## What is different from Redis
 

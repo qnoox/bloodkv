@@ -380,9 +380,7 @@ def test_databases():
 
 
 def test_numbers_for_prometheus():
-    with Server() as s:
-        w = Web(s.port)
-        w.get("/set/a/1"); w.get("/get/a"); w.get("/nope")
+    def numbers(w):
         code, b = w.ask("GET", "/metrics")
         eq(code, 200)
         seen = {}
@@ -392,8 +390,20 @@ def test_numbers_for_prometheus():
             assert m, l
             assert m[1] + (m[2] or "") not in seen, l
             seen[m[1] + (m[2] or "")] = float(m[3])
+        return seen
+
+    with Server() as s, Server() as t:
+        w = Web(s.port)
+        w.get("/set/a/1"); w.get("/get/a"); w.get("/nope")
+        seen = numbers(w)
         eq((seen["bloodkv_up"], seen['bloodkv_commands_total{command="set"}'], seen['bloodkv_db_keys{db="0"}'], seen['bloodkv_errors_total{kind="ERR"}']), (1, 1, 1, 1))
         assert seen["bloodkv_used_memory"] > 0
+        w = Web(t.port)
+        w.get("/replicaof/127.0.0.1/%d" % s.port)
+        until(lambda: numbers(w).get("bloodkv_master_link_up") == 1)
+        until(lambda: numbers(Web(s.port)).get('bloodkv_replica_up{replica="127.0.0.1:%d"}' % t.port) == 1)
+        seen = numbers(Web(s.port))
+        eq((seen["bloodkv_connected_slaves"], seen['bloodkv_replica_lag_seconds{replica="127.0.0.1:%d"}' % t.port], seen["bloodkv_sync_full"]), (1, 0, 1))
 
 
 def test_agents():
