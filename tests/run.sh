@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [clients]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
@@ -11,11 +11,12 @@
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), and a
 #            replica that has to end up with the same data
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
+#   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls clients)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel clients)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -29,7 +30,7 @@ export -f file; export out
 unit() {
   export PATH="$HOME/.blood/bin:$PATH"
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
-  local r=0; for p in engine store lua; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 embed() { tests/embed/run.sh "$bin"; }
@@ -59,6 +60,12 @@ valkey() { tests/valkey/run.sh "$bin"; }
 valkey-tls() {
   echo "package require tls" | tclsh > /dev/null 2>&1 || { echo "left out: no tcl-tls"; return; }
   TLS=1 tests/valkey/run.sh "$bin"
+}
+sentinel() {
+  command -v tclsh > /dev/null || { echo "left out: no tclsh"; return; }
+  tests/valkey/sentinel.sh "$bin" || return 1
+  echo "package require tls" | tclsh > /dev/null 2>&1 || { echo "encrypted: left out, no tcl-tls"; return; }
+  echo "encrypted:"; TLS=1 tests/valkey/sentinel.sh "$bin"
 }
 clients() { tests/clients/run.sh "$bin"; }
 

@@ -20,6 +20,8 @@ pub struct Disk {
     on: std.sync.Atomic<u64>         // changes are being logged
     root: std.sync.Mutex<store.Root> // where that log begins
     broken: std.sync.Atomic<u64>
+    spare: std.sync.Mutex<store.Spare> // what is in no file, for the thread that feeds the replicas
+    lent: std.sync.Atomic<u64>       // the last frame in there, or 0
     why: std.sync.Mutex<str>
     log_bytes: std.sync.Atomic<u64>
     snap_bytes: std.sync.Atomic<u64>
@@ -43,14 +45,14 @@ pub fn Disk.new() -> Disk {
     Disk {
         synced: std.sync.Atomic.new(0), written: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0),
         turn: std.sync.Mutex.new(0), asked: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), want_snap: std.sync.Atomic.new(0), snaps: std.sync.Atomic.new(0), covered: std.sync.Atomic.new(0), rewrite: std.sync.Atomic.new(0), snapping: std.sync.Atomic.new(0),
-        last_snap: std.sync.Atomic.new(0), snap_ok: std.sync.Atomic.new(1), on: std.sync.Atomic.new(0), root: std.sync.Mutex.new(store.Root { since: 0, mark: store.NOWHERE }), broken: std.sync.Atomic.new(0), why: std.sync.Mutex.new(""),
+        last_snap: std.sync.Atomic.new(0), snap_ok: std.sync.Atomic.new(1), on: std.sync.Atomic.new(0), root: std.sync.Mutex.new(store.Root { since: 0, mark: store.NOWHERE }), broken: std.sync.Atomic.new(0), spare: std.sync.Mutex.new(store.Spare.new()), lent: std.sync.Atomic.new(0), why: std.sync.Mutex.new(""),
         log_bytes: std.sync.Atomic.new(0), snap_bytes: std.sync.Atomic.new(0), settled: std.sync.Atomic.new(0), syncs: std.sync.Atomic.new(0), misses: std.sync.Atomic.new(0), calls: std.sync.Atomic.new(0), called: std.sync.Atomic.new(0),
         safe: std.sync.Atomic.new(1), parting: std.sync.Atomic.new(0), unsaved: std.sync.Atomic.new(0), leaving: std.sync.Mutex.new([]), until: std.sync.Atomic.new(0), errands: std.sync.Channel.unbounded()
     }
 }
 
 pub fn Disk.close(move d: Disk) {
-    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, covered, rewrite, snapping, last_snap, snap_ok, on, root, broken, why, log_bytes, snap_bytes, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands } = move d
+    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, covered, rewrite, snapping, last_snap, snap_ok, on, root, broken, spare, lent, why, log_bytes, snap_bytes, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands } = move d
     let _ = std.sync.Mutex.into_inner(move why)
     let _ = std.sync.Mutex.into_inner(move root)
     let _ = std.sync.Atomic.into_inner(move synced)
@@ -66,6 +68,8 @@ pub fn Disk.close(move d: Disk) {
     let _ = std.sync.Atomic.into_inner(move snapping)
     let _ = std.sync.Atomic.into_inner(move last_snap)
     let _ = std.sync.Atomic.into_inner(move snap_ok)
+    let _ = std.sync.Mutex.into_inner(move spare)
+    let _ = std.sync.Atomic.into_inner(move lent)
     let _ = std.sync.Atomic.into_inner(move on)
     let _ = std.sync.Atomic.into_inner(move broken)
     let _ = std.sync.Atomic.into_inner(move log_bytes)
@@ -178,14 +182,14 @@ pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
         let got: Option<store.Store> = try open_store(srv, cx, cx.conf.dir, false)
         match move got {
             .Some(s) => {
-                note_fault(srv, "")
+                note_fault(srv, cx, "")
                 if stand(srv) != ALONE { s.follow(srv.db, cx.clock.us(), true) }
                 write_on(srv, mut cx, move s)
                 return
             }
             .None => {
                 if role && stand(srv) == ALONE { refuse_role(srv, "cannot use ${cx.conf.dir}") }
-                note_fault(srv, "cannot use ${cx.conf.dir}")
+                note_fault(srv, cx, "cannot use ${cx.conf.dir}")
                 std.sync.Atomic.store(srv.disk.snapping, 0, .Release)
                 report(srv, calls, false, meter(srv, M_CHANGES))
             }
@@ -220,6 +224,19 @@ fn taped(srv: Server, cx: Cx, mut alone: i64) -> bool {
         if cx.conf.tape_us > 0 && cx.c.us - alone > cx.conf.tape_us { std.sync.Atomic.store(srv.pair.tape, 0, .Release); alone = 0 }
     }
     std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0
+}
+
+/// How long to wait before the next try to write. When it takes files with everything in them, and the log is only
+/// for replicas, which get it from memory meanwhile, there is no hurry.
+fn again(cx: Cx, s: store.Store) -> i64 { if cx.conf.persist || s.owes { 1_000_000 } else { 5_000_000 } }
+
+/// Lets those who follow have what is in no file. To be called after `written` is made known.
+pub fn lend(srv: Server, s: store.Store) {
+    let to = s.spare.last.epoch
+    if to == std.sync.Atomic.load(srv.disk.lent, .Relaxed) { return }
+    std.sync.Mutex.with(srv.disk.spare) { mut x => x.keep_up(s.spare, s.spare_max) }
+    std.sync.Atomic.store(srv.disk.lent, to, .Release)
+    ring_herald(srv)
 }
 
 /// Begins the log: for good, or only for the servers that follow this one.
@@ -261,6 +278,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         let want_snap = std.sync.Atomic.load(srv.disk.want_snap, .Acquire)
         let keep = cx.conf.persist || taped(srv, cx, mut alone)
         s.tail_max = cx.conf.tail
+        s.spare_max = cx.conf.tail
         if keep && !s.logging { begin_log(srv, cx, mut s) }
         if !keep && s.logging { scatter(srv); s.stop(srv.db, us); std.sync.Atomic.store(srv.disk.on, 0, .Release) }
         change_role(srv, mut cx, mut s, mut reins)
@@ -280,6 +298,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         let need = asked != std.sync.Atomic.load(srv.disk.answered, .Relaxed)
         let calls = std.sync.Atomic.load(srv.disk.calls, .Acquire)
         let called = calls != std.sync.Atomic.load(srv.disk.called, .Relaxed)
+        let held = leans(cx)
         if called && calls != call {
             call = calls
             retry = 0
@@ -289,9 +308,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         let sync = last || always || need || called || (cx.conf.fsync == "everysec" && us - synced_at >= 1_000_000)
         let snap = false
         if !s.snapping() && (!last || (bare && cx.conf.persist)) {
-            if s.broken.len() > 0 { if us > retry { snap = true; retry = us + 1_000_000 } }
+            if s.broken.len() > 0 { if us > retry { snap = true; retry = us + again(cx, s) } }
             else if want_snap != taken || parting == .Due || s.redo || (bare && us > retry) { snap = true }
-            else if us > retry && (s.due() || save_due(cx, changes.wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed)), (us - snap_at) / 1_000_000)) { snap = true }
+            else if us > retry && (s.due() || (held && s.snap_bad.len() > 0) || save_due(cx, changes.wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed)), (us - snap_at) / 1_000_000)) { snap = true }
             if snap { taken = want_snap; snap_from = changes; if parting == .Due { parting = .Begun } }
         }
         let was = s.synced
@@ -316,6 +335,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
                 std.sync.Atomic.store(srv.disk.last_snap, std.sys.Clock.wall().ns / 1_000_000_000, .Relaxed)
                 // First that it is over, then that it is there: whoever waits for it may ask for the next at once.
                 show_busy(srv, s, taken)
+                show_health(srv, s)
                 std.sync.Atomic.store(srv.disk.covered, taken, .Release)
                 let _ = std.sync.Atomic.fetch_add(srv.disk.snaps, 1, .AcqRel)
                 let _ = try store.tidy(cx.conf.dir, us, cx.conf.retain_ms.saturating_mul(1000), cx.conf.retain_bytes, floor(srv))
@@ -323,8 +343,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
         }
         show_busy(srv, s, taken)
         if s.misses != misses {
+            show_health(srv, s)
             misses = s.misses
-            retry = us + if s.broken.len() > 0 { 1_000_000 } else { REST }
+            retry = us + if s.broken.len() > 0 { again(cx, s) } else if held { 5_000_000 } else { REST }
             if parting == .Begun { missed = true }
             if s.broken.len() == 0 {
                 std.sync.Mutex.with(srv.disk.why) { mut w => w = s.snap_bad.clone() }
@@ -333,12 +354,15 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
             std.sync.Atomic.store(srv.disk.misses, misses, .Release)
         }
         if parting == .Begun && !s.snapping() { parting = .Done }
-        std.sync.Atomic.store(srv.disk.snap_ok, if s.broken.len() + s.snap_bad.len() == 0 { 1 } else { 0 }, .Relaxed)
+        show_health(srv, s)
         std.sync.Atomic.store(srv.disk.log_bytes, s.log_bytes, .Relaxed)
         std.sync.Atomic.store(srv.disk.snap_bytes, s.snap_bytes, .Relaxed)
         std.sync.Atomic.store(srv.disk.written, s.written, .Release)
         std.sync.Atomic.store(srv.disk.synced, s.synced, .Release)
         if s.broken.len() == 0 { std.sync.Atomic.store(srv.disk.answered, asked, .Release) }
+        // All of it is in files again, or in a snapshot, and nobody has come to it yet.
+        if s.spare.last.epoch != 0 && s.broken.len() == 0 && floor(srv) > s.spare.last.epoch { s.spare.clear() }
+        lend(srv, s)
         if s.synced != was && s.follows { wake_follower(srv) }
         grant(srv)
         if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 {
@@ -346,7 +370,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
             if whole || s.follows { tell_time(srv, s, mut reins, us) }
         }
         let bad = s.broken.len() > 0
-        if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, s.broken) }
+        if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, cx, s.broken) }
         let safe = if always && s.logging && cx.conf.persist { s.synced } else { std.u64.MAX }
         let before = std.sync.Atomic.swap(srv.durable, safe, .AcqRel)
         if safe != before || s.synced != was { for i in 0..srv.boxes.len() { send_to(srv, i, Mail { kind: .Safe, to: 0, data: [] }) } }
@@ -403,12 +427,27 @@ pub fn go_on(srv: Server) {
 
 /// Writes trouble down where commands and INFO can see it, or takes it back. The log on the screen
 /// hears of it when it begins and when it is over.
-fn note_fault(srv: Server, why: str) needs { std.sys.Stdio } {
+fn note_fault(srv: Server, cx: Cx, why: str) needs { std.sys.Stdio } {
     let was = std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0
-    if why.len() > 0 && !was { complain("cannot write to the disk: $why. Commands that change something are refused until that works again; trying once a second") }
+    if why.len() > 0 && !was { complain("cannot write to the disk: $why. ${if cx.conf.persist { "Commands that change something are refused until that works again; trying once a second" } else { "Until that works again the replicas get what is new from memory" }}") }
     if why.len() == 0 && was { say("writing to the disk works again, and nothing is missing") }
     std.sync.Mutex.with(srv.disk.why) { mut w => w = why.clone() }
     std.sync.Atomic.store(srv.disk.broken, if why.len() > 0 { 1 } else { 0 }, .Release)
+}
+
+/// Whether changes are refused, for want of a place to keep them.
+@inline
+fn no_room(srv: Server, cx: Cx) -> bool { if cx.conf.persist { std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0 } else { std.sync.Atomic.load(srv.disk.snap_ok, .Acquire) == 0 && leans(cx) } }
+
+/// Without a log the snapshots are all there is. Whether no change is wanted when they fail.
+fn leans(cx: Cx) -> bool { !cx.conf.persist && cx.conf.save.len() > 0 && cx.conf.stop_writes }
+
+fn show_health(srv: Server, s: store.Store) { std.sync.Atomic.store(srv.disk.snap_ok, if s.broken.len() + s.snap_bad.len() == 0 { 1 } else { 0 }, .Release) }
+
+@cold
+fn room_text(srv: Server) -> str {
+    if std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0 { "MISCONF Errors writing to the log: ${fault(srv)}" }
+    else { "MISCONF The last snapshot failed, and there is no log. Nothing may change until one works (see stop-writes-on-bgsave-error): ${fault(srv)}" }
 }
 
 pub fn fault(srv: Server) -> str { let w = ""; std.sync.Mutex.with(srv.disk.why) { mut x => w = x.clone() }; w }

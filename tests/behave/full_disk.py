@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A disk without room, and what stopping has to do with it. The disk is a small one in memory, which Linux lets anybody
 have in a namespace of their own; where that is not allowed, those tests are left out."""
-import os, shutil, signal, subprocess, sys, tempfile, time
+import os, re, shutil, signal, subprocess, sys, tempfile, time
 import rig
 from rig import Server, eq, fails, main, until
 
@@ -89,6 +89,51 @@ def test_it_says_so_and_goes_on_when_there_is_room():
         d.s.kill()
         d.s.start()
         d.all_there(n)
+
+
+def test_scripts_and_transactions_are_refused_too():
+    with Disk() as d:
+        c, m = d.s.client(), d.s.client()
+        eq((m.call("MULTI"), m.call("SET", "m", 1)), ("OK", "QUEUED"))
+        eq(c.call("SET", "k", 1), "OK")
+        d.fill(100_000)
+        d.write_until_refused(c)
+        for start in ("", "#!lua\n"):
+            fails(c.call("EVAL", start + "return redis.call('SET', KEYS[1], 1)", 1, "e"), "MISCONF Errors writing to the log")
+        fails(c.call("FUNCTION", "LOAD", "#!lua name=l\nredis.register_function('f', function() end)"), "MISCONF")
+        fails(c.call("PING"), "MISCONF")
+        fails(m.call("EXEC"), "EXECABORT Transaction discarded because of: MISCONF")
+        # Reading goes on.
+        eq(c.call("EVAL", "return redis.call('EXISTS', KEYS[1])", 1, "k0"), 1)
+        eq(c.call("EVAL", "#!lua flags=no-writes\nreturn redis.call('EXISTS', KEYS[1])", 1, "e"), 0)
+        eq((c.call("MULTI"), c.call("EXISTS", "m"), c.call("EXEC")), ("OK", "QUEUED", [0]))
+        d.make_room()
+        until(lambda: c.call("PING") == "PONG", 3)
+        eq(c.call("EVAL", "return redis.call('SET', KEYS[1], 1)", 1, "e"), "OK")
+
+
+def test_without_a_log_a_failed_snapshot_stops_changes():
+    with Disk("--appendonly", "no", "--save", "3600 1000000") as d:
+        c = d.s.client()
+        for i in range(300):
+            eq(c.call("SET", "k%d" % i, os.urandom(5000)), "OK")
+        d.fill(400_000)
+        fails(c.call("SAVE"), "ERR %s/kv: No space left on device" % d.at)
+        fails(c.call("SET", "more", 1), "MISCONF The last snapshot failed")
+        fails(c.call("EVAL", "return redis.call('SET', KEYS[1], 1)", 1, "e"), "MISCONF")
+        fails(c.call("PING"), "MISCONF")
+        eq(c.call("EXISTS", "k1"), 1)
+        # Whoever does not care says so.
+        eq((c.call("CONFIG", "SET", "stop-writes-on-bgsave-error", "no"), c.call("SET", "more", 1)), ("OK", "OK"))
+        eq((c.call("CONFIG", "SET", "stop-writes-on-bgsave-error", "yes"), str(c.call("SET", "more", 2))[:7]), ("OK", "MISCONF"))
+        d.make_room()
+        eq((c.call("SAVE"), c.call("SET", "more", 2)), ("OK", "OK"))
+        # Nobody has to ask for the next one.
+        d.fill(400_000)
+        fails(c.call("SAVE"), "ERR")
+        d.make_room()
+        until(lambda: c.call("SET", "more", 3) == "OK", 8)
+        assert b"rdb_last_bgsave_status:ok" in c.call("INFO", "persistence")
 
 
 def test_it_does_not_stop_while_something_would_be_lost():
@@ -269,6 +314,52 @@ def test_a_replica_on_a_full_disk():
         d.s.start()
         eq([i for i in range(100) if d.s.client().call("exists", "m%d" % i) != 1], [])
         a.start()
+
+
+def test_replicas_get_what_does_not_fit():
+    """What a primary has said yes to reaches its replicas even when it can't write it down itself."""
+    for args in ((), ("--appendonly", "no")):
+        with Disk(*args) as d:
+            r, late = Server(), Server()
+            try:
+                c = d.s.client()
+                for x in (r, late):
+                    eq(x.conn().call("REPLICAOF", "127.0.0.1", d.s.port), "OK")
+                eq(c.call("SET", "first", 1), "OK")
+                eq(c.call("WAIT", 2, 9000), 2)
+                late.p.send_signal(signal.SIGSTOP)
+                d.fill(200_000)
+                if args:
+                    # The files are there only for the replicas. Nobody is refused anything.
+                    for i in range(600):
+                        eq(c.call("SET", "k%d" % i, "x" * 1000), "OK")
+                    n = 600
+                else:
+                    n = d.write_until_refused(c)
+                until(lambda: "cannot write to the disk" in d.s.output())
+                eq(r.client().call("DBSIZE"), n + 1) if c.call("WAIT", 1, 5000) == 1 else fails(0, "WAIT")
+                # One that has been away gets the rest, too, without a new copy of everything: there is no room for that.
+                before = re.search(rb"sync_full:(\d+)", c.call("INFO", "stats"))[1]
+                c.call("CLIENT", "KILL", "TYPE", "replica")
+                late.p.send_signal(signal.SIGCONT)
+                for x in (r, late):
+                    until(lambda: x.client().call("DBSIZE") == n + 1, 20)
+                until(lambda: c.call("INFO", "replication").count(b"state=online") == 2, 20)
+                eq(re.search(rb"sync_full:(\d+)", c.call("INFO", "stats"))[1], before)
+                # And one of them can take over.
+                eq(c.call("FAILOVER", "TO", "127.0.0.1", r.port), "OK")
+                until(lambda: r.client().call("ROLE")[0] == b"master", 20)
+                eq(r.client().call("DBSIZE"), n + 1)
+                eq(r.client().call("SET", "more", 1), "OK")
+                d.make_room()
+                for x in (d.s, late):
+                    if x is late:
+                        x.conn().call("REPLICAOF", "127.0.0.1", r.port)
+                    until(lambda: x.client().call("GET", "more") == b"1", 20)
+                    eq(x.client().call("DBSIZE"), n + 2)
+            finally:
+                late.p.send_signal(signal.SIGCONT)
+                r.stop(); late.stop()
 
 
 def test_a_copy_that_does_not_fit():

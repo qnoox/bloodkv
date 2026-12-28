@@ -1,0 +1,413 @@
+/// What clients and other Sentinels can ask: `SENTINEL ...`, `ROLE`, `PUBLISH` with a hello, and `INFO`.
+namespace sentinel
+
+const NO_NAME: str = "ERR No such master with that name"
+const NO_CHANGE: str = "ERR Reconfiguration of scripts path is denied for security reasons. Check the deny-scripts-reconfig configuration directive in your Sentinel configuration"
+
+/// Answers a command. True when what it did has to be in the file before anybody gets the answer, and the
+/// answer is an error when that does not work.
+pub fn Guard.command(mut g: Guard, a: engine.Args, mut o: engine.Out) -> bool {
+    let mark = o.b.len()
+    if a.is(0, b"role") {
+        o.arr(2)
+        o.bulk(b"sentinel")
+        o.arr(g.all.len())
+        for p in g.all { o.bulk(p.n.name) }
+        return false
+    }
+    if a.is(0, b"publish") {
+        if a.n() != 3 || !a.get(1).eq(HELLO) { o.err("ERR Only HELLO messages are accepted by Sentinel instances."); return false }
+        g.hello(std.text.from_utf8_lossy(a.get(2)))
+        o.int(1)
+        return false
+    }
+    try { g.sentinel(a, mut o)? } catch { engine.Bad { msg } => { o.b.truncate(mark); o.err(msg); return false } }
+}
+
+fn text(a: engine.Args, i: u64) -> str { std.text.from_utf8_lossy(a.get(i)) }
+
+fn Guard.named(g: Guard, a: engine.Args) -> u64 fails { engine.Bad } {
+    let .Some(i) = g.find(a.get(2)) else { fail bad(NO_NAME) }
+    i
+}
+
+fn Guard.sentinel(mut g: Guard, a: engine.Args, mut o: engine.Out) -> bool fails { engine.Bad } {
+    let now = g.c.now
+    let word = engine.lower(a.get(1))
+    match word {
+        "primaries" | "masters" => { o.arr(g.all.len()); for p in g.all { g.c.show_node(p, p.n, mut o) } }
+        "primary" | "master" => { let i = g.named(a)?; g.c.show_node(g.all[i], g.all[i].n, mut o) }
+        "replicas" | "slaves" => {
+            let i = g.named(a)?
+            let n: u64 = 0
+            for r in g.all[i].reps { if r.announced { n += 1 } }
+            o.arr(n)
+            for r in g.all[i].reps { if r.announced { g.c.show_node(g.all[i], r, mut o) } }
+        }
+        "sentinels" => { let i = g.named(a)?; o.arr(g.all[i].sents.len()); for s in g.all[i].sents { g.c.show_node(g.all[i], s, mut o) } }
+        "myid" => o.bulk(g.c.me)
+        "is-primary-down-by-addr" | "is-master-down-by-addr" => {
+            let port = a.int(3)?
+            let epoch = a.int(4)?
+            if port < 0 || epoch < 0 { fail bad(engine.NOT_INT) }
+            let at: Option<u64> = .None
+            if g.c.addr(text(a, 2), port.to_u64()) is .Some(x) { at = g.at(x) }
+            let down = false
+            let who = ""
+            let when: u64 = 0
+            if at is .Some(i) {
+                down = !g.c.tilt && g.all[i].n.down
+                if !a.is(5, b"*") {
+                    g.all[i].vote_for(mut g.c, epoch.to_u64(), text(a, 5))
+                    who = g.all[i].vote.clone()
+                    when = g.all[i].vote_epoch
+                }
+            }
+            o.arr(3)
+            o.int(if down { 1 } else { 0 })
+            o.bulk(if who.len() > 0 { who } else { "*" })
+            o.len(when)
+        }
+        "reset" => {
+            let n: i64 = 0
+            for p in mut g.all {
+                if !engine.glob(a.get(2), p.n.name, false) { continue }
+                p.reset(mut g.c, true)
+                let t = g.c.label(p.n, "")
+                g.c.tell(p.k, WARNING, "+reset-master", t)
+                n += 1
+            }
+            if n > 0 { g.c.dirty = true }
+            o.int(n)
+        }
+        "get-primary-addr-by-name" | "get-master-addr-by-name" => {
+            let .Some(i) = g.find(a.get(2)) else { o.nil_arr(); return false }
+            let x = g.all[i].where()
+            o.arr(2)
+            o.bulk(g.c.show(x))
+            o.bulk("${x.port}")
+        }
+        "failover" => {
+            let i = g.named(a)?
+            if g.all[i].busy { fail bad("INPROG Failover already in progress") }
+            if g.all[i].best(g.c).is_none() { fail bad("NOGOODSLAVE No suitable replica to promote") }
+            g.c.news.push(News { level: NOTICE, what: "", text: "somebody asked for a failover of '${g.all[i].n.name}'" })
+            g.all[i].begin(mut g.c)
+            g.all[i].forced = true
+            o.ok()
+        }
+        "pending-scripts" => {
+            o.arr(g.c.jobs.len())
+            for j in g.c.jobs {
+                o.map(6)
+                o.bulk(b"argv")
+                o.arr(j.argv.len())
+                for x in j.argv { o.bulk(x) }
+                o.bulk(b"flags")
+                o.bulk(if j.running { "running" } else { "scheduled" })
+                o.bulk(b"pid")
+                o.bulk(b"0")
+                o.bulk(if j.running { "run-time" } else { "run-delay" })
+                o.bulk("${if j.running { now - j.at } else { std.num.max(j.at - now, 0) }}")
+                o.bulk(b"retry-num")
+                o.bulk("${j.tries}")
+                o.bulk(b"id")
+                o.bulk("${j.id}")
+            }
+        }
+        "monitor" => {
+            let .Some(quorum) = engine.parse_int(a.get(5)) else { fail bad("ERR Invalid quorum") }
+            let .Some(port) = engine.parse_int(a.get(4)) else { fail bad("ERR Invalid port") }
+            if quorum <= 0 { fail bad("ERR Quorum must be 1 or greater.") }
+            if port < 0 || port > 65_535 { fail bad("ERR Invalid port number.") }
+            let to = g.c.addr(text(a, 3), port.to_u64())
+            let there = false
+            if to is .Some(x) { there = x.ip.len() > 0 }
+            if !there { fail bad("ERR Invalid IP address or hostname specified") }
+            try { g.monitor(text(a, 2), text(a, 3), port.to_u64(), quorum.to_u64())? } catch { engine.Bad { msg } => fail bad("ERR $msg") }
+            g.greet_primary(g.all.len() - 1)
+            o.ok()
+            return true
+        }
+        "flushconfig" => { g.c.dirty = true; o.ok(); return true }
+        "remove" => {
+            let i = g.named(a)?
+            let t = g.c.label(g.all[i].n, "")
+            g.c.tell(g.all[i].k, WARNING, "-monitor", t)
+            g.all[i].release(mut g.c, true)
+            g.c.let_go(g.all[i].n.link)
+            let _ = g.all.try_remove(i)
+            g.c.dirty = true
+            o.ok()
+            return true
+        }
+        "ckquorum" => {
+            let i = g.named(a)?
+            let n: u64 = 1
+            for s in g.all[i].sents { if !s.down { n += 1 } }
+            let few = n < g.all[i].k.quorum
+            let half = n < (g.all[i].sents.len() + 1) / 2 + 1
+            if !few && !half { o.simple("OK $n usable Sentinels. Quorum and failover authorization can be reached"); return false }
+            let t = "NOQUORUM $n usable Sentinels. "
+            if few { t = "${t}Not enough available Sentinels to reach the specified quorum for this master" }
+            if few && half { t = "$t. " }
+            if half { t = "${t}Not enough available Sentinels to reach the majority and authorize a failover" }
+            fail bad(t)
+        }
+        "set" => { let i = g.named(a)?; return g.change(i, a, mut o) }
+        "config" => {
+            if a.is(2, b"set") && a.n() >= 5 { return g.set_config(a, mut o)? }
+            if a.is(2, b"get") { g.get_config(a, mut o); return false }
+            fail bad("ERR Only SENTINEL CONFIG GET <param> [<param> <param> ...] / SET <param> <value> [<param> <value> ...] are supported.")
+        }
+        "info-cache" => {
+            let v: Vec<u64> = []
+            if a.n() == 2 { for i in 0..g.all.len() { v.push(i) } } else { for j in 2..a.n() { if g.find(a.get(j)) is .Some(i) { if !v.contains(i) { v.push(i) } } } }
+            o.arr(v.len() * 2)
+            for i in v {
+                o.bulk(g.all[i].n.name)
+                o.arr(g.all[i].reps.len() + 1)
+                g.all[i].n.show_info(now, mut o)
+                for r in g.all[i].reps { r.show_info(now, mut o) }
+            }
+        }
+        "simulate-failure" => {
+            g.c.die_elected = false
+            g.c.die_promoted = false
+            for i in 2..a.n() {
+                if a.is(i, b"crash-after-election") { g.c.die_elected = true } else if a.is(i, b"crash-after-promotion") { g.c.die_promoted = true }
+                else if a.is(i, b"help") { o.arr(2); o.bulk(b"crash-after-election"); o.bulk(b"crash-after-promotion"); return false }
+                else { fail bad("ERR Unknown failure simulation specified") }
+            }
+            o.ok()
+        }
+        "debug" => g.c.t.debug(a, mut o)?
+        _ => fail bad("ERR unknown subcommand '${text(a, 1)}'. Try SENTINEL HELP.")
+    }
+    false
+}
+
+/// Tells that a primary is watched from now on.
+pub fn Guard.greet_primary(mut g: Guard, i: u64) {
+    let t = g.c.label(g.all[i].n, "")
+    g.c.dirty = true
+    g.c.tell(g.all[i].k, WARNING, "+monitor", "$t quorum ${g.all[i].k.quorum}")
+}
+
+fn Node.show_info(n: Node, now: i64, mut o: engine.Out) {
+    o.arr(2)
+    o.int(if n.info_at == 0 { 0 } else { now - n.info_at })
+    if n.info_at == 0 { o.nil() } else { o.bulk(n.info) }
+}
+
+fn Core.show_node(c: Core, p: Primary, n: Node, mut o: engine.Out) {
+    let now = c.now
+    let l = n.link
+    let v: Vec<str> = []
+    let main = n.kind == .Primary
+    if n.down { v.push("s_down") }
+    if main && p.gone { v.push("o_down") }
+    v.push(n.kind.word())
+    if !c.links[l].whole { v.push("disconnected") }
+    if n.says_down { v.push("master_down") }
+    if main && p.busy { v.push("failover_in_progress") }
+    if n.promoted { v.push("promoted") }
+    match n.step { .Sent => v.push("reconf_sent"), .Going => v.push("reconf_inprog"), .Done => v.push("reconf_done"), _ => {} }
+    if main && p.forced { v.push("force_failover") }
+    if n.script_killed { v.push("script_kill_sent") }
+    if n.rebooted { v.push("master_reboot") }
+    let f: Vec<(str, str)> = [("name", n.name.clone()), ("ip", c.show(n.addr)), ("port", "${n.addr.port}"), ("runid", n.run.clone()), ("flags", std.text.join(v, ",")),
+        ("link-pending-commands", "${c.links[l].cmd.waiting()}"), ("link-refcount", "${c.links[l].uses}")]
+    if main && p.busy { f.push(("failover-state", match p.stage { .Idle => "none", .Wait => "wait_start", .Choose => "select_slave", .Raise => "send_slaveof_noone", .Promoted => "wait_promotion", .Turn => "reconf_slaves", .Finish => "update_config" })) }
+    f.push(("last-ping-sent", "${if c.links[l].owed != 0 { now - c.links[l].owed } else { 0 }}"))
+    f.push(("last-ok-ping-reply", "${now - c.links[l].good}"))
+    f.push(("last-ping-reply", "${now - c.links[l].answered}"))
+    if n.down { f.push(("s-down-time", "${now - n.down_at}")) }
+    if main && p.gone { f.push(("o-down-time", "${now - p.gone_at}")) }
+    f.push(("down-after-milliseconds", "${p.k.down_after}"))
+    if n.kind != .Sentinel {
+        f.push(("info-refresh", "${if n.info_at != 0 { now - n.info_at } else { 0 }}"))
+        f.push(("role-reported", if n.leads { "master" } else { "slave" }))
+        f.push(("role-reported-time", "${now - n.leads_at}"))
+    }
+    if main {
+        f.push(("config-epoch", "${p.epoch}"))
+        f.push(("num-slaves", "${p.reps.len()}"))
+        f.push(("num-other-sentinels", "${p.sents.len()}"))
+        f.push(("quorum", "${p.k.quorum}"))
+        f.push(("failover-timeout", "${p.k.timeout}"))
+        f.push(("parallel-syncs", "${p.k.parallel}"))
+        if p.k.notify.len() > 0 { f.push(("notification-script", p.k.notify.clone())) }
+        if p.k.reconfig.len() > 0 { f.push(("client-reconfig-script", p.k.reconfig.clone())) }
+    }
+    if n.kind == .Replica {
+        f.push(("master-link-down-time", "${n.cut}"))
+        f.push(("master-link-status", if n.up { "ok" } else { "err" }))
+        f.push(("master-host", if n.up_host.len() > 0 { n.up_host.clone() } else { "?" }))
+        f.push(("master-port", "${n.up_port}"))
+        f.push(("slave-priority", "${n.priority}"))
+        f.push(("slave-repl-offset", "${n.offset}"))
+        f.push(("replica-announced", if n.announced { "1" } else { "0" }))
+    }
+    if n.kind == .Sentinel {
+        f.push(("last-hello-message", "${now - n.hello_at}"))
+        f.push(("voted-leader", if n.vote.len() > 0 { n.vote.clone() } else { "?" }))
+        f.push(("voted-leader-epoch", "${n.vote_epoch}"))
+    }
+    o.map(f.len())
+    for x in f { o.bulk(x.0); o.bulk(x.1) }
+}
+
+/// `SENTINEL SET name option value ...`. What comes before a mistake counts.
+fn Guard.change(mut g: Guard, i: u64, a: engine.Args, mut o: engine.Out) -> bool {
+    let j: u64 = 3
+    let any = false
+    while j < a.n() {
+        let word = engine.lower(a.get(j))
+        let two = word == "rename-command"
+        let known = two || (word != "announce-ip" && (is_word(word) || word == "quorum") && word != "monitor" && !word.starts_with("announce-") && !word.starts_with("sentinel-") && !word.starts_with("resolve-") && !word.starts_with("deny-"))
+        let why = ""
+        if !known || j + (if two { 2 } else { 1 }) >= a.n() { why = "ERR Unknown option or number of arguments for SENTINEL SET '${text(a, j)}'" }
+        else if two {
+            if a.get(j + 1).len() == 0 || a.get(j + 2).len() == 0 { why = "ERR Invalid argument '' for SENTINEL SET '${text(a, j)}'" } else { g.all[i].k.rename(text(a, j + 1), text(a, j + 2)) }
+        } else if word.ends_with("-script") && g.c.deny { why = NO_CHANGE }
+        else {
+            let val = text(a, j + 1)
+            let script = word.ends_with("-script")
+            if script && val.len() == 0 { if word == "notification-script" { g.all[i].k.notify = "" } else { g.all[i].k.reconfig = "" } }
+            else { try { g.all[i].k.set(g.c, word, val)? } catch { engine.Bad { msg } => why = if script { "ERR $msg" } else { "ERR Invalid argument '$val' for SENTINEL SET '${text(a, j)}'" } } }
+            if why.len() == 0 && word.starts_with("auth-") { g.c.cut(g.all[i].n.link); for r in g.all[i].reps { g.c.cut(r.link) } }
+        }
+        if why.len() > 0 { g.c.dirty = g.c.dirty || any; o.err(why); return false }
+        let t = g.c.label(g.all[i].n, "")
+        g.c.tell(g.all[i].k, WARNING, "+set", "$t ${text(a, j)} ${if word == "auth-pass" { "******" } else { text(a, j + 1) }}${if two { " ${text(a, j + 2)}" } else { "" }}")
+        any = true
+        j += if two { 3 } else { 2 }
+    }
+    if !any { fail_set(mut o); return false }
+    g.c.dirty = true
+    o.ok()
+    true
+}
+
+fn fail_set(mut o: engine.Out) { o.err("ERR wrong number of arguments for 'sentinel|set' command") }
+
+const GLOBAL: [str; 6] = ["resolve-hostnames", "announce-hostnames", "announce-ip", "announce-port", "sentinel-user", "sentinel-pass"]
+
+fn Guard.set_config(mut g: Guard, a: engine.Args, mut o: engine.Out) -> bool fails { engine.Bad } {
+    let seen: Vec<str> = []
+    let i: u64 = 3
+    // All of it has to be right before any of it counts.
+    while i < a.n() {
+        let word = engine.lower(a.get(i))
+        let ok = word == "loglevel"
+        for x in GLOBAL { if x == word { ok = true } }
+        if !ok { fail bad("ERR Invalid argument '${text(a, i)}' to SENTINEL CONFIG SET") }
+        if seen.contains(word) { fail bad("ERR Duplicate argument '${text(a, i)}' to SENTINEL CONFIG SET") }
+        if i + 1 == a.n() { fail bad("ERR Missing argument '${text(a, i)}' value") }
+        let val = engine.lower(a.get(i + 1))
+        let fits = match word {
+            "resolve-hostnames" | "announce-hostnames" => val == "yes" || val == "no"
+            "announce-port" => (engine.parse_uint(a.get(i + 1)) ?? 65_536) <= 65_535
+            "loglevel" => val == "debug" || val == "verbose" || val == "notice" || val == "warning" || val == "nothing"
+            _ => true
+        }
+        if !fits { fail bad("ERR Invalid value '${text(a, i + 1)}' to SENTINEL CONFIG SET '${text(a, i)}'") }
+        seen.push(word)
+        i += 2
+    }
+    i = 3
+    while i < a.n() {
+        let word = engine.lower(a.get(i))
+        let val = text(a, i + 1)
+        match word {
+            "resolve-hostnames" => g.c.resolve = engine.ieq(val, b"yes")
+            "announce-hostnames" => g.c.by_name = engine.ieq(val, b"yes")
+            "announce-ip" => g.c.announce_ip = val
+            "announce-port" => g.c.announce_port = engine.parse_uint(val) ?? 0
+            "sentinel-user" => g.c.user = val
+            "sentinel-pass" => g.c.word = val
+            _ => g.c.level = engine.lower(val)
+        }
+        if word.starts_with("sentinel-") { for p in g.all { for s in p.sents { g.c.cut(s.link) } } }
+        i += 2
+    }
+    g.c.dirty = true
+    o.ok()
+    true
+}
+
+fn Guard.get_config(g: Guard, a: engine.Args, mut o: engine.Out) {
+    let v: Vec<(str, str)> = []
+    for name in ["resolve-hostnames", "announce-hostnames", "announce-ip", "announce-port", "sentinel-user", "sentinel-pass", "loglevel"] {
+        let hit = false
+        for i in 3..a.n() { if engine.glob(a.get(i), name, true) { hit = true } }
+        if !hit { continue }
+        v.push((name.clone(), match name {
+            "resolve-hostnames" => if g.c.resolve { "yes" } else { "no" }
+            "announce-hostnames" => if g.c.by_name { "yes" } else { "no" }
+            "announce-ip" => g.c.announce_ip.clone()
+            "announce-port" => "${g.c.announce_port}"
+            "sentinel-user" => g.c.user.clone()
+            "sentinel-pass" => g.c.word.clone()
+            _ => g.c.level.clone()
+        }))
+    }
+    o.map(v.len())
+    for x in v { o.bulk(x.0); o.bulk(x.1) }
+}
+
+/// `SENTINEL DEBUG`: shows how long things take, or changes it.
+fn Times.debug(mut t: Times, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.n() == 2 {
+        let v: [(str, i64); 13] = [("INFO-PERIOD", t.info), ("PING-PERIOD", t.ping), ("ASK-PERIOD", t.ask), ("PUBLISH-PERIOD", t.publish), ("DEFAULT-DOWN-AFTER", t.down_after), ("DEFAULT-FAILOVER-TIMEOUT", t.failover),
+            ("TILT-TRIGGER", t.tilt_trigger), ("TILT-PERIOD", t.tilt), ("SLAVE-RECONF-TIMEOUT", t.reconf), ("MIN-LINK-RECONNECT-PERIOD", t.reconnect), ("ELECTION-TIMEOUT", t.election), ("SCRIPT-MAX-RUNTIME", t.script), ("SCRIPT-RETRY-DELAY", t.script_retry)]
+        o.map(13)
+        for x in v { o.bulk(x.0); o.bulk("${x.1}") }
+        return
+    }
+    let i: u64 = 2
+    while i < a.n() {
+        let word = engine.lower(a.get(i))
+        let ms = if i + 1 < a.n() { engine.parse_int(a.get(i + 1)) ?? 0 } else { 0 }
+        let set = i + 1 < a.n() && ms > 0
+        let was = true
+        match word {
+            "info-period" => if set { t.info = ms }
+            "ping-period" => if set { t.ping = ms }
+            "ask-period" => if set { t.ask = ms }
+            "publish-period" => if set { t.publish = ms }
+            "default-down-after" => if set { t.down_after = ms }
+            "default-failover-timeout" => if set { t.failover = ms }
+            "tilt-trigger" => if set { t.tilt_trigger = ms }
+            "tilt-period" => if set { t.tilt = ms }
+            "slave-reconf-timeout" => if set { t.reconf = ms }
+            "min-link-reconnect-period" => if set { t.reconnect = ms }
+            "election-timeout" => if set { t.election = ms }
+            "script-max-runtime" => if set { t.script = ms }
+            "script-retry-delay" => if set { t.script_retry = ms }
+            _ => was = false
+        }
+        if !was || i + 1 >= a.n() { fail bad("ERR Unknown option or number of arguments for SENTINEL DEBUG '${text(a, i)}'") }
+        if !set { fail bad("ERR Invalid argument '${text(a, i + 1)}' for SENTINEL DEBUG '${text(a, i)}'") }
+        i += 2
+    }
+    o.ok()
+}
+
+/// The part of `INFO` that is about this.
+pub fn Guard.info(g: Guard) -> str {
+    let t = std.bytes.Bytes.new()
+    let since: i64 = if g.c.tilt { (g.c.now - g.c.tilt_at) / 1000 } else { -1 }
+    let tilt: u64 = if g.c.tilt { 1 } else { 0 }
+    let flags: u64 = (if g.c.die_elected { 1 } else { 0 }) + if g.c.die_promoted { 2 } else { 0 }
+    let running: u64 = 0
+    for j in g.c.jobs { if j.running { running += 1 } }
+    t.push_bytes("sentinel_masters:${g.all.len()}\r\nsentinel_tilt:$tilt\r\nsentinel_tilt_since_seconds:$since\r\n")
+    t.push_bytes("sentinel_running_scripts:$running\r\nsentinel_scripts_queue_length:${g.c.jobs.len()}\r\nsentinel_simulate_failure_flags:$flags\r\n")
+    for i in 0..g.all.len() {
+        let p = g.all[i]
+        t.push_bytes("master$i:name=${p.n.name},status=${if p.gone { "odown" } else if p.n.down { "sdown" } else { "ok" }},address=${g.c.show(p.n.addr)}:${p.n.addr.port},slaves=${p.reps.len()},sentinels=${p.sents.len() + 1}\r\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move t)
+}

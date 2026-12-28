@@ -19,7 +19,7 @@ pub linear struct Store {
     snap_bytes: u64        // size of the last snapshot
     total: u64             // log written in all
     broken: str            // why the log cannot be written, or empty
-    owes: bool             // the frame at hand did not fit into the file; it is tried again before all else
+    owes: bool             // the frames at hand did not fit into the file; they are tried again before all else
     fresh: bool            // the running snapshot replaces files that could not be written
     vital: bool            // the running snapshot holds what no log does
     logging: bool
@@ -34,6 +34,9 @@ pub linear struct Store {
     tail_at: u64           // begins here
     tail_mark: Mark        // the frame before that
     tail_max: u64
+    // What is in no file, see `Spare`. With `spare_max` 0 nobody wants it.
+    spare: Spare
+    spare_max: u64
     parts: Vec<std.bytes.Bytes>
     frame: std.bytes.Bytes
     // the snapshot under way
@@ -107,7 +110,7 @@ pub fn Store.new(dir: str, move lock: std.os.Fd, f: Found) -> Store {
     Store {
         dir: dir.clone(), lock: move lock, lost: f.lost, hole: f.hole, seg: Vec.new_linear(), seg_len: 0, seg_epoch: 0, next: f.next, written: f.next - 1, synced: f.next - 1, last: f.last, follows: false, last_sync: 0,
         log_bytes: f.log_bytes, snap_bytes: f.snap_bytes, total: 0, broken: "", owes: false, fresh: false, vital: false, logging: false, base: f.base, blind: f.base, loose: false, redo: false, skipped: f.skipped,
-        root: Root { since: 0, mark: NOWHERE }, tail: std.bytes.Bytes.new(), tail_at: 0, tail_mark: NOWHERE, tail_max: 10_485_760, parts: [], frame: std.bytes.Bytes.new(),
+        root: Root { since: 0, mark: NOWHERE }, tail: std.bytes.Bytes.new(), tail_at: 0, tail_mark: NOWHERE, tail_max: 10_485_760, spare: Spare.new(), spare_max: 0, parts: [], frame: std.bytes.Bytes.new(),
         snap: Vec.new_linear(), snap_epoch: 0, shard: 0, pos: engine.SnapAt { db: 0, at: 0, fresh: true }, n: 0, snap_len: 0, out: std.bytes.Bytes.new(), snaps: 0, last_snap: 0, snap_bad: "", misses: 0
     }
 }
@@ -168,7 +171,7 @@ fn Store.drop_seg(mut st: Store) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path_of(st.dir, f.name()))
 }
 
-/// Tries to write the frame that did not fit. True when the log is whole again.
+/// Tries to write the frames that did not fit. True when the log is whole again.
 fn Store.pay(mut st: Store) -> bool needs { std.sys.Fs } {
     try { st.trim_seg()?; st.write_seg()? } catch { std.sys.IoError { kind, path } => { st.owes = no_room(kind); st.hurt("$path: $kind"); return false } }
     st.owes = false
@@ -176,6 +179,7 @@ fn Store.pay(mut st: Store) -> bool needs { std.sys.Fs } {
     // Should this fail, nobody knows what is in the file: only a snapshot helps then.
     try { st.sync_seg()? } catch { std.sys.IoError { kind, path } => { st.hurt("$path: $kind"); return false } }
     st.broken = ""
+    st.spare.clear()
     true
 }
 
@@ -251,6 +255,7 @@ pub fn Store.stop(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
     st.base = true
     st.blind = st.loose || st.broken.len() > 0
     st.drop_tail()
+    st.spare.clear()
     // A log nobody wants any more need not be mended.
     if st.broken.len() > 0 {
         let _ = try st.trim_seg()
@@ -287,27 +292,34 @@ fn Store.miss_snap(mut st: Store, db: engine.Db, why: str) needs { std.sys.Fs } 
     st.misses += 1
 }
 
-/// Moves what has been logged into the file, as one frame. With `snap`, a snapshot of this very
-/// moment begins, and a new log file with it.
-fn Store.cut(mut st: Store, db: engine.Db, us: i64, snap: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let log = st.logging
-    if st.follows { if snap { st.picture(db, us)? }; return }
-    if !db.cut(st.next, us / 1000, snap, mut st.parts) { return }
-    let epoch = st.next
-    st.next += 1
-    st.frame.clear()
-    let at = begin_frame(mut st.frame, LOG_MAGIC, epoch, us)
+/// Makes a frame of what has been logged, at the end of `frame`. False when there is nothing.
+fn Store.seal_up(mut st: Store, db: engine.Db, us: i64, snap: bool) -> bool {
+    if !db.cut(st.next, us / 1000, snap, mut st.parts) { return false }
+    let at = begin_frame(mut st.frame, LOG_MAGIC, st.next, us)
     for p in mut st.parts {
         if p.len() == 0 { continue }
         st.frame.push_bytes(p)
         if p.cap() > 1_048_576 { p = std.bytes.Bytes.new() } else { p.clear() }
     }
     seal(mut st.frame, at)
-    st.last = Mark { epoch, us, sum: std.bytes.load_u32_le(st.frame, at + 4) }
+    st.last = Mark { epoch: st.next, us, sum: std.bytes.load_u32_le(st.frame, at + 4) }
+    st.next += 1
+    true
+}
+
+/// Moves what has been logged into the file, as one frame. With `snap`, a snapshot of this very
+/// moment begins, and a new log file with it.
+fn Store.cut(mut st: Store, db: engine.Db, us: i64, snap: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = st.logging
+    if st.follows { if snap { st.picture(db, us)? }; return }
+    let before = st.last
+    st.frame.clear()
+    if !st.seal_up(db, us, snap) { return }
+    let epoch = st.last.epoch
     if snap { st.begin_snap(us) }
     if log && st.seg.len() > 0 && !st.fresh {
-        try { st.write_seg()? } catch { std.sys.IoError { kind, path } => { st.owes = no_room(kind); fail std.sys.IoError { kind, path } } }
-    }
+        try { st.write_seg()? } catch { std.sys.IoError { kind, path } => { st.owes = no_room(kind); st.spare.add(st.frame, st.last, before, st.spare_max); fail std.sys.IoError { kind, path } } }
+    } else if log { st.spare.add(st.frame, st.last, before, st.spare_max) }
     if st.frame.cap() > 16_777_216 { st.frame = std.bytes.Bytes.new() }
     if !st.fresh { st.written = epoch }
     if snap && log {
@@ -339,11 +351,12 @@ fn Store.open_snap(mut st: Store, db: engine.Db) needs { std.sys.Fs } {
 }
 
 /// One turn of the writer: writes what there is, syncs if asked, starts a snapshot if asked. When
-/// writing fails, asking for a snapshot means trying again: with the frame that did not fit, or else
+/// writing fails, asking for a snapshot means trying again: with the frames that did not fit, or else
 /// with new files that hold everything.
 pub fn Store.turn(mut st: Store, db: engine.Db, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } {
     let snap = snap && st.snap.len() == 0
     if st.broken.len() > 0 {
+        let _ = st.aside(db, us)
         if !snap { return }
         if st.owes { if !st.pay() { return }; snap = false } else {
             try { st.trim_seg()?; if st.seg.len() > 0 { let v = st.seg.view_linear(); std.sys.Fs.sync(v[0], .Stable)? } } catch { std.sys.IoError { kind, path } => { st.hurt("$path: $kind"); return } }

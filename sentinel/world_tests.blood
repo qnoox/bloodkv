@@ -1,0 +1,414 @@
+/// A small world for Sentinels: made-up servers, a made-up network and made-up time. Everything in it can
+/// break at any moment, and in the end there has to be one primary that all agree on.
+namespace sentinel
+
+/// A server that keeps nothing but how much it has.
+struct Box {
+    alive: bool, hung: bool, side: u64, leads: bool, boss: u64, run: u64, have: u64, linked: bool, lost_at: i64, priority: i64
+}
+
+struct Wire { g: u64, link: u64, sub: bool, ver: u64, to: u64, inn: std.bytes.Bytes, out: Vec<(i64, Vec<u8>)>, multi: bool, plan: Vec<Vec<str>> }
+
+struct Won { name: str, epoch: u64, who: u64 }
+
+struct Seen { all: std.bytes.Bytes, takeovers: u64, won: Vec<Won>, wrong: str }
+
+struct World {
+    now: i64
+    r: std.rand.Rng
+    boxes: Vec<Box>
+    guards: Vec<Guard>
+    alive: Vec<bool>          // guards
+    side: Vec<u64>
+    due: Vec<i64>
+    files: Vec<Vec<Vec<str>>>
+    wires: Vec<Wire>
+    seen: Seen
+    slow: u64                 // how late answers come at most, ms
+    runs: u64
+}
+
+fn World.new(seed: u64, servers: u64, sentinels: u64, quorum: u64) -> World {
+    let w = World { now: 1_000_000, r: std.rand.seeded(seed), boxes: [], guards: [], alive: [], side: [], due: [], files: [], wires: [], seen: Seen { all: std.bytes.Bytes.new(), takeovers: 0, won: [], wrong: "" }, slow: 30, runs: 0 }
+    for i in 0..servers { w.runs += 1; w.boxes.push(Box { alive: true, hung: false, side: 0, leads: i == 0, boss: 0, run: w.runs, have: 100, linked: i > 0, lost_at: 0, priority: 100 }) }
+    for j in 0..sentinels {
+        let lines: Vec<Vec<str>> = [["monitor", "m", "10.0.0.1", "6379", "$quorum"], ["down-after-milliseconds", "m", "5000"], ["failover-timeout", "m", "20000"]]
+        w.files.push(lines)
+        w.alive.push(false)
+        w.side.push(0)
+        w.due.push(0)
+        w.guards.push(Guard.new(name_of(0), w.now, 0, 26_379))
+        w.wake(j)
+    }
+    w
+}
+
+fn name_of(n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let t: [u8] = "$n"
+    for _ in t.len()..40 { b.push_byte('a') }
+    b.push_bytes(t)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+/// Starts a Sentinel from its file.
+fn World.wake(mut w: World, j: u64) {
+    w.runs += 1
+    let g = Guard.new(name_of(w.runs), w.now, w.r.next(), 26_379)
+    let ok = try { g.load(w.files[j], false)?; true } catch { engine.Bad { msg } => { w.seen.wrong = "a file cannot be read: $msg"; false } }
+    if ok { w.files[j] = g.lines() }
+    w.guards[j] = g
+    w.alive[j] = true
+    w.due[j] = w.now
+}
+
+fn World.rest(mut w: World, j: u64) {
+    w.alive[j] = false
+    w.wires.retain { x => x.g != j && x.to != 1000 + j }
+}
+
+/// Which side of the network something is on.
+fn World.where_is(w: World, to: u64) -> u64 { if to >= 1000 { w.side[to - 1000] } else { w.boxes[to].side } }
+fn World.there(w: World, to: u64) -> bool { if to >= 1000 { w.alive[to - 1000] } else { w.boxes[to].alive } }
+
+fn World.info(w: World, i: u64) -> str {
+    let b = w.boxes[i]
+    let t = std.bytes.Bytes.new()
+    t.push_bytes("# Server\r\nrun_id:${name_of(b.run)}\r\n\r\n# Replication\r\nrole:${if b.leads { "master" } else { "slave" }}\r\n")
+    if !b.leads {
+        t.push_bytes("master_host:10.0.0.${b.boss + 1}\r\nmaster_port:6379\r\nmaster_link_status:${if b.linked { "up" } else { "down" }}\r\nslave_repl_offset:${b.have}\r\nslave_priority:${b.priority}\r\nreplica_announced:1\r\n")
+        if !b.linked { t.push_bytes("master_link_down_since_seconds:${(w.now - b.lost_at) / 1000}\r\n") }
+    }
+    let n: u64 = 0
+    for j in 0..w.boxes.len() {
+        let x = w.boxes[j]
+        if j != i && x.alive && !x.leads && x.boss == i && x.linked { t.push_bytes("slave$n:ip=10.0.0.${j + 1},port=6379,state=online,offset=${x.have},lag=0\r\n"); n += 1 }
+    }
+    std.bytes.Bytes.into_str_lossy(move t)
+}
+
+/// What a made-up server answers.
+fn World.serve(mut w: World, x: u64, v: Vec<str>, mut o: engine.Out) {
+    let to = w.wires[x].to
+    let word = engine.lower(v[0])
+    if w.wires[x].multi && word != "exec" { w.wires[x].plan.push(v.clone()); o.simple(b"QUEUED"); return }
+    match word {
+        "ping" => o.simple(b"PONG")
+        "info" => o.bulk(w.info(to))
+        "multi" => { w.wires[x].multi = true; o.ok() }
+        "exec" => {
+            w.wires[x].multi = false
+            let plan = std.mem.take(mut w.wires[x].plan)
+            o.arr(plan.len())
+            for p in plan {
+                o.ok()
+                if p[0] != "SLAVEOF" { continue }
+                if p[1] == "NO" {
+                    if !w.boxes[to].leads { w.seen.takeovers += 1 }
+                    w.boxes[to].leads = true
+                } else {
+                    let host: u64 = engine.parse_uint(p[1][7..p[1].len()]) ?? 1
+                    w.boxes[to].leads = false
+                    w.boxes[to].boss = host - 1
+                    w.boxes[to].linked = false
+                    w.boxes[to].lost_at = w.now
+                }
+            }
+        }
+        "publish" => {
+            o.int(1)
+            for y in 0..w.wires.len() {
+                if w.wires[y].to != to || !w.wires[y].sub { continue }
+                let q = engine.Out.new(false)
+                q.arr(3)
+                q.bulk(b"message")
+                q.bulk(v[1])
+                q.bulk(v[2])
+                let at = w.now + w.r.below(w.slow).to_i64()
+                w.send(y, at, engine.own(q.b))
+            }
+        }
+        "subscribe" => { o.arr(3); o.bulk(b"subscribe"); o.bulk(v[1]); o.int(1) }
+        _ => o.ok()
+    }
+}
+
+fn World.send(mut w: World, x: u64, at: i64, move d: Vec<u8>) {
+    let n = w.wires[x].out.len()
+    let when = if n > 0 { std.num.max(at, w.wires[x].out[n - 1].0) } else { at }
+    w.wires[x].out.push((when, move d))
+}
+
+/// What a Sentinel has to say, and what has to be true of it.
+fn World.after(mut w: World, j: u64) {
+    if w.guards[j].c.dirty { w.guards[j].c.dirty = false; w.files[j] = w.guards[j].lines() }
+    let news = std.mem.take(mut w.guards[j].c.news)
+    for n in news {
+        w.seen.all.push_bytes("${w.now} $j ${n.what} ${n.text}\n")
+        if n.what != "+elected-leader" { continue }
+        let i = w.guards[j].find("m") ?? 0
+        let epoch = w.guards[j].all[i].bid
+        for x in w.seen.won { if x.epoch == epoch && x.who != j { w.seen.wrong = "two have won epoch $epoch: ${x.who} and $j" } }
+        w.seen.won.push(Won { name: "m", epoch, who: j })
+    }
+}
+
+/// Lets some time go by.
+fn World.step(mut w: World) {
+    w.now += 20
+    // The servers copy from each other.
+    for i in 0..w.boxes.len() {
+        if !w.boxes[i].alive || w.boxes[i].hung { continue }
+        if w.boxes[i].leads { w.boxes[i].have += 1; continue }
+        let b = w.boxes[i].boss
+        let up = b != i && w.boxes[b].alive && !w.boxes[b].hung && w.boxes[b].side == w.boxes[i].side && (w.boxes[b].leads || w.boxes[b].linked)
+        if w.boxes[i].linked && !up { w.boxes[i].lost_at = w.now }
+        w.boxes[i].linked = up
+        if up { w.boxes[i].have = w.boxes[b].have }
+    }
+    for j in 0..w.guards.len() {
+        if !w.alive[j] { continue }
+        w.guards[j].c.now = w.now
+        if w.due[j] <= w.now { w.guards[j].tick(); w.due[j] = w.now + w.guards[j].pace(); w.after(j) }
+        w.connect(j)
+    }
+    for x in 0..w.wires.len() { w.carry(x) }
+}
+
+/// Makes the connections that a Sentinel wants, and forgets those that it does not.
+fn World.connect(mut w: World, j: u64) {
+    let gone: Vec<u64> = []
+    for x in w.wires { if x.g == j { let l = w.guards[j].c.links[x.link]; if (if x.sub { !l.sub.on || l.sub.ver != x.ver } else { !l.cmd.on || l.cmd.ver != x.ver }) { gone.push(x.ver) } } }
+    if gone.len() > 0 { w.wires.retain { x => x.g != j || !gone.contains(x.ver) } }
+    for l in 0..w.guards[j].c.links.len() {
+        for sub in [false, true] {
+            let (on, ver) = if sub { (w.guards[j].c.links[l].sub.on, w.guards[j].c.links[l].sub.ver) } else { (w.guards[j].c.links[l].cmd.on, w.guards[j].c.links[l].cmd.ver) }
+            if !on { continue }
+            let known = false
+            for x in w.wires { if x.g == j && x.ver == ver { known = true } }
+            if known { continue }
+            let ip = w.guards[j].c.links[l].ip.clone()
+            let n = engine.parse_uint(ip[7..ip.len()]) ?? 1
+            let to = if ip.starts_with("10.0.1.") { 1000 + n - 1 } else { n - 1 }
+            let near = w.where_is(to) == w.side[j]
+            if near && !w.there(to) { w.guards[j].lost(l, sub, ver); continue }
+            if !near { continue }
+            w.guards[j].reached(l, "10.0.1.${j + 1}")
+            w.wires.push(Wire { g: j, link: l, sub, ver, to, inn: std.bytes.Bytes.new(), out: [], multi: false, plan: [] })
+        }
+    }
+}
+
+/// Moves what there is on one connection.
+fn World.carry(mut w: World, x: u64) {
+    let (j, l, sub, ver, to) = (w.wires[x].g, w.wires[x].link, w.wires[x].sub, w.wires[x].ver, w.wires[x].to)
+    if w.where_is(to) != w.side[j] { return }
+    if !w.there(to) { w.guards[j].lost(l, sub, ver); return }
+    while w.wires[x].out.len() > 0 && w.wires[x].out[0].0 <= w.now {
+        let d = std.mem.take(mut w.wires[x].out[0].1)
+        let _ = w.wires[x].out.try_remove(0)
+        w.guards[j].hear(l, sub, ver, d)
+        w.after(j)
+    }
+    if to < 1000 && w.boxes[to].hung { return }
+    if sub { if w.guards[j].c.links[l].sub.ver != ver { return }; let d = std.mem.take(mut w.guards[j].c.links[l].sub.tx); w.wires[x].inn.push_bytes(d) }
+    else { if w.guards[j].c.links[l].cmd.ver != ver { return }; let d = std.mem.take(mut w.guards[j].c.links[l].cmd.tx); w.wires[x].inn.push_bytes(d) }
+    let at: u64 = 0
+    let broken = false
+    let o = engine.Out.new(false)
+    while at < w.wires[x].inn.len() {
+        let .Some(r) = read_reply(w.wires[x].inn, mut at, mut broken, 0) else { break }
+        let .List { v } = r else { break }
+        let words: Vec<str> = []
+        for q in v { words.push(q.text()) }
+        if to < 1000 { w.serve(x, words, mut o); continue }
+        let k = to - 1000
+        let word = engine.lower(words[0])
+        if word == "ping" { o.simple(b"PONG"); continue }
+        if word != "sentinel" && word != "publish" { o.ok(); continue }
+        let d = std.bytes.Bytes.new()
+        let s: Vec<engine.Span> = []
+        for q in words { engine.note_arg(mut d, mut s, q) }
+        w.guards[k].c.now = w.now
+        let _ = w.guards[k].command(engine.Args { d, v: s }, mut o)
+        w.after(k)
+    }
+    w.wires[x].inn.consume(at)
+    if broken { w.seen.wrong = "a Sentinel says something that makes no sense" }
+    if o.b.len() > 0 { let when = w.now + w.r.below(w.slow).to_i64(); w.send(x, when, engine.own(o.b)) }
+}
+
+fn World.run(mut w: World, ms: i64) { for _ in 0..ms / 20 { w.step() } }
+
+/// Runs until all is well, and says what is not when that takes too long.
+fn World.settle(mut w: World, ms: i64) -> str {
+    let why = ""
+    for _ in 0..ms / 500 {
+        w.run(500)
+        why = w.trouble()
+        if why.len() == 0 || w.seen.wrong.len() > 0 { return w.seen.wrong.clone() }
+    }
+    "$why\n${last_words(w.seen.all)}"
+}
+
+fn last_words(d: [u8]) -> str { std.text.from_utf8_lossy(d[d.len().saturating_sub(3000)..d.len()]) }
+
+/// What is not as it should be: one primary, known to all, and all others follow it.
+fn World.trouble(w: World) -> str {
+    let main: Option<u64> = .None
+    for i in 0..w.boxes.len() { if w.boxes[i].alive && w.boxes[i].leads { if main.is_some() { return "more than one leads" }; main = .Some(i) } }
+    let .Some(m) = main else { return "nobody leads" }
+    for i in 0..w.boxes.len() { if w.boxes[i].alive && i != m && (w.boxes[i].boss != m || !w.boxes[i].linked) { return "server $i does not follow $m" } }
+    for j in 0..w.guards.len() {
+        if !w.alive[j] { continue }
+        let p = w.guards[j].all[0]
+        if p.n.addr.ip != "10.0.0.${m + 1}" { return "Sentinel $j takes ${p.n.addr.ip} for the primary, and it is ${m + 1}" }
+        if p.n.down || p.busy { return "Sentinel $j is not calm" }
+        if p.reps.len() + 1 != w.boxes.len() { return "Sentinel $j knows ${p.reps.len()} replicas" }
+        if p.sents.len() + 1 != w.guards.len() { return "Sentinel $j knows ${p.sents.len()} others" }
+    }
+    ""
+}
+
+fn World.said(w: World, what: str) -> bool { w.seen.all.view_of().len() > 0 && std.text.from_utf8_lossy(w.seen.all).contains(what) }
+
+test "Sentinels find each other and the replicas, and leave a primary that is well alone" {
+    let w = World.new(1, 3, 3, 2)
+    assert w.settle(20_000) == ""
+    w.run(120_000)
+    assert w.seen.takeovers == 0
+    assert w.trouble() == ""
+    assert !w.said("sdown")
+}
+
+test "a replica takes over when the primary is gone, and the old one follows it when it is back" (seed: u64) {
+    let w = World.new(seed, 3, 3, 2)
+    assert w.settle(20_000) == ""
+    w.boxes[0].alive = false
+    // When two want to do it at once, and neither gets enough votes, they try again after 40 seconds.
+    w.run(100_000)
+    assert w.seen.wrong == ""
+    assert w.seen.takeovers >= 1
+    assert w.boxes[1].leads != w.boxes[2].leads
+    w.boxes[0].alive = true
+    assert w.settle(60_000) == ""
+    assert !w.boxes[0].leads
+}
+
+test "with little patience, the new primary is still not taken for dead" (seed: u64) {
+    let w = World.new(seed, 3, 3, 2)
+    for j in 0..3 { let _ = w.ask(j, "SENTINEL SET m down-after-milliseconds 600 failover-timeout 6000") }
+    let first = w.settle(20_000)
+    assert first == ""
+    // The one that is gone is tried again and again, up to the moment when another takes its place.
+    for x in 0..3 {
+        let old: u64 = 0
+        for i in 0..3 { if w.boxes[i].leads { old = i } }
+        w.boxes[old].alive = false
+        w.run(20_000)
+        w.runs += 1
+        w.boxes[old].alive = true
+        w.boxes[old].run = w.runs
+        let left = w.settle(40_000)
+        assert left == ""
+        assert w.seen.takeovers == x + 1
+        // Each of them has seen one go, every time, and nobody else.
+        assert std.text.count(std.text.from_utf8_lossy(w.seen.all), "+sdown master") <= 3 * (x + 1)
+    }
+}
+
+test "less than half of all Sentinels do nothing" (seed: u64) {
+    let w = World.new(seed, 3, 5, 2)
+    assert w.settle(20_000) == ""
+    // Two of five cannot reach the primary, nor the other three.
+    for i in 0..2 { w.side[i] = 1 }
+    w.boxes[2].side = 1
+    w.run(100_000)
+    assert w.seen.takeovers == 0
+    assert w.seen.wrong == ""
+    assert w.said("+odown") && w.said("-failover-abort-not-elected")
+    for i in 0..2 { w.side[i] = 0 }
+    w.boxes[2].side = 0
+    assert w.settle(120_000) == ""
+    assert w.boxes[0].leads
+}
+
+test "the primary's side of a split loses it when most Sentinels are on the other" (seed: u64) {
+    let w = World.new(seed, 3, 3, 2)
+    assert w.settle(20_000) == ""
+    w.boxes[0].side = 1
+    w.side[0] = 1
+    w.run(100_000)
+    assert w.seen.takeovers == 1
+    assert w.boxes[0].leads
+    assert w.guards[0].all[0].n.addr.ip == "10.0.0.1"
+    w.boxes[0].side = 0
+    w.side[0] = 0
+    assert w.settle(60_000) == ""
+    assert !w.boxes[0].leads
+}
+
+test "the replica that has the most takes over, unless another comes first or may not" {
+    for turn in 0..3 {
+        let w = World.new(5, 3, 3, 2)
+        assert w.settle(20_000) == ""
+        if turn == 1 { w.boxes[1].priority = 10 }
+        if turn == 2 { w.boxes[2].priority = 0 }
+        w.run(20_000)
+        w.boxes[1].hung = true
+        w.run(1000)
+        w.boxes[1].hung = false
+        w.boxes[0].alive = false
+        w.boxes[1].have = w.boxes[2].have - 10
+        w.run(30_000)
+        let best: u64 = if turn == 0 { 2 } else { 1 }
+        assert w.boxes[best].leads
+    }
+}
+
+test "SENTINEL FAILOVER swaps them without anybody else agreeing" {
+    let w = World.new(3, 2, 1, 1)
+    assert w.settle(20_000) == ""
+    assert w.ask(0, "SENTINEL FAILOVER m") == "+OK\r\n"
+    assert w.ask(0, "SENTINEL FAILOVER m") == "-INPROG Failover already in progress\r\n"
+    assert w.settle(60_000) == ""
+    assert w.boxes[1].leads
+    assert w.ask(0, "SENTINEL GET-MASTER-ADDR-BY-NAME m") == "*2\r\n$$8\r\n10.0.0.2\r\n$$4\r\n6379\r\n"
+    assert w.ask(0, "SENTINEL get-primary-addr-by-name x") == "*-1\r\n"
+}
+
+/// Asks a Sentinel something.
+fn World.ask(mut w: World, j: u64, line: str) -> str {
+    let d = std.bytes.Bytes.new()
+    let s: Vec<engine.Span> = []
+    for q in line.split(" ") { engine.note_arg(mut d, mut s, q) }
+    let o = engine.Out.new(false)
+    w.guards[j].c.now = w.now
+    let _ = w.guards[j].command(engine.Args { d, v: s }, mut o)
+    w.after(j)
+    std.bytes.Bytes.into_str_lossy(move o.b)
+}
+
+test "whatever breaks, no two win the same election, and all is well once it is repaired" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let w = World.new(seed, 2 + r.below(3), 3 + r.below(3), 2)
+    w.slow = 1 + r.below(300)
+    assert w.settle(60_000) == ""
+    for _ in 0..12 {
+        let i = r.below(w.boxes.len())
+        let j = r.below(w.guards.len())
+        match r.below(10) {
+            0 | 1 => { if w.boxes[i].alive { w.boxes[i].alive = false } else { w.boxes[i].alive = true; w.runs += 1; w.boxes[i].run = w.runs } }
+            2 => w.boxes[i].hung = !w.boxes[i].hung
+            3 | 4 => { if w.alive[j] { w.rest(j) } else { w.wake(j) } }
+            5 => { w.rest(j); w.wake(j) }
+            6 | 7 => { for x in mut w.side { x = r.below(2) }; for b in mut w.boxes { b.side = r.below(2) } }
+            _ => { for x in mut w.side { x = 0 }; for b in mut w.boxes { b.side = 0 } }
+        }
+        w.run(r.below(40_000).to_i64())
+        assert w.seen.wrong == ""
+    }
+    for b in mut w.boxes { b.side = 0; b.hung = false; b.alive = true }
+    for j in 0..w.guards.len() { w.side[j] = 0; if !w.alive[j] { w.wake(j) } }
+    assert w.settle(400_000) == ""
+}

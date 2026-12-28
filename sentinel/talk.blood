@@ -1,0 +1,367 @@
+/// What comes in: answers, what servers say about themselves, and what other Sentinels have to tell.
+namespace sentinel
+
+/// An answer.
+pub enum Reply { Nil, Good { text: str }, Bad { text: str }, Num { n: i64 }, Data { d: Vec<u8> }, List { v: Vec<Reply> } }
+
+/// Reads the answer that begins at `at`. None when it is not all there yet, or, with `broken`, makes no sense.
+pub fn read_reply(d: [u8], mut at: u64, mut broken: bool, depth: u64) -> Option<Reply> {
+    let .Some(n) = std.bytes.find_byte_opt(d[at..d.len()], '\n') else { broken = broken || d.len() - at > 65_536; return .None }
+    let end = at + n
+    if end < at + 2 || d[end - 1] != '\r' || depth > 8 { broken = true; return .None }
+    let line = d[at + 1..end - 1]
+    let kind = d[at]
+    if kind == '+' { at = end + 1; return .Some(.Good { text: std.text.from_utf8_lossy(line) }) }
+    if kind == '-' { at = end + 1; return .Some(.Bad { text: std.text.from_utf8_lossy(line) }) }
+    let .Some(x) = engine.parse_int(line) else { broken = true; return .None }
+    if kind == ':' { at = end + 1; return .Some(.Num { n: x }) }
+    if (kind != '$' && kind != '*') || x > 536_870_912 { broken = true; return .None }
+    if x < 0 { at = end + 1; return .Some(.Nil) }
+    let size = x.to_u64()
+    if kind == '$' {
+        if d.len() - (end + 1) < size + 2 { return .None }
+        let v = engine.own(d[end + 1..end + 1 + size])
+        at = end + 3 + size
+        return .Some(.Data { d: move v })
+    }
+    let v: Vec<Reply> = []
+    let i = end + 1
+    for _ in 0..size {
+        let .Some(r) = read_reply(d, mut i, mut broken, depth + 1) else { return .None }
+        v.push(r)
+    }
+    at = i
+    .Some(.List { v: move v })
+}
+
+fn Reply.text(r: Reply) -> str { match r { .Data { d } => std.text.from_utf8_lossy(d), .Good { text } => text.clone(), _ => "" } }
+
+/// The connection is there now. `own` is our address on it.
+pub fn Guard.reached(mut g: Guard, link: u64, own: str) { if link < g.c.links.len() { g.c.links[link].own = own.clone() } }
+
+/// The connection is gone, or was never made.
+pub fn Guard.lost(mut g: Guard, link: u64, sub: bool, ver: u64) {
+    if link >= g.c.links.len() { return }
+    if sub { if g.c.links[link].sub.ver == ver { g.c.links[link].cut_sub() } } else if g.c.links[link].cmd.ver == ver { g.c.links[link].cut_cmd() }
+}
+
+/// Bytes have come.
+pub fn Guard.hear(mut g: Guard, link: u64, sub: bool, ver: u64, d: [u8]) {
+    if link >= g.c.links.len() { return }
+    if sub {
+        if g.c.links[link].sub.on && g.c.links[link].sub.ver == ver { g.c.links[link].sub.rx.push_bytes(d) } else { return }
+    } else if g.c.links[link].cmd.on && g.c.links[link].cmd.ver == ver { g.c.links[link].cmd.rx.push_bytes(d) } else { return }
+    let got: Vec<Reply> = []
+    let broken = false
+    let at: u64 = 0
+    if sub {
+        while at < g.c.links[link].sub.rx.len() { let .Some(r) = read_reply(g.c.links[link].sub.rx, mut at, mut broken, 0) else { break }; got.push(r) }
+        g.c.links[link].sub.rx.consume(at)
+    } else {
+        while at < g.c.links[link].cmd.rx.len() { let .Some(r) = read_reply(g.c.links[link].cmd.rx, mut at, mut broken, 0) else { break }; got.push(r) }
+        g.c.links[link].cmd.rx.consume(at)
+    }
+    for r in got {
+        // An answer may have ended this connection.
+        if sub {
+            if g.c.links[link].sub.ver != ver || !g.c.links[link].sub.on { return }
+            if g.c.links[link].sub.at < g.c.links[link].sub.asks.len() {
+                // The last thing asked for was to listen. When that is refused, there is nothing to wait for.
+                g.c.links[link].sub.at += 1
+                if g.c.links[link].sub.at == g.c.links[link].sub.asks.len() { if r is .Bad { .. } { broken = true; break } }
+            }
+            g.listen(link, r)
+        } else {
+            if g.c.links[link].cmd.ver != ver || !g.c.links[link].cmd.on { return }
+            let l = g.c.links[link].cmd.at
+            if l >= g.c.links[link].cmd.asks.len() { broken = true; break }
+            let ask = g.c.links[link].cmd.asks[l]
+            g.c.links[link].cmd.at += 1
+            if g.c.links[link].cmd.at == g.c.links[link].cmd.asks.len() { g.c.links[link].cmd.asks.clear(); g.c.links[link].cmd.at = 0 }
+            g.answer(link, ask, r)
+        }
+    }
+    if broken { g.lost(link, sub, ver) }
+}
+
+/// Something was published. That is how Sentinels get to know each other.
+fn Guard.listen(mut g: Guard, link: u64, r: Reply) {
+    g.c.links[link].heard = g.c.now
+    let .List { v } = r else { return }
+    if v.len() != 3 || v[0].text() != "message" { return }
+    let t = v[2].text()
+    if !t.contains(g.c.me) { g.hello(t) }
+}
+
+fn Guard.answer(mut g: Guard, link: u64, ask: Ask, r: Reply) {
+    let now = g.c.now
+    match ask.about {
+        .Nothing => {}
+        .Ping => {
+            g.c.links[link].answered = now
+            let t = match r { .Good { text } => text.clone(), .Bad { text } => text.clone(), _ => { return } }
+            let fine = t.starts_with("PONG") || t.starts_with("LOADING") || t.starts_with("MASTERDOWN")
+            if fine { g.c.links[link].good = now; g.c.links[link].owed = 0 }
+            if fine && !t.starts_with("PONG") { return }
+            if !fine && !t.starts_with("BUSY") { return }
+            // Another Sentinel is neither started anew nor kept busy by scripts.
+            for p in mut g.all { if p.pinged(mut g.c, ask.node, fine) { return } }
+        }
+        .Info => {
+            let .Data { d } = r else { return }
+            for p in mut g.all { if p.n.id == ask.primary { p.learn(mut g.c, ask.node, std.text.from_utf8_lossy(d)); return } }
+        }
+        .Hello => {
+            if r is .Bad { .. } { return }
+            for p in mut g.all {
+                if p.n.id != ask.primary { continue }
+                if p.n.id == ask.node { p.n.pub_at = now }
+                if p.rep(ask.node) is .Some(i) { p.reps[i].pub_at = now }
+                if p.sent(ask.node) is .Some(i) { p.sents[i].pub_at = now }
+            }
+        }
+        .Vote => {
+            let .List { v } = r else { return }
+            if v.len() != 3 { return }
+            let .Num { n: down } = v[0] else { return }
+            let .Num { n: epoch } = v[2] else { return }
+            let who = v[1].text()
+            for p in mut g.all {
+                if p.n.id != ask.primary { continue }
+                let .Some(i) = p.sent(ask.node) else { return }
+                p.sents[i].told_at = now
+                p.sents[i].says_down = down == 1
+                if who.len() == 0 || who == "*" || epoch < 0 { return }
+                if p.sents[i].vote_epoch != epoch.to_u64() { g.c.news.push(News { level: NOTICE, what: "", text: "${p.sents[i].name} voted for $who $epoch" }) }
+                p.sents[i].vote = who
+                p.sents[i].vote_epoch = epoch.to_u64()
+                return
+            }
+        }
+    }
+}
+
+fn Primary.pinged(mut p: Primary, mut c: Core, id: u64, fine: bool) -> bool {
+    if p.n.id == id { p.n.pinged_back(mut c, p.k, fine); return true }
+    let .Some(i) = p.rep(id) else { return false }
+    p.reps[i].pinged_back(mut c, p.k, fine)
+    true
+}
+
+fn Node.pinged_back(mut n: Node, mut c: Core, k: Terms, fine: bool) {
+    if fine { n.rebooted = false; return }
+    if !n.down || n.script_killed { return }
+    // A script keeps it from answering, and it has had its time.
+    n.script_killed = true
+    c.links[n.link].cmd.ask(Ask { about: .Nothing, primary: 0, node: n.id }, [k.cmd(n.kind, "SCRIPT"), "KILL"])
+}
+
+// ---- INFO ----
+
+/// What INFO says, as far as it matters here.
+struct Facts { run: str, reps: Vec<(str, u64)>, role: str, host: str, port: u64, up: bool, cut: i64, priority: i64, offset: u64, announced: bool }
+
+fn read_info(t: str) -> Facts {
+    let f = Facts { run: "", reps: [], role: "", host: "", port: 0, up: false, cut: 0, priority: 100, offset: 0, announced: true }
+    for l in t.split("\n") {
+        let .Some(at) = std.bytes.find_byte_opt(l, ':') else { continue }
+        let name = l[0..at]
+        let val = l[at + 1..l.len()].trim()
+        match name {
+            "run_id" => f.run = val.clone()
+            "role" => f.role = val.clone()
+            "master_host" => f.host = val.clone()
+            "master_port" => f.port = engine.parse_uint(val) ?? 0
+            "master_link_status" => f.up = val == "up"
+            "master_link_down_since_seconds" => f.cut = std.num.clamp(engine.parse_int(val) ?? 0, 0, 1_000_000_000) * 1000
+            "slave_priority" => f.priority = engine.parse_int(val) ?? 100
+            "slave_repl_offset" => f.offset = engine.parse_uint(val) ?? 0
+            "replica_announced" => f.announced = val != "0"
+            _ => {
+                let d: [u8] = name
+                if !name.starts_with("slave") || d.len() < 6 || d[5] < '0' || d[5] > '9' { continue }
+                let host = ""
+                let port: u64 = 0
+                let i: u64 = 0
+                for x in val.split(",") {
+                    // Very old servers just have the address, the port and the state there.
+                    if x.starts_with("ip=") { host = x[3..x.len()].clone() } else if x.starts_with("port=") { port = engine.parse_uint(x[5..x.len()]) ?? 0 }
+                    else if !x.contains("=") && i == 0 { host = x.clone() } else if !x.contains("=") && i == 1 { port = engine.parse_uint(x) ?? 0 }
+                    i += 1
+                }
+                if host.len() > 0 && port > 0 { f.reps.push((host, port)) }
+            }
+        }
+    }
+    f
+}
+
+/// Whether the primary is where it should be, and nothing seems wrong with it.
+fn Primary.sane(p: Primary, c: Core) -> bool { p.n.leads && !p.n.down && !p.gone && c.now - p.n.info_at < c.t.info * 2 }
+
+fn Node.calm(n: Node, c: Core, ms: i64) -> bool { n.down_at == 0 || c.now - n.down_at > ms }
+
+/// Notes what has changed since the last time.
+fn Node.note(mut n: Node, mut c: Core, k: Terms, of: str, f: Facts, t: str) {
+    let now = c.now
+    n.info = t.clone()
+    n.info_at = now
+    n.cut = f.cut
+    if f.run.len() > 0 && n.run != f.run {
+        if n.run.len() > 0 {
+            let t = c.label(n, of)
+            c.tell(k, NOTICE, "+reboot", t)
+            if n.kind == .Primary && k.reboot_after != 0 { n.rebooted = true; n.reboot_at = now }
+        }
+        n.run = f.run.clone()
+    }
+    if f.role == "slave" {
+        if !like(n.up_host, f.host) || n.up_port != f.port { n.up_host = f.host.clone(); n.up_port = f.port; n.turned_at = now }
+        n.up = f.up
+        n.priority = f.priority
+        n.offset = f.offset
+        n.announced = f.announced
+    }
+    let leads = f.role == "master"
+    if (!leads && f.role != "slave") || leads == n.leads { return }
+    n.leads = leads
+    n.leads_at = now
+    if !leads { n.turned_at = now }
+    let t = c.label(n, of)
+    c.tell(k, VERBOSE, if leads == (n.kind == .Primary) { "+role-change" } else { "-role-change" }, "$t new reported role is ${f.role}")
+}
+
+/// INFO has come from the primary, or from one of its replicas.
+fn Primary.learn(mut p: Primary, mut c: Core, id: u64, t: str) {
+    let f = read_info(t)
+    if id == p.n.id {
+        p.n.note(mut c, p.k, "", f, t)
+        for x in f.reps {
+            let .Some(a) = c.addr(x.0, x.1) else { continue }
+            if a.ip.len() == 0 || !p.add_rep(mut c, a) { continue }
+            let of = c.of(p)
+            let t = c.label(p.reps[p.reps.len() - 1], of)
+            c.tell(p.k, NOTICE, "+slave", t)
+            c.dirty = true
+        }
+        return
+    }
+    let .Some(i) = p.rep(id) else { return }
+    let of = c.of(p)
+    p.reps[i].note(mut c, p.k, of, f, t)
+    if c.tilt || (f.role != "master" && f.role != "slave") { return }
+    let label = c.label(p.reps[i], of)
+    if f.role == "master" {
+        if p.reps[i].promoted && p.busy && p.stage == .Promoted {
+            // It has taken over. From here on there is no way back, and all others have to hear of it.
+            p.epoch = p.bid
+            p.to(c, .Turn)
+            c.dirty = true
+            c.tell(p.k, WARNING, "+promoted-slave", label)
+            if c.die_promoted { c.dead = true; return }
+            let t = c.label(p.n, "")
+            c.tell(p.k, WARNING, "+failover-state-reconf-slaves", t)
+            c.redirect(p.k, p.n.name, true, p.n.addr, p.reps[i].addr)
+            p.hello_soon()
+        } else if !p.reps[i].promoted {
+            // It thinks that it is a primary, and it is not: one that has come back, most likely. If there is
+            // a reason for it, somebody will tell us within that time.
+            let wait = c.t.publish * 4
+            if p.sane(c) && p.reps[i].calm(c, wait) && c.now - p.reps[i].leads_at > wait {
+                p.reps[i].follow(mut c, p.k, .Some(p.n.addr.clone()))
+                c.tell(p.k, NOTICE, "+convert-to-slave", label)
+            }
+        }
+        return
+    }
+    if !c.points_at(p.n.addr, p.reps[i].up_host, p.reps[i].up_port) {
+        // It follows somebody else.
+        let wait = p.k.timeout
+        if p.sane(c) && p.reps[i].calm(c, wait) && c.now - p.reps[i].turned_at > wait {
+            p.reps[i].follow(mut c, p.k, .Some(p.n.addr.clone()))
+            c.tell(p.k, NOTICE, "+fix-slave-config", label)
+        }
+    }
+    if p.reps[i].step == .Sent {
+        let .Some(new) = p.rep(p.chosen) else { return }
+        if c.points_at(p.reps[new].addr, p.reps[i].up_host, p.reps[i].up_port) {
+            p.reps[i].step = .Going
+            c.tell(p.k, NOTICE, "+slave-reconf-inprog", label)
+        }
+    }
+    if p.reps[i].step == .Going && p.reps[i].up {
+        p.reps[i].step = .Done
+        c.tell(p.k, NOTICE, "+slave-reconf-done", label)
+    }
+}
+
+// ---- hello ----
+
+/// `ip,port,id,epoch,name,ip of the primary,its port,its epoch`: where another Sentinel is, and where it
+/// thinks that the primary is.
+pub fn Guard.hello(mut g: Guard, t: str) {
+    let w: Vec<str> = []
+    for x in t.split(",") { w.push(x.clone()) }
+    if w.len() != 8 || w[2].len() == 0 { return }
+    let .Some(i) = g.find(w[4]) else { return }
+    let .Some(port) = engine.parse_uint(w[1]) else { return }
+    let .Some(epoch) = engine.parse_uint(w[3]) else { return }
+    let .Some(to_port) = engine.parse_uint(w[6]) else { return }
+    let .Some(config) = engine.parse_uint(w[7]) else { return }
+    let from = g.c.addr(w[0], port)
+    // It is said again in two seconds. By then the address is known.
+    if from is .Some(a) { if a.ip.len() == 0 { return } }
+    let known: Option<u64> = .None
+    if from is .Some(a) {
+        for j in 0..g.all[i].sents.len() { if g.all[i].sents[j].run == w[2] && g.all[i].sents[j].addr.same(a) { known = .Some(j) } }
+        if known.is_none() { known = .Some(g.meet(i, w[2], a)) }
+    }
+    if epoch > g.c.epoch { g.c.new_epoch(g.all[i].k, epoch) }
+    let .Some(j) = known else { return }
+    g.all[i].sents[j].hello_at = g.c.now
+    if config <= g.all[i].epoch { return }
+    // It knows of a later takeover than we do.
+    let .Some(to) = g.c.addr(w[5], to_port) else { return }
+    if to.ip.len() == 0 { return }
+    g.all[i].epoch = config
+    g.c.dirty = true
+    if g.all[i].n.addr.same(to) { return }
+    let of = g.c.of(g.all[i])
+    let who = g.c.label(g.all[i].sents[j], of)
+    g.c.tell(g.all[i].k, WARNING, "+config-update-from", who)
+    let old = g.all[i].n.addr.clone()
+    let line = "${w[4]} ${g.c.show(old)} ${old.port} ${g.c.show(to)} ${to.port}"
+    g.c.tell(g.all[i].k, WARNING, "+switch-master", line)
+    g.all[i].move_to(mut g.c, to)
+    g.c.redirect(g.all[i].k, w[4], false, old, to)
+}
+
+/// A Sentinel that watches primary `i` too, and was not known, or was somewhere else. Answers its place.
+fn Guard.meet(mut g: Guard, i: u64, run: str, a: Addr) -> u64 {
+    let moved = g.all[i].forget_sentinel(mut g.c, run)
+    if moved {
+        let t = g.c.label(g.all[i].n, "")
+        g.c.tell(g.all[i].k, NOTICE, "+sentinel-address-switch", "$t ip ${g.c.show(a)} port ${a.port} for $run")
+    } else {
+        // If there was another one at this address, it is no more.
+        let old = ""
+        for s in g.all[i].sents { if s.addr.same(a) { old = s.run.clone(); let of = g.c.of(g.all[i]); let t = g.c.label(s, of); g.c.tell(g.all[i].k, NOTICE, "+sentinel-invalid-addr", t); break } }
+        if old.len() > 0 { for p in mut g.all { let _ = p.forget_sentinel(mut g.c, old) } }
+    }
+    g.add_sentinel(i, run, a)
+    let j = g.all[i].sents.len() - 1
+    if !moved { let of = g.c.of(g.all[i]); let t = g.c.label(g.all[i].sents[j], of); g.c.tell(g.all[i].k, NOTICE, "+sentinel", t) }
+    else {
+        // The same goes for everything else that it watches.
+        let n: u64 = 0
+        let link = g.all[i].sents[j].link
+        g.c.cut(link)
+        for q in 0..g.all.len() {
+            if q == i { continue }
+            for s in 0..g.all[q].sents.len() { if g.all[q].sents[s].run == run { g.c.cut(g.all[q].sents[s].link); if !g.all[q].sents[s].addr.same(a) { g.all[q].sents[s].addr = a.clone(); n += 1 } } }
+        }
+        if n > 0 { let of = g.c.of(g.all[i]); let t = g.c.label(g.all[i].sents[j], of); g.c.tell(g.all[i].k, NOTICE, "+sentinel-address-update", "$t $n additional matching instances") }
+    }
+    g.c.dirty = true
+    j
+}

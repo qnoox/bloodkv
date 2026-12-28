@@ -1,0 +1,405 @@
+/// What a Sentinel does by itself, several times a second: stay in touch with everybody, notice who is
+/// gone, agree on that with the others, and see a takeover through.
+namespace sentinel
+
+/// Does what is due by now.
+pub fn Guard.tick(mut g: Guard) {
+    let gap = g.c.now - g.c.last
+    g.c.last = g.c.now
+    if gap < 0 || gap > g.c.t.tilt_trigger {
+        // This process was held up. Whatever seems late may be our own fault.
+        g.c.tilt = true
+        g.c.tilt_at = g.c.now
+        g.c.news.push(News { level: WARNING, what: "+tilt", text: "#tilt mode entered" })
+    } else if g.c.tilt && g.c.now - g.c.tilt_at >= g.c.t.tilt {
+        g.c.tilt = false
+        g.c.news.push(News { level: WARNING, what: "-tilt", text: "#tilt mode exited" })
+    }
+    for i in 0..g.all.len() { if !g.c.dead { g.all[i].care(mut g.c) } }
+}
+
+fn Primary.care(mut p: Primary, mut c: Core) {
+    p.n.reach(mut c, p.k)
+    if c.links[p.n.link].whole { p.talk(mut c, .Primary, 0) }
+    if !c.tilt {
+        p.n.check(mut c, p.k, "")
+        p.agree(mut c)
+        if p.should_begin(mut c) { p.begin(mut c); p.ask_others(mut c, true) }
+        p.advance(mut c)
+        p.ask_others(mut c, false)
+    }
+    let of = c.of(p)
+    for i in 0..p.reps.len() {
+        p.reps[i].reach(mut c, p.k)
+        if c.links[p.reps[i].link].whole { p.talk(mut c, .Replica, i) }
+        if !c.tilt { p.reps[i].check(mut c, p.k, of) }
+    }
+    for i in 0..p.sents.len() {
+        p.sents[i].reach(mut c, p.k)
+        if c.links[p.sents[i].link].whole { p.talk(mut c, .Sentinel, i) }
+        if !c.tilt { p.sents[i].check(mut c, p.k, of) }
+    }
+    if p.stage == .Finish { p.finish(mut c) }
+}
+
+// ---- staying in touch ----
+
+/// The name of a command there, if somebody has given it another.
+fn Terms.cmd(k: Terms, kind: Kind, word: str) -> str {
+    if kind != .Sentinel { for x in k.renamed { if like(x.0, word) { return x.1.clone() } } }
+    word.clone()
+}
+
+/// Connects whatever is not connected, once a second at most.
+fn Node.reach(mut n: Node, mut c: Core, k: Terms) {
+    let l = n.link
+    if c.links[l].whole || n.addr.port == 0 || c.now - c.links[l].tried < c.t.ping { return }
+    c.links[l].tried = c.now
+    if !is_ip(n.addr.host) {
+        // It may have moved since.
+        let ip = c.find(n.addr.host)
+        c.look_up(n.addr.host)
+        if ip.len() > 0 { n.addr.ip = ip }
+    }
+    if n.addr.ip.len() == 0 { return }
+    let now = c.now
+    if c.links[l].ip != n.addr.ip || c.links[l].port != n.addr.port { c.cut(l); c.links[l].ip = n.addr.ip.clone(); c.links[l].port = n.addr.port }
+    if !c.links[l].cmd.on {
+        let ver = c.next_id()
+        c.links[l].cmd.open(ver, now)
+        n.greet(mut c, k, false)
+        n.ping(mut c, k)
+    }
+    if n.kind != .Sentinel && !c.links[l].sub.on {
+        let ver = c.next_id()
+        c.links[l].sub.open(ver, now)
+        c.links[l].heard = now
+        n.greet(mut c, k, true)
+        c.links[l].sub.ask(Ask { about: .Nothing, primary: 0, node: n.id }, [k.cmd(n.kind, "SUBSCRIBE"), HELLO])
+    }
+    c.links[l].whole = true
+}
+
+/// Logs in, and says who is there.
+fn Node.greet(n: Node, mut c: Core, k: Terms, sub: bool) {
+    let user = ""
+    let pass = ""
+    if n.kind != .Sentinel { user = k.user.clone(); pass = k.pass.clone() }
+    else if c.word.len() > 0 { user = c.user.clone(); pass = c.word.clone() }
+    else { pass = c.pass.clone() }
+    let to = Ask { about: .Nothing, primary: 0, node: n.id }
+    let v: Vec<str> = []
+    if pass.len() > 0 { v.push(k.cmd(n.kind, "AUTH")); if user.len() > 0 { v.push(user) }; v.push(pass) }
+    let name = [k.cmd(n.kind, "CLIENT"), "SETNAME", "sentinel-${c.me[0..8]}-${if sub { "pubsub" } else { "cmd" }}"]
+    if sub { if v.len() > 0 { c.links[n.link].sub.ask(to, v) }; c.links[n.link].sub.ask(to, name) }
+    else { if v.len() > 0 { c.links[n.link].cmd.ask(to, v) }; c.links[n.link].cmd.ask(to, name) }
+}
+
+fn Node.ping(n: Node, mut c: Core, k: Terms) {
+    let now = c.now
+    let l = n.link
+    c.links[l].cmd.ask(Ask { about: .Ping, primary: 0, node: n.id }, [k.cmd(n.kind, "PING")])
+    c.links[l].pinged = now
+    if c.links[l].owed == 0 { c.links[l].owed = now }
+}
+
+/// INFO, PING and hello, each when it is time for it.
+fn Primary.talk(mut p: Primary, mut c: Core, kind: Kind, i: u64) {
+    let now = c.now
+    let l = match kind { .Primary => p.n.link, .Replica => p.reps[i].link, .Sentinel => p.sents[i].link }
+    if c.links[l].cmd.waiting() >= 100 * c.links[l].uses { return }
+    if kind != .Sentinel {
+        // When there may be a new primary any moment, or a replica has lost its own, look more often.
+        let every = if kind == .Replica && (p.gone || p.busy || p.reps[i].cut != 0) { std.num.min(1000, c.t.info) } else { c.t.info }
+        let (at, id) = if kind == .Primary { (p.n.info_at, p.n.id) } else { (p.reps[i].info_at, p.reps[i].id) }
+        if at == 0 || now - at > every { c.links[l].cmd.ask(Ask { about: .Info, primary: p.n.id, node: id }, [p.k.cmd(kind, "INFO")]) }
+    }
+    let every = std.num.min(p.k.down_after, c.t.ping)
+    if now - c.links[l].answered > every && now - c.links[l].pinged > every / 2 {
+        match kind { .Primary => p.n.ping(mut c, p.k), .Replica => p.reps[i].ping(mut c, p.k), .Sentinel => p.sents[i].ping(mut c, p.k) }
+    }
+    let (at, id) = match kind { .Primary => (p.n.pub_at, p.n.id), .Replica => (p.reps[i].pub_at, p.reps[i].id), .Sentinel => (p.sents[i].pub_at, p.sents[i].id) }
+    if now - at > c.t.publish { p.say_hello(mut c, kind, l, id) }
+}
+
+/// Tells everybody who listens there who we are and where we think that the primary is.
+fn Primary.say_hello(p: Primary, mut c: Core, kind: Kind, l: u64, id: u64) {
+    let me = if c.announce_ip.len() > 0 { c.announce_ip.clone() } else { c.links[l].own.clone() }
+    if me.len() == 0 { return }
+    let a = p.where()
+    let t = "$me,${if c.announce_port > 0 { c.announce_port } else { c.port }},${c.me},${c.epoch},${p.n.name},${c.show(a)},${a.port},${p.epoch}"
+    c.links[l].cmd.ask(Ask { about: .Hello, primary: p.n.id, node: id }, [p.k.cmd(kind, "PUBLISH"), HELLO, t])
+}
+
+/// Has everybody told at once.
+fn Primary.hello_soon(mut p: Primary) {
+    p.n.pub_at = 0
+    for r in mut p.reps { r.pub_at = 0 }
+    for s in mut p.sents { s.pub_at = 0 }
+}
+
+// ---- who is gone ----
+
+/// Decides whether a server answers, and begins again with a connection on which nothing moves.
+fn Node.check(mut n: Node, mut c: Core, k: Terms, of: str) {
+    let now = c.now
+    let l = n.link
+    let silent = if c.links[l].owed != 0 { now - c.links[l].owed } else if !c.links[l].whole { now - c.links[l].good } else { 0 }
+    let half = k.down_after / 2
+    if c.links[l].cmd.on && now - c.links[l].cmd.born > c.t.reconnect && c.links[l].owed != 0 && now - c.links[l].owed > half && now - c.links[l].answered > half { c.links[l].cut_cmd() }
+    // What we publish comes back, so something is heard all the time.
+    if c.links[l].sub.on && now - c.links[l].sub.born > c.t.reconnect && now - c.links[l].heard > c.t.publish * 3 { c.links[l].cut_sub() }
+    // A primary that says it is a replica is of no use as a primary.
+    let strange = n.kind == .Primary && !n.leads && now - n.leads_at > k.down_after + c.t.info * 2
+    let down = silent > k.down_after || strange || (n.rebooted && now - n.reboot_at > k.reboot_after)
+    if down == n.down { return }
+    n.down = down
+    if down { n.down_at = now } else { n.script_killed = false }
+    let t = c.label(n, of)
+    c.tell(k, WARNING, if down { "+sdown" } else { "-sdown" }, t)
+}
+
+/// Counts who else finds the primary gone.
+fn Primary.agree(mut p: Primary, mut c: Core) {
+    let n: u64 = 1
+    if p.n.down { for s in p.sents { if s.says_down { n += 1 } } }
+    let gone = p.n.down && n >= p.k.quorum
+    if gone == p.gone { return }
+    p.gone = gone
+    let t = c.label(p.n, "")
+    if gone { p.gone_at = c.now; c.tell(p.k, WARNING, "+odown", "$t #quorum $n/${p.k.quorum}") } else { c.tell(p.k, WARNING, "-odown", t) }
+}
+
+/// Asks the others whether they find it gone too, and once we want to act, for their votes.
+fn Primary.ask_others(mut p: Primary, mut c: Core, at_once: bool) {
+    let now = c.now
+    for i in 0..p.sents.len() {
+        let since = now - p.sents[i].told_at
+        if since > c.t.ask * 5 { p.sents[i].says_down = false; p.sents[i].vote = "" }
+        let l = p.sents[i].link
+        if !p.n.down || !c.links[l].whole || (!at_once && since < c.t.ask) || c.links[l].cmd.waiting() >= 100 * c.links[l].uses { continue }
+        let v = ["SENTINEL", "is-master-down-by-addr", c.show(p.n.addr), "${p.n.addr.port}", "${c.epoch}", if p.stage != .Idle { c.me.clone() } else { "*" }]
+        c.links[l].cmd.ask(Ask { about: .Vote, primary: p.n.id, node: p.sents[i].id }, v)
+    }
+}
+
+// ---- electing one of us ----
+
+fn Core.new_epoch(mut c: Core, k: Terms, epoch: u64) {
+    c.epoch = epoch
+    c.dirty = true
+    c.tell(k, WARNING, "+new-epoch", "$epoch")
+}
+
+/// Votes for `who`, unless there was a vote in this epoch, or in a later one, already. The vote is in
+/// `p.vote` either way. There is one per epoch and it is written down before anybody hears of it, so no
+/// two Sentinels can have a majority for the same epoch.
+fn Primary.vote_for(mut p: Primary, mut c: Core, epoch: u64, who: str) {
+    if epoch > c.epoch { c.new_epoch(p.k, epoch) }
+    if p.vote_epoch >= epoch || c.epoch > epoch { return }
+    p.vote = who.clone()
+    p.vote_epoch = c.epoch
+    c.dirty = true
+    c.tell(p.k, WARNING, "+vote-for-leader", "$who $epoch")
+    // Let that one do it before we try ourselves.
+    if who != c.me { p.start_at = c.now + c.chance(1000).to_i64() }
+}
+
+/// Who has won this epoch, or nobody yet. It takes more than half of all Sentinels that are known, whether
+/// they can be reached or not, and at least as many as have to find the primary gone.
+fn Primary.winner(mut p: Primary, mut c: Core, epoch: u64) -> str {
+    let votes: Vec<(str, u64)> = []
+    for s in p.sents { if s.vote.len() > 0 && s.vote_epoch == c.epoch { count(mut votes, s.vote) } }
+    let first = most(votes)
+    let choice = if first.1 > 0 { first.0 } else { c.me.clone() }
+    p.vote_for(mut c, epoch, choice)
+    if p.vote.len() > 0 && p.vote_epoch == epoch { count(mut votes, p.vote) }
+    let (who, n) = most(votes)
+    if n >= (p.sents.len() + 1) / 2 + 1 && n >= p.k.quorum { who } else { "" }
+}
+
+fn count(mut v: Vec<(str, u64)>, who: str) {
+    for x in mut v { if x.0 == who { x.1 += 1; return } }
+    v.push((who.clone(), 1))
+}
+
+fn most(v: Vec<(str, u64)>) -> (str, u64) {
+    let best = ("", 0)
+    for x in v { if x.1 > best.1 { best = (x.0.clone(), x.1) } }
+    best
+}
+
+// ---- a replica takes over ----
+
+fn Primary.should_begin(mut p: Primary, mut c: Core) -> bool {
+    if !p.gone || p.busy { return false }
+    let until = p.start_at + p.k.timeout * 2
+    if c.now >= until || p.start_at == 0 { return true }
+    if p.told_wait != p.start_at {
+        p.told_wait = p.start_at
+        let t = c.label(p.n, "")
+        c.news.push(News { level: NOTICE, what: "", text: "$t is not to be replaced for another ${(until - c.now) / 1000} seconds: the last attempt was too short a time ago" })
+    }
+    false
+}
+
+/// Wants to be the one who does it.
+fn Primary.begin(mut p: Primary, mut c: Core) {
+    p.to(c, .Wait)
+    p.busy = true
+    c.epoch += 1
+    c.dirty = true
+    p.bid = c.epoch
+    let e = c.epoch
+    c.tell(p.k, WARNING, "+new-epoch", "$e")
+    let t = c.label(p.n, "")
+    c.tell(p.k, WARNING, "+try-failover", t)
+    p.start_at = c.now + c.chance(1000).to_i64()
+}
+
+fn Primary.to(mut p: Primary, c: Core, s: Stage) { p.stage = s; p.stage_at = c.now }
+
+fn Primary.give_up(mut p: Primary, mut c: Core, why: str) {
+    let t = c.label(p.n, "")
+    c.tell(p.k, WARNING, why, t)
+    p.busy = false
+    p.forced = false
+    p.to(c, .Idle)
+    if p.rep(p.chosen) is .Some(i) { p.reps[i].promoted = false }
+    p.chosen = 0
+}
+
+/// The next step, if it is time for it.
+fn Primary.advance(mut p: Primary, mut c: Core) {
+    if !p.busy { return }
+    match p.stage {
+        .Wait => {
+            let bid = p.bid
+            let who = p.winner(mut c, bid)
+            if who != c.me && !p.forced {
+                if c.now - p.start_at > std.num.min(c.t.election, p.k.timeout) { p.give_up(mut c, "-failover-abort-not-elected") }
+                return
+            }
+            let t = c.label(p.n, "")
+            c.tell(p.k, WARNING, "+elected-leader", t)
+            if c.die_elected { c.dead = true; return }
+            p.to(c, .Choose)
+            c.tell(p.k, WARNING, "+failover-state-select-slave", t)
+        }
+        .Choose => {
+            let .Some(i) = p.best(c) else { p.give_up(mut c, "-failover-abort-no-good-slave"); return }
+            let of = c.of(p)
+            let t = c.label(p.reps[i], of)
+            c.tell(p.k, WARNING, "+selected-slave", t)
+            p.reps[i].promoted = true
+            p.chosen = p.reps[i].id
+            p.to(c, .Raise)
+            c.tell(p.k, NOTICE, "+failover-state-send-slaveof-noone", t)
+        }
+        .Raise => {
+            let late = c.now - p.stage_at > p.k.timeout
+            let .Some(i) = p.rep(p.chosen) else { p.give_up(mut c, "-failover-abort-slave-timeout"); return }
+            if !c.links[p.reps[i].link].whole { if late { p.give_up(mut c, "-failover-abort-slave-timeout") }; return }
+            p.reps[i].follow(mut c, p.k, .None)
+            let of = c.of(p)
+            let t = c.label(p.reps[i], of)
+            c.tell(p.k, NOTICE, "+failover-state-wait-promotion", t)
+            p.to(c, .Promoted)
+        }
+        // INFO shows whether it is a primary now.
+        .Promoted => if c.now - p.stage_at > p.k.timeout { p.give_up(mut c, "-failover-abort-slave-timeout") }
+        .Turn => p.turn_next(mut c)
+        _ => {}
+    }
+}
+
+/// The replica that should take over, if there is a good one: it is there, it was with the primary until
+/// lately, it may, and among those it is the one that has the most.
+fn Primary.best(p: Primary, c: Core) -> Option<u64> {
+    let longest = p.k.down_after * 10 + if p.n.down { c.now - p.n.down_at } else { 0 }
+    let fresh = if p.n.down { c.t.ping * 5 } else { c.t.info * 3 }
+    let best: Option<u64> = .None
+    for i in 0..p.reps.len() {
+        let r = p.reps[i]
+        if r.down || r.priority == 0 || !c.links[r.link].whole || c.now - c.links[r.link].good > c.t.ping * 5 || c.now - r.info_at > fresh || r.cut > longest { continue }
+        if best is .Some(b) { if !r.beats(p.reps[b]) { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+fn Node.beats(a: Node, b: Node) -> bool {
+    if a.priority != b.priority { return a.priority < b.priority }
+    if a.offset != b.offset { return a.offset > b.offset }
+    if a.run.len() == 0 || b.run.len() == 0 { return a.run.len() > 0 }
+    a.run < b.run
+}
+
+/// Has a server follow another one, or nobody. Whether that has worked is seen from its INFO. Its clients
+/// are sent away, so that they ask where the primary is.
+fn Node.follow(n: Node, mut c: Core, k: Terms, a: Option<Addr>) {
+    let to = Ask { about: .Nothing, primary: 0, node: n.id }
+    let host = "NO"
+    let port = "ONE"
+    if a is .Some(x) { host = c.show(x); port = "${x.port}" }
+    let kill = k.cmd(n.kind, "CLIENT")
+    let l = n.link
+    c.links[l].cmd.ask(to, [k.cmd(n.kind, "MULTI")])
+    c.links[l].cmd.ask(to, [k.cmd(n.kind, "SLAVEOF"), host, port])
+    c.links[l].cmd.ask(to, [k.cmd(n.kind, "CONFIG"), "REWRITE"])
+    c.links[l].cmd.ask(to, [kill.clone(), "KILL", "TYPE", "normal"])
+    c.links[l].cmd.ask(to, [kill, "KILL", "TYPE", "pubsub"])
+    c.links[l].cmd.ask(to, [k.cmd(n.kind, "EXEC")])
+}
+
+/// Has the other replicas follow the new primary, as many at once as may copy from it.
+fn Primary.turn_next(mut p: Primary, mut c: Core) {
+    let .Some(new) = p.rep(p.chosen) else { p.to(c, .Finish); return }
+    let to = p.reps[new].addr.clone()
+    let of = c.of(p)
+    let busy: u64 = 0
+    for r in p.reps { if r.step == .Sent || r.step == .Going { busy += 1 } }
+    for i in 0..p.reps.len() {
+        if busy >= p.k.parallel { break }
+        if p.reps[i].promoted || p.reps[i].step == .Done { continue }
+        if p.reps[i].step == .Sent && c.now - p.reps[i].step_at > c.t.reconf {
+            // It will be put right later.
+            p.reps[i].step = .Done
+            let t = c.label(p.reps[i], of)
+            c.tell(p.k, NOTICE, "-slave-reconf-sent-timeout", t)
+        }
+        if p.reps[i].step != .Idle || !c.links[p.reps[i].link].whole { continue }
+        p.reps[i].follow(mut c, p.k, .Some(to.clone()))
+        p.reps[i].step = .Sent
+        p.reps[i].step_at = c.now
+        let t = c.label(p.reps[i], of)
+        c.tell(p.k, NOTICE, "+slave-reconf-sent", t)
+        busy += 1
+    }
+    // Is that all?
+    if p.reps[new].down { return }
+    let left: u64 = 0
+    for r in p.reps { if !r.promoted && r.step != .Done && !r.down { left += 1 } }
+    let late = c.now - p.stage_at > p.k.timeout
+    if left > 0 && !late { return }
+    let t = c.label(p.n, "")
+    if late { c.tell(p.k, WARNING, "+failover-end-for-timeout", t) }
+    c.tell(p.k, WARNING, "+failover-end", t)
+    p.to(c, .Finish)
+    if !late { return }
+    for i in 0..p.reps.len() {
+        if p.reps[i].promoted || p.reps[i].step == .Done || p.reps[i].step == .Sent || !c.links[p.reps[i].link].whole { continue }
+        p.reps[i].follow(mut c, p.k, .Some(to.clone()))
+        p.reps[i].step = .Sent
+        let t = c.label(p.reps[i], of)
+        c.tell(p.k, NOTICE, "+slave-reconf-sent-be", t)
+    }
+}
+
+/// From now on the replica that has taken over is the primary we watch.
+fn Primary.finish(mut p: Primary, mut c: Core) {
+    let to = p.where()
+    let t = "${p.n.name} ${c.show(p.n.addr)} ${p.n.addr.port} ${c.show(to)} ${to.port}"
+    c.tell(p.k, WARNING, "+switch-master", t)
+    p.move_to(mut c, to)
+}

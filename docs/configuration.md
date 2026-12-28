@@ -37,6 +37,8 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `http-origins`, `http-hosts` | none | Web pages that may talk to the server, and names it goes by |
 | `notify-keyspace-events` | none | Publish what happens to keys, as in Redis |
 | `slowlog-log-slower-than` | `10000` | In microseconds |
+| `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
+| `pidfile` | none | A file with the number of the process, for as long as it runs |
 
 A misspelt setting on the command line is an error that names the one you probably meant. In a file it is ignored, so that files made for Redis or Valkey work, and the server says so at the start.
 
@@ -58,7 +60,8 @@ bloodkv cli config set port 0 tls-port 6379                 # encrypted from now
 
 - Commands that change something are refused with `MISCONF`, and the reason. Reading goes on. The server prints one line when it begins and one when it is over, and `INFO persistence` says `aof_last_write_status:err` in between.
 - It tries again every second. As soon as there is room, everything goes on without a restart, and nothing that was acknowledged is missing.
-- If there is room for the log but not for a snapshot, only the snapshot is missing. Everything else goes on.
+- `PING` is refused as well, so that monitoring notices, and [Sentinels](failover.md) have a replica take over. The replicas get all that was acknowledged, even what did not fit.
+- If there is room for the log but not for a snapshot, only the snapshot is missing. Everything else goes on. With `appendonly no` and `save`, the snapshots are all there is: then changes are refused until one works, unless `stop-writes-on-bgsave-error` is `no`.
 - The server **does not stop** while acknowledged changes are in memory only, just like Redis and Valkey when they cannot save. `SIGTERM` then prints how many there are, and `SHUTDOWN` answers with an error. Make room and stop it again, or give them up with `SHUTDOWN FORCE`; the exit code is 1 then. Docker and systemd kill a program that does not stop in time (`docker stop -t`, `TimeoutStopSec`), and that loses them as well.
 
 ## In a container

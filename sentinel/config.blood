@@ -1,0 +1,188 @@
+/// The lines that begin with `sentinel` in the config file. They say what to watch, and they are also
+/// where a Sentinel keeps what it has found out and what it has voted for.
+namespace sentinel
+
+fn bad(msg: str) -> engine.Bad { engine.Bad { msg: msg.clone() } }
+
+/// Whether a line may begin with this word, for those who leave out `sentinel` where it is clear.
+pub fn is_word(t: str) -> bool {
+    match t {
+        "monitor" | "down-after-milliseconds" | "failover-timeout" | "parallel-syncs" | "notification-script" | "client-reconfig-script" | "auth-pass" | "auth-user" | "rename-command"
+            | "announce-ip" | "announce-port" | "announce-hostnames" | "resolve-hostnames" | "deny-scripts-reconfig" | "sentinel-user" | "sentinel-pass" | "primary-reboot-down-after-period"
+            | "master-reboot-down-after-period" => true
+        _ => false
+    }
+}
+
+/// Takes in the lines of the file, in any order. A line that comes with `again` is from the command line: it
+/// does not say anew where a primary is that is known already, since that may have changed.
+pub fn Guard.load(mut g: Guard, lines: Vec<Vec<str>>, again: bool) fails { engine.Bad } {
+    for turn in 0..3 {
+        for w in lines {
+            if w.len() == 0 { continue }
+            let word = engine.lower(w[0])
+            let when: u64 = if word == "resolve-hostnames" || word == "announce-hostnames" { 0 } else if word == "monitor" { 1 } else { 2 }
+            if when == turn { try { g.take_line(word, w, again)? } catch { engine.Bad { msg } => fail bad("sentinel ${std.text.join(w, " ")}: $msg") } }
+        }
+    }
+}
+
+fn whole(t: str) -> i64 fails { engine.Bad } {
+    let .Some(n) = engine.parse_int(t) else { fail bad("'$t' is not a number") }
+    n
+}
+
+fn above_zero(t: str) -> i64 fails { engine.Bad } {
+    let n = whole(t)?
+    if n <= 0 { fail bad("it has to be more than 0") }
+    n
+}
+
+fn yes_or_no(t: str) -> bool fails { engine.Bad } {
+    let w = engine.lower(t)
+    if w != "yes" && w != "no" { fail bad("it takes yes or no") }
+    w == "yes"
+}
+
+fn port_of(t: str) -> u64 fails { engine.Bad } {
+    let n = engine.parse_uint(t) ?? 65_536
+    if n > 65_535 { fail bad("'$t' is not a port") }
+    n
+}
+
+fn Guard.take_line(mut g: Guard, word: str, w: Vec<str>, again: bool) fails { engine.Bad } {
+    let n = w.len()
+    if n == 2 {
+        match word {
+            "current-epoch" => { g.c.epoch = std.num.max(g.c.epoch, whole(w[1])?.to_u64()); return }
+            "myid" => { if w[1].len() != 40 { fail bad("it takes 40 digits") }; g.c.me = w[1].clone(); return }
+            "announce-ip" => { g.c.announce_ip = w[1].clone(); return }
+            "announce-port" => { g.c.announce_port = port_of(w[1])?; return }
+            "deny-scripts-reconfig" => { g.c.deny = yes_or_no(w[1])?; return }
+            "sentinel-user" => { g.c.user = w[1].clone(); return }
+            "sentinel-pass" => { g.c.word = w[1].clone(); return }
+            "resolve-hostnames" => { g.c.resolve = yes_or_no(w[1])?; return }
+            "announce-hostnames" => { g.c.by_name = yes_or_no(w[1])?; return }
+            _ => {}
+        }
+    }
+    if word == "monitor" {
+        if n != 5 { fail bad("it takes a name, an address, a port, and how many Sentinels have to agree") }
+        if again && g.find(w[1]).is_some() { return }
+        g.monitor(w[1], w[2], port_of(w[3])?, above_zero(w[4])?.to_u64())?
+        return
+    }
+    if n < 2 { fail bad("there is something missing") }
+    if !is_word(word) && word != "config-epoch" && word != "leader-epoch" && !word.starts_with("known-") { fail bad("there is no such setting") }
+    let .Some(i) = g.find(w[1]) else { fail bad("no primary with that name is monitored") }
+    match word {
+        "known-replica" | "known-slave" => {
+            if n != 4 { fail bad("it takes a name, an address and a port") }
+            let .Some(a) = g.c.addr(w[2], port_of(w[3])?) else { fail bad("that is no address") }
+            let _ = g.all[i].add_rep(mut g.c, a)
+        }
+        "known-sentinel" => {
+            // Without an ID, as very old ones wrote it, there is not much to know.
+            if n != 5 { return }
+            let .Some(a) = g.c.addr(w[2], port_of(w[3])?) else { fail bad("that is no address") }
+            if g.all[i].sents.is_empty() || !g.knows(i, w[4]) { g.add_sentinel(i, w[4], a) }
+        }
+        "rename-command" => {
+            if n != 4 { fail bad("it takes a name, a command and what it is called there") }
+            g.all[i].k.rename(w[2], w[3])
+        }
+        _ => {
+            if n != 3 { fail bad("it takes a name and a value") }
+            match word {
+                "config-epoch" => { let e = whole(w[2])?.to_u64(); g.all[i].epoch = e; g.c.epoch = std.num.max(g.c.epoch, e) }
+                "leader-epoch" => g.all[i].vote_epoch = whole(w[2])?.to_u64()
+                _ => g.all[i].k.set(g.c, word, w[2])?
+            }
+        }
+    }
+}
+
+fn Guard.knows(g: Guard, i: u64, run: str) -> bool { for s in g.all[i].sents { if s.run == run { return true } }; false }
+
+/// Begins to watch a primary.
+fn Guard.monitor(mut g: Guard, name: str, host: str, port: u64, quorum: u64) fails { engine.Bad } {
+    if name.len() == 0 || name.len() > 255 { fail bad("it needs a name") }
+    let d: [u8] = name
+    for x in d { if x <= ' ' || x == ',' || x > '~' || x == '"' || x == '\\' { fail bad("the name can only have letters, digits and signs, and no commas") } }
+    if g.find(name).is_some() { fail bad("Duplicate master name.") }
+    let .Some(a) = g.c.addr(host, port) else { fail bad(if g.c.resolve { "'$host' is no address" } else { "'$host' is no IP address. Names of hosts need `sentinel resolve-hostnames yes`" }) }
+    g.add(name, a, quorum)
+}
+
+fn Terms.rename(mut k: Terms, from: str, to: str) {
+    k.renamed.retain { x => !like(x.0, from) }
+    if !like(from, to) { k.renamed.push((from.clone(), to.clone())) }
+}
+
+/// Sets what has one value.
+fn Terms.set(mut k: Terms, c: Core, word: str, t: str) fails { engine.Bad } {
+    match word {
+        "down-after-milliseconds" => k.down_after = above_zero(t)?
+        "failover-timeout" => k.timeout = above_zero(t)?
+        "parallel-syncs" => k.parallel = above_zero(t)?.to_u64()
+        "quorum" => k.quorum = above_zero(t)?.to_u64()
+        "primary-reboot-down-after-period" | "master-reboot-down-after-period" => { let n = whole(t)?; if n < 0 { fail bad("it cannot be less than 0") }; k.reboot_after = n }
+        "auth-pass" => k.pass = t.clone()
+        "auth-user" => k.user = t.clone()
+        "notification-script" => { if c.barred.contains(t) { fail bad("Notification script seems non existing or non executable") }; k.notify = t.clone() }
+        "client-reconfig-script" => { if c.barred.contains(t) { fail bad("Client reconfiguration script seems non existing or non executable") }; k.reconfig = t.clone() }
+        _ => fail bad("there is no such setting")
+    }
+}
+
+/// Lines that say what holds without them. They stay where somebody has written them.
+pub fn Guard.plain_lines(g: Guard) -> Vec<Vec<str>> {
+    let v: Vec<Vec<str>> = []
+    if g.c.deny { v.push(["deny-scripts-reconfig", "yes"]) }
+    if !g.c.resolve { v.push(["resolve-hostnames", "no"]) }
+    if !g.c.by_name { v.push(["announce-hostnames", "no"]) }
+    for p in g.all {
+        let name = p.n.name.clone()
+        if p.k.down_after == g.c.t.down_after { v.push(["down-after-milliseconds", name.clone(), "${p.k.down_after}"]) }
+        if p.k.timeout == g.c.t.failover { v.push(["failover-timeout", name.clone(), "${p.k.timeout}"]) }
+        if p.k.parallel == 1 { v.push(["parallel-syncs", name.clone(), "1"]) }
+        if p.k.reboot_after == 0 { v.push(["primary-reboot-down-after-period", name.clone(), "0"]) }
+    }
+    v
+}
+
+/// The lines for the file, in words and without `sentinel` before them.
+pub fn Guard.lines(g: Guard) -> Vec<Vec<str>> {
+    let v: Vec<Vec<str>> = [["myid", g.c.me.clone()]]
+    if !g.c.deny { v.push(["deny-scripts-reconfig", "no"]) }
+    if g.c.resolve { v.push(["resolve-hostnames", "yes"]) }
+    if g.c.by_name { v.push(["announce-hostnames", "yes"]) }
+    for p in g.all {
+        let name = p.n.name.clone()
+        let a = p.where()
+        v.push(["monitor", name.clone(), g.c.show(a), "${a.port}", "${p.k.quorum}"])
+        if p.k.down_after != g.c.t.down_after { v.push(["down-after-milliseconds", name.clone(), "${p.k.down_after}"]) }
+        if p.k.timeout != g.c.t.failover { v.push(["failover-timeout", name.clone(), "${p.k.timeout}"]) }
+        if p.k.parallel != 1 { v.push(["parallel-syncs", name.clone(), "${p.k.parallel}"]) }
+        if p.k.notify.len() > 0 { v.push(["notification-script", name.clone(), p.k.notify.clone()]) }
+        if p.k.reconfig.len() > 0 { v.push(["client-reconfig-script", name.clone(), p.k.reconfig.clone()]) }
+        if p.k.pass.len() > 0 { v.push(["auth-pass", name.clone(), p.k.pass.clone()]) }
+        if p.k.user.len() > 0 { v.push(["auth-user", name.clone(), p.k.user.clone()]) }
+        if p.k.reboot_after != 0 { v.push(["primary-reboot-down-after-period", name.clone(), "${p.k.reboot_after}"]) }
+        v.push(["config-epoch", name.clone(), "${p.epoch}"])
+        v.push(["leader-epoch", name.clone(), "${p.vote_epoch}"])
+        for r in p.reps {
+            // Once a replica has taken over, the old primary is in its place.
+            let b = if r.addr.same(a) { p.n.addr.clone() } else { r.addr.clone() }
+            v.push(["known-replica", name.clone(), g.c.show(b), "${b.port}"])
+        }
+        for s in p.sents { v.push(["known-sentinel", name.clone(), g.c.show(s.addr), "${s.addr.port}", s.run.clone()]) }
+        for x in p.k.renamed { v.push(["rename-command", name.clone(), x.0.clone(), x.1.clone()]) }
+    }
+    v.push(["current-epoch", "${g.c.epoch}"])
+    if g.c.announce_ip.len() > 0 { v.push(["announce-ip", g.c.announce_ip.clone()]) }
+    if g.c.announce_port > 0 { v.push(["announce-port", "${g.c.announce_port}"]) }
+    if g.c.user.len() > 0 { v.push(["sentinel-user", g.c.user.clone()]) }
+    if g.c.word.len() > 0 { v.push(["sentinel-pass", g.c.word.clone()]) }
+    v
+}

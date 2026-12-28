@@ -33,13 +33,14 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 | | |
 |---|---|
 | **Replication** | Between BloodKV servers only, with the same commands and settings: `REPLICAOF`, `FAILOVER`, `ROLE`, `WAIT`, `INFO replication`. [What is different](replication.md#what-is-different-from-redis). |
-| **Sentinel, Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
+| **Sentinel** | [`bloodkv sentinel`](failover.md), or `--sentinel`, with the same config file, commands and events. It works together with those of Valkey and Redis, on either side. |
+| **Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
 | **Modules** | None can be loaded. JSON documents and vector sets are built in; search indexes, time series and Bloom filters are not there. |
 | **JSON paths** | Everything of RedisJSON's JSONPath but regular expressions (`=~`). |
 | **Scripts** | Lua 5.1 with `cjson`, `cmsgpack`, `struct` and `bit`. There is no `loadstring` and there are no coroutines. |
 | **Persistence** | BloodKV's own log and snapshots, under the same settings: `appendonly`, `appendfsync`, `save`. The log is on unless you turn it off. |
 | **Order between keys** | Commands run on several threads. Each command, transaction and script is atomic, and each connection sees its own commands in order, just as with Redis. But two connections working on different keys do so at the same time. |
-| **`CONFIG SET`** | `dir`, `databases` and `unixsocket` can only be given at start. `bind` never opens a server without a password to other machines, unless `protected-mode` is `no`. |
+| **`CONFIG SET`** | `dir`, `databases`, `logfile` and `unixsocket` can only be given at start. `bind` never opens a server without a password to other machines, unless `protected-mode` is `no`. |
 | **Signals** | `SIGTERM` and `SIGINT` write everything down and stop, or go on if that fails, as Redis does. `shutdown-on-sigterm` and `shutdown-on-sigint` work. |
 | **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |

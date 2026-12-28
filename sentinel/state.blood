@@ -1,0 +1,483 @@
+/// Several of these watch over the same primaries and their replicas. When enough of them agree that a
+/// primary is gone, they elect one among them, and that one lets the best replica take over.
+///
+/// Here is what to say to whom, when, and what to make of the answers. `server/watch.blood` moves the
+/// bytes and says what time it is. A test does the same with made-up servers and made-up time.
+///
+/// They speak the way the Sentinels of Redis and Valkey do. So these can watch together with ours,
+/// and clients that ask a Sentinel where the primary is can ask this one.
+namespace sentinel
+
+pub const HELLO: str = "__sentinel__:hello"
+
+/// How long things take, in ms. `SENTINEL DEBUG` can change them.
+pub struct Times {
+    info: i64 = 10_000        // how often to ask for INFO
+    ping: i64 = 1000
+    ask: i64 = 1000           // how often to ask the others about a primary that seems down
+    publish: i64 = 2000       // how often to say hello
+    down_after: i64 = 30_000  // for primaries that say nothing about it
+    failover: i64 = 180_000   // the same
+    tilt_trigger: i64 = 2000  // time has stood still for this long: something is wrong here, not there
+    tilt: i64 = 30_000        // and then no decisions for that long
+    reconf: i64 = 10_000
+    reconnect: i64 = 15_000
+    election: i64 = 10_000
+    script: i64 = 60_000
+    script_retry: i64 = 30_000
+}
+
+/// Where a server is. `ip` is empty as long as nobody knows the address that belongs to the name.
+pub struct Addr { host: str, ip: str, port: u64 }
+
+@derive(Copy, Eq) pub enum Kind { Primary, Replica, Sentinel }
+
+/// What an answer will be about.
+@derive(Copy, Eq) pub enum About { Nothing, Ping, Info, Hello, Vote }
+
+/// Whose answer comes next on a connection.
+@derive(Copy) pub struct Ask { about: About, primary: u64, node: u64 }
+
+/// One connection. Whoever moves the bytes opens it while `on` says so, sends what is in `tx`, and begins
+/// a new one when `ver` has moved.
+pub struct Line { on: bool, ver: u64, tx: std.bytes.Bytes, rx: std.bytes.Bytes, asks: Vec<Ask>, at: u64, born: i64 }
+
+/// The way to a server: a connection for commands and, but for other Sentinels, one that listens to what
+/// they all say on `HELLO`. Watching many primaries with the same Sentinels takes one link to each of them.
+pub struct Link {
+    uses: u64        // how many nodes; 0 when this place is free
+    ip: str
+    port: u64
+    cmd: Line
+    sub: Line
+    whole: bool      // nothing to connect
+    own: str         // our own address, seen from there
+    heard: i64       // when something was last published
+    good: i64        // when a ping was last answered well
+    owed: i64        // when the first ping was sent that has no answer yet; 0 when all have
+    pinged: i64      // when the last one was sent
+    answered: i64    // when any answer to one came
+    tried: i64       // when it was last connected
+}
+
+/// A server that is watched, or another Sentinel.
+pub struct Node {
+    id: u64
+    kind: Kind
+    name: str
+    run: str = ""             // changes when a server starts again; a Sentinel keeps its own for good
+    addr: Addr
+    link: u64
+    down: bool = false        // does not answer, seen from here
+    down_at: i64 = 0
+    pub_at: i64               // when it was last told hello
+    // servers
+    info: str = ""
+    info_at: i64 = 0
+    leads: bool               // it says that it is a primary
+    leads_at: i64             // since when it says what it says
+    rebooted: bool = false    // it started again, and has not answered a ping since
+    reboot_at: i64 = 0
+    script_killed: bool = false
+    // replicas
+    turned_at: i64            // when it last followed someone else than before
+    up_host: str = ""         // whom it follows, as it says
+    up_port: u64 = 0
+    up: bool = false          // and whether that works
+    cut: i64 = 0              // for how long it has not, in ms
+    priority: i64 = 100
+    offset: u64 = 0
+    announced: bool = true
+    promoted: bool = false
+    step: Step = Step.Idle
+    step_at: i64 = 0
+    // Sentinels
+    says_down: bool = false   // it cannot reach the primary either
+    told_at: i64              // when it last said something about that
+    vote: str = ""            // whom it voted for
+    vote_epoch: u64 = 0
+    hello_at: i64
+}
+
+/// Where a replica is on its way to a new primary.
+@derive(Copy, Eq) pub enum Step { Idle, Sent, Going, Done }
+
+/// Where a takeover is.
+@derive(Copy, Eq) pub enum Stage { Idle, Wait, Choose, Raise, Promoted, Turn, Finish }
+
+/// What somebody has set for a primary.
+pub struct Terms {
+    quorum: u64               // how many have to find it gone
+    down_after: i64
+    timeout: i64              // of a takeover
+    reboot_after: i64 = 0
+    parallel: u64 = 1         // how many replicas may copy from the new primary at once
+    user: str = ""
+    pass: str = ""
+    renamed: Vec<(str, str)> = []
+    notify: str = ""          // a program to run when something happens
+    reconfig: str = ""        // and one to run when clients have to go elsewhere
+}
+
+pub struct Primary {
+    n: Node
+    k: Terms
+    reps: Vec<Node> = []
+    sents: Vec<Node> = []
+    epoch: u64 = 0            // of the takeover that made it the primary; the higher one is right
+    gone: bool = false        // enough of us find it down
+    gone_at: i64 = 0
+    vote: str = ""            // whom we voted for
+    vote_epoch: u64 = 0
+    stage: Stage = Stage.Idle
+    stage_at: i64 = 0
+    busy: bool = false        // a takeover is on its way
+    forced: bool = false      // because somebody asked for it
+    bid: u64 = 0              // the epoch we want to do it in
+    start_at: i64 = 0         // when the last one began, also if another Sentinel does it
+    told_wait: i64 = 0
+    chosen: u64 = 0           // the replica that takes over
+}
+
+/// Something worth knowing. The channel it is published on has the name in `what`.
+pub struct News { level: u64, what: str, text: str }
+
+pub const DEBUG: u64 = 0
+pub const VERBOSE: u64 = 1
+pub const NOTICE: u64 = 2
+pub const WARNING: u64 = 3
+
+/// A program to run. `tries` counts from 1 once it has.
+pub struct Job { id: u64, argv: Vec<str>, running: bool, tries: u64, at: i64 }
+
+/// What does not belong to one primary.
+pub struct Core {
+    me: str                   // 40 digits that name this Sentinel for good
+    now: i64                  // ms
+    seed: u64
+    port: u64                 // where others reach us
+    pass: str = ""            // what clients need here; the others are taken to need the same
+    epoch: u64 = 0
+    t: Times = Times {}
+    announce_ip: str = ""
+    announce_port: u64 = 0
+    user: str = ""            // to log in to other Sentinels
+    word: str = ""
+    deny: bool = true         // no change of programs with SENTINEL SET
+    resolve: bool = false     // names of hosts may be used
+    by_name: bool = false     // and are what we tell others
+    names: Map<str, str>      // host names and their addresses
+    unknown: Vec<str> = []    // host names that somebody should look up
+    barred: Vec<str> = []     // programs that cannot be run
+    links: Vec<Link> = []
+    ids: u64 = 0
+    news: Vec<News> = []
+    jobs: Vec<Job> = []
+    level: str = "notice"     // how much goes to the log
+    dirty: bool = false       // something has to be written down before anybody hears of it
+    tilt: bool = false
+    tilt_at: i64 = 0
+    last: i64                 // when `tick` last ran
+    die_elected: bool = false // to see how others cope with that
+    die_promoted: bool = false
+    dead: bool = false
+}
+
+pub struct Guard { c: Core, all: Vec<Primary> }
+
+pub fn Guard.new(me: str, now: i64, seed: u64, port: u64) -> Guard {
+    Guard { c: Core { me: me.clone(), now, seed, port, names: Map.new(), last: now }, all: [] }
+}
+
+fn Core.next_id(mut c: Core) -> u64 { c.ids += 1; c.ids }
+
+/// Something below `n`.
+fn Core.chance(mut c: Core, n: u64) -> u64 {
+    c.seed = c.seed.wrapping_add(0x9E3779B97F4A7C15)
+    let z = c.seed
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    (z ^ (z >> 31)) % n
+}
+
+/// How long until `tick` should run again, in ms. Never twice the same, so that Sentinels which were
+/// started together do not go on asking for votes at the same moment.
+pub fn Guard.pace(mut g: Guard) -> i64 { 1000 / (10 + g.c.chance(10).to_i64()) }
+
+// ---- addresses ----
+
+fn is_ip(t: str) -> bool {
+    let d: [u8] = t
+    if t.contains(":") {
+        for x in d { if !(x == ':' || x == '.' || x == '%' || (x >= '0' && x <= '9') || (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z')) { return false } }
+        return true
+    }
+    let parts: u64 = 0
+    for p in t.split(".") {
+        let .Some(n) = engine.parse_uint(p) else { return false }
+        if n > 255 || p.len() > 3 { return false }
+        parts += 1
+    }
+    parts == 4
+}
+
+/// The address that belongs to a host, empty when it is not known. Somebody will look it up then.
+fn Core.find(mut c: Core, host: str) -> str {
+    if is_ip(host) { return host.clone() }
+    if !c.resolve || host.len() == 0 { return "" }
+    if c.names.get_cloned(host) is .Some(ip) { return ip }
+    c.look_up(host)
+    ""
+}
+
+/// The name of a host has been looked up. `ip` is empty when there is no such host.
+pub fn Guard.learned(mut g: Guard, host: str, ip: str) { if ip.len() > 0 { g.c.names.insert(host.clone(), ip.clone()) } }
+
+/// The host in a command whose address has to be known before it can be answered, if it is not.
+pub fn Guard.needs(g: Guard, a: engine.Args) -> str {
+    if !g.c.resolve { return "" }
+    let v: Vec<str> = []
+    if a.is(0, b"publish") && a.n() == 3 {
+        let t = std.text.from_utf8_lossy(a.get(2))
+        let i: u64 = 0
+        for x in t.split(",") { if i == 0 || i == 5 { v.push(x.clone()) }; i += 1 }
+    } else if a.n() == 6 && a.is(1, b"monitor") { v.push(std.text.from_utf8_lossy(a.get(3))) }
+    else if a.n() == 6 { v.push(std.text.from_utf8_lossy(a.get(2))) }
+    for x in v { if x.len() > 0 && x.len() < 256 && !is_ip(x) && g.c.names.get_cloned(x).is_none() { return x.clone() } }
+    ""
+}
+
+fn Core.look_up(mut c: Core, host: str) { if !c.unknown.contains(host) { c.unknown.push(host.clone()) } }
+
+/// None when that cannot be an address.
+fn Core.addr(mut c: Core, host: str, port: u64) -> Option<Addr> {
+    if port > 65_535 || host.len() == 0 || host.len() > 255 || (!is_ip(host) && !c.resolve) { return .None }
+    let d: [u8] = host
+    for x in d { if x <= ' ' || x == ',' || x == '"' || x > '~' { return .None } }
+    let ip = c.find(host)
+    .Some(Addr { host: host.clone(), ip, port })
+}
+
+/// Whether two words are the same but for capital letters.
+pub fn like(a: str, b: str) -> bool { engine.lower(a) == engine.lower(b) }
+
+fn Addr.same(a: Addr, b: Addr) -> bool { a.port == b.port && ((a.ip.len() > 0 && a.ip == b.ip) || like(a.host, b.host)) }
+
+fn Core.points_at(mut c: Core, a: Addr, host: str, port: u64) -> bool {
+    if a.port != port { return false }
+    let ip = c.find(host)
+    like(a.host, host) || (ip.len() > 0 && ip == a.ip)
+}
+
+/// How others are told where that is.
+fn Core.show(c: Core, a: Addr) -> str { if c.by_name || a.ip.len() == 0 { a.host.clone() } else { a.ip.clone() } }
+
+fn Core.show_both(c: Core, a: Addr) -> str { let t = c.show(a); if t.contains(":") { "[$t]:${a.port}" } else { "$t:${a.port}" } }
+
+// ---- what happens ----
+
+pub fn Kind.word(k: Kind) -> str { match k { .Primary => "master", .Replica => "slave", .Sentinel => "sentinel" } }
+
+/// Names a node the way it is done in events. `of` says which primary it belongs to.
+fn Core.label(c: Core, n: Node, of: str) -> str { "${n.kind.word()} ${n.name} ${c.show(n.addr)} ${n.addr.port}$of" }
+
+fn Core.of(c: Core, p: Primary) -> str { " @ ${p.n.name} ${c.show(p.n.addr)} ${p.n.addr.port}" }
+
+fn Core.tell(mut c: Core, k: Terms, level: u64, what: str, text: str) {
+    c.news.push(News { level, what: what.clone(), text: text.clone() })
+    if level == WARNING && k.notify.len() > 0 { c.run([k.notify.clone(), what.clone(), text.clone()]) }
+}
+
+fn Core.run(mut c: Core, argv: Vec<str>) {
+    let id = c.next_id()
+    c.jobs.push(Job { id, argv: argv.clone(), running: false, tries: 0, at: 0 })
+    if c.jobs.len() <= 256 { return }
+    for i in 0..c.jobs.len() { if !c.jobs[i].running { let _ = c.jobs.try_remove(i); return } }
+}
+
+/// Tells the program for that where clients have to go now.
+fn Core.redirect(mut c: Core, k: Terms, name: str, leader: bool, from: Addr, to: Addr) {
+    if k.reconfig.len() == 0 { return }
+    let v: Vec<str> = [k.reconfig.clone(), name.clone(), if leader { "leader" } else { "observer" }, "start", c.show(from), "${from.port}", c.show(to), "${to.port}"]
+    c.run(v)
+}
+
+/// The next program to run now, if there is one: its number and its words.
+pub fn Guard.next_job(mut g: Guard) -> Option<(u64, Vec<str>)> {
+    for j in mut g.c.jobs {
+        if j.running || j.at > g.c.now { continue }
+        j.running = true
+        j.tries += 1
+        j.at = g.c.now
+        return .Some((j.id, j.argv.clone()))
+    }
+    .None
+}
+
+/// A program has ended. One that was killed, or says 1, is run again later: ten times at most.
+/// `late` when it was killed because it took too long.
+pub fn Guard.job_done(mut g: Guard, id: u64, code: i64, signal: i64, late: bool) {
+    for i in 0..g.c.jobs.len() {
+        if g.c.jobs[i].id != id { continue }
+        if late { let name = g.c.jobs[i].argv[0].clone(); g.c.news.push(News { level: WARNING, what: "-script-timeout", text: "$name $id" }) }
+        g.c.news.push(News { level: DEBUG, what: "-script-child", text: "0 $code $signal" })
+        if (signal != 0 || code == 1) && g.c.jobs[i].tries < 10 {
+            let wait = g.c.t.script_retry
+            for _ in 1..g.c.jobs[i].tries { wait = wait * 2 }
+            g.c.jobs[i].running = false
+            g.c.jobs[i].at = g.c.now + wait
+            return
+        }
+        if signal != 0 || code != 0 { let name = g.c.jobs[i].argv[0].clone(); g.c.news.push(News { level: WARNING, what: "-script-error", text: "$name $signal $code" }) }
+        let _ = g.c.jobs.try_remove(i)
+        return
+    }
+}
+
+// ---- links ----
+
+fn Line.new() -> Line { Line { on: false, ver: 0, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), asks: [], at: 0, born: 0 } }
+
+fn Line.open(mut l: Line, ver: u64, now: i64) { l.shut(); l.on = true; l.ver = ver; l.born = now }
+
+fn Line.shut(mut l: Line) { l.on = false; l.tx.clear(); l.rx.clear(); l.asks.clear(); l.at = 0 }
+
+/// Says something, and notes who gets the answer.
+fn Line.ask(mut l: Line, about: Ask, words: [str]) {
+    if !l.on { return }
+    l.tx.push_bytes("*${words.len()}\r\n")
+    for x in words { l.tx.push_bytes("$$${x.len()}\r\n"); l.tx.push_bytes(x); l.tx.push_bytes(b"\r\n") }
+    l.asks.push(about)
+}
+
+fn Line.waiting(l: Line) -> u64 { l.asks.len() - l.at }
+
+fn Core.new_link(mut c: Core) -> u64 {
+    let now = c.now
+    // Nobody has been pinged yet, but a server that cannot be reached at all has to be noticed too.
+    let l = Link { uses: 1, ip: "", port: 0, cmd: Line.new(), sub: Line.new(), whole: false, own: "", heard: 0, good: now, owed: now, pinged: 0, answered: now, tried: 0 }
+    for i in 0..c.links.len() { if c.links[i].uses == 0 { c.links[i] = l; return i } }
+    c.links.push(l)
+    c.links.len() - 1
+}
+
+fn Link.cut_cmd(mut l: Link) { l.cmd.shut(); l.whole = false }
+fn Link.cut_sub(mut l: Link) { l.sub.shut(); l.whole = false }
+
+fn Core.cut(mut c: Core, link: u64) { c.links[link].cut_cmd(); c.links[link].cut_sub() }
+
+fn Core.let_go(mut c: Core, link: u64) {
+    c.links[link].uses -= 1
+    if c.links[link].uses == 0 { c.cut(link) }
+}
+
+// ---- nodes ----
+
+fn Core.new_node(mut c: Core, kind: Kind, name: str, addr: Addr) -> Node {
+    let now = c.now
+    let id = c.next_id()
+    let link = c.new_link()
+    Node { id, kind, name: name.clone(), addr: addr.clone(), link, pub_at: now, leads: kind == .Primary, leads_at: now, turned_at: now, told_at: now, hello_at: now }
+}
+
+fn Primary.rep(p: Primary, id: u64) -> Option<u64> { for i in 0..p.reps.len() { if p.reps[i].id == id { return .Some(i) } }; .None }
+fn Primary.sent(p: Primary, id: u64) -> Option<u64> { for i in 0..p.sents.len() { if p.sents[i].id == id { return .Some(i) } }; .None }
+fn Primary.rep_at(p: Primary, a: Addr) -> Option<u64> { for i in 0..p.reps.len() { if p.reps[i].addr.same(a) { return .Some(i) } }; .None }
+
+/// The address clients should use: that of the replica that takes over, once it has.
+fn Primary.where(p: Primary) -> Addr {
+    if p.busy && (p.stage == .Turn || p.stage == .Finish) { if p.rep(p.chosen) is .Some(i) { return p.reps[i].addr.clone() } }
+    p.n.addr.clone()
+}
+
+/// Adds a replica unless it is known. Answers whether it was not.
+fn Primary.add_rep(mut p: Primary, mut c: Core, a: Addr) -> bool {
+    if p.rep_at(a).is_some() { return false }
+    let name = c.show_both(a)
+    p.reps.push(c.new_node(.Replica, name, a))
+    true
+}
+
+pub fn Guard.find(g: Guard, name: [u8]) -> Option<u64> { for i in 0..g.all.len() { if name.eq(g.all[i].n.name) { return .Some(i) } }; .None }
+
+fn Guard.at(mut g: Guard, a: Addr) -> Option<u64> { for i in 0..g.all.len() { if g.all[i].n.addr.same(a) { return .Some(i) } }; .None }
+
+fn Guard.add(mut g: Guard, name: str, a: Addr, quorum: u64) {
+    let n = g.c.new_node(.Primary, name, a)
+    g.all.push(Primary { n, k: Terms { quorum, down_after: g.c.t.down_after, timeout: g.c.t.failover } })
+}
+
+/// Another Sentinel that watches primary `i`. When it watches others as well, one link is enough.
+fn Guard.add_sentinel(mut g: Guard, i: u64, run: str, a: Addr) {
+    let n = g.c.new_node(.Sentinel, run, a)
+    n.run = run.clone()
+    for j in 0..g.all.len() {
+        if j == i { continue }
+        let same: Option<u64> = .None
+        for s in g.all[j].sents { if s.run == run { same = .Some(s.link); break } }
+        if same is .Some(l) { g.c.let_go(n.link); n.link = l; g.c.links[l].uses += 1; break }
+    }
+    g.all[i].sents.push(n)
+}
+
+/// Forgets the Sentinel with this number. Answers whether there was one.
+fn Primary.forget_sentinel(mut p: Primary, mut c: Core, run: str) -> bool {
+    let any = false
+    let i: u64 = 0
+    while i < p.sents.len() {
+        if p.sents[i].run != run { i += 1; continue }
+        c.let_go(p.sents[i].link)
+        let _ = p.sents.try_remove(i)
+        any = true
+    }
+    any
+}
+
+fn Primary.release(mut p: Primary, mut c: Core, sentinels: bool) {
+    for r in p.reps { c.let_go(r.link) }
+    p.reps.clear()
+    if sentinels { for s in p.sents { c.let_go(s.link) }; p.sents.clear() }
+}
+
+/// Begins anew with a primary: what was found out about it, and a takeover on its way, no longer count.
+fn Primary.reset(mut p: Primary, mut c: Core, sentinels: bool) {
+    let now = c.now
+    p.release(mut c, sentinels)
+    c.cut(p.n.link)
+    p.n.down = false
+    p.gone = false
+    p.n.rebooted = false
+    p.n.script_killed = false
+    p.busy = false
+    p.forced = false
+    p.vote = ""
+    p.stage = .Idle
+    p.stage_at = 0
+    p.start_at = 0
+    p.chosen = 0
+    p.n.run = ""
+    p.n.up_host = ""
+    let l = p.n.link
+    c.links[l].owed = now
+    c.links[l].pinged = 0
+    c.links[l].tried = 0
+    c.links[l].good = now
+    c.links[l].answered = now
+    p.n.leads = true
+    p.n.leads_at = now
+}
+
+/// The primary is somewhere else now. The replicas stay, and where it was is a replica from now on.
+fn Primary.move_to(mut p: Primary, mut c: Core, a: Addr) {
+    let v: Vec<Addr> = []
+    for r in p.reps { if !r.addr.same(a) { v.push(r.addr.clone()) } }
+    if !p.n.addr.same(a) { v.push(p.n.addr.clone()) }
+    p.reset(mut c, false)
+    p.n.addr = a.clone()
+    // What the others said was about the one before.
+    for s in mut p.sents { s.says_down = false }
+    p.gone_at = 0
+    p.n.down_at = 0
+    for x in v { if p.add_rep(mut c, x) { let of = c.of(p); let t = c.label(p.reps[p.reps.len() - 1], of); c.tell(p.k, NOTICE, "+slave", t) } }
+    c.dirty = true
+}

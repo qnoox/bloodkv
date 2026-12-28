@@ -495,6 +495,22 @@ def test_several_keys_are_read_at_one_moment():
         assert int(s.client().call("get", "first")) > 1000
 
 
+def test_who_has_quit_counts_no_more():
+    with Server("--threads", "4") as s:
+        r, w = s.conn(resp3=True), s.conn()
+        for i in range(400):
+            hears = s.conn(resp3=True)
+            eq(hears.call("SUBSCRIBE", "news"), [b"subscribe", b"news", 1])
+            eq(r.call("CLIENT", "TRACKING", "ON", "REDIRECT", hears.call("CLIENT", "ID")), "OK")
+            r.call("GET", "k")
+            eq(hears.call("QUIT"), "OK")
+            eq(w.call("PUBLISH", "news", i), 0)
+            w.call("SET", "k", i)
+            eq(r.read()[0], b"tracking-redir-broken")
+            eq(r.call("CLIENT", "TRACKING", "OFF"), "OK")
+            hears.close()
+
+
 def test_sorting_shows_only_what_one_may_read():
     with Server() as s:
         c = s.client()

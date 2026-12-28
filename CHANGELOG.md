@@ -4,6 +4,12 @@
 
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
 - **`FAILOVER`** swaps the roles of a server and its replica while clients write, and nothing gets lost. Published messages reach the clients of replicas, too, and `CLIENT CAPA REDIRECT` has clients told where to go. [More](docs/replication.md#swapping-roles)
+- **`bloodkv sentinel`** watches over a primary and its replicas, and has one of them take over when it is gone. Config file, commands, events and protocol are those of Redis Sentinel and Valkey Sentinel, and they work together in one group. [How to set it up](docs/failover.md)
+- When the primary's disk is full, its replicas still get everything it has acknowledged. Before, the changes of the last few milliseconds were missing there, and a replica that took over then did not have them.
+- With a full disk, scripts, `FUNCTION LOAD` and a transaction that was begun earlier are refused like all other changes. Before, they got their `OK`, though nothing could be written down. `PING` is refused, too, as with Redis, so that monitoring notices.
+- `stop-writes-on-bgsave-error` works: without a log, changes are refused after a snapshot failed. The next one is tried after 5 seconds instead of 60.
+- `logfile` and `pidfile` work. Before, they were accepted and ignored.
+- `replica-announced no` keeps a replica out of what Sentinels show.
 - With `appendonly no` and `save` points, `CONFIG SET appendonly yes` keeps what was there before. Before, only what changed from then on was logged, and **a restart lost everything older than that, back to the last snapshot**.
 - Switching `appendonly` off and on again while a snapshot is being made no longer ruins that snapshot. A server that is killed right after switching it on starts again.
 - After 256 failed snapshots in a row, as on a disk that stays full, the next one could leave out keys without a word.
@@ -23,6 +29,7 @@
 - `WAITAOF` no longer claims that a change is on the disk while the disk is full or broken.
 - `min-replicas-to-write` was accepted without doing anything. It works now.
 - After a crash and a restart, a power cut within the next moments could leave a gap in the log. The end of the old log is now synced first.
+- Nothing is sent to a client any more once it has the answer to `QUIT`. Before, `PUBLISH` could still count it for a moment, and a note for `CLIENT TRACKING ... REDIRECT` got lost if the client it went to had just quit.
 - `EXISTS`, `TYPE` and others no longer show a hash whose fields have all expired.
 - How often a stream entry was delivered survives a restart exactly.
 - A forged payload for `RESTORE` can no longer bring the server down.

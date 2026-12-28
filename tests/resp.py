@@ -26,6 +26,12 @@ class Conn:
     def close(self):
         self.s.close()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
     @staticmethod
     def pack(args):
         out = [b"*%d\r\n" % len(args)]

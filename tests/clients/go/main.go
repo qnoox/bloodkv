@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +31,39 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// A client that asks Sentinels where the primary is, and that primary is killed.
+func watched() {
+	ctx := context.Background()
+	var at []string
+	for _, p := range strings.Split(os.Getenv("SENTINELS"), ",") {
+		at = append(at, "127.0.0.1:"+p)
+	}
+	s := redis.NewSentinelClient(&redis.Options{Addr: at[0]})
+	r := redis.NewFailoverClient(&redis.FailoverOptions{MasterName: "main", SentinelAddrs: at})
+	for i := 1; i <= 50; i++ {
+		eq(must(r.Incr(ctx, "n").Result()), int64(i))
+	}
+	old := must(s.GetMasterAddrByName(ctx, "main").Result())[1]
+	pid := must(strconv.Atoi(strings.TrimSpace(string(must(os.ReadFile(os.Getenv("GROUP") + "/" + old + ".pid"))))))
+	eq(must(os.FindProcess(pid)).Kill(), nil)
+	fine := 0
+	for from := time.Now(); fine < 50 && time.Since(from) < 30*time.Second; {
+		if r.Incr(ctx, "n").Err() == nil {
+			fine++
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	eq(fine, 50)
+	eq(must(s.GetMasterAddrByName(ctx, "main").Result())[1] != old, true)
+	fmt.Printf("go-redis with Sentinels: %d checks\n", checks)
+}
+
 func main() {
+	if len(os.Args) > 1 {
+		watched()
+		return
+	}
 	ctx := context.Background()
 	for _, protocol := range []int{2, 3} {
 		r := redis.NewClient(&redis.Options{Addr: "localhost:" + os.Getenv("PORT"), Protocol: protocol})

@@ -16,7 +16,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 } else if a.n() == 2 { o.bulk(a.get(1)) } else { o.simple("PONG") }
             }
             .Echo => o.bulk(a.get(1))
-            .Quit => { o.ok(); cn.quit = true }
+            .Quit => { cn.fall_silent(srv); o.ok(); cn.quit = true }
             .Select => {
                 let .Some(n) = engine.parse_int(a.get(1)) else { fail engine.Bad { msg: "ERR invalid DB index" } }
                 if n < 0 || n.to_u64() >= cx.conf.databases { fail engine.Bad { msg: "ERR DB index is out of range" } }
@@ -48,7 +48,8 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
             .Unsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 0)
             .Sunsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 1)
             .Punsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 2)
-            .Publish => o.len(publish_wide(srv, a.get(1), a.get(2), false, std.num.max(cn.hold, cx.c.epoch)))
+            .Sentinel => ask_watcher(srv, mut cn, a)
+            .Publish => if srv.sentry.on { ask_watcher(srv, mut cn, a) } else { o.len(publish_wide(srv, a.get(1), a.get(2), false, std.num.max(cn.hold, cx.c.epoch))) }
             .Spublish => o.len(publish_wide(srv, a.get(1), a.get(2), true, std.num.max(cn.hold, cx.c.epoch)))
             .Pubsub => cmd_pubsub(srv, a, mut o)?
             .Hello => cmd_hello(srv, cx, mut cn, a, mut o)?
@@ -94,7 +95,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 o.ok()
             }
             .Acl => cmd_acl(srv, mut cx, mut cn, a, mut o)?
-            .Role => cmd_role(srv, mut w, mut o)
+            .Role => if srv.sentry.on { ask_watcher(srv, mut cn, a) } else { cmd_role(srv, mut w, mut o) }
             .Replicaof | .Slaveof => cmd_replicaof(srv, mut cx, mut cn, a, mut o)?
             .Follow => cmd_follow(srv, cx, mut cn, a, mut o)?
             .Failover => cmd_failover(srv, mut cx, mut cn, a, mut o)?
@@ -150,6 +151,7 @@ pub fn cmd_help(sp: engine.Spec, mut o: engine.Out) -> bool {
         .Module => v = ["LIST", "    Always empty: BloodKV has no modules."]
         .Cluster => v = ["INFO", "KEYSLOT <key>", "COUNTKEYSINSLOT <slot>", "GETKEYSINSLOT <slot> <count>", "MYID", "NODES", "SHARDS", "SLOTS"]
         .Debug => v = ["JMAP", "PROTOCOL <type>", "    Reply with a test value of that type.", "RELOAD", "    Save and load again.", "SET-ACTIVE-EXPIRE <0|1>", "    Whether expired keys are removed by themselves.", "SLEEP <seconds>", "    Stop the thread for a while."]
+        .Sentinel => { for x in SENTINEL_HELP { v.push(x.clone()) } }
         _ => return false
     }
     helps(mut o, upper(sp.name.text()), v)
@@ -278,7 +280,7 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
     if name is .Some(n) { cn.now.name = n.clone(); cn.fresh = true }
     if cn.o.v3 != v3 { cn.o.v3 = v3; retune(srv, cn.to, cn.form(), false) }
     o.v3 = v3
-    o.map(7)
+    o.map(if srv.sentry.on { 6 } else { 7 })
     o.bulk(b"server")
     o.bulk(b"redis")
     o.bulk(b"version")
@@ -288,9 +290,11 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
     o.bulk(b"id")
     o.len(cn.id)
     o.bulk(b"mode")
-    o.bulk(b"standalone")
-    o.bulk(b"role")
-    o.bulk(if stand(srv) == ALONE { b"master"[..] } else { b"replica"[..] })
+    o.bulk(if srv.sentry.on { b"sentinel"[..] } else { b"standalone"[..] })
+    if !srv.sentry.on {
+        o.bulk(b"role")
+        o.bulk(if stand(srv) == ALONE { b"master"[..] } else { b"replica"[..] })
+    }
     o.bulk(b"modules")
     o.arr(0)
 }
@@ -585,7 +589,7 @@ fn cmd_pubsub(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad
 // ---- COMMAND ----
 
 /// One line of COMMAND INFO, for a command or, after them, a subcommand.
-fn describe(row: u64, mut o: engine.Out) {
+fn describe(srv: Server, row: u64, mut o: engine.Out) {
     let sp = engine.any_spec(row)
     // What needs a subcommand says nothing about itself; its subcommands do.
     if is_shell(row) { sp.flags = 0; sp.first = 0; sp.last = 0; sp.step = 0 }
@@ -603,7 +607,7 @@ fn describe(row: u64, mut o: engine.Out) {
     if (sp.flags & engine.MOV) != 0 { f.push("movablekeys") }
     if (sp.flags & engine.NOAUTH) != 0 { f.push("no_auth") }
     o.arr(10)
-    o.bulk(sp.name.text())
+    o.bulk(row_name(row))
     o.int(sp.arity)
     o.set(f.len())
     for x in f { o.simple(x) }
@@ -616,25 +620,40 @@ fn describe(row: u64, mut o: engine.Out) {
     for x in cats { o.simple(x) }
     o.arr(0)
     o.arr(0)
-    let n = if row < engine.COMMANDS { engine.sub_count(sp.id) } else { 0 }
-    o.arr(n)
-    for i in 0..n { describe(engine.COMMANDS + engine.sub_base(sp.id) + i, mut o) }
+    let subs: Vec<u64> = []
+    if row < engine.COMMANDS { for i in 0..engine.sub_count(sp.id) { let at = engine.COMMANDS + engine.sub_base(sp.id) + i; if is_here(srv, at) { subs.push(at) } } }
+    o.arr(subs.len())
+    for i in subs { describe(srv, i, mut o) }
 }
 
 /// The number of a command, or of a subcommand written like `client|kill`.
 fn row_of(srv: Server, name: [u8]) -> Option<u64> {
     if std.bytes.count_byte(name, '|') == 0 { return srv.db.lookup(name) }
-    for i in 0..engine.SUBS { if engine.ieq(name, engine.sub_name(i)) { return .Some(engine.COMMANDS + i) } }
+    for i in 0..engine.SUBS { if engine.ieq(name, engine.sub_name(i)) { return if is_here(srv, engine.COMMANDS + i) { .Some(engine.COMMANDS + i) } else { .None } } }
     .None
 }
 
+/// Subcommands about data, which a Sentinel does not have.
+pub fn of_no_use(srv: Server, id: engine.Cmd, name: [u8]) -> bool { srv.sentry.on && id == .Client && (engine.ieq(name, b"no-touch") || engine.ieq(name, b"capa")) }
+
+/// Whether this server has the command or subcommand with this number.
+fn is_here(srv: Server, row: u64) -> bool {
+    if row < engine.COMMANDS { return srv.db.has(row) }
+    let name = engine.sub_name(row - engine.COMMANDS)
+    let bar = std.bytes.find_byte_opt(name, '|') ?? 0
+    let at = srv.db.known(name[0..bar]) ?? 0
+    srv.db.has(at) && !of_no_use(srv, engine.spec(at).id, name[bar + 1..name.len()])
+}
+
+/// The numbers of all commands this server has.
+fn rows_here(srv: Server) -> Vec<u64> { let v: Vec<u64> = []; for i in 0..engine.COMMANDS { if srv.db.has(i) { v.push(i) } }; v }
+
 fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
-    if a.n() == 1 { o.arr(engine.COMMANDS); for i in 0..engine.COMMANDS { describe(i, mut o) }; return }
-    if a.is(1, b"count") && a.n() == 2 { o.len(engine.COMMANDS); return }
+    if a.n() == 1 || (a.n() == 2 && a.is(1, b"info")) { let v = rows_here(srv); o.arr(v.len()); for i in v { describe(srv, i, mut o) }; return }
+    if a.is(1, b"count") && a.n() == 2 { o.len(rows_here(srv).len()); return }
     if a.is(1, b"info") {
-        if a.n() == 2 { o.arr(engine.COMMANDS); for i in 0..engine.COMMANDS { describe(i, mut o) }; return }
         o.arr(a.n() - 2)
-        for i in 2..a.n() { if row_of(srv, a.get(i)) is .Some(r) { describe(r, mut o) } else { o.nil_arr() } }
+        for i in 2..a.n() { if row_of(srv, a.get(i)) is .Some(r) { describe(srv, r, mut o) } else { o.nil_arr() } }
         return
     }
     if a.is(1, b"list") {
@@ -642,7 +661,7 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
         let n: u64 = 0
         let by = a.n() == 5 && a.is(2, b"filterby")
         if a.n() != 2 && !by { fail engine.Bad { msg: engine.SYNTAX } }
-        for i in 0..engine.COMMANDS {
+        for i in rows_here(srv) {
             let sp = engine.spec(i)
             let name = sp.name.text()
             if by {
@@ -655,6 +674,7 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
         }
         for i in 0..engine.SUBS {
             let name = engine.sub_name(i)
+            if !is_here(srv, engine.COMMANDS + i) { continue }
             if by {
                 if a.is(3, b"pattern") { if !engine.glob(a.get(4), name, true) { continue } }
                 else if a.is(3, b"aclcat") { let c = engine.lower(a.get(4)); if !is_cat(c) || !in_cat(engine.COMMANDS + i, c) { continue } }
@@ -688,16 +708,16 @@ fn cmd_command(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Ba
     }
     if a.is(1, b"docs") {
         let rows: Vec<u64> = []
-        if a.n() == 2 { for i in 0..engine.COMMANDS { rows.push(i) } } else { for i in 2..a.n() { if srv.db.lookup(a.get(i)) is .Some(r) { rows.push(r) } } }
+        if a.n() == 2 { rows = rows_here(srv) } else { for i in 2..a.n() { if row_of(srv, a.get(i)) is .Some(r) { rows.push(r) } } }
         o.map(rows.len())
         for r in rows {
-            let sp = engine.spec(r)
-            o.bulk(sp.name.text())
+            let sp = engine.any_spec(r)
+            o.bulk(row_name(r))
             o.map(3)
             o.bulk(b"summary")
-            o.bulk(engine.about(r))
+            o.bulk(if r < engine.COMMANDS { engine.about(r) } else { engine.sub_about(r - engine.COMMANDS) })
             o.bulk(b"syntax")
-            o.bulk(engine.syntax_of(r))
+            o.bulk(if r < engine.COMMANDS { engine.syntax_of(r) } else { engine.sub_syntax(r - engine.COMMANDS) })
             o.bulk(b"group")
             o.bulk(engine.topic_name(sp.topic))
         }
@@ -996,7 +1016,7 @@ fn cmd_acl(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.
         if !is_cat(c) { fail engine.Bad { msg: "ERR Unknown category '${std.text.from_utf8_lossy(a.get(2))}'" } }
         let mark = o.b.len()
         let n: u64 = 0
-        for i in 0..engine.COMMANDS + engine.SUBS { if in_cat(i, c) { o.bulk(engine.any_spec(i).name.text()); n += 1 } }
+        for i in 0..engine.COMMANDS + engine.SUBS { if in_cat(i, c) && is_here(srv, i) { o.bulk(row_name(i)); n += 1 } }
         o.wrap(mark, '*', n)
         return
     }

@@ -20,7 +20,7 @@ READONLY You can't write against a read only replica.
 
 ## When the first one is gone
 
-Nothing happens by itself: somebody, or some script, decides.
+Three small servers can [take care of that by themselves](failover.md). By hand it goes like this:
 
 ```sh
 bloodkv cli -p 7002 replicaof no one          # this one takes changes from now on
@@ -69,6 +69,8 @@ There are three ways to want more:
 
 A replica never shows half a transaction, nor half an `MSET`.
 
+**When the disk of the primary is full,** it refuses changes, but what it had already said yes to still reaches the replicas, from memory. So one of them can take over with everything, by hand or [by itself](failover.md).
+
 ## A short interruption, and a long one
 
 A replica is sent the log, the same one that is on the disk. When the connection breaks, or the replica is restarted, it says how far it has got, and is sent what followed. That works for as long as the log goes back: a day or 1 GB, unless [`history-hours` and `history-bytes`](configuration.md) say otherwise. A slow replica costs the primary 8 MB of memory at most, and what is published while it does not listen; with too much of that it is cut off, see `client-output-buffer-limit`.
@@ -90,9 +92,10 @@ Replicas keep their own log, so [time travel](time-travel.md) works there, too: 
 | `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | See above |
 | `shutdown-timeout` | `10` | Seconds to wait for replicas when stopping. `SHUTDOWN NOW` does not wait |
 | `repl-timeout` | `60` | After so many seconds of silence either side gives up on the other |
-| `repl-backlog-size` | `10mb` | How much a replica with `appendonly no` remembers for the case that it takes over |
+| `repl-backlog-size` | `10mb` | How much is kept in memory for others that follow: by a replica with `appendonly no` for the case that it takes over, and by a primary while it cannot write to its disk |
 | `client-output-buffer-limit` | `slave 256mb 64mb 60` | With the class `slave` or `replica`: a replica that leaves more than this lying is cut off. It comes back by itself |
 | `repl-backlog-ttl` | `3600` | With `appendonly no` there is a log only for the replicas. It is kept for so many seconds after the last one has left |
+| `replica-priority` | `100` | Which replica [takes over](failover.md) first: the one with the lowest number. `0` never does |
 | `replica-announce-ip`, `replica-announce-port` | none | The address others are told, when there is a translation in between |
 
 The names with `slave` and, for the password, `primary` work as well.
@@ -105,5 +108,4 @@ The names with `slave` and, for the password, `primary` work as well.
 - Replicas never take changes: `replica-read-only no` is refused.
 - Users and settings are not copied. Functions are.
 - A replica clears away keys whose time is up by itself, as soon as it has every change from before that time. It does not wait for the primary to do so.
-- There is no Sentinel support yet.
 - The connection is only encrypted with `tls-replication yes`. Without it, use a private network or a tunnel between machines.

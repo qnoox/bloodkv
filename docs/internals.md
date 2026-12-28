@@ -23,6 +23,7 @@ flowchart TB
 | [`lua/`](../lua) | The Lua interpreter for scripts | nothing |
 | [`pocket/`](../pocket) | The engine behind one call | nothing |
 | [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
+| [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; nothing |
 
@@ -73,5 +74,6 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
 | `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end |
-| `valkey` | The test suite of Valkey 8.0.6 |
+| `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
+| `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
 | `clients` | Client libraries in eight languages, and a shell |

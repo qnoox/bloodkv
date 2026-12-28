@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-302 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+303 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -401,6 +401,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **REPLICAOF** host port \| NO ONE | Makes this server a copy of another one, or lets it stand on its own again. |
 | **SLAVEOF** host port \| NO ONE | The old name of REPLICAOF. |
 | **FAILOVER** [TO host port [FORCE]] [TIMEOUT milliseconds] \| ABORT | Hands over to one of the replicas, once it has everything, and follows it from then on. |
+| **SENTINEL** subcommand [argument ...] | Asks or tells a server that was started with --sentinel. Other servers do not have this command. |
 | **FOLLOW** version port epoch us sum [address] | Used by a replica to get the log of this server. |
 | **ACL** | A container for Access List Control commands. |
 | **CLUSTER** | A container for Cluster commands. |

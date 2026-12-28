@@ -84,7 +84,8 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 - ✓ P0 `INFO`, `CONFIG`, `SLOWLOG`, `CLIENT`, `MONITOR`, keyspace events, `maxmemory` with LRU, LFU, TTL and random eviction.
 - ✓ P0 Lua scripts (`EVAL`), because BullMQ, Sidekiq and friends need them.
 - ✓ P2 Replication by streaming the log, takeover by command. After 0.1.0.
-- Not yet: Sentinel, clustering.
+- ✓ P2 Takeover by itself, with the protocol of Redis Sentinel. After 0.1.0.
+- Not yet: clustering.
 
 ## 7. Architecture
 

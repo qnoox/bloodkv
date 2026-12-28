@@ -2,7 +2,7 @@
 """The command line: cli, bench, check, rewind and export."""
 import os, pty, random, re, select, shutil, subprocess, sys, tempfile, time
 import rig
-from rig import BIN, Server, eq, main
+from rig import BIN, Server, eq, main, until
 
 
 def run(*args, data=None, code=0, env=None):
@@ -15,6 +15,30 @@ def test_help_and_version():
     assert run("--version").startswith(b"bloodkv ")
     for a in (["--help"], ["help"], ["check", "--help"]): assert b"usage:" in run(*a)
     assert b"-x " in run("cli", "--help") and b"-P " in run("bench", "--help")
+
+
+def test_where_what_it_says_goes():
+    s = Server("--logfile", "logs/kv.log", "--pidfile", "kv.pid")
+    try:
+        file, pid = os.path.join(s.dir, "logs/kv.log"), os.path.join(s.dir, "kv.pid")
+        eq(open(pid).read(), "%d\n" % s.p.pid)
+        assert "Ready to accept connections" in open(file).read()
+        eq(os.stat(file).st_mode & 0o777, 0o600)
+        # As logrotate does it.
+        os.rename(file, file + ".1")
+        until(lambda: os.path.exists(file), 5)
+        eq(s.client().call("CONFIG", "GET", "logfile"), [b"logfile", b"logs/kv.log"])
+        eq(s.stop(), 0)
+        assert "bye" in open(file).read() and "bye" not in open(file + ".1").read()
+        assert not os.path.exists(pid)
+        # The next one goes on in the same file.
+        s.start()
+        eq(open(file).read().count("Ready to accept connections"), 1)
+    finally:
+        s.stop()
+    s = Server("--logfile", "/proc/no/such.log", start=False)
+    p = subprocess.run([BIN, "--port", str(s.port), "--dir", s.dir, "--logfile", "/proc/no/such.log"], capture_output=True, timeout=20)
+    assert p.returncode != 0 and b"cannot write the log to /proc/no/such.log" in p.stdout + p.stderr, p
 
 
 def test_one_command():

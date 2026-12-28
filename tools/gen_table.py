@@ -16,6 +16,7 @@ latency history:3:an graph:3:an doctor:2:an reset:-2:an latest:2:an help:2 histo
 memory purge:2 doctor:2 malloc-stats:2 help:2 usage:-3:r@ stats:2
 xgroup setid:-5:w@ createconsumer:5:wd@ create:-5:wd@ destroy:4:w@ delconsumer:5:w@ help:2
 command info:-2 getkeysandflags:-3 count:2 help:2 list:-2 docs:-2 getkeys:-3
+sentinel ckquorum:3:an config:-4:an debug:-2:an failover:3:an flushconfig:2:an get-master-addr-by-name:3:an get-primary-addr-by-name:3:an help:2 info-cache:-3:an is-master-down-by-addr:6:an is-primary-down-by-addr:6:an master:3:an masters:2:an monitor:6:an myid:2:an pending-scripts:2:an primaries:2:an primary:3:an remove:3:an replicas:3:an reset:3:an sentinels:3:an set:-5:an simulate-failure:-3:an slaves:3:an
 pubsub numpat:2:p shardnumsub:-2:p help:2 shardchannels:-2:p channels:-2:p numsub:-2:p
 """
 T = """
@@ -288,6 +289,7 @@ role 1 Fn 0 0 0 server s
 replicaof 3 an 0 0 0 server s
 slaveof 3 an 0 0 0 server s
 failover -1 an 0 0 0 server s
+sentinel -2 an 0 0 0 server s
 follow -2 an 0 0 0 server s
 wait 3 b 0 0 0 generic s
 waitaof 4 b 0 0 0 generic s
@@ -412,12 +414,12 @@ out+=['','/// All subcommands in one row, those of a command side by side.',f'pu
 '','pub fn sub_name(i: u64) -> str { SUB_NAMES[i] }','',f'const SUB_NAMES: [str; {len(names)}] = [']
 for i in range(0,len(names),10): out.append('    '+', '.join(names[i:i+10])+',')
 of={r[0]:r for r in rows}
-out+=[']','','/// A subcommand as a command of its own, numbered like `sub_name`. The id is that of the whole command.','pub fn sub_spec(i: u64) -> Spec { SUB_TABLE[i] }','',f'const SUB_TABLE: [Spec; {len(names)}] = [']
+out+=[']','','/// A subcommand as a command of its own, numbered like `sub_name`, which has its name. The id is that of the whole command.','pub fn sub_spec(i: u64) -> Spec { SUB_TABLE[i] }','',f'const SUB_TABLE: [Spec; {len(names)}] = [']
 for l in SUBS.strip().splitlines():
     n,*rest=l.split(' ')
     for x in rest:
         sub,ar,fl=(x+':').split(':')[:3]
-        w=pack(n+'|'+sub); k=2 if '@' in fl else 0
+        w=pack(n+'|'+sub if len(n+sub)<24 else ''); k=2 if '@' in fl else 0
         fs=' | '.join(flag[c] for c in fl if c!='@') or '0'
         out.append(f'    // {n}|{sub}')
         out.append(f'    Spec {{ id: .{of[n][1]}, name: Name {{ a: {w[0]:#x}, b: {w[1]:#x}, c: {w[2]:#x} }}, arity: {ar}, flags: {fs}, first: {k}, last: {k}, step: {k//2}, topic: .{gv(of[n][7])}, scope: {scope[of[n][8]]} }},')

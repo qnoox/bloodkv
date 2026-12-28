@@ -127,7 +127,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [301 commands](docs/commands.md), no modules to install for JSON or vectors.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [303 commands](docs/commands.md), no modules to install for JSON or vectors.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -170,6 +170,8 @@ claude mcp add --transport http bloodkv http://localhost:6379/mcp
 
 **[Replicas.](docs/replication.md)** `--replicaof "other-host 6379"`, and a second server holds the same data. One that was away gets what it missed, up to a day later, and not everything again. Each of them remembers the past, so questions about it need not burden the first.
 
+**[Takeover by itself.](docs/failover.md)** Three `bloodkv sentinel` watch over them. When the first server dies, hangs or runs out of disk, a replica takes over within seconds, and clients find it. It is the protocol of Redis Sentinel, so your client library already knows it.
+
 **[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
@@ -193,7 +195,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 51 units, about 2,840 tests, and once more with every connection encrypted |
+| **Valkey's own test suite** | 51 units, about 2,840 tests, and those for its Sentinel. Then once more with every connection encrypted |
 | **Side by side with Valkey** | Random commands to both; every reply has to be the same |
 | **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
@@ -201,7 +203,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) are one setting away and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
-**What is missing:** failover without anybody asking for it, and clustering. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+**What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
 ## Documentation
 
@@ -211,7 +213,7 @@ By default it listens on your machine only, and it refuses to start on a network
 - [Queues, locks, limits, caches](docs/building-blocks.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
-- [Replicas](docs/replication.md)
+- [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
 - [Encrypted connections](docs/tls.md)
 - [Settings](docs/configuration.md)
 - [Compatibility](docs/compatibility.md)

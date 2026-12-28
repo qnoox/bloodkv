@@ -1,0 +1,481 @@
+/// `bloodkv --sentinel`: a server without data that watches over others, see the package `sentinel`. This is
+/// its outer half: connections, the config file, the names of hosts, and programs to run.
+///
+/// One thread has the state all to itself. It decides, writes the file and only then speaks. Commands that
+/// need the state are handed to it, and it sends the answers by mail.
+namespace server
+
+/// What the thread that watches shares with the others.
+pub struct Sentry {
+    on: bool                                      // this server is a Sentinel; that never changes
+    start: std.sync.Mutex<Vec<Vec<str>>>          // what it knows at the start
+    asks: std.sync.Mutex<Vec<Errand>>
+    waker: std.sync.Mutex<Vec<std.sys.Waker>>
+    face: std.sync.Mutex<str>                     // its part of INFO
+    chores: std.sync.Channel<Program>             // for those who run programs
+    hosts: std.sync.Channel<str>                  // for the one who looks up names
+    back: std.sync.Mutex<Vec<Back>>               // what they found
+    running: std.sync.Atomic<u64>
+}
+
+pub struct Program { id: u64, argv: Vec<str>, ns: u64 }
+
+pub enum Back { Ran { id: u64, code: i64, signal: i64, late: bool }, Host { name: str, ip: str } }
+
+pub fn Sentry.new(on: bool, move start: Vec<Vec<str>>) -> Sentry {
+    Sentry { on, start: std.sync.Mutex.new(move start), asks: std.sync.Mutex.new([]), waker: std.sync.Mutex.new(Vec.new_linear()), face: std.sync.Mutex.new(""), chores: std.sync.Channel.unbounded(), hosts: std.sync.Channel.unbounded(), back: std.sync.Mutex.new([]), running: std.sync.Atomic.new(0) }
+}
+
+pub fn Sentry.close(move s: Sentry) {
+    let Sentry { start, asks, waker, face, chores, hosts, back, running, .. } = move s
+    let _ = std.sync.Mutex.into_inner(move start)
+    let _ = std.sync.Mutex.into_inner(move asks)
+    { let v = std.sync.Mutex.into_inner(move waker); v.drain_with { move w => std.sys.Waker.release(move w) } }
+    let _ = std.sync.Mutex.into_inner(move face)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move hosts)
+    let _ = std.sync.Mutex.into_inner(move back)
+    let _ = std.sync.Atomic.into_inner(move running)
+}
+
+fn wake_watcher(srv: Server) { std.sync.Mutex.with(srv.sentry.waker) { mut w => let v = w.view_linear(); if v.len() > 0 { v[0].wake() } } }
+
+/// Commands that a Sentinel knows. All others do not exist there.
+const KNOWS: [str; 16] = ["acl", "auth", "client", "command", "hello", "info", "ping", "psubscribe", "publish", "punsubscribe", "quit", "role", "sentinel", "shutdown", "subscribe", "unsubscribe"]
+
+const SENTINEL_HELP: [str; 40] = [
+    "CKQUORUM <primary-name>", "    Whether enough Sentinels can be reached to replace the primary.",
+    "CONFIG GET <param> [<param> ...]", "    Settings of this Sentinel.",
+    "CONFIG SET <param> <value> [<param> <value> ...]", "    Change them.",
+    "DEBUG [<param> <value> ...]", "    Show or change how long it waits for things, in milliseconds.",
+    "FAILOVER <primary-name>", "    Replace the primary now, without asking other Sentinels.",
+    "FLUSHCONFIG", "    Write the config file anew, with all it knows.",
+    "GET-PRIMARY-ADDR-BY-NAME <primary-name>", "    Where the primary with that name is now.",
+    "INFO-CACHE <primary-name> [<primary-name> ...]", "    What INFO last said on the primary and its replicas.",
+    "IS-PRIMARY-DOWN-BY-ADDR <ip> <port> <current-epoch> <runid>", "    Whether that primary seems gone, and a vote for a Sentinel with that ID.",
+    "MONITOR <name> <ip> <port> <quorum>", "    Watch over a primary.",
+    "MYID", "    The ID of this Sentinel.",
+    "PENDING-SCRIPTS", "    Programs that run or wait.",
+    "PRIMARIES", "    All primaries it watches over.",
+    "PRIMARY <primary-name>", "    All it knows about one.",
+    "REMOVE <primary-name>", "    Leave a primary to itself.",
+    "REPLICAS <primary-name>", "    The replicas of a primary.",
+    "RESET <pattern>", "    Forget replicas and Sentinels of the primaries with such names, and find them anew.",
+    "SENTINELS <primary-name>", "    The other Sentinels that watch over a primary.",
+    "SET <primary-name> <option> <value> [<option> <value> ...]", "    Change how it watches over a primary.",
+    "SIMULATE-FAILURE <crash-after-election | crash-after-promotion | help>", "    Stop dead at that point, to try what the others do."
+]
+
+/// Has a server know only the commands that make sense there.
+pub fn fit_commands(mut db: engine.Db, sentinel: bool) {
+    if !sentinel { let _ = db.rename("sentinel", ""); return }
+    for i in 0..engine.COMMANDS {
+        let name = row_name(i)
+        let known = false
+        for x in KNOWS { if name == x { known = true } }
+        if !known { let _ = db.rename(name, "") }
+    }
+}
+
+/// Lets the thread that watches do a command.
+pub fn ask_watcher(srv: Server, mut cn: Conn, a: engine.Args) {
+    let v: Vec<Vec<u8>> = []
+    for i in 0..a.n() { v.push(engine.own(a.get(i))) }
+    cn.blocked = true
+    let e = Errand { to: cn.to, v3: cn.o.v3, db: 0, args: move v }
+    std.sync.Mutex.with(srv.sentry.asks) { mut l => l.push(move e) }
+    wake_watcher(srv)
+}
+
+// ---- the file ----
+
+/// A path in the settings of a Sentinel, seen from the directory `dir`.
+fn from_dir(dir: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$dir/$path" } }
+
+fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    try { let s = std.sys.Fs.stat(path)?; s.mode == 0 || (s.mode & 0x49) != 0 } catch { std.sys.IoError { .. } => false }
+}
+
+/// Notes which programs in these words cannot be run.
+fn try_programs(mut g: sentinel.Guard, dir: str, w: Vec<str>) needs { std.sys.Fs } {
+    for i in 0..w.len() {
+        if i + 1 >= w.len() || !engine.lower(w[i]).ends_with("-script") { continue }
+        // `notification-script name path` in the file, without the name in a command.
+        for path in [w[i + 1].clone(), w[w.len() - 1].clone()] { g.c.barred.retain { x => x != path }; if path.len() > 0 && !is_program(from_dir(dir, path)) { g.c.barred.push(path.clone()) } }
+    }
+}
+
+fn new_guard(conf: Conf, me: str, seed: u64) -> sentinel.Guard needs { std.sys.Clock } {
+    let g = sentinel.Guard.new(me, tick_ms(), seed, if conf.tls.links && conf.tls.port > 0 { conf.tls.port } else { conf.port })
+    g.c.pass = conf.requirepass.clone()
+    g.c.level = conf.level.clone()
+    g
+}
+
+/// Reads what the file and the command line say about whom to watch, and makes sure that the file can be
+/// written. Answers all of it in one.
+pub fn begin_watch(conf: Conf, path: str, lines: Vec<Vec<str>>, more: Vec<Vec<str>>, me: str, seed: u64) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
+    if path.len() == 0 { fail engine.Bad { msg: "a Sentinel keeps what it finds out in its config file, so it needs one: bloodkv --sentinel sentinel.conf" } }
+    let g = new_guard(conf, me, seed)
+    for w in lines { try_programs(mut g, conf.dir, w) }
+    for w in more { try_programs(mut g, conf.dir, w) }
+    g.load(lines, false)?
+    g.load(more, true)?
+    try { note_down(g, path, [])? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "a Sentinel has to write to its config file, and cannot: $path: $kind" } }
+    g.lines()
+}
+
+/// Time that never jumps, ms. It is never near 0, which stands for never.
+fn tick_ms() -> i64 needs { std.sys.Clock } { (std.sys.Clock.now() / 1_000_000).to_i64() + 1_000_000_000_000 }
+
+/// Writes down what a Sentinel knows. Everything else in the file stays as it is, and what goes on being true
+/// stays where it is. `users` are lines for the accounts, if they are to be written as well.
+fn note_down(g: sentinel.Guard, path: str, users: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, path: p } => { if kind != .NotFound { fail std.sys.IoError { kind, path: p } }; "" } }
+    let new = g.lines()
+    let needed = new.len()
+    for w in g.plain_lines() { new.push(w.clone()) }
+    let done: Vec<bool> = []
+    for _ in new { done.push(false) }
+    let ls: Vec<Vec<str>> = []
+    for l in old.split("\n") {
+        let w = split_line(l)
+        if w.len() > 0 && engine.lower(w[0]) == "sentinel" { let _ = w.try_remove(0); ls.push(move w) } else { ls.push([]) }
+    }
+    // Lines that are still true keep their place, and so do those with another value now.
+    let fate: Vec<i64> = []
+    for w in ls { let at: i64 = -1; if w.len() > 0 { for i in 0..new.len() { if at < 0 && !done[i] && same_words(new[i], w) { at = i.to_i64(); done[i] = true } } }; fate.push(at) }
+    for l in 0..ls.len() {
+        if ls[l].len() == 0 || fate[l] >= 0 { continue }
+        for i in 0..new.len() { if fate[l] < 0 && !done[i] && akin(new[i], ls[l]) { fate[l] = i.to_i64(); done[i] = true } }
+    }
+    let out: Vec<str> = []
+    let n: u64 = 0
+    let told = users.len() == 0
+    for l in old.split("\n") {
+        let w = ls[n]
+        let at = fate[n]
+        n += 1
+        if at >= 0 { let i = at.to_u64(); out.push(if same_words(new[i], w) { l.clone() } else { sentinel_line(new[i]) }); continue }
+        if w.len() > 0 { continue }
+        if users.len() > 0 && engine.lower(l.trim()).starts_with("user ") { if !told { told = true; for u in users { out.push(u.clone()) } }; continue }
+        out.push(l.clone())
+    }
+    while out.len() > 0 && out[out.len() - 1].len() == 0 { let _ = out.pop() ?? "" }
+    let first = true
+    for i in 0..needed {
+        if done[i] { continue }
+        if first && !old.contains(MADE_BY) { if out.len() > 0 { out.push("") }; out.push("$MADE_BY") }
+        first = false
+        out.push(sentinel_line(new[i]))
+    }
+    if !told { for u in users { out.push(u.clone()) } }
+    let text = "${std.text.join(out, "\n")}\n"
+    if text != old { write_whole(path, text)? }
+}
+
+const MADE_BY: str = "# From here on, a Sentinel keeps what it finds out. It may also change the lines above"
+
+fn sentinel_line(w: Vec<str>) -> str { let t = "sentinel"; for x in w { t = "$t ${quoted(x)}" }; t }
+
+fn same_words(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() || !sentinel.like(a[0], b[0]) { return false }
+    for i in 1..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Whether one line can take the place of the other: the same setting of the same primary.
+fn akin(a: Vec<str>, b: Vec<str>) -> bool { sentinel.like(a[0], b[0]) && (a.len() < 3 || (b.len() > 1 && a[1] == b[1])) }
+
+// ---- connections ----
+
+const T_WIRES: u64 = 16   // tokens below that are for other things
+
+/// One connection to a server, or to another Sentinel.
+linear struct Wire {
+    link: u64
+    sub: bool
+    ver: u64
+    sock: std.os.Fd
+    raw: i32
+    there: bool              // connected
+    veil: Vec<Veil>
+    tx: std.bytes.Bytes
+    at: u64
+    keen: bool               // it waits until more can be sent
+}
+
+fn Wire.end(move w: Wire, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let Wire { sock, raw, veil, .. } = move w
+    let _ = try std.sys.Poll.deregister(mut p, raw)
+    for x in mut veil { Crypt.drop(l, mut x) }
+    std.sys.Net.close_quiet(move sock)
+}
+
+/// The thread that watches.
+pub fn watcher(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let cx = Cx.new(srv, id)
+    let start: Vec<Vec<str>> = []
+    std.sync.Mutex.with(srv.sentry.start) { mut v => std.mem.swap(mut v, mut start) }
+    let g = new_guard(cx.conf, "", std.sync.Atomic.load(srv.salt, .Relaxed))
+    for w in start { try_programs(mut g, cx.conf.dir, w) }
+    if (try g.load(start, false)).is_err() { complain("this Sentinel does not understand itself") }
+    g.c.dirty = false
+    for i in 0..g.all.len() { g.greet_primary(i) }
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { complain("the system does not let us wait for connections"); return } }
+    try { let w = p.waker(std.sys.Token { raw: T_WAKE })?; std.sync.Mutex.with(srv.sentry.waker) { mut v => v.push_linear(move w) } } catch { std.sys.IoError { .. } => {} }
+    let wires: Vec<Wire> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = []
+    let waiting: Vec<Errand> = []     // for the address of a host
+    let looked: Vec<(str, i64)> = []  // what is being looked up, or was a moment ago
+    let l = Ossl {}
+    let due: i64 = 0
+    let bad = ""
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 2 {
+        cx.tick()
+        cx.refresh(srv)
+        g.c.now = tick_ms()
+        let news: Vec<Errand> = []
+        std.sync.Mutex.with(srv.sentry.asks) { mut v => std.mem.swap(mut v, mut news) }
+        let back: Vec<Back> = []
+        std.sync.Mutex.with(srv.sentry.back) { mut v => std.mem.swap(mut v, mut back) }
+        for b in back {
+            match b {
+                .Ran { id, code, signal, late } => g.job_done(id, code, signal, late)
+                .Host { name, ip } => {
+                    let old: Vec<Errand> = []
+                    for e in waiting { if needs_of(g, e) == name { old.push(e.clone()) } }
+                    waiting.retain { e => needs_of(g, e) != name }
+                    g.learned(name, ip)
+                    // If there is no such host the command says so. If there is, it may need another one, too.
+                    if ip.len() == 0 { for e in old { reply(srv, mut g, e, mut bad) } } else { for e in old { news.push(e.clone()) } }
+                }
+            }
+        }
+        for e in news {
+            let host = needs_of(g, e)
+            if host.len() > 0 { if !g.c.unknown.contains(host) { g.c.unknown.push(host.clone()) }; looked.retain { x => x.0 != host }; waiting.push(e.clone()); continue }
+            reply(srv, mut g, e, mut bad)
+        }
+        if g.c.now >= due { g.tick(); due = g.c.now + g.pace() }
+        settle_down(srv, mut g, mut bad)
+        // Look up names, each once in five seconds at most.
+        let now = g.c.now
+        looked.retain { x => now - x.1 < 5000 }
+        let names = std.mem.take(mut g.c.unknown)
+        for h in names { let known = false; for x in looked { if x.0 == h { known = true } }; if !known { looked.push((h.clone(), now)); let _ = std.sync.Channel.send(srv.sentry.hosts, h.clone()) } }
+        while std.sync.Atomic.load(srv.sentry.running, .Acquire) < RUNNERS {
+            let .Some(j) = g.next_job() else { break }
+            let _ = std.sync.Atomic.fetch_add(srv.sentry.running, 1, .AcqRel)
+            let _ = std.sync.Channel.send(srv.sentry.chores, Program { id: j.0, argv: j.1.clone(), ns: g.c.t.script.to_u64() * 1_000_000 })
+        }
+        // The connections.
+        if cx.conf.tls.links { std.sync.Mutex.with(srv.tls) { mut t => l = t.lib } }
+        wires = keep_wires(move wires, g, mut p, l)
+        for n in 0..g.c.links.len() { for sub in [false, true] { open_wire(srv, cx, mut g, mut wires, mut p, l, n, sub) } }
+        for i in 0..wires.len() { wires[i].push_out(srv, cx, mut g, mut p, l) }
+        events.clear()
+        let ms = std.num.clamp(due - tick_ms(), 0, 100)
+        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(ms.to_u64() * 1_000_000))
+        g.c.now = tick_ms()
+        for e in events {
+            if e.token.raw < T_WIRES { continue }
+            for i in 0..wires.len() { if wires[i].ver + T_WIRES == e.token.raw { wires[i].take_in(srv, cx, mut g, l, e.writable) } }
+        }
+        settle_down(srv, mut g, mut bad)
+    }
+    wires.drain_with { move w => w.end(mut p, l) }
+    let _ = try std.sys.Poll.close(mut p)
+}
+
+fn needs_of(g: sentinel.Guard, e: Errand) -> str {
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for x in e.args { engine.note_arg(mut d, mut v, x) }
+    g.needs(engine.Args { d, v })
+}
+
+/// Does a command, and answers once what it did is in the file.
+fn reply(srv: Server, mut g: sentinel.Guard, e: Errand, mut bad: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    let w: Vec<str> = []
+    for x in e.args { engine.note_arg(mut d, mut v, x); w.push(std.text.from_utf8_lossy(x)) }
+    let o = engine.Out.new(e.v3)
+    if w.len() > 3 && engine.lower(w[1]) == "set" { let dir = ""; std.sync.Mutex.with(srv.params) { mut v => dir = load(v).dir }; try_programs(mut g, dir, w) }
+    let firm = g.command(engine.Args { d, v }, mut o)
+    settle_down(srv, mut g, mut bad)
+    if firm && bad.len() > 0 { o.b.clear(); o.err("ERR Failed to save config file. Check server logs.") }
+    post(srv, .Done, e.to, std.bytes.Bytes.into_vec(move o.b))
+}
+
+/// Now, to the millisecond: what Sentinels did is worth comparing.
+fn date_text() -> str needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let more = "${ms % 1000 + 1000}"
+    "${t[0..19]}.${more[1..4]}Z"
+}
+
+/// Writes down what has to be, and tells what has happened. `bad` says why the file could not be written.
+fn settle_down(srv: Server, mut g: sentinel.Guard, mut bad: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if g.c.dirty {
+        let users: Vec<str> = []
+        let list: Vec<User> = []
+        std.sync.Mutex.with(srv.users) { mut u => list = u.clone() }
+        let own = false
+        std.sync.Mutex.with(srv.params) { mut v => if find(v, "aclfile") is .Some(i) { own = v[i].val.len() == 0 } }
+        if own && (list.len() != 1 || list[0].line() != default_user(g.c.pass).line()) { for u in list { users.push(u.line()) } }
+        let why = ""
+        try { note_down(g, srv.conf_path, users)? } catch { std.sys.IoError { kind, path } => why = "$path: $kind" }
+        // What was decided holds all the same: with a full disk under all Sentinels, nothing could take over.
+        if why.len() > 0 && bad.len() == 0 { complain("WARNING: cannot write the config file, and a restart would forget what has changed: $why") }
+        if why.len() == 0 && bad.len() > 0 { say("the config file can be written again") }
+        if why.len() == 0 || bad.len() == 0 || g.c.news.len() > 0 { bad = why.clone() }
+        g.c.dirty = why.len() > 0
+    }
+    if g.c.dead { say("Failure simulation: this Sentinel is crashing"); std.os.exit(99) }
+    let news = std.mem.take(mut g.c.news)
+    let least = match g.c.level { "debug" => sentinel.DEBUG, "verbose" => sentinel.VERBOSE, "notice" => sentinel.NOTICE, "warning" => sentinel.WARNING, _ => 9 }
+    for n in news {
+        if n.level >= least { say("${date_text()} ${n.what}${if n.what.len() > 0 { " " } else { "" }}${n.text}") }
+        if n.level > sentinel.DEBUG && n.what.len() > 0 { let _ = publish(srv, n.what, n.text, false, 0) }
+    }
+    let face = g.info()
+    std.sync.Mutex.with(srv.sentry.face) { mut f => if f != face { f = face } }
+}
+
+/// Closes the connections that are not wanted any more.
+fn keep_wires(move wires: Vec<Wire>, g: sentinel.Guard, mut p: std.sys.Poller, l: Ossl) -> Vec<Wire> needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let same = true
+    for w in wires.view_linear() { if !wanted(g, w) { same = false } }
+    if same { return wires }
+    let out: Vec<Wire> = Vec.new_linear()
+    wires.drain_with { move w => if wanted(g, w) { out.push_linear(move w) } else { w.end(mut p, l) } }
+    out
+}
+
+fn wanted(g: sentinel.Guard, w: Wire) -> bool {
+    if w.link >= g.c.links.len() { return false }
+    if w.sub { g.c.links[w.link].sub.on && g.c.links[w.link].sub.ver == w.ver } else { g.c.links[w.link].cmd.on && g.c.links[w.link].cmd.ver == w.ver }
+}
+
+/// Begins a connection that is wanted and not there yet.
+fn open_wire(srv: Server, cx: Cx, mut g: sentinel.Guard, mut wires: Vec<Wire>, mut p: std.sys.Poller, l: Ossl, link: u64, sub: bool) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let (on, ver) = if sub { (g.c.links[link].sub.on, g.c.links[link].sub.ver) } else { (g.c.links[link].cmd.on, g.c.links[link].cmd.ver) }
+    if !on { return }
+    for w in wires.view_linear() { if w.ver == ver { return } }
+    let ip = g.c.links[link].ip.clone()
+    let port = g.c.links[link].port
+    let .Ok(addr) = (try std.sys.SocketAddr.parse_bytes(if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" })) else { g.lost(link, sub, ver); return }
+    let veil: Vec<Veil> = []
+    if cx.conf.tls.links {
+        std.sync.Mutex.with(srv.tls) { mut t => if t.client != 0 { if Crypt.open(l, t.client, true) is .Some(x) { veil.push(x) } } }
+        if veil.len() == 0 { g.lost(link, sub, ver); return }
+        Crypt.begin(l, mut veil[0])
+    }
+    let there = false
+    let v: Vec<std.os.Fd> = Vec.new_linear()
+    try { match std.sys.Net.connect_start(addr)? { .Connected { fd } => { there = true; v.push_linear(move fd) }, .InProgress { fd } => v.push_linear(move fd) } } catch { std.sys.IoError { .. } => {} }
+    if v.len() == 0 { for x in mut veil { Crypt.drop(l, mut x) }; g.lost(link, sub, ver) }
+    let bye = false
+    v.drain_with { move fd =>
+        let raw = std.os.into_raw(move fd)
+        let sock = std.os.from_raw(raw)
+        let token = std.sys.Token { raw: ver + T_WIRES }
+        if (try std.sys.Poll.register(mut p, raw, token, std.sys.Interest.of(.Readable).with(.Writable))).is_err() { bye = true }
+        wires.push_linear(Wire { link, sub, ver, sock: move sock, raw, there, veil: std.mem.take(mut veil), tx: std.bytes.Bytes.new(), at: 0, keen: true })
+    }
+    if bye { g.lost(link, sub, ver) }
+}
+
+/// Sends what there is to say, as far as it goes.
+fn Wire.push_out(mut w: Wire, srv: Server, cx: Cx, mut g: sentinel.Guard, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    if !wanted(g, w) { return }
+    if w.there {
+        if w.veil.len() == 0 || w.veil[0].up {
+            let d = if w.sub { std.mem.take(mut g.c.links[w.link].sub.tx) } else { std.mem.take(mut g.c.links[w.link].cmd.tx) }
+            if d.len() > 0 { if w.veil.len() == 0 { w.tx.push_bytes(d) } else if !Crypt.veil(l, mut w.veil[0], d) { g.lost(w.link, w.sub, w.ver); return } }
+        }
+        if w.veil.len() > 0 && w.veil[0].wire.len() > 0 { let d = std.mem.take(mut w.veil[0].wire); w.tx.push_bytes(d) }
+        let gone = false
+        while w.at < w.tx.len() && !gone {
+            try { let n = std.sys.Net.send_from(w.sock, w.tx, w.at)?; w.at += n; bump(srv.meters.view_linear()[cx.id], M_OUT, n); if n == 0 { break } } catch { std.sys.IoError { kind, .. } => { if kind == .WouldBlock { break }; gone = true } }
+        }
+        if gone { g.lost(w.link, w.sub, w.ver); return }
+        if w.at >= w.tx.len() { w.tx.clear(); w.at = 0 }
+    }
+    let keen = !w.there || w.tx.len() > 0
+    if keen == w.keen { return }
+    w.keen = keen
+    let i = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.modify(mut p, w.raw, std.sys.Token { raw: w.ver + T_WIRES }, if keen { i.with(.Writable) } else { i })
+}
+
+/// Takes in what has come.
+fn Wire.take_in(mut w: Wire, srv: Server, cx: Cx, mut g: sentinel.Guard, l: Ossl, writable: bool) needs { Crypt, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    if !wanted(g, w) { return }
+    if !w.there {
+        if !writable { return }
+        if (try std.sys.Net.connect_finish(w.sock)).is_err() { g.lost(w.link, w.sub, w.ver); return }
+        w.there = true
+    }
+    if g.c.links[w.link].own.len() == 0 || !w.sub {
+        let own = peer_name(w.raw, false, "")
+        if (try own.rfind(":")) is .Ok(at) { let ip = own[0..at].clone(); g.reached(w.link, ip.replace("[", "").replace("]", "")) }
+    }
+    let rx = std.bytes.Bytes.new()
+    let gone = false
+    for _ in 0..16 {
+        let n: u64 = 0
+        try { n = if w.veil.len() > 0 { std.sys.Net.recv_upto(w.sock, mut w.veil[0].raw, 262_144)? } else { std.sys.Net.recv_upto(w.sock, mut rx, 262_144)? } } catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { gone = true }; break } }
+        if n == 0 { gone = true; break }
+        bump(srv.meters.view_linear()[cx.id], M_IN, n)
+        if w.veil.len() == 0 { continue }
+        let why = ""
+        let seen = Crypt.unveil(l, mut w.veil[0], mut rx, mut why)
+        if seen == .Failed { gone = true; complain("no encrypted connection to ${g.c.links[w.link].ip}:${g.c.links[w.link].port}: $why") }
+        if seen == .Ended { gone = true }
+        if gone { break }
+    }
+    if rx.len() > 0 { g.hear(w.link, w.sub, w.ver, rx) }
+    if gone { g.lost(w.link, w.sub, w.ver) }
+}
+
+// ---- those who do what takes long ----
+
+pub const RUNNERS: u64 = 8
+
+fn hand_back(srv: Server, move b: Back) { std.sync.Mutex.with(srv.sentry.back) { mut v => v.push(b) }; wake_watcher(srv) }
+
+/// Runs programs, one at a time.
+pub fn runner(srv: Server, dir: str) needs { std.sys.Process, std.sys.Stdio } {
+    loop {
+        let .Ok(c) = (try std.sync.Channel.recv(srv.sentry.chores)) else { break }
+        let argv: Vec<str> = []
+        for i in 1..c.argv.len() { argv.push(c.argv[i].clone()) }
+        let code: i64 = 0
+        let signal: i64 = 0
+        let late = false
+        try {
+            let out = std.sys.Process.run_status(std.sys.Command { program: from_dir(dir, c.argv[0]), args: move argv, cwd: dir.clone(), stdout: .Inherit, stderr: .Inherit, timeout_ns: c.ns })?
+            late = out.timed_out
+            match out.status { .Code { code: x } => code = x.to_i64(), .Signal { number } => signal = number.to_i64(), .Unknown => code = 2 }
+        } catch { std.sys.IoError { kind, .. } => { if kind == .TimedOut { late = true; signal = 9 } else { complain("cannot run ${c.argv[0]}: $kind"); code = 2 } } }
+        let _ = std.sync.Atomic.fetch_sub(srv.sentry.running, 1, .AcqRel)
+        hand_back(srv, .Ran { id: c.id, code, signal, late })
+    }
+}
+
+/// Finds the addresses of hosts. That can take long, and nothing else may wait for it.
+pub fn resolver(srv: Server) needs { std.sys.Dns } {
+    loop {
+        let .Ok(h) = (try std.sync.Channel.recv(srv.sentry.hosts)) else { break }
+        let ip = ""
+        try {
+            // One that most things listen to, if there are both kinds.
+            for x in std.sys.Dns.resolve(h)? { if ip.len() == 0 || (ip.contains(":") && !x.contains(":")) { ip = x.clone() } }
+        } catch { _ => {} }
+        hand_back(srv, .Host { name: h, ip })
+    }
+}
