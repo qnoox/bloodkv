@@ -48,7 +48,9 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 
 ## Memory
 
-A key with a string takes a slot of a flat array and one block of memory that holds both. In a hash, a set, a sorted set or a list every field, member or item is one block. Hash tables are flat and open-addressed; up to 8 entries need no table and are just looked through. A sorted set also keeps its members' numbers in order, in blocks of up to 256, so a rank is a sum over the sizes of the blocks before it. Keys are hashed with SipHash and a random key so that nobody can choose names that collide.
+A key with a string takes a slot of a flat array and one block of memory that holds both. A small hash does, too: its fields and values follow the key in the same block, each with its length in front (`engine/pack.blood`). With more than 8 fields there is an index behind them, 3 bytes for each: one that depends on the name, and two for where it begins. So a search looks at a row of bytes and then goes straight to the field. Up to `hash-max-listpack-entries` fields (128) of up to `hash-max-listpack-value` bytes (64) stay in this form. Larger hashes, and all whose fields expire, move into a table for good.
+
+In such a table, and in a set, a sorted set or a list, every field, member or item is one block. Hash tables are flat and open-addressed; up to 8 entries need no table and are just looked through. A sorted set also keeps its members' numbers in order, in blocks of up to 256, so a rank is a sum over the sizes of the blocks before it. Keys are hashed with SipHash and a random key so that nobody can choose names that collide.
 
 `used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey.
 
