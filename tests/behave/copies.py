@@ -390,6 +390,44 @@ def test_wait_does_not_count_old_data():
             for j in range(30): cz.call("INCR", "n"); time.sleep(0.0005)
 
 
+def test_who_counts_as_a_replica():
+    """One that is still getting its copy does not, whatever it claims to have. This replica is made by hand."""
+    with Server(*DEBUG) as x:
+        c, f = x.conn(), x.conn()
+        for i in range(500): c.call("SET", "k%d" % i, "v" * 200)
+        eq(c.call("CONFIG", "SET", "min-replicas-to-write", 1), "OK")
+        f.send("FOLLOW", 1, 7777, 0, 0, 0)
+        assert f.line().startswith(b"+BLOODKV 1 ")
+
+        def message():
+            while len(f.buf) < 5: f.fill()
+            n = int.from_bytes(f.buf[1:5], "little")
+            while len(f.buf) < 5 + n: f.fill()
+            kind, d, f.buf = f.buf[:1], f.buf[5:5 + n], f.buf[5 + n:]
+            return kind, d
+
+        kind, d = message()
+        while kind == b"t": kind, d = message()
+        eq(kind, b"c")
+        epoch, got = int.from_bytes(d[:8], "little"), 0
+        while kind != b"e":
+            kind, d = message()
+            if kind == b"s": got += len(d)
+        assert got > 0
+        seen = lambda: (info(c, "slave0").split(",")[2], info(c, "min_slaves_good_slaves"))
+        f.send("FOLLOW", "ACK", got - 1, 10**9, 10**9)
+        time.sleep(0.1)
+        eq(seen(), ("state=send_bulk", "0")); fails(c.call("SET", "a", 1), "NOREPLICAS"); eq(c.call("WAIT", 1, 50), 0)
+        f.send("FOLLOW", "ACK", got, epoch, epoch)
+        until(lambda: seen() == ("state=online", "1"))
+        eq(c.call("SET", "a", 1), "OK"); eq(c.call("WAIT", 1, 50), 0)
+        now = info(c, "master_repl_offset"); assert int(now) > epoch
+        c.send("WAIT", 1, 5000); f.send("FOLLOW", "ACK", got, now, epoch); eq(c.read(), 1)
+        eq(c.call("WAITAOF", 1, 1, 50), [1, 0]); f.send("FOLLOW", "ACK", got, now, now); eq(c.call("WAITAOF", 1, 1, 5000), [1, 1])
+        f.close()
+        until(lambda: info(c, "connected_slaves") == "0"); fails(c.call("SET", "a", 1), "NOREPLICAS")
+
+
 def test_no_changes_without_replicas():
     x, y, cx, cy = pair()
     with x, y:
