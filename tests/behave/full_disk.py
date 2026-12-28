@@ -110,6 +110,25 @@ def test_it_does_not_stop_while_something_would_be_lost():
         d.all_there(n)
 
 
+def test_always_holds_for_those_who_waited_too():
+    """Whoever is served while waiting hears of it no sooner than whoever brought it: once it is on the disk."""
+    with Disk("--appendfsync", "always") as d:
+        c, w, x = d.s.client(), d.s.client(), d.s.client()
+        c.call("SET", "k", 1)
+        d.fill()
+        w.send("BLPOP", "l", 0); x.send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
+        until(lambda: b"blocked_clients:2" in c.call("INFO", "clients"))
+        c.send("RPUSH", "l", "a" * 9000); c.send("XADD", "s", "1-1", "f", "b" * 9000)
+        for one in (w, x, c):
+            one.s.settimeout(0.5)
+            try:
+                raise AssertionError("an answer before it is safe: %s" % repr(one.read())[:60])
+            except TimeoutError:
+                one.s.settimeout(30)
+        d.make_room()
+        eq(w.read(), [b"l", b"a" * 9000]); eq(len(x.read()), 1); eq((c.read(), c.read()), (1, b"1-1"))
+
+
 def test_what_always_acknowledges_is_there():
     with Disk("--appendfsync", "always") as d:
         c = d.s.conn(timeout=1)

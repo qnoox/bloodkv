@@ -400,7 +400,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **ROLE** | Returns the replication role. |
 | **REPLICAOF** host port \| NO ONE | Makes this server a copy of another one, or lets it stand on its own again. |
 | **SLAVEOF** host port \| NO ONE | The old name of REPLICAOF. |
-| **FOLLOW** version port epoch us sum | Used by a replica to get the log of this server. |
+| **FOLLOW** version port epoch us sum [address] | Used by a replica to get the log of this server. |
 | **ACL** | A container for Access List Control commands. |
 | **CLUSTER** | A container for Cluster commands. |
 | **MODULE** | A container for module commands. |

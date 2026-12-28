@@ -60,8 +60,9 @@ class Node:
                 return l[len(name) + 1:]
 
 
-def writer(i, node, base, acked, stop):
-    """One command that touches many shards, a counter, a list; in a transaction half of the time."""
+def writer(i, node, base, acked, sure, stop):
+    """One command that touches many shards, a counter, a list; in a transaction half of the time. Every other client has
+    its changes confirmed by a replica."""
     n = base
     try:
         c = node.conn()
@@ -75,6 +76,7 @@ def writer(i, node, base, acked, stop):
                 assert c.call("INCR", f"n{i}") == n
                 c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n); c.call("XADD", f"x{i}", "MAXLEN", 20, "*", "n", n)
             acked[i] = n
+            if i % 2 and c.call("WAIT", 1, 2000) >= 1: sure[i] = n
     except (OSError, EOFError, ConnectionError):
         pass
 
@@ -121,7 +123,7 @@ def main():
         x.leader = nodes[0]
     for x in nodes:
         x.start()
-    lead, end, rounds, kills, took, bad, acked = nodes[0], time.time() + SECONDS, 0, 0, 0, [], [0] * CLIENTS
+    lead, end, rounds, kills, took, bad, acked, sure, held = nodes[0], time.time() + SECONDS, 0, 0, 0, [], [0] * CLIENTS, [0] * CLIENTS, 0
     level(nodes, "at first")
     while time.time() < end and not bad:
         rounds += 1
@@ -132,9 +134,10 @@ def main():
             if len(c.call("LRANGE", f"l{i}", 0, -1)) < n: c.call("RPUSH", f"l{i}", n)
             c.call("MSET", f"a{i}", n, f"b{i}", n)
             acked[i] = n
+            sure[i] = 0
         if R.random() < 0.3: c.call("BGSAVE")
         stop = threading.Event()
-        ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead]
+        ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, sure, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead]
         for t in ts: t.start()
         time.sleep(R.random() * 0.5)
         victim = R.choice([None, lead, lead, *nodes])
@@ -159,6 +162,8 @@ def main():
                 l = [int(x) for x in c.call("LRANGE", f"l{i}", 0, -1)]
                 if l != list(range(1, len(l) + 1)) or v[0] != v[1] or v[2] - len(l) not in (0, 1) or v[2] - v[0] not in (0, 1):
                     bad.append(f"torn after the takeover: {v} {l[-3:]}")
+                if v[2] < sure[i]: bad.append(f"lost in the takeover: client {i} was told that a replica has {sure[i]}, found {v[2]}")
+                held += sure[i] > 0
             lead = new
             victim.start()
         else:
@@ -180,7 +185,7 @@ def main():
         x.p.terminate()
         if x.p.wait() != 0: bad.append("%s left with code %s, see %s" % (x.name, x.p.returncode, x.dir))
     for b in bad: print(b)
-    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, {len(bad)} problems (seed {SEED})")
+    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, {held} times what WAIT confirmed was looked for after a takeover, {len(bad)} problems (seed {SEED})")
     sys.exit(1 if bad else 0)
 
 
