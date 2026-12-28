@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""A disk without room, and what stopping has to do with it. The disk is a small one in memory, which Linux lets anybody
+have in a namespace of their own; where that is not allowed, those tests are left out."""
+import os, shutil, signal, subprocess, sys, tempfile, time
+import rig
+from rig import Server, eq, fails, main, until
+
+
+class Disk:
+    """A file system of a few megabytes, and a server on it."""
+
+    def __init__(self, *args, size="6m"):
+        self.at = tempfile.mkdtemp(prefix="bloodkv-small-")
+        self.holder = subprocess.Popen(["unshare", "-rm", "sh", "-c", 'mount -t tmpfs -o size=%s tmpfs "$0" && echo ready && exec sleep 600' % size, self.at], stdout=subprocess.PIPE)
+        assert self.holder.stdout.readline() == b"ready\n", "no small disk"
+        self.seen = "/proc/%d/root%s" % (self.holder.pid, self.at)
+        self.s = Server(*args, within=["nsenter", "-t", str(self.holder.pid), "-U", "-m", "--preserve-credentials"], data=self.at + "/kv", start=False)
+        self.s.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.s.p.poll() is None:
+            self.s.kill()
+        self.holder.kill()
+        self.holder.wait()
+        os.rmdir(self.at)
+
+    def fill(self, spare=0):
+        """Leaves `spare` bytes."""
+        with open(self.seen + "/hog", "wb", 0) as f:
+            try:
+                while True:
+                    f.write(bytes(4096))
+            except OSError:
+                pass
+            f.truncate(max(0, f.tell() - spare))
+
+    def make_room(self):
+        os.remove(self.seen + "/hog")
+
+    def files(self):
+        return sorted(os.listdir(self.seen + "/kv"))
+
+    def write_until_refused(self, c, size=3000):
+        """Answers how many writes were acknowledged."""
+        for n in range(5000):
+            r = c.call("set", "k%d" % n, str(n) * (size // len(str(n))))
+            if r != "OK":
+                fails(r, "MISCONF Errors writing to the log: %s/kv" % self.at)
+                assert "No space left on device" in r, r
+                return n
+        raise AssertionError("the disk never got full")
+
+    def all_there(self, n):
+        c = self.s.client()
+        gone = [i for i in range(n) if c.call("exists", "k%d" % i) != 1]
+        eq(gone, [])
+
+
+def can_have_disks():
+    if not shutil.which("unshare") or not shutil.which("nsenter"):
+        return False
+    d = tempfile.mkdtemp()
+    ok = subprocess.run(["unshare", "-rm", "mount", "-t", "tmpfs", "tmpfs", d], capture_output=True).returncode == 0
+    os.rmdir(d)
+    return ok
+
+
+def test_it_says_so_and_goes_on_when_there_is_room():
+    with Disk() as d:
+        c = d.s.client()
+        d.fill(200_000)
+        n = d.write_until_refused(c)
+        assert n > 20, n
+        eq(c.call("exists", "k0"), 1)
+        assert b"aof_last_write_status:err" in c.call("info", "persistence")
+        eq(d.s.output().count("cannot write to the disk: %s/kv" % d.at), 1)
+        was = d.files()
+        time.sleep(2.6)
+        eq(d.files(), was)
+        fails(c.call("set", "more", 1), "MISCONF")
+        d.make_room()
+        until(lambda: c.call("set", "more", 1) == "OK", 3)
+        assert "writing to the disk works again" in d.s.output()
+        assert b"aof_last_write_status:ok" in c.call("info", "persistence")
+        c.call("waitaof", 1, 0, 0)
+        d.s.kill()
+        d.s.start()
+        d.all_there(n)
+
+
+def test_it_does_not_stop_while_something_would_be_lost():
+    with Disk() as d:
+        c = d.s.client()
+        d.fill(200_000)
+        n = d.write_until_refused(c)
+        d.s.p.send_signal(signal.SIGTERM)
+        until(lambda: "not stopping, because" in d.s.output())
+        time.sleep(0.2)
+        eq(d.s.p.poll(), None)
+        eq(c.call("exists", "k%d" % (n - 1)), 1)
+        fails(c.call("set", "more", 1), "MISCONF")
+        fails(d.s.client().call("shutdown"), "ERR Errors trying to SHUTDOWN. Check logs.")
+        eq(d.s.output().count("not stopping, because"), 2)
+        d.make_room()
+        eq(d.s.stop(), 0)
+        d.s.start()
+        d.all_there(n)
+
+
+def test_what_always_acknowledges_is_there():
+    with Disk("--appendfsync", "always") as d:
+        c = d.s.conn(timeout=1)
+        d.fill(100_000)
+        n = 0
+        try:
+            while c.call("set", "k%d" % n, "x" * 2000) == "OK":
+                n += 1
+        except OSError:
+            pass  # neither a yes nor a no: it is not on the disk
+        assert n > 5, n
+        eq(d.s.client().call("exists", "k%d" % (n - 1)), 1)
+        fails(d.s.client().call("set", "more", 1), "MISCONF")
+        d.s.kill()
+        d.make_room()
+        d.s.start()
+        d.all_there(n)
+
+
+def test_force_stops_at_any_price():
+    for args, stop in (((), "shutdown"), (("--shutdown-on-sigterm", "force"), "signal")):
+        with Disk(*args) as d:
+            c = d.s.client()
+            d.fill(100_000)
+            d.write_until_refused(c)
+            if stop == "signal":
+                d.s.p.send_signal(signal.SIGTERM)
+            else:
+                try:
+                    c.call("shutdown", "force")
+                except (EOFError, OSError):
+                    pass
+            eq(d.s.p.wait(5), 1)
+            assert "stopped, and lost what could not be written" in d.s.output(), d.s.output()
+
+
+def test_a_snapshot_that_does_not_fit_stops_nobody():
+    with Disk() as d:
+        c = d.s.client()
+        for i in range(300):
+            eq(c.call("set", "k%d" % i, os.urandom(5000)), "OK")
+        c.call("waitaof", 1, 0, 0)
+        d.fill(400_000)
+        fails(c.call("save"), "ERR %s/kv: No space left on device" % d.at)
+        assert b"rdb_last_bgsave_status:err" in c.call("info", "persistence")
+        assert b"aof_last_write_status:ok" in c.call("info", "persistence")
+        assert "could not make a snapshot" in d.s.output()
+        for i in range(300, 320):
+            eq(c.call("set", "k%d" % i, "x" * 1000), "OK")
+        eq([f for f in d.files() if f.endswith(".tmp")], [])
+        eq(d.s.stop(), 0)
+        d.s.start()
+        d.all_there(320)
+
+
+def test_without_a_log_stopping_makes_the_last_snapshot():
+    s = Server("--appendonly", "no", "--save", "3600 1")
+    c = s.client()
+    for how, there in (("signal", 1), ("shutdown", 1), ("nosave", 0), ("save", 1)):
+        eq(c.call("set", how, 1), "OK")
+        if how == "signal":
+            s.stop()
+        else:
+            try:
+                c.call("shutdown", *([] if how == "shutdown" else [how]))
+            except (EOFError, OSError):
+                pass
+        eq(s.p.wait(5), 0)
+        s.start()
+        c = s.client()
+        eq((how, c.call("exists", how)), (how, there))
+    s.stop()
+
+
+def test_shutdown_save_needs_no_save_points():
+    s = Server("--appendonly", "no")
+    c = s.client()
+    eq(c.call("set", "a", 1), "OK")
+    try:
+        c.call("shutdown", "save")
+    except (EOFError, OSError):
+        pass
+    eq(s.p.wait(5), 0)
+    assert any(f.startswith("snap-") for f in os.listdir(s.dir)), os.listdir(s.dir)
+    fails(Server("--appendonly", "no").client().call("shutdown", "save", "nosave"), "ERR syntax error")
+
+
+def test_save_points_set_later_count():
+    with Server("--appendonly", "no") as s:
+        c = s.client()
+        eq(c.call("config", "set", "save", "1 1"), "OK")
+        eq(c.call("set", "a", 1), "OK")
+        until(lambda: b"rdb_saves:0" not in c.call("info", "persistence"), 4)
+
+
+def test_ways_to_stop_on_a_signal():
+    with Server() as s:
+        c = s.client()
+        for name in ("shutdown-on-sigterm", "shutdown-on-sigint"):
+            eq(c.call("config", "get", name), [name.encode(), b"default"])
+            for good, shown in (("nosave now", b"nosave now"), ("save", b"save"), ("FORCE now", b"now force"), ("default", b"default")):
+                eq(c.call("config", "set", name, good), "OK")
+                eq(c.call("config", "get", name), [name.encode(), shown])
+            for bad in ("", "soon", "save nosave", "default now"):
+                fails(c.call("config", "set", name, bad), "ERR CONFIG SET failed")
+
+
+def test_a_short_script_is_not_cut_in_half():
+    s = Server()
+    for _ in range(4):
+        c = s.conn()
+        c.send("eval", "for i = 1, 60000 do redis.call('incr', 'a') end for i = 1, 60000 do redis.call('incr', 'b') end return 1", 0)
+        time.sleep(0.03)
+        eq(s.stop(), 0)
+        s.start()
+        a, b = s.client().call("mget", "a", "b")
+        eq(a, b)
+    s.stop()
+
+
+if __name__ == "__main__":
+    names = dict(globals())
+    if not can_have_disks():
+        print("small disks left out: this system does not allow them")
+        names = {k: v for k, v in names.items() if not (callable(v) and getattr(v, "__code__", None) and "Disk" in v.__code__.co_names)}
+    main(names)

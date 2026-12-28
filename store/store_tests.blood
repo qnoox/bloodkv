@@ -114,10 +114,10 @@ test "what was logged comes back the same" (seed: u64) {
 }
 
 /// Runs a store until the disk fails or the steps run out, cuts the power, and compares.
-fn crash_once(seed: u64, eio: u64, space: u64) -> str needs { std.sim.Disk } {
+fn crash_once(seed: u64, eio: u64, space: u64, short: u64) -> str needs { std.sim.Disk } {
     let states: Vec<Seen> = []
     let safe: u64 = 0
-    provide { std.sys.SimFs } { if !live(seed, eio, space, mut states, mut safe) { return "could not start" } }
+    provide { std.sys.SimFs } { if !live(seed, eio, space, short, mut states, mut safe) { return "could not start" } }
     std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
     std.sim.Disk.crash(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
     provide { std.sys.SimFs } {
@@ -142,14 +142,14 @@ fn crash_once(seed: u64, eio: u64, space: u64) -> str needs { std.sim.Disk } {
     }
 }
 
-fn live(seed: u64, eio: u64, space: u64, mut states: Vec<Seen>, mut safe: u64) -> bool needs { std.sys.Fs, std.sim.Disk } {
+fn live(seed: u64, eio: u64, space: u64, short: u64, mut states: Vec<Seen>, mut safe: u64) -> bool needs { std.sys.Fs, std.sim.Disk } {
     let r = std.rand.seeded(seed)
     let us: i64 = 1_700_000_000_000_000
     let st = try { opened()? } catch { Damaged { .. } => return false, std.sys.IoError { .. } => return false }
     let db = blank()
     st.start(db, us, false)
     states.push(Seen { now: us / 1000, sum: db.digest(us / 1000) })
-    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: eio, space })
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: eio, space, short_write_at: short })
     let c = engine.Call.new(us)
     for _ in 0..60 {
         for _ in 0..(1 + r.below(6)) { us += r.below(9000).to_i64(); c.us = us; c.now = us / 1000; let _ = say(db, mut c, any_line(mut r)) }
@@ -170,22 +170,119 @@ fn live(seed: u64, eio: u64, space: u64, mut states: Vec<Seen>, mut safe: u64) -
 test "a power cut loses nothing that was synced" (seed: u64) {
     for i in 0..40 {
         let s = seed.wrapping_mul(1000).wrapping_add(i)
-        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, 0)}" }
+        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, 0, 0)}" }
     }
 }
 
 test "a power cut after a failed write loses nothing that was synced" (seed: u64) {
     for i in 1..80 {
         let s = seed.wrapping_mul(1000).wrapping_add(i)
-        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, i, 0)}" }
+        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, i, 0, 0)}" }
+    }
+}
+
+test "a power cut after half a write loses nothing that was synced" (seed: u64) {
+    for i in 1..80 {
+        let s = seed.wrapping_mul(1000).wrapping_add(i)
+        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, i + 1, 0, 1 + s % i)}" }
     }
 }
 
 test "a full disk loses nothing that was synced" (seed: u64) {
     for i in 1..40 {
         let s = seed.wrapping_mul(1000).wrapping_add(i)
-        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, i * 300)}" }
+        assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, i * 300, i)}" }
     }
+}
+
+/// The bytes all files take, and how many there are, half a snapshot included.
+fn weigh() -> (u64, u64) needs { std.sys.Fs } {
+    let n: u64 = 0
+    let all = (try std.sys.Fs.list("/d")).ok() ?? []
+    for e in all { if (try std.sys.Fs.stat("/d/${e.name}")).ok() is .Some(s) { n += s.len } }
+    (n, all.len())
+}
+
+fn some(db: engine.Db, mut c: engine.Call, mut r: std.rand.Rng, n: u64) {
+    for _ in 0..n { c.us += 1 + r.below(9000).to_i64(); c.now = c.us / 1000; let _ = say(db, mut c, any_line(mut r)) }
+}
+
+/// What is on the disk against what is in memory.
+fn compare(db: engine.Db, us: i64) -> str needs { std.sys.Fs } {
+    let twin = blank()
+    let f = nothing()
+    let why = back(twin, mut f)
+    if why == "" && twin.digest(us / 1000) != db.digest(us / 1000) { why = "states differ: ${unlike(db, twin, us)}" }
+    twin.close()
+    why
+}
+
+/// Fills the disk while a log is written, tries in vain a few times, makes room, tries once more.
+fn squeezed(seed: u64) -> str needs { std.sys.Fs, std.sim.Disk } {
+    let r = std.rand.seeded(seed)
+    let c = engine.Call.new(1_700_000_000_000_000)
+    let st = try { opened()? } catch { Damaged { msg } => return msg, std.sys.IoError { .. } => return "io" }
+    let db = blank()
+    st.start(db, c.us, false)
+    for _ in 0..10 { some(db, mut c, mut r, 3); st.turn(db, c.us, r.below(2) == 0, r.below(5) == 0); if r.below(2) == 0 { let _ = st.snap_step(db, c.us, b"") } }
+    while st.snapping() { let _ = st.snap_step(db, c.us, b"") }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: weigh().0 + 1 + r.below(300) })
+    for _ in 0..200 { if st.broken.len() > 0 { break }; some(db, mut c, mut r, 1); st.turn(db, c.us, true, false) }
+    let why = if st.broken.len() == 0 { "it never got full" } else { "" }
+    let n = weigh().1
+    for i in 0..6 {
+        st.turn(db, c.us, true, true)
+        if why == "" && st.broken.len() == 0 { why = "try $i went well without room" }
+        if why == "" && weigh().1 != n { why = "try $i left ${weigh().1 - n} files behind" }
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    st.turn(db, c.us, true, true)
+    if why == "" && st.broken.len() > 0 { why = "with room again: ${st.broken}" }
+    if why == "" && (st.snapping() || st.synced != st.next - 1) { why = "one try was not enough" }
+    if why == "" { why = compare(db, c.us) }
+    some(db, mut c, mut r, 5)
+    st.turn(db, c.us, true, false)
+    if why == "" { why = compare(db, c.us) }
+    st.close()
+    db.close()
+    why
+}
+
+test "on a full disk nothing is left behind, and one try is enough when there is room" (seed: u64) {
+    for i in 0..20 { let s = seed.wrapping_mul(1000).wrapping_add(i); assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${squeezed(s)}" } } }
+}
+
+/// A snapshot for which there is no room, next to a log for which there is.
+fn too_big(seed: u64) -> str needs { std.sys.Fs, std.sim.Disk } {
+    let r = std.rand.seeded(seed)
+    let c = engine.Call.new(1_700_000_000_000_000)
+    let st = try { opened()? } catch { Damaged { msg } => return msg, std.sys.IoError { .. } => return "io" }
+    let db = blank()
+    st.start(db, c.us, false)
+    some(db, mut c, mut r, 40)
+    let _ = say(db, mut c, "SET s0 v")
+    st.turn(db, c.us, true, false)
+    let was = weigh()
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: was.0 + 33 + r.below(40) })
+    st.turn(db, c.us, true, true)
+    while st.snapping() { let _ = st.snap_step(db, c.us, b"") }
+    let why = if st.broken.len() > 0 { "the log stopped: ${st.broken}" } else if st.misses != 1 || st.snap_bad.len() == 0 { "nobody noticed" } else { "" }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    if why == "" { why = compare(db, c.us) }
+    some(db, mut c, mut r, 5)
+    st.turn(db, c.us, true, false)
+    if why == "" { why = compare(db, c.us) }
+    st.turn(db, c.us, true, true)
+    while st.snapping() { let _ = st.snap_step(db, c.us, b"") }
+    if why == "" && st.snap_bad.len() + st.broken.len() > 0 { why = "the next snapshot failed as well" }
+    if why == "" { why = compare(db, c.us) }
+    st.close()
+    db.close()
+    why
+}
+
+test "a snapshot without room does not stop the log" (seed: u64) {
+    for i in 0..20 { let s = seed.wrapping_mul(1000).wrapping_add(i); assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${too_big(s)}" } } }
 }
 
 /// Builds a history and asks for the past at every point of it.

@@ -40,5 +40,5 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 | **Persistence** | BloodKV's own log and snapshots, under the same settings: `appendonly`, `appendfsync`, `save`. The log is on unless you turn it off. |
 | **Order between keys** | Commands run on several threads. Each command, transaction and script is atomic, and each connection sees its own commands in order, just as with Redis. But two connections working on different keys do so at the same time. |
 | **`CONFIG SET`** | `dir`, `port`, `bind` and `databases` can only be given at start. |
-| **Signals** | `SIGTERM` and `SIGINT` write everything down and stop. There is no `shutdown-on-sigterm`. |
+| **Signals** | `SIGTERM` and `SIGINT` write everything down and stop, or go on if that fails, as Redis does. `shutdown-on-sigterm` and `shutdown-on-sigint` work. `SHUTDOWN ABORT` never finds anything to abort. |
 | **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |

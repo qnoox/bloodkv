@@ -26,6 +26,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `appendonly` | `yes` | Whether there is a log. Without one there is no history either |
 | `appendfsync` | `everysec` | `always` answers only once the change is on the disk |
 | `save` | none | Snapshots happen by themselves as the log grows. `save 60 1000` asks for more |
+| `shutdown-on-sigterm`, `shutdown-on-sigint` | `default` | `force` stops even if something cannot be written, `nosave` skips the last snapshot. See [below](#when-the-disk-is-full) |
 | `history-hours`, `history-bytes` | `24`, `1gb` | How much of the past is kept |
 | `import` | none | An `.rdb` file of Redis or Valkey to start from, if the folder is empty |
 | `http` | `yes` | HTTP, the dashboard, `/metrics` and `/mcp` on the same port |
@@ -34,6 +35,13 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `slowlog-log-slower-than` | `10000` | In microseconds |
 
 A misspelt setting on the command line is an error that names the one you probably meant. In a file it is ignored, so that files made for Redis or Valkey work, and the server says so at the start.
+
+## When the disk is full
+
+- Commands that change something are refused with `MISCONF`, and the reason. Reading goes on. The server prints one line when it begins and one when it is over, and `INFO persistence` says `aof_last_write_status:err` in between.
+- It tries again every second. As soon as there is room, everything goes on without a restart, and nothing that was acknowledged is missing.
+- If there is room for the log but not for a snapshot, only the snapshot is missing. Everything else goes on.
+- The server **does not stop** while acknowledged changes are in memory only, just like Redis and Valkey when they cannot save. `SIGTERM` then prints how many there are, and `SHUTDOWN` answers with an error. Make room and stop it again, or give them up with `SHUTDOWN FORCE`; the exit code is 1 then. Docker and systemd kill a program that does not stop in time (`docker stop -t`, `TimeoutStopSec`), and that loses them as well.
 
 ## In a container
 
