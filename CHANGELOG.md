@@ -11,6 +11,7 @@
 - Stopping no longer cuts a short script off in the middle.
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
+- Small hashes take a third of the memory: 156 instead of 515 bytes with 4 short fields, about as much as in Redis and Valkey. They are written about 30% faster, and snapshots and starts with many of them take about a third less time. The files stay the same.
 - Small sorted sets take 144 bytes less.
 - Access rules know subcommands. Before, a user with `+@all -@dangerous` could still run `CLIENT KILL`, `CLIENT LIST` and `CLIENT PAUSE`. `ROLE`, `LASTSAVE`, `PFDEBUG`, `SORT` and `WAIT` are in the categories Valkey has them in, too. **If you have users with rules by category, check what they may do now.**
 - `COMMAND INFO` describes subcommands, `client|kill` as well as those of `client`.
@@ -21,6 +22,7 @@
 - The dashboard says when a key has more entries than it shows, and a button shows more. Before, it stopped at 500 without a word.
 - `LOCKINFO key` tells who holds a lock, its token, and how much longer.
 - `PFCOUNT` is no longer off by one now and then.
+- `SORT` takes an empty text for 0, as Redis does, and skips blanks in front of a number.
 - `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.
 
 ## 0.1.0

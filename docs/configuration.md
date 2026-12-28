@@ -27,6 +27,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `appendfsync` | `everysec` | `always` answers only once the change is on the disk |
 | `save` | none | Snapshots happen by themselves as the log grows. `save 60 1000` asks for more |
 | `shutdown-on-sigterm`, `shutdown-on-sigint` | `default` | `force` stops even if something cannot be written, `nosave` skips the last snapshot. See [below](#when-the-disk-is-full) |
+| `hash-max-listpack-entries`, `hash-max-listpack-value` | `128`, `64` | Hashes with no more fields, and no longer ones, are kept in one piece, which takes much less memory |
 | `history-hours`, `history-bytes` | `24`, `1gb` | How much of the past is kept |
 | `import` | none | An `.rdb` file of Redis or Valkey to start from, if the folder is empty |
 | `http` | `yes` | HTTP, the dashboard, `/metrics` and `/mcp` on the same port |
