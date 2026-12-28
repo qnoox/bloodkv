@@ -158,8 +158,10 @@ pub struct Shard {
     leases: Dict<Lease>
     events: Vec<Event>
     stale: Vec<Stale>
+    aside: Vec<Shaded>
     // log
     logging: bool
+    follow: bool  // takes its changes from the log of another server; nobody here may change anything
     clk: u64
     epoch: u64
     fence: u64
@@ -185,12 +187,15 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(),
         mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
-        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [],
-        logging: false, clk: 0, epoch: 0, fence: 0, log: std.bytes.Bytes.new(),
+        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [], aside: [],
+        logging: false, follow: false, clk: 0, epoch: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, side: std.bytes.Bytes.new(),
         sweep_db: 0, sweep_at: 0, hits: 0, misses: 0, expired: 0, evicted: 0
     }
 }
+
+/// A hash as it really is, while a command sees it without the fields whose time is up.
+struct Shaded { id: u64, hash: Hash }
 
 /// What a command carries with it while it runs.
 pub struct Call {
@@ -253,7 +258,9 @@ pub fn Shard.has_list(s: Shard, db: u64, name: [u8]) -> bool {
     s.ks[db].ents[i].kind == .List
 }
 
-/// Finds a live key. One whose time is up is deleted on the way.
+/// Finds a live key. One whose time is up is deleted on the way, and so is a hash when the time of its
+/// last field is up. Whether a key is there thus depends on what was done and on the clock, never on
+/// who tidied up when.
 @inline
 pub fn Shard.find(mut s: Shard, mut c: Call, k: K) -> Option<u64> {
     let .Some(i) = s.ks[c.db].find_h(k.k, k.h) else { return .None }
@@ -262,12 +269,25 @@ pub fn Shard.find(mut s: Shard, mut c: Call, k: K) -> Option<u64> {
         s.expire_at(mut c, i)
         return .None
     }
+    if (s.ks[c.db].ents[i].flags & F_TTL) != 0 && !s.has_fields(mut c, i) { return .None }
     .Some(i)
+}
+
+/// Whether this call must leave everything as it is, even what is past its time. On a server that
+/// follows another one, a change made before that time may still be on its way.
+@inline
+pub fn Shard.guarded(s: Shard, c: Call) -> bool { c.frozen || (s.follow && !c.replay) }
+
+/// Brings the shard and the call to one time. When the shard follows another server, only what comes
+/// from there moves its clock: it says up to when everything has arrived.
+@inline
+fn Shard.meet(mut s: Shard, mut c: Call) {
+    if c.now > s.now { if !s.follow || c.replay { s.now = c.now } } else if c.now < s.now { c.now = s.now; c.us = s.now * 1000 }
 }
 
 @cold
 pub fn Shard.expire_at(mut s: Shard, mut c: Call, i: u64) {
-    if c.frozen { return }
+    if s.guarded(c) { return }
     s.expired += 1
     let d = c.dirty
     s.drop_at(mut c, i, N_EXPIRED, "expired")
@@ -433,7 +453,7 @@ pub fn Shard.also(mut s: Shard, c: Call, k: [u8], class: u32, name: str) {
 }
 
 pub fn Shard.rehook(mut s: Shard) {
-    s.hooks = s.bcast || s.cfg.notify != 0 || s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0
+    s.hooks = s.bcast || s.cfg.notify != 0 || s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 || s.aside.len() > 0
 }
 
 /// Deletes the key at `i`. Another key may take its index.
@@ -591,6 +611,9 @@ pub fn Shard.sweep(mut s: Shard, mut c: Call, budget: u64) -> u64 {
     let gone: u64 = 0
     let left = budget
     let was = c.db
+    let now = c.now
+    // What has not arrived yet cannot be older than what has.
+    if s.follow { c.now = s.now; c.replay = true } else if c.now > s.now { s.now = c.now }
     let dbs: u64 = 0
     while left > 0 && dbs <= s.ks.len() {
         let d = s.sweep_db
@@ -613,6 +636,7 @@ pub fn Shard.sweep(mut s: Shard, mut c: Call, budget: u64) -> u64 {
             s.expire_fields(mut c, i)
         }
     }
+    if s.follow { c.now = now; c.replay = false }
     c.db = was
     gone
 }
