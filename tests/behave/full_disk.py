@@ -194,6 +194,23 @@ def test_shutdown_save_needs_no_save_points():
         pass
     eq(s.p.wait(5), 0)
     assert any(f.startswith("snap-") for f in os.listdir(s.dir)), os.listdir(s.dir)
+    # And it is there again, though nothing is written unless somebody asks.
+    s.start()
+    c = s.client()
+    eq(c.call("get", "a"), b"1")
+    eq(c.call("set", "b", 2), "OK")
+    eq(s.stop(), 0)
+    s.start()
+    c = s.client()
+    eq(c.call("mget", "a", "b"), [b"1", None])
+    # What belongs to a server that is running is left alone.
+    other = Server("--appendonly", "no", dir=s.dir)
+    eq(other.client().call("dbsize"), 0)
+    eq(other.stop(), 0)
+    eq((c.call("set", "b", 3), c.call("save"), s.stop()), ("OK", "OK", 0))
+    s.start()
+    eq(s.client().call("mget", "a", "b"), [b"1", b"3"])
+    s.stop()
     fails(Server("--appendonly", "no").client().call("shutdown", "save", "nosave"), "ERR syntax error")
 
 

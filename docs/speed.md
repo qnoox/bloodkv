@@ -63,6 +63,18 @@ Redis and Valkey run commands on one thread. BloodKV runs them on all of them: e
 
 **Reads of many keys** are a tie. `MGET` holds nothing for longer than it takes to read one key. It checks at the end that nothing it read has changed, and starts over if something has.
 
+## Memory
+
+What a key takes of the machine's memory, its name included, with a million of them:
+
+| | BloodKV | Redis 7.0.15 | Valkey 8.0.6 |
+|---|---:|---:|---:|
+| hash with 4 short fields | 156 bytes | 149 bytes | 169 bytes |
+| string of 32 bytes | 152 bytes | 149 bytes | 121 bytes |
+| member of a large sorted set | 116 bytes | 117 bytes | 126 bytes |
+
+Small sets, sorted sets and lists still take three to six times as much here as in Valkey.
+
 ## Durability has a price
 
 With `--appendfsync always`, no reply is sent before the change is on the disk. How fast that is depends on the disk, and on how many clients write at the same time, since they share one sync.
