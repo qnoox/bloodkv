@@ -13,7 +13,9 @@
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
 - Small hashes take a third of the memory: 156 instead of 515 bytes with 4 short fields, about as much as in Redis and Valkey. They are written about 30% faster, and snapshots and starts with many of them take about a third less time. The files stay the same.
-- Small sorted sets take 144 bytes less.
+- Small sets, sorted sets and lists take much less memory, too: a set of 3 went from 378 to 144 bytes, a sorted set of 5 from 791 to 157, a list of 5 from 531 to 147. That is about as much as in Valkey. Looking up a member of a set or a sorted set of up to 128 is up to twice as fast. Adding to and taking from a list or a set of nearly that size takes 10 to 25% longer.
+- Whole-number scores have all their digits up to 2^62, as in Redis: `1766890000000000`, not `1.76689e+15`.
+- `INCRBYFLOAT` and `HINCRBYFLOAT` give the right number from 1.8e19 on. Before, they stored 18446744073709551615 without a word.
 - Access rules know subcommands. Before, a user with `+@all -@dangerous` could still run `CLIENT KILL`, `CLIENT LIST` and `CLIENT PAUSE`. `ROLE`, `LASTSAVE`, `PFDEBUG`, `SORT` and `WAIT` are in the categories Valkey has them in, too. **If you have users with rules by category, check what they may do now.**
 - `COMMAND INFO` describes subcommands, `client|kill` as well as those of `client`.
 - `CLIENT CAPA` is accepted.

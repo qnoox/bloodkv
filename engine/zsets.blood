@@ -1,20 +1,168 @@
 /// Sorted sets.
+///
+/// Small ones are packed (see `pack.blood`), lowest score first; a member's place in the order is its
+/// index. Large ones are a `ZSet`, where the index is that of the table and says nothing about the
+/// order. The functions from `z_len` to `z_edge` hide which.
 namespace engine
 
-fn Shard.zset_for(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+fn ZSet.at_index(z: ZSet, j: u64) -> ([u8], f64) from { z } { (z.d.ents[j].m.view_of(), z.d.ents[j].score) }
+
+@inline
+fn score_in(x: [u8]) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(x, 0)) }
+
+/// A score as it stands in front of a member.
+fn score_bytes(x: f64) -> [u8; 8] {
+    let b: [u8; 8] = [0; 8]
+    let n = (x + 0.0).to_bits() // no such thing as minus zero here
+    for i in 0..8 { b[i] = ((n >> (i * 8)) & 255).to_u8() }
+    b
+}
+
+/// Bytes of a member in a packed sorted set.
+@inline
+fn member_size(m: [u8]) -> u64 { item_size(8 + m.len()) }
+
+fn before(s: f64, x: [u8], score: f64, m: [u8]) -> bool { s < score || (s == score && cmp_bytes(x, m) < 0) }
+
+@inline
+fn Shard.z_len(s: Shard, db: u64, i: u64) -> u64 {
+    if s.is_packed(db, i) { s.packed_len(db, i) } else { s.zsets.items[s.hid(db, i)].len() }
+}
+
+/// Where a member is, by its index. Good until the set changes.
+@inline
+fn Shard.z_find(s: Shard, db: u64, i: u64, m: [u8]) -> Option<Slot> {
+    let e = s.ks[db].ents[i]
+    if e.id >= PACKED { return e.find(m) }
+    match s.zsets.items[e.id].d.find(s.sk, m) { .Some(j) => .Some(Slot { j, at: 0 }), .None => .None }
+}
+
+@inline
+fn Shard.z_score(s: Shard, db: u64, i: u64, x: Slot) -> f64 {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED { return s.zsets.items[e.id].d.ents[x.j].score }
+    score_in(e.item(x))
+}
+
+@inline
+fn Shard.score_of(s: Shard, db: u64, i: u64, m: [u8]) -> Option<f64> {
+    if s.z_find(db, i, m) is .Some(x) { .Some(s.z_score(db, i, x)) } else { .None }
+}
+
+/// The member with an index, and its score.
+@inline
+fn Shard.z_at(s: Shard, db: u64, i: u64, j: u64) -> ([u8], f64) from { s } {
+    if !s.is_packed(db, i) { return s.zsets.items[s.hid(db, i)].at_index(j) }
+    let x = s.ks[db].ents[i].item(s.ks[db].ents[i].slot(j))
+    (name_of(.ZSet, x), score_in(x))
+}
+
+/// The slot of an index.
+@inline
+fn Shard.z_slot(s: Shard, db: u64, i: u64, j: u64) -> Slot {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED { Slot { j, at: 0 } } else { e.slot(j) }
+}
+
+/// Hands over every member and its score, by index.
+fn Shard.each_member(s: Shard, db: u64, i: u64, f: ([u8], f64) -> ()) {
+    let e = s.ks[db].ents[i]
+    if e.id < PACKED {
+        for x in s.zsets.items[e.id].d.ents { f(x.m, x.score) }
+        return
+    }
+    e.each(0, e.count()) { x => f(name_of(.ZSet, x), score_in(x)) }
+}
+
+/// A packed sorted set as a `ZSet`, with the same indexes.
+fn Shard.z_copy(s: Shard, db: u64, i: u64) -> ZSet {
+    let z = ZSet.new()
+    let sk = s.sk
+    s.each_member(db, i) { m, x => z.add(sk, own(m), x) }
+    z
+}
+
+fn Shard.z_table(mut s: Shard, db: u64, i: u64) {
+    if !s.is_packed(db, i) { return }
+    let z = s.z_copy(db, i)
+    let id = s.zsets.put(move z)
+    s.unpacked(db, i, id)
+}
+
+/// How many members of a packed set come before this score and member.
+fn Shard.z_seek(s: Shard, db: u64, i: u64, score: f64, m: [u8]) -> u64 {
+    let e = s.ks[db].ents[i]
+    seek_item(e.blob, e.klen.to_u64(), e.count()) { x => before(score_in(x), name_of(.ZSet, x), score, m) }
+}
+
+/// Adds a member that is not there yet.
+fn Shard.z_add(mut s: Shard, db: u64, i: u64, m: [u8], score: f64) {
+    if s.is_packed(db, i) {
+        if s.packed_len(db, i) < s.cfg.zset_max && m.len() <= s.cfg.zset_val && s.ks[db].ents[i].packed_size() + member_size(m) <= PACK_MAX {
+            let lead = score_bytes(score)
+            let j = s.z_seek(db, i, score, m)
+            s.ks[db].ents[i].put(j, Parts { lead: lead[0..8], name: m, tail: b"" })
+            return
+        }
+        s.z_table(db, i)
+    }
+    s.zsets.items[s.ks[db].ents[i].id].add(s.sk, own(m), score)
+}
+
+/// Gives a member another score.
+fn Shard.z_move(mut s: Shard, db: u64, i: u64, x: Slot, m: [u8], score: f64) {
+    if !s.is_packed(db, i) { s.zsets.items[s.ks[db].ents[i].id].set_score(x.j, score); return }
+    let lead = score_bytes(score)
+    let y = Parts { lead: lead[0..8], name: m, tail: b"" }
+    let j = s.z_seek(db, i, score, m)
+    // Most changes are small and leave the order as it is.
+    if j == x.j || j == x.j + 1 { s.ks[db].ents[i].set(x, y); return }
+    s.ks[db].ents[i].cut(x)
+    s.ks[db].ents[i].put(if j > x.j { j - 1 } else { j }, y)
+}
+
+/// Takes a member out. Others may change their index.
+fn Shard.z_cut(mut s: Shard, db: u64, i: u64, x: Slot) {
+    if !s.is_packed(db, i) { let _ = s.zsets.items[s.ks[db].ents[i].id].remove(s.sk, x.j); return }
+    s.ks[db].ents[i].cut(x)
+}
+
+/// Creates `k`, which must be absent, from a set that was put together elsewhere.
+fn Shard.enter_zset(mut s: Shard, mut c: Call, k: K, move r: ZSet) -> u64 {
+    let n = r.len()
+    let longest: u64 = 0
+    let bytes: u64 = 0
+    for e in r.d.ents { longest = std.num.max(longest, e.m.len()); bytes += member_size(e.m) }
+    if n <= s.cfg.zset_max && longest <= s.cfg.zset_val && bytes + index_size(n) <= PACK_MAX {
+        let p = packer(.ZSet, k.k, n, bytes)
+        for b in r.b {
+            for j in 0..b.id.len() {
+                let lead = score_bytes(b.s[j])
+                let _ = p.add(Parts { lead: lead[0..8], name: r.d.ents[b.id[j]].m, tail: b"" })
+            }
+        }
+        return s.enter_packed(mut c, k, move p)
+    }
+    let id = s.zsets.put(move r)
+    let i = s.make(mut c, k, .ZSet, b"", id)
+    s.zset_grew(c.db, i, longest)
+    i
+}
+
+/// The set at `k`, or a new one with room for `more` bytes.
+fn Shard.zset_for(mut s: Shard, mut c: Call, k: K, more: u64) -> u64 fails { Bad } {
     if s.edit(mut c, k, .ZSet)? is .Some(i) { return i }
-    let id = s.zsets.put(ZSet.new())
-    s.make(mut c, k, .ZSet, b"", id)
+    s.make_packed(mut c, k, .ZSet, more)
 }
 
 @inline
 fn Shard.zset_grew(mut s: Shard, db: u64, i: u64, longest: u64) {
     if (s.ks[db].ents[i].flags & F_BIG) != 0 { return }
-    if longest > s.cfg.zset_val || s.zsets.items[s.hid(db, i)].len() > s.cfg.zset_max { s.flag(db, i, F_BIG) }
+    if longest > s.cfg.zset_val || s.z_len(db, i) > s.cfg.zset_max { s.flag(db, i, F_BIG) }
 }
 
 fn Shard.zset_done(mut s: Shard, mut c: Call, i: u64, name: str) {
-    if s.zsets.items[s.hid(c.db, i)].len() == 0 {
+    if s.z_len(c.db, i) == 0 {
         if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_ZSET, name) }
         s.drop_at(mut c, i, N_GENERIC, "del")
     } else { s.changed(mut c, i, N_ZSET, name) }
@@ -56,8 +204,9 @@ fn cmd_zadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let k = key_at(c.h, a, 1)
     let found = s.edit(mut c, k, .ZSet)?
     if f.xx && found.is_none() { if incr { o.nil() } else { o.int(0) }; return }
-    let e = found ?? s.zset_for(mut c, k)?
-    let id = s.hid(c.db, e)
+    let more = index_size(n / 2)
+    if found.is_none() { for q in 0..n / 2 { more += member_size(a.get(i + q * 2 + 1)) } }
+    let e = found ?? s.zset_for(mut c, k, more)?
     let added: u64 = 0
     let moved: u64 = 0
     let longest: u64 = 0
@@ -67,15 +216,15 @@ fn cmd_zadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
         let x = float_arg(a.get(j))?
         let m = a.get(j + 1)
         j += 2
-        match s.zsets.items[id].d.find(s.sk, m) {
+        match s.z_find(c.db, e, m) {
             .Some(at) => {
-                let cur = s.zsets.items[id].d.ents[at].score
+                let cur = s.z_score(c.db, e, at)
                 last = zadd_score(f, incr, .Some(cur), x)?
-                if last is .Some(y) { if y != cur { s.zsets.items[id].set_score(at, y); moved += 1 } }
+                if last is .Some(y) { if y != cur { s.z_move(c.db, e, at, m, y); moved += 1 } }
             }
             .None => {
                 last = zadd_score(f, incr, .None, x)?
-                if last is .Some(y) { s.zsets.items[id].add(s.sk, own(m), y); added += 1; longest = std.num.max(longest, m.len()) }
+                if last is .Some(y) { s.z_add(c.db, e, m, y); added += 1; longest = std.num.max(longest, m.len()) }
             }
         }
     }
@@ -90,12 +239,12 @@ fn cmd_zadd(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 fn cmd_zincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let x = a.float(2)?
-    let i = s.zset_for(mut c, key_at(c.h, a, 1))?
-    let id = s.hid(c.db, i)
     let m = a.get(3)
-    let y = (s.zsets.items[id].score_of(s.sk, m) ?? 0.0) + x
+    let i = s.zset_for(mut c, key_at(c.h, a, 1), member_size(m))?
+    let found = s.z_find(c.db, i, m)
+    let y = (if found is .Some(at) { s.z_score(c.db, i, at) } else { 0.0 }) + x
     if y.is_nan() { fail Bad { msg: NAN_SCORE } }
-    let _ = s.zsets.items[id].put(s.sk, m, y)
+    if found is .Some(at) { s.z_move(c.db, i, at, m, y) } else { s.z_add(c.db, i, m, y) }
     s.zset_grew(c.db, i, m.len())
     s.changed(mut c, i, N_ZSET, "zincr")
     o.float(y)
@@ -103,10 +252,9 @@ fn cmd_zincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 fn cmd_zrem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
-    let id = s.hid(c.db, i)
     let n: u64 = 0
     for j in 2..a.n() {
-        if s.zsets.items[id].d.find(s.sk, a.get(j)) is .Some(e) { let _ = s.zsets.items[id].remove(s.sk, e); n += 1 }
+        if s.z_find(c.db, i, a.get(j)) is .Some(x) { s.z_cut(c.db, i, x); n += 1 }
     }
     if n > 0 { s.zset_done(mut c, i, "zrem") }
     o.len(n)
@@ -114,7 +262,7 @@ fn cmd_zrem(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 fn cmd_zscore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.nil(); return }
-    if s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(2)) is .Some(x) { o.float(x) } else { o.nil() }
+    if s.score_of(c.db, i, a.get(2)) is .Some(x) { o.float(x) } else { o.nil() }
 }
 
 fn cmd_zmscore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -122,13 +270,13 @@ fn cmd_zmscore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     o.arr(a.n() - 2)
     for j in 2..a.n() {
         let .Some(i) = found else { o.nil(); continue }
-        if s.zsets.items[s.hid(c.db, i)].score_of(s.sk, a.get(j)) is .Some(x) { o.float(x) } else { o.nil() }
+        if s.score_of(c.db, i, a.get(j)) is .Some(x) { o.float(x) } else { o.nil() }
     }
 }
 
 fn cmd_zcard(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
-    o.len(s.zsets.items[s.hid(c.db, i)].len())
+    o.len(s.z_len(c.db, i))
 }
 
 /// One end of a score or member range.
@@ -147,30 +295,31 @@ fn lex_edge(d: [u8]) -> Edge fails { Bad } {
     Edge { x: 0.0, m: own(d[1..d.len()]), open: d[0] == '(', inf: 0 }
 }
 
-/// The first place inside a range that starts at `e`, or just past one that ends there.
-fn ZSet.edge(z: ZSet, e: Edge, lex: bool, end: bool) -> Pos {
-    if !lex {
-        // Past the end: everything that is still inside comes before.
-        if end { return z.seek { s, _ => if e.open { s < e.x } else { s <= e.x } } }
-        return z.seek { s, _ => if e.open { s <= e.x } else { s < e.x } }
-    }
-    if e.inf < 0 { return Pos { b: 0, i: 0 } }
-    if e.inf > 0 { return z.end() }
-    let strict = e.open == end
-    z.seek { _, m => if strict { cmp_bytes(m, e.m) < 0 } else { cmp_bytes(m, e.m) <= 0 } }
+/// Whether a member comes before the first place inside a range that starts at `e`, or before the
+/// first one past a range that ends there.
+fn Edge.above(e: Edge, lex: bool, end: bool, s: f64, m: [u8]) -> bool {
+    // Past the end: everything that is still inside comes before.
+    if !lex { return if e.open == end { s < e.x } else { s <= e.x } }
+    if e.inf != 0 { return e.inf > 0 }
+    let d = cmp_bytes(m, e.m)
+    if e.open == end { d < 0 } else { d <= 0 }
 }
 
-fn before_pos(a: Pos, b: Pos) -> bool { a.b < b.b || (a.b == b.b && a.i < b.i) }
+/// How many members come before such a place.
+fn Shard.z_edge(s: Shard, db: u64, i: u64, e: Edge, lex: bool, end: bool) -> u64 {
+    let x = s.ks[db].ents[i]
+    if x.id >= PACKED { return seek_item(x.blob, x.klen.to_u64(), x.count()) { y => e.above(lex, end, score_in(y), name_of(.ZSet, y)) } }
+    let p = s.zsets.items[x.id].seek { y, m => e.above(lex, end, y, m) }
+    s.zsets.items[x.id].rank_of(p)
+}
 
 fn cmd_zcount(mut s: Shard, mut c: Call, a: Args, mut o: Out, lex: bool) fails { Bad } {
     let lo = if lex { lex_edge(a.get(2))? } else { score_edge(a.get(2))? }
     let hi = if lex { lex_edge(a.get(3))? } else { score_edge(a.get(3))? }
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
-    let id = s.hid(c.db, i)
-    let x = s.zsets.items[id].edge(lo, lex, false)
-    let y = s.zsets.items[id].edge(hi, lex, true)
-    if !before_pos(x, y) { o.int(0); return }
-    o.len(s.zsets.items[id].rank_of(y) - s.zsets.items[id].rank_of(x))
+    let x = s.z_edge(c.db, i, lo, lex, false)
+    let y = s.z_edge(c.db, i, hi, lex, true)
+    o.len(if x < y { y - x } else { 0 })
 }
 
 fn cmd_zrank(mut s: Shard, mut c: Call, a: Args, mut o: Out, rev: bool) fails { Bad } {
@@ -178,11 +327,11 @@ fn cmd_zrank(mut s: Shard, mut c: Call, a: Args, mut o: Out, rev: bool) fails { 
     if a.n() > 3 { if a.n() == 4 && a.is(3, b"withscore") { with = true } else { fail Bad { msg: SYNTAX } } }
     let found = s.look(mut c, key_at(c.h, a, 1), .ZSet)?
     if found is .Some(i) {
-        let id = s.hid(c.db, i)
-        if s.zsets.items[id].d.find(s.sk, a.get(2)) is .Some(e) {
-            let x = s.zsets.items[id].d.ents[e].score
-            let r = s.zsets.items[id].rank_of(s.zsets.items[id].place(x, a.get(2)))
-            if rev { r = s.zsets.items[id].len() - 1 - r }
+        if s.z_find(c.db, i, a.get(2)) is .Some(e) {
+            let x = s.z_score(c.db, i, e)
+            let r = e.j
+            if !s.is_packed(c.db, i) { let id = s.hid(c.db, i); r = s.zsets.items[id].rank_of(s.zsets.items[id].place(x, a.get(2))) }
+            if rev { r = s.z_len(c.db, i) - 1 - r }
             if with { o.arr(2) }
             o.len(r)
             if with { o.float(x) }
@@ -220,44 +369,50 @@ fn range_opts(a: Args, from: u64, mut q: RangeQ, store: bool, full: bool) fails 
     if full && q.rev && q.by != .Rank { let t = q.lo; q.lo = q.hi; q.hi = t }
 }
 
-/// The members a range query selects, as entry indexes in reply order.
-fn ZSet.select(z: ZSet, a: Args, q: RangeQ) -> Vec<u32> fails { Bad } {
+/// The members a range query selects, as indexes in reply order.
+fn Shard.z_select(s: Shard, db: u64, i: u64, a: Args, q: RangeQ) -> Vec<u32> fails { Bad } {
     let out: Vec<u32> = []
-    let x = Pos { b: 0, i: 0 }
-    let y = x
+    let n = s.z_len(db, i)
+    let x: u64 = 0
+    let y: u64 = 0
     if q.by == .Rank {
-        let n = z.len()
         let (f, t) = clip(a.int(q.lo)?, a.int(q.hi)?, n)
         if f == t { return out }
-        x = z.at_rank(if q.rev { n - t } else { f })
-        y = z.at_rank(if q.rev { n - f } else { t })
+        x = if q.rev { n - t } else { f }
+        y = if q.rev { n - f } else { t }
     } else {
         let lex = q.by == .Lex
-        x = z.edge(if lex { lex_edge(a.get(q.lo))? } else { score_edge(a.get(q.lo))? }, lex, false)
-        y = z.edge(if lex { lex_edge(a.get(q.hi))? } else { score_edge(a.get(q.hi))? }, lex, true)
+        x = s.z_edge(db, i, if lex { lex_edge(a.get(q.lo))? } else { score_edge(a.get(q.lo))? }, lex, false)
+        y = s.z_edge(db, i, if lex { lex_edge(a.get(q.hi))? } else { score_edge(a.get(q.hi))? }, lex, true)
     }
-    if q.offset < 0 || !before_pos(x, y) { return out }
-    let total = z.rank_of(y) - z.rank_of(x)
+    if q.offset < 0 || x >= y { return out }
     let skip = q.offset.to_u64()
-    if skip >= total { return out }
-    let n = total - skip
-    if q.limit >= 0 { n = std.num.min(n, q.limit.to_u64()) }
-    if n == 0 { return out }
-    out.reserve(n)
-    let p = if q.rev { z.at_rank(z.rank_of(y) - 1 - skip) } else if skip > 0 { z.at_rank(z.rank_of(x) + skip) } else { x }
-    for j in 0..n {
-        out.push(z.b[p.b].id[p.i])
-        if j + 1 < n { p = if q.rev { z.prev(p) ?? p } else { z.next(p) } }
+    if skip >= y - x { return out }
+    let k = y - x - skip
+    if q.limit >= 0 { k = std.num.min(k, q.limit.to_u64()) }
+    if k == 0 { return out }
+    out.reserve(k)
+    let from = if q.rev { y - 1 - skip } else { x + skip }
+    if s.is_packed(db, i) {
+        for j in 0..k { out.push((if q.rev { from - j } else { from + j }).to_u32()) }
+        return out
+    }
+    let id = s.hid(db, i)
+    let p = s.zsets.items[id].at_rank(from)
+    for j in 0..k {
+        out.push(s.zsets.items[id].b[p.b].id[p.i])
+        if j + 1 < k { p = if q.rev { s.zsets.items[id].prev(p) ?? p } else { s.zsets.items[id].next(p) } }
     }
     out
 }
 
-fn ZSet.emit(z: ZSet, ids: [u32], with: bool, mut o: Out) {
+fn Shard.z_emit(s: Shard, db: u64, i: u64, ids: [u32], with: bool, mut o: Out) {
     if with && !o.v3 { o.arr(ids.len() * 2) } else { o.arr(ids.len()) }
-    for id in ids {
+    for j in ids {
+        let (m, x) = s.z_at(db, i, j.to_u64())
         if with && o.v3 { o.arr(2) }
-        o.bulk(z.d.ents[id].m)
-        if with { o.float(z.d.ents[id].score) }
+        o.bulk(m)
+        if with { o.float(x) }
     }
 }
 
@@ -271,9 +426,8 @@ fn cmd_zrange(mut s: Shard, mut c: Call, a: Args, mut o: Out, by: By, rev: bool,
     else if q.by == .Lex { let _ = lex_edge(a.get(q.lo))?; let _ = lex_edge(a.get(q.hi))? }
     else { let _ = a.int(2)?; let _ = a.int(3)? }
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.arr(0); return }
-    let id = s.hid(c.db, i)
-    let ids = s.zsets.items[id].select(a, q)?
-    s.zsets.items[id].emit(ids, q.with, mut o)
+    let ids = s.z_select(c.db, i, a, q)?
+    s.z_emit(c.db, i, ids, q.with, mut o)
 }
 
 fn cmd_zrangestore(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -286,10 +440,9 @@ fn cmd_zrangestore(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad }
     let j = w.pick(src.h)
     let r = ZSet.new()
     if w.held[j][0].look(mut c, src, .ZSet)? is .Some(i) {
-        let id = w.held[j][0].hid(c.db, i)
-        for e in w.held[j][0].zsets.items[id].select(a, q)? {
-            let m = w.held[j][0].zsets.items[id].d.ents[e].m.clone()
-            r.add(w.sk, move m, w.held[j][0].zsets.items[id].d.ents[e].score)
+        for e in w.held[j][0].z_select(c.db, i, a, q)? {
+            let (m, x) = w.held[j][0].z_at(c.db, i, e.to_u64())
+            r.add(w.sk, own(m), x)
         }
     }
     let n = r.len()
@@ -306,11 +459,7 @@ fn Shard.store_zset(mut s: Shard, mut c: Call, k: K, move r: ZSet, name: str) {
         return
     }
     if old is .Some(i) { s.replace_at(mut c, i) }
-    let longest: u64 = 0
-    for e in r.d.ents { longest = std.num.max(longest, e.m.len()) }
-    let id = s.zsets.put(move r)
-    let i = s.make(mut c, k, .ZSet, b"", id)
-    s.zset_grew(c.db, i, longest)
+    let i = s.enter_zset(mut c, k, move r)
     s.changed(mut c, i, N_ZSET, name)
 }
 
@@ -320,27 +469,24 @@ fn cmd_zremrange(mut s: Shard, mut c: Call, a: Args, mut o: Out, by: By, name: s
     else if by == .Lex { let _ = lex_edge(a.get(2))?; let _ = lex_edge(a.get(3))? }
     else { let _ = a.int(2)?; let _ = a.int(3)? }
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.int(0); return }
-    let id = s.hid(c.db, i)
-    let ids = s.zsets.items[id].select(a, q)?
+    let ids = s.z_select(c.db, i, a, q)?
     // Highest index first: a removal only ever moves entries from beyond it.
     ids.sort()
     let j = ids.len()
-    while j > 0 { j -= 1; let _ = s.zsets.items[id].remove(s.sk, ids[j].to_u64()) }
+    while j > 0 { j -= 1; s.z_cut(c.db, i, s.z_slot(c.db, i, ids[j].to_u64())) }
     if ids.len() > 0 { s.zset_done(mut c, i, name) }
     o.len(ids.len())
 }
 
 fn Shard.zpop(mut s: Shard, mut c: Call, i: u64, n: u64, max: bool, pairs: bool, mut o: Out) {
-    let id = s.hid(c.db, i)
     for _ in 0..n {
-        let len = s.zsets.items[id].len()
-        let p = s.zsets.items[id].at_rank(if max { len - 1 } else { 0 })
-        let e = s.zsets.items[id].id_at(p)
-        let x = s.zsets.items[id].d.ents[e].score
-        let m = s.zsets.items[id].remove(s.sk, e)
+        let j = if max { s.z_len(c.db, i) - 1 } else { 0 }
+        if !s.is_packed(c.db, i) { let id = s.hid(c.db, i); j = s.zsets.items[id].id_at(s.zsets.items[id].at_rank(j)) }
         if pairs { o.arr(2) }
+        let (m, x) = s.z_at(c.db, i, j)
         o.bulk(m)
         o.float(x)
+        s.z_cut(c.db, i, s.z_slot(c.db, i, j))
     }
     s.zset_done(mut c, i, if max { "zpopmax" } else { "zpopmin" })
 }
@@ -352,7 +498,7 @@ fn cmd_zpop(mut s: Shard, mut c: Call, a: Args, mut o: Out, max: bool) fails { B
         if count < 0 { fail Bad { msg: "ERR value is out of range, must be positive" } }
     }
     let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .ZSet)? else { o.arr(0); return }
-    let n = std.num.min(if count < 0 { 1 } else { count.to_u64() }, s.zsets.items[s.hid(c.db, i)].len())
+    let n = std.num.min(if count < 0 { 1 } else { count.to_u64() }, s.z_len(c.db, i))
     let pairs = o.v3 && count >= 0
     o.arr(if pairs { n } else { n * 2 })
     if n > 0 { s.zpop(mut c, i, n, max, pairs, mut o) }
@@ -387,7 +533,7 @@ fn cmd_zmpop(mut w: World, mut c: Call, a: Args, mut o: Out, at: u64, wait: Opti
         let k = hashed(w.sk, a.get(i))
         let j = w.pick(k.h)
         let .Some(e) = w.held[j][0].edit(mut c, k, .ZSet)? else { continue }
-        let m = std.num.min(count.to_u64(), w.held[j][0].zsets.items[w.held[j][0].hid(c.db, e)].len())
+        let m = std.num.min(count.to_u64(), w.held[j][0].z_len(c.db, e))
         o.arr(2)
         o.bulk(k.k)
         o.arr(m)
@@ -403,9 +549,8 @@ fn cmd_zrandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad }
     if a.n() > 4 { fail Bad { msg: SYNTAX } }
     let count = if a.n() > 2 { rand_count(a.get(2))? } else { 1 }
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { if a.n() == 2 { o.nil() } else { o.arr(0) }; return }
-    let id = s.hid(c.db, i)
-    let n = s.zsets.items[id].len()
-    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.zsets.items[id].d.ents[j].m); return }
+    let n = s.z_len(c.db, i)
+    if a.n() == 2 { let j = s.rng.below(n); o.bulk(s.z_at(c.db, i, j).0); return }
     if count < 0 {
         let k = (0 - count).to_u64()
         o.arr(if with && !o.v3 { k * 2 } else { k })
@@ -413,14 +558,15 @@ fn cmd_zrandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad }
             if o.full() { return }
             let j = s.rng.below(n)
             if with && o.v3 { o.arr(2) }
-            o.bulk(s.zsets.items[id].d.ents[j].m)
-            if with { o.float(s.zsets.items[id].d.ents[j].score) }
+            let (m, x) = s.z_at(c.db, i, j)
+            o.bulk(m)
+            if with { o.float(x) }
         }
         return
     }
     let picks: Vec<u32> = []
     { for x in distinct(mut s.rng, n, std.num.min(count.to_u64(), n)) { picks.push(x.to_u32()) } }
-    s.zsets.items[id].emit(picks, with, mut o)
+    s.z_emit(c.db, i, picks, with, mut o)
 }
 
 fn cmd_zscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -428,32 +574,37 @@ fn cmd_zscan(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let q = scan_opts(a, 3)?
     o.arr(2)
     let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .ZSet)? else { o.bulk(b"0"); o.arr(0); return }
-    let id = s.hid(c.db, i)
-    let at = s.zsets.items[id].d.scan_from(cur)
-    let end = if at > q.count && s.zsets.items[id].len() > SMALL { at - q.count } else { 0 }
+    let at = s.z_len(c.db, i)
+    let end: u64 = 0
+    // A packed one is small enough to go out in one piece.
+    if !s.is_packed(c.db, i) {
+        at = s.zsets.items[s.hid(c.db, i)].d.scan_from(cur)
+        if at > q.count && s.z_len(c.db, i) > SMALL { end = at - q.count }
+    }
     put_cursor(mut o, end)
     let mark = o.b.len()
     let n: u64 = 0
     for j in end..at {
-        if q.pat > 0 && !glob(a.get(q.pat), s.zsets.items[id].d.ents[j].m, false) { continue }
-        o.bulk(s.zsets.items[id].d.ents[j].m)
+        let (m, x) = s.z_at(c.db, i, j)
+        if q.pat > 0 && !glob(a.get(q.pat), m, false) { continue }
+        o.bulk(m)
         n += 1
-        if !q.novalues { o.float_text(s.zsets.items[id].d.ents[j].score); n += 1 }
+        if !q.novalues { o.float_text(x); n += 1 }
     }
     o.wrap(mark, '*', n)
 }
 
 /// A set or sorted set used as input to `ZUNION` and friends. A plain set scores 1.
-@derive(Copy) struct ZRef { j: u64, id: u64, n: u64, plain: bool }
+@derive(Copy) struct ZRef { j: u64, db: u64, e: u64, n: u64, plain: bool }
 
 fn World.zref_at(w: World, r: ZRef, i: u64) -> ([u8], f64) from { w } {
-    if r.plain { (w.held[r.j][0].sets.items[r.id].d.ents[i].m.view_of(), 1.0) }
-    else { (w.held[r.j][0].zsets.items[r.id].d.ents[i].m.view_of(), w.held[r.j][0].zsets.items[r.id].d.ents[i].score) }
+    if r.plain { return (w.held[r.j][0].s_at(r.db, r.e, w.held[r.j][0].s_slot(r.db, r.e, i)), 1.0) }
+    w.held[r.j][0].z_at(r.db, r.e, i)
 }
 
 fn World.zref_find(w: World, r: ZRef, m: [u8]) -> Option<f64> {
-    if r.plain { return if w.held[r.j][0].sets.items[r.id].has(w.sk, m) { .Some(1.0) } else { .None } }
-    w.held[r.j][0].zsets.items[r.id].score_of(w.sk, m)
+    if r.plain { return if w.held[r.j][0].s_find(r.db, r.e, m).is_some() { .Some(1.0) } else { .None } }
+    w.held[r.j][0].score_of(r.db, r.e, m)
 }
 
 fn merge_score(agg: u8, a: f64, b: f64) -> f64 {
@@ -488,16 +639,16 @@ fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, stor
         } else if !store && a.is(i, b"withscores") { with = true; i += 1 }
         else { fail Bad { msg: SYNTAX } }
     }
+    w.settle(mut c, a, at + 1, at + 1 + n)
     let v: Vec<Option<ZRef>> = []
     for j in 0..n {
         let k = hashed(w.sk, a.get(at + 1 + j))
         let p = w.pick(k.h)
         let .Some(e) = w.held[p][0].find(mut c, k) else { v.push(.None); continue }
         let kind = w.held[p][0].ks[c.db].ents[e].kind
-        let id = w.held[p][0].hid(c.db, e)
         w.held[p][0].used(c.db, e)
-        if kind == .Set { v.push(.Some(ZRef { j: p, id, n: w.held[p][0].sets.items[id].d.len(), plain: true })) }
-        else if kind == .ZSet { v.push(.Some(ZRef { j: p, id, n: w.held[p][0].zsets.items[id].len(), plain: false })) }
+        if kind == .Set { v.push(.Some(ZRef { j: p, db: c.db, e, n: w.held[p][0].s_len(c.db, e), plain: true })) }
+        else if kind == .ZSet { v.push(.Some(ZRef { j: p, db: c.db, e, n: w.held[p][0].z_len(c.db, e), plain: false })) }
         else { fail Bad { msg: WRONGTYPE } }
     }
     let r = ZSet.new()
@@ -545,9 +696,14 @@ fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, stor
 fn cmd_zop(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra, name: str) fails { Bad } {
     let with = false
     let r = w.zcombine(mut c, a, 1, op, false, mut with, name)?
-    let ids: Vec<u32> = []
-    for b in r.b { for x in b.id { ids.push(x) } }
-    r.emit(ids, with, mut o)
+    if with && !o.v3 { o.arr(r.len() * 2) } else { o.arr(r.len()) }
+    for b in r.b {
+        for j in 0..b.id.len() {
+            if with && o.v3 { o.arr(2) }
+            o.bulk(r.d.ents[b.id[j]].m)
+            if with { o.float(b.s[j]) }
+        }
+    }
 }
 
 fn cmd_zop_store(mut w: World, mut c: Call, a: Args, mut o: Out, op: Algebra, name: str) fails { Bad } {
