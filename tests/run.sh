@@ -42,7 +42,7 @@ fuzz() {
   sleep 1
   "$ref" --version | cut -c1-60
   local loose=(); "$ref" --version | grep -q 'v=7' && loose=(--loose) # older ones differ in a few known replies
-  echo strings bits lists hashes sets zsets generic streams geo hll | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
+  echo strings bits lists hashes sets zsets generic streams geo hll acl | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
     'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
   kill $ours $theirs; wait $ours $theirs 2> /dev/null; return $r

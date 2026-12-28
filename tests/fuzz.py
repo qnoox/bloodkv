@@ -338,12 +338,53 @@ HLL = [
 ]
 
 
+# Access rules. The names are filled in with what both servers have.
+COMMANDS, CATEGORIES, USER = {}, [], ["u0"]
+KNOWN_FLAGS = {"write", "readonly", "denyoom", "admin", "pubsub", "blocking", "fast", "movablekeys", "no_auth"}
+
+
+def told_by(c):
+    """Every command and subcommand of a server, with how many arguments it takes. Those that do nothing by themselves are left out."""
+    out = {}
+    for x in c.call("COMMAND", "INFO"):
+        for y in ([] if x[9] and x[0] != b"command" else [x]) + x[9]:
+            out[y[0].decode()] = y[1]
+    return out
+
+
+def learn(ours, theirs, db, loose):
+    USER[0] = "u%d" % db
+    a, b = told_by(ours), told_by(theirs)
+    # Redis 7.0 does not count WAIT among those that block.
+    COMMANDS.update({n: max(abs(a[n]), abs(b[n])) for n in sorted(set(a) & set(b)) if not (loose and n == "wait")})
+    CATEGORIES[:] = [x.decode() for x in ours.call("ACL", "CAT") if x in set(theirs.call("ACL", "CAT"))]
+    assert len(COMMANDS) > 300 and len(CATEGORIES) == 21, (len(COMMANDS), CATEGORIES)
+
+
+def rule():
+    x = R.random()
+    if x < 0.5:
+        return pick("+", "-") + "@" + R.choice(CATEGORIES)
+    n = R.choice([c for c in COMMANDS if "|" in c] if x < 0.75 else list(COMMANDS))
+    return pick("+", "-") + (n.split("|")[0] if x > 0.9 else n)
+
+
+def dryrun():
+    n = R.choice(list(COMMANDS))
+    w = n.split("|")
+    return ["ACL", "DRYRUN", USER[0], *w, *["k"] * (COMMANDS[n] - len(w))]
+
+
+ACL = [lambda: ["ACL", "SETUSER", USER[0], "reset", "on", "nopass", "~*", "&*", pick("+@all", "-@all"), *rep(rule, 0, 7)]] + [dryrun] * 40 + [lambda: ["COMMAND", "INFO", R.choice(list(COMMANDS))]]
+
+
 def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
 
 FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL}
 FAMILIES = list(FAMILY.values())
+FAMILY["acl"] = ACL  # by itself only: it has no keys
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
 PAIRED = {"HGETALL"}
@@ -393,9 +434,18 @@ def same(c, a, b):
         return a == b or (a > 0 and b > 0 and abs(a - b) <= (1 if name == "TTL" else 1500))
     if name == "XPENDING" and isinstance(a, list) and isinstance(b, list) and len(c) > 4:
         return [[x[0], x[1], x[3]] for x in a] == [[x[0], x[1], x[3]] for x in b]
+    if name == "ACL":
+        return (a == "OK") == (b == "OK")
+    if name == "COMMAND":
+        return loose_words or [about(x) for x in a] == [about(x) for x in b]
     if name == "XINFO" and isinstance(a, list) and isinstance(b, list):
         return xinfo(a) == xinfo(b)
     return norm(c, a) == norm(c, b)
+
+
+def about(x):
+    """What COMMAND INFO says about a command, without what only one server has: tips, some flags."""
+    return x and [x[0], x[1], sorted(KNOWN_FLAGS & {str(f) for f in x[2]}), x[3:6], sorted(str(k) for k in x[6])]
 
 
 def xinfo(r):
@@ -427,11 +477,13 @@ def worker(db, a, out):
         c.call("SELECT", db)
         c.call("FLUSHDB")
     fams = [FAMILY[a.only]] if a.only else FAMILIES
+    if a.only == "acl":
+        learn(ours, theirs, db, a.loose)
     log, n, bad, seen = [], 0, [], set()
     end = time.time() + a.seconds
     while time.time() < end:
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
-        if R.random() < 0.2:
+        if R.random() < 0.2 and a.only != "acl":
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
         ra, rb = ours.many(batch), theirs.many(batch)
         for i, c in enumerate(batch):
@@ -455,7 +507,7 @@ def worker(db, a, out):
                 c.call("FLUSHDB")
             log = []
             continue
-        if R.random() < a.check:
+        if R.random() < a.check and a.only != "acl":
             for kind in "shlzexgp":
                 for j in range(5):
                     k = "%s%d" % (kind, j)
@@ -474,6 +526,8 @@ def worker(db, a, out):
 
 
 def related(hist, c):
+    if c[0] == "ACL":
+        return [x for x in hist if x[1] == "SETUSER"][-1:]
     keys = {str(x) for x in c[1:] if isinstance(x, str) and len(x) == 2}
     h = [x for x in hist if x[0] in ("MULTI", "EXEC") and False or keys & {str(y) for y in x[1:] if isinstance(y, str)}]
     return h[-HISTORY:]

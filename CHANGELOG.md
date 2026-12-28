@@ -11,6 +11,11 @@
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
 - Small sorted sets take 144 bytes less.
+- Access rules know subcommands. Before, a user with `+@all -@dangerous` could still run `CLIENT KILL`, `CLIENT LIST` and `CLIENT PAUSE`. `ROLE`, `LASTSAVE`, `PFDEBUG`, `SORT` and `WAIT` are in the categories Valkey has them in, too. **If you have users with rules by category, check what they may do now.**
+- `COMMAND INFO` describes subcommands, `client|kill` as well as those of `client`.
+- `CLIENT CAPA` is accepted.
+- `bloodkv check`, `rewind` and `export` take `--dir`, like the server. Before, it was swallowed, and they looked elsewhere.
+- A password that looks like `USER:PASSWORD` works as a bearer token.
 - The dashboard shows job queues and locks. Before, it said `null`.
 - The dashboard says when a key has more entries than it shows, and a button shows more. Before, it stopped at 500 without a word.
 - `LOCKINFO key` tells who holds a lock, its token, and how much longer.

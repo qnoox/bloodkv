@@ -286,6 +286,12 @@ def test_passwords():
         eq(w.get("/get/b1", Authorization="Bearer bob:pw:1"), (200, {"result": "x"}))
         eq(w.get("/get/a", Authorization="Bearer bob:pw:1")[0], 403)
         for t in ("bob:nope", "eve:s3cret", "bob:", ":s3cret"): eq(Web(s.port).get("/get/b1", Authorization="Bearer " + t)[0], 401)
+        # And a password can look like that by chance.
+        eq(s.client("s3cret").call("config", "set", "requirepass", "bob:pw:2"), "OK")
+        eq(Web(s.port).get("/get/a", Authorization="Bearer bob:pw:2"), (200, {"result": "1"}))
+        eq(Web(s.port).get("/get/a", Authorization="Bearer bob:pw:1")[0], 403)
+        eq(Web(s.port).get("/get/a", Authorization="Bearer bob:pw:3")[0], 401)
+        eq(s.client("bob:pw:2").call("config", "set", "requirepass", "s3cret"), "OK")
         # What one request may do says nothing about the next.
         eq(w.get("/get/b1")[0], 401)
         w = Web(s.port)

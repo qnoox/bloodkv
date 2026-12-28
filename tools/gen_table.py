@@ -1,22 +1,22 @@
 # name arity flags first last step group [scope]   -- scope: o one, m many, a all, s server, k special keys
 import os
-# subcommand:arity, as for commands
+# subcommand:arity:flags, as for commands; @ is for a key right after the subcommand
 SUBS = """
-acl users:2 deluser:-3 setuser:-3 save:2 load:2 getuser:3 whoami:2 genpass:-2 log:-2 dryrun:-4 cat:-2 help:2 list:2
-client tracking:-3 kill:-3 pause:-3 unpause:2 reply:3 setinfo:4 unblock:-3 trackinginfo:2 id:2 caching:3 setname:3 no-touch:3 info:2 no-evict:3 getname:2 help:2 capa:-3 list:-2 getredir:2
-module load:-3 unload:3 help:2 list:2 loadex:-3
-script flush:-2 load:3 debug:3 exists:-3 show:3 kill:2 help:2
-cluster nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2 myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2
-function restore:-3 stats:2 flush:-2 load:-3 dump:2 delete:3 help:2 kill:2 list:-2
-slowlog len:2 reset:2 help:2 get:-2
-object freq:3 encoding:3 help:2 idletime:3 refcount:3
-xinfo help:2 consumers:4 stream:-3 groups:3
-config rewrite:2 set:-4 resetstat:2 get:-3 help:2
-latency history:3 graph:3 doctor:2 reset:-2 latest:2 help:2 histogram:-2
-memory purge:2 doctor:2 malloc-stats:2 help:2 usage:-3 stats:2
-xgroup setid:-5 createconsumer:5 create:-5 destroy:4 delconsumer:5 help:2
+acl users:2:an deluser:-3:an setuser:-3:an save:2:an load:2:an getuser:3:an whoami:2:n genpass:-2:n log:-2:an dryrun:-4:an cat:-2:n help:2 list:2:an
+client tracking:-3:n kill:-3:an pause:-3:an unpause:2:an reply:3:n setinfo:4:n unblock:-3:an trackinginfo:2:n id:2:n caching:3:n setname:3:n no-touch:3:n info:2:n no-evict:3:an getname:2:n help:2 capa:-3:n list:-2:an getredir:2:n
+module load:-3:an unload:3:an help:2 list:2:an loadex:-3:an
+script flush:-2:n load:3:n debug:3:n exists:-3:n show:3:n kill:2:n help:2
+cluster nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2:an myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2
+function restore:-3:wdn stats:2:n flush:-2:wn load:-3:wdn dump:2:n delete:3:wn help:2 kill:2:n list:-2:n
+slowlog len:2:a reset:2:a help:2 get:-2:a
+object freq:3:r@ encoding:3:r@ help:2 idletime:3:r@ refcount:3:r@
+xinfo help:2 consumers:4:r@ stream:-3:r@ groups:3:r@
+config rewrite:2:an set:-4:an resetstat:2:an get:-3:an help:2
+latency history:3:an graph:3:an doctor:2:an reset:-2:an latest:2:an help:2 histogram:-2:an
+memory purge:2 doctor:2 malloc-stats:2 help:2 usage:-3:r@ stats:2
+xgroup setid:-5:w@ createconsumer:5:wd@ create:-5:wd@ destroy:4:w@ delconsumer:5:w@ help:2
 command info:-2 getkeysandflags:-3 count:2 help:2 list:-2 docs:-2 getkeys:-3
-pubsub numpat:2 shardnumsub:-2 help:2 shardchannels:-2 channels:-2 numsub:-2
+pubsub numpat:2:p shardnumsub:-2:p help:2 shardchannels:-2:p channels:-2:p numsub:-2:p
 """
 T = """
 get 2 rF 1 1 1 string o
@@ -52,8 +52,8 @@ bitfield_ro -2 rF 1 1 1 bitmap o
 pfadd -2 wdF 1 1 1 hyperloglog o
 pfcount -2 r 1 -1 1 hyperloglog m
 pfmerge -2 wd 1 -1 1 hyperloglog m
-pfdebug -3 w 2 2 1 hyperloglog o
-pfselftest 1 r 0 0 0 hyperloglog a
+pfdebug 3 wda 2 2 1 hyperloglog o
+pfselftest 1 a 0 0 0 hyperloglog a
 del -2 w 1 -1 1 generic m
 unlink -2 wF 1 -1 1 generic m
 exists -2 rF 1 -1 1 generic m
@@ -275,7 +275,7 @@ command -1 0 0 0 0 server s
 info -1 0 0 0 0 server s
 config -2 an 0 0 0 server s
 time 1 F 0 0 0 server s
-save -1 an 0 0 0 server s
+save 1 an 0 0 0 server s
 bgsave -1 an 0 0 0 server s
 bgrewriteaof 1 an 0 0 0 server s
 lastsave 1 F 0 0 0 server s
@@ -397,7 +397,7 @@ out+=['','/// The subcommands of a command, each with how many arguments it take
 'pub fn subs_of(id: Cmd) -> str {','    match id {']
 for l in SUBS.strip().splitlines():
     n,rest=l.split(' ',1)
-    out.append(f'        .{n.capitalize()} => "{rest}"')
+    out.append(f'        .{n.capitalize()} => "{" ".join(":".join(x.split(":")[:2]) for x in rest.split())}"')
 out+=['        _ => ""','    }','}']
 names=[]; bases=[]
 for l in SUBS.strip().splitlines():
@@ -407,6 +407,16 @@ for l in SUBS.strip().splitlines():
 out+=['','/// All subcommands in one row, those of a command side by side.',f'pub const SUBS: u64 = {len(names)}',
 '','pub fn sub_name(i: u64) -> str { SUB_NAMES[i] }','',f'const SUB_NAMES: [str; {len(names)}] = [']
 for i in range(0,len(names),10): out.append('    '+', '.join(names[i:i+10])+',')
+of={r[0]:r for r in rows}
+out+=[']','','/// A subcommand as a command of its own, numbered like `sub_name`. The id is that of the whole command.','pub fn sub_spec(i: u64) -> Spec { SUB_TABLE[i] }','',f'const SUB_TABLE: [Spec; {len(names)}] = [']
+for l in SUBS.strip().splitlines():
+    n,*rest=l.split(' ')
+    for x in rest:
+        sub,ar,fl=(x+':').split(':')[:3]
+        w=pack(n+'|'+sub); k=2 if '@' in fl else 0
+        fs=' | '.join(flag[c] for c in fl if c!='@') or '0'
+        out.append(f'    // {n}|{sub}')
+        out.append(f'    Spec {{ id: .{of[n][1]}, name: Name {{ a: {w[0]:#x}, b: {w[1]:#x}, c: {w[2]:#x} }}, arity: {ar}, flags: {fs}, first: {k}, last: {k}, step: {k//2}, topic: .{gv(of[n][7])}, scope: {scope[of[n][8]]} }},')
 out+=[']','','/// Where the subcommands of a command start.','pub fn sub_base(id: Cmd) -> u64 {','    match id {']+bases+['        _ => 0','    }','}']
 open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','engine','table.blood'),'w').write('\n'.join(out)+'\n')
 # What `help` and COMMAND DOCS say, in the order of the rows above.
