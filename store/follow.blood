@@ -1,0 +1,322 @@
+/// Two servers with one history: what a follower does with frames and copies that come from another
+/// server, and how that one reads its own files for it.
+///
+/// A follower writes the frames it gets into its own log just as they are. So its files are as good as
+/// those of the server it follows: it can recover from them, be followed itself, and take over.
+namespace store
+
+// ---- the side that follows ----
+
+/// From now on all changes come from another server. What was changed here up to now is written down
+/// first. Whether that worked shows in `last`: without it only a copy of everything will do. `loaded`
+/// says that nothing has changed since the files were read.
+pub fn Store.follow(mut st: Store, db: engine.Db, us: i64, loaded: bool) needs { std.sys.Fs } {
+    if st.follows { return }
+    db.follow()
+    let sure = if loaded { !st.base } else { st.logging && st.broken.len() == 0 }
+    if sure && st.logging { try { st.cut(db, us, false)? } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") } }
+    db.log_on(false, 0)
+    if !sure { st.last = NOWHERE }
+    db.set_clock(if st.last == NOWHERE { 0 } else { st.last.us / 1000 })
+    st.follows = true
+}
+
+/// The end of that: this server goes on by itself where the other one stopped.
+pub fn Store.lead(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
+    if !st.follows { return }
+    st.follows = false
+    db.lead(st.logging, st.next)
+    if !st.logging || st.broken.len() > 0 || st.snapping() { return }
+    try {
+        // Without knowing the last frame, nobody can tell whether the files hold what the memory does.
+        if st.last == NOWHERE { st.vital = true; st.cut(db, us, true)? } else if st.seg.len() == 0 { st.new_seg()? }
+    } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") }
+}
+
+/// What a frame says about itself, and how many bytes it takes. Nothing while it is incomplete or if
+/// it is none.
+pub fn frame_at(d: [u8], at: u64, mut n: u64) -> Option<Mark> {
+    if at + HEAD > d.len() || std.bytes.load_u32_le(d, at) != LOG_MAGIC { return .None }
+    let len = std.bytes.load_u64_le(d, at + 8)
+    if len > d.len() - at - HEAD { return .None }
+    n = HEAD + len
+    .Some(Mark { epoch: std.bytes.load_u64_le(d, at + 16), us: std.bytes.load_u64_le(d, at + 24).to_i64(), sum: std.bytes.load_u32_le(d, at + 4) })
+}
+
+/// Whether what `frame_at` found arrived unharmed.
+pub fn sound(d: [u8], at: u64, n: u64) -> bool { std.hash.crc32c(d[at + 8..at + n]) == std.bytes.load_u32_le(d, at + 4) }
+
+pub fn starts_frame(d: [u8], at: u64) -> bool { d.len() - at < 4 || std.bytes.load_u32_le(d, at) == LOG_MAGIC }
+
+/// Puts a frame from the other server into the log. False when the log cannot be written at the moment:
+/// then it has to wait. Otherwise its changes are to be made at once, with `replay`; should it not fit
+/// on the disk, it is written as soon as it does.
+pub fn Store.take(mut st: Store, d: [u8], m: Mark) -> bool needs { std.sys.Fs } {
+    if st.broken.len() > 0 { return false }
+    if !st.logging {
+        st.next = m.epoch + 1
+        st.last = m
+        st.written = m.epoch
+        st.synced = m.epoch
+        return true
+    }
+    st.frame.clear()
+    st.frame.push_bytes(d)
+    let bad: Option<std.sys.IoError> = .None
+    try { if st.seg.len() == 0 { st.new_seg()? }; st.write_seg()? } catch { std.sys.IoError { kind, path } => bad = .Some(std.sys.IoError { kind, path }) }
+    st.next = m.epoch + 1
+    st.last = m
+    if bad is .Some(e) { st.owes = no_room(e.kind) && st.seg.len() > 0; st.hurt("${e.path}: ${e.kind}"); return true }
+    st.written = m.epoch
+    if st.frame.cap() > 16_777_216 { st.frame = std.bytes.Bytes.new() }
+    true
+}
+
+/// Where a copy of the other server's data gathers.
+pub fn copy_name(dir: str) -> str { path_of(dir, "copy.tmp") }
+
+fn adopt_name(epoch: u64) -> str { "adopt-${hex16(epoch)}" }
+
+/// Whether a file is a whole snapshot, as of epoch `epoch`.
+pub fn is_whole(name: str, epoch: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = Reader.at_path(name, true)?
+    let good = false
+    let first = true
+    let io: Option<std.sys.IoError> = .None
+    loop {
+        let x = try { r.next()? } catch { std.sys.IoError { kind, path } => { io = .Some(std.sys.IoError { kind, path }); break } }
+        if x != .Frame || r.epoch != epoch { break }
+        let d = body_of(r)
+        if d.len() == 0 || (d[0] == K_HEAD) != first { break }
+        first = false
+        if d[0] == K_END { good = r.at == r.size; break }
+    }
+    r.close()
+    if io is .Some(e) { fail e }
+    good
+}
+
+/// Has the copy at `copy_name` take the place of all files and all data. `keep` puts the old files into
+/// the folder `aside`, in place of what was there. A power cut leaves either the old state or the new.
+pub fn Store.adopt(mut st: Store, db: engine.Db, epoch: u64, keep: bool, mut notes: Vec<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+    let copy = copy_name(st.dir)
+    if !is_whole(copy, epoch)? { fail Damaged { msg: "the copy is not whole" } }
+    { let fd = std.sys.Fs.open(copy, .ReadWrite)?; let done = try std.sys.Fs.sync(fd, .Stable); keep_or_close(move fd); done? }
+    if st.snapping() { st.drop_snap(db) }
+    if keep && files_in(st.dir)?.len() > 0 { let aside = path_of(st.dir, "aside"); if std.sys.Fs.exists(aside)? { std.sys.Fs.remove_tree(aside)? } }
+    // One that failed half way is of no use any more.
+    for e in std.sys.Fs.list(st.dir)? { if e.name.starts_with("adopt-") { std.sys.Fs.remove(path_of(st.dir, e.name))? } }
+    std.sys.Fs.rename(copy, path_of(st.dir, adopt_name(epoch)))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
+    // From here on there is no way back.
+    let old: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut old, mut st.seg)
+    old.drain_with { move fd => keep_or_close(move fd) }
+    let _ = settle_copy(st.dir, keep)?
+    let c = engine.Call.new(0)
+    c.replay = true
+    wipe(db, mut c)
+    // The other server may have lost its newest changes in a crash and be behind the time known here.
+    db.set_clock(0)
+    let f = File { epoch, snap: true, len: std.sys.Fs.stat(path_of(st.dir, File { epoch, snap: true, len: 0 }.name()))?.len }
+    let out = Found { next: epoch, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+    if !load_snap(st.dir, f, db, mut c, .None, mut out)? { fail Damaged { msg: "the copy cannot be loaded" } }
+    for x in out.notes { notes.push(x.clone()) }
+    st.next = epoch
+    st.written = epoch - 1
+    st.synced = epoch - 1
+    st.last = out.last
+    st.log_bytes = 0
+    st.snap_bytes = f.len
+    st.broken = ""
+    st.snap_bad = ""
+    st.owes = false
+    st.fresh = false
+    st.vital = false
+    st.base = false
+    st.seg_len = 0
+}
+
+/// Finishes what `adopt` began: old files out of the way, the copy in their place. Also throws away half
+/// a copy. True when there was a whole one.
+fn settle_copy(dir: str, keep: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let copy: Option<File> = .None
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.starts_with("adopt-") { if read_name(e.name.replace("adopt-", "snap-")) is .Some(f) { copy = .Some(f) } }
+        if e.name == "copy.tmp" { let _ = try std.sys.Fs.remove(path_of(dir, e.name)) }
+    }
+    let .Some(f) = copy else { return false }
+    let old = files_in(dir)?
+    let aside = path_of(dir, "aside")
+    if keep && old.len() > 0 { std.sys.Fs.make_dir_all(aside)? }
+    // The newest first: should this be cut short, what is left is still the beginning of something.
+    let i = old.len()
+    while i > 0 {
+        i -= 1
+        let name = old[i].name()
+        if keep { std.sys.Fs.rename(path_of(dir, name), path_of(aside, name))? } else { std.sys.Fs.remove(path_of(dir, name))? }
+    }
+    if keep && old.len() > 0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(aside))? }
+    std.sys.Fs.rename(path_of(dir, adopt_name(f.epoch)), path_of(dir, f.name()))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    true
+}
+
+// ---- the side that is followed ----
+
+/// Reads the files in the order a follower needs them.
+pub linear struct Feed {
+    dir: str
+    r: Vec<Reader>         // the file being read
+    next: u64              // the frame the follower needs next
+    copy: Vec<std.os.Fd>   // a snapshot on its way, before any log
+    size: u64
+    sent: u64
+}
+
+/// Whether a follower can go on where it stopped.
+@derive(Copy, Eq) pub enum Place {
+    Here      // yes
+    Gone      // what comes next is not kept any more
+    Parted    // it has something this server never had
+}
+
+pub fn Feed.new(dir: str) -> Feed { Feed { dir: dir.clone(), r: Vec.new_linear(), next: 0, copy: Vec.new_linear(), size: 0, sent: 0 } }
+
+fn Feed.drop_all(mut f: Feed) needs { std.sys.Fs } {
+    let r: Vec<Reader> = Vec.new_linear()
+    std.mem.swap(mut r, mut f.r)
+    r.drain_with { move x => x.close() }
+    let v: Vec<std.os.Fd> = Vec.new_linear()
+    std.mem.swap(mut v, mut f.copy)
+    v.drain_with { move fd => keep_or_close(move fd) }
+}
+
+pub fn Feed.close(move f: Feed) needs { std.sys.Fs } {
+    f.drop_all()
+    let Feed { r, copy, .. } = move f
+    r.drain_with { move x => x.close() }
+    copy.drain_with { move fd => keep_or_close(move fd) }
+}
+
+/// Looks for the last frame a follower has. `top` is the last one in the files here.
+pub fn Feed.find(mut f: Feed, m: Mark, top: u64) -> Place needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.drop_all()
+    if m == NOWHERE { return .Gone }
+    if m.epoch > top { return .Parted }
+    let all = files_in(f.dir)?
+    let at: Option<u64> = .None
+    for i in 0..all.len() { if !all[i].snap && all[i].epoch <= m.epoch { at = .Some(i) } }
+    if at is .Some(i) {
+        let r = Reader.open(f.dir, all[i])?
+        let got: Option<Mark> = .None
+        let io: Option<std.sys.IoError> = .None
+        try { while r.next()? == .Frame { if r.epoch >= m.epoch { got = .Some(r.mark()); break } } } catch { std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+        if io.is_none() && got is .Some(g) {
+            if g == m { f.next = m.epoch + 1; f.r.push_linear(move r); return .Here }
+            r.close()
+            return if g.epoch == m.epoch { .Parted } else { .Gone }
+        }
+        r.close()
+        if io is .Some(e) { fail e }
+    }
+    // The file that held it may be gone while the next one is there. The snapshot in front of that knows.
+    for x in all {
+        if !x.snap || x.epoch != m.epoch + 1 { continue }
+        let r = Reader.open(f.dir, x)?
+        let first = try r.next()
+        let g = if first.ok() is .Some(.Frame) { head_mark(x.epoch, body_of(r)) } else { NOWHERE }
+        r.close()
+        if g == NOWHERE { return .Gone }
+        if g != m { return .Parted }
+        f.next = x.epoch
+        return .Here
+    }
+    .Gone
+}
+
+/// Begins with a copy: the newest snapshot, if the log goes on from it, or an empty one if the log goes
+/// back to the very beginning. Not before epoch `from`, where there is a gap. Nothing when there is none
+/// yet; then one has to be made.
+pub fn Feed.start_copy(mut f: Feed, from: u64) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.drop_all()
+    f.sent = 0
+    let all = files_in(f.dir)?
+    let snap: Option<u64> = .None
+    let first: u64 = 0
+    for i in 0..all.len() { if all[i].snap { snap = .Some(i) } else if first == 0 { first = all[i].epoch } }
+    if snap is .Some(i) {
+        if all[i].epoch < from { return .None }
+        let fd = std.sys.Fs.open(path_of(f.dir, all[i].name()), .Read)?
+        f.size = all[i].len
+        f.next = all[i].epoch
+        f.copy.push_linear(move fd)
+        return .Some(f.next)
+    }
+    if first > 1 || from > 1 { return .None }
+    f.next = 1
+    f.size = 0
+    .Some(1)
+}
+
+/// A snapshot of nothing at all.
+pub fn blank_snap() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let at = begin_frame(mut b, SNAP_MAGIC, 1, 0)
+    b.push_byte(K_HEAD)
+    seal(mut b, at)
+    at = begin_frame(mut b, SNAP_MAGIC, 1, 0)
+    b.push_byte(K_END)
+    b.push_u64_le(0)
+    seal(mut b, at)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The next piece of the copy. True once that was all of it.
+pub fn Feed.more_copy(mut f: Feed, max: u64, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.copy.len() == 0 { out.push_bytes(blank_snap()); return true }
+    let n = { let v = f.copy.view_linear(); std.sys.Fs.read_at(v[0], f.sent, std.num.min(max, f.size - f.sent), mut out)? }
+    f.sent += n
+    if n > 0 && f.sent < f.size { return false }
+    f.drop_all()
+    true
+}
+
+@derive(Copy, Eq) pub enum Fed { More, Level, Gap }
+
+/// More of the log, about `max` bytes of whole frames, and nothing past frame `top`: what comes after
+/// that may not be all there yet. `.Level` when there is no more, `.Gap` when a frame is missing.
+pub fn Feed.more_log(mut f: Feed, top: u64, max: u64, mut out: std.bytes.Bytes) -> Fed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let again = false
+    while out.len() < max {
+        if f.next > top { return .Level }
+        if f.r.len() == 0 {
+            // Files begin where the last one ended, or somewhere before the frame wanted.
+            let all = files_in(f.dir)?
+            let at: Option<u64> = .None
+            for i in 0..all.len() { if !all[i].snap && all[i].epoch <= f.next { at = .Some(i) } }
+            let .Some(i) = at else { return .Gap }
+            f.r.push_linear(Reader.open(f.dir, all[i])?)
+            again = true
+        }
+        f.r[0].size = std.sys.Fs.size(f.r[0].fd)?
+        let x = f.r[0].next()?
+        if x == .Frame {
+            if f.r[0].epoch < f.next { continue }
+            if f.r[0].epoch > f.next { return .Gap }
+            out.push_bytes(frame_of(f.r[0]))
+            f.next += 1
+            again = false
+            continue
+        }
+        // What was read ahead may have been changed since: a frame that did not fit is written twice.
+        if !again && x == .Broken { f.r[0].buf.clear(); f.r[0].base = f.r[0].at; again = true; continue }
+        if again && x == .End { return .Gap }
+        if x == .Broken { return .Gap }
+        // The end of this file, and yet there is more: in the next one.
+        let r: Vec<Reader> = Vec.new_linear()
+        std.mem.swap(mut r, mut f.r)
+        r.drain_with { move y => y.close() }
+    }
+    .More
+}

@@ -10,27 +10,50 @@ pub const REC_BATCH: u8 = 255
 pub const REC_NOTE: u8 = 254
 
 /// Takes everything the shards logged since the last cut, all at one instant, into `parts`. Commands
-/// that run later belong to epoch `next + 1`. With `snap`, a snapshot of this instant begins.
-/// False when there was nothing, and then no epoch passes.
-pub fn Db.cut(db: Db, next: u64, snap: bool, mut parts: Vec<std.bytes.Bytes>) -> bool {
+/// that run later belong to epoch `next + 1`, and none of them is from before `ms`: servers that
+/// follow this one rely on that. With `snap`, a snapshot of this instant begins. False when there was
+/// nothing, and then no epoch passes.
+pub fn Db.cut(db: Db, next: u64, ms: i64, snap: bool, mut parts: Vec<std.bytes.Bytes>) -> bool {
     let any = snap
     while parts.len() < db.shards() { parts.push(std.bytes.Bytes.new()) }
     std.sync.Mutex.with(db.solo) { mut _x => db.hold_all { mut w =>
-        for v in w.held { if v[0].log.len() > 0 { any = true } }
+        for v in mut w.held { if v[0].log.len() > 0 { any = true }; if ms > v[0].now { v[0].now = ms } }
         if any {
             for i in 0..w.held.len() {
                 std.mem.swap(mut w.held[i][0].log, mut parts[i])
                 w.held[i][0].epoch = next + 1
                 w.held[i][0].clk = 0
-                if snap {
-                    w.held[i][0].snapping = true
-                    w.held[i][0].gen = w.held[i][0].gen.wrapping_add(1)
-                }
+                if snap { w.held[i][0].picture() }
             }
         }
     } }
     any
 }
+
+/// Begins a snapshot of this instant, and nothing else.
+pub fn Db.picture(db: Db) { std.sync.Mutex.with(db.solo) { mut _x => db.hold_all { mut w => for v in mut w.held { v[0].picture() } } } }
+
+fn Shard.picture(mut s: Shard) {
+    s.snapping = true
+    s.gen = s.gen.wrapping_add(1)
+}
+
+/// From now on all changes come from the log of another server, through `replay`; everyone else is
+/// refused. What was logged up to here can still be cut.
+pub fn Db.follow(db: Db) { std.sync.Mutex.with(db.solo) { mut _x => db.hold_all { mut w => for v in mut w.held { v[0].follow = true } } } }
+
+/// The end of that: changes are welcome from anyone, and with `on` they are logged, beginning with
+/// frame `epoch`.
+pub fn Db.lead(db: Db, on: bool, epoch: u64) {
+    std.sync.Mutex.with(db.solo) { mut _x => db.hold_all { mut w => for v in mut w.held { v[0].follow = false; v[0].logging = on; v[0].epoch = if on { epoch } else { 0 }; v[0].clk = 0 } } }
+}
+
+/// While following: puts the clock to `ms`, even back. What comes from the other server may be older
+/// than what was done here last.
+pub fn Db.set_clock(db: Db, ms: i64) { for i in 0..db.shards() { db.on(i) { mut s => if s.follow { s.now = ms } } } }
+
+/// While following: no change from before `ms` is still to come.
+pub fn Db.arrived(db: Db, ms: i64) { for i in 0..db.shards() { db.on(i) { mut s => if s.follow && ms > s.now { s.now = ms } } } }
 
 /// Turns logging on or off. `epoch` is what the next change will belong to.
 pub fn Db.log_on(db: Db, on: bool, epoch: u64) {
@@ -138,7 +161,9 @@ pub fn read_args(d: [u8], mut at: u64, mut v: Vec<Span>) -> bool {
     true
 }
 
-/// Runs what one record says. Notes go to `notes`. False when the record makes no sense.
+/// Runs what one record says. Notes go to `notes`. False when the record makes no sense. A transaction
+/// takes effect as a whole, for whoever is reading meanwhile. What the changes mean for others (keys
+/// that clients wait for, copies gone stale, events) is left in the call.
 pub fn Db.replay(db: Db, mut c: Call, d: [u8], r: Rec, mut v: Vec<Span>, mut o: Out, mut notes: Vec<Vec<u8>>) -> bool {
     let e = d[r.at..r.end]
     let at: u64 = 0
@@ -147,21 +172,48 @@ pub fn Db.replay(db: Db, mut c: Call, d: [u8], r: Rec, mut v: Vec<Span>, mut o: 
     c.now = r.us / 1000
     if r.db == REC_NOTE { notes.push(own(e)); return true }
     if r.db != REC_BATCH { c.db = r.db.to_u64(); return read_args(e, mut at, mut v) && db.replay_one(mut c, Args { d: e, v }, mut o) }
+    // First see which shards it takes.
+    let ids: Vec<u64> = []
+    let keys: Vec<u64> = []
     while at < e.len() {
-        c.db = e[at].to_u64()
         at += 1
-        if !read_args(e, mut at, mut v) || !db.replay_one(mut c, Args { d: e, v }, mut o) { return false }
+        if !read_args(e, mut at, mut v) { return false }
+        let a = Args { d: e, v }
+        let .Some(sp) = db.replayable(a) else { return false }
+        if sp.scope == .All { ids.clear(); for i in 0..db.shards() { ids.push(i) }; break }
+        if (try keys_of(sp, a, mut keys)).is_err() { return false }
+        for i in keys { if i < a.n() { note_shard(mut ids, db.shard_of(a.get(i))) } }
     }
-    true
+    if ids.len() == 0 { ids.push(0) }
+    ids.sort()
+    let good = true
+    db.hold(ids) { mut w =>
+        w.begin(mut c)
+        at = 0
+        while at < e.len() {
+            c.db = e[at].to_u64()
+            at += 1
+            if !read_args(e, mut at, mut v) { good = false; break }
+            let a = Args { d: e, v }
+            let .Some(sp) = db.replayable(a) else { good = false; break }
+            o.b.clear()
+            w.run(mut c, sp, a, mut o)
+        }
+    }
+    good
+}
+
+/// The command a record names, if a record may hold it.
+fn Db.replayable(db: Db, a: Args) -> Option<Spec> {
+    let .Some(row) = db.known(a.get(0)) else { return .None }
+    let sp = spec(row)
+    if sp.scope == .Server || !arity_ok(sp, a.n()) { .None } else { .Some(sp) }
 }
 
 pub fn Db.replay_one(db: Db, mut c: Call, a: Args, mut o: Out) -> bool {
-    let .Some(row) = db.known(a.get(0)) else { return false }
-    let sp = spec(row)
-    if sp.scope == .Server || !arity_ok(sp, a.n()) { return false }
+    let .Some(sp) = db.replayable(a) else { return false }
     o.b.clear()
     db.run(mut c, sp, a, mut o)
-    c.ready.clear()
     true
 }
 
