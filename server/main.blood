@@ -276,6 +276,8 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         peak: std.sync.Atomic.new(0), owed: std.sync.Atomic.new(0), crowding: std.sync.Atomic.new(0)
         paused: std.sync.Atomic.new(0)
         pause_all: std.sync.Atomic.new(0)
+        quit: std.sync.Atomic.new(0)
+        closing: std.sync.Atomic.new(0)
         stop: std.sync.Atomic.new(0)
         ops: std.sync.Atomic.new(0)
     }
@@ -301,6 +303,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
     say("Ready to accept connections")
     // Before any thread starts, so that all of them leave these signals to us.
     let sigs: Option<std.sys.SignalWatcher> = try { .Some(std.sys.Signals.open([.Int, .Term])?) } catch { std.sys.IoError { .. } => .None }
+    let how: u64 = 0
     scope {
         let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for i in 0..n {
@@ -311,7 +314,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         jobs.push_linear(move t)
         let w: std.tasks.Task<(), std.tasks.NoError> = fork { scribe(srv, n + 1) }
         let l: std.tasks.Task<(), std.tasks.NoError> = fork { librarian(srv, n + 2) }
-        wait_for_end(srv, move sigs)
+        how = wait_for_end(srv, move sigs)
         std.sync.Atomic.store(srv.stop, 2, .Release)
         // Let go of the ports now, so that a successor can have them.
         for r in raw { let _ = try std.os.Libc.shutdown(r, 2) }
@@ -324,10 +327,13 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         l.join_ok()
         w.join_ok()
     }
-    say("bloodkv is now ready to exit, bye bye...")
+    let left = if (how & Q_NOSAVE) != 0 { 0 } else { std.sync.Atomic.load(srv.disk.unsaved, .Acquire) }
+    let why = fault(srv)
+    if left == 0 { say("bloodkv is now ready to exit, bye bye...") }
     for r in raw { shut_raw(r) }
     if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
     srv.close()
+    if left > 0 { fail engine.Bad { msg: "stopped, and lost what could not be written: ${changes(left)}. $why" } }
 }
 
 /// Loads what the last run left behind, before anybody connects. Answers what went wrong, if anything.
@@ -397,22 +403,30 @@ fn bring_over(srv: Server, mut cx: Cx, path: str) -> str needs { std.sys.Fs, std
 
 fn reactor(srv: Server, id: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } {
     if srv.io_uring { if run_ring(srv, id) { return } }
-    if !run_poll(srv, id) { complain("cannot wait for connections"); std.sync.Atomic.store(srv.stop, 1, .Release) }
+    if !run_poll(srv, id) { complain("cannot wait for connections"); let _ = std.sync.Atomic.fetch_or(srv.quit, Q_ASK | Q_FORCE, .AcqRel) }
 }
 
-/// Sits until a signal or SHUTDOWN.
-fn wait_for_end(srv: Server, move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.sys.Clock } {
-    let .Some(sigs) = move watch else { while std.sync.Atomic.load(srv.stop, .Acquire) == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) }; return }
-    while std.sync.Atomic.load(srv.stop, .Acquire) == 0 {
-        let hit = (try std.sys.Signals.try_recv(sigs)).ok()
-        if hit is .Some(x) { if x.is_some() { break } }
+/// Sits until a signal or SHUTDOWN, and until everything is safe. Answers how to stop.
+fn wait_for_end(srv: Server, move watch: Option<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    let sigs: Vec<std.sys.SignalWatcher> = Vec.new_linear()
+    match move watch { .Some(w) => sigs.push_linear(move w), .None => {} }
+    let cx = Cx.new(srv, 0)
+    let how: u64 = 0
+    loop {
+        how = std.sync.Atomic.swap(srv.quit, 0, .AcqRel)
+        if sigs.len() > 0 {
+            let hit = (try std.sys.Signals.try_recv(sigs.view_linear()[0])).ok()
+            if hit is .Some(x) { if x is .Some(s) { cx.refresh(srv); how = how | if s == .Int { cx.conf.on_int } else { cx.conf.on_term } } }
+        }
+        if how != 0 && rehearse(srv, how) { break }
         std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
     }
-    let _ = try std.sys.Signals.close(move sigs)
+    sigs.drain_with { move w => let _ = try std.sys.Signals.close(move w) }
+    how
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, stop, ops, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, .. } = move srv
     db.close()
     let _ = std.sync.Mutex.into_inner(move params)
     let _ = std.sync.Mutex.into_inner(move users)
@@ -459,6 +473,8 @@ fn Server.close(move srv: Server) needs { std.sys.Fs } {
     let _ = std.sync.Atomic.into_inner(move peak)
     let _ = std.sync.Atomic.into_inner(move paused)
     let _ = std.sync.Atomic.into_inner(move pause_all)
+    let _ = std.sync.Atomic.into_inner(move quit)
+    let _ = std.sync.Atomic.into_inner(move closing)
     let _ = std.sync.Atomic.into_inner(move stop)
     let _ = std.sync.Atomic.into_inner(move ops)
 }
