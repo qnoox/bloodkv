@@ -249,6 +249,7 @@ pub fn Conn.leave(mut cn: Conn, srv: Server, mut cx: Cx) {
     if cn.share > 0 { let _ = std.sync.Atomic.fetch_sub(srv.owed, cn.share.to_i64(), .Relaxed); cn.share = 0 }
     if cn.track { cn.untrack(srv) }
     if cn.now.monitor { cn.stop_monitor(srv) }
+    if cn.now.follower { stray(srv, cn.to) }
     retune(srv, cn.to, cn.form(), true)
     let rs = srv.rosters.view_linear()
     std.sync.Mutex.with(rs[cx.id].value) { mut v => if cn.slot < v.len() { v[cn.slot] = Info.new() } }
@@ -393,6 +394,15 @@ pub fn Cx.tick(mut cx: Cx) needs { std.sys.Clock } {
     cx.c.now = us / 1000
 }
 
+/// Refuses what cannot run on a server that is not on its own. True when it did.
+@cold
+fn turned_off(srv: Server, cx: Cx, mut cn: Conn, sp: engine.Spec, full: u64, a: engine.Args, stand: u64) -> bool {
+    let why = held_off(srv, cx, cn, sp, full, a, stand)
+    if why.len() == 0 { return false }
+    if sp.id == .Exec && cn.multi { cn.unqueue(); cn.unwatch(srv); cn.o.err("EXECABORT Transaction discarded because of: $why") } else { refuse(mut cn, why) }
+    true
+}
+
 fn refuse(mut cn: Conn, msg: str) {
     cn.o.err(msg)
     if cn.multi { cn.bad = true }
@@ -451,15 +461,20 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     }
     if (sp.flags & engine.W) != 0 && std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0 && cx.conf.persist { refuse(mut cn, "MISCONF Errors writing to the log: ${fault(srv)}"); bump(m[cx.id], each + 2, 1); return }
     let clear = std.sync.Atomic.load(srv.running, .SeqCst) == 0 || wait_turn(srv, cx.id, cn, sp, a)
+    // Whoever has got to here may touch the data. A server that exchanges all of it waits for them
+    // first, and those who come later see that.
+    let where = stand(srv)
+    if where != ALONE && clear && turned_off(srv, cx, mut cn, sp, full, a, where) { bump(m[cx.id], each + 2, 1); return }
     if script && clear {
         if !cx.at_large { cn.parked = true; return }
         while clear && !claim(srv, cx.id, cx.clock.us()) { clear = wait_turn(srv, cx.id, cn, sp, a) }
+        if clear && where != ALONE && stand(srv) == BUSY && turned_off(srv, cx, mut cn, sp, full, a, BUSY) { release(srv, cx.id); bump(m[cx.id], each + 2, 1); return }
     }
     if !clear {
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
         bump(m[cx.id], each + 2, 1); return }
     if cn.multi && !runs_in_multi(sp.id) {
-        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
+        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Replicaof | .Slaveof | .Follow => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
         cn.queue(a)
         if (sp.flags & engine.SCR) != 0 { cn.heavy = true }

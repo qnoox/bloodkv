@@ -214,6 +214,57 @@ def test_shutdown_save_needs_no_save_points():
     fails(Server("--appendonly", "no").client().call("shutdown", "save", "nosave"), "ERR syntax error")
 
 
+def test_a_replica_on_a_full_disk():
+    with Server() as a, Disk() as d:
+        x, y = a.client(), d.s.client()
+        x.call("set", "first", 1)
+        eq(y.call("replicaof", "127.0.0.1", a.port), "OK")
+        until(lambda: y.call("get", "first") == b"1")
+        # What does not fit has to wait, and what is there can still be read.
+        d.fill(spare=100_000)
+        for i in range(200):
+            x.call("set", "k%d" % i, str(i) * 1000)
+        x.call("set", "last", 1)
+        until(lambda: "No space left on device" in d.s.output())
+        time.sleep(1.2)
+        eq(y.call("get", "first"), b"1"); eq(y.call("get", "last"), None)
+        assert y.call("role")[4] < x.call("role")[1]
+        d.make_room()
+        until(lambda: y.call("get", "last") == b"1")
+        eq(y.call("dbsize"), x.call("dbsize"))
+        # A takeover does not wait for the disk: what has arrived counts.
+        d.fill(spare=20_000)
+        for i in range(100):
+            x.call("set", "m%d" % i, "x" * 1000)
+        time.sleep(0.5)
+        a.stop()
+        eq(y.call("replicaof", "no", "one"), "OK")
+        eq([i for i in range(100) if y.call("exists", "m%d" % i) != 1], [])
+        fails(y.call("set", "own", 1), "MISCONF")
+        d.make_room()
+        until(lambda: y.call("set", "own", 1) == "OK")
+        d.s.kill()
+        d.s.start()
+        eq([i for i in range(100) if d.s.client().call("exists", "m%d" % i) != 1], [])
+        a.start()
+
+
+def test_a_copy_that_does_not_fit():
+    with Server() as a, Disk() as d:
+        x, y = a.client(), d.s.client()
+        for i in range(100):
+            x.call("set", "k%d" % i, os.urandom(10_000))
+        x.call("bgsave")
+        y.call("set", "own", 1)
+        d.fill(spare=300_000)
+        eq(y.call("replicaof", "127.0.0.1", a.port), "OK")
+        until(lambda: "cannot write the copy" in d.s.output())
+        eq(y.call("get", "own"), b"1")
+        d.make_room()
+        until(lambda: y.call("dbsize") == 100, 12)
+        eq(y.call("exists", "own"), 0)
+
+
 def test_save_points_set_later_count():
     with Server("--appendonly", "no") as s:
         c = s.client()
