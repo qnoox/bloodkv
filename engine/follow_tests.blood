@@ -1,0 +1,227 @@
+/// One database follows another through the records of its log, while clients read from it.
+namespace engine
+
+struct Pair { a: Rig, b: Rig, next: u64, parts: Vec<std.bytes.Bytes> }
+
+fn Pair.new(shards: u64) -> Pair {
+    let p = Pair { a: Rig.new(shards), b: Rig.new(shards), next: 1, parts: [] }
+    p.a.db.log_on(true, 1)
+    p.b.db.follow()
+    p
+}
+
+fn Pair.close(move p: Pair) {
+    let Pair { a, b, .. } = move p
+    Db.close(move a.db)
+    Db.close(move b.db)
+}
+
+/// Takes what the leader has logged over to the follower, and tells it what time that was.
+fn Pair.pass(mut p: Pair) -> bool {
+    let ms = p.a.c.now
+    if p.a.db.cut(p.next, ms, false, mut p.parts) {
+        p.next += 1
+        let c = Call.new(0)
+        let v: Vec<Span> = []
+        let o = Out.new(false)
+        let notes: Vec<Vec<u8>> = []
+        let all = std.bytes.Bytes.new()
+        for x in mut p.parts { all.push_bytes(x); x.clear() }
+        let .Some(recs) = records(all) else { return false }
+        for r in recs { if !p.b.db.replay(mut c, all, r, mut v, mut o, mut notes) { return false } }
+        for x in c.ready { p.b.c.ready.push(x.clone()) }
+        for x in c.stale { p.b.c.stale.push(Stale { k: x.k.clone(), ids: x.ids.clone(), by: x.by }) }
+    }
+    p.b.db.arrived(ms)
+    true
+}
+
+/// A few commands in one go, as EXEC would run them.
+fn together(db: Db, mut c: Call, lines: [str]) {
+    db.hold_all { mut w =>
+        w.begin(mut c)
+        w.batch_begin()
+        for l in lines {
+            let d = std.bytes.Bytes.new()
+            let v: Vec<Span> = []
+            for x in l.split(" ") { note_arg(mut d, mut v, x) }
+            let o = Out.new(false)
+            let a = Args { d, v }
+            if db.lookup(a.get(0)) is .Some(i) { w.run(mut c, spec(i), a, mut o) }
+        }
+        w.batch_end(mut c)
+    }
+}
+
+/// Clears away what is past its time, by the clock of `now`.
+fn Rig.sweep(g: Rig, now: i64) -> u64 {
+    let c = Call.new(now * 1000)
+    let n: u64 = 0
+    for i in 0..g.db.shards() { g.db.on(i) { mut s => n += s.sweep(mut c, 1000) } }
+    n
+}
+
+fn change(mut r: std.rand.Rng) -> str {
+    let k = r.below(5)
+    let n = r.below(100)
+    let m = r.below(8)
+    match r.below(24) {
+        0 | 1 => "SET s$k $n PX ${n * 5 + 1}"
+        2 => "SET s$k $n"
+        3 => "INCRBY s$k $n"
+        4 => "APPEND s$k $n"
+        5 => "RPUSH l$k a$n b$n"
+        6 => "LMOVE l$k l$m LEFT RIGHT"
+        7 | 8 => "HSET h$k f$m $n"
+        9 | 10 | 11 => "HPEXPIRE h$k ${n * 3 + 1} FIELDS 1 f$m"
+        12 => "HINCRBY h$k f$m $n"
+        13 => "SADD t$k $n m$m"
+        14 => "SUNIONSTORE t$k t$m t0"
+        15 => "ZADD z$k $n m$m"
+        16 => "PEXPIRE z$k ${n * 4 + 1}"
+        17 => "XADD x$k * f $n"
+        18 => "RENAME s$k s$m"
+        19 => "PFADD p$k e$n"
+        20 => if n < 4 { "FLUSHALL" } else { "PEXPIRE h$k ${n * 9 + 1}" }
+        21 => "QPUSH q$k $n"
+        22 => "QPOP q$k"
+        _ => "GETDEL s$k"
+    }
+}
+
+/// Anything that only looks, or tries to do more than that.
+fn look(mut r: std.rand.Rng) -> str {
+    let k = r.below(5)
+    let m = r.below(8)
+    match r.below(24) {
+        0 => "GET s$k"
+        1 => "MGET s0 s1 s2 s3 s4"
+        2 => "HGETALL h$k"
+        3 => "HGET h$k f$m"
+        4 => "HLEN h$k"
+        5 => "HRANDFIELD h$k 3"
+        6 => "PFCOUNT p$k"
+        7 => "EXISTS s$k z$k h$k"
+        8 => "ZRANGE z$k 0 -1 WITHSCORES"
+        9 => "RANDOMKEY"
+        10 => "KEYS *"
+        11 => "SCAN 0"
+        12 => "PTTL z$k"
+        13 => "SORT_RO t$k BY h*->f$m GET h*->f1"
+        14 => "TOUCH s$k z$k"
+        15 => "QINFO q$k"
+        16 => "QLIST q$k"
+        17 => "XRANGE x$k - +"
+        18 => "DUMP h$k"
+        19 => "SUNION t0 t1 t2"
+        20 => "TYPE z$k"
+        21 => "HPTTL h$k FIELDS 1 f$m"
+        _ => change(mut r)
+    }
+}
+
+test "a follower ends up with the same data, whatever is read from it meanwhile" (seed: u64) {
+    for round in 0..12 {
+        let r = std.rand.seeded(seed * 100 + round)
+        let p = Pair.new([1u64, 4, 64][r.below(3)])
+        let now = p.a.c.now
+        for step in 0..400 {
+            now += r.below(12).to_i64()
+            // Not every thread has looked at the clock just now.
+            p.a.c.now = now - if r.below(3) == 0 { r.below(30).to_i64() } else { 0 }
+            p.a.c.us = p.a.c.now * 1000
+            if r.below(8) == 0 { let v: Vec<str> = []; for _ in 0..(1 + r.below(5)) { v.push(change(mut r)) }; together(p.a.db, mut p.a.c, v) } else { let _ = p.a.run(change(mut r)) }
+            // The clocks of two machines never agree.
+            p.b.c.now = now + r.below(3000).to_i64() - 300
+            p.b.c.us = p.b.c.now * 1000
+            let line = look(mut r)
+            let got = p.b.run(line)
+            for x in ["INCR", "SET ", "APPEND", "RPUSH", "HSET", "HPEXP", "SADD", "SUNIONS", "ZADD", "PEXP", "XADD", "RENAME", "PFADD", "FLUSH", "QPU", "QPO", "GETDEL", "LMOVE", "HINCR"] {
+                if line.starts_with(x) { assert "$line: $got" == "$line: -$READONLY" }
+            }
+            if r.below(6) == 0 {
+                p.a.c.now = now
+                assert p.pass()
+                assert "$round $step ${p.b.db.digest(now)}" == "$round $step ${p.a.db.digest(now)}"
+            }
+            if r.below(20) == 0 { let _ = p.b.sweep(p.b.c.now) }
+        }
+        p.a.c.now = now
+        p.a.c.us = now * 1000
+        assert p.pass()
+        assert p.b.db.digest(now) == p.a.db.digest(now)
+        // Taking over: from here on the follower stands alone.
+        p.b.db.lead(false, 0)
+        p.b.c.now = p.a.c.now
+        p.b.c.us = p.a.c.us
+        for _ in 0..50 { let x = change(mut r); if !x.starts_with("XADD") { assert "$x ${p.b.run(x)}" == "$x ${p.a.run(x)}" }; p.a.later(3); p.b.later(3) }
+        assert p.b.db.digest(p.a.c.now) == p.a.db.digest(p.a.c.now)
+        p.close()
+    }
+}
+
+test "what is past its time is out of sight on a follower, and still there" {
+    let p = Pair.new(1)
+    let _ = p.a.run("SET k 5 PX 100")
+    let _ = p.a.run("HSET h a 1 b 2")
+    let _ = p.a.run("HPEXPIRE h 100 FIELDS 1 a")
+    let _ = p.a.run("HSET g a 1")
+    let _ = p.a.run("HPEXPIRE g 100 FIELDS 1 a")
+    let _ = p.a.run("HSET o b 7")
+    let _ = p.a.run("SADD t h o")
+    assert p.pass()
+    p.b.is("GET k", "$$1|5")
+    p.b.is("HGETALL h", "*4|$$1|a|$$1|1|$$1|b|$$1|2")
+    p.b.later(200)
+    p.b.is("GET k", "$$-1")
+    p.b.is("EXISTS k", ":0")
+    p.b.is("MGET k k", "*2|$$-1|$$-1")
+    for _ in 0..30 { assert p.b.run("RANDOMKEY") != "$$1|k" }
+    p.b.is("HGETALL h", "*2|$$1|b|$$1|2")
+    p.b.is("HLEN h", ":1")
+    p.b.is("HGET h a", "$$-1")
+    p.b.is("HGETALL g", "*0")
+    p.b.is("SORT_RO t ALPHA GET *->a GET *->b", "*4|$$-1|$$1|2|$$-1|$$1|7")
+    p.b.is("SET k 6", "-$READONLY")
+    // The leader's clock is behind: there both are alive, and change once more.
+    p.a.later(50)
+    p.a.is("INCR k", ":6")
+    p.a.is("HINCRBY h a 1", ":2")
+    p.a.is("PERSIST k", ":1")
+    assert p.pass()
+    p.b.is("GET k", "$$1|6")
+    p.b.is("DBSIZE", ":5")
+    p.a.later(100)
+    assert p.pass()
+    let _ = p.b.sweep(p.b.c.now)
+    p.b.is("DBSIZE", ":4")
+    p.b.is("HGETALL h", "*2|$$1|b|$$1|2")
+    assert p.b.db.digest(p.a.c.now) == p.a.db.digest(p.a.c.now)
+    p.close()
+}
+
+test "a transaction reaches a follower as one, with word for those who wait" {
+    let p = Pair.new(16)
+    let _ = p.b.run("WATCH")
+    p.b.c.client = 7
+    p.b.c.block = false
+    p.b.c.enlist = true
+    let o = Out.new(false)
+    let d = std.bytes.Bytes.new()
+    let v: Vec<Span> = []
+    for x in ["XREAD", "BLOCK", "0", "STREAMS", "x", "$$"] { note_arg(mut d, mut v, x) }
+    p.b.exec(Args { d, v }, mut o)
+    assert p.b.c.block
+    p.b.c.enlist = false
+    p.b.c.block = false
+    p.b.c.track = true
+    p.b.is("GET s", "$$-1")
+    p.b.c.track = false
+    together(p.a.db, mut p.a.c, ["SET s 1", "XADD x * a b", "SELECT 3", "MSET a 1 b 2"])
+    assert p.pass()
+    assert p.b.c.ready.len() == 1
+    assert p.b.c.stale.len() == 1
+    p.b.is("MGET s a b", "*3|$$1|1|$$1|1|$$1|2")
+    p.b.db.on(p.b.db.shard_of(b"x")) { mut s => s.unlist(scoped(0, b"x"), 7) }
+    p.close()
+}

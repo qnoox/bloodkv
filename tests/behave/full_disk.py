@@ -110,6 +110,25 @@ def test_it_does_not_stop_while_something_would_be_lost():
         d.all_there(n)
 
 
+def test_always_holds_for_those_who_waited_too():
+    """Whoever is served while waiting hears of it no sooner than whoever brought it: once it is on the disk."""
+    with Disk("--appendfsync", "always") as d:
+        c, w, x = d.s.client(), d.s.client(), d.s.client()
+        c.call("SET", "k", 1)
+        d.fill()
+        w.send("BLPOP", "l", 0); x.send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
+        until(lambda: b"blocked_clients:2" in c.call("INFO", "clients"))
+        c.send("RPUSH", "l", "a" * 9000); c.send("XADD", "s", "1-1", "f", "b" * 9000)
+        for one in (w, x, c):
+            one.s.settimeout(0.5)
+            try:
+                raise AssertionError("an answer before it is safe: %s" % repr(one.read())[:60])
+            except TimeoutError:
+                one.s.settimeout(30)
+        d.make_room()
+        eq(w.read(), [b"l", b"a" * 9000]); eq(len(x.read()), 1); eq((c.read(), c.read()), (1, b"1-1"))
+
+
 def test_what_always_acknowledges_is_there():
     with Disk("--appendfsync", "always") as d:
         c = d.s.conn(timeout=1)
@@ -212,6 +231,59 @@ def test_shutdown_save_needs_no_save_points():
     eq(s.client().call("mget", "a", "b"), [b"1", b"3"])
     s.stop()
     fails(Server("--appendonly", "no").client().call("shutdown", "save", "nosave"), "ERR syntax error")
+
+
+def test_a_replica_on_a_full_disk():
+    with Server() as a, Disk() as d:
+        x, y = a.client(), d.s.client()
+        x.call("set", "first", 1)
+        eq(y.call("replicaof", "127.0.0.1", a.port), "OK")
+        until(lambda: y.call("get", "first") == b"1")
+        # What does not fit has to wait, and what is there can still be read.
+        d.fill(spare=100_000)
+        for i in range(200):
+            x.call("set", "k%d" % i, str(i) * 1000)
+        until(lambda: "No space left on device" in d.s.output())
+        x.call("set", "last", 1)
+        time.sleep(1.2)
+        eq(y.call("get", "first"), b"1"); eq(y.call("get", "last"), None)
+        assert y.call("role")[4] < x.call("role")[1]
+        d.make_room()
+        until(lambda: y.call("get", "last") == b"1")
+        eq(y.call("dbsize"), x.call("dbsize"))
+        # A takeover does not wait for the disk: what has arrived counts.
+        d.fill(spare=20_000)
+        for i in range(100):
+            x.call("set", "m%d" % i, "x" * 1000)
+        time.sleep(0.5)
+        # Nor does the primary wait for that disk for ever.
+        x.call("config", "set", "shutdown-timeout", 1)
+        a.stop()
+        eq(y.call("replicaof", "no", "one"), "OK")
+        eq([i for i in range(100) if y.call("exists", "m%d" % i) != 1], [])
+        fails(y.call("set", "own", 1), "MISCONF")
+        d.make_room()
+        until(lambda: y.call("set", "own", 1) == "OK")
+        d.s.kill()
+        d.s.start()
+        eq([i for i in range(100) if d.s.client().call("exists", "m%d" % i) != 1], [])
+        a.start()
+
+
+def test_a_copy_that_does_not_fit():
+    with Server() as a, Disk() as d:
+        x, y = a.client(), d.s.client()
+        for i in range(100):
+            x.call("set", "k%d" % i, os.urandom(10_000))
+        x.call("save")
+        y.call("set", "own", 1)
+        d.fill(spare=300_000)
+        eq(y.call("replicaof", "127.0.0.1", a.port), "OK")
+        until(lambda: "cannot write the copy" in d.s.output())
+        eq(y.call("get", "own"), b"1")
+        d.make_room()
+        until(lambda: y.call("dbsize") == 100, 12)
+        eq(y.call("exists", "own"), 0)
 
 
 def test_save_points_set_later_count():

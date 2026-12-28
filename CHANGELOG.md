@@ -2,6 +2,16 @@
 
 ## Next
 
+- **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
+- Stopping a server waits until its replicas have everything, `shutdown-timeout` seconds at most. `SHUTDOWN NOW` does not wait, and `SHUTDOWN ABORT` calls it off.
+- With `appendfsync always`, a client that waits in `BLPOP`, `XREAD BLOCK`, `LOCK ... WAIT` and the like gets its answer once the change is on the disk. Before, it could get it a moment earlier, and a crash in that moment took the change back.
+- `math.random()` in scripts gives different numbers on every thread and after every start. Before, each began with the same ones. **If you make tokens or ids that way, they may have repeated.**
+- `WAITAOF` no longer claims that a change is on the disk while the disk is full or broken.
+- `min-replicas-to-write` was accepted without doing anything. It works now.
+- After a crash and a restart, a power cut within the next moments could leave a gap in the log. The end of the old log is now synced first.
+- `EXISTS`, `TYPE` and others no longer show a hash whose fields have all expired.
+- How often a stream entry was delivered survives a restart exactly.
+- A forged payload for `RESTORE` can no longer bring the server down.
 - `LMOVE`, `RPOPLPUSH` and `SMOVE` no longer bring the server down when the key they move to has just expired.
 - A full disk: the server no longer stops while acknowledged writes are in memory only, and says so. `SHUTDOWN FORCE` and `shutdown-on-sigterm force` stop it anyway, with exit code 1. Once there is room, the log goes on where it stopped; before, that took a whole new snapshot, and every try in vain left an empty file behind.
 - A snapshot that does not fit on the disk no longer stops writes while the log is fine.

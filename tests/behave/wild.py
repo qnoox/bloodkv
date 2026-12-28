@@ -148,6 +148,32 @@ def test_wild_scripts_and_settings():
     assert not stops, "\n" + "\n".join("  %s\n      after %r" % x for x in stops.items())
 
 
+def test_everything_from_within():
+    """In a script or a transaction nothing waits, and nothing reaches for data that is held already."""
+    s, stops = Server("--save", ""), []
+    r = s.conn(timeout=5)
+    leave_out = set("shutdown quit monitor debug subscribe psubscribe ssubscribe unsubscribe punsubscribe sunsubscribe replicaof slaveof follow reset hello auth multi exec discard client config acl".split())
+    table = [(n.decode(), ar, first) for n, ar, _, first, *_ in r.call("COMMAND") if n.decode() not in leave_out]
+    table += [(x, 1, 0) for x in ("info replication", "info everything", "wait 1 0", "waitaof 1 0 0", "waitaof 0 3 0", "blpop none 0", "xread BLOCK 0 STREAMS none $", "lock lock you 100 WAIT 0", "client list", "client info", "config get *", "acl list", "memory stats", "object encoding str", "script load x")]
+    assert len(table) > 280, len(table)
+    r.many(FILL)
+    for name, arity, first in table:
+        words = name.split()
+        for n in ([0] if len(words) > 1 else {max(abs(arity) - 1, 0), abs(arity), abs(arity) + 2}):
+            a = words + [rnd.choice(KEYS) if first and i == first - 1 else arg() for i in range(n)]
+            for way in ([["EVAL", "return redis.pcall(unpack(ARGV))", 0] + a], [["EVAL", "redis.call('SET', KEYS[1], 1) return redis.pcall(unpack(ARGV))", 1, "new"] + a], [["MULTI"], ["SET", "new", 1], a, ["EXEC"]], [["MULTI"], a, ["EXEC"]]):
+                try:
+                    r.many(way)
+                except (ConnectionError, socket.timeout) as e:
+                    stops.append((type(e).__name__, way))
+                    if s.p.poll() is None: s.kill()
+                    s = Server("--save", "")
+                    r = s.conn(timeout=5)
+                    r.many(FILL)
+    assert not stops, "\n" + "\n".join("  %s after %r" % x for x in stops)
+    eq(s.stop(), 0)
+
+
 def blame(batch):
     """Which command it was."""
     s = Server("--save", "")

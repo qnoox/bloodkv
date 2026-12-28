@@ -22,6 +22,8 @@ fn cmd_info(srv: Server, cx: Cx, a: engine.Args, mut w: engine.World, mut o: eng
         head(mut t, "Server")
         t.push_bytes("redis_version:$COMPAT\r\nbloodkv_version:$VERSION\r\nredis_mode:standalone\r\nos:${if std.os.linux() { "Linux" } else { "Darwin" }}\r\narch_bits:64\r\nmultiplexing_api:${if std.sync.Atomic.load(srv.ringed, .Relaxed) != 0 { "io_uring" } else { "poll" }}\r\n")
         t.push_bytes("process_id:${std.sync.Atomic.load(srv.pid, .Relaxed)}\r\nrun_id:${srv.run_id}\r\ntcp_port:${cx.conf.port}\r\nserver_time_usec:${cx.c.us}\r\nuptime_in_seconds:$up\r\nuptime_in_days:${up / 86400}\r\nhz:${cx.conf.hz}\r\nthreads:${srv.boxes.len()}\r\nshards:${srv.db.shards()}\r\n")
+        let until = std.sync.Atomic.load(srv.disk.until, .Relaxed)
+        if until > 0 { t.push_bytes("shutdown_in_milliseconds:${std.num.max(until - cx.c.now, 0)}\r\n") }
     }
     let hits: u64 = 0
     let misses: u64 = 0
@@ -48,14 +50,16 @@ fn cmd_info(srv: Server, cx: Cx, a: engine.Args, mut w: engine.World, mut o: eng
         let subs: u64 = 0
         let watching: u64 = 0
         let list = roll(srv)
+        let copies: u64 = 0
         for x in list {
+            if x.follower { copies += 1 }
             if x.blocked || x.held { blocked += 1 }
             if x.track { tracked += 1 }
             if x.subs + x.psubs + x.ssubs > 0 { subs += 1 }
             if x.watch > 0 { watching += 1 }
         }
         head(mut t, "Clients")
-        t.push_bytes("connected_clients:${list.len()}\r\nmaxclients:${cx.conf.maxclients}\r\nblocked_clients:$blocked\r\ntotal_blocking_keys:$waits\r\ntotal_blocking_keys_on_nokey:$nokey\r\ntotal_watched_keys:$watched\r\ntracking_clients:$tracked\r\npubsub_clients:$subs\r\nwatching_clients:$watching\r\n")
+        t.push_bytes("connected_clients:${list.len() - copies}\r\nmaxclients:${cx.conf.maxclients}\r\nblocked_clients:$blocked\r\ntotal_blocking_keys:$waits\r\ntotal_blocking_keys_on_nokey:$nokey\r\ntotal_watched_keys:$watched\r\ntracking_clients:$tracked\r\npubsub_clients:$subs\r\nwatching_clients:$watching\r\n")
     }
     if base || want.contains("memory") {
         let rss = std.sync.Atomic.load(srv.rss, .Relaxed)
@@ -82,12 +86,13 @@ fn cmd_info(srv: Server, cx: Cx, a: engine.Args, mut w: engine.World, mut o: eng
         std.sync.Mutex.with(srv.hub) { mut h => chans = h.chans.len(); pats = h.pats.len(); shards = h.shards.len() }
         head(mut t, "Stats")
         t.push_bytes("total_connections_received:${meter(srv, M_CONNS)}\r\ntotal_commands_processed:${meter(srv, M_CMDS)}\r\ninstantaneous_ops_per_sec:${std.sync.Atomic.load(srv.ops, .Relaxed)}\r\ntotal_net_input_bytes:${meter(srv, M_IN)}\r\ntotal_net_output_bytes:${meter(srv, M_OUT)}\r\n")
+        t.push_bytes("sync_full:${std.sync.Atomic.load(srv.pair.whole, .Relaxed)}\r\nsync_partial_ok:${std.sync.Atomic.load(srv.pair.rest, .Relaxed)}\r\nsync_partial_err:${std.sync.Atomic.load(srv.pair.parted, .Relaxed)}\r\n")
         t.push_bytes("rejected_connections:${meter(srv, M_REFUSED)}\r\nexpired_keys:$expired\r\nevicted_keys:$evicted\r\nevicted_clients:${meter(srv, M_CROWDED)}\r\nevicted_scripts:${meter(srv, M_SCRIPTS)}\r\ntotal_forks:0\r\nclient_query_buffer_limit_disconnections:${meter(srv, M_QFULL)}\r\nclient_output_buffer_limit_disconnections:${meter(srv, M_OFULL)}\r\nacl_access_denied_auth:${meter(srv, M_DENIED)}\r\nacl_access_denied_cmd:${meter(srv, M_DENIED + 1)}\r\nacl_access_denied_key:${meter(srv, M_DENIED + 2)}\r\nacl_access_denied_channel:${meter(srv, M_DENIED + 3)}\r\nkeyspace_hits:$hits\r\nkeyspace_misses:$misses\r\npubsub_channels:$chans\r\npubsub_patterns:$pats\r\npubsubshard_channels:$shards\r\n")
         t.push_bytes("total_error_replies:${meter(srv, M_ERRORS)}\r\ntracking_total_keys:$tracks\r\ntracking_total_items:$copies\r\ntracking_total_prefixes:${prefixes.len()}\r\nblocking_keys:$waits\r\nwatched_keys:$watched\r\n")
     }
     if base || want.contains("replication") {
         head(mut t, "Replication")
-        t.push_bytes("role:master\r\nconnected_slaves:0\r\nmaster_replid:${srv.run_id}\r\nmaster_repl_offset:0\r\n")
+        show_pair(srv, cx, mut w, mut t)
     }
     if base || want.contains("cpu") {
         head(mut t, "CPU")
@@ -144,8 +149,8 @@ fn persistence(srv: Server, mut t: std.bytes.Bytes) {
     let fine = if std.sync.Atomic.load(srv.disk.broken, .Relaxed) == 0 { "ok" } else { "err" }
     let log = std.sync.Atomic.load(srv.disk.log_bytes, .Relaxed)
     let snap = std.sync.Atomic.load(srv.disk.snap_bytes, .Relaxed)
-    t.push_bytes("loading:0\r\nasync_loading:0\r\nrdb_changes_since_last_save:${meter(srv, M_CHANGES).wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed))}\r\n")
+    t.push_bytes("loading:${if stand(srv) == BUSY { "1" } else { "0" }}\r\nasync_loading:0\r\nrdb_changes_since_last_save:${meter(srv, M_CHANGES).wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed))}\r\n")
     t.push_bytes("rdb_bgsave_in_progress:$busy\r\nrdb_last_save_time:${std.sync.Atomic.load(srv.disk.last_snap, .Relaxed)}\r\nrdb_last_bgsave_status:$good\r\nrdb_saves:${std.sync.Atomic.load(srv.disk.snaps, .Relaxed)}\r\n")
-    t.push_bytes("aof_enabled:$on\r\naof_rewrite_in_progress:${if on != 0 { busy } else { 0 }}\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:$good\r\naof_last_write_status:$fine\r\n")
+    t.push_bytes("aof_enabled:${if setting(srv, "appendonly") == YES { "1" } else { "0" }}\r\naof_rewrite_in_progress:${if on != 0 { busy } else { 0 }}\r\naof_rewrite_scheduled:0\r\naof_last_bgrewrite_status:$good\r\naof_last_write_status:$fine\r\n")
     if on != 0 { t.push_bytes("aof_current_size:${log + snap}\r\naof_base_size:$snap\r\nlog_epoch:${std.sync.Atomic.load(srv.disk.written, .Relaxed)}\r\nlog_synced_epoch:${std.sync.Atomic.load(srv.disk.synced, .Relaxed)}\r\nlog_syncs:${std.sync.Atomic.load(srv.disk.syncs, .Relaxed)}\r\n") }
 }

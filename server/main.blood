@@ -250,6 +250,7 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         busy: std.sync.Atomic.new(0)
         kill: std.sync.Atomic.new(0)
         disk: Disk.new()
+        pair: Pair.new()
         vault: std.sync.Mutex.new(Vec.new_linear())
         boxes: Vec.with_capacity(n)
         rosters: Vec.with_capacity(n)
@@ -285,13 +286,19 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         srv.boxes.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Post { mail: [], asleep: false, bell: Vec.new_linear() })))
         srv.rosters.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new([])))
     }
-    for _ in 0..(n + 4) { // the reactors, the helpers, and one that all may write to
+    for _ in 0..(n + 6) { // the reactors, the helpers, and one that all may write to
         let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_ALL)
         for _ in 0..M_ALL { m.push_linear(std.sync.Atomic.new(0)) }
         srv.meters.push_linear(move m)
     }
     for i in 0..srv.db.shards() { srv.db.on(i) { mut s => s.cfg = conf.engine; s.rehook() } }
     let why = accounts(srv, conf, users)
+    if conf.leader.len() > 0 {
+        std.sync.Mutex.with(srv.pair.goal) { mut g => g.host = conf.leader.clone(); g.port = conf.leader_port }
+        std.sync.Atomic.store(srv.pair.stand, BEHIND, .SeqCst)
+        std.sync.Atomic.store(srv.pair.since, clock.us() / 1000, .Relaxed)
+        srv.db.follow()
+    }
     if why.len() == 0 { why = bring_back(srv, conf) }
     if why.len() > 0 {
         for r in raw { shut_raw(r) }
@@ -314,6 +321,10 @@ fn serve_all(args: Vec<str>) needs { std.sys.Host, std.tasks.Tasks, std.os.Libc,
         jobs.push_linear(move t)
         let w: std.tasks.Task<(), std.tasks.NoError> = fork { scribe(srv, n + 1) }
         let l: std.tasks.Task<(), std.tasks.NoError> = fork { librarian(srv, n + 2) }
+        let h: std.tasks.Task<(), std.tasks.NoError> = fork { herald(srv, n + 3) }
+        jobs.push_linear(move h)
+        let f: std.tasks.Task<(), std.tasks.NoError> = fork { follower(srv, n + 4) }
+        jobs.push_linear(move f)
         how = wait_for_end(srv, move sigs)
         std.sync.Atomic.store(srv.stop, 2, .Release)
         // Let go of the ports now, so that a successor can have them.
@@ -381,6 +392,7 @@ fn bring_back(srv: Server, conf: Conf) -> str needs { std.sys.Fs, std.sys.Clock,
             st.base = true
         }
     }
+    if conf.leader.len() > 0 { st.follow(srv.db, cx.clock.us(), true) }
     if conf.persist {
         let base = st.base
         st.base = false
@@ -388,6 +400,11 @@ fn bring_back(srv: Server, conf: Conf) -> str needs { std.sys.Fs, std.sys.Clock,
         std.sync.Atomic.store(srv.disk.on, 1, .Release)
         if conf.fsync == "always" { std.sync.Atomic.store(srv.durable, st.synced, .Release) }
     }
+    let last = st.last
+    std.sync.Mutex.with(srv.pair.inbox) { mut b => b.mark = last }
+    std.sync.Atomic.store(srv.pair.applied, st.next - 1, .Release)
+    std.sync.Atomic.store(srv.disk.written, st.written, .Release)
+    std.sync.Atomic.store(srv.disk.synced, st.synced, .Release)
     std.sync.Mutex.with(srv.vault) { mut v => v.push_linear(move st) }
     ""
 }
@@ -418,20 +435,59 @@ fn wait_for_end(srv: Server, move watch: Option<std.sys.SignalWatcher>) -> u64 n
     let cx = Cx.new(srv, 0)
     let how: u64 = 0
     loop {
-        how = std.sync.Atomic.swap(srv.quit, 0, .AcqRel)
-        if sigs.len() > 0 {
-            let hit = (try std.sys.Signals.try_recv(sigs.view_linear()[0])).ok()
-            if hit is .Some(x) { if x is .Some(s) { cx.refresh(srv); how = how | if s == .Int { cx.conf.on_int } else { cx.conf.on_term } } }
+        how = asked(srv, mut cx, sigs)
+        if (how & Q_ABORT) != 0 { go_on(srv) } else if how != 0 && rehearse(srv, how) {
+            let more = if (how & (Q_NOW | Q_FORCE)) != 0 { Q_NOW } else { see_off(srv, mut cx, sigs) }
+            if (more & Q_ABORT) == 0 { how = how | more; break }
+            say("not stopping after all")
+            go_on(srv)
         }
-        if how != 0 && rehearse(srv, how) { break }
         std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
     }
     sigs.drain_with { move w => let _ = try std.sys.Signals.close(move w) }
     how
 }
 
+/// Whether somebody wants the server to stop, and how: Q_... or 0.
+fn asked(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals } {
+    let how = std.sync.Atomic.swap(srv.quit, 0, .AcqRel)
+    if sigs.len() > 0 {
+        let hit = (try std.sys.Signals.try_recv(sigs.view_linear()[0])).ok()
+        if hit is .Some(x) { if x is .Some(s) { cx.refresh(srv); how = how | if s == .Int { cx.conf.on_int } else { cx.conf.on_term } } }
+    }
+    how
+}
+
+/// Everything is written down and nothing changes any more. Replicas get a moment to catch up, so that
+/// one of them can take over without anything missing. Says why that ended, if somebody asked.
+fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    cx.refresh(srv)
+    if cx.conf.linger == 0 || stand(srv) != ALONE { return 0 }
+    let last = srv.db.newest()
+    cx.tick()
+    let until = cx.c.now + cx.conf.linger * 1000
+    let from = std.sys.Clock.now() / 1_000_000
+    let told = false
+    let more = asked(srv, mut cx, sigs)
+    loop {
+        let late = laggards(srv, last)
+        if late.len() == 0 && (more & Q_ABORT) == 0 { if told { say("the replicas have everything") }; break }
+        let ms = (std.sys.Clock.now() / 1_000_000 - from).to_i64()
+        if ms >= cx.conf.linger * 1000 || (more & (Q_NOW | Q_FORCE | Q_ABORT)) != 0 {
+            if (more & Q_ABORT) == 0 { complain("stopping, although not every replica has the last changes: ${std.text.join(late, ", ")}") }
+            break
+        }
+        std.sync.Atomic.store(srv.disk.until, until, .Release)
+        if !told && ms > 50 { say("waiting for replicas before stopping: ${std.text.join(late, ", ")}"); told = true }
+        std.sys.Clock.sleep(std.time.Duration { ns: if ms < 20 { 200_000 } else { 5_000_000 } })
+        more = asked(srv, mut cx, sigs)
+    }
+    std.sync.Atomic.store(srv.disk.until, 0, .Release)
+    more
+}
+
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, .. } = move srv
     db.close()
     let _ = std.sync.Mutex.into_inner(move params)
     let _ = std.sync.Mutex.into_inner(move users)
@@ -447,6 +503,7 @@ fn Server.close(move srv: Server) needs { std.sys.Fs } {
     let _ = std.sync.Atomic.into_inner(move busy)
     let _ = std.sync.Atomic.into_inner(move kill)
     disk.close()
+    pair.close()
     { let v = std.sync.Mutex.into_inner(move vault); v.drain_with { move x => x.close() } }
     let _ = std.sync.Mutex.into_inner(move slow)
     let _ = std.sync.Mutex.into_inner(move tally)

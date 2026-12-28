@@ -44,6 +44,8 @@ The log holds commands together with the time they ran at. Nothing in the engine
 
 **Snapshots** need no `fork` and no spare memory for one. One begins at a frame boundary and walks through the keys in small steps. A write to a key that has not been visited yet puts the old value aside first. What comes out is exactly the state at the boundary.
 
+**Replicas** are fed from these files, by one thread for all of them. A replica says which frame it had last, the frame's time and its checksum. If the log here has the same one, it is sent what follows. Otherwise it gets the newest snapshot first. It writes the frames to a log of its own and replays them. A transaction is one entry there, and takes effect while all the shards it touches are locked, so nobody sees half of one. Frames keep their numbers on every server, which makes it easy to say who has got further. A replica reports what it has applied and what it has synced, and that is what `WAIT` and `WAITAOF` look at. Random picks and evictions are in the log as what became of them, and time on a replica is the time in the log, so nothing depends on two clocks agreeing.
+
 After a crash, an incomplete frame at the end of the log is cut off. Damage anywhere else, which a crash cannot cause but a bad disk can, stops the server from starting: it says which file and where, rather than going on without what follows. `bloodkv check` reads all files and verifies every checksum.
 
 ## Memory
@@ -65,7 +67,7 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 | `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write |
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
-| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there |
-| `fuzz` | Random commands to BloodKV and Valkey, every reply compared |
+| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end |
 | `valkey` | The test suite of Valkey 8.0.6 |
 | `clients` | Client libraries in eight languages, and a shell |
