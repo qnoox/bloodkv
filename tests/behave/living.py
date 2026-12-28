@@ -371,6 +371,38 @@ def test_whether_a_snapshot_is_being_made_is_told_right():
             eq((c.call("save"), c.call("save")), ("OK", "OK"))
 
 
+def test_the_log_is_switched_on_later():
+    """What was there before is in no log. It counts as safe once a snapshot of it is done, and until then the files from before do."""
+    def fill(c, n):
+        for i in range(n): c.call("MSET", *sum(([f"{i}:{j}", "x" * 100] for j in range(100)), []))
+    snaps = lambda s: [f for f in os.listdir(s.dir) if f.startswith("snap-") and not f.endswith(".tmp")]
+    with Server("--appendonly", "no", "--save", "3600 100000000") as s:
+        c = s.conn()
+        c.call("SET", "k", "old"); eq(c.call("SAVE"), "OK"); c.call("SET", "k", "new"); fill(c, 50)
+        n = len(snaps(s))
+        eq(c.call("CONFIG", "SET", "appendonly", "yes"), "OK"); c.call("SET", "last", 1)
+        until(lambda: len(snaps(s)) > n)
+        s.kill(); s.start(); c = s.conn()
+        eq(c.call("DBSIZE"), 5002); eq(c.call("GET", "k"), b"new"); eq(c.call("GET", "last"), b"1")
+    # Killed in the middle, off and on again while a snapshot is being made: it always starts, and with something that once was.
+    for wait in (0, 0.005, 0.02, 0.05):
+        for saved in (False, True):
+            s = Server("--appendonly", "no", "--save", ""); c = s.conn()
+            if saved: c.call("SET", "k", "old"); eq(c.call("SAVE"), "OK")
+            c.call("SET", "k", "new"); fill(c, 1000)
+            for x in ("yes", "no", "yes"): eq(c.call("CONFIG", "SET", "appendonly", x), "OK"); time.sleep(0.01)
+            c.call("SET", "last", 1); time.sleep(wait)
+            s.kill()
+            s.args = ["--appendonly", "yes"]
+            s.start(); c = s.conn()
+            n = c.call("DBSIZE")
+            if n > 1: assert n in (100_001, 100_002) and c.call("GET", "k") == b"new", n
+            else: eq(c.call("GET", "k"), b"old" if saved else None); eq(n, int(saved))
+            c.call("SET", "again", 1); time.sleep(0.05); s.kill(); s.start(); c = s.conn()
+            eq(c.call("GET", "again"), b"1"); eq(c.call("DBSIZE"), n + 1)
+            s.stop()
+
+
 def test_save_covers_everything_before_it():
     """Also when another snapshot has just begun: that one does not have what was written last."""
     s = Server("--appendonly", "no", "--save", "")

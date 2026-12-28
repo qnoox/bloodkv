@@ -181,6 +181,37 @@ def test_after_a_break_only_the_rest_is_sent():
         eq(info(cx, "connected_slaves"), "1")
 
 
+def test_a_link_that_is_up_has_everything_from_before():
+    """`master_link_status:up` right after a break: what was changed in the meantime is there."""
+    a, b = Server(*DEBUG), Server(*DEBUG)
+    d = Server(*DEBUG)
+    with a, b, d:
+        x, y, z = a.conn(), b.conn(), d.conn()
+        fill(x, 50)
+        y.call("REPLICAOF", "127.0.0.1", a.port); z.call("REPLICAOF", "127.0.0.1", b.port)
+        same(x, y, z)
+        for i in range(25):
+            for who, port in (y, a.port), (z, b.port):
+                who.call("REPLICAOF", "NO", "ONE")
+                if who is z:
+                    until(lambda: up(y))
+                x.call("SET", "n", i)
+                if who is z:
+                    until(lambda: y.call("GET", "n") == b"%d" % i)
+                who.call("REPLICAOF", "127.0.0.1", port)
+                end = time.time() + 10
+                while not up(who):
+                    assert time.time() < end
+                eq(who.call("GET", "n"), b"%d" % i)
+        # Also when the one in between has nobody to follow any more.
+        a.stop()
+        until(lambda: not up(y))
+        z.call("REPLICAOF", "NO", "ONE"); z.call("REPLICAOF", "127.0.0.1", b.port)
+        until(lambda: up(z))
+        eq(z.call("GET", "n"), b"24")
+        a.start()
+
+
 def test_takeover_and_back():
     x, y, cx, cy = pair()
     with x, y:
@@ -285,7 +316,7 @@ def test_what_goes_wrong_is_said():
         for bad in [("localhost", "x"), ("localhost", 70000), ("", 5), ("a b", 5)]:
             fails(y.call("REPLICAOF", *bad), "ERR Invalid master")
         fails(y.call("REPLICAOF", "x"), "ERR wrong number")
-        y.call("MULTI"); fails(y.call("REPLICAOF", "NO", "ONE"), "ERR"); y.call("DISCARD")
+        fails(y.call("FOLLOW", "NOW"), "ERR nobody asked")
         eq(y.call("REPLICAOF", "NO", "ONE"), "OK")
         eq(y.call("SET", "k", 3), "OK")
 
@@ -401,6 +432,19 @@ def test_wait_does_not_count_old_data():
             eq((cz.call("GET", "k"), cz.call("EXISTS", "z1")), (str(i).encode(), 0))
             cz.call("REPLICAOF", "NO", "ONE")
             for j in range(30): cz.call("INCR", "n"); time.sleep(0.0005)
+
+
+def test_wait_does_not_count_a_replica_that_has_nothing_yet():
+    """Changes from before there was a log have no number. A replica that is still getting its copy does not have them."""
+    for _ in range(12):
+        a, b = Server("--appendonly", "no", "--save", ""), Server("--appendonly", "no", "--save", "")
+        with a, b:
+            x, y = a.conn(), b.conn()
+            y.call("REPLICAOF", "127.0.0.1", a.port)
+            for k in range(20):
+                x.call("SET", "k%d" % k, "v")
+            eq(x.call("WAIT", 1, 0), 1)
+            eq(y.call("MGET", *["k%d" % k for k in range(20)]), [b"v"] * 20)
 
 
 def test_who_counts_as_a_replica():
@@ -749,6 +793,38 @@ def test_a_primary_without_a_log():
         same(cx, cy, cz)
 
 
+def test_a_primary_that_only_makes_snapshots():
+    """What was changed before the first replica came is in no log, and in the snapshot only if there was a new one."""
+    for saved in (False, True):
+        with Server(*DEBUG, "--appendonly", "no", "--save", "3600 1000000") as x, Server(*DEBUG) as y:
+            cx, cy, other = x.conn(), y.conn(), y.conn()
+            if saved:
+                cx.call("SET", "k", "old"); eq(cx.call("SAVE"), "OK")
+            cx.call("SET", "k", "new")
+            for i in range(300): cx.call("MSET", *sum(([f"{i}:{j}", "x" * 100] for j in range(100)), []))
+            seen = set()
+            cy.call("REPLICAOF", "127.0.0.1", x.port)
+            until(lambda: seen.add(str(other.call("GET", "k"))) or up(cy))
+            same(cx, cy)
+            eq(cy.call("DBSIZE"), cx.call("DBSIZE"))
+            assert str(b"old") not in seen, seen
+            eq(y.output().count("getting a copy"), 1)
+
+
+def test_what_ran_without_a_log_leaves_nothing_behind():
+    """Commands that are logged as something else: what they came to while there was no log must not turn up in it later."""
+    with Server(*DEBUG, "--appendonly", "no", "--save", "", "--threads", "1") as x, Server(*DEBUG) as y:
+        cx, cy = x.conn(), y.conn()
+        for k in "abc": cx.call("SADD", k, *range(100))
+        for _ in range(5): cx.call("SPOP", "a")
+        cx.call("LOCK", "lock", "me", 60000); cx.call("XADD", "s", "MAXLEN", "~", 5, "*", "f", 1)
+        cy.call("REPLICAOF", "127.0.0.1", x.port)
+        same(cx, cy)
+        cx.call("SPOP", "b"); cx.call("SPOP", "a", 3)
+        same(cx, cy)
+        eq([cy.call("SCARD", k) for k in "abc"], [92, 99, 100])
+
+
 def test_a_primary_with_a_limit():
     x, y, cx, cy = pair(a=("--maxmemory", "6mb", "--maxmemory-policy", "allkeys-lru"), b=("--maxmemory", "1mb", "--maxmemory-policy", "allkeys-lru"))
     with x, y:
@@ -823,4 +899,5 @@ def test_time_travel_on_a_replica():
         eq(cy.call("HISTORY", "k"), cx.call("HISTORY", "k"))
 
 
-main(globals())
+if __name__ == "__main__":
+    main(globals())

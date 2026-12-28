@@ -11,7 +11,7 @@ fn Node.open(dir: str, leads: bool, us: i64, mut why: str) -> Node needs { std.s
     let st = Store.new(dir, move lock, f)
     st.base = f.base
     if !leads { st.follow(db, us, true) }
-    st.start(db, us, f.base)
+    st.start(db, us, f.base, true)
     st.base = false
     Node { dir: dir.clone(), st: move st, db: move db }
 }
@@ -24,6 +24,9 @@ fn Node.close(move n: Node) needs { std.sys.Fs } {
 
 fn Node.turn(mut n: Node, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } { n.st.turn(n.db, us, sync, snap) }
 fn Node.snap_step(mut n: Node, us: i64) -> bool needs { std.sys.Fs } { n.st.snap_step(n.db, us, b"note") }
+/// Some keep a log only for others, and not all the time.
+fn Node.log_on(mut n: Node, us: i64, must: bool) needs { std.sys.Fs } { let base = n.st.base; n.st.base = false; n.st.start(n.db, us, base, must) }
+fn Node.toggle(mut n: Node, us: i64, must: bool) needs { std.sys.Fs } { if n.st.logging { n.st.stop(n.db, us) } else { n.log_on(us, must) } }
 fn Node.lead(mut n: Node, us: i64) needs { std.sys.Fs } { n.st.lead(n.db, us) }
 fn Node.follow(mut n: Node, us: i64) needs { std.sys.Fs } { n.st.follow(n.db, us, false) }
 fn Node.adopt(mut n: Node, epoch: u64, keep: bool) needs { std.sys.Fs } fails { std.sys.IoError, Damaged } { let notes: Vec<Vec<u8>> = []; n.st.adopt(n.db, epoch, keep, mut notes)? }
@@ -52,7 +55,7 @@ fn Node.take_in(mut n: Node, d: [u8]) -> str needs { std.sys.Fs } {
 
 /// Fetches a copy for the follower. False when there is none to be had now.
 fn copy_over(mut a: Node, mut b: Node, mut f: Feed, from: u64, keep: bool, mut why: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(epoch) = f.start_copy(from)? else { return false }
+    let .Some(epoch) = f.start_copy(std.num.max(from, a.st.root.since))? else { return false }
     let fd = std.sys.Fs.open(copy_name(b.dir), .Truncate)?
     let bad: Option<std.sys.IoError> = .None
     try {
@@ -72,11 +75,12 @@ fn copy_over(mut a: Node, mut b: Node, mut f: Feed, from: u64, keep: bool, mut w
 
 /// Connects a follower that is not, and hands it what there is. Answers whether it now has everything.
 fn pass_on(mut a: Node, mut b: Node, mut f: Feed, mut on: bool, mut copies: u64, max: u64, mut why: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !a.st.logging { return false }
     let gap: u64 = 0
     let keep = false
     let whole = true
     if !on {
-        let p = f.find(b.st.last, a.st.written)?
+        let p = f.find(b.st.last, a.st.written, a.st.root)?
         whole = p != .Here
         keep = p == .Parted
         if p == .Here && f.next != b.st.next { why = "place ${f.next}, but it has all before ${b.st.next}"; return false }
@@ -160,10 +164,17 @@ fn chase(seed: u64, bad: Bad, mut tally: [u64]) -> str needs { std.sys.Fs, std.s
         }
         let event = r.below(40)
         if event == 0 { on = false }
+        else if event == 5 || event == 6 {
+            let must = r.below(2) == 0
+            tally[4] += 1
+            if event == 5 { a[0].toggle(us, must) } else { b[0].toggle(us, must) }
+            if event == 5 { on = false }
+        }
         else if event == 1 && !faulty {
             // The follower takes over, whatever it has; the other one comes back as its follower.
             tally[1] += 1
             std.mem.swap(mut a, mut b)
+            if !a[0].st.logging && r.below(4) > 0 { a[0].log_on(us, r.below(2) == 0) }
             a[0].lead(us)
             b[0].follow(us)
             f.close()
@@ -189,10 +200,12 @@ fn chase(seed: u64, bad: Bad, mut tally: [u64]) -> str needs { std.sys.Fs, std.s
     // In the end all is well, and the follower's files hold as much as those of the other one.
     if why == "" {
         let level = false
+        if !a[0].st.logging { a[0].log_on(us, false); on = false }
+        if !b[0].st.logging { b[0].log_on(us, false) }
         for _ in 0..400 {
             a[0].turn(us, true, a[0].st.broken.len() > 0 || (!on && !a[0].st.snapping()))
             while a[0].snap_step(us) || a[0].st.snapping() {}
-            b[0].turn(us, true, b[0].st.broken.len() > 0)
+            b[0].turn(us, true, b[0].st.broken.len() > 0 || b[0].st.loose)
             while b[0].snap_step(us) || b[0].st.snapping() {}
             try { level = pass_on(mut a[0], mut b[0], mut f, mut on, mut copies, 100_000, mut why)? } catch { std.sys.IoError { kind, path } => why = "io: $path $kind" }
             if why != "" || (level && a[0].st.broken.len() + b[0].st.broken.len() == 0 && a[0].st.written + 1 == a[0].st.next) { break }
@@ -221,16 +234,16 @@ fn chase(seed: u64, bad: Bad, mut tally: [u64]) -> str needs { std.sys.Fs, std.s
 }
 
 test "a follower's files and data keep up with the other server, whatever happens to either" (seed: u64) {
-    let tally: [u64; 4] = [0; 4]
+    let tally: [u64; 5] = [0; 5]
     for i in 0..25 {
         let s = seed * 1000 + i
         assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${chase(s, Bad { eio: 0, space: 0, short: 0 }, mut tally)}" } }
     }
-    for i in 0..4 { assert tally[i] > 0 }
+    for i in 0..5 { assert tally[i] > 0 }
 }
 
 test "a disk that fails or is full does not break the bond" (seed: u64) {
-    let tally: [u64; 4] = [0; 4]
+    let tally: [u64; 5] = [0; 5]
     for i in 0..25 {
         let s = seed * 1000 + i
         assert "$s: " == provide { std.sim.SimDisk } { provide { std.sys.SimFs } { "$s: ${chase(s, Bad { eio: 20 + i * 9, space: 0, short: if i % 3 == 0 { 1 + i } else { 0 } }, mut tally)}" } }

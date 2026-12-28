@@ -118,7 +118,8 @@ def test_always_holds_for_those_who_waited_too():
         d.fill()
         w.send("BLPOP", "l", 0); x.send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
         until(lambda: b"blocked_clients:2" in c.call("INFO", "clients"))
-        c.send("RPUSH", "l", "a" * 9000); c.send("XADD", "s", "1-1", "f", "b" * 9000)
+        # In one go: once it is known that the disk is full, nothing more is accepted.
+        c.s.sendall(c.pack(["RPUSH", "l", "a" * 9000]) + c.pack(["XADD", "s", "1-1", "f", "b" * 9000]))
         for one in (w, x, c):
             one.s.settimeout(0.5)
             try:

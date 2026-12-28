@@ -1,0 +1,242 @@
+/// Two servers swap their roles on purpose: `FAILOVER`.
+///
+/// 1. Clients that want to change something have to wait from now on. What is under way comes to its end.
+/// 2. Once a replica has everything, this server follows it, and asks it with `FOLLOW OVER` whether it
+///    can take over.
+/// 3. The replica says `READY`, and with `FOLLOW NOW` it takes over and says `OK`. The clients that
+///    waited hear where to go.
+///
+/// The thread that writes does the first two, as it is the only one that knows when nothing is left to
+/// be written; the thread that talks to the other server does the third. There is never a moment with
+/// two servers that take changes, only one with none.
+///
+/// Why it is asked first: a replica that hangs reads what it was sent only when it wakes up. By then
+/// this server may have given up on it. So nothing it finds then may make it take over by itself.
+namespace server
+
+pub const WAITS: u64 = 1   // until a replica has everything
+pub const HANDS: u64 = 2   // this server follows it already, which may not have heard yet
+
+/// Whom to hand over to, anyone when `host` is empty, and until when to wait (ms, 0 for ever).
+pub struct Swap {
+    no: u64        // counts them
+    host: str
+    port: u64
+    force: bool
+    until: i64
+    ver: u64       // the goal that belongs to it
+    late: i64      // since when it answers that it does not have everything yet, ms
+    told: bool     // to take over; whether it has is known once it answers
+}
+
+/// Whether changes have to wait because this server is about to hand over.
+@inline
+pub fn swapping(srv: Server) -> u64 { std.sync.Atomic.load(srv.pair.swapping, .SeqCst) }
+
+pub fn swap_state(srv: Server) -> str { match swapping(srv) { 0 => "no-failover", 1 => "waiting-for-sync", _ => "failover-in-progress" } }
+
+fn swap_ends(srv: Server) { std.sync.Atomic.store(srv.pair.swapping, 0, .SeqCst); nudge_all(srv) }
+
+/// Threads that serve clients do not write to the log on the screen. This leaves it to the one that does.
+fn let_know(srv: Server, what: str) { std.sync.Mutex.with(srv.pair.news) { mut v => v.push(what.clone()) } }
+
+fn whom(x: Swap) -> str { if x.host.len() > 0 { "${x.host}:${x.port}" } else { "any replica" } }
+
+/// `FAILOVER [TO host port [FORCE]] [TIMEOUT ms]` and `FAILOVER ABORT`.
+pub fn cmd_failover(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.n() == 2 && a.is(1, b"abort") {
+        let ver: u64 = 0
+        let was: u64 = 0
+        let told = false
+        std.sync.Mutex.with(srv.pair.swap) { mut x =>
+            was = swapping(srv)
+            if was == WAITS { swap_ends(srv) }
+            if was != 0 { let_know(srv, "FAILOVER to ${whom(x)} aborted: Failover manually aborted"); ver = x.ver; told = x.told }
+        }
+        if was == 0 { fail engine.Bad { msg: "ERR No failover in progress." } }
+        if was == HANDS && told { let_know(srv, "the other server was told to take over just now, and has not answered. If it did, have one of the two follow the other") }
+        // It follows the other one already: the answer comes when that is undone.
+        if was == HANDS && stand_alone(srv, ver, cn.to) { cn.blocked = true } else { o.ok() }
+        return
+    }
+    let x = Swap { no: 0, host: "", port: 0, force: false, until: 0, ver: 0, late: 0, told: false }
+    let i: u64 = 1
+    while i < a.n() {
+        if a.is(i, b"timeout") && i + 1 < a.n() && x.until == 0 {
+            let ms = a.int(i + 1)?
+            if ms <= 0 { fail engine.Bad { msg: "ERR FAILOVER timeout must be greater than 0" } }
+            x.until = if ms > std.i64.MAX - cx.c.now { std.i64.MAX } else { cx.c.now + ms }
+            i += 2
+        } else if a.is(i, b"to") && i + 2 < a.n() && x.host.len() == 0 {
+            let n = a.int(i + 2)?
+            x.host = std.text.from_utf8_lossy(a.get(i + 1))
+            x.port = if n < 0 || n > 65_535 { 0 } else { n.to_u64() }
+            i += 3
+        } else if a.is(i, b"force") && !x.force { x.force = true; i += 1 }
+        else { fail engine.Bad { msg: engine.SYNTAX } }
+    }
+    let there = false
+    let ready = false
+    std.sync.Mutex.with(srv.pair.flock) { mut f => for s in f { if s.addr == x.host && s.port == x.port { there = true; if s.keeps_up() { ready = true } } } }
+    let why = ""
+    std.sync.Mutex.with(srv.pair.swap) { mut now =>
+        why = if swapping(srv) != 0 { "ERR FAILOVER already in progress." }
+            else if std.sync.Atomic.load(srv.pair.ver, .Acquire) != std.sync.Atomic.load(srv.pair.done, .Acquire) || stand(srv) != ALONE { "ERR FAILOVER is not valid when server is a replica." }
+            else if std.sync.Atomic.load(srv.pair.count, .Acquire) == 0 { "ERR FAILOVER requires connected replicas." }
+            else if x.force && (x.until == 0 || x.host.len() == 0) { "ERR FAILOVER with force option requires both a timeout and target HOST and IP." }
+            else if x.host.len() > 0 && !there { "ERR FAILOVER target HOST and PORT is not a replica." }
+            else if x.host.len() > 0 && !ready { "ERR FAILOVER target replica is not online." }
+            else { "" }
+        if why.len() == 0 {
+            x.no = now.no + 1
+            let_know(srv, "FAILOVER requested to ${whom(x)}")
+            now = move x
+            std.sync.Atomic.store(srv.pair.swapping, WAITS, .SeqCst)
+        }
+    }
+    if why.len() > 0 { fail engine.Bad { msg: why } }
+    ring(srv)
+    o.ok()
+}
+
+/// What the thread that writes remembers of the threads that touch the data: which of them have been
+/// seen at rest since everything has to wait. Whatever they do later, they know of it.
+pub struct Calm { no: u64, seen: Vec<bool> }
+
+pub fn Calm.new() -> Calm { Calm { no: 0, seen: [] } }
+
+fn Calm.settled(mut k: Calm, srv: Server, me: u64) -> bool needs { std.sys.Clock } {
+    let ms = srv.meters.view_linear()
+    if k.seen.len() != ms.len() { k.seen = []; for i in 0..ms.len() { k.seen.push(i == me) } }
+    // On a busy server a thread is hardly ever at rest just when somebody looks.
+    for _ in 0..40 {
+        let left = false
+        for i in 0..ms.len() {
+            if k.seen[i] { continue }
+            let v = ms[i].view_linear()
+            if std.sync.Atomic.load(v[M_AMID], .SeqCst) == 0 && std.sync.Atomic.load(srv.running, .SeqCst) == 0 { k.seen[i] = true } else { left = true }
+        }
+        if !left { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000 })
+    }
+    false
+}
+
+/// Goes on with a change of roles, if there is one. For the thread that writes.
+pub fn tend_swap(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, mut k: Calm) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let news: Vec<str> = []
+    std.sync.Mutex.with(srv.pair.news) { mut v => if v.len() > 0 { std.mem.swap(mut v, mut news) } }
+    for x in news { say(x) }
+    match swapping(srv) {
+        0 => return
+        // Whoever hands over follows somebody. Not any more: then it has been undone.
+        2 => { if stand(srv) == ALONE { swap_ends(srv) }; return }
+        _ => {}
+    }
+    if std.sync.Atomic.load(srv.closing, .SeqCst) != 0 { return }
+    if stand(srv) != ALONE { say("FAILOVER aborted: this server follows another one now"); swap_ends(srv); return }
+    let x = Swap { no: 0, host: "", port: 0, force: false, until: 0, ver: 0, late: 0, told: false }
+    std.sync.Mutex.with(srv.pair.swap) { mut now => x = now.clone() }
+    if k.no != x.no { k.no = x.no; k.seen = [] }
+    let go = false
+    if x.until != 0 && cx.c.now >= x.until {
+        if x.force { say("FAILOVER to ${whom(x)} time out exceeded, failing over."); go = true } else {
+            std.sync.Mutex.with(srv.pair.swap) { mut now => if swapping(srv) == WAITS && now.no == x.no { say("FAILOVER to ${whom(x)} aborted: Replica never caught up before timeout"); swap_ends(srv) } }
+            return
+        }
+    } else if k.settled(srv, cx.id) {
+        s.turn(srv.db, cx.c.us, false, false)
+        std.sync.Atomic.store(srv.disk.written, s.written, .Release)
+        let last = s.next - 1
+        if s.broken.len() == 0 && s.written >= last && srv.db.newest() <= last {
+            std.sync.Mutex.with(srv.pair.flock) { mut f =>
+                for y in f { if !go && y.keeps_up() && y.applied >= last && (x.host.len() == 0 || (y.addr == x.host && y.port == x.port)) { go = true; x.host = y.addr.clone(); x.port = y.port } }
+            }
+            if go { say("Failover target ${whom(x)} is synced, failing over.") } else { ring_herald(srv) }
+        }
+    }
+    if !go { return }
+    std.sync.Mutex.with(srv.pair.swap) { mut now =>
+        go = swapping(srv) == WAITS && now.no == x.no
+        if go {
+            now.host = x.host.clone()
+            now.port = x.port
+            now.ver = aim(srv, x.host, x.port, .None)
+            std.sync.Atomic.store(srv.pair.swapping, HANDS, .SeqCst)
+        }
+    }
+    if go { change_role(srv, mut cx, mut s, mut r) }
+}
+
+/// Undoes it, if goal `ver` still is what this server is after: it takes changes again itself. `asker`
+/// gets the answer once that is so. False when something else has happened meanwhile.
+fn stand_alone(srv: Server, ver: u64, asker: u64) -> bool {
+    let did = false
+    std.sync.Mutex.with(srv.pair.swap) { mut now =>
+        did = swapping(srv) == HANDS && now.ver == ver && std.sync.Atomic.load(srv.pair.ver, .Acquire) == ver
+        if did { let _ = aim(srv, "", 0, if asker != 0 { .Some(Asker { to: asker, ver: 0, told: false }) } else { .None }) }
+    }
+    if did { ring(srv) }
+    did
+}
+
+/// Whether the stay for goal `ver` has to begin with handing over, and if so, whether the other server
+/// must take over even though something is missing there: that is after a second in which it had the
+/// chance to get it.
+pub fn hands_over(srv: Server, ver: u64, now: i64, mut force: bool) -> bool {
+    let so = false
+    std.sync.Mutex.with(srv.pair.swap) { mut x => so = swapping(srv) == HANDS && x.ver == ver; force = so && x.late != 0 && now - x.late >= 1000 }
+    so
+}
+
+/// What comes next, going by what the other server says to `FOLLOW OVER` and `FOLLOW NOW`. When it
+/// refuses, this one takes changes again itself.
+@derive(Copy, Eq) pub enum Turn { Now, Follow, Later, Undone }
+
+pub fn heard_over(srv: Server, ver: u64, line: str, now: i64) -> Turn needs { std.sys.Stdio } {
+    let name = ""
+    let t = Turn.Undone
+    std.sync.Mutex.with(srv.pair.swap) { mut x =>
+        name = whom(x)
+        if swapping(srv) != HANDS || x.ver != ver { t = .Later }
+        else if line.starts_with("+READY") { x.told = true; t = .Now }
+        else if line.starts_with("+") { swap_ends(srv); t = .Follow }
+        else if line.starts_with("-BEHIND") { if x.late == 0 { x.late = now }; t = .Later }
+    }
+    if t == .Follow { say("handed over to $name") }
+    if t == .Undone {
+        complain("FAILOVER to $name aborted: Failover target rejected the request: ${if line.len() > 1 { line[1..line.len()].clone() } else { "no reason given" }}. Taking changes here again")
+        let _ = stand_alone(srv, ver, 0)
+    }
+    t
+}
+
+/// `FOLLOW OVER origin epoch force`: the server this one follows asks whether it can take over, now that
+/// it has everything up to that frame. `FOLLOW NOW` after that: it does, and answers when that is done.
+pub fn cmd_take_over(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"now") {
+        let from = std.mem.take(mut cn.heir)
+        if a.n() != 2 || from.len() == 0 || stand(srv) != BEHIND || origin(srv) != from { fail engine.Bad { msg: "ERR nobody asked this server to be ready" } }
+        let_know(srv, "the primary hands over to this server")
+        let _ = aim(srv, "", 0, .Some(Asker { to: cn.to, ver: 0, told: false }))
+        cn.blocked = true
+        ring(srv)
+        return
+    }
+    if a.n() != 5 { fail engine.Bad { msg: engine.SYNTAX } }
+    let from = std.text.from_utf8_lossy(a.get(2))
+    let .Some(last) = engine.parse_uint(a.get(3)) else { fail engine.Bad { msg: engine.NOT_INT } }
+    let at = stand(srv)
+    if at == ALONE {
+        // It asks again when it did not get the answer.
+        let did = false
+        std.sync.Mutex.with(srv.pair.former) { mut x => did = x == from }
+        if did { o.ok(); return }
+        fail engine.Bad { msg: "ERR this server is no replica" }
+    }
+    if swapping(srv) != 0 { fail engine.Bad { msg: "ERR this server is handing over itself" } }
+    if origin(srv) != from { fail engine.Bad { msg: "ERR this server has its data from somewhere else" } }
+    if at == BUSY || (!a.is(4, b"1") && std.sync.Atomic.load(srv.pair.applied, .Acquire) < last) { fail engine.Bad { msg: "BEHIND something is still missing here" } }
+    cn.heir = move from
+    o.simple("READY")
+}

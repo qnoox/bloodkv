@@ -24,6 +24,16 @@ pub linear struct Store {
     vital: bool            // the running snapshot holds what no log does
     logging: bool
     base: bool             // the files do not hold everything yet: begin with a snapshot
+    blind: bool            // and that is so even if nothing has changed since there was a log last
+    loose: bool            // the log leads up to now, but begins in the middle: there is no snapshot for it yet
+    redo: bool             // a snapshot somebody waits for was given up, and has to begin anew
+    skipped: bool          // such a log was found at the start, and left out
+    root: Root
+    // What came last from another server, for want of a log. See `start`.
+    tail: std.bytes.Bytes
+    tail_at: u64           // begins here
+    tail_mark: Mark        // the frame before that
+    tail_max: u64
     parts: Vec<std.bytes.Bytes>
     frame: std.bytes.Bytes
     // the snapshot under way
@@ -55,6 +65,38 @@ pub fn claim(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError
     fd
 }
 
+/// Where the log begins that leads up to now, and the frame before that, if anything can be told of it.
+/// Older files, if there are any, are from before a gap. Epoch 0: there is none.
+@derive(Copy, Eq) pub struct Root { since: u64, mark: Mark }
+
+/// A file that names the first log file after a gap, for as long as no snapshot bridges it.
+const LOOSE: str = "loose-from"
+
+/// From which epoch on the log is of no use without a snapshot that is not there.
+fn loose_from(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    let d: Option<Vec<u8>> = try std.sys.Fs.read(path_of(dir, LOOSE))
+    // One that is not whole was never followed by a log.
+    let f = read_name(std.text.from_utf8_lossy(d ?? return .None)) ?? return .None
+    .Some(f.epoch)
+}
+
+/// If there is a gap already, that one counts.
+fn mark_loose(dir: str, epoch: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if loose_from(dir).is_some() { return }
+    let name: [u8] = File { epoch, snap: false, len: 0 }.name()
+    let fd = std.sys.Fs.open(path_of(dir, LOOSE), .Truncate)?
+    let done = try { std.sys.Fs.write_all(fd, name)?; std.sys.Fs.sync(fd, .Stable)? }
+    keep_or_close(move fd)
+    done?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
+fn unmark_loose(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path_of(dir, LOOSE))? { return }
+    std.sys.Fs.remove(path_of(dir, LOOSE))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}
+
 /// Whether nobody else is at work in `dir`, and we could be.
 pub fn vacant(dir: str) -> bool needs { std.sys.Fs } {
     let got: Option<std.os.Fd> = try claim(dir)
@@ -64,7 +106,8 @@ pub fn vacant(dir: str) -> bool needs { std.sys.Fs } {
 pub fn Store.new(dir: str, move lock: std.os.Fd, f: Found) -> Store {
     Store {
         dir: dir.clone(), lock: move lock, lost: f.lost, hole: f.hole, seg: Vec.new_linear(), seg_len: 0, seg_epoch: 0, next: f.next, written: f.next - 1, synced: f.next - 1, last: f.last, follows: false, last_sync: 0,
-        log_bytes: f.log_bytes, snap_bytes: f.snap_bytes, total: 0, broken: "", owes: false, fresh: false, vital: false, logging: false, base: false, parts: [], frame: std.bytes.Bytes.new(),
+        log_bytes: f.log_bytes, snap_bytes: f.snap_bytes, total: 0, broken: "", owes: false, fresh: false, vital: false, logging: false, base: f.base, blind: f.base, loose: false, redo: false, skipped: f.skipped,
+        root: Root { since: 0, mark: NOWHERE }, tail: std.bytes.Bytes.new(), tail_at: 0, tail_mark: NOWHERE, tail_max: 10_485_760, parts: [], frame: std.bytes.Bytes.new(),
         snap: Vec.new_linear(), snap_epoch: 0, shard: 0, pos: engine.SnapAt { db: 0, at: 0, fresh: true }, n: 0, snap_len: 0, out: std.bytes.Bytes.new(), snaps: 0, last_snap: 0, snap_bad: "", misses: 0
     }
 }
@@ -92,13 +135,15 @@ fn Store.sync_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } 
 }
 
 /// Begins a new log file at the current epoch.
-fn Store.new_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Store.new_seg(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } { st.seg_from(st.next)? }
+
+fn Store.seg_from(mut st: Store, epoch: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let old: Vec<std.os.Fd> = Vec.new_linear()
     std.mem.swap(mut old, mut st.seg)
     old.drain_with { move fd => keep_or_close(move fd) }
-    let f = File { epoch: st.next, snap: false, len: 0 }
+    let f = File { epoch, snap: false, len: 0 }
     st.seg_len = 0
-    st.seg_epoch = st.next
+    st.seg_epoch = epoch
     // Always at the end of the file: after half a frame is cut off, the next one must not leave a gap.
     let fd = std.sys.Fs.open(path_of(st.dir, f.name()), .Append)?
     let empty = try std.sys.Fs.truncate(fd, 0)
@@ -137,14 +182,65 @@ fn Store.pay(mut st: Store) -> bool needs { std.sys.Fs } {
 /// Whether all that is wrong is a full disk, or a full share of one.
 fn no_room(k: std.sys.IoKind) -> bool { match k { .Other { code } => code == 28 || code == 122 || code == 69, _ => false } }
 
-/// Starts logging. Changes made before this are not in the log: pass `base` when there are any.
-pub fn Store.start(mut st: Store, db: engine.Db, us: i64, base: bool) needs { std.sys.Fs } {
-    if !st.follows { db.log_on(true, st.next) }
+/// Starts logging. When something has changed that is in no file, a snapshot has to bridge the gap; for a
+/// server that follows another one `base` says whether that is so. With `must` it begins at once. Without, the log is good for nothing
+/// but to tell other servers what is new, until somebody asks for one.
+pub fn Store.start(mut st: Store, db: engine.Db, us: i64, base: bool, must: bool) needs { std.sys.Fs } {
+    // It may be that nothing did change.
+    let base = if st.follows { base } else { db.log_from(st.next, st.blind) }
+    if base && (!st.follows || st.last == NOWHERE) { st.leap() }
     st.logging = true
-    st.vital = base
+    st.vital = base && must
     try {
-        if base { st.cut(db, us, true)? } else { st.new_seg()? }
-    } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") }
+        if !base { unmark_loose(st.dir)?; st.new_seg()?; return }
+        st.loose = true
+        // One that began earlier bridges nothing.
+        if st.snapping() { st.drop_snap(db); st.redo = true }
+        // What came last from another server goes first: whoever has some of that needs only the rest.
+        let n: u64 = 0
+        let first = frame_at(st.tail, st.tail_at, mut n)
+        st.root = if first is .Some(m) { Root { since: m.epoch, mark: st.tail_mark } } else { Root { since: st.next, mark: st.last } }
+        mark_loose(st.dir, st.root.since)?
+        st.seg_from(st.root.since)?
+        if first.is_some() {
+            st.frame.clear()
+            st.frame.push_bytes(st.tail.view_of()[st.tail_at..st.tail.len()])
+            st.drop_tail()
+            st.write_seg()?
+            st.synced = st.root.since - 1
+        }
+        if must { st.cut(db, us, true)? }
+    } catch { std.sys.IoError { kind, path } => { st.hurt("$path: $kind"); st.drop_snap(db) } }
+}
+
+/// A snapshot as of the next epoch may be there already, and not know of changes that were never logged.
+fn Store.leap(mut st: Store) {
+    st.next += 1
+    st.written = st.next - 1
+    st.synced = st.written
+    st.last = NOWHERE
+}
+
+/// Whether everything is in files, up to the last frame.
+pub fn Store.holds(st: Store) -> bool { st.logging && !st.loose && st.broken.len() == 0 }
+
+fn Store.drop_tail(mut st: Store) { st.tail = std.bytes.Bytes.new(); st.tail_at = 0; st.tail_mark = st.last }
+
+/// Keeps a frame in memory, and no more than `tail_max` bytes in all.
+fn Store.recall(mut st: Store, d: [u8]) {
+    st.tail.push_bytes(d)
+    let n: u64 = 0
+    while st.tail.len() - st.tail_at > st.tail_max {
+        let .Some(m) = frame_at(st.tail, st.tail_at, mut n) else { break }
+        st.tail_mark = m
+        st.tail_at += n
+    }
+    if st.tail_at > st.tail_max || st.tail_at == st.tail.len() {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(st.tail.view_of()[st.tail_at..st.tail.len()])
+        st.tail = move rest
+        st.tail_at = 0
+    }
 }
 
 pub fn Store.stop(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
@@ -152,6 +248,9 @@ pub fn Store.stop(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
     try { if st.broken.len() == 0 { st.cut(db, us, false)?; st.sync_seg()? } } catch { std.sys.IoError { kind, path } => st.hurt("$path: $kind") }
     if !st.follows { db.log_on(false, 0) }
     st.logging = false
+    st.base = true
+    st.blind = st.loose || st.broken.len() > 0
+    st.drop_tail()
     // A log nobody wants any more need not be mended.
     if st.broken.len() > 0 {
         let _ = try st.trim_seg()
@@ -165,6 +264,16 @@ pub fn Store.stop(mut st: Store, db: engine.Db, us: i64) needs { std.sys.Fs } {
     let old: Vec<std.os.Fd> = Vec.new_linear()
     std.mem.swap(mut old, mut st.seg)
     old.drain_with { move fd => keep_or_close(move fd) }
+    // Without a snapshot on its way this was all for nothing.
+    if st.loose && !st.snapping() { let _ = try st.drop_loose() }
+}
+
+fn Store.drop_loose(mut st: Store) needs { std.sys.Fs } fails { std.sys.IoError } {
+    st.loose = false
+    let from = loose_from(st.dir) ?? return
+    for f in files_in(st.dir)? { if !f.snap && f.epoch >= from { std.sys.Fs.remove(path_of(st.dir, f.name()))? } }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(st.dir))?
+    unmark_loose(st.dir)?
 }
 
 fn Store.hurt(mut st: Store, why: str) { st.broken = if why.starts_with(": ") { "${st.dir}$why" } else { why.clone() } }
@@ -256,6 +365,7 @@ pub fn Store.turn(mut st: Store, db: engine.Db, us: i64, sync: bool, snap: bool)
 
 fn Store.begin_snap(mut st: Store, us: i64) {
     st.snap_epoch = st.next
+    st.redo = false
     st.shard = 0
     st.pos = engine.SnapAt { db: 0, at: 0, fresh: true }
     st.n = 0
@@ -325,6 +435,10 @@ fn Store.finish(mut st: Store, us: i64) needs { std.sys.Fs } fails { std.sys.IoE
     st.last_snap = us
     st.snap_bad = ""
     st.vital = false
+    st.loose = false
+    // Without a log, more may have come from the other server since.
+    if st.logging || st.next == st.snap_epoch { st.blind = false }
+    let _ = try unmark_loose(st.dir)
     if st.fresh {
         // Everything is in files again.
         st.fresh = false

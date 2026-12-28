@@ -8,14 +8,21 @@
 ///   s  a piece of that copy
 ///   e  the end of it
 ///   l  a piece of the log
-///   t  all is there up to this time, once this epoch is; or only a sign of life
+///   t  all is there up to this time, once this epoch is; or only a sign of life. The first one with a time
+///      comes when all has been sent that was there when the replica connected
+///   p  what a client published: the epoch it comes after, whether to a shard channel, channel, text
 ///
 /// The replica answers with `FOLLOW ACK` and three numbers: how many bytes it is done with, and up to
-/// which epoch it has made the changes and has them safe on disk. Nobody replies to that.
+/// which epoch it has made the changes and has them safe on disk. Nobody replies to that. `FOLLOW OVER`
+/// and `FOLLOW NOW` are for the two that swap roles, see `swap.blood`.
 ///
-/// Everything comes from the files, never from memory. So a replica may be as slow as it likes: this
+/// Everything but what is published comes from the files, never from memory. So a replica may be as slow as it likes: this
 /// server does not have to keep anything for it but files, and one that was away goes on where it was.
 namespace server
+
+/// All changes from before `clock` are in the frames up to `epoch`. That is what this server knew at `at`. For
+/// one that follows another, `clock` is what it heard from there, and `at` is its own time. Both in µs.
+@derive(Copy) pub struct Beat { clock: i64, epoch: u64, at: i64 }
 
 /// What servers that work together need to know of each other.
 pub struct Pair {
@@ -34,11 +41,12 @@ pub struct Pair {
     good: std.sync.Atomic<u64>         // how many of them are up to date, `min-replicas-max-lag` seconds at most
     wishes: std.sync.Atomic<u64>       // how many clients wait for one of them, or for the disk
     tape: std.sync.Atomic<u64>         // followers need the log, whatever `appendonly` says
-    beat: std.sync.Mutex<(i64, u64)>   // all changes from before this time are in frames up to this one
+    beat: std.sync.Mutex<Beat>
+    eager: std.sync.Atomic<i64>        // a replica waits for a beat from after this time, µs
     // for the one that follows
     inbox: std.sync.Mutex<Inbox>
     origin: std.sync.Mutex<str>        // the server all this comes from
-    link: std.sync.Atomic<u64>         // 0 none, 1 connecting, 2 being copied, 3 up to date or nearly
+    link: std.sync.Atomic<u64>         // 0 none, 1 connecting, 2 being copied, 3 catching up, 4 up to date or nearly
     heard: std.sync.Atomic<i64>        // ms
     since: std.sync.Atomic<i64>        // when the link went down, ms
     left: std.sync.Atomic<i64>         // bytes of the copy still to come
@@ -48,6 +56,11 @@ pub struct Pair {
     read: std.sync.Atomic<u64>         // the last frame that has come in, whether applied yet or not
     copies: std.sync.Atomic<u64>       // taken over since the start
     waker: std.sync.Mutex<Vec<std.sys.Waker>>
+    // for the two that swap roles
+    swapping: std.sync.Atomic<u64>     // 0, WAITS or HANDS
+    swap: std.sync.Mutex<Swap>
+    news: std.sync.Mutex<Vec<str>>     // to be said by the thread that writes
+    former: std.sync.Mutex<str>        // whose data this server went on with when it became independent
 }
 
 pub const ALONE: u64 = 0   // takes changes from anyone
@@ -55,7 +68,10 @@ pub const BEHIND: u64 = 1  // follows another server
 pub const BUSY: u64 = 2    // and is just exchanging all its data
 
 /// Whom to follow; nobody when `host` is empty. `asked` holds the clients that wait for the change.
-pub struct Goal { host: str, port: u64, asked: Vec<(u64, u64)> }
+pub struct Goal { host: str, port: u64, asked: Vec<Asker> }
+
+/// `told` when it has its answer already, and only goes on afterwards.
+@derive(Copy) pub struct Asker { to: u64, ver: u64, told: bool }
 
 /// A server that follows this one.
 pub struct Sheep {
@@ -78,14 +94,15 @@ pub struct Sheep {
 pub fn Pair.new() -> Pair {
     Pair {
         stand: std.sync.Atomic.new(ALONE), goal: std.sync.Mutex.new(Goal { host: "", port: 0, asked: [] }), ver: std.sync.Atomic.new(0), done: std.sync.Atomic.new(0),
-        flock: std.sync.Mutex.new([]), count: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0), whole: std.sync.Atomic.new(0), rest: std.sync.Atomic.new(0), parted: std.sync.Atomic.new(0), good: std.sync.Atomic.new(0), wishes: std.sync.Atomic.new(0), tape: std.sync.Atomic.new(0), beat: std.sync.Mutex.new((0, 0)),
+        flock: std.sync.Mutex.new([]), count: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0), whole: std.sync.Atomic.new(0), rest: std.sync.Atomic.new(0), parted: std.sync.Atomic.new(0), good: std.sync.Atomic.new(0), wishes: std.sync.Atomic.new(0), tape: std.sync.Atomic.new(0), beat: std.sync.Mutex.new(Beat { clock: 0, epoch: 0, at: 0 }), eager: std.sync.Atomic.new(0),
         inbox: std.sync.Mutex.new(Inbox { list: [], busy: false, mark: store.NOWHERE }), origin: std.sync.Mutex.new(""), link: std.sync.Atomic.new(0), heard: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0),
-        left: std.sync.Atomic.new(0), owing: std.sync.Atomic.new(0), bad: std.sync.Atomic.new(0), applied: std.sync.Atomic.new(0), read: std.sync.Atomic.new(0), copies: std.sync.Atomic.new(0), waker: std.sync.Mutex.new(Vec.new_linear())
+        left: std.sync.Atomic.new(0), owing: std.sync.Atomic.new(0), bad: std.sync.Atomic.new(0), applied: std.sync.Atomic.new(0), read: std.sync.Atomic.new(0), copies: std.sync.Atomic.new(0), waker: std.sync.Mutex.new(Vec.new_linear()),
+        swapping: std.sync.Atomic.new(0), swap: std.sync.Mutex.new(Swap { no: 0, host: "", port: 0, force: false, until: 0, ver: 0, late: 0, told: false }), news: std.sync.Mutex.new([]), former: std.sync.Mutex.new("")
     }
 }
 
 pub fn Pair.close(move p: Pair) {
-    let Pair { stand, goal, ver, done, flock, count, bell, rung, whole, rest, parted, good, wishes, tape, beat, inbox, origin, link, heard, since, left, owing, bad, applied, read, copies, waker } = move p
+    let Pair { stand, goal, ver, done, flock, count, bell, rung, whole, rest, parted, good, wishes, tape, beat, eager, inbox, origin, link, heard, since, left, owing, bad, applied, read, copies, waker, swapping, swap, news, former } = move p
     let _ = std.sync.Atomic.into_inner(move stand)
     let _ = std.sync.Mutex.into_inner(move goal)
     let _ = std.sync.Atomic.into_inner(move ver)
@@ -100,6 +117,7 @@ pub fn Pair.close(move p: Pair) {
     let _ = std.sync.Atomic.into_inner(move wishes)
     let _ = std.sync.Atomic.into_inner(move tape)
     let _ = std.sync.Mutex.into_inner(move beat)
+    let _ = std.sync.Atomic.into_inner(move eager)
     let _ = std.sync.Mutex.into_inner(move inbox)
     let _ = std.sync.Mutex.into_inner(move origin)
     let _ = std.sync.Atomic.into_inner(move link)
@@ -112,6 +130,10 @@ pub fn Pair.close(move p: Pair) {
     let _ = std.sync.Atomic.into_inner(move read)
     let _ = std.sync.Atomic.into_inner(move copies)
     { let v = std.sync.Mutex.into_inner(move waker); v.drain_with { move w => std.sys.Waker.release(move w) } }
+    let _ = std.sync.Atomic.into_inner(move swapping)
+    let _ = std.sync.Mutex.into_inner(move swap)
+    let _ = std.sync.Mutex.into_inner(move news)
+    let _ = std.sync.Mutex.into_inner(move former)
     let _ = bell
 }
 
@@ -135,7 +157,7 @@ pub fn offset(srv: Server, mut w: engine.World) -> u64 {
 
 // ---- followers ----
 
-fn ring_herald(srv: Server) { if std.sync.Atomic.swap(srv.pair.rung, 1, .AcqRel) == 0 { std.sync.Semaphore.release(srv.pair.bell, 1) } }
+pub fn ring_herald(srv: Server) { if std.sync.Atomic.swap(srv.pair.rung, 1, .AcqRel) == 0 { std.sync.Semaphore.release(srv.pair.bell, 1) } }
 
 /// `FOLLOW ACK bytes applied synced` from the replica at `to`. From the first `FOLLOW` on, its
 /// connection belongs to the messages: whatever comes in, whoever runs a script meanwhile and whatever
@@ -148,10 +170,12 @@ pub fn hear_follower(srv: Server, cx: Cx, to: u64, a: engine.Args) {
     count_good(srv, cx)
     grant(srv)
     ring_herald(srv)
+    if swapping(srv) == WAITS { ring(srv) }
 }
 
 /// `FOLLOW 1 port epoch us sum [address]` from a replica.
 pub fn cmd_follow(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+    if a.is(1, b"over") || a.is(1, b"now") { return cmd_take_over(srv, mut cn, a, mut o)? }
     if a.n() != 6 && a.n() != 7 { fail engine.Bad { msg: "ERR wrong number of arguments for 'follow' command" } }
     if !a.is(1, b"1") { fail engine.Bad { msg: "ERR this server speaks version 1 of FOLLOW only" } }
     if cn.talk != .Resp { fail engine.Bad { msg: "ERR FOLLOW does not fit here" } }
@@ -215,6 +239,23 @@ pub fn scatter(srv: Server) {
     for to in v { kill(srv, to) }
 }
 
+/// Passes on what a client published, so that those who listen at a replica hear it, too: after what is
+/// in log frame `epoch`, just as here. Whoever is still getting its copy misses it.
+@cold
+pub fn pass_word(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64) {
+    let v: Vec<u64> = []
+    std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { if x.stage == .Log { v.push(x.to) } } }
+    if v.len() == 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(epoch)
+    b.push_byte(if shard { 1 } else { 0 })
+    b.push_u32_le(name.len().to_u32())
+    b.push_bytes(name)
+    b.push_bytes(msg)
+    let d = message('p', b)
+    for to in v { post(srv, .Bytes, to, d.clone()) }
+}
+
 /// The oldest frame any of them still needs.
 pub fn floor(srv: Server) -> u64 {
     let n = std.u64.MAX
@@ -241,6 +282,7 @@ linear struct Charge {
     asked: u64            // how many snapshots there were when it asked for one, + 1
     asked_at: i64
     beat: i64
+    since: i64            // when it came, µs
     spoke: i64            // ms
 }
 
@@ -271,7 +313,7 @@ pub fn herald(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.S
             herd = keep_known(move herd, list)
             for i in 0..list.len() {
                 let (to, got, seen, mark) = list[i]
-                if i >= herd.len() { herd.push_linear(Charge { to, feed: store.Feed.new(cx.conf.dir), stage: .New, mark, from: 0, parted: false, rest: std.bytes.Bytes.new(), at: 0, sent: 0, need: 0, asked: 0, asked_at: 0, beat: 0, spoke: cx.c.now }) }
+                if i >= herd.len() { herd.push_linear(Charge { to, feed: store.Feed.new(cx.conf.dir), stage: .New, mark, from: 0, parted: false, rest: std.bytes.Bytes.new(), at: 0, sent: 0, need: 0, asked: 0, asked_at: 0, beat: -1, since: 0, spoke: cx.c.now }) }
                 if cx.c.now - seen > cx.conf.link_ms { say("a replica has not been heard of for ${cx.conf.link_ms / 1000} seconds: disconnecting it"); kill(srv, to); stray(srv, to); continue }
                 try { if herd[i].tend(srv, cx, got)? { more = true } } catch { std.sys.IoError { kind, path } => { complain("cannot read $path for a replica: $kind"); kill(srv, to); stray(srv, to) } }
             }
@@ -303,14 +345,19 @@ fn Charge.say(mut x: Charge, srv: Server, now: i64, kind: u8, d: [u8]) {
     post(srv, .Bytes, x.to, message(kind, d))
 }
 
+fn root_of(srv: Server) -> store.Root { std.sync.Mutex.with(srv.disk.root) { mut r => r } }
+
 /// Sends a follower what there is for it, about one piece. True when there may be more at once.
-fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let now = cx.c.now
     let top = std.sync.Atomic.load(srv.disk.written, .Acquire)
     // With `appendonly no` the log only begins now.
     if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { if now - x.spoke >= 1000 { x.say(srv, now, 't', b"") }; return false }
     if x.stage == .New {
-        let p = x.feed.find(x.mark, top)?
+        x.since = cx.clock.us()
+        std.sync.Atomic.store(srv.pair.eager, x.since, .Release)
+        ring(srv)
+        let p = x.feed.find(x.mark, top, root_of(srv))?
         x.parted = p == .Parted
         x.stage = if p == .Here { .Log } else { .Need }
         let new = x.mark.epoch == 0
@@ -320,7 +367,7 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
     }
     if x.stage == .Need {
         let snaps = std.sync.Atomic.load(srv.disk.snaps, .Acquire)
-        match x.feed.start_copy(x.from)? {
+        match x.feed.start_copy(std.num.max(x.from, root_of(srv).since))? {
             .Some(epoch) => {
                 let b = std.bytes.Bytes.new()
                 b.push_u64_le(epoch)
@@ -329,6 +376,8 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
                 x.say(srv, now, 'c', b)
                 x.stage = .Copy
                 x.asked = 0
+                // `top` may be from before this copy was made.
+                x.need = epoch.saturating_sub(1)
             }
             .None => {
                 // One has to be made, unless one is on its way.
@@ -351,7 +400,7 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
                 x.sent += x.rest.len()
                 if x.rest.len() > 0 { let d = message('s', x.rest); x.spoke = now; post(srv, .Bytes, x.to, move d) }
                 x.rest.clear()
-                if done { x.say(srv, now, 'e', b""); x.need = top; x.stage = .Log }
+                if done { x.say(srv, now, 'e', b""); x.need = std.num.max(x.need, top); x.stage = .Log }
                 idle = false
             } else if x.stage == .Log {
                 let r = x.feed.more_log(top, PIECE, mut x.rest)?
@@ -370,13 +419,12 @@ fn Charge.tend(mut x: Charge, srv: Server, cx: Cx, got: u64) -> bool needs { std
         }
     }
     if x.stage == .Log && x.at >= x.rest.len() {
-        let beat: (i64, u64) = (0, 0)
-        std.sync.Mutex.with(srv.pair.beat) { mut b => beat = b }
-        if beat.0 > x.beat && beat.1 < x.feed.next {
-            x.beat = beat.0
+        let beat = std.sync.Mutex.with(srv.pair.beat) { mut b => b }
+        if beat.clock > x.beat && beat.epoch < x.feed.next && beat.at >= x.since {
+            x.beat = beat.clock
             let b = std.bytes.Bytes.new()
-            b.push_u64_le(beat.0.to_u64())
-            b.push_u64_le(beat.1)
+            b.push_u64_le(beat.clock.to_u64())
+            b.push_u64_le(beat.epoch)
             x.say(srv, now, 't', b)
         }
     }

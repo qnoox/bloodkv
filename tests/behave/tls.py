@@ -482,6 +482,12 @@ def test_replicas():
             # A copy of everything, larger than what fits into one go
             c.call("set", "big", os.urandom(1 << 20) * 30); eq(c.call("wait", 1, 10_000), 1)
             eq(b.client().call("get", "big"), c.call("get", "big"))
+            # They swap roles: from then on it is the other one that connects
+            eq(c.call("config", "set", "tls-replication", "yes", "tls-client-cert-file", at("client.crt"), "tls-client-key-file", at("client.key")), "OK")
+            eq(c.call("failover", "to", "127.0.0.1", b.tls, "timeout", 10_000), "OK")
+            until(lambda: linked(a))
+            eq(b.client().call("incr", "n"), 2001); until(lambda: c.call("get", "n") == b"2001")
+            eq(b.client().call("role")[0], b"master"); assert a.output().count("getting a copy") == 0, a.output()
 
 
 @both

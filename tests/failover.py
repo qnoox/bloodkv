@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Two or three servers that follow each other, clients that write, and SIGKILL for any of them at any time. What may
-not happen: servers that differ once they are up to date, data that is torn, a replica that has something its primary
-never had, and changes lost that a replica had confirmed before it took over.
+"""Three servers that follow each other, clients that write, and SIGKILL for any of them at any time, also while two of
+them swap roles with FAILOVER. What may not happen: servers that differ once they are up to date, data that is torn, a
+replica that has something its primary never had, changes lost that a replica had confirmed before it took over, and any
+change at all lost when the roles were swapped on purpose.
 Usage: failover.py path/to/bloodkv [seconds] [seed]"""
 import os, random, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -71,12 +72,18 @@ def writer(i, node, base, acked, sure, stop):
             if n % 2:
                 c.call("MULTI"); c.call("INCR", f"n{i}"); c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n); c.call("SET", f"t{i}:{n % 50}", n, "PX", n % 7 * 40 + 1)
                 r = c.call("EXEC")
+                if isinstance(r, Err) and ("READONLY" in r or "previous errors" in r): return
                 assert r[0] == n, r
             else:
-                assert c.call("INCR", f"n{i}") == n
+                r = c.call("INCR", f"n{i}")
+                if isinstance(r, Err) and "READONLY" in r: return
+                assert r == n, r
                 c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n); c.call("XADD", f"x{i}", "MAXLEN", 20, "*", "n", n)
             acked[i] = n
-            if i % 2 and c.call("WAIT", 1, 2000) >= 1: sure[i] = n
+            if i % 2:
+                r = c.call("WAIT", 1, 2000)
+                if isinstance(r, Err): return  # a replica by now
+                if r >= 1: sure[i] = n
     except (OSError, EOFError, ConnectionError):
         pass
 
@@ -117,6 +124,52 @@ def level(nodes, why):
         time.sleep(0.02)
 
 
+def swap(lead, new, rest, acked, bad, tally):
+    """Swaps roles on purpose, while clients write, and maybe one of the two dies in the middle. Answers who leads then."""
+    c = lead.conn()
+    r = c.call("FAILOVER", "TO", "127.0.0.1", new.port, "TIMEOUT", 10000)
+    if r != "OK":
+        # It is still being copied.
+        assert str(r).startswith("ERR FAILOVER"), r
+        return lead
+    victim = R.choice([None, None, lead, new])
+    if victim:
+        time.sleep(R.random() * R.choice([0.002, 0.02]))
+        victim.kill()
+        tally["killed"] += 1
+    now = lead
+    if victim is lead:
+        if new.info("role") == "master": now = new
+        else:
+            new.follow(None)
+            tally["cut short"] += 1
+            for x in (lead, rest): x.leader = new
+            rest.follow(new)
+            lead.start()
+            return new
+    else:
+        end = time.time() + (0.3 if victim else 15)
+        while lead.info("master_failover_state") != "no-failover" and time.time() < end: time.sleep(0.002)
+        if lead.info("master_failover_state") != "no-failover":
+            if not victim: bad.append("the roles are not swapped after 15 seconds")
+            r = c.call("FAILOVER", "ABORT")
+            if r != "OK": bad.append("cannot be aborted: %s" % r)
+            tally["aborted"] += 1
+        if lead.info("role") == "slave": now = new
+        elif not victim: bad.append("the roles were not swapped")
+    if now is new: tally["swapped"] += 1
+    new.leader = lead.leader = rest.leader = now
+    now.leader = None
+    if victim: victim.start()
+    if now is new: rest.follow(new)
+    c = now.conn()
+    if c.call("ROLE")[0] != b"master": bad.append("nobody leads")
+    for i in range(CLIENTS):
+        n = int(c.call("GET", f"n{i}") or 0)
+        if n < acked[i]: bad.append(f"lost although the roles were swapped on purpose: client {i} had {acked[i]}, found {n}")
+    return now
+
+
 def main():
     nodes = [Node("a"), Node("b"), Node("c")]
     for x in nodes[1:]:
@@ -124,6 +177,7 @@ def main():
     for x in nodes:
         x.start()
     lead, end, rounds, kills, took, bad, acked, sure, held = nodes[0], time.time() + SECONDS, 0, 0, 0, [], [0] * CLIENTS, [0] * CLIENTS, 0
+    tally = {"swapped": 0, "killed": 0, "aborted": 0, "cut short": 0}
     level(nodes, "at first")
     while time.time() < end and not bad:
         rounds += 1
@@ -140,6 +194,14 @@ def main():
         ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, sure, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead]
         for t in ts: t.start()
         time.sleep(R.random() * 0.5)
+        if R.random() < 0.4:
+            others = [x for x in nodes if x is not lead]
+            R.shuffle(others)
+            lead = swap(lead, *others, acked, bad, tally)
+            stop.set()
+            for t in ts: t.join()
+            level(nodes, "round %d, after a swap" % rounds)
+            continue
         victim = R.choice([None, lead, lead, *nodes])
         if victim:
             kills += 1
@@ -185,7 +247,7 @@ def main():
         x.p.terminate()
         if x.p.wait() != 0: bad.append("%s left with code %s, see %s" % (x.name, x.p.returncode, x.dir))
     for b in bad: print(b)
-    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, {held} times what WAIT confirmed was looked for after a takeover, {len(bad)} problems (seed {SEED})")
+    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, {held} times what WAIT confirmed was looked for after a takeover, {', '.join(f'{v} {k}' for k, v in tally.items())} of the swaps on purpose, {len(bad)} problems (seed {SEED})")
     sys.exit(1 if bad else 0)
 
 

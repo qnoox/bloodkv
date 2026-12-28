@@ -201,7 +201,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) are one setting away and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
-**What is missing:** automatic failover and clustering. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+**What is missing:** failover without anybody asking for it, and clustering. If you need these today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
 ## Documentation
 

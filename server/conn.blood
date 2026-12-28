@@ -63,6 +63,10 @@ pub struct Conn {
     now: Info
     fresh: bool    // `now` changed in more than its counters
     veil: Vec<Veil> // what encrypts it, if anything does
+    heir: str = ""  // a server that hands over: whose data it is, see `cmd_take_over`
+    turning: bool = false // the server changes its role once this transaction is over
+    sends: bool = false // CLIENT CAPA REDIRECT: wants to hear which server to go to
+    reads: bool = false // READONLY: and is content with what a replica has
 }
 
 pub fn Conn.new(slot: u64, gen: u32) -> Conn {
@@ -432,7 +436,7 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
     cx.refresh(srv)
     let paused = std.sync.Atomic.load(srv.paused, .Relaxed)
     cx.tick()
-    cx.c.frozen = (paused != 0 && paused > cx.c.now) || std.sync.Atomic.load(srv.closing, .SeqCst) != 0
+    cx.c.frozen = (paused != 0 && paused > cx.c.now) || std.sync.Atomic.load(srv.closing, .SeqCst) != 0 || swapping(srv) != 0
     cn.now.held = false
     if cn.talk != .Resp && !feed_other(srv, mut cx, mut cn) { return }
     if cn.rx.len() > cx.conf.query_max { cn.quit = true; cn.rx = std.bytes.Bytes.new(); bump(srv.meters.view_linear()[cx.id], M_QFULL, 1); return }
@@ -465,12 +469,14 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
     cn.publish_info(srv, cx)
 }
 
-/// Whether CLIENT PAUSE, or a server about to stop, holds this command back.
+/// Whether CLIENT PAUSE, or a server about to stop or to hand over, holds this command back.
 fn held_back(srv: Server, cx: Cx, cn: Conn, a: engine.Args) -> bool {
     let .Some(i) = srv.db.lookup(a.get(0)) else { return false }
     let sp = engine.spec(i)
     if !engine.arity_ok(sp, a.n()) || (sp.id == .Client && a.is(1, b"unpause")) { return false }
     if std.sync.Atomic.load(srv.pause_all, .Relaxed) > cx.c.now { return true }
+    // While two servers swap roles, nobody can say yet where to go.
+    if cn.sends && swapping(srv) == HANDS && goes_elsewhere(srv, cn, sp, a) { return true }
     if sp.id != .Exec { return !cn.multi && may_change(srv, sp, a) }
     let at: u64 = 0
     for n in cn.qn {
@@ -482,8 +488,22 @@ fn held_back(srv: Server, cx: Cx, cn: Conn, a: engine.Args) -> bool {
 }
 
 fn may_change(srv: Server, sp: engine.Spec, a: engine.Args) -> bool {
-    if (sp.flags & engine.W) != 0 || (sp.flags & engine.PUB) != 0 || sp.id == .Pfcount { return true }
+    if (sp.flags & engine.W) != 0 || (sp.flags & engine.PUB) != 0 || sp.id == .Pfcount || changes_functions(sp, a) { return true }
     (sp.flags & engine.SCR) != 0 && script_writes(srv, sp, a)
+}
+
+/// Whether a client that can be sent elsewhere has to go there with this command: to change something,
+/// or to read, unless it said that a replica will do.
+fn goes_elsewhere(srv: Server, cn: Conn, sp: engine.Spec, a: engine.Args) -> bool {
+    if sp.id != .Exec { return (!cn.reads && (sp.flags & engine.R) != 0) || (sp.flags & engine.W) != 0 || ((sp.flags & engine.SCR) != 0 && script_writes(srv, sp, a)) }
+    if !cn.multi { return false }
+    let at: u64 = 0
+    for n in cn.qn {
+        let q = engine.Args { d: cn.qd, v: cn.qv[at..at + n] }
+        at += n
+        if srv.db.lookup(q.get(0)) is .Some(r) { if goes_elsewhere(srv, cn, engine.spec(r), q) { return true } }
+    }
+    false
 }
 
 /// Reads the clock for the next command.
@@ -497,6 +517,11 @@ pub fn Cx.tick(mut cx: Cx) needs { std.sys.Clock } {
 /// Refuses what cannot run on a server that is not on its own. True when it did.
 @cold
 fn turned_off(srv: Server, cx: Cx, mut cn: Conn, sp: engine.Spec, full: u64, a: engine.Args, stand: u64) -> bool {
+    if cn.sends && goes_elsewhere(srv, cn, sp, a) {
+        if sp.id == .Exec { cn.unqueue(); cn.unwatch(srv) }
+        refuse(mut cn, "REDIRECT ${goal_name(srv)}")
+        return true
+    }
     let why = held_off(srv, cx, cn, sp, full, a, stand)
     if why.len() == 0 { return false }
     if sp.id == .Exec && cn.multi { cn.unqueue(); cn.unwatch(srv); cn.o.err("EXECABORT Transaction discarded because of: $why") } else { refuse(mut cn, why) }
@@ -580,7 +605,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
         bump(m[cx.id], each + 2, 1); return }
     if cn.multi && !runs_in_multi(sp.id) {
-        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Replicaof | .Slaveof | .Follow => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
+        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Failover | .Follow => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
         cn.queue(a)
         if (sp.flags & engine.SCR) != 0 { cn.heavy = true }
@@ -806,6 +831,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     cx.tick()
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }
     spread(srv, mut cx.c, cx.conf.engine.notify)
+    if cn.turning { cn.turning = false; cn.blocked = true }
 }
 
 /// Runs a command while its shards are already held: inside a transaction or a script.

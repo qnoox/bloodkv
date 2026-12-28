@@ -3,6 +3,12 @@
 ## Next
 
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
+- **`FAILOVER`** swaps the roles of a server and its replica while clients write, and nothing gets lost. Published messages reach the clients of replicas, too, and `CLIENT CAPA REDIRECT` has clients told where to go. [More](docs/replication.md#swapping-roles)
+- With `appendonly no` and `save` points, `CONFIG SET appendonly yes` keeps what was there before. Before, only what changed from then on was logged, and **a restart lost everything older than that, back to the last snapshot**.
+- Switching `appendonly` off and on again while a snapshot is being made no longer ruins that snapshot. A server that is killed right after switching it on starts again.
+- After 256 failed snapshots in a row, as on a disk that stays full, the next one could leave out keys without a word.
+- `SPOP`, `LOCK`, `FILL`, `XADD` and `XTRIM` with `~`: what they did while there was no log could turn up in the log later, as part of the next such command. Until then they also used up memory.
+- `CLIENT PAUSE` holds back `FUNCTION LOAD`, `DELETE`, `FLUSH` and `RESTORE`, and nothing expires or is evicted meanwhile.
 - **Encrypted connections.** `tls-port` and the other settings of Redis and Valkey: certificates for clients, HTTPS for the dashboard and the HTTP interface, encrypted links to replicas, and `rediss://` for `bloodkv cli` and `bloodkv bench`. Renewed certificates are taken without a restart. It uses the system's OpenSSL, which is only loaded when TLS is on. [More](docs/tls.md)
 - `CONFIG SET` changes `port`, `bind` and `tls-port` while the server runs. Whoever is connected stays connected, and when an address is not to be had everything stays as it was. [More](docs/configuration.md#other-ports-and-addresses-while-it-runs)
 - `bind * -::*`, as in the config files of Redis and Valkey, is understood. Before, the server did not start with it.

@@ -50,6 +50,8 @@ The log holds commands together with the time they ran at. Nothing in the engine
 
 After a crash, an incomplete frame at the end of the log is cut off. Damage anywhere else, which a crash cannot cause but a bad disk can, stops the server from starting: it says which file and where, rather than going on without what follows. `bloodkv check` reads all files and verifies every checksum.
 
+When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
+
 ## Memory
 
 A key with a string takes a slot of a flat array and one block of memory that holds both. A small hash, set, sorted set or list does, too: its items follow the key in the same block, each with its length in front (`engine/pack.blood`). With more than 8 items there is an index behind them, 3 bytes for each: one that depends on the name, and two for where it begins. So a search looks at a row of bytes and then goes straight to the item. In a sorted set the items are in order, and a rank is found by halving.

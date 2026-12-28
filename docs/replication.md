@@ -29,7 +29,31 @@ bloodkv cli -p 7001 replicaof 127.0.0.1 7002  # the old one follows it, once it 
 
 If there are several replicas, take the one with the largest `slave_repl_offset` in `INFO replication`, and have the others follow it. They go on where they were; nothing is copied again.
 
-To swap roles on purpose, stop the first one with `SHUTDOWN` or `SIGTERM`. It takes no more changes, waits until its replicas have everything (`shutdown-timeout`, 10 seconds at most), and only then ends. So the replica that takes over misses nothing.
+If the first one can still be stopped, use `SHUTDOWN` or `SIGTERM`. It takes no more changes, waits until its replicas have everything (`shutdown-timeout`, 10 seconds at most), and only then ends. So the replica that takes over misses nothing.
+
+## Swapping roles
+
+To update a machine, for example, without losing a change and without stopping anything:
+
+```sh
+bloodkv cli -p 7001 failover to 127.0.0.1 7002   # without `to`: whichever replica is up to date first
+```
+
+It answers `OK` at once. Changes then wait until the replica has everything, which takes a few milliseconds if it keeps up. It takes over, and the server that led until now follows it. Clients that waited get `READONLY`, or are told where to go, see below. `master_failover_state` in `INFO replication` is `no-failover` again when that is done. Any other replicas stay with the server they follow until they are told otherwise.
+
+| | |
+|---|---|
+| `FAILOVER TIMEOUT 1000` | gives up after a second, and takes changes again |
+| `FAILOVER TO host port FORCE TIMEOUT 1000` | after a second, hands over even though the replica does not have everything |
+| `FAILOVER ABORT` | calls it off |
+
+When the replica refuses to take over, or cannot be reached any more, all stays as it was. At no time do both take changes.
+
+## Clients that find their way
+
+A client that sends `CLIENT CAPA REDIRECT` gets `REDIRECT host:port` from a replica in place of data, unless it has said `READONLY`. While roles are swapped, its commands wait until it is clear where they belong. The client libraries of Valkey know how to handle that.
+
+What is published with `PUBLISH` or `SPUBLISH` reaches the clients of all replicas, after the changes made before it.
 
 ## What can get lost
 
@@ -47,11 +71,13 @@ A replica never shows half a transaction, nor half an `MSET`.
 
 ## A short interruption, and a long one
 
-A replica is sent the log, the same one that is on the disk. When the connection breaks, or the replica is restarted, it says how far it has got, and is sent what followed. That works for as long as the log goes back: a day or 1 GB, unless [`history-hours` and `history-bytes`](configuration.md) say otherwise. There is no buffer in memory to be sized, and a slow replica costs the primary 8 MB of memory at most.
+A replica is sent the log, the same one that is on the disk. When the connection breaks, or the replica is restarted, it says how far it has got, and is sent what followed. That works for as long as the log goes back: a day or 1 GB, unless [`history-hours` and `history-bytes`](configuration.md) say otherwise. A slow replica costs the primary 8 MB of memory at most, and what is published while it does not listen; with too much of that it is cut off, see `client-output-buffer-limit`.
 
 If it was away for longer, or has changes that the primary does not have, it gets a copy of everything. It answers with its old data until the copy has arrived. While it loads that, it answers `LOADING`, as Redis does: a few milliseconds for a small amount of data, longer for a large one. Nobody ever sees half a copy.
 
 Replicas keep their own log, so [time travel](time-travel.md) works there, too: `HISTORY` and `ASOF` need not burden the primary. A copy brings no past with it; from then on they remember.
+
+**With `appendonly no`** there is a log only while there are replicas, and it begins with a snapshot. So when such a server crashes and comes back, it still has its data. Otherwise its replicas would lose everything, too. A replica without a log keeps the last 10 MB of changes in memory. Should it take over, the others go on from there.
 
 ## Settings
 
@@ -64,6 +90,8 @@ Replicas keep their own log, so [time travel](time-travel.md) works there, too: 
 | `min-replicas-to-write`, `min-replicas-max-lag` | `0`, `10` | See above |
 | `shutdown-timeout` | `10` | Seconds to wait for replicas when stopping. `SHUTDOWN NOW` does not wait |
 | `repl-timeout` | `60` | After so many seconds of silence either side gives up on the other |
+| `repl-backlog-size` | `10mb` | How much a replica with `appendonly no` remembers for the case that it takes over |
+| `client-output-buffer-limit` | `slave 256mb 64mb 60` | With the class `slave` or `replica`: a replica that leaves more than this lying is cut off. It comes back by itself |
 | `repl-backlog-ttl` | `3600` | With `appendonly no` there is a log only for the replicas. It is kept for so many seconds after the last one has left |
 | `replica-announce-ip`, `replica-announce-port` | none | The address others are told, when there is a translation in between |
 
@@ -75,8 +103,7 @@ The names with `slave` and, for the password, `primary` work as well.
 
 - Both sides have to be BloodKV. To move over from Redis or Valkey, use `bloodkv --import dump.rdb`.
 - Replicas never take changes: `replica-read-only no` is refused.
-- What is published with `PUBLISH` stays on the server where it was published.
 - Users and settings are not copied. Functions are.
 - A replica clears away keys whose time is up by itself, as soon as it has every change from before that time. It does not wait for the primary to do so.
-- There is no Sentinel support and no `FAILOVER` command yet.
-- The connection is not encrypted. Between machines, use a private network or a tunnel.
+- There is no Sentinel support yet.
+- The connection is only encrypted with `tls-replication yes`. Without it, use a private network or a tunnel between machines.

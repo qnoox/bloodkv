@@ -287,7 +287,8 @@ monitor 1 an 0 0 0 server s
 role 1 Fn 0 0 0 server s
 replicaof 3 an 0 0 0 server s
 slaveof 3 an 0 0 0 server s
-follow -5 an 0 0 0 server s
+failover -1 an 0 0 0 server s
+follow -2 an 0 0 0 server s
 wait 3 b 0 0 0 generic s
 waitaof 4 b 0 0 0 generic s
 acl -2 an 0 0 0 server s

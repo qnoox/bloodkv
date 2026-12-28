@@ -10,6 +10,7 @@ pub struct Parcel { ver: u64, session: u64, what: What, d: Vec<u8> }
     Frames                            // whole ones, in order
     Copy { epoch: u64, parted: bool } // the file with the copy is complete
     Beat { us: i64, epoch: u64 }
+    Word                              // something was published
 }
 
 /// `mark` is the last frame the data holds, when nothing is in the list and nobody is `busy` with it.
@@ -46,7 +47,7 @@ pub fn held_off(srv: Server, cx: Cx, cn: Conn, sp: engine.Spec, full: u64, a: en
 }
 
 /// Whether what is here may be old, and nobody may see it then.
-fn cut_loose(srv: Server, cx: Cx) -> bool { !cx.conf.stale && stand(srv) != ALONE && std.sync.Atomic.load(srv.pair.link, .Acquire) != 3 }
+fn cut_loose(srv: Server, cx: Cx) -> bool { !cx.conf.stale && stand(srv) != ALONE && std.sync.Atomic.load(srv.pair.link, .Acquire) != 4 }
 
 /// The same for what a script calls.
 pub fn out_of_date(srv: Server, cx: Cx, sp: engine.Spec) -> bool { cut_loose(srv, cx) && !works_blind(sp.id) }
@@ -67,14 +68,16 @@ pub fn alters_any(srv: Server, cn: Conn, sp: engine.Spec, full: u64, a: engine.A
 fn alters(srv: Server, sp: engine.Spec, full: u64, a: engine.Args) -> bool {
     if (sp.flags & engine.W) != 0 { return true }
     if full >= engine.COMMANDS && (engine.sub_spec(full - engine.COMMANDS).flags & engine.W) != 0 { return true }
-    if sp.id == .Function && a.n() > 1 && (a.is(1, b"load") || a.is(1, b"delete") || a.is(1, b"flush") || a.is(1, b"restore")) { return true }
+    if changes_functions(sp, a) { return true }
     (sp.flags & engine.SCR) != 0 && declares_writes(srv, sp, a)
 }
+
+pub fn changes_functions(sp: engine.Spec, a: engine.Args) -> bool { sp.id == .Function && a.n() > 1 && (a.is(1, b"load") || a.is(1, b"delete") || a.is(1, b"flush") || a.is(1, b"restore")) }
 
 /// Commands that make sense without any data.
 fn works_blind(id: engine.Cmd) -> bool {
     match id {
-        .Auth | .Hello | .Info | .Role | .Replicaof | .Slaveof | .Follow | .Client | .Config | .Acl | .Command | .Shutdown | .Select | .Time | .Reset | .Quit | .Monitor | .Slowlog | .Latency | .Lastsave
+        .Auth | .Hello | .Info | .Role | .Replicaof | .Slaveof | .Follow | .Failover | .Client | .Config | .Acl | .Command | .Shutdown | .Select | .Time | .Reset | .Quit | .Monitor | .Slowlog | .Latency | .Lastsave
             | .Subscribe | .Unsubscribe | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Publish | .Spublish | .Pubsub | .Multi | .Exec | .Discard | .Watch | .Unwatch | .Echo | .Debug | .Readonly | .Readwrite | .Script | .Cluster | .Module => true
         _ => false
     }
@@ -92,21 +95,30 @@ pub fn cmd_replicaof(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut 
         if port > 65_535 { fail engine.Bad { msg: "ERR Invalid master port" } }
         if !names_host(host) { fail engine.Bad { msg: "ERR Invalid master host" } }
     }
+    if cx.c.nested && cn.talk != .Resp { fail engine.Bad { msg: "ERR Command not allowed inside a transaction" } }
+    if swapping(srv) != 0 { fail engine.Bad { msg: "ERR REPLICAOF not allowed while failing over." } }
     let same = false
-    std.sync.Mutex.with(srv.pair.goal) { mut g =>
-        same = g.host == host && (g.port == port || host.len() == 0)
-        if !same {
-            g.host = host.clone()
-            g.port = port
-            let ver = std.sync.Atomic.fetch_add(srv.pair.ver, 1, .AcqRel) + 1
-            g.asked.push((cn.to, ver))
-        }
-    }
+    std.sync.Mutex.with(srv.pair.goal) { mut g => same = g.host == host && (g.port == port || host.len() == 0) }
     if same { if host.len() > 0 { o.simple("OK Already connected to specified master") } else { o.ok() }; return }
+    // In a transaction all data is held, so this comes after it. What follows waits for that.
+    let _ = aim(srv, host, port, .Some(Asker { to: cn.to, ver: 0, told: cx.c.nested }))
+    if cx.c.nested { cn.turning = true; o.ok() } else { cn.blocked = true }
+    ring(srv)
+}
+
+/// Sets whom this server is to follow, nobody when `host` is empty. The thread that writes sees to it.
+/// Answers the number of this goal.
+pub fn aim(srv: Server, host: str, port: u64, who: Option<Asker>) -> u64 {
+    let ver: u64 = 0
+    std.sync.Mutex.with(srv.pair.goal) { mut g =>
+        g.host = host.clone()
+        g.port = port
+        ver = std.sync.Atomic.fetch_add(srv.pair.ver, 1, .AcqRel) + 1
+        if who is .Some(x) { g.asked.push(Asker { to: x.to, ver, told: x.told }) }
+    }
     std.sync.Mutex.with(srv.params) { mut v => set_goal(mut v, host, port) }
     let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
-    cn.blocked = true
-    ring(srv)
+    ver
 }
 
 fn set_goal(mut v: Vec<Param>, host: str, port: u64) {
@@ -149,10 +161,10 @@ pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Byte
         let link = std.sync.Atomic.load(srv.pair.link, .Acquire)
         std.sync.Mutex.with(srv.pair.goal) { mut g => t.push_bytes("master_host:${g.host}\r\nmaster_port:${g.port}\r\n") }
         let heard = std.sync.Atomic.load(srv.pair.heard, .Relaxed)
-        t.push_bytes("master_link_status:${if link == 3 { "up" } else { "down" }}\r\nmaster_last_io_seconds_ago:${if link == 0 || heard == 0 { -1 } else { std.num.max(cx.c.now - heard, 0) / 1000 }}\r\nmaster_sync_in_progress:${if link == 2 { "1" } else { "0" }}\r\n")
+        t.push_bytes("master_link_status:${if link == 4 { "up" } else { "down" }}\r\nmaster_last_io_seconds_ago:${if link == 0 || heard == 0 { -1 } else { std.num.max(cx.c.now - heard, 0) / 1000 }}\r\nmaster_sync_in_progress:${if link == 2 { "1" } else { "0" }}\r\n")
         t.push_bytes("slave_read_repl_offset:${std.num.max(at, std.sync.Atomic.load(srv.pair.read, .Acquire))}\r\nslave_repl_offset:$at\r\n")
         if link == 2 { t.push_bytes("master_sync_left_bytes:${std.num.max(std.sync.Atomic.load(srv.pair.left, .Relaxed), 0)}\r\n") }
-        if link != 3 { t.push_bytes("master_link_down_since_seconds:${std.num.max(cx.c.now - std.sync.Atomic.load(srv.pair.since, .Relaxed), 0) / 1000}\r\n") }
+        if link != 4 { t.push_bytes("master_link_down_since_seconds:${std.num.max(cx.c.now - std.sync.Atomic.load(srv.pair.since, .Relaxed), 0) / 1000}\r\n") }
         t.push_bytes("slave_priority:${cx.conf.priority}\r\nslave_read_only:1\r\nreplica_announced:1\r\n")
     }
     std.sync.Mutex.with(srv.pair.flock) { mut f =>
@@ -163,7 +175,7 @@ pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Byte
             t.push_bytes("slave$i:ip=${f[i].addr},port=${f[i].port},state=$state,offset=${f[i].applied},lag=${std.num.max(cx.c.now - f[i].seen, 0) / 1000}\r\n")
         }
     }
-    t.push_bytes("master_failover_state:no-failover\r\nmaster_replid:${origin(srv)}\r\nmaster_replid2:${"0000000000000000000000000000000000000000"}\r\nmaster_repl_offset:$at\r\nsecond_repl_offset:-1\r\n")
+    t.push_bytes("master_failover_state:${swap_state(srv)}\r\nmaster_replid:${origin(srv)}\r\nmaster_replid2:${"0000000000000000000000000000000000000000"}\r\nmaster_repl_offset:$at\r\nsecond_repl_offset:-1\r\n")
 }
 
 // ---- the thread that writes ----
@@ -179,10 +191,13 @@ pub struct Reins {
     o: engine.Out
     clock: i64          // everything from before this time has arrived, µs
     beat: i64           // when the followers of this server last heard that
+    words: Vec<Vec<u8>> // published, but what came before it is still missing here
+    word: u64           // the first of them that has not been passed on
+    wordy: u64          // bytes in the rest
 }
 
 pub fn Reins.new(srv: Server) -> Reins {
-    Reins { ver: std.sync.Atomic.load(srv.pair.done, .Acquire), hand: [], i: 0, at: 0, c: engine.Call.new(0), v: [], o: engine.Out.new(false), clock: 0, beat: 0 }
+    Reins { ver: std.sync.Atomic.load(srv.pair.done, .Acquire), hand: [], i: 0, at: 0, c: engine.Call.new(0), v: [], o: engine.Out.new(false), clock: 0, beat: 0, words: [], word: 0, wordy: 0 }
 }
 
 /// Makes this server follow another one, or stand on its own, if somebody asked for that.
@@ -207,13 +222,20 @@ pub fn change_role(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins) ne
         }
         say("following $host:$port from now on")
     } else if s.follows {
+        // The one that led until now may come, and the others that followed it: they are to go on where they are.
+        if !s.logging && s.last != store.NOWHERE { std.sync.Atomic.store(srv.pair.tape, 1, .Release); begin_log(srv, cx, mut s) }
         s.lead(srv.db, cx.c.us)
-        std.sync.Mutex.with(srv.pair.origin) { mut x => x = "" }
+        let was = ""
+        std.sync.Mutex.with(srv.pair.origin) { mut x => std.mem.swap(mut x, mut was) }
+        std.sync.Mutex.with(srv.pair.former) { mut x => x = was.clone() }
         std.sync.Atomic.store(srv.pair.stand, ALONE, .SeqCst)
         say("on its own from now on, with everything up to frame ${s.next - 1}")
     }
     // Anything that is left, or still comes in from the last one, no longer counts.
     r.ver = ver
+    r.words.clear()
+    r.word = 0
+    r.wordy = 0
     if s.follows { while take_in(srv, mut cx, mut s, mut r, false) {} }
     std.sync.Atomic.store(srv.pair.done, ver, .Release)
     wake_follower(srv)
@@ -230,9 +252,9 @@ pub fn refuse_role(srv: Server, why: str) {
 }
 
 fn answer_askers(srv: Server, ver: u64, d: [u8]) {
-    let v: Vec<(u64, u64)> = []
+    let v: Vec<Asker> = []
     std.sync.Mutex.with(srv.pair.goal) { mut g => std.mem.swap(mut v, mut g.asked) }
-    for x in v { if x.1 <= ver { post(srv, .Done, x.0, engine.own(d)) } else { std.sync.Mutex.with(srv.pair.goal) { mut g => g.asked.push(x) } } }
+    for x in v { if x.ver <= ver { post(srv, .Done, x.to, if x.told { [] } else { engine.own(d) }) } else { std.sync.Mutex.with(srv.pair.goal) { mut g => g.asked.push(x) } } }
 }
 
 fn wake_follower(srv: Server) { std.sync.Mutex.with(srv.pair.waker) { mut w => let v = w.view_linear(); if v.len() > 0 { v[0].wake() } } }
@@ -283,18 +305,61 @@ pub fn take_in(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, partin
                     if !good { complain("what ${goal_name(srv)} sends makes no sense here: beginning again with a copy"); s.last = store.NOWHERE; give_up_on(srv, session) }
                     else if r.at < size { wake_follower(srv); return true }
                 }
-                .Beat { us, epoch } => if epoch < s.next && us > r.clock { srv.db.arrived(us / 1000); r.clock = us }
+                .Beat { us, epoch } => if epoch < s.next {
+                    // The first of these comes when all is here that was there when we connected. Whoever sees
+                    // that the link is up may count on that.
+                    let _ = std.sync.Atomic.compare_exchange(srv.pair.link, 3, 4, .AcqRel, .Relaxed)
+                    if us > r.clock { srv.db.arrived(us / 1000); r.clock = us }
+                }
+                .Word => { r.wordy += size; r.words.push(std.mem.take(mut r.hand[r.i].d)) }
                 .Copy { epoch, parted } => if !take_over(srv, mut cx, mut s, mut r, epoch, parted) { give_up_on(srv, session) }
             }
         }
-        if size > r.at { let _ = std.sync.Atomic.fetch_sub(srv.pair.owing, size - r.at, .AcqRel) }
+        let word = match what { .Word => true, _ => false }
+        if size > r.at && !word { let _ = std.sync.Atomic.fetch_sub(srv.pair.owing, size - r.at, .AcqRel) }
         r.i += 1
         r.at = 0
+        r.pass_on(srv, s.next)
         if std.sys.Clock.now() - from > 3_000_000 { wake_follower(srv); return true }
     }
 }
 
-fn goal_name(srv: Server) -> str { let t = ""; std.sync.Mutex.with(srv.pair.goal) { mut g => t = "${g.host}:${g.port}" }; t }
+/// Tells those who listen here, and at the replicas of this server, what was published at the primary
+/// before frame `next`. Nobody can listen for something that has not come in yet, so nobody misses it
+/// when that is given up on because too much piles up.
+fn Reins.pass_on(mut r: Reins, srv: Server, next: u64) needs { std.sys.Stdio } {
+    if r.words.len() == 0 { return }
+    while r.word < r.words.len() {
+        let d = std.mem.take(mut r.words[r.word])
+        let epoch = std.bytes.load_u64_le(d, 0)
+        if epoch >= next { r.words[r.word] = move d; break }
+        let at = 13 + std.bytes.load_u32_le(d, 9).to_u64()
+        let shard = d[8] != 0
+        let name = d.view_of()[13..at]
+        let msg = d.view_of()[at..d.len()]
+        if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 { pass_word(srv, name, msg, shard, epoch) }
+        let _ = publish(srv, name, msg, shard, epoch)
+        r.wordy -= d.len()
+        r.word += 1
+    }
+    if r.wordy > WORDS_MAX {
+        complain("${r.words.len() - r.word} published messages from the primary are dropped: the data they came after is too far behind")
+        r.word = r.words.len()
+        r.wordy = 0
+    }
+    // Those that are done with take no room worth speaking of, until there are many.
+    if r.word == r.words.len() { r.words.clear(); r.word = 0 }
+    else if r.word >= 4096 {
+        let rest: Vec<Vec<u8>> = []
+        for i in r.word..r.words.len() { rest.push(std.mem.take(mut r.words[i])) }
+        r.words = move rest
+        r.word = 0
+    }
+}
+
+const WORDS_MAX: u64 = 67_108_864
+
+pub fn goal_name(srv: Server) -> str { let t = ""; std.sync.Mutex.with(srv.pair.goal) { mut g => t = "${g.host}:${g.port}" }; t }
 
 /// Nothing more from this session: it has to begin anew.
 fn give_up_on(srv: Server, session: u64) { std.sync.Atomic.store(srv.pair.bad, session, .Release); wake_follower(srv) }
@@ -356,7 +421,6 @@ fn take_over(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, epoch: u
         say("took over the copy from ${goal_name(srv)} in ${(std.sys.Clock.now() - from) / 1_000_000} ms${if keep { ". What was here before is in ${cx.conf.dir}/aside" } else { "" }}")
     } else { complain("cannot take over the copy from ${goal_name(srv)}: $why") }
     std.sync.Atomic.store(srv.pair.stand, BEHIND, .SeqCst)
-    // Whoever sees that the link is up may count on answers.
     if why.len() == 0 { let _ = std.sync.Atomic.compare_exchange(srv.pair.link, 2, 3, .AcqRel, .Relaxed) }
     all_stale(srv)
     cx.tick()
@@ -372,9 +436,12 @@ fn take_over(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, epoch: u
 /// second. Call it when all that was logged has been written.
 pub fn tell_time(srv: Server, s: store.Store, mut r: Reins, us: i64) {
     let clock = if s.follows { r.clock } else { us }
-    if clock - r.beat < 100_000 { return }
+    let asked = std.sync.Atomic.load(srv.pair.eager, .Acquire)
+    let eager = asked != 0 && us >= asked
+    if clock - r.beat < 100_000 && !eager { return }
+    if eager { let _ = std.sync.Atomic.compare_exchange(srv.pair.eager, asked, 0, .AcqRel, .Relaxed) }
     r.beat = clock
-    std.sync.Mutex.with(srv.pair.beat) { mut b => b = (clock, s.written) }
+    std.sync.Mutex.with(srv.pair.beat) { mut b => b = Beat { clock, epoch: s.written, at: us } }
     ring_herald(srv)
 }
 
@@ -468,13 +535,17 @@ fn reach(host: str, port: u64, mut why: str) -> Vec<std.os.Fd> needs { std.sys.N
     out
 }
 
+/// Whose answer is waited for. `Hear`: from now on there are messages.
+@derive(Copy, Eq) enum Phase { Auth, Over, Now, Follow, Hear }
+
 /// One stay with the other server.
 struct Stay {
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     tx_at: u64
     part: std.bytes.Bytes  // log that is not a whole frame yet
-    step: u64              // 0 waits for the answer to AUTH, 1 for the one to FOLLOW, 2 hears messages
+    step: Phase
+    over: bool             // begins with handing over
     got: u64
     next: u64              // the frame that should come next
     size: u64              // of the copy
@@ -497,14 +568,20 @@ fn hand_in(srv: Server, ver: u64, session: u64, what: What, move d: Vec<u8>) {
 }
 
 fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u64, session: u64, mark: store.Mark, mut copy: Vec<std.os.Fd>, mut told: str, name: str, l: Ossl, mut veil: Vec<Veil>) -> Visit needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let t = Stay { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0, part: std.bytes.Bytes.new(), step: 1, got: 0, next: mark.epoch + 1, size: 0, epoch: 0, parted: false, why: "", wait: 1000 }
+    let t = Stay { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0, part: std.bytes.Bytes.new(), step: .Follow, over: false, got: 0, next: mark.epoch + 1, size: 0, epoch: 0, parted: false, why: "", wait: 1000 }
     if cx.conf.master_pass.len() > 0 {
-        t.step = 0
+        t.step = .Auth
         if cx.conf.master_user.len() > 0 { t.ask(["AUTH", cx.conf.master_user.clone(), cx.conf.master_pass.clone()]) } else { t.ask(["AUTH", cx.conf.master_pass.clone()]) }
+    }
+    let force = false
+    t.over = hands_over(srv, ver, cx.c.now, mut force)
+    if t.over {
+        if t.step == .Follow { t.step = .Over }
+        t.ask(["FOLLOW", "OVER", origin(srv), "${mark.epoch}", if force { "1" } else { "0" }])
     }
     let hello: Vec<str> = ["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else if cx.conf.tls.links && cx.conf.tls.port > 0 { cx.conf.tls.port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
     if cx.conf.announce_ip.len() > 0 { hello.push(cx.conf.announce_ip.clone()) }
-    t.ask(hello)
+    if !t.over { t.ask(hello) }
     let events: Vec<std.sys.PollEvent> = []
     cx.tick()
     std.sync.Atomic.store(srv.pair.read, 0, .Release)
@@ -517,10 +594,10 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         if std.sync.Atomic.load(srv.pair.bad, .Acquire) >= session { return Visit { why: "", wait: 1000 } }
         cx.refresh(srv)
         cx.tick()
-        if t.step == 2 {
+        if t.step == .Hear {
             // Until it has said that its log goes on from here, or its copy has been taken over, what is
             // here may come from some other server.
-            let old = std.sync.Atomic.load(srv.pair.link, .Acquire) != 3
+            let old = std.sync.Atomic.load(srv.pair.link, .Acquire) < 3
             let ack = (t.got.saturating_sub(std.sync.Atomic.load(srv.pair.owing, .Acquire)), if old { 0 } else { std.sync.Atomic.load(srv.pair.applied, .Acquire) }, if old { 0 } else { std.sync.Atomic.load(srv.disk.synced, .Acquire) })
             if t.tx.len() == 0 && (veil.len() == 0 || veil[0].wire.len() == 0) && (ack.1 != last.1 || ack.2 != last.2 || ack.0.saturating_sub(last.0) >= PIECE || cx.c.now - acked >= 500) {
                 t.ask(["FOLLOW", "ACK", "${ack.0}", "${ack.1}", "${ack.2}"])
@@ -566,13 +643,22 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
             }
         }
         if cx.c.now - heard > cx.conf.link_ms { return Visit { why: "nothing heard for ${cx.conf.link_ms / 1000} seconds", wait: 1000 } }
-        while t.step < 2 && t.why.len() == 0 {
+        while t.step != .Hear && t.why.len() == 0 {
             let .Some(end) = std.bytes.find_byte_opt(t.rx, '\n') else { break }
             let line = std.text.from_utf8_lossy(t.rx.view_of()[0..end]).trim()
             t.rx.consume(end + 1)
+            if t.over && (t.step != .Auth || line.starts_with("-")) {
+                match heard_over(srv, ver, line, cx.c.now) {
+                    .Now => { t.step = .Now; t.ask(["FOLLOW", "NOW"]) }
+                    .Follow => { t.over = false; t.step = .Follow; t.ask(hello) }
+                    .Later => return Visit { why: "", wait: 20 }
+                    .Undone => return Visit { why: "", wait: 0 }
+                }
+                continue
+            }
             t.greet(srv, line, mut told, name, mark)
         }
-        stuck = t.step == 2 && t.why.len() == 0 && t.listen(srv, cx, ver, session, mut copy)
+        stuck = t.step == .Hear && t.why.len() == 0 && t.listen(srv, cx, ver, session, mut copy)
         if t.why.len() > 0 { return Visit { why: t.why.clone(), wait: t.wait } }
     }
 }
@@ -583,16 +669,16 @@ fn Stay.greet(mut t: Stay, srv: Server, line: str, mut told: str, name: str, mar
         let msg = line[1..line.len()].clone()
         t.why = if msg.starts_with("NOAUTH") { "it wants a password: set masterauth" }
             else if msg.starts_with("ERR unknown command") { "it does not know FOLLOW, so it is no BloodKV server. Its data can be brought over with --import" }
-            else if t.step == 0 { "Unable to AUTH to PRIMARY: $msg" }
+            else if t.step == .Auth { "Unable to AUTH to PRIMARY: $msg" }
             else { msg.clone() }
         return
     }
-    if t.step == 0 { t.step = 1; return }
+    if t.step == .Auth { t.step = if t.over { .Over } else { .Follow }; return }
     let w = words(line)
     if w.len() < 4 || w[0] != "+BLOODKV" { t.why = "it answers in a way that makes no sense"; return }
     if w[2] == srv.run_id { t.why = "that is this server itself"; return }
     std.sync.Mutex.with(srv.pair.origin) { mut x => x = w[3].clone() }
-    t.step = 2
+    t.step = .Hear
     say("connected to $name, ${if mark == store.NOWHERE { "from the beginning" } else { "from frame ${mark.epoch + 1} on" }}")
     told = ""
 }
@@ -604,7 +690,7 @@ fn Stay.listen(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, mut cop
     while t.why.len() == 0 && t.rx.len() - at >= 5 {
         let kind = t.rx.view_of()[at]
         let n = std.bytes.load_u32_le(t.rx, at + 1).to_u64()
-        if n > 16 * PIECE { t.why = "it sends something that makes no sense"; break }
+        if n > (if kind == 'p' { WORDS_MAX } else { 16 * PIECE }) { t.why = "it sends something that makes no sense"; break }
         if t.rx.len() - at - 5 < n { break }
         if kind == 'c' {
             // The last copy may still be in use.
@@ -626,6 +712,12 @@ fn Stay.hear(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, kind: u8,
     match kind {
         'h' => std.sync.Atomic.store(srv.pair.link, 3, .Release)
         't' => if n == 16 { hand_in(srv, ver, session, .Beat { us: std.bytes.load_u64_le(t.rx, from).to_i64(), epoch: std.bytes.load_u64_le(t.rx, from + 8) }, []) }
+        'p' => {
+            if n < 13 || std.bytes.load_u32_le(t.rx, from + 9).to_u64() > n - 13 { t.why = "it sends something that makes no sense"; return }
+            let d = engine.own(t.rx.view_of()[from..to])
+            std.sync.Mutex.with(srv.pair.inbox) { mut b => b.list.push(Parcel { ver, session, what: .Word, d: move d }) }
+            ring(srv)
+        }
         'c' => {
             if n != 17 { t.why = "it sends something that makes no sense"; return }
             t.epoch = std.bytes.load_u64_le(t.rx, from)

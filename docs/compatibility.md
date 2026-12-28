@@ -32,8 +32,8 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 
 | | |
 |---|---|
-| **Replication** | Between BloodKV servers only, with the same commands and settings: `REPLICAOF`, `ROLE`, `WAIT`, `INFO replication`. [What is different](replication.md#what-is-different-from-redis). |
-| **Sentinel, Cluster, `FAILOVER`, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
+| **Replication** | Between BloodKV servers only, with the same commands and settings: `REPLICAOF`, `FAILOVER`, `ROLE`, `WAIT`, `INFO replication`. [What is different](replication.md#what-is-different-from-redis). |
+| **Sentinel, Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
 | **Modules** | None can be loaded. JSON documents and vector sets are built in; search indexes, time series and Bloom filters are not there. |
 | **JSON paths** | Everything of RedisJSON's JSONPath but regular expressions (`=~`). |
