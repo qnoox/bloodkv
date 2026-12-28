@@ -6,8 +6,8 @@ from rig import Conn, Err, Server, eq, fails, free_port, main, until
 DEBUG = ("--enable-debug-command", "yes", "--threads", "2")
 
 
-def info(c, name):
-    for l in c.call("INFO", "replication").decode().splitlines():
+def info(c, name, section="replication"):
+    for l in c.call("INFO", section).decode().splitlines():
         if l.startswith(name + ":"):
             return l[len(name) + 1:]
 
@@ -422,6 +422,51 @@ def test_no_changes_without_replicas():
         fails(cx.call("SET", "a", 5), NO)
         eq(cx.call("CONFIG", "SET", "min-replicas-to-write", 0), "OK"); eq(cx.call("SET", "a", 5), "OK")
         y.start(); y.conn().call("REPLICAOF", "127.0.0.1", x.port); same(cx, y.conn())
+
+
+def test_stopping_waits_for_replicas():
+    """So that one of them can take over and nothing is missing."""
+    for how in ("signal", "command", "without a log"):
+        x, y, cx, cy = pair(a=["--appendonly", "no"] if how == "without a log" else [])
+        with x, y:
+            cx.call("SET", "k", 1)
+            until(lambda: cy.call("GET", "k") == b"1")
+            y.p.send_signal(signal.SIGSTOP)
+            for i in range(300): cx.call("INCR", "k")
+            other, third, writer = x.conn(), x.conn(), x.conn()
+            fails(other.call("SHUTDOWN", "ABORT"), "ERR No shutdown in progress."); fails(other.call("SHUTDOWN", "ABORT", "NOW"), "ERR syntax error")
+            assert "shutdown_in_milliseconds" not in other.call("INFO").decode()
+            if how == "signal": x.p.send_signal(signal.SIGTERM)
+            else: cx.send("SHUTDOWN"); third.send("SHUTDOWN")
+            ms = until(lambda: info(other, "shutdown_in_milliseconds", "server")); assert 8000 < int(ms) <= 10000, ms
+            # it can still be read from, changes wait
+            eq(other.call("GET", "k"), b"301"); writer.send("INCR", "k")
+            time.sleep(0.1); eq(other.call("GET", "k"), b"301"); assert x.p.poll() is None
+            if how == "command":
+                eq(other.call("SHUTDOWN", "ABORT"), "OK")
+                for c in (cx, third): fails(c.read(), "ERR Errors trying to SHUTDOWN. Check logs.")
+                eq(writer.read(), 302); assert info(other, "shutdown_in_milliseconds", "server") is None
+                cx.send("SHUTDOWN"); time.sleep(0.1); assert x.p.poll() is None
+            y.p.send_signal(signal.SIGCONT)
+            eq(x.p.wait(5), 0)
+            eq(cy.call("REPLICAOF", "NO", "ONE"), "OK"); eq(cy.call("GET", "k"), b"302" if how == "command" else b"301")
+            assert "waiting for replicas before stopping: 127.0.0.1:%d" % y.port in x.output(), x.output()
+            x.start()
+    # not for ever, and not when told so
+    x, y, cx, cy = pair(a=["--shutdown-timeout", "1"])
+    with x, y:
+        y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
+        t = time.time(); x.p.send_signal(signal.SIGTERM); eq(x.p.wait(5), 0); assert 0.9 < time.time() - t < 2, time.time() - t
+        assert "stopping, although not every replica has the last changes: 127.0.0.1:%d" % y.port in x.output(), x.output()
+        for first, then in (("NOW", None), (None, "NOW"), ("FORCE", None)):
+            y.p.send_signal(signal.SIGCONT); x.start(); cx = x.conn(); until(lambda: info(cx, "connected_slaves") == "1"); cx.call("CONFIG", "SET", "shutdown-timeout", 30)
+            cx.call("INCR", "k"); eq(cx.call("WAIT", 1, 5000), 1)
+            y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
+            t = time.time(); cx.send("SHUTDOWN", *([first] if first else []))
+            if then: time.sleep(0.2); x.conn().send("SHUTDOWN", then)
+            eq(x.p.wait(5), 0); assert time.time() - t < 1.5, time.time() - t
+        y.p.send_signal(signal.SIGCONT)
+        x.start()
 
 
 def test_functions_come_and_go():

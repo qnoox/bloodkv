@@ -435,16 +435,55 @@ fn wait_for_end(srv: Server, move watch: Option<std.sys.SignalWatcher>) -> u64 n
     let cx = Cx.new(srv, 0)
     let how: u64 = 0
     loop {
-        how = std.sync.Atomic.swap(srv.quit, 0, .AcqRel)
-        if sigs.len() > 0 {
-            let hit = (try std.sys.Signals.try_recv(sigs.view_linear()[0])).ok()
-            if hit is .Some(x) { if x is .Some(s) { cx.refresh(srv); how = how | if s == .Int { cx.conf.on_int } else { cx.conf.on_term } } }
+        how = asked(srv, mut cx, sigs)
+        if (how & Q_ABORT) != 0 { go_on(srv) } else if how != 0 && rehearse(srv, how) {
+            let more = if (how & (Q_NOW | Q_FORCE)) != 0 { Q_NOW } else { see_off(srv, mut cx, sigs) }
+            if (more & Q_ABORT) == 0 { how = how | more; break }
+            say("not stopping after all")
+            go_on(srv)
         }
-        if how != 0 && rehearse(srv, how) { break }
         std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
     }
     sigs.drain_with { move w => let _ = try std.sys.Signals.close(move w) }
     how
+}
+
+/// Whether somebody wants the server to stop, and how: Q_... or 0.
+fn asked(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals } {
+    let how = std.sync.Atomic.swap(srv.quit, 0, .AcqRel)
+    if sigs.len() > 0 {
+        let hit = (try std.sys.Signals.try_recv(sigs.view_linear()[0])).ok()
+        if hit is .Some(x) { if x is .Some(s) { cx.refresh(srv); how = how | if s == .Int { cx.conf.on_int } else { cx.conf.on_term } } }
+    }
+    how
+}
+
+/// Everything is written down and nothing changes any more. Replicas get a moment to catch up, so that
+/// one of them can take over without anything missing. Says why that ended, if somebody asked.
+fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+    cx.refresh(srv)
+    if cx.conf.linger == 0 || stand(srv) != ALONE { return 0 }
+    let last = srv.db.newest()
+    cx.tick()
+    let until = cx.c.now + cx.conf.linger * 1000
+    let from = std.sys.Clock.now() / 1_000_000
+    let told = false
+    let more = asked(srv, mut cx, sigs)
+    loop {
+        let late = laggards(srv, last)
+        if late.len() == 0 && (more & Q_ABORT) == 0 { if told { say("the replicas have everything") }; break }
+        let ms = (std.sys.Clock.now() / 1_000_000 - from).to_i64()
+        if ms >= cx.conf.linger * 1000 || (more & (Q_NOW | Q_FORCE | Q_ABORT)) != 0 {
+            if (more & Q_ABORT) == 0 { complain("stopping, although not every replica has the last changes: ${std.text.join(late, ", ")}") }
+            break
+        }
+        std.sync.Atomic.store(srv.disk.until, until, .Release)
+        if !told && ms > 50 { say("waiting for replicas before stopping: ${std.text.join(late, ", ")}"); told = true }
+        std.sys.Clock.sleep(std.time.Duration { ns: if ms < 20 { 200_000 } else { 5_000_000 } })
+        more = asked(srv, mut cx, sigs)
+    }
+    std.sync.Atomic.store(srv.disk.until, 0, .Release)
+    more
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
