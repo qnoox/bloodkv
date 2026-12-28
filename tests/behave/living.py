@@ -450,4 +450,20 @@ def test_random_numbers_in_scripts():
         eq(len({s.conn().call("EVAL", "math.randomseed(5) return tostring(math.random())", 0) for _ in range(20)}), 1)
 
 
+def test_scripts_free_what_they_no_longer_use():
+    """Each loop makes more than a script may hold at once, but holds little at any time."""
+    with Server("--threads", "2", "--save", "") as s:
+        c = s.client(); c.call("rpush", "l", *range(100)); c.call("set", "k", "v")
+        eq(c.call("eval", "local t for i = 1, 3000000 do t = {i} end return t[1]", 0), 3000000)
+        eq(c.call("eval", "local n = 0 for i = 1, 200000 do n = n + #redis.call('LRANGE', KEYS[1], 0, -1) end return n", 1, "l"), 20000000)
+        eq(c.call("eval", "return select(2, pcall(function() local t for i = 1, 200000 do t = redis.call('LRANGE', KEYS[1], 0, -1) end return t[100] end))", 1, "l"), b"99")
+        eq(c.call("eval", "local t for i = 1, 200000 do t = cjson.decode(ARGV[1]) end return t.a[3] .. t.b.c", 0, '{"a":[1,2,3],"b":{"c":"d"}}'), b"3d")
+        if os.path.exists("/proc/self/status"):
+            peak = [int(l.split()[1]) for l in open(f"/proc/{s.p.pid}/status") if l.startswith("VmHWM")][0] // 1024
+            assert peak < 150, f"{peak} MB"
+        # What a script does hold still has a limit, and the next one starts afresh.
+        fails(c.call("eval", "local t = {} for i = 1, 10000000 do t[i] = {i} end return 1", 0), "ERR")
+        eq(c.call("eval", "local t = {} for i = 1, 100000 do t[i] = {i} end return #t", 0), 100000)
+
+
 if __name__ == "__main__": main(globals())
