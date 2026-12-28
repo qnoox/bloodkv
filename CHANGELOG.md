@@ -7,6 +7,7 @@
 - BloodKV runs on every 64-bit x86 and ARM processor. Before, it needed AVX2 on x86, and on ARM it crashed on a Raspberry Pi 4. `make CPU=native` builds for the machine at hand; that makes searching vectors about a third faster and `BITCOUNT` three times.
 - Trouble with the disk shows in the server's output.
 - With `appendonly no` and `save` points, stopping makes a last snapshot. Before, changes since the last one were lost. `save` points set with `CONFIG SET` count, too.
+- What `SAVE` wrote is there after a restart also with `appendonly no` and no `save` points. Before, the server started empty and left the file unread.
 - Stopping no longer cuts a short script off in the middle.
 - `CLIENT PAUSE` holds writes that come over HTTP.
 - `maxmemory` holds for every kind of data. Before, `used_memory` left out what the allocator adds, and a server full of small hashes took more than twice its limit. `used_memory` and `MEMORY USAGE` now show larger numbers for the same data.
