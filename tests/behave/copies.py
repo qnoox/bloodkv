@@ -391,10 +391,11 @@ def test_wait_does_not_count_old_data():
 
 
 def test_who_counts_as_a_replica():
-    """One that is still getting its copy does not, whatever it claims to have. This replica is made by hand."""
+    """One that has not caught up yet does not. This replica is made by hand."""
     with Server(*DEBUG) as x:
         c, f = x.conn(), x.conn()
         for i in range(500): c.call("SET", "k%d" % i, "v" * 200)
+        eq(c.call("WAITAOF", 1, 0, 5000), [1, 0])
         eq(c.call("CONFIG", "SET", "min-replicas-to-write", 1), "OK")
         f.send("FOLLOW", 1, 7777, 0, 0, 0)
         assert f.line().startswith(b"+BLOODKV 1 ")
@@ -415,10 +416,12 @@ def test_who_counts_as_a_replica():
             if kind == b"s": got += len(d)
         assert got > 0
         seen = lambda: (info(c, "slave0").split(",")[2], info(c, "min_slaves_good_slaves"))
-        f.send("FOLLOW", "ACK", got - 1, 10**9, 10**9)
-        time.sleep(0.1)
-        eq(seen(), ("state=send_bulk", "0")); fails(c.call("SET", "a", 1), "NOREPLICAS"); eq(c.call("WAIT", 1, 50), 0)
-        f.send("FOLLOW", "ACK", got, epoch, epoch)
+        top = int(info(c, "master_repl_offset"))
+        for has in (0, top - 1):  # it has all bytes and takes them over; it still replays the log
+            f.send("FOLLOW", "ACK", got, has, has)
+            time.sleep(0.1)
+            eq(seen(), ("state=send_bulk", "0")); fails(c.call("SET", "a", 1), "NOREPLICAS"); eq(c.call("WAIT", 1, 50), 0)
+        f.send("FOLLOW", "ACK", got, top, top)
         until(lambda: seen() == ("state=online", "1"))
         eq(c.call("SET", "a", 1), "OK"); eq(c.call("WAIT", 1, 50), 0)
         now = info(c, "master_repl_offset"); assert int(now) > epoch
@@ -426,6 +429,24 @@ def test_who_counts_as_a_replica():
         eq(c.call("WAITAOF", 1, 1, 50), [1, 0]); f.send("FOLLOW", "ACK", got, now, now); eq(c.call("WAITAOF", 1, 1, 5000), [1, 1])
         f.close()
         until(lambda: info(c, "connected_slaves") == "0"); fails(c.call("SET", "a", 1), "NOREPLICAS")
+
+
+def test_what_a_replica_says_of_itself():
+    """What it holds from elsewhere is nothing its new primary may count on. This primary is made by hand."""
+    with Server(*DEBUG) as y, socket.socket() as s:
+        c = y.conn()
+        for i in range(50): c.call("SET", "own", i); time.sleep(0.002)
+        s.bind(("127.0.0.1", 0)); s.listen()
+        c.call("REPLICAOF", "127.0.0.1", s.getsockname()[1])
+        p, _ = s.accept(); p.settimeout(5)
+        f = Conn.__new__(Conn); f.s, f.buf = p, b""
+        hello = f.read(); eq((hello[:2], int(hello[3]) > 10), ([b"FOLLOW", b"1"], True))
+        p.sendall(b"+BLOODKV 1 %s %s\r\n" % (b"a" * 40, b"a" * 40))
+        for _ in range(3): eq(f.read(), [b"FOLLOW", b"ACK", b"0", b"0", b"0"])
+        # and when its own log goes on here, it is
+        p.sendall(b"h" + bytes(4))
+        while (r := f.read())[3] == b"0": pass
+        eq(r, [b"FOLLOW", b"ACK", b"0", hello[3], hello[3]])
 
 
 def test_no_changes_without_replicas():
