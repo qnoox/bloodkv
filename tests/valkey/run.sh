@@ -26,17 +26,17 @@ one() { # number, unit
   local d="$work/run$1" out; out="$work/out/$(echo "$2" | tr / _).txt"
   mkdir -p "$d/src"
   [ -d "$d/tests" ] || { cp -r "$src/tests" "$d/"; cp "$src/runtest" "$d/"; }
-  # A few blocks set up a replica without the tag that says so.
-  sed -i -E '/start_server \{tags \{"external:skip"\}\} \{/{N;/set (master|primary)/s/"external:skip"/"repl external:skip"/}' "$d"/tests/unit/type/stream-cgroups.tcl
+  # The second way Valkey has to send a copy, and a line in its log. Ours is on the other output.
+  sed -i '/dual-channel-replication-enabled/d; /Unable to AUTH to PRIMARY/d' "$d"/tests/unit/auth.tcl
   # No MIGRATE, and no step by step debugger for scripts: leave out just those lines and blocks.
   sed -i '/ACL DRYRUN command-test MIGRATE/d' "$d"/tests/unit/acl-v2.tcl
-  sed -i '/script_compatibility_api == "redis"} {/{n;s/scripting external:skip/scripting repl external:skip/}; s/scripting needs:debug external:skip/scripting repl external:skip/' "$d"/tests/unit/scripting.tcl
+  sed -i '/script_compatibility_api == "redis"} {/{n;s/scripting external:skip/scripting debugger external:skip/}; s/scripting needs:debug external:skip/scripting debugger external:skip/' "$d"/tests/unit/scripting.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
   # What this unit expects of the memory in use holds only where clients that left are gone before the next command.
   [ "$2" != unit/maxmemory ] || grep -q '^threads 1' "$d/tests/assets/default.conf" || echo "threads 1" >> "$d/tests/assets/default.conf"
   local from=$SECONDS
   (cd "$d" && timeout "${LIMIT:-600}" ./runtest --single "$2" --clients 1 --baseport $((base + $1 * 200)) --portcount 150 \
-    --tags "-needs:repl -repl -cluster -large-memory -tls" --ignore-encoding --skipfile "$work/skip.txt" ${ARGS:-} > "$out" 2>&1)
+    --tags "-debugger -cluster -large-memory -tls" --ignore-encoding --skipfile "$work/skip.txt" ${ARGS:-} > "$out" 2>&1)
   local code=$?
   printf '%-28s %4s passed %3s failed  %3ss  %s\n' "$2" "$(grep -ac '^\[ok\]' "$out")" "$(grep -ac '^\[err\]' "$out")" $((SECONDS - from)) \
     "$([ $code = 0 ] && echo ok || grep -a 'exception\|TIMEOUT\|Can.t start' "$out" | head -1 | cut -c1-160)"

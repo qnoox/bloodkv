@@ -490,6 +490,7 @@ def test_settings():
         until(lambda: not up(cy))
         fails(cy.call("GET", "a"), "MASTERDOWN"); eq(cy.call("INFO", "replication")[:13], b"# Replication")
         fails(cy.call("EVAL", "return 1", 0), "MASTERDOWN"); fails(cy.call("PING"), "MASTERDOWN")
+        eq((cy.call("ECHO", "x"), cy.call("WATCH", "a"), cy.call("UNWATCH"), cy.call("EVAL", "#!lua flags=allow-stale,no-writes\nreturn redis.call('ECHO', 'x')", 0)), (b"x", "OK", "OK", b"x"))
         eq(cy.call("EVAL", "#!lua flags=allow-stale,no-writes\nreturn 1", 0), 1)
         fails(cy.call("EVAL", "#!lua flags=allow-stale,no-writes\nreturn redis.call('GET', KEYS[1])", 1, "a"), "ERR Can not execute the command on a stale replica")
         cy.call("CONFIG", "SET", "replica-serve-stale-data", "yes")
