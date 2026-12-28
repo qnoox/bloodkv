@@ -424,6 +424,25 @@ def test_no_changes_without_replicas():
         y.start(); y.conn().call("REPLICAOF", "127.0.0.1", x.port); same(cx, y.conn())
 
 
+def test_what_there_is_to_know_about_them():
+    x, y, cx, cy = pair()
+    with x, y:
+        cx.call("SET", "a", 1); same(cx, cy)
+        syncs = lambda: tuple(int(info(cx, "sync_" + n, "stats")) for n in ("full", "partial_ok", "partial_err"))
+        eq(syncs(), (1, 0, 0))
+        assert b"flags=S" in cx.call("CLIENT", "LIST", "TYPE", "replica"); assert b"flags=S" not in cx.call("CLIENT", "LIST", "TYPE", "normal")
+        eq(cx.call("CLIENT", "KILL", "TYPE", "normal"), 0)
+        for n, kind in enumerate(("replica", "slave")):
+            eq(cx.call("CLIENT", "KILL", "TYPE", kind), 1)
+            until(lambda: syncs() == (1, n + 1, 0))
+            same(cx, cy)
+        eq((info(cx, "connected_slaves"), info(cx, "connected_clients", "clients")), ("1", "1"))
+        # one that has something else of its own
+        cy.call("REPLICAOF", "NO", "ONE"); cy.call("SET", "b", 1); cx.call("SET", "c", 1); cy.call("REPLICAOF", "127.0.0.1", x.port)
+        same(cx, cy)
+        eq(syncs(), (2, 2, 1))
+
+
 def test_stopping_waits_for_replicas():
     """So that one of them can take over and nothing is missing."""
     for how in ("signal", "command", "without a log"):
