@@ -1,6 +1,6 @@
 """RESTORE takes bytes from anyone. Damaged values of every type, with a checksum that is right
 again, must be refused or give a value that every command can live with. Never may the server stop."""
-import base64, json, os, random, struct
+import base64, json, os, random, struct, time
 from rig import *
 
 rnd = random.Random(int(os.environ.get("SEED", 11)))
@@ -92,6 +92,20 @@ def test_valkeys(r):
     eq(r.call("XPENDING", "stream", "g1")[0], 2)
     eq(r.call("PFCOUNT", "hll-sparse"), 3)
     assert try_all(r, all, 150 * TIMES) > 300
+
+
+def test_marks_that_do_not_fit(r):
+    """Every kind says of itself that it has fields that expire. The sweep for old keys must not believe it."""
+    n = 0
+    for kind in range(24):
+        for tail in (b"\x01\xb1", b"\x0b\x00"):
+            for body in (b"\x01a", b"\x01\x01a", b"\x01\x01a\x01b\x00"):
+                n += r.call("RESTORE", "x%d%d%d" % (kind, tail[0], len(body)), 100000, seal(bytes([kind, 4]) + body + tail)) == "OK"
+    assert n > 5, n
+    for i in range(3000): r.call("SET", "t%d" % i, i, "PX", 1 + i % 500)
+    time.sleep(1.5)
+    eq(r.call("DBSIZE"), n)
+    r.call("FLUSHALL")
 
 
 def test_noise(r):

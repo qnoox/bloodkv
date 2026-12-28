@@ -11,6 +11,7 @@
 - After a crash and a restart, a power cut within the next moments could leave a gap in the log. The end of the old log is now synced first.
 - `EXISTS`, `TYPE` and others no longer show a hash whose fields have all expired.
 - How often a stream entry was delivered survives a restart exactly.
+- A forged payload for `RESTORE` can no longer bring the server down.
 - `LMOVE`, `RPOPLPUSH` and `SMOVE` no longer bring the server down when the key they move to has just expired.
 - A full disk: the server no longer stops while acknowledged writes are in memory only, and says so. `SHUTDOWN FORCE` and `shutdown-on-sigterm force` stop it anyway, with exit code 1. Once there is room, the log goes on where it stopped; before, that took a whole new snapshot, and every try in vain left an empty file behind.
 - A snapshot that does not fit on the disk no longer stops writes while the log is fine.

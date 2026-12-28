@@ -256,6 +256,8 @@ def test_a_replica_on_a_full_disk():
         for i in range(100):
             x.call("set", "m%d" % i, "x" * 1000)
         time.sleep(0.5)
+        # Nor does the primary wait for that disk for ever.
+        x.call("config", "set", "shutdown-timeout", 1)
         a.stop()
         eq(y.call("replicaof", "no", "one"), "OK")
         eq([i for i in range(100) if y.call("exists", "m%d" % i) != 1], [])
@@ -273,7 +275,7 @@ def test_a_copy_that_does_not_fit():
         x, y = a.client(), d.s.client()
         for i in range(100):
             x.call("set", "k%d" % i, os.urandom(10_000))
-        x.call("bgsave")
+        x.call("save")
         y.call("set", "own", 1)
         d.fill(spare=300_000)
         eq(y.call("replicaof", "127.0.0.1", a.port), "OK")
