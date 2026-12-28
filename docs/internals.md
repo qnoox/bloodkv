@@ -48,7 +48,9 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 
 ## Memory
 
-A key with a small value takes a slot of a flat array and one allocation. Small hashes, lists, sets and sorted sets are packed into one block each and become proper structures when they grow. Hash tables are flat and open-addressed, sorted sets a tree with counts for ranks, keys are hashed with SipHash and a random key so that nobody can choose names that collide.
+A key with a string takes a slot of a flat array and one block of memory that holds both. In a hash, a set, a sorted set or a list every field, member or item is one block. Hash tables are flat and open-addressed; up to 8 entries need no table and are just looked through. A sorted set also keeps its members' numbers in order, in blocks of up to 256, so a rank is a sum over the sizes of the blocks before it. Keys are hashed with SipHash and a random key so that nobody can choose names that collide.
+
+`used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey.
 
 ## Tests
 
