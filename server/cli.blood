@@ -2,7 +2,7 @@
 namespace server
 
 /// Where a tool connects to, and what its arguments left over.
-struct Remote { host: str, port: u64, user: str, pass: str, db: u64, v2: bool, raw: bool, stdin: bool, rest: Vec<str> }
+struct Remote { host: str, port: u64, user: str, pass: str, db: u64, v2: bool, raw: bool, stdin: bool, rest: Vec<str>, armor: Armor = Armor {} }
 
 const CLI_HELP: str = "talk to a server
 
@@ -15,16 +15,24 @@ options:
   -h HOST        127.0.0.1 by default
   -p PORT        6379 by default
   -s PATH        a unix socket instead
-  -u URL         redis://user:password@host:port/db
+  -u URL         redis://user:password@host:port/db, or rediss:// for TLS
   -a PASSWORD    better: BLOODKV_PASSWORD in the environment
   --user NAME    default by default
   -n DB          which database
   -x             read the last argument from standard input
   -2             speak RESP2
-  --raw          print values as they are, as when the output is no terminal"
+  --raw          print values as they are, as when the output is no terminal
+
+encryption, any of these turns it on:
+  --tls            with the authorities this system trusts
+  --cacert FILE    trust the authorities in this file, or with --cacertdir in this directory
+  --cert FILE      show this certificate, with the private key from --key FILE
+  --sni NAME       the name the server's certificate has to have, HOST by default
+  --insecure       take any certificate, for tests: somebody in between could read along
+  --tls-ciphers and --tls-ciphersuites take lists as OpenSSL knows them"
 
 /// Reads the options that come before the command.
-fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env } fails { engine.Bad } {
+fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env, Crypt } fails { engine.Bad } {
     let r = Remote { host: "127.0.0.1", port: 6379, user: "default", pass: "", db: 0, v2: false, raw: false, stdin: false, rest: [] }
     for name in ["REDISCLI_AUTH", "BLOODKV_PASSWORD"] { if std.sys.Env.var_non_empty(name) is .Some(p) { r.pass = move p } }
     let i: u64 = 0
@@ -37,6 +45,8 @@ fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env } fails { en
             "-3" => continue
             "--raw" => { r.raw = true; continue }
             "-x" => { r.stdin = true; continue }
+            "--tls" => { r.armor.on = true; continue }
+            "--insecure" => { r.armor.on = true; r.armor.conf.clients = "no"; continue }
             _ => {}
         }
         if i == a.len() { fail engine.Bad { msg: "$o needs a value" } }
@@ -50,10 +60,22 @@ fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env } fails { en
             "--user" => r.user = move x
             "-n" => r.db = engine.parse_uint(x) ?? fail engine.Bad { msg: "-n takes the number of a database" }
             "-u" => read_url(x, mut r)?
+            "--cacert" => { r.armor.on = true; r.armor.conf.ca = move x }
+            "--cacertdir" => { r.armor.on = true; r.armor.conf.ca_dir = move x }
+            "--cert" => { r.armor.on = true; r.armor.conf.own_cert = move x }
+            "--key" => { r.armor.on = true; r.armor.conf.own_key = move x }
+            "--sni" => { r.armor.on = true; r.armor.name = move x }
+            "--tls-ciphers" => { r.armor.on = true; r.armor.conf.ciphers = move x }
+            "--tls-ciphersuites" => { r.armor.on = true; r.armor.conf.suites = move x }
             _ => fail engine.Bad { msg: "there is no option $o, see bloodkv $own --help" }
         }
     }
     for j in i..a.len() { r.rest.push(a[j].clone()) }
+    if r.armor.on {
+        if (r.armor.conf.own_cert.len() > 0) != (r.armor.conf.own_key.len() > 0) { fail engine.Bad { msg: "--cert and --key belong together" } }
+        let c = r.armor.conf.clone()
+        r.armor.ctx = Crypt.make(mut r.armor.lib, c, true)?
+    }
     r
 }
 
@@ -68,7 +90,7 @@ fn read_url(t: str, mut r: Remote) fails { engine.Bad } {
     let d: [u8] = t
     let from = std.bytes.find(d, 0, d.len(), b"://")
     if from == d.len() { fail engine.Bad { msg: "an address looks like redis://user:password@host:port/db" } }
-    if d.starts_with(b"rediss") || d.starts_with(b"valkeys") { fail engine.Bad { msg: "encrypted connections are not supported yet" } }
+    if d.starts_with(b"rediss") || d.starts_with(b"valkeys") { r.armor.on = true }
     let rest: Vec<u8> = engine.own(d[from + 3..d.len()])
     if std.bytes.rfind(rest, b"@") is .Some(at) {
         let who: Vec<u8> = engine.own(rest[0..at])
@@ -90,7 +112,7 @@ fn read_url(t: str, mut r: Remote) fails { engine.Bad } {
 // ---- the connection ----
 
 /// A connection that waits for its answers. `at` is where the unread part of `rx` starts.
-linear struct Link { fd: std.os.Fd, rx: std.bytes.Bytes, at: u64 }
+linear struct Link { fd: std.os.Fd, rx: std.bytes.Bytes, at: u64, lib: Ossl, veil: Vec<Veil> }
 
 fn dial(host: str, port: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
     if host.contains("/") { return try { std.sys.Unix.connect(host)? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "cannot reach $host: $kind" } } }
@@ -111,15 +133,15 @@ fn dial(host: str, port: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Unix, st
 fn Remote.name(r: Remote) -> str { if r.host.contains("/") { r.host.clone() } else { "${r.host}:${r.port}" } }
 
 /// Connects and introduces itself. A server that does not know HELLO is spoken to the old way.
-fn link(r: Remote) -> Link needs { std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
-    let l = Link { fd: dial(r.host, r.port)?, rx: std.bytes.Bytes.new(), at: 0 }
+fn link(r: Remote) -> Link needs { Crypt, std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
+    let l = Link { fd: dial(r.host, r.port)?, rx: std.bytes.Bytes.new(), at: 0, lib: r.armor.lib, veil: [] }
     let bad = ""
-    try { l.greet(r, mut bad)? } catch { engine.Bad { msg } => bad = msg.clone() }
+    try { l.veil = r.armor.wrap(l.fd, r.host)?; l.greet(r, mut bad)? } catch { engine.Bad { msg } => bad = msg.clone() }
     if bad.len() > 0 { l.close(); fail engine.Bad { msg: move bad } }
     l
 }
 
-fn Link.greet(mut l: Link, r: Remote, mut bad: str) needs { std.sys.Net } fails { engine.Bad } {
+fn Link.greet(mut l: Link, r: Remote, mut bad: str) needs { Crypt, std.sys.Net } fails { engine.Bad } {
     let known = false
     if !r.v2 {
         let a: Vec<Vec<u8>> = [engine.own(b"HELLO"), engine.own(b"3")]
@@ -143,8 +165,9 @@ fn Link.greet(mut l: Link, r: Remote, mut bad: str) needs { std.sys.Net } fails 
 /// The text of a one-line reply.
 fn line_of(d: [u8]) -> str { std.text.from_utf8_lossy(d[1..std.num.max(d.len(), 3) - 2]) }
 
-fn Link.close(move l: Link) needs { std.sys.Net } {
-    let Link { fd, .. } = move l
+fn Link.close(move l: Link) needs { Crypt, std.sys.Net } {
+    let Link { fd, lib, veil, .. } = move l
+    for v in mut veil { Crypt.bye(lib, mut v); let _ = try pass_on(fd, mut v); Crypt.drop(lib, mut v) }
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -153,16 +176,15 @@ fn put_request(mut b: std.bytes.Bytes, a: [Vec<u8>]) {
     for x in a { b.push_bytes("$$${x.len()}\r\n"); b.push_bytes(x); b.push_bytes(b"\r\n") }
 }
 
-fn Link.send(mut l: Link, d: [u8]) needs { std.sys.Net } fails { engine.Bad } {
-    try { std.sys.Net.send(l.fd, d)? } catch { std.sys.IoError { .. } => fail engine.Bad { msg: "the server closed the connection" } }
+fn Link.send(mut l: Link, d: [u8]) needs { Crypt, std.sys.Net } fails { engine.Bad } {
+    say_all(l.fd, l.lib, mut l.veil, d)?
 }
 
 /// The next whole reply, as it came.
-fn Link.hear(mut l: Link) -> Vec<u8> needs { std.sys.Net } fails { engine.Bad } {
+fn Link.hear(mut l: Link) -> Vec<u8> needs { Crypt, std.sys.Net } fails { engine.Bad } {
     let s = Scan { at: l.at, left: [] }
     while !s.go(l.rx) {
-        let n = try { std.sys.Net.recv_upto(l.fd, mut l.rx, 262_144)? } catch { std.sys.IoError { .. } => 0 }
-        if n == 0 { fail engine.Bad { msg: "the server closed the connection" } }
+        if hear_some(l.fd, l.lib, mut l.veil, mut l.rx)? == 0 { fail engine.Bad { msg: "the server closed the connection" } }
     }
     let out = engine.own(l.rx.view_of()[l.at..s.at])
     l.at = s.at
@@ -170,7 +192,7 @@ fn Link.hear(mut l: Link) -> Vec<u8> needs { std.sys.Net } fails { engine.Bad } 
     out
 }
 
-fn Link.ask(mut l: Link, a: [Vec<u8>]) -> Vec<u8> needs { std.sys.Net } fails { engine.Bad } {
+fn Link.ask(mut l: Link, a: [Vec<u8>]) -> Vec<u8> needs { Crypt, std.sys.Net } fails { engine.Bad } {
     let b = std.bytes.Bytes.new()
     put_request(mut b, a)
     l.send(b)?
@@ -329,7 +351,7 @@ fn goes_on(a: [Vec<u8>]) -> bool {
     match engine.lower(a[0]) { "subscribe" | "psubscribe" | "ssubscribe" | "monitor" => true, _ => false }
 }
 
-pub fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+pub fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engine.Bad } {
     if a.len() > 0 && a[0] == "--help" { say("bloodkv cli — $CLI_HELP"); return 0 }
     let r = read_remote(a, "cli")?
     let screen = std.sys.Stdio.is_tty(1)
@@ -369,7 +391,7 @@ fn print_reply(k: Look, x: [u8]) needs { std.sys.Stdio } {
 }
 
 /// Commands from a file or a pipe: whatever lines are there go out together. Ends with 1 when one failed.
-fn from_input(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+fn from_input(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
     let l = link(r)?
     let code: u8 = 0
     let bad: Option<str> = .None
@@ -432,7 +454,7 @@ fn Screen.print(s: Screen, d: [u8]) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(o)
 }
 
-fn prompt(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad } {
+fn prompt(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
     let l = link(r)?
     let db = r.db
     let past: Vec<Vec<u8>> = []
@@ -467,7 +489,7 @@ fn prompt(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad
                 if ms >= 500 { s.print("(${ms / 1000}.${(ms % 1000) / 100} s)\n") }
                 break
             }
-            let again = Remote { host: r.host.clone(), port: r.port, user: r.user.clone(), pass: r.pass.clone(), db, v2: r.v2, raw: r.raw, stdin: false, rest: [] }
+            let again = Remote { host: r.host.clone(), port: r.port, user: r.user.clone(), pass: r.pass.clone(), db, v2: r.v2, raw: r.raw, stdin: false, rest: [], armor: r.armor.clone() }
             let got: Option<Link> = try { .Some(link(again)?) } catch { engine.Bad { msg } => { bad = msg.clone(); .None } }
             match move got {
                 .Some(n) => { let old = std.mem.replace(mut l, move n); old.close(); live = true }
@@ -483,7 +505,7 @@ fn prompt(r: Remote, look: Look) -> u8 needs { std.sys.Host } fails { engine.Bad
 }
 
 /// Sends one command and prints what comes back.
-fn Link.talk(mut l: Link, w: [Vec<u8>], look: Look, s: Screen, mut db: u64) needs { std.sys.Net, std.sys.Stdio } fails { engine.Bad } {
+fn Link.talk(mut l: Link, w: [Vec<u8>], look: Look, s: Screen, mut db: u64) needs { Crypt, std.sys.Net, std.sys.Stdio } fails { engine.Bad } {
     let b = std.bytes.Bytes.new()
     put_request(mut b, w)
     l.send(b)?

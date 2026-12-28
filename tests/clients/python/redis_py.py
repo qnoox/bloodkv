@@ -66,4 +66,21 @@ async def later():
 
 
 asyncio.run(later())
+
+
+def encrypted(port, ca):
+    for proto in (2, 3):
+        s = redis.Redis(host="localhost", port=port, ssl=True, ssl_ca_certs=ca, protocol=proto); big = b"x" * 300_000
+        eq(s.set("big", big), True); eq(s.get("big"), big)
+        p = s.pipeline(transaction=False)
+        for i in range(1000): p.set("e%d" % i, i)
+        eq(p.execute(), [True] * 1000)
+        with s.pubsub(ignore_subscribe_messages=True) as sub:
+            sub.subscribe("quiet"); sub.get_message(timeout=1); eq(r.publish("quiet", "hi"), 1); eq(sub.get_message(timeout=1)["data"], b"hi")
+    eq(redis.Redis.from_url("rediss://localhost:%d" % port, ssl_ca_certs=ca).ping(), True)
+    try: redis.Redis(host="localhost", port=port, ssl=True).ping(); eq(0, 1)
+    except redis.ConnectionError as e: eq("certificate" in str(e).lower(), True)
+
+
+if os.environ.get("TLS_PORT"): encrypted(int(os.environ["TLS_PORT"]), os.environ["CA"])
 print("redis-py %s: %d checks" % (redis.__version__, n))

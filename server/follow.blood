@@ -385,7 +385,7 @@ const T_LINK: u64 = 1
 /// How it went with the other server.
 struct Visit { why: str, wait: i64 }
 
-pub fn follower(srv: Server, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+pub fn follower(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let cx = Cx.new(srv, id)
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { complain("cannot follow another server: the system does not let us wait for it"); return } }
     try { let w = p.waker(std.sys.Token { raw: T_WAKE })?; std.sync.Mutex.with(srv.pair.waker) { mut v => v.push_linear(move w) } } catch { std.sys.IoError { .. } => {} }
@@ -425,21 +425,29 @@ pub fn follower(srv: Server, id: u64) needs { std.sys.Net, std.sys.Poll, std.sys
 }
 
 /// Finds the other server and stays with it until one of the two has enough.
-fn visit(srv: Server, mut cx: Cx, mut p: std.sys.Poller, host: str, port: u64, ver: u64, session: u64, mark: store.Mark, mut told: str) -> Visit needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn visit(srv: Server, mut cx: Cx, mut p: std.sys.Poller, host: str, port: u64, ver: u64, session: u64, mark: store.Mark, mut told: str) -> Visit needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     std.sync.Atomic.store(srv.pair.link, 1, .Release)
     let why = ""
     let v = reach(host, port, mut why)
     if v.len() == 0 { v.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; return Visit { why, wait: 1000 } }
     let out = Visit { why: "", wait: 1000 }
+    let l = Ossl {}
+    let veil: Vec<Veil> = []
+    if cx.conf.tls.links {
+        std.sync.Mutex.with(srv.tls) { mut t => l = t.lib; if t.client != 0 { if Crypt.open(l, t.client, true) is .Some(x) { veil.push(x) } } }
+        if veil.len() == 0 { v.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; return Visit { why: "TLS is not set up", wait: 1000 } }
+        Crypt.begin(l, mut veil[0])
+    }
     let copy: Vec<std.os.Fd> = Vec.new_linear()
     v.drain_with { move fd =>
         let raw = std.os.into_raw(move fd)
         let sock = std.os.from_raw(raw)
         let _ = try std.sys.Net.set_nonblocking(sock, true)
         let ok = (try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: T_LINK }, std.sys.Interest.of(.Readable))).is_ok()
-        if ok { out = stay(srv, mut cx, mut p, sock, ver, session, mark, mut copy, mut told, "$host:$port"); let _ = try std.sys.Poll.deregister(mut p, raw) } else { out.why = "the system does not let us wait for it" }
+        if ok { out = stay(srv, mut cx, mut p, sock, ver, session, mark, mut copy, mut told, "$host:$port", l, mut veil); let _ = try std.sys.Poll.deregister(mut p, raw) } else { out.why = "the system does not let us wait for it" }
         std.sys.Net.close_quiet(move sock)
     }
+    for x in mut veil { Crypt.drop(l, mut x) }
     copy.drain_with { move fd => let _ = try std.sys.Fs.close(move fd) }
     out
 }
@@ -488,13 +496,13 @@ fn hand_in(srv: Server, ver: u64, session: u64, what: What, move d: Vec<u8>) {
     ring(srv)
 }
 
-fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u64, session: u64, mark: store.Mark, mut copy: Vec<std.os.Fd>, mut told: str, name: str) -> Visit needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u64, session: u64, mark: store.Mark, mut copy: Vec<std.os.Fd>, mut told: str, name: str, l: Ossl, mut veil: Vec<Veil>) -> Visit needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let t = Stay { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0, part: std.bytes.Bytes.new(), step: 1, got: 0, next: mark.epoch + 1, size: 0, epoch: 0, parted: false, why: "", wait: 1000 }
     if cx.conf.master_pass.len() > 0 {
         t.step = 0
         if cx.conf.master_user.len() > 0 { t.ask(["AUTH", cx.conf.master_user.clone(), cx.conf.master_pass.clone()]) } else { t.ask(["AUTH", cx.conf.master_pass.clone()]) }
     }
-    let hello: Vec<str> = ["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
+    let hello: Vec<str> = ["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else if cx.conf.tls.links && cx.conf.tls.port > 0 { cx.conf.tls.port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
     if cx.conf.announce_ip.len() > 0 { hello.push(cx.conf.announce_ip.clone()) }
     t.ask(hello)
     let events: Vec<std.sys.PollEvent> = []
@@ -514,13 +522,19 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
             // here may come from some other server.
             let old = std.sync.Atomic.load(srv.pair.link, .Acquire) != 3
             let ack = (t.got.saturating_sub(std.sync.Atomic.load(srv.pair.owing, .Acquire)), if old { 0 } else { std.sync.Atomic.load(srv.pair.applied, .Acquire) }, if old { 0 } else { std.sync.Atomic.load(srv.disk.synced, .Acquire) })
-            if t.tx.len() == 0 && (ack.1 != last.1 || ack.2 != last.2 || ack.0.saturating_sub(last.0) >= PIECE || cx.c.now - acked >= 500) {
+            if t.tx.len() == 0 && (veil.len() == 0 || veil[0].wire.len() == 0) && (ack.1 != last.1 || ack.2 != last.2 || ack.0.saturating_sub(last.0) >= PIECE || cx.c.now - acked >= 500) {
                 t.ask(["FOLLOW", "ACK", "${ack.0}", "${ack.1}", "${ack.2}"])
                 last = ack
                 acked = cx.c.now
             }
         }
-        if t.tx_at < t.tx.len() {
+        if veil.len() > 0 {
+            if t.tx.len() > 0 && veil[0].up && veil[0].wire.len() == 0 { if !Crypt.veil(l, mut veil[0], t.tx) { return Visit { why: "the connection cannot be encrypted any more", wait: 1000 } }; t.tx.clear() }
+            if veil[0].wire.len() > 0 {
+                try { veil[0].at += std.sys.Net.send_from(sock, veil[0].wire, veil[0].at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
+                if veil[0].at >= veil[0].wire.len() { veil[0].wire.clear(); veil[0].at = 0 }
+            }
+        } else if t.tx_at < t.tx.len() {
             try { t.tx_at += std.sys.Net.send_from(sock, t.tx, t.tx_at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
             if t.tx_at >= t.tx.len() { t.tx.clear(); t.tx_at = 0 }
         }
@@ -529,13 +543,23 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
             // The next thing has to wait for the thread that writes.
             let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000))
         } else {
-            let _ = try std.sys.Poll.wait(mut p, mut events, .Some(if t.tx.len() > 0 { 5_000_000 } else { 100_000_000 }))
+            let _ = try std.sys.Poll.wait(mut p, mut events, .Some(if t.tx.len() > 0 || (veil.len() > 0 && veil[0].wire.len() > 0) { 5_000_000 } else { 100_000_000 }))
             let ready = false
             for e in events { if e.token.raw == T_LINK { ready = true } }
             if ready {
                 let n: u64 = 0
-                try { n = std.sys.Net.recv_upto(sock, mut t.rx, 1_048_576)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => { continue }, .UnexpectedEof => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
+                try { n = if veil.len() > 0 { std.sys.Net.recv_upto(sock, mut veil[0].raw, 1_048_576)? } else { std.sys.Net.recv_upto(sock, mut t.rx, 1_048_576)? } } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => { continue }, .UnexpectedEof => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
                 if n == 0 { return Visit { why: "it closed the connection", wait: 1000 } }
+                if veil.len() > 0 {
+                    let why = ""
+                    let seen = Crypt.unveil(l, mut veil[0], mut t.rx, mut why)
+                    if seen == .Failed {
+                        // It may want to know why.
+                        let _ = try std.sys.Net.send_from(sock, veil[0].wire, 0)
+                        return Visit { why: "no encrypted connection: $why", wait: 1000 }
+                    }
+                    if seen == .Ended && t.rx.len() == 0 { return Visit { why: "it closed the connection", wait: 1000 } }
+                }
                 bump(srv.meters.view_linear()[cx.id], M_IN, n)
                 heard = cx.c.now
                 std.sync.Atomic.store(srv.pair.heard, heard, .Relaxed)
