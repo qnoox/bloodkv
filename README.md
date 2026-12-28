@@ -28,11 +28,11 @@ BloodKV is a database in one 4 MB file. Every Redis client can talk to it, and s
 
 ## Start
 
-On Linux or macOS, on ARM or an x86-64 processor made since about 2013, with the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
+On Linux or macOS, on any 64-bit ARM or x86 processor, with the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv
-make
+make CPU=native         # just `make` for one that runs on other machines, too
 build/bloodkv
 ```
 

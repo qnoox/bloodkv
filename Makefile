@@ -4,18 +4,26 @@ PREFIX ?= /usr/local
 SO := $(if $(filter Darwin,$(shell uname)),dylib,so)
 SRC := $(wildcard engine/*.blood store/*.blood lua/*.blood server/*.blood pocket/*.blood embed/*.blood wasm/*.blood) workspace.blood
 
-.PHONY: all lib wasm playground test install clean
+# What comes out runs on every 64-bit x86 and ARM processor. `make CPU=native` is for this machine only and
+# makes the most of it; any name Clang knows will do. A Mac has just one kind.
+CPU ?= $(if $(filter Linux,$(shell uname)),$(if $(filter x86_64,$(shell uname -m)),x86-64,generic))
+FOR_CPU := $(if $(CPU),BLOOD_CPU=$(CPU))
+
+.PHONY: all lib wasm playground test install clean FORCE
 all: build/bloodkv
 
-build/bloodkv: $(SRC) server/look.blood
+# changes when CPU does, so that everything gets built again
+build/cpu: FORCE
 	@mkdir -p build
-	$(BLOOD) build server.main --lto thin -o $@
+	@echo "$(CPU)" | cmp -s - $@ || echo "$(CPU)" > $@
+
+build/bloodkv: $(SRC) server/look.blood build/cpu
+	$(FOR_CPU) $(BLOOD) build server.main --lto thin -o $@
 
 # the C library, build/bloodkv.h next to it
 lib: build/libbloodkv.$(SO)
-build/libbloodkv.$(SO): $(SRC)
-	@mkdir -p build
-	$(BLOOD) build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o $@
+build/libbloodkv.$(SO): $(SRC) build/cpu
+	$(FOR_CPU) $(BLOOD) build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o $@
 
 # for browsers and everything else that runs WebAssembly; wasm/bloodkv.mjs is the way in from JavaScript
 wasm: build/bloodkv.wasm
