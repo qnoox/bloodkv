@@ -10,11 +10,11 @@ flowchart TB
   C["C, Python, ..."] --> E1["embed"]
   W["browsers, edge"] --> W1["wasm"]
   T --> E
-  E1 --> P["pocket"] --> E
-  W1 --> P
+  E1 --> O["home"] --> P["pocket"] --> E
+  W1 --> O
   E["engine: 64 shards, each behind its own lock<br/>no files, no sockets, no clock"]
   E --> S["store: log, snapshots, recovery, history"]
-  E1 --> S
+  O --> S
 ```
 
 | Package | | May touch |
@@ -23,9 +23,10 @@ flowchart TB
 | [`lua/`](../lua) | The Lua interpreter for scripts | nothing |
 | [`pocket/`](../pocket) | The engine behind one call | nothing |
 | [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
+| [`home/`](../home) | `pocket` with files, for `embed` and `wasm` | files |
 | [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
-| [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; nothing |
+| [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 
 These limits are not a convention. The compiler refuses code in `engine` that would open a file.
 

@@ -204,11 +204,11 @@ curl localhost:6379/json.get/user:1/name
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
 import { open } from "./bloodkv.mjs";
-const db = await open();
+const db = await open({ name: "app" });   // still there after a reload
 db("ZADD", "scores", 10, "ann");
 ```
 

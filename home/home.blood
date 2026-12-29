@@ -1,0 +1,153 @@
+/// One database and its files, for one caller at a time. Where the files are is up to whoever provides
+/// `std.sys.Fs`: on the disk for the C library, in memory for the WebAssembly module.
+namespace home
+
+pub linear struct Home {
+    p: pocket.Pocket
+    files: Vec<store.Store> // none for a database that keeps nothing
+    dir: str
+    keep: i64               // how long the past is kept, in µs
+    keep_bytes: u64         // and how much of it
+    none: str               // what to say about the past when there are no files
+    note: Vec<u8>           // what a server left that means nothing here, such as its functions
+    sync: bool              // on disk before a call returns
+    synced: i64
+}
+
+/// A database without files. `seed` comes from a source of true randomness.
+pub fn Home.new(seed: [u8; 16]) -> Home {
+    Home { p: pocket.Pocket.new(seed, 16), files: Vec.new_linear(), dir: "", keep: 86_400_000_000, keep_bytes: 1_073_741_824, none: "ERR the past is only kept in files, and this database lives in memory only", note: [], sync: false, synced: 0 }
+}
+
+/// Reads what the folder `dir` holds, and keeps everything there from now on. Whatever happens, `h` can be used
+/// or shut; after a failure it has no files.
+pub fn Home.settle(mut h: Home, dir: str, us: i64) needs { std.sys.Fs } fails { engine.Bad } {
+    let bad = ""
+    try {
+        let lock = store.claim(dir)?
+        let f = store.Found { next: 1, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
+        let hurt: Option<store.Damaged> = .None
+        try { f = store.recover(dir, h.p.db, .None, true)? } catch {
+            store.Damaged { msg } => hurt = .Some(store.Damaged { msg })
+            std.sys.IoError { kind, path } => hurt = .Some(store.Damaged { msg: "$path: $kind" })
+        }
+        let base = f.base
+        if f.notes.len() > 0 { h.note = f.notes[f.notes.len() - 1].clone() }
+        let st = store.Store.new(dir, move lock, f)
+        if hurt is .Some(x) { st.close(); fail x }
+        // The past takes no more room than it may if there is a snapshot now and then.
+        st.snap_min = std.num.clamp(h.keep_bytes / 4, 65_536, 67_108_864)
+        st.start(h.p.db, us, base, true)
+        h.dir = dir.clone()
+        h.files.push_linear(move st)
+    } catch {
+        store.Damaged { msg } => bad = msg.clone()
+        std.sys.IoError { kind, path } => bad = "cannot use $path: $kind"
+    }
+    if bad.len() > 0 { fail engine.Bad { msg: bad } }
+}
+
+/// Writes what is left, and lets go of everything.
+pub fn Home.shut(move h: Home, us: i64) needs { std.sys.Fs } {
+    let Home { p, files, .. } = move h
+    files.drain_with { move st =>
+        st.stop(p.db, us)
+        st.close()
+    }
+    p.close()
+}
+
+/// Runs the commands in `cmds`. The replies are in `p.out.b`, and the changes in the files.
+pub fn Home.run(mut h: Home, us: i64, cmds: [u8]) needs { std.sys.Fs } {
+    h.p.out.b.clear()
+    let at: u64 = 0
+    loop {
+        match h.p.next(us, cmds, mut at) {
+            .End => break
+            .Ran => {}
+            .Past => h.look_back(us, cmds)
+            .Save => h.snapshot(us)
+        }
+    }
+    h.write(us)
+}
+
+pub fn Home.turn(mut h: Home, us: i64, sync: bool, snap: bool) needs { std.sys.Fs } {
+    let fs: Vec<store.Store> = Vec.new_linear()
+    std.mem.swap(mut fs, mut h.files)
+    let back: Vec<store.Store> = Vec.new_linear()
+    fs.drain_with { move st =>
+        st.turn(h.p.db, us, sync, snap)
+        back.push_linear(move st)
+    }
+    std.mem.swap(mut back, mut h.files)
+    back.drain_with { move st => st.close() }
+    if sync { h.synced = us }
+}
+
+/// Writes down what changed, and a piece of the snapshot if one is under way.
+fn Home.write(mut h: Home, us: i64) needs { std.sys.Fs } {
+    let changed = h.p.changes() > 0
+    let none = false
+    let due = false
+    let going = false
+    {
+        let me = h.files.view_linear()
+        if me.len() == 0 { none = true } else { due = me[0].due(); going = me[0].snapping() }
+    }
+    if none { return }
+    if changed || due { h.turn(us, h.sync || us - h.synced > 1_000_000, due) }
+    if due || going { h.step(us, 1) }
+}
+
+/// Goes on with the snapshot for so many pieces.
+fn Home.step(mut h: Home, us: i64, pieces: u64) needs { std.sys.Fs } {
+    let fs: Vec<store.Store> = Vec.new_linear()
+    std.mem.swap(mut fs, mut h.files)
+    let back: Vec<store.Store> = Vec.new_linear()
+    fs.drain_with { move st =>
+        for _ in 0..pieces {
+            if !st.snapping() { break }
+            if st.snap_step(h.p.db, us, h.note) { let _ = try store.tidy(h.dir, us, h.keep, h.keep_bytes, std.u64.MAX) }
+        }
+        back.push_linear(move st)
+    }
+    std.mem.swap(mut back, mut h.files)
+    back.drain_with { move st => st.close() }
+}
+
+fn Home.fault(h: Home) -> str { let me = h.files.view_linear(); if me.len() == 0 { "this database lives in memory only" } else { me[0].broken.clone() } }
+
+/// Puts everything into a snapshot, for what came in past the log.
+pub fn Home.settle_down(mut h: Home, us: i64) needs { std.sys.Fs } { if h.dir.len() > 0 { h.snapshot(us); h.p.out.b.clear() } }
+
+/// SAVE: a whole new snapshot, here and now.
+fn Home.snapshot(mut h: Home, us: i64) needs { std.sys.Fs } {
+    { let me = h.files.view_linear(); if me.len() == 0 { h.p.out.err("ERR this database lives in memory only"); return } }
+    h.step(us, std.u64.MAX)
+    h.turn(us, true, true)
+    h.step(us, std.u64.MAX)
+    let why = h.fault()
+    if why.len() > 0 { h.p.out.err("ERR $why") } else { h.p.out.ok() }
+}
+
+/// HISTORY, ASOF and REVERT.
+fn Home.look_back(mut h: Home, us: i64, cmds: [u8]) needs { std.sys.Fs } {
+    if h.dir.len() == 0 { h.p.out.err(h.none); return }
+    let d = h.p.args(cmds)
+    if engine.ieq(d[0], b"asof") {
+        let b = std.bytes.Bytes.new()
+        let v: Vec<engine.Span> = []
+        for i in 2..d.len() { engine.note_arg(mut b, mut v, d[i]) }
+        try { let _ = store.fits_past(h.p.db, engine.Args { d: b, v })? } catch { engine.Bad { msg } => { h.p.out.err(msg); return } }
+    }
+    h.turn(us, false, false)
+    let then = store.look_back(h.dir, h.p.db, h.p.no, us, d, mut h.p.out)
+    if then.len() == 0 { return }
+    let b = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for x in then { engine.note_arg(mut b, mut v, x) }
+    let mark = h.p.out.b.len()
+    let _ = h.p.run(engine.Args { d: b, v })
+    if h.p.out.b.view_of()[mark] != '-' { h.p.out.b.truncate(mark); h.p.out.ok() }
+}
