@@ -164,6 +164,25 @@ def test_as_keys():
         s.stop(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
 
 
+def test_encrypted():
+    """Snapshot, log and history on disk say nothing, and bring back everything."""
+    def kept(*args):
+        with Server("--appendonly", "yes", *args) as s:
+            c = s.conn(True); ask(c, "CREATE TABLE a (n INT, word TEXT DEFAULT 'quicksilver')"); ask(c, "INSERT INTO a (n) VALUES (1), (2)")
+            ask(c, "CREATE TABLE b AS SELECT i AS n, CASE WHEN i = 77 THEN 'quicksilver' END AS word FROM range(50000) r(i)")
+            eq(c.call("SAVE"), "OK"); ask(c, "INSERT INTO a (n) VALUES (3)"); ask(c, "UPDATE b SET word = 'quicksilver' WHERE n = 49999"); d = c.call("DUMP", "a")
+            safe(c); s.kill(); s.start(); c = s.conn(True)
+            eq(ask(c, "SELECT (SELECT count(*) FROM a), count(*), sum(n)::BIGINT, list(n) FILTER (word = 'quicksilver') FROM b"), [[3, 50000, 1249975000, [77, 49999]]])
+            eq(c.call("RESTORE", "c", 0, d), "OK"); eq(ask(c, "SELECT * FROM c EXCEPT SELECT * FROM a"), [])
+            s.stop(); found = 0
+            for at, _, files in os.walk(s.dir):
+                for f in files: found += open(os.path.join(at, f), "rb").read().count(b"quicksilver")
+            s.start(); eq(ask(s.conn(True), "SELECT count(*) FROM b"), [[50000]])
+            return found
+    f = os.path.join(tempfile.mkdtemp(prefix="bloodkv-test-"), "key"); open(f, "w").write("5f" * 32 + "\n"); os.chmod(f, 0o600)
+    assert kept() > 0; eq(kept("--encryption-key-file", f), 0)
+
+
 def test_many_at_once():
     """No row gets lost, nobody sees half a statement."""
     with Server("--appendonly", "yes") as s:

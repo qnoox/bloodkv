@@ -147,8 +147,9 @@ def test_every_kind_of_value_can_move():
         x.call("XADD", k("stream"), "1-1", "f", "v"); x.call("XGROUP", "CREATE", k("stream"), "g", 0); x.call("XREADGROUP", "GROUP", "g", "me", "STREAMS", k("stream"), ">")
         x.call("JSON.SET", k("json"), "$", '{"a":[1,2,{"b":null}]}'); x.call("VADD", k("vectors"), "VALUES", 3, 1, 2, 3, "one")
         x.call("BF.ADD", k("bloom"), "x"); x.call("TS.ADD", k("series"), 1000, 1.5); x.call("GEOADD", k("geo"), 13.4, 52.5, "Berlin")
+        x.call("SQL", "CREATE TABLE \"%s\" AS SELECT i AS n, 'row ' || i AS t FROM range(30000) r(i)" % k("table"))
         names = sorted(x.call("CLUSTER", "GETKEYSINSLOT", slot(LOW), 100))
-        assert len(names) >= 14, names
+        assert len(names) >= 15, names
         digest = lambda c: {n: c.call("DEBUG", "DIGEST-VALUE", n) for n in names}
         want = digest(x)
         begin(a, b, slot(LOW))
@@ -157,6 +158,7 @@ def test_every_kind_of_value_can_move():
         eq(digest(y), want)
         eq(y.call("XPENDING", k("stream"), "g")[0], 1)
         eq(y.call("TYPE", k("json")), "ReJSON-RL")
+        eq(y.call("SQL", 'SELECT count(*), min(t) FROM "%s"' % k("table"))[-1], [[30000, b"row 0"]])
         assert 0 < y.call("HPTTL", k("hash"), "FIELDS", 1, "f")[0] <= 90_000
 
 
