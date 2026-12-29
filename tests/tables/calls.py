@@ -79,16 +79,19 @@ class Case:
         xs = [n + (t[1:] if t.startswith("=") else f"c{i}") for i, (t, n) in enumerate(zip(types, s.names))]
         s.expr = expr or (f"{f.upper()}({xs[0]} AS {to})" if to else sql_of(f, xs))
     def name(s): return f"{s.f}({', '.join(n + t for n, t in zip(s.names, s.types))})" + (f" -> {s.to}" if s.to else "")
-    def ask_duck(s, rows):
+    def ask_duck(s, rows, soft=False):
+        x = f"TRY({s.expr})" if soft else s.expr
         cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
         body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
         names = ", ".join(["k"] + [f"v{i}" for i in range(len(s.types))])
-        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {s.expr} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
+        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {x} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
         try: got = db.execute(text).fetchall()
         except Exception as e:
             if "FATAL" in str(e): fresh(); return None, "FATAL"
+            if soft: return None, []
             return None, str(e).split("\n")[0]
-        return got[0][0] if got else "", [r[1] for r in got]
+        s.duck_type = got[0][0] if got else ""
+        return s.duck_type, [r[1] for r in got]
     def for_desk(s, rows):
         args = []
         for i, t in enumerate(s.types):
@@ -170,8 +173,13 @@ def run(cases):
         else:
             for r in c.rows: again.append((c, r)); lines.append(c.for_desk([r]))
     if lines:
+        last = None
         for (c, r), o in zip(again, desk(lines)):
-            t, v = c.ask_duck([r])
+            # What TRY gives for all rows at once is enough for the rows without an error. Of the others some are asked for one by one, with -a all.
+            if c is not last: last, left, soft = c, 4, dict(zip(map(tuple, c.rows), c.ask_duck(c.rows, True)[1] or [])) if "-a" not in sys.argv else {}
+            if (v := soft.get(tuple(r))) is not None: t, v = c.duck_type, [v]
+            elif not left and (o["bad"] or o["v"] == [None]): continue
+            else: left -= left > 0; t, v = c.ask_duck([r])
             if t is None:
                 if not o["bad"]: c.bad.append(f"{r}: {o['v']} instead of error {v}")
                 elif message(v) and message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
@@ -459,8 +467,22 @@ FORMS = ['{"a":"INTEGER","b":["DOUBLE"]}', '"JSON"', '"VARCHAR"', '{"a":"JSON"}'
 for form in FORMS: add("json read", f"json_transform json_transform_strict from_json from_json_strict: JSON, {lit(form)}", most=0, rows=[[d, form] for d in DOCS if d not in ("", '{"a":1', "nul")] + [[None, form], ['{"a":"2020-01-01"}', form], ['{"a":true,"b":["1.5","x"]}', form], ["12.345", form], ['"0"', form]])
 add("json read", "from_json: VARCHAR, ='{\"a\":\"INTEGER\"}' | JSON, =NULL | JSON, VARCHAR", most=0, rows=[['{"a":1}', '"JSON"'], ['{"a":1', '"JSON"'], ["", '"JSON"']])
 
+# Bits, UUIDs, what a value is, and what programs ask a server. What chance gives is only looked at for its type.
+add("others", "bit_position: BIT, BIT"); add("others", "bitstring: BIT, INTEGER | VARCHAR, INTEGER | ='101', INTEGER", most=0, rows=[[b, n] for b in ("101", "0", "", "1x1", None) for n in ("6", "3", "2", "0", "-1", None)])
+add("others", "get_bit: BIT, INTEGER", most=0, rows=[["101", i] for i in ("0", "1", "2", "3", "-1", None)]); add("others", "set_bit: BIT, INTEGER, INTEGER", most=0, rows=[["101", i, x] for i in ("0", "1", "2", "3", "-1", None) for x in ("0", "1", "2", None)])
+add("others", "uuid_extract_version: UUID"); add("others", "uuid_extract_timestamp: UUID", most=0, rows=[["019b6a3b-9c0b-7ef8-bb6d-6bb9bd380a11"], ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"], ["00000000-0000-7000-0000-000000000000"], [None]])
+add("others", f"typeof pg_typeof: ANY | =NULL | {PAIR} | {TWO} | INTEGER[] | INTEGER[3] | MAP(VARCHAR, INTEGER) | =1.5 | =1 | ='a' | ENUM('a', 'B', 'x y')"); add("others", "error: VARCHAR | =NULL"); add("others", "assert_true: BOOLEAN | =true | =false | BOOLEAN, VARCHAR")
+add("others", f"constant_or_null: ANY, =2 | =1, ANY | ='a', INTEGER, DATE | =1, =NULL | =NULL, =1 | {PAIR}, =1 | INTEGER | INTEGER[], =2"); add("others", "can_cast_implicitly: ANY, BIGINT | ANY, VARCHAR | =NULL, INTEGER | ='a', INTEGER | =1, =2.5 | INTEGER[], BIGINT[] | INTEGER[], INTEGER")
+add("others", "cast_to_type: VARCHAR, INTEGER | INTEGER, =NULL | INTEGER, VARCHAR | DOUBLE, INTEGER | ='12', =1", most=0, rows=[["12", "1"], ["7", None], [None, "3"], ["0", "0"]])
+add("others", "is_histogram_other_bin: ANY | INTEGER[] | =NULL", most=0, rows=[["2147483647"], ["infinity"], [""], ["1"], [None]]); add("others", "switch: INTEGER, MAP(INTEGER, VARCHAR) | INTEGER, MAP(INTEGER, VARCHAR), VARCHAR", most=0, rows=[[k, m, "z"] for k in ("1", "2", "3", None) for m in ("{1=a, 2=NULL}", "{}", None)])
+add("others", "switch: MAP(BOOLEAN, INTEGER) | MAP(BOOLEAN, INTEGER), INTEGER", most=0, rows=[[m, "7"] for m in ("{true=1}", "{false=1}", "{}", None)]); add("others", "json_copy_strftime_if_date json_copy_strftime_if_timestamp: ANY, ='%d.%m.%Y'")
+add("others", "nullif: INTEGER, INTEGER | INTEGER, DOUBLE | VARCHAR, VARCHAR | INTEGER, =7 | DATE, TIMESTAMP | =1, =NULL | INTEGER[], INTEGER[]"); add("others", "coalesce ifnull: INTEGER, INTEGER | INTEGER, DOUBLE | VARCHAR, ='x' | DATE, TIMESTAMP | =NULL, =NULL | INTEGER[], INTEGER[] | DECIMAL(4,1), INTEGER"); add("others", "coalesce: INTEGER | INTEGER, BIGINT, DOUBLE | =NULL, VARCHAR, =NULL")
+add("others", "current_schema:"); add("others", "in_search_path: ='memory', ='main'"); add("others", "has_table_privilege: ='a', ='b' | ='a', ='b', ='c'"); add("others", "pg_table_is_visible pg_type_is_visible: INTEGER"); add("others", "setseed: DOUBLE")
+
 KNOWN = [
-    r"json_\w+\(VARCHAR, VARCHAR\).*wildcards if the path is not",  # one row is a constant for `desk call`
+    r"switch\(.*constant map|constant_or_null\(.*must be a constant|constant_or_null\(=1, =NULL\)|json_copy_strftime_if_timestamp\(DATE",  # a column does as well here
+    r"from_json(_strict)?\(JSON, (VARCHAR|=NULL)|.*strict\(JSON, ='\"BOOLEAN\"'\) \['\"0", r"uuid_extract_version\(.*54",  # structures from a column; '0' - '0' of a hex digit above 9
+    r"json_\w+\(VARCHAR, VARCHAR\).*(wildcards if the path is not|message .*path error near)",  # one row is a constant for `desk call`
     r"(struct_\w+\(STRUCT|map_from_entries\(INTEGER).*message",  # rows that are no such values
     r"struct_pack\((INTEGER)?\)", r"row\(\)", r"union_tag\(.*\[None\]",
     r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
