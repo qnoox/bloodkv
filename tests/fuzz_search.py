@@ -655,7 +655,20 @@ def same_rows(c, a, b):
                 v[b"__score"] = u.get(b"__score")
             if isinstance(v, list) and isinstance(u, list) and v[-1:] == [b"none"]:
                 v[-1] = u[-1]
-    return near(x, y)
+    return near(*odd_lists(x, y))
+
+
+def odd_lists(x, y):
+    """The same two, but for lists in which one of them has something that is not a number: it can lack that there, or others."""
+    if isinstance(x, dict) and isinstance(y, dict) and x.keys() == y.keys():
+        both = {k: odd_lists(x[k], y[k]) for k in x}
+        return {k: v[0] for k, v in both.items()}, {k: v[1] for k, v in both.items()}
+    if (x == b"odd") != (y == b"odd") and isinstance(x if y == b"odd" else y, list):
+        return b"odd", b"odd"
+    if isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+        both = [odd_lists(u, v) for u, v in zip(x, y)]
+        return [u for u, _ in both], [v for _, v in both]
+    return x, y
 
 
 def plain_nan(x):
