@@ -190,6 +190,43 @@ def test_tool_on_files():
     p.stdout.read(100); p.stdout.close(); p.wait(20)
 
 
+FORMATS = ("csv", "csv.gz", "tsv", "json", "json.gz", "ndjson", "ndjson.zst", "parquet", "xlsx", "xls", "ods", "duckdb")
+
+
+def test_every_format():
+    """There and back, and all kinds of files in one folder."""
+    d = folder()
+    rows = "SELECT i AS id, 'n' || i AS name, (i * 0.5)::DOUBLE AS x, DATE '2026-01-01' + i::INTEGER AS day, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 2 = 0 END AS even FROM range(5000) r(i)"
+    os.mkdir(os.path.join(d, "all"))
+    for end in FORMATS:
+        tool(f"COPY ({rows}) TO 'all/f.{end}'", cwd=d)
+        eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i, count(DISTINCT name) AS k, sum(x)::BIGINT AS x, max(day)::VARCHAR AS day, count(even) AS e FROM 'all/f.{end}'", cwd=d), "n,i,k,x,day,e\n5000,12497500,5000,6248750,2039-09-08,4285\n")
+        eq(tool("--csv", f"SELECT id, name, x, day::VARCHAR AS day, even FROM 'all/f.{end}' WHERE id > 1 LIMIT 2", cwd=d), "id,name,x,day,even\n2,n2,1.0,2026-01-03,true\n3,n3,1.5,2026-01-04,false\n")
+    for end in ("csv", "parquet", "ndjson"):
+        os.makedirs(os.path.join(d, "many", end))
+        tool("; ".join(f"COPY (SELECT * FROM ({rows}) WHERE id % 3 = {k}) TO 'many/{end}/{k}.{end}'" for k in range(3)), cwd=d)
+        for path in (f"many/{end}/", f"many/{end}/*.{end}", f"many/*/?.{end}"): eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i FROM '{path}'", cwd=d), "n,i\n5000,12497500\n")
+    eq(tool("--csv", "SELECT count(*) AS n, sum(id)::BIGINT AS i FROM 'many/'", cwd=d), "n,i\n15000,37492500\n")
+    eq(tool("--csv", "SELECT count(*) AS n FROM glob('all/*')", cwd=d), f"n\n{len(FORMATS)}\n")
+    assert "macros" in tool("COPY (SELECT 1) TO 'x.xlsm'", bad=True, cwd=d)
+
+
+def test_sheets_and_databases():
+    d = folder()
+    go = lambda q: tool("--csv", q, cwd=d)
+    go("COPY (SELECT 1 AS a) TO 'two.xlsx' (SHEET 'first')")
+    eq(go("SELECT sheet FROM sheets('two.xlsx')"), "sheet\nfirst\n")
+    eq(go("SELECT a FROM read_xlsx('two.xlsx', sheet = 'first')"), "a\n1\n")
+    go("COPY (SELECT i AS id, 'x' AS name FROM range(3) r(i)) TO 'shop.duckdb'")
+    table = go("SELECT sheet FROM sheets('shop.duckdb')").split()[-1]
+    eq(go(f"ATTACH 'shop.duckdb' AS shop; SELECT count(*) AS n FROM shop.{table} s JOIN 'a.csv' a ON a.id = s.id"), "n\n2\n")
+    eq(tool("--csv", "--open", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
+    go("COPY (SELECT i AS id, 'x' AS name FROM range(3000) r(i)) TO 'p.parquet'")
+    eq(go("SELECT file_name, name, type FROM parquet_schema('p.parquet') WHERE name = 'name'"), "file_name,name,type\np.parquet,name,BYTE_ARRAY\n")
+    eq(go("SELECT num_rows FROM parquet_file_metadata('p.parquet')"), "num_rows\n3000\n")
+    eq(go("SELECT count(DISTINCT path_in_schema) AS n, sum(num_values)::BIGINT AS v FROM parquet_metadata('p.parquet')"), "n,v\n2,6000\n")
+
+
 def test_tool_with_a_server():
     d = folder()
     with Server() as s:

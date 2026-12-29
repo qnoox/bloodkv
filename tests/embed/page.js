@@ -32,6 +32,6 @@ const file = (d) => ({ d: Buffer.from(d), get size() { return this.d.length; }, 
   }
   await call("ask", { query: "SELECT nothing FROM t", rows: 1 }).then(() => { throw new Error("no error"); }, (e) => match(e.message, /Referenced column "nothing" not found/));
   await call("ask", { query: "SELECT * FROM hashes('user:*')", rows: 1 }).then(() => { throw new Error("no error"); }, (e) => match(e.message, /no server/));
-  eq(await call("pretty", { text: "select 1 from t" }), "SELECT 1\nFROM t");
+  eq(await call("pretty", { text: "select 1 from t" }), "SELECT 1\nFROM t\n");
   console.log("page.js: ok");
 })().catch((e) => { console.error(e.stack); process.exit(1); });
