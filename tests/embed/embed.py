@@ -57,6 +57,15 @@ def test_the_past():
     with BloodKV() as db: objects(lambda: db("HISTORY", "a"), "ERR the past is only kept in files")
 
 
+def test_search():
+    d = folder()
+    with BloodKV(d) as db:
+        for i in range(2000): db("HSET", "a:%d" % i, "t", "red shoes" if i % 2 else "a lamp", "n", i)
+        eq(db("FT.CREATE", "x", "PREFIX", 1, "a:", "SCHEMA", "t", "TEXT", "n", "NUMERIC"), "OK")
+        eq(db("FT.SEARCH", "x", "shoe @n:[0 9]", "NOCONTENT")[0], 5); db("DEL", "a:1")
+    with BloodKV(d) as db: eq(db("FT.SEARCH", "x", "shoe @n:[0 9]", "LIMIT", 0, 0), [4]); eq(db("FT._LIST"), ["x"])
+
+
 def test_server_and_library_share_files():
     d = folder()
     with BloodKV(d) as db:

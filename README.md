@@ -209,7 +209,7 @@ curl localhost:6379/json.get/user:1/name
 
 **[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.8 MB, 980 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
 import { open } from "./bloodkv.mjs";

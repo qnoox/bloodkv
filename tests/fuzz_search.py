@@ -615,7 +615,7 @@ def odd_order(conn, c):
     groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
     if len(groups) > 1 and many & set(map(str, c[groups[1]:])):
         return True
-    if len(groups) > 1 and ("MIN" in c[groups[1]:] or "MAX" in c[groups[1]:]) and "nan" in repr(conn.call(*c[:groups[1]], "TIMEOUT", 10000)):
+    if len(groups) > 1 and {"MIN", "MAX", "QUANTILE"} & set(map(str, c[groups[1]:])) and "nan" in repr(conn.call(*c[:groups[1]], "TIMEOUT", 10000)):
         return True
     made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "REDUCE" in c[max(0, i - 4):i]}
     for i in range(3, len(c) - 1):
@@ -672,6 +672,10 @@ def asked_again(theirs, name, c, r):
     return flat(theirs.call(*c))
 
 
+def no_rows(r):
+    return isinstance(r, list) and len(r) == 1 or isinstance(r, dict) and not r.get("results", 1)
+
+
 def aggregates(ours, theirs, name, made, json, seen, out):
     """A few of them, and what is not the same."""
     asks = [aggregate(name, made, json) for _ in range(15)]
@@ -685,7 +689,7 @@ def aggregates(ours, theirs, name, made, json, seen, out):
         b, y = drain(theirs, c, asked_again(theirs, name, c, b))
         if x == y and same_rows(c, a, b):
             continue
-        if isinstance(a, list) and isinstance(b, list) and len(a) == len(b) == 1 and re.search(r"'LIMIT', 0, 0,", str(c)):
+        if no_rows(a) and no_rows(b) and re.search(r"'LIMIT', 0, 0,", str(c)):
             continue  # how many there are is a guess there
         if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |sqrt\()", str(c)):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
@@ -695,8 +699,8 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # a step after those takes what the index keeps for sorting, but shows what is in the hash
         if "GROUPBY" in c and " % " in str(c):
             continue  # 0 and -0 are two groups there
-        if str(a).endswith("not loaded nor in schema") and isinstance(b, list) and len(b) == 1:
-            continue  # it says so only when there are rows
+        if isinstance(a, Err) and no_rows(b) and (str(a).endswith("not loaded nor in schema") or re.search(r"'LIMIT', 0, 0,", str(c))):
+            continue  # it finds the mistake only when there are rows
         if "Error converting string" in (str(a), str(b)) or "Invalid geo string" in str(b):
             continue  # which rows it compares depends on how it sorts
         if isinstance(a, Err) and isinstance(b, Err) and "WITHCURSOR" in c and str(a).split(" ")[0] == str(b).split(" ")[0]:
@@ -871,8 +875,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue
         if isinstance(a, Err) and not isinstance(b, Err) and re.search("is only valid for|blob size", str(a)):
             continue  # it looks at those only when there is a vector at all
-        if isinstance(a, bytes) and isinstance(b, bytes) and re.sub(rb"@[a-z]:", b"", a) == b.replace(b"@n/a:", b""):
-            continue  # it forgets the name of a field
+        if c[0] == "FT.EXPLAIN" and "n/a" in str(b):
+            continue  # a field with NOINDEX has lost its name there
         b = asked_again(theirs, name, c, b)
         b = roughly(b if isinstance(b, (Err, bytes)) else rows(c, b) if c[0] == "FT.AGGREGATE" else sorted_fields(c, b))
         if a == b or near(a, b):
