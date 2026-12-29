@@ -3,7 +3,7 @@
 import json, os, shutil, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
 from rig import BIN, Err, eq, fails, main, until
-from fleet import SLOTS, Member, form, free_port, settled, slot  # noqa
+from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
 try:
@@ -91,6 +91,21 @@ def test_who_serves_a_key():
         eq(sorted(k for r in x.call("CLUSTER", "SLOTS") for k in [r[0], r[1], r[2][1]]), sorted([0, SLOTS // 2 - 1, a.port, SLOTS // 2, SLOTS - 1, b.port]))
         eq(y.call("HELLO", 3)[b"mode"], b"cluster")
         fails(x.call("REPLICAOF", "127.0.0.1", b.port), "ERR REPLICAOF not allowed in cluster mode.")
+
+
+def test_whoever_comes_first():
+    """The first connection that a server ever has gets its answers, too."""
+    m = Member(BIN, "--threads", "1")
+    try:
+        p = subprocess.Popen([BIN, "--port", str(m.port), "--dir", m.dir, "--cluster-enabled", "yes", "--threads", "1"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        m.p, end = p, time.time() + 20
+        while True:
+            try: c = Conn(m.port, timeout=5); break
+            except OSError: assert time.time() < end; time.sleep(0.01)
+        eq(c.call("CLUSTER", "ADDSLOTSRANGE", 0, 16383), "OK")
+        until(lambda: c.call("SET", "k", "v") == "OK", 5)
+        fails(c.call("CLUSTER", "RESET"), "ERR CLUSTER RESET can't")
+    finally: m.close()
 
 
 def test_a_slot_moves():
