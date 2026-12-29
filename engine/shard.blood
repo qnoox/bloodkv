@@ -95,7 +95,9 @@ pub const N_MISS: u32 = 2048
 pub const N_MODULE: u32 = 4096
 pub const N_NEW: u32 = 8192
 
-pub struct Event { db: u64, name: str, key: Vec<u8> }
+pub struct Event { db: u64, name: str, key: Vec<u8>, word: Option<Said> = .None }
+/// What `PUBLISH` said in a transaction, on channel `key`. It goes out in line with the events.
+pub struct Said { text: Vec<u8>, shard: bool, led: bool }
 
 /// A key some client is watching. `ver` moves on every change.
 /// `stale` marks one that SWAPDB replaced by a dead key: its removal changes nothing.
@@ -161,7 +163,6 @@ pub struct Shard {
     wait: Dict<Waited>
     track: Dict<Tracked>
     leases: Dict<Lease>
-    events: Vec<Event>
     stale: Vec<Stale>
     aside: Vec<Shaded>
     // log
@@ -196,7 +197,7 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(),
         mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
-        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [], aside: [],
+        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [],
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(),
         sweep_db: 0, sweep_at: 0, hits: 0, misses: 0, expired: 0, evicted: 0
@@ -264,10 +265,10 @@ pub fn scoped(db: u64, k: [u8]) -> Vec<u8> {
 }
 
 /// Whether a key holds a list, for those who only look.
-pub fn Shard.has_kind(s: Shard, db: u64, name: [u8], sorted: bool) -> bool {
+pub fn Shard.has_kind(s: Shard, db: u64, name: [u8], kind: Kind) -> bool {
     let k = hashed(s.sk, name)
     let .Some(i) = s.ks[db].find_h(k.k, k.h) else { return false }
-    s.ks[db].ents[i].kind == (if sorted { .ZSet } else { .List })
+    s.ks[db].ents[i].kind == kind
 }
 
 /// Finds a live key. One whose time is up is deleted on the way, and so is a hash when the time of its
@@ -326,7 +327,7 @@ pub fn Shard.expire_at(mut s: Shard, mut c: Call, i: u64) {
 pub fn Shard.look(mut s: Shard, mut c: Call, k: K, kind: Kind) -> Option<u64> fails { Bad } {
     let .Some(i) = s.find(mut c, k) else {
         s.misses += 1
-        if (s.cfg.notify & N_MISS) != 0 { s.tell(c, k.k, N_MISS, "keymiss") }
+        if (s.cfg.notify & N_MISS) != 0 { s.tell(mut c, k.k, N_MISS, "keymiss") }
         return .None
     }
     s.hits += 1
@@ -405,7 +406,7 @@ fn Shard.enter(mut s: Shard, mut c: Call, k: K, kind: Kind, move blob: Vec<u8>, 
     let i = s.ks[c.db].add_h(s.sk, k.h, Entry {
         blob: move blob, exp: 0, size: 0, klen: k.k.len().to_u32(), id, used, kind, flags: 0, gen
     })
-    if (s.cfg.notify & N_NEW) != 0 { s.tell(c, k.k, N_NEW, "new") }
+    if (s.cfg.notify & N_NEW) != 0 { s.tell(mut c, k.k, N_NEW, "new") }
     i
 }
 
@@ -449,6 +450,24 @@ pub fn Shard.changed(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     if s.hooks { s.fire_at(mut c, i, class, name) }
 }
 
+/// The same for a change that leaves what a reader sees as it was, such as who read what of a stream.
+/// Nobody's copy is stale then, and no `WATCH` fails.
+pub fn Shard.stirred(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
+    s.reweigh(c.db, i)
+    c.dirty += 1
+    if !s.hooks { return }
+    let k = own(Keyed.key(s.ks[c.db].ents[i]))
+    s.wake(mut c, k)
+    if (s.cfg.notify & class) != 0 { s.tell(mut c, k, class, name) }
+}
+
+/// Has those who wait for this key looked after.
+fn Shard.wake(s: Shard, mut c: Call, k: [u8]) {
+    if s.wait.len() == 0 { return }
+    let name = scoped(c.db, k)
+    if s.wait.find(s.sk, name).is_some() && !c.ready.contains(name) { c.ready.push(move name) }
+}
+
 @cold
 fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     let k = own(Keyed.key(s.ks[c.db].ents[i]))
@@ -458,26 +477,26 @@ fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
 /// Tells everyone who asked about this key: watchers, waiting clients, local caches, listeners.
 fn Shard.fire(mut s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
     let by = if class == N_EXPIRED || class == N_EVICTED { 0 } else { c.client }
-    if s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 {
+    s.wake(mut c, k)
+    if s.watch.len() > 0 || s.track.len() > 0 {
         let sk = scoped(c.db, k)
         if s.watch.find(s.sk, sk) is .Some(w) { if s.watch.ents[w].stale && class == N_EXPIRED { s.watch.ents[w].stale = false } else { s.watch.ents[w].ver += 1 } }
-        if s.wait.find(s.sk, sk).is_some() && !c.ready.contains(sk) { c.ready.push(sk.clone()) }
         if s.track.find(s.sk, k) is .Some(t) {
             if s.track.remove(s.sk, t) is .Some(e) { s.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by }) }
         }
     }
     if s.bcast { s.stale.push(Stale { k: own(k), ids: [], by }) }
-    if (s.cfg.notify & class) != 0 { s.tell(c, k, class, name) }
+    if (s.cfg.notify & class) != 0 { s.tell(mut c, k, class, name) }
 }
 
-fn Shard.tell(mut s: Shard, c: Call, k: [u8], class: u32, name: str) {
+fn Shard.tell(s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
     if (s.cfg.notify & class) == 0 || (s.cfg.notify & (N_KEYSPACE | N_KEYEVENT)) == 0 { return }
-    s.events.push(Event { db: c.db, name: name.clone(), key: own(k) })
+    c.events.push(Event { db: c.db, name: name.clone(), key: own(k) })
 }
 
 /// An extra event about a key, besides the one `changed` reports.
-pub fn Shard.also(mut s: Shard, c: Call, k: [u8], class: u32, name: str) {
-    if s.hooks { s.tell(c, k, class, name) }
+pub fn Shard.also(s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
+    if s.hooks { s.tell(mut c, k, class, name) }
 }
 
 pub fn Shard.rehook(mut s: Shard) {

@@ -1236,6 +1236,7 @@ def worker(db, a, out):
         # How TOPK tells its replicas where chance starts. Only replicas may say so, and tests.
         if theirs.call("DEBUG", "MARK-INTERNAL-CLIENT") != "OK":
             fams = [[f for f in fams[0] if "_SEEDED" not in str(f.__code__.co_consts)]]
+    ears = [Ear(p, db) for p in (a.ours, a.theirs)] if a.told else None
     log, n, bad, seen = [], 0, [], set()
     end = time.time() + a.seconds
     while time.time() < end:
@@ -1245,9 +1246,13 @@ def worker(db, a, out):
                 c.call("HELLO", speak)
             log.append(["HELLO", speak])
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
+        # Valkey tells nobody of a key that BITFIELD made for a number that then did not fit.
+        if ears and to_the_letter: batch = [c for c in batch if c[0] != "BITFIELD" or "FAIL" not in c]
         if R.random() < 0.2 and a.only != "acl":
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
-        ra, rb = ours.many(batch), theirs.many(batch)
+        told = None
+        if ears: ra, rb, told = listened(ours, theirs, ears, batch)
+        else: ra, rb = ours.many(batch), theirs.many(batch)
         for i, c in enumerate(batch):
             n += 1
             p, q = ours.signs[i], theirs.signs[i]
@@ -1260,10 +1265,12 @@ def worker(db, a, out):
             if not ok:
                 bad.append((c, ra[i], rb[i], (log + batch[:i])))
                 break
+        if told and not bad: bad.append((*told, log + batch))
         log = (log + batch)[-4000:]
         if bad:
             c, x, y, hist = bad.pop()
             kind = (str(c[0]).upper(), str(x)[:30] if isinstance(x, Err) else type(x).__name__, str(y)[:30] if isinstance(y, Err) else type(y).__name__)
+            if told: kind = ("told", str(c[0]).upper())
             if kind not in seen:
                 seen.add(kind)
                 out.put((seed, n, c, x, y, related(hist, c)))
@@ -1298,6 +1305,50 @@ def worker(db, a, out):
                 c.call("FLUSHDB")
             log = []
     out.put((seed, n, None, None, None, None))
+
+
+class Ear(Conn):
+    """Listens to all events and to what goes stale. `MARK` tells after which command they came."""
+
+    def __init__(self, port, db):
+        super().__init__(port)
+        self.db = db
+        for c in (["HELLO", 3], ["CLIENT", "TRACKING", "ON", "BCAST"], ["PSUBSCRIBE", "__key*@%d__:*" % db], ["SUBSCRIBE", "mark%d" % db]): self.call(*c)
+
+    def hear(self, last):
+        """The events after each command, and all keys that changed."""
+        steps, now, stale = [], [], set()
+        while len(steps) <= last:
+            m = self.read()
+            if m[0] == b"pmessage": now.append((m[2].split(b"__:", 1), m[3]))
+            elif m[0] == b"message": steps.append(now); now = []
+            elif m[0] == b"invalidate": stale.update(m[1] if m[1] is not None else [b"(all)"])
+        return steps, stale
+
+
+def listened(ours, theirs, ears, batch):
+    """Sends a batch and returns the replies as `many` does, and the first command after which others heard different things."""
+    cmds, at, inside = [], [], False
+    for c in batch:
+        at.append(len(cmds))
+        cmds.append(c)
+        inside = c[0] == "MULTI" or inside and c[0] != "EXEC"
+        if not inside: cmds.append(["PUBLISH", "mark%d" % ears[0].db, len(at) - 1])
+    marks = [i for i, c in enumerate(cmds) if c[0] == "PUBLISH"]
+    r, heard = [], []
+    for c, e in zip((ours, theirs), ears):
+        v = c.many(cmds)
+        r.append([v[i] for i in at])
+        signs = [c.signs[i] for i in at]
+        c.call("PUBLISH", "mark%d" % e.db, "end")  # what went stale may be told at the end of it all
+        c.signs = signs
+        heard.append(e.hear(len(marks)))
+    (a, x), (b, y) = heard
+    for i, p, q in zip(marks, a, b):
+        what = cmds[i - 1] if cmds[i - 1][0] != "EXEC" else batch
+        # MSETEX of Redis tells of the time first, and its SET last.
+        if p != q and not (IS_REDIS and "MSETEX" in str(what) and sorted(p) == sorted(q)): return *r, (what, p, q)
+    return *r, (["what went stale after"] + [c for c in batch if set(map(str, c)) & {k.decode("latin1") for k in x ^ y}], sorted(x - y), sorted(y - x)) if x != y else None
 
 
 def moved(ours, theirs, k):
@@ -1367,12 +1418,16 @@ def main():
     p.add_argument("--check", type=float, default=0.02, help="how often to compare all contents, 0 to 1")
     p.add_argument("--only")
     p.add_argument("--db", type=int, default=0, help="first database to use")
+    p.add_argument("--told", action="store_true", help="also compare what others hear: events, and which keys changed")
     p.add_argument("--loose", action="store_true", help="compare only the first word of errors")
     a = p.parse_args()
     rare = {"json": "json.resp", "vectors": "vsim"}.get(a.only)
     if rare and not knows(Conn(a.theirs), rare):
         print("left out, as the other one has none of this: 0 kinds of difference")
         return
+    if a.told:
+        a.workers = 1  # they would hear each other
+        for port in (a.ours, a.theirs): Conn(port).call("CONFIG", "SET", "notify-keyspace-events", "KEA")
     out = multiprocessing.Queue()
     ps = [multiprocessing.Process(target=worker, args=(a.db + i, a, out)) for i in range(a.workers)]
     for x in ps:

@@ -69,6 +69,7 @@ make                                   # build/bloodkv
 blood test engine                      # fast: the tests inside a package
 tests/run.sh build/bloodkv behave      # the server from outside
 tests/run.sh build/bloodkv             # everything; whatever needs a tool you do not have is left out
+tests/long.sh build/bloodkv 60         # an hour of random tests, with new seeds that it prints
 ```
 
 You cannot break much without noticing: the tests kill servers, fill disks, compare every reply with Valkey, and run Valkey's own suite.
@@ -87,7 +88,7 @@ You cannot break much without noticing: the tests kill servers, fill disks, comp
 
 ## What a change needs
 
-- **A test that fails without it.** For a command that Redis has too, the best test is usually a line in `tests/fuzz.py`: it compares with the real thing.
+- **A test that fails without it.** For a command that Redis has too, the best test is usually a line in `tests/fuzz.py`: it compares with the real thing. If several clients see it happen, `tests/crowd.py` does the same with five of them.
 - **All tests pass.** That includes Valkey's suite for whatever you touched: `tests/valkey/run.sh build/bloodkv unit/type/zset`. With `TLS=1` in front, every connection is encrypted.
 - **Numbers for claims about speed**, from `tools/compare.py` or `bloodkv bench`, before and after.
 - **No new dependencies.**

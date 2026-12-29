@@ -18,6 +18,7 @@ pub struct Waiter {
     d: Vec<u8>
     v: Vec<engine.Span>
     keys: Vec<Vec<u8>> // database and key together
+    track: bool = false // hears of changes to what it reads
     wish: Option<Wish> = .None
 }
 
@@ -51,7 +52,7 @@ pub fn run_waiting(srv: Server, mut c: engine.Call, row: u64, who: Info, a: engi
     o.b.truncate(mark)
     // Nothing yet. Try once more with the line held, so that nothing can arrive unnoticed between
     // looking and lining up.
-    let w = Waiter { to: c.client, id: who.id, row, user: who.user.clone(), addr: who.addr.clone(), name: who.name.clone(), db: c.db, v3: c.v3, until: 0, d: [], v: [], keys: [] }
+    let w = Waiter { to: c.client, id: who.id, row, user: who.user.clone(), addr: who.addr.clone(), name: who.name.clone(), db: c.db, v3: c.v3, until: 0, d: [], v: [], keys: [], track: c.track }
     if c.again.len() > 0 { unpack(c.again, mut w.d, mut w.v) } else {
         let d = std.bytes.Bytes.new()
         for i in 0..a.n() { engine.note_arg(mut d, mut w.v, a.get(i)) }
@@ -100,20 +101,24 @@ pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
     if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { cx.c.ready.clear(); return }
     let was = (cx.c.db, cx.c.v3, cx.c.client, cx.c.nested, cx.c.track)
     cx.c.nested = false
-    cx.c.track = false
+    spread(srv, mut cx.c, cx.conf.engine.notify)
     std.sync.Mutex.with(srv.line) { mut l =>
         let at: u64 = 0
         while at < cx.c.ready.len() {
-            let name = cx.c.ready[at].clone()
+            // Taken out, so that whatever happens to this key from now on puts it in line again.
+            let name = std.mem.replace(mut cx.c.ready[at], [])
             at += 1
             let ids: Vec<u64> = []
             srv.db.on(shard_of(srv, name)) { mut s => ids = s.waiting(name) }
             for id in ids {
                 if l.all.get_cloned(id) is .Some(w) {
+                    // Somebody before may have taken all of it.
+                    if waits_for(w.row) is .Some(kind) { let fits = false; srv.db.on(shard_of(srv, name)) { mut s => fits = s.has_kind(w.db, name[1..name.len()], kind) }; if !fits { continue } }
                     let out = engine.Out.new(w.v3)
                     cx.c.db = w.db
                     cx.c.v3 = w.v3
                     cx.c.client = w.to
+                    cx.c.track = w.track
                     cx.c.block = false
                     let a = engine.Args { d: w.d, v: w.v }
                     let sp = engine.spec(w.row)
@@ -127,24 +132,6 @@ pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
                         if cx.c.retry != 0 { let at = cx.c.retry; for k in w.keys { srv.db.on(shard_of(srv, k)) { mut s => s.wake_at(k, at) } } }
                         continue
                     }
-                    // The key may now hold something else entirely; that is nothing to wake up for.
-                    if out.b.view_of().starts_with(b"-WRONGTYPE") && sp.id != .Xreadgroup {
-                        match sp.id {
-                            // Or the place it should go to holds something else: that ends the wait.
-                            .Blmove | .Blmovem | .Brpoplpush | .Bzmove => { let fits = false; srv.db.on(shard_of(srv, name)) { mut s => fits = s.has_kind(w.db, name[1..name.len()], sp.id == .Bzmove) }; if !fits { continue } }
-                            // Or another key it waits for does, which must not stand in the way of this one.
-                            .Blpop | .Brpop | .Bzpopmin | .Bzpopmax => {
-                                let d = std.bytes.Bytes.new()
-                                let v: Vec<engine.Span> = []
-                                for x in [a.get(0), name.view_of()[1..name.len()], b"0"] { engine.note_arg(mut d, mut v, x) }
-                                out.b.clear()
-                                cx.c.block = false
-                                srv.db.run(mut cx.c, sp, engine.Args { d, v }, mut out)
-                                if cx.c.block || out.b.view_of().starts_with(b"-WRONGTYPE") { continue }
-                            }
-                            _ => continue
-                        }
-                    }
                     leave(srv, mut l, id)
                     let us = cx.clock.us() - from
                     let failed = out.b.view_of().starts_with(b"-")
@@ -153,10 +140,9 @@ pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
                     // Counted before the client can hear of it and ask.
                     if cx.c.changes != 0 { bump(srv.meters.view_linear()[cx.id], M_CHANGES, cx.c.changes); cx.c.changes = 0 }
                     if us >= cx.conf.slow_us && cx.conf.slow_us >= 0 { note_slow(srv, cx, SLOW, w.addr, w.name, us, a) }
+                    // What this did is told before the client can hear of it and listen for more.
+                    spread(srv, mut cx.c, cx.conf.engine.notify)
                     post_done(srv, id, cx.c.epoch, std.bytes.Bytes.into_vec(move out.b))
-                    // This client is out; whoever is next may find more.
-                    if !later(cx.c.ready, at, name) { cx.c.ready.push(name.clone()) }
-                    if cx.c.ready.len() > at + 1 { break }
                 }
             }
         }
@@ -171,9 +157,13 @@ pub fn serve(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
     spread(srv, mut cx.c, cx.conf.engine.notify)
 }
 
-fn later(v: Vec<Vec<u8>>, from: u64, name: Vec<u8>) -> bool {
-    for i in from..v.len() { if v[i] == name { return true } }
-    false
+/// What a key has to hold for a waiting command to be tried again; nothing when any change will do.
+fn waits_for(row: u64) -> Option<engine.Kind> {
+    let sp = engine.spec(row)
+    if sp.id == .Xread { return .Some(.Stream) }
+    if sp.topic == .List { return .Some(.List) }
+    if sp.topic == .SortedSet { return .Some(.ZSet) }
+    .None
 }
 
 fn shard_of(srv: Server, name: [u8]) -> u64 { srv.db.shard_of(name[1..name.len()]) }

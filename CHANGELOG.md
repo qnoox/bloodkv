@@ -10,6 +10,12 @@
 - `bloodkv cli --alive` for health checks: 0 as soon as the server answers, whatever it says.
 - Built with Blood 0.0.26.
 - **Scripts run side by side.** A script that only touches the keys in `KEYS` no longer stops everything else while it runs. Nothing has to be changed for this. [Which scripts](docs/speed.md#scripts-that-run-side-by-side)
+- **Three ways in which any client could stop the server** are closed: `CLIENT TRACKING ... BCAST`, `CLIENT UNBLOCK` and `DEBUG DIGEST-VALUE` inside of `MULTI` ... `EXEC`.
+- In a transaction, `EVAL` could run the script of an earlier command, if that one had been refused. This was never in a release.
+- Events are told in the order in which things happened, also within a transaction and together with `PUBLISH`, and right away when a command goes on to wait. `XAUTOCLAIM` tells of a new consumer, `HSETEX` of the time it sets, and `ZINCRBY` nothing when nothing changed.
+- Who read what of a stream no longer makes a client's copy stale, and no `WATCH` fails for it.
+- What a transaction reads after `CLIENT TRACKING ON` in it, and what `XREAD BLOCK` waited for, is kept track of. Subscriptions change with `HELLO` to the other version of the protocol.
+- `BLMOVE` waits for its source only: a change at the destination no longer ends the wait with an error.
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
 - `master_link_status` could say `up` a moment before the last change from before a break was there: right after `REPLICAOF`, when it still spoke of the old connection, or if the machine was very busy when the server started.
 - A replica that is still loading refuses changes with `READONLY`, not `LOADING`, as Redis does.

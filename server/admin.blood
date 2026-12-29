@@ -29,7 +29,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 o.bulk_int(cx.c.us % 1_000_000)
             }
             .Multi => {
-                if cn.multi { cn.bad = true; fail engine.Bad { msg: "ERR MULTI calls can not be nested" } }
+                if cn.multi { cn.spoil(); fail engine.Bad { msg: "ERR MULTI calls can not be nested" } }
                 cn.multi = true
                 o.ok()
             }
@@ -42,15 +42,28 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
             .Exec => cmd_exec(srv, mut cx, mut cn, mut o)
             .Watch => cmd_watch(srv, mut cx, mut cn, a, mut o)
             .Unwatch => { if w.held.len() == 0 { cn.unwatch(srv) }; o.ok() }
-            .Subscribe => cmd_subscribe(srv, mut cn, a, mut o, 0)
-            .Ssubscribe => cmd_subscribe(srv, mut cn, a, mut o, 1)
-            .Psubscribe => cmd_subscribe(srv, mut cn, a, mut o, 2)
-            .Unsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 0)
-            .Sunsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 1)
-            .Punsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 2)
+            .Subscribe | .Ssubscribe | .Psubscribe | .Unsubscribe | .Sunsubscribe | .Punsubscribe => {
+                if cx.c.nested {
+                    if sp.id == .Ssubscribe { fail engine.Bad { msg: "ERR SSUBSCRIBE isn't allowed for a DENY BLOCKING client" } }
+                    // What was said so far is for those who listened so far.
+                    spread(srv, mut cx.c, cx.conf.engine.notify)
+                }
+                match sp.id {
+                    .Subscribe => cmd_subscribe(srv, mut cn, a, mut o, 0)
+                    .Ssubscribe => cmd_subscribe(srv, mut cn, a, mut o, 1)
+                    .Psubscribe => cmd_subscribe(srv, mut cn, a, mut o, 2)
+                    .Unsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 0)
+                    .Sunsubscribe => cmd_unsubscribe(srv, mut cn, a, mut o, 1)
+                    _ => cmd_unsubscribe(srv, mut cn, a, mut o, 2)
+                }
+            }
             .Sentinel => ask_watcher(srv, mut cn, a)
-            .Publish => if srv.sentry.on { ask_watcher(srv, mut cn, a) } else { o.len(publish_wide(srv, a.get(1), a.get(2), false, std.num.max(cn.hold, cx.c.epoch), cn.led)) }
-            .Spublish => o.len(publish_wide(srv, a.get(1), a.get(2), true, std.num.max(cn.hold, cx.c.epoch), cn.led))
+            .Publish if srv.sentry.on => ask_watcher(srv, mut cn, a)
+            .Publish | .Spublish => {
+                let from = std.num.max(cn.hold, cx.c.epoch)
+                let shard = sp.id == .Spublish
+                o.len(if cx.c.nested { publish_later(srv, mut cx.c, a.get(1), a.get(2), shard, from, cn.led) } else { publish_wide(srv, a.get(1), a.get(2), shard, from, cn.led) })
+            }
             .Pubsub => cmd_pubsub(srv, a, mut o)?
             .Hello => cmd_hello(srv, cx, mut cn, a, mut o)?
             .Auth => cmd_auth(srv, cx, mut cn, a, mut o)?
@@ -58,7 +71,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 cn.unqueue()
                 cn.unwatch(srv)
                 cn.unsubscribe_all(srv)
-                if cn.track { cn.untrack(srv) }
+                if cn.track { cn.untrack(srv, mut w) }
                 if cn.now.monitor { cn.stop_monitor(srv) }
                 if cn.o.v3 { cn.o.v3 = false; retune(srv, cn.to, cn.form(), false) }
                 cn.db = 0
@@ -77,7 +90,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 o.v3 = false
                 o.simple("RESET")
             }
-            .Client => cmd_client(srv, mut cx, mut cn, a, mut o)?
+            .Client => cmd_client(srv, mut cx, mut cn, a, mut w, mut o)?
             .Command => cmd_command(srv, a, mut o)?
             .Config => cmd_config(srv, mut cx, mut cn, a, mut w, mut o)?
             .Info => cmd_info(srv, cx, a, mut w, mut o)
@@ -280,7 +293,7 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
     if pass > 0 && !log_in(srv, cx, mut cn, std.text.from_utf8_lossy(a.get(pass)), a.get(pass + 1)) { fail engine.Bad { msg: "WRONGPASS invalid username-password pair or user is disabled." } }
     if !cn.authed { fail engine.Bad { msg: "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time" } }
     if name is .Some(n) { cn.now.name = n.clone(); cn.fresh = true }
-    if cn.o.v3 != v3 { cn.o.v3 = v3; retune(srv, cn.to, cn.form(), false) }
+    if cn.o.v3 != v3 { cn.o.v3 = v3; retune(srv, cn.to, cn.form(), false); cn.reform(srv) }
     o.v3 = v3
     o.map(if srv.sentry.on { 6 } else { 7 })
     o.bulk(b"server")
@@ -314,6 +327,7 @@ fn letters(x: Info) -> Vec<u8> {
     if x.multi >= 0 { flags.push('x') }
     if x.blocked { flags.push('b') }
     if x.track { flags.push('t') }
+    if x.wide { flags.push('B') }
     if x.no_evict { flags.push('e') }
     if x.no_touch { flags.push('T') }
     if flags.len() == 0 { flags.push('N') }
@@ -330,7 +344,7 @@ fn info_line(x: Info, now: i64) -> str {
     std.bytes.Bytes.into_str_lossy(move t)
 }
 
-fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
+fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock } fails { engine.Bad } {
     let now = cx.c.now
     if a.is(1, b"id") && a.n() == 2 { o.len(cn.id); return }
     if a.is(1, b"getname") && a.n() == 2 { if cn.now.name.len() == 0 { o.nil() } else { o.bulk(cn.now.name) }; return }
@@ -369,15 +383,9 @@ fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
         let id = a.int(2)?
         let error = false
         if a.n() == 4 { if a.is(3, b"error") { error = true } else if !a.is(3, b"timeout") { fail engine.Bad { msg: "ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR" } } }
-        let hit = id > 0 && unblock(srv, id.to_u64(), error)
-        // A pause that is over may not have reached the client's own thread yet. That thread sees to it, in this order.
-        if !hit && id > 0 && std.sync.Atomic.load(srv.paused, .Relaxed) <= now {
-            if held_one(srv, id.to_u64()) is .Some(to) {
-                post(srv, .Unblock, to, if error { [1] } else { [] })
-                hit = true
-            } else { hit = unblock(srv, id.to_u64(), error) } // it got in line just now
-        }
-        o.int(if hit { 1 } else { 0 })
+        // Those who wait stand in line at the shards, which a transaction holds: they are let go when it is over.
+        if w.held.len() > 0 { cx.frees.push(Free { id, error, at: o.b.len() }); o.int(0); return }
+        o.int(if set_free(srv, id, error, now) { 1 } else { 0 })
         return
     }
     if a.is(1, b"pause") && (a.n() == 3 || a.n() == 4) {
@@ -412,7 +420,7 @@ fn cmd_client(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
         o.ok()
         return
     }
-    if a.is(1, b"tracking") && a.n() >= 3 { cmd_tracking(srv, mut cn, a, mut o)?; return }
+    if a.is(1, b"tracking") && a.n() >= 3 { cmd_tracking(srv, mut cn, a, mut w, mut o)?; return }
     if a.is(1, b"trackinginfo") && a.n() == 2 {
         o.map(3)
         o.bulk(b"flags")
@@ -598,11 +606,13 @@ fn cmd_client_kill(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out,
     o.len(n)
 }
 
-fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
+fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) fails { engine.Bad } {
     let on = on_off(a, 2)?
     let mode: u8 = 0
     let bcast = false
     let noloop = false
+    let optin = false
+    let optout = false
     let redirect: u64 = 0
     let there: u64 = 0
     let form = cn.form()
@@ -610,26 +620,29 @@ fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fa
     let i: u64 = 3
     while i < a.n() {
         if a.is(i, b"redirect") && i + 1 < a.n() {
+            if redirect != 0 { fail engine.Bad { msg: "ERR A client can only redirect to a single other client" } }
             let id = a.int(i + 1)?
             for x in roll(srv) { if x.id.to_i64() == id { redirect = x.to; there = x.id; form = if x.v3 { .V3 } else { .V2 } } }
             if redirect == 0 { fail engine.Bad { msg: "ERR The client ID you want redirect to does not exist" } }
             i += 1
-        } else if a.is(i, b"bcast") { bcast = true } else if a.is(i, b"optin") { if mode == 2 { fail engine.Bad { msg: "ERR You can't specify both OPTIN mode and OPTOUT mode" } }; mode = 1 }
-        else if a.is(i, b"optout") { if mode == 1 { fail engine.Bad { msg: "ERR You can't specify both OPTIN mode and OPTOUT mode" } }; mode = 2 }
+        } else if a.is(i, b"bcast") { bcast = true }
+        else if a.is(i, b"optin") { optin = true; mode = 1 }
+        else if a.is(i, b"optout") { optout = true; mode = 2 }
         else if a.is(i, b"noloop") { noloop = true }
         else if a.is(i, b"prefix") && i + 1 < a.n() { prefixes.push(engine.own(a.get(i + 1))); i += 1 }
         else { fail engine.Bad { msg: engine.SYNTAX } }
         i += 1
     }
-    if !on { if cn.track { cn.untrack(srv) }; o.ok(); return }
-    if bcast && mode != 0 { fail engine.Bad { msg: "ERR OPTIN and OPTOUT are not compatible with BCAST" } }
+    if !on { if cn.track { cn.untrack(srv, mut w) }; o.ok(); return }
     if !bcast && prefixes.len() > 0 { fail engine.Bad { msg: "ERR PREFIX option requires BCAST mode to be enabled" } }
     if cn.track && (cn.mode == 3) != bcast { fail engine.Bad { msg: "ERR You can't switch BCAST mode on/off before disabling tracking for this client, and then re-enabling it with a different mode." } }
-    if cn.track && cn.mode != 3 && cn.mode != 0 && mode != 0 && cn.mode != mode { fail engine.Bad { msg: "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode." } }
+    if bcast && mode != 0 { fail engine.Bad { msg: "ERR OPTIN and OPTOUT are not compatible with BCAST" } }
+    if optin && optout { fail engine.Bad { msg: "ERR You can't specify both OPTIN mode and OPTOUT mode" } }
+    if cn.track && ((cn.mode == 1 && optout) || (cn.mode == 2 && optin)) { fail engine.Bad { msg: "ERR You can't switch OPTIN/OPTOUT mode before disabling tracking for this client, and then re-enabling it with a different mode." } }
     let clash: Option<str> = .None
     for i in 0..prefixes.len() {
         for j in i + 1..prefixes.len() {
-            if clash.is_some() || !(prefixes[i].view_of().starts_with(prefixes[j]) || prefixes[j].view_of().starts_with(prefixes[i])) || prefixes[i] == prefixes[j] { continue }
+            if clash.is_some() || !(prefixes[i].view_of().starts_with(prefixes[j]) || prefixes[j].view_of().starts_with(prefixes[i])) { continue }
             clash = .Some("ERR Prefix '${std.text.from_utf8_lossy(prefixes[i])}' overlaps with another provided prefix '${std.text.from_utf8_lossy(prefixes[j])}'. Prefixes for a single client must not overlap.")
         }
     }
@@ -637,7 +650,7 @@ fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fa
         let all = if h.trackers.get_cloned(cn.to) is .Some(t) { t.prefixes.clone() } else { [] }
         for p in prefixes {
             for q in all {
-                if p == q || clash.is_some() { continue }
+                if clash.is_some() { continue }
                 if p.view_of().starts_with(q) || q.view_of().starts_with(p) {
                     let x = std.text.from_utf8_lossy(p)
                     let y = std.text.from_utf8_lossy(q)
@@ -646,7 +659,8 @@ fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fa
             }
             if !all.contains(p) { all.push(p.clone()) }
         }
-        if clash.is_none() { h.trackers.insert(cn.to, { if bcast && all.len() == 0 { all.push([]) }; Tracker { of: cn.to, own: cn.form(), to: if redirect != 0 { redirect } else { cn.to }, form, redirect: there, gone: false, bcast, noloop, prefixes: move all } }) }
+        if clash.is_none() { h.trackers.insert(cn.to, { if bcast && prefixes.len() == 0 && !all.contains([]) { all.push([]) }; Tracker { of: cn.to, own: cn.form(), to: if redirect != 0 { redirect } else { cn.to }, form, redirect: there, gone: false, bcast, noloop, prefixes: move all } }) }
+        h.count_wide(srv)
     }
     if clash is .Some(m) { fail engine.Bad { msg: m.clone() } }
     cn.track = true
@@ -654,8 +668,21 @@ fn cmd_tracking(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out) fa
     cn.redirect = there
     cn.now.redir = there.to_i64()
     cn.fresh = true
-    if bcast { set_broadcast(srv, true) }
+    if bcast { set_broadcast(srv, mut w) }
     o.ok()
+}
+
+/// `CLIENT UNBLOCK`: whether the client waited for anything.
+pub fn set_free(srv: Server, id: i64, error: bool, now: i64) -> bool {
+    let hit = id > 0 && unblock(srv, id.to_u64(), error)
+    // A pause that is over may not have reached the client's own thread yet. That thread sees to it, in this order.
+    if !hit && id > 0 && std.sync.Atomic.load(srv.paused, .Relaxed) <= now {
+        if held_one(srv, id.to_u64()) is .Some(to) {
+            post(srv, .Unblock, to, if error { [1] } else { [] })
+            hit = true
+        } else { hit = unblock(srv, id.to_u64(), error) } // it got in line just now
+    }
+    hit
 }
 
 // ---- PUBSUB ----
@@ -922,6 +949,11 @@ pub fn each_shard(srv: Server, mut w: engine.World, f: (mut engine.Shard) -> ())
     for i in 0..srv.db.shards() { srv.db.on(i, f) }
 }
 
+/// The shard a key is in, be it held already or not.
+fn shard_with(srv: Server, mut w: engine.World, key: [u8], f: (mut engine.Shard) -> ()) {
+    if w.held.len() > 0 { let j = w.pick(srv.db.sk.hash13(key)); f(mut w.held[j][0]) } else { srv.db.on(srv.db.shard_of(key), f) }
+}
+
 /// Makes changed settings take effect everywhere.
 pub fn apply_conf(srv: Server, mut cx: Cx, pairs: Vec<(str, str)>, mut w: engine.World) {
     for x in pairs {
@@ -951,8 +983,7 @@ fn cmd_memory(srv: Server, mut cx: Cx, a: engine.Args, mut w: engine.World, mut 
         if a.n() != 3 && !(a.n() == 5 && a.is(3, b"samples")) { fail engine.Bad { msg: engine.SYNTAX } }
         if a.n() == 5 { if a.int(4)? < 0 { fail engine.Bad { msg: engine.SYNTAX } } }
         cx.c.h = srv.db.sk.hash13(a.get(2))
-        if w.held.len() > 0 { let j = w.pick(cx.c.h); engine.cmd_memory_usage(mut w.held[j][0], mut cx.c, a, mut o); return }
-        srv.db.on(srv.db.shard_of(a.get(2))) { mut s => s.meet(mut cx.c); engine.cmd_memory_usage(mut s, mut cx.c, a, mut o) }
+        shard_with(srv, mut w, a.get(2)) { mut s => s.meet(mut cx.c); engine.cmd_memory_usage(mut s, mut cx.c, a, mut o) }
         return
     }
     if a.is(1, b"purge") { o.ok(); return }
@@ -1300,14 +1331,10 @@ fn cmd_debug(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engin
     }
     if a.is(1, b"set-active-expire") && a.n() == 3 { std.sync.Atomic.store(srv.sweeping, if a.is(2, b"0") { 0 } else { 1 }, .Relaxed); o.ok(); return }
     if a.is(1, b"object") && a.n() >= 3 {
-        let found = false
         let line = ""
         let k = engine.hashed(srv.db.sk, a.get(2))
-        let at = srv.db.shard_of(a.get(2))
-        let look = false
-        if w.held.len() > 0 { let j = w.pick(k.h); line = w.held[j][0].describe(mut cx.c, k); found = line.len() > 0; look = true }
-        if !look { srv.db.on(at) { mut s => s.meet(mut cx.c); line = s.describe(mut cx.c, k); found = line.len() > 0 } }
-        if !found { fail engine.Bad { msg: engine.NO_KEY } }
+        shard_with(srv, mut w, a.get(2)) { mut s => s.meet(mut cx.c); line = s.describe(mut cx.c, k) }
+        if line.len() == 0 { fail engine.Bad { msg: engine.NO_KEY } }
         o.simple(line)
         return
     }
@@ -1322,7 +1349,7 @@ fn cmd_debug(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engin
         for i in 2..a.n() {
             let k = engine.hashed(srv.db.sk, a.get(i))
             let d: [u64; 2] = [0; 2]
-            srv.db.on(srv.db.shard_of(a.get(i))) { mut s => s.meet(mut cx.c); let x = s.digest_key(mut cx.c, k); d[0] = x.0; d[1] = x.1 }
+            shard_with(srv, mut w, a.get(i)) { mut s => s.meet(mut cx.c); let x = s.digest_key(mut cx.c, k); d[0] = x.0; d[1] = x.1 }
             o.simple(hex40(d[0], d[1]))
         }
         return

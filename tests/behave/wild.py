@@ -153,14 +153,30 @@ def test_wild_scripts_and_settings():
     assert not stops, "\n" + "\n".join("  %s\n      after %r" % x for x in stops.items())
 
 
+SPOIL = "hello 3|hello|reset|monitor|psync ? -1|client reply on|subscribe x|psubscribe x*|ssubscribe x|client tracking on|client tracking on bcast prefix a|select 1".split("|")  # what follows would look different
+
+
 def test_everything_from_within():
     """In a script or a transaction nothing waits, and nothing reaches for data that is held already."""
     s, stops = Server("--save", ""), []
-    r = s.conn(timeout=5)
+    def crowd():
+        """Others who wait, listen and keep copies: that is when a change has the most to do."""
+        a, b, c = s.conn(resp3=True), s.conn(), s.conn()
+        a.many([["PSUBSCRIBE", "__key*__:*"], ["CLIENT", "TRACKING", "ON", "BCAST"]])
+        b.send("BLPOP", "none", "waits", 0); c.send("XREAD", "BLOCK", 0, "STREAMS", "stream", "new", "$", "$")
+        return a, b, c
+    r, others = s.conn(timeout=5), crowd()
     leave_out = set("shutdown quit monitor debug subscribe psubscribe ssubscribe unsubscribe punsubscribe sunsubscribe replicaof slaveof follow reset hello auth multi exec discard client config acl".split())
     table = [(n.decode(), ar, first) for n, ar, _, first, *_ in r.call("COMMAND") if n.decode() not in leave_out]
     table += [(x, 1, 0) for x in ("info replication", "info everything", "wait 1 0", "waitaof 1 0 0", "waitaof 0 3 0", "blpop none 0", "xread BLOCK 0 STREAMS none $", "lock lock you 100 WAIT 0", "client list", "client info", "config get *", "acl list", "memory stats", "object encoding str", "script load x")]
-    assert len(table) > 280, len(table)
+    table += [(x, 1, 0) for x in """client id|client getname|client setname x|client setinfo lib-name x|client no-evict on|client no-touch on|client tracking on|client tracking on bcast prefix a|client tracking on optin
+client caching yes|client tracking off|client tracking on noloop|client trackinginfo|client getredir|client unblock 3|client unblock 4 error|client kill id 4|client kill type pubsub|client kill maxage 0 skipme yes|client pause 1|client pause 1 write|client unpause|client reply on
+config set maxmemory 100mb|config set maxmemory 0|config set history 10|config set history 0|config set notify-keyspace-events KEA|config set save 100 1|config set appendfsync always|config set appendfsync everysec|config set maxclients 100|config resetstat|config rewrite|config set hash-max-listpack-entries 1
+acl setuser joe on nopass +@all ~*|acl getuser joe|acl whoami|acl deluser joe|acl cat|acl log|acl log reset|acl dryrun default get x|acl genpass|acl users|acl save|acl load|debug digest|debug digest-value str list|debug object str|debug reload|debug sleep 0|debug jmap|debug change-repl-id
+subscribe x|psubscribe x*|ssubscribe x|unsubscribe|punsubscribe|sunsubscribe|publish x y|spublish x y|pubsub channels|pubsub numsub x|pubsub numpat|watch str|unwatch|hello 3|hello 2|hello|replicaof no one|flushall async|flushdb|swapdb 0 1|select 1|select 0|save|bgsave|bgrewriteaof|lastsave
+latency doctor|latency histogram|latency reset|slowlog get|slowlog reset|commandlog get 1 slow|memory usage list|memory doctor|memory purge|function load x|function list|function flush|function dump|function stats|script flush|script exists x|script kill|function kill|failover|psync ? -1|monitor|asking|readonly|cluster info|cluster slots
+module list|object freq str|dbsize|randomkey|scan 0|keys *|time|lolwut|reset|follow""".replace("\n", "|").split("|")]
+    assert len(table) > 400, len(table)
     r.many(FILL)
     for name, arity, first in table:
         words = name.split()
@@ -169,11 +185,14 @@ def test_everything_from_within():
             for way in ([["EVAL", "return redis.pcall(unpack(ARGV))", 0] + a], [["EVAL", "redis.call('SET', KEYS[1], 1) return redis.pcall(unpack(ARGV))", 1, "new"] + a], [["MULTI"], ["SET", "new", 1], a, ["EXEC"]], [["MULTI"], a, ["EXEC"]]):
                 try:
                     r.many(way)
+                    if name in SPOIL: r = s.conn(timeout=5)
+                    if s.p.poll() is not None: raise ConnectionError
                 except (ConnectionError, socket.timeout) as e:
+                    if name.startswith("client kill") and s.p.poll() is None: r, others = s.conn(timeout=5), crowd(); continue
                     stops.append((type(e).__name__, way))
                     if s.p.poll() is None: s.kill()
                     s = Server("--save", "")
-                    r = s.conn(timeout=5)
+                    r, others = s.conn(timeout=5), crowd()
                     r.many(FILL)
     assert not stops, "\n" + "\n".join("  %s after %r" % x for x in stops)
     eq(s.stop(), 0)

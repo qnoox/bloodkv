@@ -10,6 +10,7 @@
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
 #            replica that has to end up with the same data, and moving over from that server while it is written to.
+#            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
 #            BLOOM="path/to/redis-server path/to/redisbloom.so path/to/rejson.so", all of Redis 8, compares filters, estimates, JSON and vectors, too
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
@@ -53,23 +54,31 @@ fuzz() {
   "$ref" --version | cut -c1-60
   local loose=(); "$ref" --version | grep -q 'v=7' && loose=(--loose) # older ones differ in a few known replies
   echo strings bits lists hashes sets zsets generic streams geo hll small scripts acl | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
-    'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
+    'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-} ${SEED:+--seed $SEED}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
+  # The same families once more, one at a time, with somebody who listens to every change.
+  if [ ${#loose[@]} -eq 0 ]; then
+    for f in strings bits lists hashes sets zsets generic streams geo hll small; do
+      printf '%-8s told: ' $f; file "told-$f" python3 tests/fuzz.py "$a" "$b" --seconds "$((${SECONDS_EACH:-10} / 2))" --told --db 11 --only $f ${SEED:+--seed $SEED} || r=1
+      grep -q " 0 kinds" "$out/told-$f.txt" || r=1
+    done
+    file crowd python3 tests/crowd.py "$bin" "$ref" "${CROWD_SECONDS:-20}" ${SEED:-} || r=1
+  else echo "events and crowds left out: they need Valkey 8 or Redis 8"; fi
   if [ -n "${BLOOM:-}" ]; then
     local bloom d m; read -r -a bloom <<< "$BLOOM"; d=$(port)
     local module=(--enable-debug-command local); for m in "${bloom[@]:1}"; do module+=(--loadmodule "$m"); done
     "${bloom[0]}" --port "$d" --save '' "${module[@]}" > "$out/fuzz-bloom.txt" 2>&1 & local bloomed=$!
     sleep 1
     for f in filters sketches digests vectors json; do
-      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f || r=1
+      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f ${SEED:+--seed $SEED} || r=1
       grep -q " 0 kinds" "$out/fuzz-$f.txt" || r=1
     done
     kill $bloomed; wait $bloomed 2> /dev/null
-    file moving-bloom python3 tests/moving.py "$bin" "${bloom[0]}" "${MOVING_SECONDS:-20}" "$RANDOM" -- "${module[@]}" || r=1
+    file moving-bloom python3 tests/moving.py "$bin" "${bloom[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${module[@]}" || r=1
   else echo "filters, sketches, digests, vectors and JSON left out: BLOOM does not say where a Redis 8 with those modules is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
-  file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" || r=1
+  file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" ${SEED:-} || r=1
   return $r
 }
 valkey() { tests/valkey/run.sh "$bin"; }
