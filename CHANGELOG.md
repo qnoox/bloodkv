@@ -33,6 +33,9 @@
 - After 256 failed snapshots in a row, as on a disk that stays full, the next one could leave out keys without a word.
 - `SPOP`, `LOCK`, `FILL`, `XADD` and `XTRIM` with `~`: what they did while there was no log could turn up in the log later, as part of the next such command. Until then they also used up memory.
 - `CLIENT PAUSE` holds back `FUNCTION LOAD`, `DELETE`, `FLUSH` and `RESTORE`, and nothing expires or is evicted meanwhile.
+- When a log file is missing, or a snapshot is damaged and the log does not lead up to it, the server says which one. Before, it could start with older data without a word. `bloodkv check` finds it, too.
+- An HTTP request that is refused while its sender is still busy sending gets its answer. Before, a client could wait up to a minute without learning that the server no longer listened, over HTTP and over the Redis protocol.
+- A connection that begins with an HTTP request no version of HTTP allows is hung up on, and nothing in it is read as commands. A web page could try that.
 - **Encrypted connections.** `tls-port` and the other settings of Redis and Valkey: certificates for clients, HTTPS for the dashboard and the HTTP interface, encrypted links to replicas, and `rediss://` for `bloodkv cli` and `bloodkv bench`. Renewed certificates are taken without a restart. It uses the system's OpenSSL, which is only loaded when TLS is on. [More](docs/tls.md)
 - `CONFIG SET` changes `port`, `bind` and `tls-port` while the server runs. Whoever is connected stays connected, and when an address is not to be had everything stays as it was. [More](docs/configuration.md#other-ports-and-addresses-while-it-runs)
 - `bind * -::*`, as in the config files of Redis and Valkey, is understood. Before, the server did not start with it.
