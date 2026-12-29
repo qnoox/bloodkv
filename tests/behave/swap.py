@@ -21,6 +21,9 @@ def done(c, seconds=10):
 
 def stop(s):
     s.p.send_signal(signal.SIGSTOP)
+    # A thread that is just running goes on for a moment.
+    d = "/proc/%d/task" % s.p.pid
+    while os.path.isdir(d) and any(open("%s/%s/stat" % (d, t)).read().rsplit(")", 1)[1].split()[0] not in "TZ" for t in os.listdir(d)): time.sleep(0.001)
 
 
 def go(s):

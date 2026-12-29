@@ -126,7 +126,8 @@ The names, defaults and meanings are those of Valkey.
 | `cluster-allow-replica-migration`, `cluster-migration-barrier` | `yes`, `1` | Whether a replica may go to a primary that has none, and how many its own one keeps |
 | `cluster-databases` | `1` | |
 | `cluster-link-sendbuf-limit` | none | How much may wait to be sent to another server before the connection is closed |
-| `cluster-manual-failover-timeout`, `cluster-blacklist-ttl`, `cluster-allow-pubsubshard-when-down`, `cluster-slot-stats-enabled`, `cluster-config-save-behavior`, `availability-zone` | as in Valkey | |
+| `cluster-manual-failover-timeout`, `cluster-blacklist-ttl`, `cluster-allow-pubsubshard-when-down`, `cluster-slot-stats-enabled`, `availability-zone` | as in Valkey | |
+| `cluster-config-save-behavior` | `sync` | What to do when `nodes.conf` cannot be written. With `sync`, the server says so, tells the others nothing any more, and its replica takes over (Valkey stops the server). With `best-effort`, it goes on, and a restart may forget something |
 
 ## What is different
 
