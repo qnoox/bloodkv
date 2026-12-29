@@ -8,6 +8,8 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
     let lasting = p.take("persistent")
     let temp = !lasting && (p.take("temp") || p.take("temporary") || p.take("local temp") || p.take("local temporary"))
     let unique = p.take("unique")
+    if lasting && !p.is("secret") { fail nay("PERSISTENT is only supported for CREATE SECRET") }
+    if temp && p.is("index") { fail nay("Temporary indexes are not supported") }
     let what = std.text.ascii_lower_str(p.raw(p.i))
     if p.kind() != .Word { fail p.stuck() }
     if unique && what != "index" { fail p.stuck() }
@@ -19,13 +21,15 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
         _ => fail p.stuck()
     }
     p.i += 1
-    if p.is("if") && p.is_at(1, "not") && p.is_at(2, "exists") { p.i += 3; if clash == .Refuse { clash = .Leave } }
+    if p.is("if") && p.is_at(1, "not") && p.is_at(2, "exists") { p.i += 3; if clash == .Replace { fail nay("Cannot specify both OR REPLACE and IF NOT EXISTS within single create statement") }; clash = .Leave }
     match what {
         "table" => p.create_table(at, clash, temp)?
         "view" | "recursive view" => {
-            let name = p.names()?
+            let name = p.thing()?
             let cols: Vec<str> = if p.sign("(") { p.name_list()? } else { [] }
+            if p.is("with") && p.sign_at(1, "(") { fail p.never("WITH for a view") }
             p.need("as")?
+            if what == "recursive view" && cols.len() == 0 { fail nay("CREATE RECURSIVE VIEW requires a column list") }
             let from = p.here()
             let q = p.query()?
             let text = p.said(from)
@@ -41,10 +45,10 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
             }
             .MakeView { at, name: move name, clash, temp, cols: move cols, q: move q, text: move text }
         }
-        "schema" => .MakeSchema { name: p.names()?, clash }
+        "schema" => p.create_schema(clash)?
         "sequence" => p.create_sequence(clash, temp)?
         "type" => {
-            let name = p.names()?
+            let name = p.thing()?
             p.need("as")?
             if p.is("enum") && p.sign_at(1, "(") && (p.begins_query_at(2) || p.sign_at(2, "(")) {
                 p.i += 2
@@ -57,7 +61,9 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
         }
         "macro" | "function" => p.create_macro(clash, temp)?
         "index" => {
-            let name: Vec<str> = if p.is("on") { [""] } else { p.names()? }
+            let _ = p.take("concurrently")
+            if p.is("on") { fail nay("Please provide an index name, e.g., CREATE INDEX my_name ...") }
+            let name: Vec<str> = [p.name()?]
             p.need("on")?
             let table = p.names()?
             if p.take("using") { let _ = p.name()? }
@@ -66,6 +72,7 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
             loop { on.push(p.expr()?); let _ = p.take("asc") || p.take("desc"); if !p.more(")") { break } }
             p.need_sign(")")?
             if p.is("with") { let _ = p.settings()? }
+            if p.is("where") { fail nay("Creating partial indexes is not supported currently") }
             .MakeIndex { name: move name, clash, unique, table: move table, on: move on }
         }
         _ => {
@@ -79,13 +86,18 @@ fn Parser.create(mut p: Parser) -> Statement fails { Stuck } {
         }
     }
 }
+fn Parser.create_schema(mut p: Parser, clash: Clash) -> Statement fails { Stuck } {
+    let name = p.thing()?
+    if p.is("with") { fail p.never("WITH for a schema") }
+    .MakeSchema { name: move name, clash }
+}
 fn list_text(v: Vec<str>) -> str { let o = std.bytes.Bytes.new(); push_names(mut o, v); std.text.from_utf8_lossy(o) }
 
 /// The text from byte `from` up to where we are.
 fn Parser.said(p: Parser, from: u32) -> str { std.text.from_utf8_lossy(p.d.view_of()[from.to_u64()..p.v[p.i - 1].to.to_u64()]) }
 
 fn Parser.create_table(mut p: Parser, at: u32, clash: Clash, temp: bool) -> Statement fails { Stuck } {
-    let name = p.names()?
+    let name = p.thing()?
     let cols: Vec<Column> = []
     let rules: Vec<Rule> = []
     if p.take_sign("(") {
@@ -103,7 +115,12 @@ fn Parser.create_table(mut p: Parser, at: u32, clash: Clash, temp: bool) -> Stat
         from = .Some(p.query()?)
         if p.take("with no data") { data = false } else { let _ = p.take("with data") }
     }
+    if p.take("on commit") { if !p.take("preserve rows") { fail nay("Only ON COMMIT PRESERVE ROWS is supported") } }
     if from is .None { if cols.len() == 0 { if rules.len() > 0 { fail Stuck { msg: "Table must have at least one column!", alone: true } }; fail p.stuck() } }
+    for i in 0..cols.len() {
+        if from is .None && cols[i].type is .None && cols[i].made is .None { fail nay("Column \"${cols[i].name}\" must have a type or be defined as a GENERATED column.") }
+        if cols.len() < 1000 { for j in 0..i { if tables.same_word(std.text.ascii_lower_str(cols[j].name), std.text.ascii_lower_str(cols[i].name)) { fail nay("Column with name \"${cols[i].name}\" already exists!") } } }
+    }
     if from is .Some(_) { for c in cols { if c.type is .Some(_) || c.default is .Some(_) { fail p.stuck() } } }
     .MakeTable { at, name: move name, clash, temp, cols: move cols, rules: move rules, from: move from, data }
 }
@@ -111,7 +128,7 @@ fn Parser.create_table(mut p: Parser, at: u32, clash: Clash, temp: bool) -> Stat
 fn Parser.begins_rule(p: Parser) -> bool { p.is("constraint") || (p.is("primary") && p.is_at(1, "key")) || (p.is("unique") && p.sign_at(1, "(")) || (p.is("check") && p.sign_at(1, "(")) || (p.is("foreign") && p.is_at(1, "key")) }
 
 fn Parser.rule(mut p: Parser) -> Rule fails { Stuck } {
-    if p.take("constraint") { let _ = p.name()? }
+    if p.take("constraint") { let _ = p.any_name()? }
     if p.take("primary key") { return .Primary { cols: p.name_list()? } }
     if p.take("unique") { return .Unique { cols: p.name_list()? } }
     if p.take("check") { p.need_sign("(")?; let x = p.expr()?; p.need_sign(")")?; return .Check { x: move x } }
@@ -130,6 +147,7 @@ fn Parser.refers(mut p: Parser, move cols: Vec<str>) -> Refers fails { Stuck } {
         if !p.take("restrict") { p.need("no action")? }
     }
     if p.take("match") { p.need("full")? }
+    if to.len() > 0 && to.len() != cols.len() { fail nay("The number of referencing and referenced columns for foreign keys must be the same") }
     Refers { cols: move cols, table: move table, to: move to }
 }
 
@@ -138,14 +156,15 @@ fn Parser.column(mut p: Parser) -> Column fails { Stuck } {
     let c = Column { name: p.name()? }
     if !(p.sign(",") || p.sign(")") || p.is("generated") || p.is("as") && p.sign_at(1, "(") || p.begins_limit()) { let (t, _) = p.type()?; c.type = .Some(move t) }
     loop {
-        if p.take("constraint") { let _ = p.name()? }
+        if p.take("constraint") { let _ = p.any_name()? }
         if p.take("not null") { c.not_null = true } else if p.take("null") {} else if p.take("primary key") { c.primary = true } else if p.take("unique") { c.unique = true }
+        else if c.made is .Some(_) && p.is("default") { fail nay("Not allowed to set default on a generated column") }
         else if p.take("default") { c.default = .Some(p.climb(BY_ANY)?) }
         else if p.take("check") { p.need_sign("(")?; c.check.push(p.expr()?); p.need_sign(")")? }
         else if p.is("references") { c.refers = .Some(p.refers([c.name.clone()])?) }
         else if p.take("collate") { let _ = p.label()?; while p.take_sign(".") { let _ = p.label()? } }
         else if p.is("generated") || p.is("as") {
-            if p.take("generated") { if !p.take("always") { fail p.never("GENERATED BY DEFAULT") } }
+            if p.take("generated") { if !p.take("always") { fail nay("for a generated column, GENERATED ALWAYS must be specified") } }
             p.need("as")?
             if p.is("identity") { fail Stuck { msg: "Constraint not implemented!", alone: true } }
             p.need_sign("(")?
@@ -154,7 +173,7 @@ fn Parser.column(mut p: Parser) -> Column fails { Stuck } {
             if p.take("stored") { fail Stuck { msg: "Can not create a STORED generated column!", alone: true } }
             let _ = p.take("virtual")
         }
-        else if p.is("using") && p.is_at(1, "compression") { p.i += 2; let _ = p.name()? }
+        else if p.is("using") && p.is_at(1, "compression") { p.i += 2; let _ = p.any_name()? }
         else { break }
     }
     c
@@ -162,10 +181,16 @@ fn Parser.column(mut p: Parser) -> Column fails { Stuck } {
 fn Parser.begins_limit(p: Parser) -> bool { p.is("constraint") || p.is("not") || p.is("null") || p.is("primary") || p.is("unique") || p.is("default") || p.is("check") || p.is("references") || p.is("collate") }
 
 fn Parser.create_sequence(mut p: Parser, clash: Clash, temp: bool) -> Statement fails { Stuck } {
-    let name = p.names()?
+    let name = p.thing()?
+    let seen: Vec<str> = []
     let (start, step, min, max): (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = (.None, .None, .None, .None)
     let cycle = false
     loop {
+        let what = if p.is("no") { "${std.text.ascii_upper_str(p.raw(p.i + 1))}" } else if p.kind() == .Word { std.text.ascii_upper_str(p.raw(p.i)) } else { "" }
+        if what == "START" || what == "INCREMENT" || what == "MINVALUE" || what == "MAXVALUE" || what == "CYCLE" || what == "OWNED" {
+            for s in seen { if s == what { fail nay("${if what == "OWNED" { "Owned by value" } else { match what { "START" => "Start", "INCREMENT" => "Increment", "MINVALUE" => "Minvalue", "MAXVALUE" => "Maxvalue", _ => "Cycle" } }} should be passed at most once") } }
+            seen.push(what)
+        }
         if p.take("start") { let _ = p.take("with"); start = .Some(p.signed()?) }
         else if p.take("increment") { let _ = p.take("by"); step = .Some(p.signed()?) }
         else if p.take("minvalue") { min = .Some(p.signed()?) } else if p.take("maxvalue") { max = .Some(p.signed()?) }
@@ -173,6 +198,15 @@ fn Parser.create_sequence(mut p: Parser, clash: Clash, temp: bool) -> Statement 
         else if p.take("owned by") { let _ = p.names()? }
         else { break }
     }
+    // The rules of DuckDB: what is not said depends on the direction.
+    let by = step ?? 1
+    if by == 0 { fail nay("Increment must not be zero") }
+    let low = min ?? (if by < 0 { i64.MIN } else { 1 })
+    let high = max ?? (if by < 0 { -1 } else { i64.MAX })
+    let first = start ?? (if by < 0 { high } else { low })
+    if low >= high { fail nay("MINVALUE ($low) must be less than MAXVALUE ($high)") }
+    if first < low { fail nay("START value ($first) cannot be less than MINVALUE ($low)") }
+    if first > high { fail nay("START value ($first) cannot be greater than MAXVALUE ($high)") }
     .MakeSequence { name: move name, clash, temp, start, step, min, max, cycle }
 }
 fn Parser.signed(mut p: Parser) -> i64 fails { Stuck } {
@@ -186,7 +220,7 @@ fn Parser.signed(mut p: Parser) -> i64 fails { Stuck } {
 
 /// CREATE MACRO f(a, b := 1) AS a + b, or AS TABLE query. Several of them with other parameters may follow, with commas between them.
 fn Parser.create_macro(mut p: Parser, clash: Clash, temp: bool) -> Statement fails { Stuck } {
-    let name = p.names()?
+    let name = p.thing()?
     let (params, body) = p.macro_body()?
     let more: Vec<(Vec<Arg2>, MacroBody)> = []
     while p.take_sign(",") { more.push(p.macro_body()?) }
@@ -199,6 +233,10 @@ fn Parser.macro_body(mut p: Parser) -> (Vec<Arg2>, MacroBody) fails { Stuck } {
         let a = Arg2 { name: p.name()? }
         if !(p.sign(",") || p.sign(")") || p.sign(":=") || p.sign("=>")) { let (t, _) = p.type()?; a.type = .Some(move t) }
         if p.take_sign(":=") || p.take_sign("=>") || p.take("default") { a.default = .Some(p.expr()?) }
+        for o in params {
+            if tables.same_word(std.text.ascii_lower_str(o.name), std.text.ascii_lower_str(a.name)) { fail nay("Duplicate parameter \"${a.name}\" in macro definition") }
+            if o.default is .Some(_) && a.default is .None { fail nay("Parameter without a default follows parameter with a default") }
+        }
         params.push(move a)
         if !p.take_sign(",") { break }
     }
@@ -222,8 +260,10 @@ fn Parser.drop(mut p: Parser) -> Statement fails { Stuck } {
     if what == "function" { what = "macro" }
     if what == "macro" && p.is("table") { p.i += 1; what = "macro table" }
     let maybe = p.take("if exists")
-    let name = p.names()?
+    let name = p.thing()?
     if p.take("from") { let _ = p.name()? }
+    if p.sign(",") { fail nay("Can only drop one object at a time") }
+    if what == "secret" && (p.is("cascade") || p.is("restrict")) { fail nay("CASCADE and RESTRICT are not supported for DROP SECRET") }
     let cascade = p.take("cascade")
     if !cascade { let _ = p.take("restrict") }
     .Drop { at, what: move what, name: move name, maybe, cascade }
@@ -238,7 +278,7 @@ fn Parser.alter(mut p: Parser) -> Statement fails { Stuck } {
         p.need("table")?
     }
     let maybe = p.take("if exists")
-    let table = p.names()?
+    let table = p.thing()?
     let how = p.change()?
     if p.sign(",") { fail Stuck { msg: "Only one ALTER command per statement is supported", alone: true } }
     if view && !(how is .RenameAll { .. }) { fail p.never("This for a view") }
@@ -246,15 +286,23 @@ fn Parser.alter(mut p: Parser) -> Statement fails { Stuck } {
 }
 fn Parser.change(mut p: Parser) -> Change fails { Stuck } {
     if p.take("add") {
-        if p.is("primary") || p.is("constraint") {
+        if p.is("primary") || p.is("constraint") || p.is("unique") || p.is("check") || p.is("foreign") {
             if let_primary(p.rule()?) is .Some(cols) { return .Primary { cols: cols.clone() } }
             fail Stuck { msg: "No support for that ALTER TABLE option yet!", alone: true }
         }
         let _ = p.take("column")
         let maybe = p.take("if not exists")
-        let c = p.column()?
         // ADD COLUMN s.a INT adds a field to a struct.
-        return .Add { col: move c, maybe }
+        let of: Vec<str> = []
+        while p.sign_at(1, ".") { of.push(p.name()?); p.i += 1 }
+        let c = p.column()?
+        if c.made is .Some(_) { fail nay("Adding generated columns after table creation is not supported yet") }
+        if c.primary { fail nay("Adding columns with PRIMARY KEY constraints is not supported yet") }
+        if c.unique { fail nay("Adding columns with UNIQUE constraints is not supported yet") }
+        if c.check.len() > 0 { fail nay("Adding columns with CHECK constraints is not supported yet") }
+        if c.refers is .Some(_) { fail nay("Adding columns with FOREIGN KEY constraints is not supported yet") }
+        if c.type is .None { fail nay("Column definition requires a type or generated expression") }
+        return .Add { col: move c, maybe, of: move of }
     }
     if p.take("drop") {
         if p.take("constraint") { fail p.never("DROP CONSTRAINT") }
@@ -265,16 +313,18 @@ fn Parser.change(mut p: Parser) -> Change fails { Stuck } {
         return .Drop { col: move col, maybe }
     }
     if p.take("rename") {
-        if p.take("to") { return .RenameAll { to: p.name()? } }
+        if p.take("to") { return .RenameAll { to: p.any_name()? } }
         let _ = p.take("column")
         let col = p.names()?
         p.need("to")?
-        return .Rename { col: move col, to: p.name()? }
+        return .Rename { col: move col, to: p.any_name()? }
     }
     if p.take("set") || p.take("reset") { fail p.never("An option for a table") }
     p.need("alter")?
     let _ = p.take("column")
-    let col = p.name()?
+    let path = p.names()?
+    let col = path.pop() ?? fail p.stuck()
+    if path.len() > 0 && !p.is("type") && !p.is("set") { fail p.stuck() }
     if p.take("set default") { return .Default { col: move col, x: .Some(p.expr()?) } }
     if p.take("drop default") { return .Default { col: move col, x: .None } }
     if p.take("set not null") { return .NotNull { col: move col, yes: true } }
@@ -283,7 +333,8 @@ fn Parser.change(mut p: Parser) -> Change fails { Stuck } {
     if !p.take("type") { p.need("set type")? }
     let to = tables.of(.Nothing)
     if !p.is("using") { let (t, _) = p.type()?; to = move t }
+    if p.take("collate") { let _ = p.names()? }
     let using: Option<Expr> = if p.take("using") { .Some(p.expr()?) } else { .None }
-    .Type { col: move col, to: move to, using: move using }
+    .Type { col: move col, to: move to, using: move using, of: move path }
 }
 fn let_primary(r: Rule) -> Option<Vec<str>> { if r is .Primary { cols } { .Some(cols.clone()) } else { .None } }

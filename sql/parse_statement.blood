@@ -49,7 +49,7 @@ fn Parser.statement_alone(mut p: Parser) -> Statement fails { Stuck } {
             p.need("export database")?
             let base = if p.kind() == .Text { "" } else { let n = p.name()?; p.need("to")?; n }
             let path = p.text()?
-            let with = p.settings()?
+            let with = p.copy_options()?
             if !base.is_empty() { with.push(Setting { name: "database", x: .Some(text_const(base)) }) }
             return .Export { path: move path, with: move with }
         }
@@ -61,7 +61,7 @@ fn Parser.statement_alone(mut p: Parser) -> Statement fails { Stuck } {
             let maybe = p.take("if exists")
             return .Detach { name: p.name()?, maybe }
         }
-        "use" => { p.i += 1; return .Use { name: if p.kind() == .Text { [p.text()?] } else { p.names()? } } }
+        "use" => { p.i += 1; return .Use { name: p.thing()? } }
         "pragma" => return p.pragma()?
         "call" => { p.i += 1; return .Run { at, call: p.only_call()? } }
         "begin" | "start" => { p.i += 1; let _ = p.take("transaction") || p.take("work"); let _ = p.take("read only") || p.take("read write") || p.take("immediate"); return .Begin }
@@ -71,23 +71,25 @@ fn Parser.statement_alone(mut p: Parser) -> Statement fails { Stuck } {
         "comment" => return p.comment()?
         "prepare" => {
             p.i += 1
-            let name = p.name()?
+            let name = p.any_name()?
             if p.take_sign("(") { loop { let _ = p.type()?; if !p.more(")") { break } }; p.need_sign(")")? }
             p.need("as")?
             return .Prepare { name: move name, of: p.statement()? }
         }
         "execute" => {
             p.i += 1
-            let name = p.name()?
+            let name = p.any_name()?
             let args: Vec<Arg> = []
             if p.take_sign("(") { let c = p.call(at, [name.clone()], [])?; if c is .Call { call, .. } { args = call.args.clone() } }
+            let named = 0u64
+            for a in args { if !a.name.is_empty() { named += 1 } }
+            if named > 0 && named < args.len() { fail nay("Mixing named parameters and positional parameters is not supported yet") }
             return .Execute { at, name: move name, args: move args }
         }
         "deallocate" => { p.i += 1; let _ = p.take("prepare"); return .Deallocate { name: if p.take("all") { "" } else { p.name()? } } }
         "vacuum" | "analyze" | "analyse" => {
             p.i += 1
-            let _ = p.take("full")
-            let _ = p.take("analyze")
+            if p.sign("(") && p.is_at(1, "analyze") && p.sign_at(2, ")") { p.i += 3 } else { let _ = p.take("full"); let _ = p.take("analyze") }
             if p.is_name() { let _ = p.names()?; if p.sign("(") { let _ = p.name_list()? } }
             return .Nothing { what: if w == "vacuum" { "vacuum" } else { "analyze" } }
         }
@@ -148,9 +150,10 @@ fn Parser.look(mut p: Parser) -> Statement fails { Stuck } {
             let from: Vec<str> = if p.take("from") || p.take("in") { p.names()? } else { [] }
             return .Show { at, what: move what, from: move from }
         }
+        if p.is("external") { fail p.never("SHOW EXTERNAL") }
     }
     let from = p.here()
-    let q = if p.begins_query() || p.sign("(") { p.query()? } else if p.kind() == .End || p.sign(";") || p.sign(")") {
+    let q = if p.begins_query() || p.sign("(") { p.query()? } else if p.kind() == .End || p.sign(";") || p.sign(")") || (p.is("all") && p.take("all")) {
         // DESCRIBE alone is SHOW ALL TABLES.
         if sum { fail p.stuck() }
         return .Show { at, what: "all tables" }
@@ -168,7 +171,8 @@ fn Parser.set(mut p: Parser) -> Statement fails { Stuck } {
         variable = p.is("variable")
         p.i += 1
     }
-    if !reset && p.take("time zone") { return .Set { name: "timezone", x: .Some(p.setting_value()?), global } }
+    if p.take("time zone") { return .Set { name: "timezone", x: if reset { .None } else { .Some(p.setting_value()?) }, global } }
+    if !reset && p.is("schema") && p.is_at(0, "schema") && p.kind_at(1) == .Text { p.i += 1; return .Use { name: p.thing()? } }
     let name = p.label()?
     while p.take_sign(".") { name.push(".${p.label()?}") }
     if !variable { name = std.text.ascii_lower_str(name) }
@@ -202,6 +206,7 @@ fn Parser.pragma(mut p: Parser) -> Statement fails { Stuck } {
     if p.take_sign("=") { return .Set { name: std.text.ascii_lower_str(name), x: .Some(p.setting_value()?), global: false } }
     let c = Call { name: [std.text.ascii_lower_str(name)] }
     if p.take_sign("(") {
+        if p.sign(")") { fail p.stuck() }
         while !p.sign(")") {
             let label = ""
             if p.sign_at(1, "=") || p.sign_at(1, ":=") || p.sign_at(1, "=>") { label = p.label()?; p.i += 1 }
@@ -217,7 +222,7 @@ fn Parser.attach(mut p: Parser) -> Statement fails { Stuck } {
     p.i += 1
     let clash = if p.take("or replace") { Clash.Replace } else { Clash.Refuse }
     let _ = p.take("database")
-    if p.take("if not exists") { clash = .Leave }
+    if p.take("if not exists") { if clash == .Replace { fail nay("Cannot specify both OR REPLACE and IF NOT EXISTS at the same time") }; clash = .Leave }
     let path = if p.kind() == .Text { p.text()? } else { p.name()? }
     let name = if p.take("as") { p.name()? } else { "" }
     .Attach { path: move path, name: move name, clash, with: p.settings()? }
@@ -234,13 +239,13 @@ fn Parser.settings(mut p: Parser) -> Vec<Setting> fails { Stuck } {
         let _ = p.take_sign("=") || p.take_sign(":=") || p.take_sign("=>")
         if name == "order_by" {
             // The columns may have a direction here.
-            let closed = p.take_sign("(")
-            let order = p.orders()?
-            if closed { p.need_sign(")")? }
+            let order: Vec<Order> = []
+            if p.take_sign("(") { order = p.orders()?; p.need_sign(")")? } else { order.push(p.one_order()?) }
             v.push(Setting { name: move name, x: .None, order: move order })
             if p.take_sign(",") { continue }
             break
         }
+        for o in v { if o.name == name { fail nay("Unexpected duplicate option \"$name\"") } }
         v.push(Setting { name: move name, x: if p.sign(",") || p.sign(")") { .None } else { .Some(p.option_value()?) } })
         if !p.take_sign(",") { break }
     }
@@ -287,7 +292,7 @@ fn Parser.copy_statement(mut p: Parser) -> Statement fails { Stuck } {
         let (path, to) = p.copy_path()?
         return .CopyTo { at, q: move q, path: move path, with: p.copy_options()?, to: move to }
     }
-    let table = p.names()?
+    let table = p.thing()?
     let cols: Vec<str> = if p.sign("(") { p.name_list()? } else { [] }
     if p.take("from") {
         let (path, of) = p.copy_path()?
@@ -344,7 +349,7 @@ fn Parser.changes(mut p: Parser) -> Vec<(Vec<str>, Expr)> fails { Stuck } {
             let at = p.here()
             match move p.primary()? {
                 .Row { at, v: many } => {
-                    if many.len() != names.len() { fail p.wrong("there are ${names.len()} columns, but ${many.len()} values for them") }
+                    if many.len() != names.len() { fail nay("Could not perform assignment, expected ${names.len()} values, got ${many.len()}") }
                     let i: u64 = 0
                     for x in move many { v.push(([names[i].clone()], move x)); i += 1 }
                 }
@@ -355,6 +360,7 @@ fn Parser.changes(mut p: Parser) -> Vec<(Vec<str>, Expr)> fails { Stuck } {
             }
         } else {
             let name = p.names()?
+            if name.len() > 1 { fail nay("Qualified column names in UPDATE .. SET not supported") }
             p.need_sign("=")?
             v.push((move name, p.expr()?))
         }
@@ -365,7 +371,7 @@ fn Parser.changes(mut p: Parser) -> Vec<(Vec<str>, Expr)> fails { Stuck } {
 
 /// `t AS x` for something that is changed.
 fn Parser.changed_table(mut p: Parser) -> (Vec<str>, str) fails { Stuck } {
-    let table = p.names()?
+    let table = p.thing()?
     let as = if p.take("as") || (p.is_name() && !p.is("set") && !p.is("values") && !p.is("by")) { p.name()? } else { "" }
     (move table, move as)
 }
@@ -381,12 +387,15 @@ fn Parser.insert(mut p: Parser, move with: Vec<Cte>) -> Statement fails { Stuck 
     if p.take("by name") { by_name = true } else { let _ = p.take("by position") }
     if p.take("overriding") { if !p.take("user") { p.need("system")? }; p.need("value")? }
     let from: Option<Query> = if p.take("default values") { .None } else { .Some(p.query()?) }
-    if p.take("on conflict") { clash = .Some(p.on_clash()?) }
+    if p.take("on conflict") {
+        if clash is .Some(_) { fail nay("You can not provide both OR REPLACE|IGNORE and an ON CONFLICT clause, please remove the first if you want to have more granular control") }
+        clash = .Some(p.on_clash()?)
+    }
     .Insert { at, with: move with, table: move table, as: move as, cols: move cols, by_name, from: move from, clash: move clash, back: p.returning()? }
 }
 fn Parser.on_clash(mut p: Parser) -> OnClash fails { Stuck } {
     let c = OnClash {}
-    if p.sign("(") { c.cols = p.name_list()? } else if p.take("on constraint") { c.cols = [p.name()?] }
+    if p.sign("(") { c.cols = p.name_list()? } else if p.take("on constraint") { fail nay("ON CONSTRAINT conflict target is not supported yet") }
     if p.take("where") { c.where = .Some(p.expr()?) }
     p.need("do")?
     if p.take("nothing") { return c }
@@ -409,7 +418,7 @@ fn Parser.update(mut p: Parser, move with: Vec<Cte>) -> Statement fails { Stuck 
 
 fn Parser.delete(mut p: Parser, move with: Vec<Cte>) -> Statement fails { Stuck } {
     let at = p.here()
-    if p.take("truncate") { let _ = p.take("table"); return .Delete { at, with: move with, table: p.names()?, as: "", using: .None, where: .None, back: [] } }
+    if p.take("truncate") { let _ = p.take("table"); return .Delete { at, with: move with, table: p.changed_table()?.0, as: "", using: .None, where: .None, back: [] } }
     p.need("delete from")?
     let (table, as) = p.changed_table()?
     let using: Option<From> = if p.take("using") { .Some(p.from_list()?) } else { .None }
