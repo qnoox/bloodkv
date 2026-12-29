@@ -240,7 +240,7 @@ fn wild_end(q: [u8], from: u64) -> u64 {
     from
 }
 
-@derive(Copy, Eq) enum QKind { Nothing, All, Word, And, Or, Not, Maybe, Prefix, Suffix, Infix, Wild, Fuzzy, Num, Geo, Tag, Missing, Ids }
+@derive(Copy, Eq) enum QKind { Nothing, All, Word, And, Or, Not, Maybe, Prefix, Suffix, Infix, Wild, Fuzzy, Num, Geo, Tag, Missing, Ids, Near, Knn }
 
 /// One node of a query. What of it means something depends on its kind.
 struct QNode {
@@ -279,7 +279,9 @@ fn QNode.new(kind: QKind) -> QNode {
 /// A place in the tree that takes the value of a parameter.
 struct Fix { node: u32, what: FixKind, name: Vec<u8>, minus: bool }
 
-struct Query { nodes: Vec<QNode>, root: u32, fixes: Vec<Fix> }
+/// `aims` are the vectors it asks for, `knn` the one of them that is wanted most near, `fars` those whose distances
+/// have names.
+struct Query { nodes: Vec<QNode>, root: u32, fixes: Vec<Fix>, aims: Vec<Target>, knn: Option<u64>, fars: Vec<u64> }
 
 /// Name and value of what `PARAMS` brings.
 struct Param { name: Vec<u8>, value: Vec<u8> }
@@ -429,7 +431,7 @@ fn Parser.push(mut p: Parser, what: Held, node: u32) fails { Bad } {
 
 /// Reads a query. The root is `NO_NODE` when nothing is left of it.
 fn parse_query(f: Def, q: [u8], params: [Param]) -> Query fails { Bad } {
-    let p = Parser { toks: read_tokens(q), at: 0, st: [], q: Query { nodes: [], root: NO_NODE, fixes: [] }, fields: 0 }
+    let p = Parser { toks: read_tokens(q), at: 0, st: [], q: Query { nodes: [], root: NO_NODE, fixes: [], aims: [], knn: .None, fars: [] }, fields: 0 }
     if p.kind() == .End { return p.q }
     // `*` is a whole query or none of it.
     let open: u64 = 0
@@ -437,7 +439,12 @@ fn parse_query(f: Def, q: [u8], params: [Param]) -> Query fails { Bad } {
     if p.toks[open].kind == .Star {
         p.at = open + 1
         for _ in 0..open { p.want(q, .Rp)? }
-        if p.kind() == .Arrow { p.skip(); fail p.wrong(q) }
+        if p.kind() == .Arrow {
+            p.skip()
+            if open > 0 || p.kind() != .Lsq { fail p.wrong(q) }
+            p.nearest(f, q, params, NO_NODE)?
+            return p.q
+        }
         p.want(q, .End)?
         p.q.root = p.add(QNode.new(.All))?
         return p.q
@@ -466,7 +473,17 @@ fn parse_query(f: Def, q: [u8], params: [Param]) -> Query fails { Bad } {
                     p.skip()
                     continue
                 }
-                .Arrow => { p.skip(); p.attributes(q, params)?; continue }
+                .Arrow => {
+                    p.skip()
+                    if p.kind() == .Lsq {
+                        if n != 1 { fail p.wrong(q) }
+                        let i = p.st[0].node
+                        p.nearest(f, q, params, i)?
+                        return p.q
+                    }
+                    p.attributes(q, params)?
+                    continue
+                }
                 _ => {}
             }
         }
@@ -492,6 +509,7 @@ fn parse_query(f: Def, q: [u8], params: [Param]) -> Query fails { Bad } {
     }
     p.q.root = p.st[0].node
     p.q.fill(params)?
+    p.q.take_aim(f, params)?
     p.q
 }
 
@@ -545,7 +563,7 @@ fn Parser.is_missing(mut p: Parser, f: Def, q: [u8]) -> u32 fails { Bad } {
     p.add(move n)?
 }
 
-fn sort_name(k: FieldKind) -> str { match k { .Text => "TEXT", .Tag => "TAG", .Num => "NUMERIC", .Geo => "GEO" } }
+fn sort_name(k: FieldKind) -> str { match k { .Text => "TEXT", .Tag => "TAG", .Num => "NUMERIC", .Geo => "GEO", .Vec => "VECTOR" } }
 
 fn must_be(f: Def, i: u64, k: FieldKind, q: [u8], t: Tok) fails { Bad } {
     if f.fields[i].kind != k { fail misfit(q, t, "Expected a ${sort_name(k)} field") }
@@ -641,7 +659,7 @@ fn Parser.number(mut p: Parser, q: [u8]) -> Tok fails { Bad } {
 /// `[1 5]`, `[(1 5]`, `[1 (5]`, `[5]` and `[lon lat radius km]`.
 fn Parser.range(mut p: Parser, f: Def, field: u64, q: [u8], t: Tok) -> u32 fails { Bad } {
     p.skip()
-    match p.kind() { .Term | .As | .Exact | .IsMissing => { p.skip(); fail p.wrong(q) }, _ => {} }
+    match p.kind() { .Term => return p.nearby(f, field, q, t)?, .As | .Exact | .IsMissing => { p.skip(); fail p.wrong(q) }, _ => {} }
     let lo_in = p.kind() != .Lp
     if !lo_in { p.skip() }
     let a = p.number(q)?
@@ -713,9 +731,23 @@ fn Parser.attributes(mut p: Parser, q: [u8], params: [Param]) fails { Bad } {
     p.skip()
     let i = p.st[p.st.len() - 1].node
     if i == NO_NODE { return }
+    p.set_attributes(i, v)?
+}
+
+fn Parser.set_attributes(mut p: Parser, i: u32, v: [(Vec<u8>, Vec<u8>)]) fails { Bad } {
+    let aim: Option<u64> = .None
+    if p.q.nodes[i.to_u64()].kind == .Near || p.q.nodes[i.to_u64()].kind == .Knn { for j in 0..p.q.aims.len() { if p.q.aims[j].node == i { aim = .Some(j) } } }
     for (k, x) in v {
         let wrong = "SEARCH_SYNTAX Invalid value (${shown(x)}) for `${shown(k)}`"
         if x.len() == 0 { fail Bad { msg: wrong } }
+        if aim is .Some(j) {
+            if ieq(k, b"yield_distance_as") {
+                if p.q.aims[j].name.len() > 0 { fail Bad { msg: "SEARCH_FIELD_DUP Distance field was specified twice for vector query: ${shown(p.q.aims[j].name)} and ${shown(x)}" } }
+                p.q.aims[j].name = x.clone()
+                continue
+            }
+            if ieq(k, b"ef_runtime") || ieq(k, b"epsilon") || ieq(k, b"hybrid_policy") || ieq(k, b"batch_size") { p.q.aims[j].opts.push((k.clone(), x.clone(), false)); continue }
+        }
         if ieq(k, b"slop") {
             let n = parse_int(x) ?? -9
             if n < -1 || n > 0x7fff_ffff { fail Bad { msg: wrong } }
@@ -840,7 +872,7 @@ const NO_EMPTY: str = "SEARCH_SYNTAX Use `INDEXEMPTY` in field creation in order
 fn bad_range(f: Def, x: QNode) -> Bad { Bad { msg: "SEARCH_SYNTAX Invalid numeric range (min > max): @${shown(f.fields[x.field].label)}:[${std.text.fmt_f64_fixed(x.lo, 6)} ${std.text.fmt_f64_fixed(x.hi, 6)}]" } }
 
 /// Whether the query makes sense for an index.
-fn Query.check(q: Query, f: Def) fails { Bad } {
+fn Query.check(mut q: Query, f: Def) fails { Bad } {
     for k in q.walk() {
         let x = q.nodes[k.to_u64()]
         if x.kind == .Tag && !f.fields[x.field].empty { for k in x.kids { if q.nodes[k.to_u64()].kind == .Word && q.nodes[k.to_u64()].text.len() == 0 { fail Bad { msg: NO_EMPTY } } } }
@@ -867,6 +899,7 @@ fn Query.check(q: Query, f: Def) fails { Bad } {
             if !(x.far > 0.0) { fail Bad { msg: "SEARCH_SYNTAX Invalid GeoFilter radius" } }
         }
     }
+    q.check_aims(f)?
 }
 
 /// Puts a part of the query in front of all others, as `FILTER` and `INKEYS` do.
@@ -874,6 +907,18 @@ fn Query.first(mut q: Query, move n: QNode) {
     if q.root == NO_NODE { return } // nothing is left of the query, and nothing it stays
     let i = q.nodes.len().to_u32()
     q.nodes.push(move n)
+    // The nearest are looked for among those that fit.
+    let top = q.root.to_u64()
+    if q.nodes[top].kind == .Knn {
+        if q.nodes[top].kids.len() == 0 { q.nodes[top].kids.push(i); return }
+        let kid = q.nodes[top].kids[0]
+        if q.nodes[kid.to_u64()].kind == .And { vec_in(mut q.nodes[kid.to_u64()].kids, 0, i); return }
+        let x = QNode.new(.And)
+        x.kids = [i, kid]
+        q.nodes.push(move x)
+        q.nodes[top].kids[0] = i + 1
+        return
+    }
     if q.root != NO_NODE && q.nodes[q.root.to_u64()].kind == .And { vec_in(mut q.nodes[q.root.to_u64()].kids, 0, i); return }
     let x = QNode.new(.And)
     x.kids = [i, q.root]
@@ -903,12 +948,13 @@ fn Query.tell_node(q: Query, f: Def, i: u64, deep: u64, mut o: Vec<u8>) {
     let label = shown(f.fields[x.field].label)
     pad(mut o, deep)
     if x.mask == 0 { o.push_bytes("@NULL:") }
-    else if x.mask != EVERY && x.kind != .Num && x.kind != .Geo && x.kind != .Ids {
+    else if x.mask != EVERY && x.kind != .Num && x.kind != .Geo && x.kind != .Ids && x.kind != .Near && x.kind != .Knn {
         let sep: u8 = '@'
         for y in f.fields { if y.kind == .Text && (x.mask & (1 << y.no)) != 0 { o.push(sep); o.push_bytes(y.label); sep = '|' } }
         o.push(':')
     }
     match x.kind {
+        .Near | .Knn => q.tell_aim(f, i, deep, mut o)
         .And => { o.push_bytes(if x.exact { "EXACT {\n" } else { "INTERSECT {\n" }); q.tell_kids(f, i, deep, mut o) }
         .Or => { o.push_bytes("UNION {\n"); q.tell_kids(f, i, deep, mut o) }
         .Not => { o.push_bytes("NOT{\n"); q.tell_kids(f, i, deep, mut o) }

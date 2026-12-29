@@ -9,9 +9,9 @@
 /// With a cursor the tour stops as soon as there are enough rows, and waits in the index, in shard 0.
 namespace engine
 
-struct Mark { seq: u64, score: f64, at: u32, row: u32, shard: u32 }
+struct Mark { seq: u64, score: f64, at: u32, row: u32, shard: u32, near: u32 }
 
-@derive(Copy, Eq) enum Leg { Count, Match, Read, Again, Over }
+@derive(Copy, Eq) enum Leg { Count, Near, Match, Read, Again, Over }
 
 struct Tour {
     h: Hunt             // the query and what it needs
@@ -22,6 +22,7 @@ struct Tour {
     leg: Leg
     at: u64
     list: Vec<Mark>
+    dists: Vec<f32>     // the distances of these to vectors, `Mark.near` says where
     from: u64           // the part of the list that is being read: `from..to`
     to: u64
     top: f64            // the best score, when all are divided by it
@@ -70,7 +71,7 @@ fn Tour.new(f: Def, a: Args, c: Call, shards: u64, sk: std.crypto.SipKey) -> Tou
     let flow = Flow.new(plan, sk, c.us.to_u64(), h.work, keys)
     let want = if plan.cursor { plan.chunk } else { NUM_ALL }
     Tour {
-        leg: if h.counts { .Count } else { .Match }, h: move h, plan: move plan, flow: move flow, paths: move paths, names: move names, at: 0, list: [], from: 0, to: 0, top: 0.0, fed: 0, slots: [], seen: [], held: 0,
+        leg: if h.counts { .Count } else if h.q.knn.is_some() { .Near } else { .Match }, dists: [], h: move h, plan: move plan, flow: move flow, paths: move paths, names: move names, at: 0, list: [], from: 0, to: 0, top: 0.0, fed: 0, slots: [], seen: [], held: 0,
         many: PART_LEAST, todo: [], lost: [], late: [], want, ms, odd: ""
     }
 }
@@ -79,7 +80,7 @@ fn try_path(t: [u8]) -> Option<Path> { try { .Some(parse_path(t)?) } catch { Bad
 
 /// Bytes that it keeps while it waits.
 fn Tour.mem(t: Tour) -> u64 {
-    std.mem.size_of<Tour>() + t.list.cap() * std.mem.size_of<Mark>() + t.flow.bytes + t.held + t.slots.cap() * std.mem.size_of<Option<Line>>() + t.lost.cap() * 8 + 1024
+    std.mem.size_of<Tour>() + t.list.cap() * std.mem.size_of<Mark>() + t.dists.cap() * 4 + t.flow.bytes + t.held + t.slots.cap() * std.mem.size_of<Option<Line>>() + t.lost.cap() * 8 + 1024
 }
 
 /// Whether nothing more is wanted of the documents.
@@ -98,6 +99,12 @@ fn Tour.go(mut t: Tour) -> Option<u64> fails { Bad } {
             .Count => {
                 if t.at < t.h.shards { t.at += 1; return .Some(t.at - 1) }
                 t.h.avg = if t.h.tally.docs == 0 || t.h.tally.words == 0 { 1.0 } else { t.h.tally.words.to_f64() / t.h.tally.docs.to_f64() }
+                t.leg = if t.h.q.knn.is_some() { .Near } else { .Match }
+                t.at = 0
+            }
+            .Near => {
+                if t.h.q.root != NO_NODE && t.at < t.h.shards { t.at += 1; return .Some(t.at - 1) }
+                t.h.choose()
                 t.leg = .Match
                 t.at = 0
             }
@@ -163,6 +170,7 @@ fn Tour.end(mut t: Tour) fails { Bad } {
     t.leg = .Over
     t.slots = []
     t.list = []
+    t.dists = []
     t.held = 0
     if t.flow.m.late { t.flow.m = Meter { work: t.h.work, late: false } }
     t.flow.finish(t.plan)?
@@ -183,8 +191,9 @@ fn Tour.visit(mut t: Tour, mut s: Shard, mut c: Call, j: u64) {
     let v = s.finder.list[k].view_of(s.sk, t.h.q, can)
     match t.leg {
         .Count => s.finder.list[k].tally(v, mut t.h.tally)
-        .Match => t.match_in(s, k, j, mut v)
-        _ => t.find_lost(s, k, j, mut v)
+        .Near => t.h.approach(mut s, k, j, mut v)
+        .Match => { t.h.named_rows(s, mut v); t.h.ring_in(mut s, k, j, mut v); t.match_in(s, k, j, mut v) }
+        _ => { t.h.named_rows(s, mut v); t.h.ring_in(mut s, k, j, mut v); t.find_lost(s, k, j, mut v) }
     }
     t.flow.m.work -= can - v.work
     if v.late { t.h.late = true }
@@ -192,11 +201,9 @@ fn Tour.visit(mut t: Tour, mut s: Shard, mut c: Call, j: u64) {
 
 /// The documents of a shard that the query finds.
 fn Tour.sieve(mut t: Tour, s: Shard, k: u64, mut v: View) -> Vec<u64> {
-    v.here = []
-    if t.h.ask.names is .Some(names) {
-        for n in names { let y = hashed(s.sk, n); if s.ks[0].find_h(y.k, y.h) is .Some(i) { if s.finder.row_of(i, t.h.id) is .Some(r) { v.here.push(r) } } }
-    }
-    s.finder.list[k].sift(t.h.q, t.h.q.root.to_u64(), t.h, mut v)
+    let set = s.finder.list[k].sift(t.h.q, t.h.q.root.to_u64(), t.h, mut v)
+    s.finder.list[k].all_rings(t.h.q, mut v)
+    set
 }
 
 fn Tour.scores(mut t: Tour, x: Index, set: Vec<u64>, mut v: View) -> Vec<f64> {
@@ -222,13 +229,14 @@ fn Tour.match_in(mut t: Tour, s: Shard, k: u64, j: u64, mut v: View) {
     let x = s.finder.list[k]
     let score = t.scores(x, set, mut v)
     v.pay(n * 2)
-    if (t.list.len() + n) * std.mem.size_of<Mark>() > ANSWER_MAX { t.odd = "ERR the query finds too many documents"; return }
+    if (t.list.len() + n) * (std.mem.size_of<Mark>() + t.h.q.fars.len() * 4) > ANSWER_MAX { t.odd = "ERR the query finds too many documents"; return }
     for w in 0..set.len() {
         let bits = set[w]
         while bits != 0 {
             let r = w * 64 + bits.trailing_zeros()
             bits = bits & (bits - 1)
-            t.list.push(Mark { seq: x.rows[r].seq, score: t.score_of(x, score, r), at: x.rows[r].at, row: r.to_u32(), shard: j.to_u32() })
+            t.list.push(Mark { seq: x.rows[r].seq, score: t.score_of(x, score, r), at: x.rows[r].at, row: r.to_u32(), shard: j.to_u32(), near: (t.dists.len() / std.num.max(t.h.q.fars.len(), 1)).to_u32() })
+            if t.h.q.fars.len() > 0 { for d in t.h.q.fars_of(v, r.to_u32()) { t.dists.push(d) } }
             let y = t.list[t.list.len() - 1].score
             if y > t.h.tops[j] { t.h.tops[j] = y }
         }
@@ -246,7 +254,9 @@ fn Tour.read(mut t: Tour, s: Shard, k: u64, j: u64) {
         let r = t.list[i].row.to_u64()
         let x = s.finder.list[k]
         if r >= x.rows.len() || x.rows[r].seq != t.list[i].seq { t.lost.push((j.to_u32(), t.list[i].at)); continue }
-        let l = t.line(s, k, r, t.list[i].seq, t.list[i].score)
+        let w = t.h.q.fars.len()
+        let from = t.list[i].near.to_u64() * w
+        let l = t.line(s, k, r, t.list[i].seq, t.list[i].score, t.dists[from..from + w])
         much += l.size()
         if !t.took_in(l.size()) { return }
         t.slots[i - t.from] = .Some(move l)
@@ -274,7 +284,7 @@ fn Tour.find_lost(mut t: Tour, s: Shard, k: u64, j: u64, mut v: View) {
         let _ = t.lost.swap_remove(i) catch { _ => return }
         if s.finder.row_of(at.to_u64(), t.h.id) is .Some(row) && bit_in(set, row.to_u64()) {
             let r = row.to_u64()
-            let l = t.line(s, k, r, s.finder.list[k].rows[r].seq, t.score_of(s.finder.list[k], score, r))
+            let l = t.line(s, k, r, s.finder.list[k].rows[r].seq, t.score_of(s.finder.list[k], score, r), t.h.q.fars_of(v, row))
             much += l.size()
             if !t.took_in(l.size()) { return }
             t.late.push(move l)
@@ -283,9 +293,12 @@ fn Tour.find_lost(mut t: Tour, s: Shard, k: u64, j: u64, mut v: View) {
 }
 
 /// The values of a document that the plan wants.
-fn Tour.line(t: Tour, s: Shard, k: u64, r: u64, seq: u64, score: f64) -> Line {
+fn Tour.line(t: Tour, s: Shard, k: u64, r: u64, seq: u64, score: f64, dist: [f32]) -> Line {
     let v: Vec<Val> = Vec.with_capacity(t.plan.sights[0].cols.len())
-    for c in 0..t.plan.sights[0].cols.len() { v.push(s.val_of(k, r, t.plan.sights[0].cols[c].from, t.paths[c], score, t.h.ask.now)) }
+    for c in 0..t.plan.sights[0].cols.len() {
+        if t.plan.sights[0].cols[c].from is .Far(n) { v.push(if dist[n].is_nan() { .Gone } else { .Num(dist[n].to_f64()) }); continue }
+        v.push(s.val_of(k, r, t.plan.sights[0].cols[c].from, t.paths[c], score, t.h.ask.now))
+    }
     let l = Line { seq, score, key: [], v: move v, more: [] }
     if t.plan.sights[0].all {
         let x = s.finder.list[k]
@@ -298,7 +311,7 @@ fn Shard.val_of(s: Shard, k: u64, r: u64, from: From, path: Option<Path>, score:
     let x = s.finder.list[k]
     let i = x.rows[r].at.to_u64()
     match from {
-        .Made => .Gone
+        .Made | .Sum | .Far(_) | .Guess => .Gone
         .Score => .Num(score)
         .Key => .Str(own(Keyed.key(s.ks[0].ents[i])))
         .Sorted(n) => {

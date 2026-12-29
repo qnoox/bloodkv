@@ -5,14 +5,14 @@
 /// `Sight` is what can be seen between two of them.
 namespace engine
 
-/// Where a value comes from: worked out by a step, or taken from the document.
-enum From { Made, Key, Score, Sorted(u64), Field(u64), Raw(Vec<u8>) }
+/// Where a value comes from: worked out by a step (`Sum`: by a `GROUPBY`), or taken from the document.
+enum From { Made, Sum, Far(u64), Guess, Key, Score, Sorted(u64), Field(u64), Raw(Vec<u8>) }
 
 /// A place in the row. One without a name is not shown.
 struct Place { name: Vec<u8>, from: From, veil: bool }
 
 /// The names that a step can use. In the first one, those of the schema are added as they are used.
-struct Sight { fields: Vec<Field>, json: bool, first: bool, cols: Vec<Place>, all: bool }
+struct Sight { fields: Vec<Field>, json: bool, first: bool, cols: Vec<Place>, all: bool, lax: bool }
 
 const COLUMNS_MAX: u64 = 4096
 
@@ -30,10 +30,13 @@ fn Sight.lookup(mut s: Sight, name: [u8], load: bool) -> Option<u64> {
     if !s.first || s.cols.len() >= COLUMNS_MAX { return .None }
     for i in 0..s.fields.len() {
         if !twin_bytes(s.fields[i].label, name) { continue }
-        if s.fields[i].sorts { return .Some(s.add(name, .Sorted(i))) }
+        // After `LOAD *` it is the text in the hash.
         if s.all && !s.json { let raw = s.fields[i].name.clone(); return .Some(s.add(name, .Raw(move raw))) }
+        if s.fields[i].sorts { return .Some(s.add(name, .Sorted(i))) }
         return if load { .Some(s.add(name, .Field(i))) } else { .None }
     }
+    // It may be a distance that the query gives this name to.
+    if s.lax { return .Some(s.add(name, .Guess)) }
     .None
 }
 
@@ -47,7 +50,7 @@ const SAMPLE_MAX: u64 = 1000
 
 /// A `REDUCE`: what it does with column `a`. `b` is what `FIRST_VALUE` goes by, `x` the quantile, `n` the
 /// size of the sample. The last ones are for `COLLECT`.
-struct Reduce { how: Way, a: u64, b: Option<u64>, down: bool, x: f64, n: u64, fields: Vec<u64>, every: bool, by: Vec<(u64, bool)>, off: u64, most: u64, unlike: bool }
+struct Reduce { how: Way, a: u64, b: Option<u64>, down: bool, x: f64, n: u64, fields: Vec<u64>, every: bool, by: Vec<(u64, bool)>, off: u64, most: u64, unlike: bool, flat: bool }
 
 /// `SORTBY` and `LIMIT`, which are one step when they follow each other.
 struct Arrange { sorts: bool, by: Vec<(u64, bool)>, off: u64, num: u64, limited: bool, max: u64, cols: u64 }
@@ -116,7 +119,7 @@ fn Planner.sortby(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
     if p.sorted { fail bad_arg("Multiple SORTBY steps are not allowed. Sort multiple fields in a single step") }
     let i = p.arrange()
     let by = p.order(a, from, from + n)?
-    for (c, _) in by { if c >= p.orders[i].cols && (p.now.cols[c].from is .Made || p.now.cols[c].from is .Raw(_)) { fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(p.now.cols[c].name)}` not loaded nor in schema" } } }
+    for (c, _) in by { if c >= p.orders[i].cols && !(p.now.cols[c].from is .Field(_) || p.now.cols[c].from is .Sorted(_) || p.now.cols[c].from is .Guess) { fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(p.now.cols[c].name)}` not loaded nor in schema" } } }
     let max: u64 = 0
     if r.took(a, b"max") {
         if r.left(a) == 0 { fail bad_arg("Bad arguments for MAX: $AC_ODD") }
@@ -138,7 +141,10 @@ fn Planner.load(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
         r.at += 1
         if p.now.json { p.load_one("$$", "$$"); return }
         p.now.all = true
-        for i in 0..p.now.cols.len() { if p.now.cols[i].from is .Sorted(k) && twin_bytes(p.now.fields[k].name, p.now.fields[k].label) { let raw = p.now.fields[k].name.clone(); p.take(i, .Raw(move raw)) } }
+        for i in 0..p.now.cols.len() {
+            let k = match p.now.cols[i].from { .Sorted(k) => k, .Field(k) => k, _ => continue }
+            if twin_bytes(p.now.fields[k].name, p.now.fields[k].label) { let raw = p.now.fields[k].name.clone(); p.take(i, .Raw(move raw)) }
+        }
         return
     }
     if int_like(a.get(r.at)).is_none() { fail bad_arg("Bad arguments for LOAD: Expected number of fields or `*`") }
@@ -161,6 +167,7 @@ fn Planner.load(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
 
 /// From this step on, column `i` has the value as the document has it.
 fn Planner.take(mut p: Planner, i: u64, move from: From) {
+    if p.acts.len() == 0 { p.now.cols[i].from = move from; return }
     let k = p.now.add("", move from)
     p.acts.push(.Take { from: k, to: i })
 }
@@ -169,7 +176,7 @@ fn Planner.load_one(mut p: Planner, path: [u8], name: [u8]) {
     let from: From = .Key
     if !twin_bytes(path, "__key") {
         from = .Raw(own(path))
-        for i in 0..p.now.fields.len() { if twin_bytes(p.now.fields[i].label, path) { from = .Field(i) } }
+        for i in 0..p.now.fields.len() { if twin_bytes(p.now.fields[i].label, path) { from = if p.now.all && !p.now.json { .Raw(p.now.fields[i].name.clone()) } else { .Field(i) } } }
     }
     match p.now.find(name) {
         .None => { let _ = p.now.add(name, move from) }
@@ -194,13 +201,13 @@ fn Planner.apply(mut p: Planner, mut r: ArgWalk, a: Args, filter: bool) fails { 
 fn Planner.groupby(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
     let (from, n) = r.list(a, "GROUPBY")?
     let by: Vec<u64> = []
-    let next = Sight { fields: [], json: p.now.json, first: false, cols: [], all: false }
+    let next = Sight { fields: [], json: p.now.json, first: false, cols: [], all: false, lax: false }
     for i in from..from + n {
         let t = a.get(i)
         if t.len() == 0 || t[0] != '@' { fail bad_arg("Bad arguments for GROUPBY: Unknown property `${shown(t)}`. Did you mean `@${shown(t)}`?") }
         by.push(p.now.lookup(prop(t), true) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND No such property `${shown(prop(t))}`" })
         if next.find(prop(t)).is_some() { fail named_twice(prop(t)) }
-        let _ = next.add(prop(t), .Made)
+        let _ = next.add(prop(t), .Sum)
     }
     let sums: Vec<Reduce> = []
     while r.took(a, b"reduce") {
@@ -214,7 +221,7 @@ fn Planner.groupby(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
         if r.took(a, b"as") { if r.left(a) == 0 { fail bad_arg("Bad arguments for AS: $AC_NONE") }; as_name = own(a.get(r.at)); r.at += 1 }
         sums.push(p.reduce(a, name, i, i + k)?)
         if next.find(as_name).is_some() { fail named_twice(as_name) }
-        let _ = next.add(as_name, .Made)
+        let _ = next.add(as_name, .Sum)
         if sums.len() > 1024 { fail Bad { msg: "SEARCH_LIMIT_OVER Too many reducers" } }
     }
     let before = std.mem.replace(mut p.now, move next)
@@ -234,11 +241,12 @@ fn Planner.reduce(mut p: Planner, a: Args, name: [u8], from: u64, to: u64) -> Re
     let up = shown(plain_case(name, true))
     let how: Option<Way> = .None
     for (n, s) in REDUCERS { if ieq(name, n) { how = .Some(s) } }
-    let x = Reduce { how: how ?? fail Bad { msg: "SEARCH_REDUCER_NOT_FOUND No such reducer: ${shown(name)}" }, a: 0, b: .None, down: false, x: 0.0, n: 0, fields: [], every: false, by: [], off: 0, most: NUM_ALL, unlike: false }
+    let x = Reduce { how: how ?? fail Bad { msg: "SEARCH_REDUCER_NOT_FOUND No such reducer: ${shown(name)}" }, a: 0, b: .None, down: false, x: 0.0, n: 0, fields: [], every: false, by: [], off: 0, most: NUM_ALL, unlike: false, flat: false }
     if x.how == .Count { if to > i { fail Bad { msg: "SEARCH_ATTR_BAD Count accepts 0 values only" } }; return x }
     if x.how == .Collect { p.collect(a, i, to, mut x)?; return x }
     if i == to { fail bad_arg("Missing arguments for $up") }
     x.a = p.input(a.get(i))?
+    x.flat = p.now.cols[x.a].from is .Sum
     i += 1
     if x.how == .Rank {
         if i == to { fail bad_arg("Bad arguments for $up: $AC_NONE") }
@@ -331,11 +339,25 @@ fn ArgWalk.whole(mut r: ArgWalk, a: Args, what: str) -> i64 fails { Bad } {
     n
 }
 
-/// Reads `FT.AGGREGATE index query ...`.
+/// Reads `FT.AGGREGATE index query ...`. The query is read last, as it needs the parameters. When it may bring names
+/// of its own the steps may use names that nobody knows, and it is seen afterwards whether they are among those.
 fn read_plan(f: Def, a: Args, v3: bool) -> (Quarry, Query, Plan) fails { Bad } {
+    if !has_inside(a.get(2), b"=>") { return read_steps(f, a, v3, false)? }
+    let (k, q, p) = read_steps(f, a, v3, true)?
+    let good = true
+    for c in mut p.sights[0].cols {
+        if !(c.from is .Guess || c.from is .Raw(_)) { continue }
+        if k.far_no(c.name) is .Some(i) { c.from = .Far(i) } else if c.from is .Guess { good = false }
+    }
+    if !good { return read_steps(f, a, v3, false)? }
+    for i in 0..k.fars.len() { if p.sights[0].find(k.fars[i]).is_none() { let _ = p.sights[0].add(k.fars[i], .Far(i)) } }
+    (move k, move q, move p)
+}
+
+fn read_steps(f: Def, a: Args, v3: bool, lax: bool) -> (Quarry, Query, Plan) fails { Bad } {
     let w = Wishes.new(f)
     let r = ArgWalk { at: 3 }
-    let sight = Sight { fields: f.fields.clone(), json: f.json, first: true, cols: [], all: false }
+    let sight = Sight { fields: f.fields.clone(), json: f.json, first: true, cols: [], all: false, lax }
     let p = Planner { acts: [], orders: [], sights: [], now: move sight, grouped: false, sorted: false, count: .None, score: false, cursor: false, chunk: CHUNK, idle: IDLE_MAX }
     // First what the query is about, then the steps.
     let steps = false

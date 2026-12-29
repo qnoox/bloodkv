@@ -28,6 +28,8 @@ pub struct Index {
     terms: Terms
     ranks: Vec<Ranks>       // for each NUMERIC or GEO field
     cols: Vec<Vec<f64>>     // for those NUMERIC fields that are SORTABLE: the number of each row, NAN for none
+    clouds: Vec<VecSet>     // for each VECTOR field
+    shapes: Vec<Shape>
     todo: u64               // entries of the table below this one are still to be looked at
     again: bool             // also those that are in it: the definition has changed
     due: Vec<Lapse>           // a heap, the earliest first; may name times that no longer hold
@@ -51,7 +53,7 @@ fn Index.tidy(mut x: Index, now: i64) {
 
 fn Index.none() -> Index {
     Index {
-        def: Def.none(), rows: [], free: [], lens: [], live: [], n: 0, total: 0, terms: Terms.new(), ranks: [], cols: [], todo: 0, again: false, due: [], bytes: 0, fixed: 0,
+        def: Def.none(), rows: [], free: [], lens: [], live: [], n: 0, total: 0, terms: Terms.new(), ranks: [], cols: [], clouds: [], shapes: [], todo: 0, again: false, due: [], bytes: 0, fixed: 0,
         trouble: Trouble { n: 0, why: "", key: [] }, each: [], waiting: []
     }
 }
@@ -67,6 +69,7 @@ fn Index.widen(mut x: Index, move def: Def) {
     while x.ranks.len() < def.count(.Num) + def.count(.Geo) { x.ranks.push(Ranks.new()); x.cols.push([]) }
     while x.each.len() < def.fields.len() { x.each.push(Trouble { n: 0, why: "", key: [] }) }
     for f in def.fields { if f.kind == .Num && f.sorts && x.cols[f.no].len() < x.rows.len() { x.cols[f.no] = Vec.filled(x.rows.len(), std.f64.NAN) } }
+    for f in def.fields { if f.kind == .Vec && f.no == x.clouds.len() { x.clouds.push(f.shape.cloud()); x.shapes.push(f.shape) } }
     x.fixed = def.mem()
     x.def = move def
 }
@@ -76,6 +79,7 @@ pub fn Index.mem(x: Index) -> u64 {
         + block(x.live.cap() * 8) + block(x.due.cap() * std.mem.size_of<Lapse>())
     for r in x.ranks { n += r.mem() }
     for c in x.cols { n += block(c.cap() * 8) }
+    for c in x.clouds { n += c.mem() }
     for y in x.waiting { n += y.mem }
     n
 }
@@ -85,6 +89,7 @@ struct Draft {
     b: Vec<u8>                 // numbers, as in `Row.b`
     nums: Vec<(u64, f64)>      // which list, which number
     tags: Vec<Vec<u8>>         // with what is in front, see `Term`
+    vecs: Vec<(u64, Vec<u8>)>  // which VECTOR field
     text: Vec<u8>
     cuts: Vec<(u32, u32, u32)> // field, from, to
     english: bool
@@ -165,6 +170,7 @@ fn Draft.put_value(mut d: Draft, x: Field, field: u64, t: [u8]) fails { Unfit } 
             d.nums.push((x.no, v))
         }
         .Geo => { let v = try { place_num(t)? } catch { Unfit { why, .. } => fail Unfit { field, why } }; d.nums.push((x.no, v)) }
+        .Vec => d.put_vec(x, field, t)?
     }
 }
 
@@ -175,6 +181,7 @@ const NO_OBJ: str = "SEARCH_GENERIC Invalid JSON type: Object type can represent
 
 /// Notes what a path of a document leads to. False when there is nothing.
 fn Draft.put_json(mut d: Draft, x: Field, field: u64, doc: Doc) -> bool fails { Unfit } {
+    if x.kind == .Vec { return d.put_vec_json(x, field, doc)? }
     let v = try { doc.find(x.path)? } catch { Bad { .. } => { return false } }
     if v.len() == 0 { return false }
     if v.len() == 1 {
@@ -215,10 +222,10 @@ fn Draft.put_many(mut d: Draft, x: Field, field: u64, doc: Doc, l: [u32]) fails 
 
 /// Reads the document at entry `i` of database 0 as an index wants it.
 fn Shard.draft(s: Shard, f: Def, i: u64, now: i64) -> Draft fails { Unfit } {
-    let d = Draft { b: [], nums: [], tags: [], text: [], cuts: [], english: f.english(), score: f.score.to_f32() }
+    let d = Draft { b: [], nums: [], tags: [], vecs: [], text: [], cuts: [], english: f.english(), score: f.score.to_f32() }
     for k in 0..f.fields.len() {
         if f.fields[k].noindex { // it still has to be of the right kind
-            let e = Draft { b: [], nums: [], tags: [], text: [], cuts: [], english: false, score: 0.0 }
+            let e = Draft { b: [], nums: [], tags: [], vecs: [], text: [], cuts: [], english: false, score: 0.0 }
             if f.json { e.put_json(f.fields[k], k, s.docs.items[s.hid(0, i)])? } else if s.field_at(i, f.fields[k].name, now) is .Some(x) { e.put_value(f.fields[k], k, s.value(0, i, x))? }
             continue
         }
@@ -487,8 +494,10 @@ fn Index.put(mut x: Index, sk: std.crypto.SipKey, d: Draft, had: Option<u32>, at
     let text = b.len()
     let same_front = had.is_some() && text == x.rows[r].text.to_u64() && twin_bytes(x.rows[r].b.view_range(0, text), b)
     x.rows[r].score = d.score
-    if same_front && same_text { return row }
+    let same_vecs = x.clouds.len() == 0 || !x.other_vecs(d, row)
+    if same_front && same_text && same_vecs { return row }
     x.rows[r].seq = seq
+    if !same_vecs { x.set_vecs(row, d.vecs) }
     if !same_front { x.refront(sk, row, d.nums, ids) }
     if same_text { b.push_bytes(x.rows[r].b.view_range(x.rows[r].text.to_u64(), x.rows[r].b.len())) }
     else {
@@ -513,6 +522,7 @@ fn Index.put(mut x: Index, sk: std.crypto.SipKey, d: Draft, had: Option<u32>, at
 fn Index.drop(mut x: Index, sk: std.crypto.SipKey, row: u32) {
     let r = row.to_u64()
     x.refront(sk, row, [], [])
+    if x.clouds.len() > 0 { x.set_vecs(row, []) }
     let old = x.told(row)
     x.retell(sk, row, old, [])
     x.bytes -= room(x.rows[r].b)
@@ -522,7 +532,7 @@ fn Index.drop(mut x: Index, sk: std.crypto.SipKey, row: u32) {
     bit_cut(mut x.live, r)
     x.free.push(row)
     x.n -= 1
-    if x.n == 0 { x.rows = []; x.free = []; x.lens = []; x.live = []; x.due = []; for c in mut x.cols { c = [] } }
+    if x.n == 0 { x.rows = []; x.free = []; x.lens = []; x.live = []; x.due = []; for c in mut x.cols { c = [] }; for i in 0..x.clouds.len() { x.clouds[i] = x.shapes[i].cloud() } }
 }
 
 fn Index.fail_doc(mut x: Index, field: u64, why: str, key: [u8]) {
@@ -772,7 +782,7 @@ pub fn Shard.index_some(mut s: Shard, mut c: Call, most: u64) -> bool {
             let kind = s.ks[0].ents[i].kind
             if (kind != .Hash && kind != .Json) || (!s.finder.list[k].again && s.finder.row_of(i, id).is_some()) { continue }
             s.follow_in(mut c, k, i)
-            left = left.saturating_sub(256 + s.ks[0].ents[i].size)
+            left = left.saturating_sub(256 + s.ks[0].ents[i].size + s.finder.list[k].def.vec_cost())
         }
         if s.finder.list[k].todo > 0 { busy = true; break }
         s.finder.list[k].again = false

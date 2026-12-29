@@ -34,6 +34,8 @@ struct Quarry {
     sorts: bool
     sort: Vec<u8>
     sort_field: Option<u64>
+    sort_far: Option<u64>
+    fars: Vec<Vec<u8>>  // names of the distances to vectors
     down: bool
     offset: u64
     num: u64
@@ -48,10 +50,10 @@ struct Quarry {
 }
 
 /// A document that may be among the best.
-struct Catch { has: bool, null: bool, num: f64, text: Vec<u8>, score: f64, seq: u64, shard: u32, row: u32, cut: u64, body: Option<Vec<u8>> }
+struct Catch { has: bool, null: bool, num: f64, text: Vec<u8>, score: f64, seq: u64, shard: u32, row: u32, cut: u64, body: Option<Vec<u8>>, dist: Vec<f32> }
 
 /// Where a search is.
-@derive(Copy, Eq) enum Stage { Count, Match, Read, Done }
+@derive(Copy, Eq) enum Stage { Count, Near, Match, Read, Done }
 
 struct Hunt {
     ask: Quarry
@@ -65,6 +67,7 @@ struct Hunt {
     counts: bool        // scores are wanted
     tally: Corpus
     avg: f64
+    close: Vec<Close>   // the nearest vectors
     best: Vec<Catch>
     totals: Vec<u64>
     tops: Vec<f64>      // the best score in each shard
@@ -86,8 +89,8 @@ fn Hunt.new(move ask: Quarry, move q: Query, name: [u8], id: u32, v3: bool, shar
     let need = !(ask.num == 0) && (ask.scores || !ask.sorts) && ask.scorer != .DocScore
     let work = if ask.ms <= 0 { std.i64.MAX / 4 } else { ask.ms.saturating_mul(WORK_PER_MS) }
     Hunt {
-        ask: move ask, q: move q, name: own(name), id, v3, shards, step: if need { .Count } else { .Match }, at: 0, counts: need,
-        tally: Corpus { docs: 0, words: 0, df: Map.new() }, avg: 1.0, best: [], totals: Vec.filled(shards, 0), tops: Vec.filled(shards, 0.0), sure: Vec.filled(shards, false), todo: [],
+        step: if need { .Count } else if q.knn.is_some() { .Near } else { .Match }, ask: move ask, q: move q, name: own(name), id, v3, shards, at: 0, counts: need,
+        tally: Corpus { docs: 0, words: 0, df: Map.new() }, avg: 1.0, close: [], best: [], totals: Vec.filled(shards, 0), tops: Vec.filled(shards, 0.0), sure: Vec.filled(shards, false), todo: [],
         work, late: false, gone: false, bytes: 0, ordered: false
     }
 }
@@ -98,6 +101,12 @@ fn Hunt.next(mut h: Hunt) -> Option<u64> {
     if h.step == .Count {
         if h.at < h.shards { h.at += 1; return .Some(h.at - 1) }
         h.avg = if h.tally.docs == 0 || h.tally.words == 0 { 1.0 } else { h.tally.words.to_f64() / h.tally.docs.to_f64() }
+        h.step = if h.q.knn.is_some() { .Near } else { .Match }
+        h.at = 0
+    }
+    if h.step == .Near {
+        if h.q.root != NO_NODE && h.at < h.shards { h.at += 1; return .Some(h.at - 1) }
+        h.choose()
         h.step = .Match
         h.at = 0
     }
@@ -163,7 +172,11 @@ fn Hunt.visit(mut h: Hunt, mut s: Shard, mut c: Call, j: u64) {
     let can = std.num.min(h.work, WORK_HELD)
     if can <= 0 { h.late = true; h.totals[j] = 0; return }
     let v = s.finder.list[k].view_of(s.sk, h.q, can)
-    if h.step == .Count { s.finder.list[k].tally(v, mut h.tally) } else { h.search(s, k, j, mut v) }
+    match h.step {
+        .Count => s.finder.list[k].tally(v, mut h.tally)
+        .Near => h.approach(mut s, k, j, mut v)
+        _ => { h.named_rows(s, mut v); h.ring_in(mut s, k, j, mut v); h.search(s, k, j, mut v) }
+    }
     h.work -= can - v.work
     if v.late { h.late = true }
 }
@@ -203,15 +216,13 @@ fn Hunt.search(mut h: Hunt, s: Shard, k: u64, j: u64, mut v: View) {
         let i: u64 = 0
         while i < h.best.len() { if h.best[i].shard.to_u64() == j { let _ = h.best.swap_remove(i) catch { _ => break } } else { i += 1 } }
     }
-    if h.ask.names is .Some(names) {
-        for n in names { let y = hashed(s.sk, n); if s.ks[0].find_h(y.k, y.h) is .Some(i) { if s.finder.row_of(i, h.id) is .Some(r) { v.here.push(r) } } }
-    }
     let x = s.finder.list[k]
     let set = x.sift(h.q, h.q.root.to_u64(), h, mut v)
     let n = bits_len(set)
     h.totals[j] = n
     h.tops[j] = 0.0
     if n == 0 || h.ask.num == 0 { return }
+    x.all_rings(h.q, mut v)
     let score: Vec<f64> = []
     if h.counts {
         score = Vec.filled(x.rows.len(), 0.0)
@@ -225,7 +236,7 @@ fn Hunt.search(mut h: Hunt, s: Shard, k: u64, j: u64, mut v: View) {
         while bits != 0 {
             let r = w * 64 + bits.trailing_zeros()
             bits = bits & (bits - 1)
-            let f = Catch { has: false, null: false, num: 0.0, text: [], score: x.rows[r].score.to_f64(), seq: x.rows[r].seq, shard: j.to_u32(), row: r.to_u32(), cut: 0, body: .None }
+            let f = Catch { has: false, null: false, num: 0.0, text: [], score: x.rows[r].score.to_f64(), seq: x.rows[r].seq, shard: j.to_u32(), row: r.to_u32(), cut: 0, body: .None, dist: h.q.fars_of(v, r.to_u32()) }
             if h.counts { f.score = f.score * score[r]; if h.ask.scorer == .Tanh { f.score = (f.score / h.ask.factor).tanh() } }
             if f.score > h.tops[j] { h.tops[j] = f.score }
             if h.ask.sorts { v.pay(8); s.sort_value(k, r, h.ask, mut f) }
@@ -242,6 +253,9 @@ fn Hunt.search(mut h: Hunt, s: Shard, k: u64, j: u64, mut v: View) {
     while mine.try_pop() is .Some(f) { h.best.push(move f) }
 }
 
+/// Which of the distances has that name.
+fn Quarry.far_no(a: Quarry, name: [u8]) -> Option<u64> { for i in 0..a.fars.len() { if twin_bytes(a.fars[i], name) { return .Some(i) } }; .None }
+
 /// Whether numbers are shown as they are written, also in the key that is sorted by.
 fn Quarry.bare(a: Quarry) -> bool { a.keys && !a.nocontent && !a.limited }
 
@@ -255,6 +269,7 @@ fn Shard.is_null(s: Shard, i: u64, name: [u8]) -> bool {
 
 /// The value of the field that is sorted by.
 fn Shard.sort_value(s: Shard, k: u64, r: u64, a: Quarry, mut f: Catch) {
+    if a.sort_far is .Some(i) { if !f.dist[i].is_nan() { f.has = true; f.num = f.dist[i].to_f64() }; return }
     let .Some(n) = a.sort_field else { return }
     let x = s.finder.list[k]
     let y = x.def.fields[n]
@@ -296,7 +311,7 @@ fn Shard.show(s: Shard, k: u64, mut f: Catch, a: Quarry, v3: bool) {
     }
     if a.keys {
         if v3 { o.simple("sortkey") }
-        if !f.has || f.null { o.nil() } else if a.sort_field is .Some(n) { if x.def.fields[n].kind == .Num && f.text.len() == 0 { o.bulk("#${float_text(f.num)}") } else { let t: Vec<u8> = [36]; t.push_bytes(f.text); o.bulk(t) } }
+        if !f.has || f.null { o.nil() } else if a.sort_far.is_some() { o.bulk("#${float_text(f.num)}") } else if a.sort_field is .Some(n) { if x.def.fields[n].kind == .Num && f.text.len() == 0 { o.bulk("#${float_text(f.num)}") } else { let t: Vec<u8> = [36]; t.push_bytes(f.text); o.bulk(t) } }
     }
     if !a.nocontent {
         if v3 { o.simple("extra_attributes") }
@@ -306,6 +321,7 @@ fn Shard.show(s: Shard, k: u64, mut f: Catch, a: Quarry, v3: bool) {
     f.body = .Some(own(o.b))
 }
 
+fn far_text(x: f32) -> Vec<u8> { let t: Vec<u8> = []; put_number(mut t, x.to_f64()); t }
 fn float_text(x: f64) -> str { let b = std.bytes.Bytes.new(); push_float(mut b, x); shown(b) }
 
 /// Whether a field of a hash says something about the document and so is not shown with it.
@@ -316,6 +332,7 @@ fn Shard.show_fields(s: Shard, d: Def, i: u64, f: Catch, a: Quarry, key: [u8], m
     let mark = o.b.len()
     let n: u64 = 0
     let seen: Vec<Vec<u8>> = []
+    if !a.limited { for i in 0..a.fars.len() { if !f.dist[i].is_nan() { o.bulk(a.fars[i]); o.bulk(far_text(f.dist[i])); n += 1 } } }
     if a.sorts && !a.limited && a.sort_field is .Some(k) {
         if d.json && d.fields[k].sorts { if f.has { o.bulk(a.sort); f.show_sort(d.fields[k].kind, mut o); n += 1 } }
         else if s.show_value(d, i, d.fields[k].name, .None, a.sort, a.now, mut o) { n += 1; seen.push(a.sort.clone()) }
@@ -326,6 +343,7 @@ fn Shard.show_fields(s: Shard, d: Def, i: u64, f: Catch, a: Quarry, key: [u8], m
             if done.contains(w.name) { continue }
             done.push(w.name.clone())
             if twin_bytes(w.path, "__key") && w.field.is_none() { o.bulk(w.name); o.bulk(key); n += 1; continue }
+            if w.field.is_none() && a.far_no(w.path) is .Some(i) { if !f.dist[i].is_nan() { o.bulk(w.name); o.bulk(far_text(f.dist[i])); n += 1 }; continue }
             // The value sorted by is at hand, and of an array only one.
             if d.json && a.sorts && w.field is .Some(k) && w.field == a.sort_field && d.fields[k].sorts && twin_bytes(w.name, d.fields[k].label) {
                 if f.has { o.bulk(w.name); f.show_sort(d.fields[k].kind, mut o); n += 1 }

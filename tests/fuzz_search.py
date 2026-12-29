@@ -4,6 +4,7 @@ The module counts words of documents that are gone until it has cleaned up. So i
 import json as js
 import random
 import re
+import struct
 import time
 
 from resp import Err
@@ -105,7 +106,7 @@ def write(json):
     """A change to a document. One that alters nothing makes it a new one in RediSearch and not here, and with a new name it
     is the old one there and not here: the order would be another. So `z` is new every time."""
     k = R.choice(KEYS)
-    c = change(json, k)
+    c = with_vector(json, change(json, k))
     write.n += 1
     if c[0] in ("RENAME", "COPY"):
         k = c[2]
@@ -570,7 +571,7 @@ def rows(c, r):
     total, r = (r["total_results"], [[x.get("extra_attributes"), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
     r = [dict(zip(x[::2], x[1::2])) if isinstance(x, list) and not isinstance(x[:1], dict) and x and isinstance(x[0], bytes) else x for x in r]
     if "GROUPBY" in c:
-        r = [{k: in_any_order(v) for k, v in x.items()} if isinstance(x, dict) else x for x in r]
+        r = [in_any_order(x) if isinstance(x, dict) else [in_any_order(x[0]), *x[1:]] if isinstance(x, list) else x for x in r]
         if "SORTBY" not in c[len(c) - c[::-1].index("GROUPBY"):]:
             r.sort(key=lambda x: repr(rounded(x)))
     # Without a step that has to see all rows, it says how many it has looked at so far.
@@ -613,8 +614,15 @@ def same_rows(c, a, b):
         return str(a).split(" ")[0] == str(b).split(" ")[0]
     if isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes)):
         return False
-    x, y = rows(c, a), rows(c, b)
-    return near(plain_nan(x), plain_nan(y))
+    x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
+    # Where no document has words there is no average length, and it answers that `*` is worth no number.
+    for i in range(min(len(x), len(y))):
+        for u, v in ((x[i], y[i]), (x[i][0], y[i][0]) if isinstance(x[i], list) and isinstance(y[i], list) and x[i] and y[i] else (0, 0)):
+            if isinstance(v, dict) and isinstance(u, dict) and v.get(b"__score") == b"none":
+                v[b"__score"] = u.get(b"__score")
+            if isinstance(v, list) and isinstance(u, list) and v[-1:] == [b"none"]:
+                v[-1] = u[-1]
+    return near(x, y)
 
 
 def plain_nan(x):
@@ -622,7 +630,7 @@ def plain_nan(x):
         return {k: plain_nan(v) for k, v in x.items()}
     if isinstance(x, list):
         return [plain_nan(v) for v in x]
-    return b"none" if x in (b"nan", b"-nan") else x
+    return b"none" if x in (b"nan", b"-nan") or x != x else x
 
 
 def aggregates(ours, theirs, name, made, json, seen, out):
@@ -631,24 +639,147 @@ def aggregates(ours, theirs, name, made, json, seen, out):
     for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
         a, x = drain(ours, c, flat(a))
         b, y = drain(theirs, c, flat(b))
-        if x == y and same_rows(c, a, b) or re.search(r"'LIMIT', 0, 0.*'LIMIT'", str(c)):
-            continue  # after LIMIT 0 0 no other one counts there
-        if str(b) == "Error converting string" or "Invalid geo string" in str(b):
+        if x == y and same_rows(c, a, b):
             continue
+        if re.search(r"'LIMIT', 0, 0.*('LIMIT'|'SORTBY')", str(c)):
+            continue  # after LIMIT 0 0 no other one counts there, and it looks at nothing
+        if "Error converting string" in (str(a), str(b)) or "Invalid geo string" in str(b):
+            continue  # which rows it compares depends on how it sorts
+        if isinstance(a, Err) and isinstance(b, Err) and "WITHCURSOR" in c and str(a).split(" ")[0] == str(b).split(" ")[0]:
+            continue  # and how many come before depends on the order of groups
         if json and any(re.search(r"@%s\b" % f, str(c)) and lists(theirs, ["SORTBY", f]) for f in Steps(made, json).sortable):
             continue  # what it keeps of a list to sort by is no value of the document
         kind = (str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "GROUPBY" in c, "SORTBY" in c)
         if kind in seen:
             continue
         seen.add(kind)
-        def order(o):
-            r = o.call("FT.AGGREGATE", name, c[2], "LOAD", 1, "@__key")
-            return [x["extra_attributes"].get(b"__key") for x in r["results"]] if isinstance(r, dict) else [x[1] for x in r[1:]]
-        ka, kb = order(ours), order(theirs)
-        if ka != kb:
-            x, y = ("ORDER", ka), ("ORDER", kb)
         broken = isinstance(a, Err) or isinstance(b, Err)
-        out(c, a if broken else rows(c, a), b if broken else rows(c, b), [] if broken and x[:1] != ("ORDER",) else x, [] if broken and y[:1] != ("ORDER",) else y)
+        out(c, a if broken else rows(c, a), b if broken else rows(c, b), [] if broken else x, [] if broken else y)
+    return len(asks)
+
+
+VECTORS = {}  # name of the field: algorithm, metric, numbers, type and how it is packed
+
+
+def vector_fields(json):
+    VECTORS.clear()
+    for f in ("v", "w"):
+        VECTORS[f] = (pick("FLAT", "HNSW"), pick("L2", "L2", "IP", "COSINE"), pick(1, 2, 3), *pick(("FLOAT32", "f"), ("FLOAT32", "f"), ("FLOAT64", "d"), ("FLOAT16", "e"), ("INT8", "b"), ("UINT8", "B")))
+    out = []
+    for f, (algorithm, metric, dim, kind, _) in VECTORS.items():
+        out += ["$." + f, "AS", f] if json else [f]
+        more = pick([], [], ["M", 4], ["EF_RUNTIME", 100, "EF_CONSTRUCTION", 100]) if algorithm == "HNSW" else pick([], [], ["BLOCK_SIZE", 10])
+        out += ["VECTOR", algorithm, 6 + len(more), *more, "TYPE", kind, "DIM", dim, "DISTANCE_METRIC", metric] + pick([], [], ["INDEXMISSING"])
+    return out
+
+
+def a_vector(f, json=False):
+    _, metric, dim, _, code = VECTORS[f]
+    dim += P() < 0.02
+    v = [R.randint(0 if code == "B" else -3, 3) for _ in range(dim)]
+    if metric == "COSINE" and not any(v):
+        v[0] = 1
+    return v if json else struct.pack("<%d%s" % (dim, code), *v)
+
+
+def with_vector(json, c):
+    if not VECTORS:
+        return c
+    if c[0] == "HSET" and P() < 0.7:
+        c = c + sum(([f, a_vector(f)] for f in few(lambda: pick("v", "w"), 1, 2)), [])
+    if c[0] == "JSON.SET" and c[2] == "$" and P() < 0.7:
+        c = c[:3] + [dumps({**js.loads(c[3]), **{f: a_vector(f, True) for f in few(lambda: pick("v", "w"), 1, 2)}})]
+    return c
+
+
+def around(names):
+    f = pick("v", "w")
+    name = pick("", "d%d" % len(names))
+    names += [name] if name else []
+    return "@%s:[VECTOR_RANGE %s $%s]" % (f, pick("0", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
+
+
+def near_query(names):
+    x = P()
+    if x < 0.6:
+        base = pick("*", "*", "*", "(%s)" % leaf(), "(%s %s)" % (leaf(), leaf()), "(%s|%s)" % (leaf(), leaf()), "(-%s)" % leaf(), "(%s)" % around(names), "red", "(@n:[0 5])")
+        f = pick("v", "w")
+        name = pick("", "", "d")
+        after = P() < 0.3
+        names += [name or "__%s_score" % f]
+        return base + "=>[KNN %s @%s $%s%s%s]" % (pick(0, 1, 2, 3, 5, 100, "$k"), f, f, pick("", "", "", " EF_RUNTIME 50", " HYBRID_POLICY ADHOC_BF"), " AS " + name if name and not after else "") + ("=>{$yield_distance_as: %s}" % name if name and after else "")
+    y = [around(names)] + few(lambda: leaf() if P() < 0.6 else around(names), 0, 2)
+    y = [pick("", "", "", "", "-", "~") + z for z in y]
+    R.shuffle(y)
+    return pick(" ", " ", " | ").join(y)
+
+
+def near_ones(name):
+    names = []
+    q = near_query(names)
+    o = [["PARAMS", 12, "v", a_vector("v"), "w", a_vector("w"), "k", pick(1, 3), "r", pick(1, 5), "n", 2, "w2", "red"]]
+    q = q.replace("$n", "2").replace('"$w"', "red")
+    names = names or ["n"]
+    if P() < 0.05:
+        return ["FT.EXPLAIN", name, q] + o[0]
+    if P() < 0.35:
+        o += R.sample([["LOAD", 2, "@" + pick(*names), "@n"], ["SORTBY", 4, "@" + pick(*names), pick("ASC", "DESC"), "@__key", "ASC", "MAX", 100], ["APPLY", "exists(@%s)" % pick(*names), "AS", "e"], ["APPLY", "@%s * 2" % pick(*names), "AS", "f"],
+            ["GROUPBY", 1, "@" + pick(*names), "REDUCE", "COUNT", 0, "AS", "c"], ["GROUPBY", 1, "@n", "REDUCE", pick("MIN", "MAX"), 1, "@" + pick(*names), "AS", "c"]], pick(0, 1, 2, 2))
+        return ["FT.AGGREGATE", name, q, "LOAD", 1, "@__key"] + sum(o[1:], []) + o[0] + ["DIALECT", 2]
+    if P() < 0.5:
+        o.append(["SORTBY", pick(*names, *names, "n")] + pick([], ["ASC"], ["DESC"]))
+    if P() < 0.4:
+        o.append(["LIMIT", pick(0, 0, 1, 3), pick(0, 1, 2, 5, 100)])
+    if P() < 0.3:
+        o.append(["WITHSCORES"])
+    if P() < 0.2:
+        o.append(["NOCONTENT"])
+    if P() < 0.4:
+        r = few(lambda: pick(*names, *names, "n", "v", "t", "nosuch"), 0, 3)
+        o.append(["RETURN", len(r), *r])
+    if P() < 0.1:
+        o.append(["INKEYS"] + (lambda v: [len(v)] + v)(few(lambda: R.choice(KEYS), 1, 8)))
+    if P() < 0.1:
+        o.append(["FILTER", "n", 0, 6])
+    if P() < 0.1:
+        o.append(["WITHSORTKEYS"])
+    R.shuffle(o)
+    return ["FT.SEARCH", name, q] + sum(o, []) + ["DIALECT", 2]
+
+
+def roughly(x):
+    """Distances are counted with 32 bits, and not in the same order."""
+    if isinstance(x, dict):
+        return {k: roughly(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [roughly(v) for v in x]
+    try:
+        return round(float(x[1:] if x[:1] in (b"#", b"$") else x), 4) + 0.0 if isinstance(x, (bytes, float)) and len(x) < 30 else x
+    except (TypeError, ValueError):
+        return x
+
+
+def vectors(ours, theirs, name, made, json, seen, out):
+    asks = [near_ones(name) for _ in range(20)]
+    for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
+        a, b = flat(a), flat(b)
+        if c[0] == "FT.AGGREGATE" and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)):
+            a, b = rows(c, a), rows(c, b)
+        else:
+            a, b = sorted_fields(c, a), sorted_fields(c, b)
+        if isinstance(a, Err) and isinstance(b, Err) and (alike(a, b, c[2]) or str(a).split(" ")[0] == str(b).split(" ")[0]):
+            continue
+        a, b = roughly(a), roughly(b)
+        if a == b:
+            continue
+        # As far away as each other, but for the last digit.
+        if "COSINE" in made and isinstance(a, list) and isinstance(b, list) and sorted(map(repr, a)) == sorted(map(repr, b)):
+            continue
+        kind = ("vector", str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "KNN" in c[2], c[0], "SORTBY" in c)
+        if kind in seen:
+            continue
+        seen.add(kind)
+        out(c, a, b)
     return len(asks)
 
 
@@ -662,12 +793,13 @@ def run(ours, theirs, seed, seconds, most, out):
     while time.time() < end and len(seen) < most:
         json, log, name = P() < 0.4, [], "ix"
         rounds += 1
+        near_by = ["FT.CREATE", "iv", "ON", "JSON" if json else "HASH", "SCHEMA", *schema(json), *vector_fields(json)]
         for c in (ours, theirs):
             c.call("FLUSHALL")
             c.call("HELLO", 2)
         early = P() < 0.3  # an index of what is there already
         first = sum([write(json) for _ in range(20)], []) if early else []
-        first.append(create(name, json))
+        first += [near_by, create(name, json)]
         for c in first:
             log.append(c)
             a, b = ours.call(*c), theirs.call(*c)
@@ -740,6 +872,9 @@ def run(ours, theirs, seed, seconds, most, out):
             if early and turn == 0:
                 continue
             n += aggregates(ours, theirs, name, first[-1], json, seen, lambda c, a, b, x, y: out(seed, n, c, *(where(a, b) if x == y else (x, y)), [first[-1]] + about(theirs, json, log, [], [b"d:%d" % i for i in range(3)])))
+            if len(seen) >= most:
+                return n
+            n += vectors(ours, theirs, "iv", near_by, json, seen, lambda c, a, b: out(seed, n, c, *where(a, b), [near_by] + about(theirs, json, log, a, b)))
             if len(seen) >= most:
                 return n
             for c in (ours, theirs):
