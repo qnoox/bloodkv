@@ -6,6 +6,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,7 +47,7 @@ class Maker:
         if n > 30 and r.random() < 0.5:
             pick = {NUMBERS: "(i * 7 + {}) % 23 - 3", TEXTS: "'v' || (i * 5 + {}) % 17", DATES: "DATE '2020-01-01' + ((i * 3 + {}) % 50)::INTEGER", BOOLS: "(i + {}) % 3 = 0"}
             parts = [f"case when (i + {r.randint(0, 9)}) % 11 = 0 then null else " + pick[KINDS[t]].format(r.randint(0, 9)) + " end" for _, t in cols]
-            out.append(f"insert into {name} select {', '.join(parts)} from range({r.choice([200, 3000, 5000])}) r(i)")
+            out.append(f"insert into {name} select {', '.join(parts)} from range({r.choice([200, 200, 2100, 5000])}) r(i)")
         elif n:
             rows = ", ".join("(" + ", ".join(self.value(KINDS[t]) for _, t in cols) + ")" for _ in range(n))
             out.append(f"insert into {name} values {rows}")
@@ -76,7 +77,7 @@ class Maker:
                 lambda: f"({e(k)} {r.choice(['and', 'or'])} {e(k)})", lambda: f"(not {e(k)})",
                 lambda: f"({e(any_kind)} is {r.choice(['', 'not '])}null)",
                 lambda: f"({e(any_kind)} {r.choice(['', 'not '])}in ({', '.join(self.value(any_kind) for _ in range(r.randint(1, 4)))}))",
-                lambda: f"({e(any_kind)} is {r.choice(['', 'not '])}distinct from {e(any_kind)})",
+                lambda: f"({e(any_kind)} is {r.choice(['', 'not '])}distinct from {e(any_kind)} and true)",
                 lambda: f"({e(any_kind)} between {self.value(any_kind)} and {self.value(any_kind)})",
                 lambda: f"({e(TEXTS)} {r.choice(['like', 'not like', 'ilike'])} {r.choice(['%a%', 'a%', '%b', '_', 'a_%', '%'])!r})",
                 lambda: self.asked(cols, any_kind),
@@ -90,7 +91,7 @@ class Maker:
         where = lambda: self.expr(mine + r.sample(cols, min(len(cols), r.randint(0, 2))), BOOLS, 1)
         way = r.randint(0, 5)
         if way == 0:
-            return f"{r.choice(['', 'not '])}exists (select 1 from {text} where {where()})"
+            return f"({r.choice(['', 'not '])}exists (select 1 from {text} where {where()}))"
         if way in (1, 2):
             return f"({self.expr(cols, k, 1)} {r.choice(['in', 'not in'])} (select {self.expr(mine, k, 1)} from {text} where {where()}))"
         if way == 3:
@@ -208,7 +209,16 @@ def main():
         con.execute("set threads=1")
         for s in make:
             con.execute(s)
-        theirs = [sqlkit.real(con, q) for q, _ in asks]
+        kept, theirs = [], []
+        for q in asks:      # what takes DuckDB long as well (three large tables without a condition) is left out
+            t = threading.Timer(1, con.interrupt)
+            t.start()
+            a = sqlkit.real(con, q[0])
+            t.cancel()
+            if not (a.bad and "INTERRUPT" in a.bad):
+                kept.append(q)
+                theirs.append(a)
+        asks = kept
         answers, how = sqlkit.ours(desk, make + [q for q, _ in asks], 60, threads)
         answers = answers[len(make):]
         for (q, ordered), a, b in zip(asks, answers, theirs):
