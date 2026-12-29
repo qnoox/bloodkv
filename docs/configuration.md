@@ -32,6 +32,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `set-max-intset-entries` | `512` | The limit for sets of whole numbers |
 | `replicaof`, `masterauth`, `min-replicas-to-write` and others | none | See [replicas](replication.md#settings), and [moving](moving.md) if the other one is Redis or Valkey |
 | `history-hours`, `history-bytes` | `24`, `1gb` | How much of the past is kept, and how long a replica may be away before it needs a new copy |
+| `backup`, `backup-interval`, `backup-keep`, `s3-endpoint` and others | none | A copy of everything somewhere else, all the time. See [backups](backup.md#settings) |
 | `import` | none | An `.rdb` file of Redis or Valkey to start from, if the folder is empty. [Without a standstill](moving.md) |
 | `http` | `yes` | HTTP, the dashboard, `/metrics` and `/mcp` on the same port |
 | `http-origins`, `http-hosts` | none | Web pages that may talk to the server, and names it goes by |

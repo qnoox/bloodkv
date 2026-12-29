@@ -1,0 +1,147 @@
+/// The copier next to a store that is written to, on a disk that exists only in memory. It is stopped anywhere,
+/// starts anew, loses the way to where it copies to, and still any moment can be brought back.
+namespace server
+
+fn blank_store() -> engine.Db { let k: [u8; 16] = [7; 16]; engine.Db.new(4, 16, std.crypto.SipKey.from_bytes(k), 1) }
+
+fn run_words(db: engine.Db, mut c: engine.Call, line: str) {
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    for w in line.split(" ") { engine.note_arg(mut d, mut v, w) }
+    let o = engine.Out.new(false)
+    let a = engine.Args { d, v }
+    if db.lookup(a.get(0)) is .Some(row) { db.run(mut c, engine.spec(row), a, mut o) }
+}
+
+fn some_words(mut r: std.rand.Rng) -> str {
+    let k = r.below(8)
+    let n = r.below(1000)
+    match r.below(6) { 0 => "SET s$k v$n", 1 => "INCR n$k", 2 => "RPUSH l$k a$n b$n", 3 => "HSET h$k f${n % 9} $n", 4 => "DEL s$k", _ => "SADD t$k $n" }
+}
+
+/// Nothing is encrypted on the way to a folder.
+priv layer NoCrypt: Crypt {
+    fn make(mut l: Ossl, c: TlsConf, out: bool) -> u64 fails { engine.Bad } { 0 }
+    fn let_go(l: Ossl, ctx: u64) {}
+    fn open(l: Ossl, ctx: u64, out: bool) -> Option<Veil> { .None }
+    fn expect(l: Ossl, v: Veil, name: str) {}
+    fn begin(l: Ossl, mut v: Veil) {}
+    fn unveil(l: Ossl, mut v: Veil, mut rx: std.bytes.Bytes, mut why: str) -> Seen { .Failed }
+    fn veil(l: Ossl, mut v: Veil, d: [u8]) -> bool { false }
+    fn bye(l: Ossl, mut v: Veil) {}
+    fn drop(l: Ossl, mut v: Veil) {}
+}
+
+priv layer NoNames: std.sys.Dns { fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { [] } }
+
+/// Stops after a number of looks.
+priv layer After(left: view std.sync.Mutex<i64>): Halt { fn now() -> bool { one_less(left) } }
+
+fn one_less(left: std.sync.Mutex<i64>) -> bool { let out = false; std.sync.Mutex.with(left) { mut n => n -= 1; out = n < 0 }; out }
+
+/// Brings the state at `t` back into `db`.
+fn brought(mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt } {
+    let _ = try std.sys.Fs.remove_tree("/r")
+    try {
+        std.sys.Fs.create_dir("/r")?
+        std.sys.Fs.create_dir("/r/$FETCHED")?
+        let all: Vec<store.Series> = []
+        for name in d.series()? { all.push(store.Series { name: name.clone(), pieces: d.pieces(name)? }) }
+        let i = store.pick_series(all, t) ?? return "nothing for it"
+        let name = all[i].name.clone()
+        let v = all[i].pieces.clone()
+        let w = store.way(v, t) ?? return "no way"
+        if w.hole || (t > w.to && w.then.is_some()) { return "a hole" }
+        let list: Vec<u64> = []
+        if w.snap is .Some(s) { for i in s.parts { list.push(i) } }
+        for i in w.logs { list.push(i) }
+        for i in list {
+            let to = "/r/$FETCHED/${v[i].file()}"
+            d.get(name, v[i], to)?
+            if !v[i].snap && !store.is_sound(to, v[i])? { return "${v[i].name()} is damaged" }
+        }
+        if w.logs.len() > 0 { let _ = store.cut_at("/r/$FETCHED/${v[w.logs[w.logs.len() - 1]].file()}", t)? }
+        store.move_in("/r/$FETCHED", "/r")?
+        let f = store.recover("/r", db, .None, true)?
+        if f.lost > 0 { return "lost ${f.lost}" }
+    } catch {
+        Woe { msg, .. } => return "woe: $msg"
+        store.Damaged { msg } => return "damaged: $msg"
+        std.sys.IoError { kind, path } => return "io: $path $kind"
+    }
+    ""
+}
+
+fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCtrl } {
+    let r = std.rand.seeded(seed)
+    let _ = try std.sys.Fs.create_dir("/b")
+    let us: i64 = 1_700_000_000_000_000
+    std.sim.ClockCtrl.set_wall_base(us * 1000)
+    let states: Vec<(i64, (u64, u64))> = []
+    let c = engine.Call.new(us)
+    let k = Copier { d: Dest { name: "/b", s3: false, b: Bucket { name: "", prefix: "" } }, dir: "/d", every: 1000 }
+    let why = ""
+    for life in 0..3 {
+        if why != "" { break }
+        let db = blank_store()
+        let st = try {
+            let f = if life > 0 { store.recover("/d", db, .None, true)? } else { store.nothing() }
+            let l = store.claim("/d")?
+            let s = store.Store.new("/d", move l, f)
+            s.start(db, us, life > 0, true)
+            s
+        } catch { store.Damaged { msg } => { db.close(); return msg.clone() }, std.sys.IoError { kind, .. } => { db.close(); return "io: $kind" } }
+        let often = 3 + r.below(40)
+        for _ in 0..200 {
+            let step = 1 + r.below(20_000)
+            us += step.to_i64()
+            std.sim.ClockCtrl.advance(step * 1000)
+            c.us = us
+            c.now = us / 1000
+            run_words(db, mut c, some_words(mut r))
+            st.turn(db, us, r.below(2) == 0, r.below(40) == 0)
+            states.push((us, db.digest(us / 1000)))
+            if r.below(2) == 0 { let _ = st.snap_step(db, us, b"note") }
+            if why == "" && r.below(often) == 0 {
+                // One pass out of three gets stopped somewhere, and one out of ten finds nothing there.
+                let looks = std.sync.Mutex.new(if r.below(3) == 0 { r.below(12).to_i64() } else { 1_000_000i64 })
+                let away = r.below(10) == 0
+                if away { let _ = try std.sys.Fs.rename("/b", "/away") }
+                let bad = ""
+                try { provide { After(looks) } { k.pass()? } } catch { Woe { msg, .. } => bad = msg.clone() }
+                if away { let _ = try std.sys.Fs.rename("/away", "/b") }
+                let _ = std.sync.Mutex.into_inner(move looks)
+                if bad != "" && bad != "stopped" && !away { why = "pass: $bad" }
+                if bad == "" && !away && k.wants { why = "wants a snapshot" }
+                for t in k.notes { if why == "" { why = "note: $t" } }
+            }
+            if r.below(25) == 0 { k = Copier { d: Dest { name: "/b", s3: false, b: Bucket { name: "", prefix: "" } }, dir: "/d", every: 1000 } }
+            // As the server does it: what is not copied yet stays.
+            let floor: u64 = if k.series.len() == 0 { 0 } else { k.tip.epoch + 1 }
+            if k.snap.len() > 0 { floor = std.num.min(floor, k.snap[0].first) }
+            if k.stock != 0 && r.below(12) == 0 { let _ = try store.tidy("/d", us, 0, 0, floor) }
+        }
+        st.close()
+        db.close()
+    }
+    if why == "" { try { provide { Halt.Never } { k.pass()? } } catch { Woe { msg, .. } => why = "last pass: $msg" } }
+    if why == "" && !k.whole { why = "not whole" }
+    for _ in 0..12 {
+        if why != "" { break }
+        let i = r.below(states.len())
+        let db = blank_store()
+        why = provide { Halt.Never } { brought(mut k.d, states[i].0, db) }
+        if why == "nothing for it" { why = "" } // which is right before the first change, when there was nothing
+        if why == "" && db.digest(states[i].0 / 1000) != states[i].1 { why = "state $i of ${states.len()} differs" }
+        db.close()
+    }
+    why
+}
+
+test "copies are complete whatever happens on the way" (seed: u64) {
+    for i in 0..5 {
+        let s = seed * 100 + i
+        let got = provide { std.sim.SimDisk, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, NoCrypt, NoNames } { provide { std.sys.SimFs, std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, Tell.Nobody } { times(s) } }
+        assert "$s: $got" == "$s: "
+    }
+}

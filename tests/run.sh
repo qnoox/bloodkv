@@ -32,7 +32,7 @@ export -f file; export out
 unit() {
   export PATH="$HOME/.blood/bin:$PATH"
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
-  local r=0; for p in engine store lua sentinel; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 embed() { tests/embed/run.sh "$bin"; }

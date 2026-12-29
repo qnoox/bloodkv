@@ -11,7 +11,7 @@ BloodKV is young, and there is far more to do than one pair of hands can. Every 
 | **A machine I do not have** | Many cores: [measure it](https://github.com/qnoox/bloodkv/issues/14). Windows: [make it run there](https://github.com/qnoox/bloodkv/issues/3). A Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples) in it. A client library that [`tests/clients`](tests/clients) does not have yet. A binding on top of the [C library](docs/embedding.md): five functions, and the [one for Python](examples/embed/bloodkv.py) shows how |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22): [a few commands](https://github.com/qnoox/bloodkv/issues/9), [regular expressions in JSONPath](https://github.com/qnoox/bloodkv/issues/8), [Bloom filters](https://github.com/qnoox/bloodkv/issues/6), [packages for npm and PyPI](https://github.com/qnoox/bloodkv/issues/18) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [backups that make themselves](https://github.com/qnoox/bloodkv/issues/12), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19) |
 | **Experience with databases** | Try to make it lose data. Read [how it works](docs/internals.md) and tell me what is wrong with it. [Clustering](https://github.com/qnoox/bloodkv/issues/25) is waiting for somebody who has done it before |
 
 Say in the issue that you are at it, so that nobody does the same. Something half finished is welcome: open it as a draft, and write where you are stuck.
@@ -77,7 +77,7 @@ You cannot break much without noticing: the tests kill servers, fill disks, comp
 |---|---|---|
 | a command or data type | `engine/` | `blood test engine`, `tests/run.sh build/bloodkv fuzz` |
 | files, recovery, history | `store/` | `blood test store`, `tests/run.sh build/bloodkv crash` |
-| connections, HTTP, settings | `server/` | `tests/run.sh build/bloodkv behave` |
+| connections, HTTP, settings | `server/` | `blood test server`, `tests/run.sh build/bloodkv behave` |
 | scripts | `lua/` | `blood test lua` |
 | takeover | `sentinel/` | `blood test sentinel`, `tests/run.sh build/bloodkv sentinel` |
 | the dashboard | `web/` | `make` puts it into the binary |

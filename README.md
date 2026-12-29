@@ -204,6 +204,8 @@ curl localhost:6379/json.get/user:1/name
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
 
+**[Backups that make themselves.](docs/backup.md)** `--backup s3://bucket/path`, or a folder on another disk, and everything is there a minute later, history included. `bloodkv restore` brings back any moment of it.
+
 **[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
@@ -275,7 +277,7 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | **A machine I do not have** | [Windows](https://github.com/qnoox/bloodkv/issues/3), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22): [a few commands](https://github.com/qnoox/bloodkv/issues/9), [Bloom filters](https://github.com/qnoox/bloodkv/issues/6), [npm and PyPI](https://github.com/qnoox/bloodkv/issues/18). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [backups](https://github.com/qnoox/bloodkv/issues/12), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).
@@ -285,6 +287,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Commands](docs/commands.md)
 - [Examples](examples) in nine languages
 - [Time travel](docs/time-travel.md)
+- [Backups](docs/backup.md)
 - [Queues, locks, limits, caches](docs/building-blocks.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)

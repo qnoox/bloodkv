@@ -176,7 +176,7 @@ URL: %s
 AutoReqProv: no
 Requires: glibc >= %d.%d
 Requires(pre): shadow-utils
-Recommends: openssl-libs
+Recommends: openssl-libs, ca-certificates
 %%description
 %s
 %%install

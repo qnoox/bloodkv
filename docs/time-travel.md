@@ -32,7 +32,7 @@ OK
 
 With the time of a change from `HISTORY`, you get what was there right before it. One millisecond more, and you get what it made of that. So `REVERT price 1798337152784` takes back exactly that change and all after it.
 
-A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:00Z`), or seconds or milliseconds since 1970.
+A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:00Z`, or more exactly `2026-01-31T12:00:00.25Z`), or seconds or milliseconds since 1970.
 
 The dashboard shows the same as a timeline next to each key, and agents get it through MCP as the tools `key_history` and `undo`.
 
@@ -59,4 +59,4 @@ With `appendonly no` there is no log, and so no past.
 
 ## What it is not
 
-A backup. The history lives on the same disk as the data. Copy the folder, or `bloodkv export`, to somewhere else.
+A backup. The history lives on the same disk as the data. [`--backup s3://bucket/path`](backup.md), or a folder on another disk, keeps a copy of both somewhere else, all the time.

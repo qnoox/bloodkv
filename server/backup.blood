@@ -1,0 +1,315 @@
+/// Backups that make themselves: the thread that keeps a copy of all data somewhere else, and the tools
+/// `backup` and `restore`.
+namespace server
+
+const BACKUP_HELP: str = "  bloodkv backup DESTINATION [--dir DIR]          copy data and history there, and go on as more comes
+  bloodkv backup --list DESTINATION               say which moments can be brought back
+  bloodkv restore DESTINATION DIR [--at TIME]     bring one back into a new folder
+
+A DESTINATION is s3://bucket/path or a folder. DIR is ./bloodkv-data by default, as for the server.
+A TIME is -5m, -2h, -1d, 2026-01-31T12:00:00Z or Unix seconds."
+
+/// What the backup thread and the others tell each other.
+pub struct Backup {
+    floor: std.sync.Atomic<u64>  // frames from here on are not copied yet, so their files have to stay
+    done: std.sync.Atomic<u64>   // the thread has come to its end
+    env: S3Conf                  // what the environment said at the start
+    face: std.sync.Mutex<Face>
+}
+
+/// What people get to see of it.
+struct Face { to: str = "", status: str = "starting", last: str = "", last_at: i64 = 0, files: u64 = 0, bytes: u64 = 0, tip: u64 = 0, upto: i64 = 0, bad: u64 = 0, failing: bool = false, why: str = "", left: u64 = 0 }
+
+pub fn Backup.new(env: S3Conf, floor: u64) -> Backup { Backup { floor: std.sync.Atomic.new(floor), done: std.sync.Atomic.new(0), env: env.clone(), face: std.sync.Mutex.new(Face {}) } }
+
+pub fn Backup.close(move b: Backup) {
+    let Backup { floor, done, face, .. } = move b
+    let _ = std.sync.Atomic.into_inner(move floor)
+    let _ = std.sync.Atomic.into_inner(move done)
+    let _ = std.sync.Mutex.into_inner(move face)
+}
+
+/// What other programs that use S3 go by.
+pub fn s3_env() -> S3Conf needs { std.sys.Env } {
+    S3Conf { id: env_of("AWS_ACCESS_KEY_ID", ""), secret: env_of("AWS_SECRET_ACCESS_KEY", ""), token: env_of("AWS_SESSION_TOKEN", ""), zone: env_of("AWS_REGION", "AWS_DEFAULT_REGION"), endpoint: env_of("AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL") }
+}
+
+fn env_of(name: str, or: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? (if or.len() > 0 { env_of(or, "") } else { "" }) }
+
+/// The settings, and from the environment `e` what they leave open. A key and its secret belong together, so
+/// there is never one from here and the other from there.
+fn S3Conf.with(c: S3Conf, e: S3Conf) -> S3Conf {
+    let v = c.clone()
+    if v.id.len() == 0 && v.secret.len() == 0 { v.id = e.id.clone(); v.secret = e.secret.clone(); v.token = e.token.clone() }
+    if v.zone.len() == 0 { v.zone = e.zone.clone() }
+    if v.endpoint.len() == 0 { v.endpoint = e.endpoint.clone() }
+    v
+}
+
+/// The place to copy to, if the settings make sense.
+pub fn dest_of(name: str, c: S3Conf) -> Dest fails { engine.Bad } {
+    let d = Dest.new(name, c)?
+    if d.s3 && (c.id.len() == 0 || c.secret.len() == 0) { fail engine.Bad { msg: "S3 wants to know who you are: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or s3-access-key-id and s3-secret-access-key in the config file" } }
+    d
+}
+
+// ---- the thread of the server ----
+
+/// Stops what waits for the destination when the server stops.
+priv layer Leaving(srv: view Server): Halt { fn now() -> bool { leaving(srv) } }
+
+fn leaving(srv: Server) -> bool { std.sync.Atomic.load(srv.stop, .Acquire) >= 2 }
+
+/// The last copy, when nothing changes any more, may take until `until`, unless somebody is in a hurry.
+priv layer LastCall(srv: view Server, until: i64): Halt needs { std.sys.Clock } { fn now() -> bool { mono_ms() >= until || hurried(srv) } }
+
+fn hurried(srv: Server) -> bool { (std.sync.Atomic.load(srv.quit, .Acquire) & (Q_NOW | Q_FORCE)) != 0 }
+
+priv layer Board(srv: view Server): Tell needs { std.sys.Clock } { fn step(c: Copier) { show(srv, c, "") } }
+
+/// The longest pause between two tries, ms.
+const PAUSE_MAX: i64 = 300_000
+
+/// Copies what the writer puts into files until the server stops, and once more then. Whatever happens there,
+/// nobody else waits for it.
+pub fn courier(srv: Server, id: u64) needs { Abroad, std.sys.Random, std.sys.Stdio } {
+    let cx = Cx.new(srv, id)
+    if cx.conf.backup.len() > 0 {
+        try { carry(srv, mut cx, dest_of(cx.conf.backup, cx.conf.s3.with(srv.backup.env))?) } catch { engine.Bad { msg } => complain("no backup: $msg") }
+    }
+    std.sync.Atomic.store(srv.backup.done, 1, .Release)
+}
+
+fn carry(srv: Server, mut cx: Cx, move d: Dest) needs { Abroad, std.sys.Random, std.sys.Stdio } {
+    let to = d.name.clone()
+    let c = Copier { d: move d, dir: cx.conf.dir.clone() }
+    let failing = false
+    let pause: i64 = 0
+    let asked: i64 = 0
+    let told = false
+    while !leaving(srv) {
+        cx.refresh(srv)
+        c.every = cx.conf.backup_every
+        c.keep = cx.conf.backup_keep
+        c.d.renew(cx.conf.s3.with(srv.backup.env))
+        let snaps = std.sync.Atomic.load(srv.disk.snaps, .Acquire)
+        let why = ""
+        try { provide { Leaving(srv), Board(srv) } { c.pass()? } } catch { Woe { msg, .. } => why = msg.clone() }
+        if leaving(srv) { break }
+        show(srv, c, why)
+        for t in c.notes { complain("backup: $t") }
+        c.notes.clear()
+        if why.len() > 0 {
+            if !failing { complain("cannot copy to $to at the moment: $why. Trying again until it works") }
+            failing = true
+            pause = std.num.clamp(pause * 2, 1000, PAUSE_MAX)
+        } else {
+            if failing { say("copies to $to work again") }
+            failing = false
+            pause = 0
+        }
+        if c.wants && !failing {
+            if cx.conf.persist {
+                if asked == 0 || mono_ms() - asked > PAUSE_MAX { asked = mono_ms(); let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel); ring(srv) }
+            } else if !told { told = true; complain("backup: with appendonly no only snapshots are copied, and there is none yet. The setting save says how often to make one") }
+        }
+        let until = mono_ms() + (if failing { pause } else { c.every })
+        while mono_ms() < until && !leaving(srv) {
+            // Other keys may help, and what has been waited for may be there.
+            if failing && std.sync.Atomic.load(srv.ver, .Acquire) != cx.ver { break }
+            if c.wants && std.sync.Atomic.load(srv.disk.snaps, .Acquire) != snaps { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+        }
+    }
+    // Once nobody changes anything any more, what is new since then goes there, too.
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 4 { std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+    if !failing && cx.conf.linger > 0 {
+        let why = ""
+        c.brief = true
+        try { provide { LastCall(srv, mono_ms() + cx.conf.linger * 1000), Board(srv) } { c.pass()? } } catch { Woe { msg, .. } => why = msg.clone() }
+        if why.len() > 0 { complain("the last changes are not in the backup yet${if why != "stopped" { ": $why" } else { "" }}. They follow after the next start") }
+    }
+    c.d.close()
+}
+
+/// Notes how things stand. As long as we do not know what is there, no file may go.
+fn show(srv: Server, c: Copier, why: str) needs { std.sys.Clock } {
+    let floor: u64 = if c.series.len() == 0 { 0 } else { c.tip.epoch + 1 }
+    if c.snap.len() > 0 { floor = std.num.min(floor, c.snap[0].first) }
+    if c.stock != 0 || floor > 0 { std.sync.Atomic.store(srv.backup.floor, floor, .Release) }
+    let upto = c.upto
+    if upto > 0 && std.sync.Atomic.load(srv.disk.on, .Relaxed) == 0 {
+        // Without a log, it is as old as the last snapshot.
+        upto = 0
+        for p in c.have { upto = std.num.max(upto, p.to) }
+    }
+    std.sync.Mutex.with(srv.backup.face) { mut f =>
+        f.status = if why.len() > 0 { "failing" } else if c.wants { "waiting for a snapshot" } else if !c.whole || c.gap { "copying" } else { "ok" }
+        if why.len() > 0 { f.bad += 1; f.why = why.clone() }
+        f.failing = why.len() > 0
+        f.last = c.last.clone()
+        f.last_at = c.last_at
+        f.files = c.files
+        f.bytes = c.bytes
+        f.left = if c.snap.len() > 0 { c.left } else { 0 }
+        f.tip = c.tip.epoch
+        f.upto = upto
+    }
+}
+
+/// For `INFO`.
+fn show_backup(srv: Server, cx: Cx, mut t: std.bytes.Bytes) {
+    let f = Face {}
+    std.sync.Mutex.with(srv.backup.face) { mut x => f = x.clone() }
+    // What has not been copied yet begins after that time, unless nothing has happened since.
+    let behind = if std.sync.Atomic.load(srv.disk.on, .Relaxed) != 0 { std.sync.Atomic.load(srv.disk.written, .Relaxed) > f.tip } else { meter(srv, M_CHANGES) != std.sync.Atomic.load(srv.disk.settled, .Relaxed) || std.sync.Atomic.load(srv.disk.last_snap, .Relaxed) > f.upto / 1_000_000 + 1 }
+    let lag = if f.upto == 0 { cx.c.us - srv.started } else if behind { cx.c.us - f.upto } else { 0 }
+    t.push_bytes("backup_destination:${cx.conf.backup}\r\nbackup_status:${f.status}\r\nbackup_failing:${if f.failing { "1" } else { "0" }}\r\nbackup_last_file:${f.last}\r\nbackup_last_file_time:${f.last_at / 1_000_000}\r\n")
+    t.push_bytes("backup_covers_until:${f.upto / 1_000_000}\r\nbackup_lag_seconds:${std.num.max(lag, 0) / 1_000_000}\r\nbackup_snapshot_bytes_left:${f.left}\r\nbackup_files_copied:${f.files}\r\nbackup_bytes_copied:${f.bytes}\r\nbackup_failures:${f.bad}\r\nbackup_last_error:${f.why.replace("\r", " ").replace("\n", " ")}\r\n")
+}
+
+// ---- the tools ----
+
+/// What a tool for backups was told.
+struct Order { rest: Vec<str>, at: str = "", once: bool = false, list: bool = false, conf: Conf }
+
+/// Reads the settings from a config file, then those from the command line on top.
+fn order(a: Vec<str>) -> Order needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let v = params()
+    let out = Order { rest: [], conf: load(v) }
+    let set: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < a.len() {
+        let t = a[i].clone()
+        i += 1
+        if !t.starts_with("--") { out.rest.push(t); continue }
+        if t == "--once" { out.once = true; continue }
+        if t == "--list" { out.list = true; continue }
+        let val = ""
+        let eq = std.bytes.find_byte(t, 0, t.len(), '=')
+        if eq < t.len() { val = t[eq + 1..t.len()].clone(); t = t[0..eq].clone() } else {
+            if i == a.len() { fail engine.Bad { msg: "$t needs a value" } }
+            val = a[i].clone()
+            i += 1
+        }
+        match t {
+            "--at" => out.at = val
+            "--config" => {
+                let lines: Vec<Vec<str>> = []
+                read_conf(val, 0, mut lines)?
+                for w in lines {
+                    let name = engine.lower(w[0])
+                    if w.len() < 2 || !ours(name) || find(v, name).is_none() { continue }
+                    let k = find(v, name) ?? 0
+                    let x = words_of(w)
+                    try { let _ = check(v[k], x)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "$name cannot be '$x': $msg" } }
+                    assign(mut v, [(name, x)], true)?
+                }
+            }
+            _ => {
+                let name = t[2..t.len()].clone()
+                if name == "interval" || name == "keep" { name = "backup-$name" }
+                if !ours(name) || name == "backup" || find(v, name).is_none() { fail engine.Bad { msg: "there is no option $t here" } }
+                set.push((name, val))
+            }
+        }
+    }
+    for x in set {
+        let k = find(v, x.0) ?? 0
+        try { let _ = check(v[k], x.1)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "--${x.0} cannot be '${if v[k].secret { "..." } else { x.1.clone() }}': $msg" } }
+        assign(mut v, [(x.0.clone(), x.1.clone())], true)?
+    }
+    out.conf = load(v)
+    out
+}
+
+/// The value on a line of a config file.
+fn words_of(w: Vec<str>) -> str { let s = w[1].clone(); for x in w[2..w.len()] { s.push(" "); s.push(x) }; s }
+
+fn ours(name: str) -> bool { name == "dir" || name == "backup" || name.starts_with("backup-") || name.starts_with("s3-") }
+
+priv layer Terminal: Tell needs { std.sys.Stdio } { fn step(c: Copier) { if c.snap.len() > 0 && c.snap[0].parts > 1 { say("copied ${size_text(c.snap[0].len - std.num.min(c.left, c.snap[0].len))} of the ${size_text(c.snap[0].len)} that everything takes") } } }
+
+/// Copies a folder of data, and goes on for as long as it runs. Works next to a server, and without one.
+pub fn run_backup(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engine.Bad, std.sys.IoError } {
+    let x = order(a)?
+    if x.at.len() > 0 { fail engine.Bad { msg: "there is no option --at here: `bloodkv restore` has it" } }
+    let at: u64 = if x.rest.len() > 0 { 1 } else { 0 }
+    let to = if at == 1 { x.rest[0].clone() } else { x.conf.backup.clone() }
+    if to.len() == 0 { fail engine.Bad { msg: "say where to: bloodkv backup s3://bucket/path [--dir DIR], or a folder" } }
+    if x.list {
+        if x.rest.len() > 1 { fail engine.Bad { msg: "what is ${x.rest[1]} for?" } }
+        return tell_spans(dest_of(to, x.conf.s3.with(s3_env()))?)?
+    }
+    let dir = if x.rest.len() > 1 { x.rest[1].clone() } else { x.conf.dir.clone() }
+    if x.rest.len() > 2 { fail engine.Bad { msg: "what is ${x.rest[2]} for? The folder is $dir already" } }
+    need_dir(dir)?
+    let d = dest_of(to, x.conf.s3.with(s3_env()))?
+    d.apart(dir)?
+    let c = Copier { d: move d, dir, every: x.conf.backup_every, keep: x.conf.backup_keep }
+    if !x.once { say("copying ${c.dir} to $to every ${c.every / 1000} seconds, until you stop me") }
+    let failing = false
+    let waiting = false
+    let pause: i64 = 0
+    loop {
+        let files = c.files
+        let bytes = c.bytes
+        let why = ""
+        try { provide { Halt.Never, Terminal } { c.pass()? } } catch { Woe { msg, .. } => why = msg.clone() }
+        for t in c.notes { complain(t) }
+        c.notes.clear()
+        if c.files > files && why.len() == 0 { say("copied ${files_text(c.files - files)}, ${size_text(c.bytes - bytes)}${if c.whole { ": everything up to ${clock_text(c.upto)} is there" } else { "" }}") }
+        if x.once {
+            let good = why.len() == 0 && c.whole && !c.wants
+            if good && c.files == files { say("everything is there already") }
+            c.d.close()
+            if why.len() > 0 { fail engine.Bad { msg: "cannot copy to $to: $why" } }
+            if !good { fail engine.Bad { msg: "a part of the history is missing in ${c.dir}, and only a new snapshot can bridge that: `bloodkv cli bgrewriteaof` has the server make one" } }
+            return 0
+        }
+        if why.len() > 0 {
+            if !failing { complain("cannot copy to $to at the moment: $why. Trying again until it works") }
+            pause = std.num.clamp(pause * 2, 1000, PAUSE_MAX)
+        } else { if failing { say("copies to $to work again") }; pause = 0 }
+        failing = why.len() > 0
+        if c.wants && !failing && !waiting { complain("a part of the history is missing in ${c.dir}, so this waits for the next snapshot. `bloodkv cli bgrewriteaof` has the server make one now") }
+        waiting = c.wants && !failing
+        std.sys.Clock.sleep(std.time.Duration { ns: (if failing { pause } else { c.every }) * 1_000_000 })
+    }
+}
+
+/// Reads the list of everything that is there.
+fn all_series(mut d: Dest) -> Vec<store.Series> needs { Abroad, Halt } fails { engine.Bad } {
+    let v: Vec<store.Series> = []
+    try { for name in d.series()? { v.push(store.Series { name: name.clone(), pieces: d.pieces(name)? }) } } catch { Woe { msg, .. } => fail engine.Bad { msg: "cannot read ${d.name}: $msg" } }
+    v
+}
+
+/// Says which moments can be brought back.
+fn tell_spans(move d: Dest) -> u8 needs { Abroad, std.sys.Stdio } fails { engine.Bad } {
+    let d = move d
+    let all = provide { Halt.Never } { try all_series(mut d) }
+    d.close()
+    let list: Vec<(store.Span, u64, str)> = []
+    let bytes: u64 = 0
+    let files: u64 = 0
+    for s in all? {
+        for p in s.pieces { bytes += p.len; files += 1 }
+        for x in store.spans(s.pieces) { list.push((x.clone(), 0, s.name.clone())) }
+    }
+    if list.len() == 0 { say("there is nothing in ${d.name} that could be brought back"); return 1 }
+    list.sort_by { a, b => std.Ord.cmp(a.0.from, b.0.from) }
+    say("${d.name} can bring back")
+    for x in list { say(if x.0.from == x.0.to { "  ${exact_text(x.0.from)}, that moment only" } else { "  any moment from ${exact_text(x.0.from)} to ${exact_text(x.0.to)}" }) }
+    say("${files_text(files)}, ${size_text(bytes)}")
+    0
+}
+
+fn files_text(n: u64) -> str { if n == 1 { "1 file" } else { "$n files" } }
+
+/// A time with its fraction, so that it can be given back as it is.
+fn exact_text(us: i64) -> str {
+    let t = clock_text(us)
+    let part = "${1_000_000 + us % 1_000_000}"
+    if us <= 0 || us % 1_000_000 == 0 { t } else { "${t[0..t.len() - 1]}.${part[1..7]}Z" }
+}

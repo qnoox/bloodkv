@@ -1,0 +1,456 @@
+/// Copies the files of a data folder somewhere else, as they come.
+///
+/// What is there already is never looked into, only listed: the names of the pieces say everything (see
+/// store/copy.blood). So one that starts anew, after a day or on another machine, finds out by itself where to
+/// go on, and what was cut off in the middle is just not there.
+namespace server
+
+// ---- where copies go ----
+
+/// A folder, or a place in S3.
+pub struct Dest { name: str, s3: bool, b: Bucket, wire: Vec<Wire3> = [] }
+
+pub fn Dest.new(name: str, c: S3Conf) -> Dest fails { engine.Bad } {
+    let d = Dest { name: name.clone(), s3: name.starts_with("s3://"), b: Bucket { name: "", prefix: "" } }
+    if d.s3 { d.b = read_bucket(name, c)?; return d }
+    if name.contains("://") { fail engine.Bad { msg: "a backup goes to s3://bucket/path or to a folder, not to ${shown(name)}" } }
+    while d.name.len() > 1 && d.name.ends_with("/") { d.name = d.name[0..d.name.len() - 1].clone() }
+    d
+}
+
+/// A copy next to the original is lost together with it.
+pub fn Dest.apart(d: Dest, dir: str) needs { std.sys.Fs } fails { engine.Bad } {
+    if d.s3 { return }
+    let .Some(home) = (try std.sys.Fs.stat("$dir/.")).ok() else { return }
+    let p = "${d.name}/."
+    for _ in 0..64 {
+        let .Some(s) = (try std.sys.Fs.stat(p)).ok() else { return }
+        if s.inode == home.inode && s.dev == home.dev { fail engine.Bad { msg: "${d.name} is in the data folder, $dir, and would be lost together with it. Name a folder on another disk" } }
+        p = "$p/.."
+    }
+}
+
+pub fn Dest.close(mut d: Dest) needs { Abroad } { for w in mut d.wire { w.close() }; d.wire.clear() }
+
+/// Takes over keys that have changed.
+fn Dest.renew(mut d: Dest, c: S3Conf) { d.b.id = c.id.clone(); d.b.secret = c.secret.clone(); d.b.token = c.token.clone() }
+
+fn Dest.dial(mut d: Dest) needs { Abroad } fails { Woe } { if d.wire.len() == 0 { d.wire.push(Wire3.new()?) } }
+
+fn io_woe(what: str, kind: std.sys.IoKind) -> Woe { Woe { msg: "$what: $kind", what: "file" } }
+
+/// The series that are there, oldest first.
+pub fn Dest.series(mut d: Dest) -> Vec<str> needs { Abroad, Halt } fails { Woe } {
+    let v: Vec<str> = []
+    if d.s3 { d.dial()?; for x in d.wire[0].list(mut d.b, "", true)? { if store.is_series(x.0) { v.push(x.0.clone()) } } } else {
+        let all = try { std.sys.Fs.list(d.name)? } catch { std.sys.IoError { kind, .. } => fail d.no_folder(kind) }
+        for e in all { if e.kind == .Dir && store.is_series(e.name) { v.push(e.name.clone()) } }
+    }
+    v.sort()
+    v
+}
+
+/// One that is not there may be a disk that is not mounted: to make it would hide that.
+fn Dest.no_folder(d: Dest, kind: std.sys.IoKind) -> Woe { if kind == .NotFound { Woe { msg: "there is no folder ${d.name} (is its disk mounted?)" } } else { io_woe("cannot use ${d.name}", kind) } }
+
+/// The pieces of a series, sorted by name. Whatever else is there is left alone, and out.
+pub fn Dest.pieces(mut d: Dest, series: str) -> Vec<store.Piece> needs { Abroad, Halt } fails { Woe } {
+    let v: Vec<store.Piece> = []
+    if d.s3 { d.dial()?; for x in d.wire[0].list(mut d.b, "$series/", false)? { if store.read_piece(x.0, x.1) is .Some(p) { v.push(p) } } } else {
+        let dir = "${d.name}/$series"
+        if !((try std.sys.Fs.exists(d.name)).ok() ?? false) { fail d.no_folder(.NotFound) }
+        let all = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, .. } => { if kind == .NotFound { return v }; fail io_woe("cannot read $dir", kind) } }
+        for e in all {
+            if store.read_piece(e.name, 0).is_none() { continue }
+            let len = try { std.sys.Fs.stat("$dir/${e.name}")?.len } catch { std.sys.IoError { kind, .. } => fail io_woe("cannot read $dir/${e.name}", kind) }
+            if store.read_piece(e.name, len) is .Some(p) { v.push(p) }
+        }
+    }
+    v.sort_by { a, b => std.Ord.cmp(a.name(), b.name()) }
+    v
+}
+
+/// Puts a piece there. It has its name only once it is whole and safe.
+fn Dest.put(mut d: Dest, series: str, p: store.Piece, r: store.Run) needs { Abroad, Halt } fails { Woe } {
+    if d.s3 { d.dial()?; d.wire[0].put(mut d.b, "$series/${p.name()}", [r.clone()])?; return }
+    let dir = "${d.name}/$series"
+    let tmp = "$dir/.${p.name()}.tmp"
+    let bad: Option<Woe> = .None
+    try {
+        if !std.sys.Fs.exists(d.name)? { fail d.no_folder(.NotFound) }
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0x1c0)?; std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d.name))? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .Truncate, 0x180)?
+        let done = try pour(fd, r, dir)
+        let safe = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close_quiet(move fd)
+        done?
+        safe?
+        std.sys.Fs.rename(tmp, "$dir/${p.name()}")?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch { std.sys.IoError { kind, .. } => bad = .Some(Woe { msg: "cannot write to $dir: $kind" }), Woe { msg, what, lasting, .. } => bad = .Some(Woe { msg: msg.clone(), what: what.clone(), lasting }) }
+    if bad is .Some(w) { let _ = try std.sys.Fs.remove(tmp); fail w }
+}
+
+fn pour(fd: std.os.Fd, r: store.Run, to: str) needs { std.sys.Fs, Halt } fails { Woe } {
+    let len = r.to - r.from
+    let from: Vec<store.Run> = [r.clone()]
+    let at: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while at < len {
+        if Halt.now() { fail Woe { msg: "stopped", lasting: true } }
+        b.clear()
+        read_runs(from, at, 1_048_576, mut b)?
+        try { std.sys.Fs.write_all(fd, b)? } catch { std.sys.IoError { kind, .. } => fail Woe { msg: "cannot write to $to: $kind" } }
+        at += b.len()
+    }
+}
+
+/// Adds a piece to the end of a file.
+fn Dest.get(mut d: Dest, series: str, p: store.Piece, to: str) needs { Abroad, Halt } fails { Woe } {
+    let key = "$series/${p.name()}"
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .Append, 0x180)? } catch { std.sys.IoError { kind, .. } => fail Woe { msg: "cannot write $to: $kind", what: "file", lasting: true } }
+    let file: Vec<std.os.Fd> = Vec.new_linear()
+    file.push_linear(move fd)
+    let had = (try std.sys.Fs.size(file.view_linear()[0])).ok() ?? 0
+    let bad: Option<Woe> = .None
+    try {
+        if d.s3 { d.dial()?; let _ = d.wire[0].get(mut d.b, key, mut file, had)? } else { pour(file.view_linear()[0], store.Run { path: "${d.name}/$key", from: 0, to: p.len }, to)? }
+    } catch { Woe { msg, code, what, lasting } => bad = .Some(Woe { msg: msg.clone(), code, what: what.clone(), lasting }) }
+    let n = ((try std.sys.Fs.size(file.view_linear()[0])).ok() ?? 0) - had
+    file.drain_with { move x => std.sys.Fs.close_quiet(move x) }
+    if bad is .Some(w) { fail w }
+    if n != p.len { fail Woe { msg: "$key has $n bytes instead of ${p.len}", code: 200, what: "length", lasting: true } }
+}
+
+fn Dest.drop(mut d: Dest, series: str, p: store.Piece) needs { Abroad, Halt } fails { Woe } {
+    if d.s3 { d.dial()?; d.wire[0].remove(mut d.b, "$series/${p.name()}")?; return }
+    try { std.sys.Fs.remove("${d.name}/$series/${p.name()}")? } catch { std.sys.IoError { kind, .. } => if kind != .NotFound { fail Woe { msg: "cannot delete in ${d.name}/$series: $kind" } } }
+}
+
+/// Takes away what a series leaves behind when its pieces are gone, and what was cut off in the middle.
+fn Dest.sweep(mut d: Dest, series: str) needs { std.sys.Fs } {
+    if d.s3 { return }
+    let dir = "${d.name}/$series"
+    let left: u64 = 0
+    let .Some(all) = (try std.sys.Fs.list(dir)).ok() else { return }
+    for e in all {
+        let ours = e.name.starts_with(".") && e.name.ends_with(".tmp") && store.read_piece(e.name[1..e.name.len() - 4].clone(), 0).is_some()
+        if !ours || (try std.sys.Fs.remove("$dir/${e.name}")).is_err() { left += 1 }
+    }
+    if left == 0 { let _ = try std.sys.Fs.remove_tree(dir) }
+}
+
+// ---- what to copy ----
+
+/// Hears of every piece that has been copied.
+pub service Tell default Tell.Nobody { fn step(c: Copier); }
+pub layer Tell.Nobody: Tell { fn step(c: Copier) {} }
+
+/// A piece of the log is replaced by a longer one until it is this large. Otherwise there would be a tiny
+/// one for every minute of the year.
+const SMALL: u64 = 1_048_576
+
+/// History from before the first copy goes along if it is no more than this. Otherwise it would hold up what
+/// matters more: what is there now.
+const ALONG: u64 = 1_073_741_824
+
+/// How often to look what is really there, ms. Somebody may have deleted something, or share the place by accident.
+const STOCK: i64 = 3_600_000
+
+/// After this long another snapshot goes there in any case, µs: from it on everything has to be read back.
+const DAY: i64 = 86_400_000_000
+
+/// Keeps a copy of the folder `dir` up to date.
+pub struct Copier {
+    d: Dest
+    dir: str
+    every: i64 = 60_000              // ms
+    keep: i64 = 0                    // µs; 0 is for ever
+    brief: bool = false              // only what it takes to have everything there
+    series: str = ""                 // ours, if there is one
+    have: Vec<store.Piece> = []      // what is in it
+    tip: store.Mark = store.NOWHERE  // the last frame that is there, or the one before the snapshot that goes there
+    spot: Option<store.Spot> = .None // where that is here
+    head: Option<store.Spot> = .None // and where the last piece begins
+    snap: Vec<store.Piece> = []      // the snapshot on its way, if there is one
+    parts: Vec<u64> = []             // those of its parts that are not there yet
+    bad: u64 = 0                     // the epoch of a snapshot here that is damaged
+    stock: i64 = 0                   // when we have looked what is there
+    swept: i64 = 0                   // and when for what is too old
+    merge: bool = true
+    gap: bool = false                // what comes next is not in the files here
+    whole: bool = false              // all that is there can be brought back
+    wants: bool = false              // it takes a new snapshot to go on
+    read: i64 = 0                    // when the log was last copied to its end, µs
+    upto: i64 = 0                    // everything from before this time is there, µs
+    last: str = ""                   // the last piece copied, and when, µs
+    last_at: i64 = 0
+    files: u64 = 0
+    bytes: u64 = 0
+    left: u64 = 0                    // bytes of the snapshot under way that are still to go
+    notes: Vec<str> = []             // for people to read
+}
+
+fn wall_us() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 }
+
+/// The file in the data folder that says which series there is ours.
+fn Copier.marker(c: Copier) -> str { "${c.dir}/backup-${sha_hex(c.d.name)[0..16]}" }
+
+/// Has everything there that is new, and nothing that is too old. Comes back when that is done.
+pub fn Copier.pass(mut c: Copier) needs { Abroad, Halt, Tell, std.sys.Random } fails { Woe } {
+    try { c.go()? } catch {
+        std.sys.IoError { kind, path } => { c.stock = 0; fail Woe { msg: "cannot read ${if path.len() > 0 { path.clone() } else { c.dir.clone() }}: $kind", what: "file" } }
+        Woe { msg, code, what, lasting } => { c.stock = 0; fail Woe { msg: msg.clone(), code, what: what.clone(), lasting } }
+    }
+}
+
+fn Copier.go(mut c: Copier) needs { Abroad, Halt, Tell, std.sys.Random } fails { Woe, std.sys.IoError } {
+    if c.stock == 0 || mono_ms() - c.stock > STOCK { c.take_stock()? }
+    c.wants = false
+    if !c.go_on()? { c.wants = true; return }
+    let looked: i64 = 0
+    loop {
+        if Halt.now() { fail Woe { msg: "stopped", lasting: true } }
+        // A large snapshot takes its time. The log does not wait for it.
+        if looked == 0 || mono_ms() - looked >= c.every { looked = mono_ms(); c.copy_log()? }
+        if c.brief && c.whole && !c.gap { return }
+        if c.snap.len() == 0 && c.choose()? { looked = 0 }
+        if c.snap.len() == 0 { break }
+        c.copy_part()?
+    }
+    if c.keep > 0 && c.whole && (c.swept == 0 || mono_ms() - c.swept > STOCK) {
+        c.swept = mono_ms()
+        try { c.sweep()? } catch { Woe { msg, .. } => c.notes.push("cannot delete what is too old in ${c.d.name}: $msg") }
+    }
+}
+
+/// Finds out what is there.
+fn Copier.take_stock(mut c: Copier) needs { Abroad, Halt } fails { Woe, std.sys.IoError } {
+    c.series = std.text.from_utf8_lossy((try std.sys.Fs.read(c.marker())).ok() ?? []).trim()
+    if !store.is_series(c.series) { c.series = "" }
+    // Without one, to ask what there is shows whether we may do anything there at all.
+    c.have = if c.series.len() > 0 { c.d.pieces(c.series)? } else { let _ = c.d.series()?; [] }
+    if c.series.len() > 0 { c.d.sweep(c.series) }
+    c.spot = .None
+    c.head = .None
+    c.merge = true
+    while !c.settle()? {}
+    c.stock = mono_ms()
+}
+
+/// Sees from the pieces how far they go, and what is under way. False when some had to be deleted.
+fn Copier.settle(mut c: Copier) -> bool needs { Abroad, Halt } fails { Woe, std.sys.IoError } {
+    c.tip = store.NOWHERE
+    c.snap.clear()
+    c.parts.clear()
+    let s: Vec<store.Piece> = []
+    for p in c.have {
+        if !p.snap { if p.last > c.tip.epoch { c.tip = p.mark() } }
+        else if s.len() == 0 || p.first > s[0].first || (p.first == s[0].first && p.from > s[0].from) { s.clear(); s.push(p.clone()) }
+    }
+    if s.len() == 0 { return true }
+    if s[0].first > c.tip.epoch + 1 { c.tip = store.Mark { epoch: s[0].first - 1, us: 0, sum: s[0].prev } }
+    for n in 1..(s[0].parts + 1) {
+        let there = false
+        for p in c.have { if p.part == n && p.same_snap(s[0]) { there = true } }
+        if !there { c.parts.push(n) }
+    }
+    if c.parts.len() == 0 { return true }
+    if store.snap_here(c.dir, s[0])? is .Some(x) { c.snap.push(x); return true }
+    // Nobody can finish that one any more.
+    let old: Vec<store.Piece> = []
+    for p in c.have { if p.same_snap(s[0]) { old.push(p.clone()) } }
+    for p in old {
+        // Some keep their keys from deleting anything. Then it stays, and does no harm.
+        if (try c.forget(p)).is_err() { let name = p.name(); c.have.retain { x => x.name() != name } }
+    }
+    false
+}
+
+/// Deletes a piece of our own series.
+fn Copier.forget(mut c: Copier, p: store.Piece) needs { Abroad, Halt } fails { Woe } {
+    c.d.drop(c.series, p)?
+    let name = p.name()
+    c.have.retain { x => x.name() != name }
+}
+
+/// Makes sure that the data here goes on from what is there. What does not fit begins a series of its own.
+/// False when there is nothing to begin with.
+fn Copier.go_on(mut c: Copier) -> bool needs { Abroad, Halt, std.sys.Random } fails { Woe, std.sys.IoError } {
+    let s: Vec<store.Piece> = []
+    if store.newest_snap(c.dir)? is .Some(x) { if x.first != c.bad { s.push(x) } }
+    if c.have.len() > 0 {
+        if store.has_frame(c.dir, c.tip, mut c.spot)? { return true }
+        for p in c.have { if p.snap && p.first == c.tip.epoch + 1 { if store.snap_here(c.dir, p)?.is_some() { return true } } }
+        let end = std.i64.MIN
+        for p in c.have { end = std.num.max(end, p.to) }
+        // A snapshot that comes after everything bridges a gap, whatever has happened meanwhile.
+        if s.len() > 0 && s[0].first > c.tip.epoch + 1 && s[0].from >= end { c.begin_with(s[0]); return true }
+        c.notes.push("the data in ${c.dir} does not go on from what is in ${c.d.name}/${c.series}: starting a new series there")
+        c.series = ""
+        c.have.clear()
+        c.snap.clear()
+        c.parts.clear()
+        c.tip = store.NOWHERE
+        c.spot = .None
+        c.head = .None
+    }
+    let start = store.start_here(c.dir, ALONG)?
+    if !start.0 { return false }
+    if c.series.len() == 0 {
+        let dice = (try std.sys.Random.bytes(4)).ok() ?? []
+        let chance: u64 = 0
+        for b in dice { chance = (chance << 8) | b.to_u64() }
+        c.series = store.series_name(wall_us(), chance)
+        // Not before this is written down: otherwise every start would begin one more.
+        try { write_whole(c.marker(), "${c.series}\n")?; std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.dir))? } catch { std.sys.IoError { kind, .. } => { c.series = ""; fail Woe { msg: "cannot write to ${c.dir}: $kind", what: "file" } } }
+    }
+    if start.1 is .Some(x) { c.begin_with(x) }
+    true
+}
+
+/// From here on it goes on with a snapshot and what comes after it.
+fn Copier.begin_with(mut c: Copier, s: store.Piece) {
+    c.take_up(s)
+    c.tip = store.Mark { epoch: s.first - 1, us: 0, sum: s.prev }
+    c.spot = .None
+    c.head = .None
+    c.gap = false
+}
+
+fn Copier.take_up(mut c: Copier, s: store.Piece) {
+    c.snap.clear()
+    c.parts.clear()
+    c.snap.push(s.clone())
+    for n in 1..(s.parts + 1) { c.parts.push(n) }
+    c.left = s.len
+}
+
+/// Copies what is new in the log.
+fn Copier.copy_log(mut c: Copier) needs { Abroad, Halt, Tell } fails { Woe, std.sys.IoError } {
+    let at = wall_us()
+    loop {
+        if Halt.now() { fail Woe { msg: "stopped", lasting: true } }
+        let s = store.slice(c.dir, c.tip, c.spot, store.PIECE)?
+        if s.piece.len == 0 {
+            if s.torn.len() > 0 && !c.gap { c.notes.push("the log in ${c.dir} is damaged: ${s.torn}. Copies go on with the next snapshot") }
+            c.gap = s.gap || s.torn.len() > 0
+            break
+        }
+        // A small one that is there already grows instead of getting a neighbor.
+        let old = c.have.len()
+        if c.merge { for i in 0..c.have.len() { if !c.have[i].snap && c.have[i].last == c.tip.epoch && c.have[i].sum == c.tip.sum && c.have[i].len < SMALL { old = i } } }
+        if old < c.have.len() {
+            let p = c.have[old].clone()
+            let t = store.slice(c.dir, store.Mark { epoch: p.first - 1, us: 0, sum: p.prev }, c.head, store.PIECE)?
+            if t.piece.len > 0 && t.piece.last >= s.piece.last && t.piece.from == p.from { s = move t } else { old = c.have.len() }
+        }
+        c.d.put(c.series, s.piece, s.run)?
+        c.note(s.piece)
+        c.tip = s.piece.mark()
+        c.spot = .Some(s.end)
+        c.head = .Some(s.start)
+        if old < c.have.len() - 1 {
+            let p = c.have[old].clone()
+            if (try c.forget(p)).is_err() { c.merge = false }
+        }
+        if !s.more { c.gap = false; break }
+    }
+    if !c.gap { c.read = at }
+    c.see()
+}
+
+fn Copier.note(mut c: Copier, p: store.Piece) needs { std.sys.Clock, Tell } {
+    c.have.push(p.clone())
+    c.files += 1
+    c.bytes += p.len
+    c.last = "${c.series}/${p.name()}"
+    c.last_at = wall_us()
+    Tell.step(c)
+}
+
+/// Whether what is there can be brought back, up to the last frame.
+fn Copier.see(mut c: Copier) {
+    let end: u64 = 0
+    if store.way(c.have, std.i64.MAX) is .Some(w) {
+        end = w.tip.epoch
+        if w.logs.len() == 0 { if w.snap is .Some(s) { end = s.epoch - 1 } }
+    }
+    c.whole = end == c.tip.epoch
+    if c.whole && !c.gap { c.upto = c.read }
+}
+
+/// Decides whether a snapshot should go there. True when the log goes on from another place then.
+fn Copier.choose(mut c: Copier) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let need = c.gap || (c.have.len() > 0 && !c.whole)
+    let s = store.newest_snap(c.dir)? ?? { c.wants = need; return false }
+    let known = s.first == c.bad
+    let last: Vec<store.Piece> = []
+    for p in c.have {
+        if p.same_snap(s) { known = true }
+        if p.snap && (last.len() == 0 || p.first >= last[0].first) { last.clear(); last.push(p.clone()) }
+    }
+    if known || (c.gap && s.first <= c.tip.epoch + 1) { c.wants = need; return false }
+    if c.gap { c.begin_with(s); return true }
+    if need { c.take_up(s); return false }
+    // Another one is not needed, but saves time when everything has to be read back, and lets old ones go.
+    let from: u64 = if last.len() > 0 { last[0].first } else { 0 }
+    if s.first <= from { return false }
+    let since = std.i64.MAX
+    let grown: u64 = 0
+    for p in c.have {
+        if p.snap && p.first == from { since = p.from }
+        if !p.snap && p.first >= from { grown += p.len; if from == 0 { since = std.num.min(since, p.from) } }
+    }
+    if grown >= s.len || s.from - since >= DAY { c.take_up(s) }
+    false
+}
+
+/// Copies the next part of the snapshot that is under way.
+fn Copier.copy_part(mut c: Copier) needs { Abroad, Halt, Tell } fails { Woe, std.sys.IoError } {
+    let s = c.snap[0].clone()
+    let gone = false
+    if c.parts.len() == s.parts && !sound_snap(c.dir, s.first, mut gone)? {
+        if !gone { c.bad = s.first; c.notes.push("the snapshot in ${c.dir} from ${clock_text(s.from)} is damaged, so it is not copied") }
+        c.snap.clear()
+        c.parts.clear()
+        c.see()
+        if gone { c.take_stock()? }
+        return
+    }
+    let x = store.part_of(c.dir, s, c.parts[0])
+    try { c.d.put(c.series, x.0, x.1)? } catch { Woe { msg, code, what, lasting } => {
+        // A newer one may have taken its place.
+        if what == "file" && store.snap_here(c.dir, s)?.is_none() { c.take_stock()?; return }
+        fail Woe { msg: msg.clone(), code, what: what.clone(), lasting }
+    } }
+    let _ = c.parts.remove(0) ?? 0
+    c.left = c.parts.len() * store.PIECE
+    c.note(x.0)
+    if c.parts.len() == 0 { c.snap.clear(); c.see() }
+}
+
+/// Reads a snapshot to its end. `gone` when it is not there any more.
+fn sound_snap(dir: str, epoch: u64, mut gone: bool) -> bool needs { std.sys.Fs, Halt } fails { Woe } {
+    let r = try { store.Reader.open(dir, store.File { epoch, snap: true, len: 0 })? } catch { std.sys.IoError { .. } => { gone = true; return false } }
+    let x = store.Next.Frame
+    let stop = false
+    while x == .Frame && !stop { x = (try r.next()).ok() ?? .Broken; stop = Halt.now() }
+    r.close()
+    if stop { fail Woe { msg: "stopped", lasting: true } }
+    x == .End
+}
+
+/// Deletes what no moment needs that is to be kept.
+fn Copier.sweep(mut c: Copier) needs { Abroad, Halt } fails { Woe } {
+    let all: Vec<store.Series> = []
+    for name in c.d.series()? { let own = name == c.series; all.push(store.Series { name: name.clone(), pieces: if own { c.have.clone() } else { c.d.pieces(name)? } }) }
+    let n: u64 = 0
+    for x in store.stale(all, wall_us() - c.keep, c.series) {
+        let p = all[x.0].pieces[x.1].clone()
+        if all[x.0].name == c.series { c.forget(p)? } else { c.d.drop(all[x.0].name, p)? }
+        n += 1
+    }
+    for x in all { if x.name != c.series { c.d.sweep(x.name) } }
+    if n > 0 { c.notes.push("deleted ${files_text(n)} in ${c.d.name} that nobody needs any more") }
+}

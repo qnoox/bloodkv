@@ -86,8 +86,8 @@ if command -v ruby > /dev/null; then ruby -c "$t/bloodkv.rb" > "$t/said" 2>&1 ||
 # ---- Debian, Ubuntu, Fedora, RHEL ----
 [ "$(uname)" = Linux ] || exit 0
 # Every setting that the file of the service suggests has to be one.
-sed 's/^# \([a-z-]* [^ ]*\)$/\1/' packages/linux/bloodkv.conf > "$t/all.conf"; mkdir "$t/data"
-[ "$(grep -c '^history\|^requirepass\|^maxmemory' "$t/all.conf")" = 5 ] || bad "bloodkv.conf: not what is expected"
+mkdir "$t/data" "$t/copy"; sed -e 's/^# \([a-z-]* [^ ]*\)$/\1/' -e "s|^backup s3:.*|backup $t/copy|" packages/linux/bloodkv.conf > "$t/all.conf"
+[ "$(grep -c '^history\|^requirepass\|^maxmemory\|^backup' "$t/all.conf")" = 6 ] || bad "bloodkv.conf: not what is expected"
 kill $server; "$bin" "$t/all.conf" --dir "$t/data" --port "$port" > "$t/said" 2>&1 < /dev/null & server=$!
 for _ in $(seq 100); do ! "$bin" cli -p "$port" -a something-long --alive > /dev/null 2>&1 || break; sleep 0.1; done
 [ "$("$bin" cli -p "$port" -a something-long config get history-hours 2> /dev/null | tail -1 | tr -dc 0-9)" = 168 ] || bad "bloodkv.conf"

@@ -17,5 +17,5 @@ Please report holes in private, with **Security → Report a vulnerability** on 
 ## What it does not do
 
 - **No encryption unless you ask for it.** On the plain port, passwords and data cross the network in the clear. Use [`tls-port`](docs/tls.md), a private network, a tunnel, or a unix socket. With TLS on, OpenSSL reads what strangers send before BloodKV does, and that is written in C: keep it up to date.
-- **No encryption on the disk.**
-- **It is young.** So is Blood, whose cryptography has had no outside audit; BloodKV uses its SHA-256, SipHash and random numbers. Do not put BloodKV on the open internet.
+- **No encryption on the disk,** nor of [backups](docs/backup.md) where they lie. On the way to S3 they are encrypted, unless you give an endpoint with `http://`.
+- **It is young.** So is Blood, whose cryptography has had no outside audit; BloodKV uses its SHA-256, HMAC, SipHash and random numbers. Do not put BloodKV on the open internet.

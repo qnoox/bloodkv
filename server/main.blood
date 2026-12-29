@@ -8,7 +8,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if first == "--help" || first == "-h" || first == "help" { say(HELP); return 0 }
     provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Posix, Libssl, Crypt.Real, Relief.None } {
         let rest: Vec<str> = []
-        let tool = match first { "serve" | "cli" | "bench" | "check" | "rewind" | "export" | "sentinel" => first.clone(), _ => "" }
+        let tool = match first { "serve" | "cli" | "bench" | "check" | "rewind" | "export" | "backup" | "restore" | "sentinel" => first.clone(), _ => "" }
         let skip: u64 = if tool.len() > 0 { 1 } else { 0 }
         for i in skip..a.len() { rest.push(a[i].clone()) }
         // Wherever it stands, so that a command line for another server works here. Or as a program `valkey-sentinel`.
@@ -23,6 +23,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                 "check" => run_check(rest)?
                 "rewind" => run_rewind(rest)?
                 "export" => run_export(rest)?
+                "backup" => run_backup(rest)?
+                "restore" => run_restore(rest)?
                 _ => { serve_all(rest, tool == "sentinel")?; 0 }
             }
         } catch {
@@ -41,6 +43,7 @@ usage:
   bloodkv cli [-h HOST] [-p PORT] [command]       talk to one (cli --help)
   bloodkv bench [-p PORT] [-c 50] [-P 1]          measure one (bench --help)
 $TOOL_HELP
+$BACKUP_HELP
 
 settings are those of CONFIG GET *, for example:
   --port 6379  --bind 0.0.0.0  --requirepass secret  --dir ./bloodkv-data
@@ -230,6 +233,9 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
     if conf.sock.len() > 0 { doors.push(Door { spot: Spot { at: conf.sock.clone() }, raw: listen_at(conf.sock, conf.sock_mode)? }) }
     open_doors(conf, mut doors)?
     if doors.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
+    let env = s3_env()
+    let copied = conf.backup.len() > 0 && !sentinel
+    if copied { let d = dest_of(conf.backup, conf.s3.with(env))?; d.apart(conf.dir)? }
 
     let sk = std.crypto.SipKey.random()?
     let seed = sk.hash13(b"seed")
@@ -264,6 +270,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         disk: Disk.new()
         pair: Pair.new()
         sentry: Sentry.new(sentinel, move known)
+        backup: Backup.new(env, if copied { 0 } else { std.u64.MAX })
         vault: std.sync.Mutex.new(Vec.new_linear())
         boxes: Vec.with_capacity(n)
         rosters: Vec.with_capacity(n)
@@ -299,7 +306,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         srv.boxes.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Post { mail: [], asleep: false, bell: Vec.new_linear() })))
         srv.rosters.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new([])))
     }
-    for _ in 0..(n + 6) { // the reactors, the helpers, and one that all may write to
+    for _ in 0..(n + 7) { // the reactors, the helpers, and one that all may write to
         let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_ALL)
         for _ in 0..M_ALL { m.push_linear(std.sync.Atomic.new(0)) }
         srv.meters.push_linear(move m)
@@ -345,6 +352,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         jobs.push_linear(move h)
         let f: std.tasks.Task<(), std.tasks.NoError> = fork { if sentinel { watcher(srv, n + 4) } else { follower(srv, n + 4) } }
         jobs.push_linear(move f)
+        let b: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { courier(srv, n + 5) } }
         let slow: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if sentinel {
             for _ in 0..RUNNERS { let r: std.tasks.Task<(), std.tasks.NoError> = fork { runner(srv, conf.dir) }; slow.push_linear(move r) }
@@ -371,6 +379,18 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         ring(srv)
         l.join_ok()
         w.join_ok()
+        std.sync.Atomic.store(srv.stop, 4, .Release)
+        // A name that is looked up or a dead network disk may hold it for longer than anybody wants to wait.
+        let until = std.sys.Clock.now() + (Cx.new(srv, 0).conf.linger.to_u64() + 5) * 1_000_000_000
+        while std.sync.Atomic.load(srv.backup.done, .Acquire) == 0 {
+            if std.sys.Clock.now() > until {
+                complain("the backup does not come to an end, so this stops without it")
+                if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
+                std.os.exit(if (how & Q_NOSAVE) != 0 || std.sync.Atomic.load(srv.disk.unsaved, .Acquire) == 0 { 0 } else { 1 })
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+        }
+        b.join_ok()
     }
     let left = if (how & Q_NOSAVE) != 0 { 0 } else { std.sync.Atomic.load(srv.disk.unsaved, .Acquire) }
     let why = fault(srv)
@@ -540,7 +560,7 @@ fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 nee
 }
 
 fn Server.close(move srv: Server) needs { std.sys.Fs } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, sentry, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, tls, doors, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, sentry, backup, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, used, peak, paused, pause_all, quit, closing, stop, ops, tls, doors, .. } = move srv
     let _ = std.sync.Mutex.into_inner(move tls)
     let _ = std.sync.Mutex.into_inner(move doors)
     db.close()
@@ -560,6 +580,7 @@ fn Server.close(move srv: Server) needs { std.sys.Fs } {
     disk.close()
     pair.close()
     sentry.close()
+    backup.close()
     { let v = std.sync.Mutex.into_inner(move vault); v.drain_with { move x => x.close() } }
     let _ = std.sync.Mutex.into_inner(move slow)
     let _ = std.sync.Mutex.into_inner(move tally)

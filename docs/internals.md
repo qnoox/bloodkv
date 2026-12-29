@@ -52,6 +52,8 @@ The log holds commands together with the time they ran at. Nothing in the engine
 
 After a crash, an incomplete frame at the end of the log is cut off. Damage anywhere else, which a crash cannot cause but a bad disk can, stops the server from starting: it says which file and where, rather than going on without what follows. `bloodkv check` reads all files and verifies every checksum.
 
+**[Backups](backup.md)** are made of the same files. The log is cut into pieces at frame boundaries, and the name of each piece holds its first and last frame, their times, and two checksums: that of its last frame, and that of the frame before its first. So a list of names is enough to know how far a backup goes, which pieces follow each other, how to get to any moment, and what no moment needs any more; nothing has to be written down in a second place that could contradict it. Data that does not go on from what is there, as after a new start with an empty folder, is noticed the same way and gets a folder of its own. The thread that copies tells the writer up to which frame it has got, and files after that are not cleaned up.
+
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
 
 ## Memory
@@ -71,7 +73,7 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 | Part | |
 |---|---|
 | `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write |
-| `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command |
+| `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
 | `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end |

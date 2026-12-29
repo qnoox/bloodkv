@@ -1,7 +1,7 @@
 # docker build -t bloodkv .                   builds from source
 # docker build --target ready -t bloodkv .    takes build/linux-amd64/bloodkv, or linux-arm64, as it is
 #
-# The image holds the program, the C library, OpenSSL for TLS, and the authorities that sign certificates.
+# The image holds the program, the C library, OpenSSL for TLS and backups to S3, and the authorities that sign certificates.
 # There is no shell in it: `docker exec -it NAME bloodkv cli` gets you in.
 FROM --platform=$BUILDPLATFORM debian:trixie-slim AS files
 ARG TARGETARCH
