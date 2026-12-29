@@ -39,8 +39,16 @@ priv layer After(left: view std.sync.Mutex<i64>): Halt { fn now() -> bool { one_
 
 fn one_less(left: std.sync.Mutex<i64>) -> bool { let out = false; std.sync.Mutex.with(left) { mut n => n -= 1; out = n < 0 }; out }
 
+/// Blood's own cipher, which nobody else has had a look at. For tests it is good enough.
+priv layer Homemade: store.Cipher needs { std.sys.Random } {
+    fn lacks() -> str { "" }
+    fn dice(many: u64) -> Vec<u8> { (try std.sys.Random.bytes(many)).ok() ?? [] }
+    fn seal(key: [u8; 32], nonce: [u8; 12], head: [u8], d: [u8], mut out: std.bytes.Bytes) -> bool { (try { let k = std.crypto.AesGcmKey.new(key)?; k.seal(nonce, head, d, mut out)?; true }).ok() ?? false }
+    fn open(key: [u8; 32], nonce: [u8; 12], head: [u8], d: [u8], mut out: std.bytes.Bytes) -> bool { (try { let k = std.crypto.AesGcmKey.new(key)?; k.open(nonce, head, d, mut out)?; true }).ok() ?? false }
+}
+
 /// Brings the state at `t` back into `db`.
-fn brought(mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt } {
+fn brought(mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt, store.Safe } {
     let _ = try std.sys.Fs.remove_tree("/r")
     try {
         std.sys.Fs.create_dir("/r")?
@@ -52,6 +60,7 @@ fn brought(mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt } {
         let v = all[i].pieces.clone()
         let w = store.way(v, t) ?? return "no way"
         if w.hole || (t > w.to && w.then.is_some()) { return "a hole" }
+        let _ = get_keys(mut d, name, "/r/$FETCHED")?
         let list: Vec<u64> = []
         if w.snap is .Some(s) { for i in s.parts { list.push(i) } }
         for i in w.logs { list.push(i) }
@@ -66,13 +75,23 @@ fn brought(mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt } {
         if f.lost > 0 { return "lost ${f.lost}" }
     } catch {
         Woe { msg, .. } => return "woe: $msg"
+        engine.Bad { msg } => return "bad: $msg"
         store.Damaged { msg } => return "damaged: $msg"
         std.sys.IoError { kind, path } => return "io: $path $kind"
     }
     ""
 }
 
-fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCtrl } {
+/// The same as somebody else, who has the main key and the copies, but none of the files.
+fn brought_by(main: Option<[u8; 32]>, mut d: Dest, t: i64, db: engine.Db) -> str needs { Abroad, Halt, store.Cipher } {
+    let keys = store.Ring.new()
+    let why = provide { store.Safe.Kept(keys) } { if (try store.Safe.hold(main, main.is_some())).is_err() { "no cipher" } else { brought(mut d, t, db) } }
+    keys.close()
+    why
+}
+
+/// `ways` 0: nothing is encrypted. 1: everything. 2: on and off. The main key changes at times.
+fn times(seed: u64, ways: u64) -> str needs { store.Cipher, Abroad, Tell, std.sys.Random, std.sim.ClockCtrl, store.Safe } {
     let r = std.rand.seeded(seed)
     let _ = try std.sys.Fs.create_dir("/b")
     let us: i64 = 1_700_000_000_000_000
@@ -81,10 +100,13 @@ fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCt
     let c = engine.Call.new(us)
     let k = Copier { d: Dest { name: "/b", s3: false, b: Bucket { name: "", prefix: "" } }, dir: "/d", every: 1000 }
     let why = ""
+    let main: Option<[u8; 32]> = if ways > 0 { .Some([1; 32]) } else { .None }
+    let former: Vec<Option<[u8; 32]>> = [main]
     for life in 0..3 {
         if why != "" { break }
         let db = blank_store()
         let st = try {
+            if ways > 0 { store.Safe.hold(main, true)?; store.Safe.ready("/d", true)? }
             let f = if life > 0 { store.recover("/d", db, .None, true)? } else { store.nothing() }
             let l = store.claim("/d")?
             let s = store.Store.new("/d", move l, f)
@@ -113,8 +135,20 @@ fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCt
                 let _ = std.sync.Mutex.into_inner(move looks)
                 if bad != "" && bad != "stopped" && !away { why = "pass: $bad" }
                 if bad == "" && !away && k.wants { why = "wants a snapshot" }
-                for t in k.notes { if why == "" { why = "note: $t" } }
+                for t in k.notes { if why == "" && !(ways == 2 && t.contains("has begun anew")) { why = "note: $t" } }
             }
+            if ways > 0 && r.below(60) == 0 {
+                main = .Some([r.below(250).to_u8(); 32])
+                let done: Option<bool> = try { store.Safe.add(main, store.Safe.on(), us)? && store.Safe.settle()? }
+                if done.is_none() { why = "no other main key" }
+                former.push(main)
+            }
+            if ways == 2 && r.below(50) == 0 {
+                let done: Option<()> = try store.Safe.turn(!store.Safe.on(), us)
+                if done.is_none() { why = "it cannot be switched" }
+                st.turn(db, us, true, true)
+            }
+            if ways > 0 && r.below(10) == 0 && (try store.Safe.look()).is_err() { why = "cannot look" }
             if r.below(25) == 0 { k = Copier { d: Dest { name: "/b", s3: false, b: Bucket { name: "", prefix: "" } }, dir: "/d", every: 1000 } }
             // As the server does it: what is not copied yet stays.
             let floor: u64 = if k.series.len() == 0 { 0 } else { k.tip.epoch + 1 }
@@ -130,7 +164,9 @@ fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCt
         if why != "" { break }
         let i = r.below(states.len())
         let db = blank_store()
-        why = provide { Halt.Never } { brought(mut k.d, states[i].0, db) }
+        why = provide { Halt.Never } { brought_by(main, mut k.d, states[i].0, db) }
+        // What lies there from before it was switched off for a while has the main key of then.
+        if ways == 2 { for m in former { if why.contains("does not open this backup") { why = provide { Halt.Never } { brought_by(m, mut k.d, states[i].0, db) } } } }
         if why == "nothing for it" { why = "" } // which is right before the first change, when there was nothing
         if why == "" && db.digest(states[i].0 / 1000) != states[i].1 { why = "state $i of ${states.len()} differs" }
         db.close()
@@ -139,9 +175,11 @@ fn times(seed: u64) -> str needs { Abroad, Tell, std.sys.Random, std.sim.ClockCt
 }
 
 test "copies are complete whatever happens on the way" (seed: u64) {
-    for i in 0..5 {
+    for i in 0..9 {
         let s = seed * 100 + i
-        let got = provide { std.sim.SimDisk, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, NoCrypt, NoNames } { provide { std.sys.SimFs, std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, Tell.Nobody } { times(s) } }
+        let keys = store.Ring.new()
+        let got = provide { std.sim.SimDisk, std.sim.SimClockStore, std.sim.SimTapeStore, std.sim.SimNetStore, NoCrypt, NoNames } { provide { std.sys.SimFs, std.sim.SimClock, std.sim.SimRandom, std.sim.SimNet, std.sim.SimPoll, Tell.Nobody, Homemade } { provide { store.Safe.Kept(keys) } { times(s, i % 3) } } }
+        keys.close()
         assert "$s: $got" == "$s: "
     }
 }

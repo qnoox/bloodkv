@@ -11,11 +11,12 @@ Please report holes in private, with **Security → Report a vulnerability** on 
 - **Users with rules.** `ACL` limits who may run which commands on which keys and channels. Passwords are kept as SHA-256 hashes, so choose long random ones: `ACL GENPASS` makes them.
 - **Input has limits.** Sizes, counts and nesting are bounded, more tightly before a client has logged in. Hash tables are keyed with a random secret. Every command is tested with random arguments, and the Lua interpreter cannot reach anything but the data.
 - **Encrypted connections**, if you [switch them on](docs/tls.md): TLS 1.2 and 1.3 with the system's OpenSSL, certificates for clients, certificates that are renewed without a restart.
+- **Encrypted files**, if you [give it a key](docs/encryption.md): log, snapshots, history, and so backups, with AES-256-GCM from the system's OpenSSL. Every frame is tied to its place, so whoever has the disk can read nothing and change nothing unnoticed. The key comes from a file, a vault or the environment, and is never written or shown.
 - **Memory-safe.** Everything is written in Blood without `unsafe`, and arithmetic that overflows stops the program instead of corrupting it. The engine is compiled without access to files, network or clock.
 - **Files are private.** They are created for their owner only.
 
 ## What it does not do
 
 - **No encryption unless you ask for it.** On the plain port, passwords and data cross the network in the clear. Use [`tls-port`](docs/tls.md), a private network, a tunnel, or a unix socket. With TLS on, OpenSSL reads what strangers send before BloodKV does, and that is written in C: keep it up to date.
-- **No encryption on the disk,** nor of [backups](docs/backup.md) where they lie. On the way to S3 they are encrypted, unless you give an endpoint with `http://`.
-- **It is young.** So is Blood, whose cryptography has had no outside audit; BloodKV uses its SHA-256, HMAC, SipHash and random numbers. Do not put BloodKV on the open internet.
+- **No encryption on the disk unless you ask for it,** nor of [backups](docs/backup.md) where they lie. On the way to S3 they are encrypted, unless you give an endpoint with `http://`. [Encrypted files](docs/encryption.md#what-it-does-not-protect-from) do not help against somebody who is on the machine while the server runs, sizes and times of the files can be seen, and an older state of the whole folder looks genuine.
+- **It is young.** So is Blood, whose cryptography has had no outside audit; BloodKV uses its SHA-256, HMAC, SipHash and random numbers, but not its ciphers. Do not put BloodKV on the open internet.

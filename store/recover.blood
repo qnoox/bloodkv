@@ -16,6 +16,7 @@ pub struct Found {
     log_bytes: u64  // log since the snapshot
     snap_bytes: u64
     last: Mark = NOWHERE // the newest change that is there, if anything can be told of it
+    tie: Tie = NO_TIE  // and what the next one says about it, see `files.blood`
 }
 
 const K_HEAD: u8 = 0
@@ -23,25 +24,32 @@ const K_KEYS: u8 = 1
 const K_NOTE: u8 = 2
 const K_END: u8 = 9
 
-/// Loads a snapshot. False when it is damaged; then `db` holds rubbish.
-fn load_snap(dir: str, f: File, db: engine.Db, mut c: engine.Call, want: Option<Set<Vec<u8>>>, mut out: Found) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Loads a snapshot. False when it is damaged; then `db` holds rubbish. One that somebody has tampered with is no
+/// reason to be content with an older one.
+fn load_snap(dir: str, f: File, db: engine.Db, mut c: engine.Call, want: Option<Set<Vec<u8>>>, mut out: Found) -> bool needs { Files } fails { std.sys.IoError, Damaged } {
     let r = Reader.open(dir, f)?
     let whole = false
     let n: u64 = 0
     let bad: Option<std.sys.IoError> = .None
+    let why = ""
+    let first = true
     loop {
         let x = try { r.next()? } catch { std.sys.IoError { kind, path } => { bad = .Some(std.sys.IoError { kind, path }); break } }
-        if x != .Frame || r.epoch != f.epoch { break }
+        if x == .Locked { why = "${f.name()} ${r.why}"; break }
+        if x != .Frame { break }
+        if r.epoch != f.epoch || (first && r.sealed() && (r.len == 0 || body_of(r)[0] != K_HEAD)) { if r.sealed() { why = "${f.name()} is not what its name says: somebody has exchanged or cut it" }; break }
+        first = false
         let d = body_of(r)
         if d.len() == 0 { break }
         let kind = d[0]
-        if kind == K_HEAD { out.us = r.us; out.last = head_mark(f.epoch, d) } else if kind == K_KEYS {
+        if kind == K_HEAD { out.us = r.us; out.last = head_mark(f.epoch, d); out.tie = if r.sealed() { if r.link.known() { r.link } else { NO_TIE } } else { head_tie(out.last, d) } } else if kind == K_KEYS {
             let .Some(k) = db.load(mut c, d[1..d.len()], want) else { break }
             n += k
         } else if kind == K_NOTE { out.notes.push(engine.own(d[1..d.len()])) } else if kind == K_END { whole = d.len() == 9 && (want.is_some() || std.bytes.load_u64_le(d, 1) == n); break } else { break }
     }
     r.close()
     if bad is .Some(e) { fail e }
+    if why.len() > 0 { fail Damaged { msg: why } }
     out.keys = n
     out.snap_bytes = f.len
     whole
@@ -53,11 +61,14 @@ fn head_mark(epoch: u64, d: [u8]) -> Mark {
     Mark { epoch: epoch - 1, us: std.bytes.load_u64_le(d, 1).to_i64(), sum: std.bytes.load_u32_le(d, 9) }
 }
 
+/// The tie of that frame, from a snapshot in the clear.
+fn head_tie(m: Mark, d: [u8]) -> Tie { if m == NOWHERE { NO_TIE } else if d.len() >= 29 { tie_from(m.epoch, d[13..29]) } else { clear_tie(m.epoch, m.sum) } }
+
 fn wipe(db: engine.Db, mut c: engine.Call) { for i in 0..db.shards() { db.on(i) { mut s => s.flush(mut c, .None) } } }
 
 /// Brings an empty database to the state the files in `dir` describe. `until` stops at a moment;
 /// `mend` cuts a torn end off.
-pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found needs { std.sys.Fs } fails { std.sys.IoError, Damaged } {
+pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found needs { Files } fails { std.sys.IoError, Damaged } {
     let every = files_in(dir)?
     let all = every.clone()
     let c = engine.Call.new(0)
@@ -88,6 +99,7 @@ pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found
         out.us = 0
         out.snap_bytes = 0
         out.last = NOWHERE
+        out.tie = NO_TIE
     }
     let first = true
     let expect = from
@@ -110,10 +122,13 @@ pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found
         let why: Option<str> = .None
         let cut: Option<u64> = .None
         let io: Option<std.sys.IoError> = .None
+        let begun = false
         try {
             loop {
+                let from = r.at
                 let x = r.next()?
                 if x == .End { break }
+                if x == .Locked { why = .Some("${all[j].name()}, at byte ${r.at}, ${r.why}"); break }
                 if x == .Broken {
                     let at = r.at
                     let seen = out.us
@@ -136,6 +151,8 @@ pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found
                     stop = true
                     break
                 }
+                if !begun && !r.goes_on(out.tie, out.tie == clear_tie(out.last.epoch, out.last.sum)) { why = .Some("${all[j].name()} ${r.why}"); break }
+                begun = true
                 if until is .Some(t) { if r.us > t { stop = true; break } }
                 let d = body_of(r)
                 let recs = engine.records(d) ?? []
@@ -146,9 +163,11 @@ pub fn recover(dir: str, db: engine.Db, until: Option<i64>, mend: bool) -> Found
                 out.frames += 1
                 out.us = r.us
                 out.last = r.mark()
-                out.log_bytes += HEAD + r.len
+                out.log_bytes += r.at - from
+                if r.sealed() { out.tie = r.tie }
             }
         } catch { std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+        if begun && !r.sealed() { out.tie = clear_tie(out.last.epoch, out.last.sum) }
         r.close()
         if io is .Some(e) { fail e }
         if why is .Some(msg) { fail Damaged { msg } }
@@ -188,12 +207,12 @@ fn headless(all: Vec<File>) -> str {
 }
 
 /// The highest epoch any file mentions.
-pub fn highest(dir: str, all: Vec<File>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn highest(dir: str, all: Vec<File>) -> u64 needs { Files } fails { std.sys.IoError } {
     let top: u64 = 0
     for f in all {
         top = std.num.max(top, f.epoch)
         if f.snap { continue }
-        let r = Reader.open(dir, f)?
+        let r = Reader.raw(dir, f)?
         loop { if (try r.next()).ok() is .Some(.Frame) { top = std.num.max(top, r.epoch) } else { break } }
         r.close()
     }
@@ -210,8 +229,8 @@ fn trim(dir: str, f: File, at: Option<u64>) needs { std.sys.Fs } fails { std.sys
 }
 
 /// When a snapshot was made, or the end of time when it cannot be read.
-fn snap_time(dir: str, f: File) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let r = Reader.open(dir, f)?
+fn snap_time(dir: str, f: File) -> i64 needs { Files } fails { std.sys.IoError } {
+    let r = Reader.raw(dir, f)?
     let x = (try r.next()).ok() ?? .Broken
     let us = if x == .Frame { r.us } else { std.i64.MAX }
     r.close()

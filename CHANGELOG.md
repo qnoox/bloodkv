@@ -2,6 +2,13 @@
 
 ## Next
 
+- **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
+- `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
+- A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.
+- `ASOF` with a time between the last change and the moment when the log was turned off, or when the server began to follow a Redis, answered that the log has a gap. Now it knows until when nothing else happened.
+- `bloodkv restore --at` with a time after the end of one server's backup and before the beginning of the next one's says that nobody knows what happened in between. It brought back the end of the first without a word.
+- After `bloodkv rewind`, `bloodkv check` complained about a missing log until the server had been started once.
+- The dashboard shows Bloom filters, sketches and digests also when it is built anew. That part was only in a generated file.
 - **Builds for every Linux.** `make portable` makes one for everything since Ubuntu 18.04, Debian 10 and RHEL 8, and `make static` a single file that needs nothing at all, for Alpine and empty containers. Before, glibc 2.34 was needed. [Which one to take](docs/install.md)
 - **Packages.** Every release comes with a `.deb`, an `.rpm`, a Homebrew formula and [an install script](docs/install.md#without-building), and with packages for Python and JavaScript that have the engine inside.
 - **In the browser, data stays and has a past.** `open({ name: "app" })` keeps everything in IndexedDB, and `HISTORY`, `ASOF` and `REVERT` work there as on the server, also in memory with `history: true`. [How](docs/embedding.md#data-that-survives-a-reload)
@@ -17,7 +24,7 @@
 - What a transaction reads after `CLIENT TRACKING ON` in it, and what `XREAD BLOCK` waited for, is kept track of. Subscriptions change with `HELLO` to the other version of the protocol.
 - `BLMOVE` waits for its source only: a change at the destination no longer ends the wait with an error.
 - **Coroutines in scripts**, and `loadstring` and `load`. `coroutine.create`, `resume`, `yield`, `status`, `wrap` and `running` work as in Redis, error messages included. A script made up from text counts like any other: `SCRIPT KILL`, the memory limit and the ban on globals hold in it, too. Compiled code is refused. [Details](docs/compatibility.md)
-- Errors in scripts say what they say in Redis in more cases: `error` and `assert` put the line in front, a call that goes over several lines counts for its first one, and `syntax error near 'x'` names the place. `pcall` of a function that returns nothing gives `true` and no more; before, there was a `nil` after it.
+- Errors in scripts say what they say in Redis in more cases: `error` and `assert` put the line in front, a call that goes over several lines counts for its first one, and `syntax error near 'x'` names the place. `pcall` of a function that returns nothing gives `true` and no more; before, there was a `nil` after it. They name the variable or field they are about, too: `attempt to index local 'x' (a nil value)`.
 - `pcall` in scripts takes a third less time. Loops over `pairs`, metatables and `table.sort` with a function of your own are quicker, too.
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
 - `master_link_status` could say `up` a moment before the last change from before a break was there: right after `REPLICAOF`, when it still spoke of the old connection, or if the machine was very busy when the server started.

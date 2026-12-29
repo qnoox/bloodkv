@@ -28,7 +28,7 @@ int32_t  bkv_close(uint64_t db);
 - `flags` 1 has every change on the disk before `bkv_run` returns. Otherwise files are synced once a second, and `bkv_sync` does it at once. Either way, a program that crashes loses nothing that `bkv_run` has answered.
 - Any thread may call at any time. Calls to one database take turns.
 
-The folder is the server's. Close it here and start `bloodkv --dir` on it, or the other way round. Only one of them can have it open at a time.
+The folder is the server's. Close it here and start `bloodkv --dir` on it, or the other way round. Only one of them can have it open at a time. The library has no cipher: [encrypted files](encryption.md) it refuses, and leaves them as they are.
 
 [`examples/embed/hello.c`](../examples/embed/hello.c) is a whole program.
 

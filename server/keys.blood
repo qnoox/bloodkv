@@ -1,0 +1,163 @@
+/// The encryption of the files as people deal with it: where the main key comes from, how it is changed, and what
+/// INFO tells. How it is done is in store/safe.blood, and who does the ciphering in cipher.blood.
+namespace server
+
+/// What the settings say about it.
+pub struct KeyConf { want: str = "auto", file: str = "", cmd: str = "" }
+
+const KEY_ENV: str = "BLOODKV_ENCRYPTION_KEY"
+
+pub fn key_env() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(KEY_ENV) ?? "" }
+
+/// How long the command with the key may take.
+const KEY_WAIT: u64 = 30_000_000_000
+
+/// What it takes to get at the main key.
+pub bundle Source = { std.sys.Fs, std.sys.Process }
+
+/// Gets the main key, if there is one; `env` is what the environment has for it. Whatever goes wrong, nothing of it gets
+/// into the message.
+fn KeyConf.fetch(k: KeyConf, env: str) -> Option<[u8; 32]> needs { Source } fails { engine.Bad } {
+    if k.file.len() > 0 && k.cmd.len() > 0 { fail engine.Bad { msg: "the main key comes either from encryption-key-file or from encryption-key-command, not from both" } }
+    let d: Vec<u8> = []
+    let from = ""
+    if k.file.len() > 0 {
+        from = "encryption-key-file"
+        d = read_key_file(k.file)?
+    } else if k.cmd.len() > 0 {
+        from = "encryption-key-command"
+        d = ask_for_key(k.cmd)?
+    } else if env.len() > 0 { from = KEY_ENV; d = engine.own(env) } else { return .None }
+    match store.read_main(d) { .Ok(x) => .Some(x), .Err(why) => fail engine.Bad { msg: "the main key from $from $why. `openssl rand -hex 32` makes one" } }
+}
+
+fn read_key_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { engine.Bad } {
+    let why = ""
+    try {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind == .Dir { fail engine.Bad { msg: "the encryption-key-file $path is a folder" } }
+        // Its group may read it: that is how container systems hand out secrets.
+        if (s.mode & 0o027) != 0 { fail engine.Bad { msg: "others on this machine can get at the encryption-key-file $path: `chmod 600 $path` keeps the others out" } }
+        if s.len > 4096 { fail engine.Bad { msg: "the encryption-key-file $path holds ${size_text(s.len)}, and a key has 32 bytes" } }
+        return std.sys.Fs.read(path)?
+    } catch { engine.Bad { msg } => why = msg.clone(), std.sys.IoError { kind, .. } => why = "cannot read the encryption-key-file $path: $kind" }
+    if store.read_main(path) is .Ok(_) { why = "encryption-key-file wants to know which file the main key is in, not the key itself" }
+    fail engine.Bad { msg: why }
+}
+
+/// Runs the command. What it says besides goes where the server writes to.
+fn ask_for_key(cmd: str) -> Vec<u8> needs { std.sys.Process } fails { engine.Bad } {
+    let bad = ""
+    let out = try { std.sys.Process.run_status(std.sys.Command { program: "/bin/sh", args: ["-c", cmd.clone()], cwd: "", stdout: .Capture, stderr: .Inherit, timeout_ns: KEY_WAIT })? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: if kind == .TimedOut { LATE } else { "the encryption-key-command cannot be run: $kind" } } }
+    if out.timed_out { fail engine.Bad { msg: LATE } }
+    match out.status { .Code { code: x } => if x != 0 { bad = "ended with code $x" }, .Signal { number } => bad = "was stopped by signal $number", .Unknown => bad = "did not work" }
+    if bad.len() > 0 { fail engine.Bad { msg: "the encryption-key-command $bad, so there is no main key. Run it by hand to see why" } }
+    engine.own(out.stdout)
+}
+
+const LATE: str = "the encryption-key-command took more than 30 seconds"
+const KEYLESS: str = "encryption is set to yes, but there is no main key. Say with encryption-key-file or encryption-key-command where it is, or put it into $KEY_ENV"
+
+/// Gets everything ready for files that are encrypted, or are to be.
+pub fn KeyConf.hold(k: KeyConf, env: str) needs { Source, store.Safe } fails { engine.Bad } {
+    let main = k.fetch(env)?
+    if k.want == "yes" && main.is_none() { fail engine.Bad { msg: KEYLESS } }
+    try { store.Safe.hold(main, main.is_some() && k.want != "no")? } catch { store.Damaged { msg } => fail engine.Bad { msg } }
+}
+
+/// The same for the tools, which work on the folder `dir`.
+fn KeyConf.unlock(k: KeyConf, dir: str, write: bool) needs { Source, std.sys.Env, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    k.hold(key_env())?
+    try { store.Safe.ready(dir, write)? } catch { store.Damaged { msg } => fail engine.Bad { msg }, std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+}
+
+// ---- while the server runs ----
+
+/// What the threads tell each other about it.
+pub struct Seal {
+    face: std.sync.Mutex<store.Facts>
+    look: std.sync.Atomic<u64> // something has changed: see what is in the clear
+    env: str                   // what the environment said at the start
+}
+
+pub fn Seal.new(env: str) -> Seal { Seal { face: std.sync.Mutex.new(store.Facts {}), look: std.sync.Atomic.new(0), env: env.clone() } }
+pub fn Seal.close(move s: Seal) { let Seal { face, look, .. } = move s; let _ = std.sync.Mutex.into_inner(move face); let _ = std.sync.Atomic.into_inner(move look) }
+
+fn show_seal(srv: Server) needs { store.Safe } { let f = store.Safe.facts(); std.sync.Mutex.with(srv.seal.face) { mut x => x = f.clone() } }
+
+/// Asks for a snapshot, which has everything anew.
+fn ask_snap(srv: Server) { let _ = std.sync.Atomic.fetch_add(srv.disk.want_snap, 1, .AcqRel); ring(srv) }
+
+/// Has the settings `c` take effect. `other` when they may name another main key. Answers what is wrong with them.
+fn change_keys(srv: Server, c: KeyConf, other: bool) -> str needs { Source, store.Safe, std.sys.Clock } {
+    try {
+        let was = store.Safe.facts()
+        let main: Option<[u8; 32]> = if other { c.fetch(srv.seal.env)? } else { .None }
+        let has = if other { main.is_some() } else { was.main }
+        if c.want == "yes" && !has { fail engine.Bad { msg: KEYLESS } }
+        let on = has && c.want != "no"
+        if other { let _ = store.Safe.add(main, on, srv.clock.us())? } else { store.Safe.turn(on, srv.clock.us())? }
+        show_seal(srv)
+        std.sync.Atomic.store(srv.seal.look, 1, .Release)
+        if on != was.on { ask_snap(srv) }
+        ""
+    } catch {
+        engine.Bad { msg } => msg.clone()
+        store.Damaged { msg } => msg.clone()
+        std.sys.IoError { kind, path } => "cannot write $path: $kind"
+    }
+}
+
+/// `REKEY`: from now on only the main key that the settings name opens the files.
+fn rekey(srv: Server, cx: Cx) needs { Source, store.Safe, std.sys.Clock, std.sys.Stdio } fails { engine.Bad } {
+    let was = store.Safe.facts()
+    if !was.on && was.keys == 0 { fail engine.Bad { msg: "ERR nothing is encrypted here" } }
+    let main = try { cx.conf.keys.fetch(srv.seal.env)? } catch { engine.Bad { msg } => fail engine.Bad { msg: "ERR $msg" } }
+    if main.is_none() { fail engine.Bad { msg: "ERR the settings name no main key any more: set encryption-key-file" } }
+    let two = false
+    try { two = store.Safe.add(main, was.on, srv.clock.us())?; let _ = store.Safe.settle()? } catch {
+        store.Damaged { msg } => fail engine.Bad { msg: "ERR $msg" }
+        std.sys.IoError { kind, path } => fail engine.Bad { msg: "ERR cannot write $path: $kind. Both main keys still work" }
+    }
+    if !two && was.locks > 0 { fail engine.Bad { msg: "ERR this is the main key already, and the only one, since ${clock_text(was.us)}. To change it, name another one first: CONFIG SET encryption-key-file FILE" } }
+    show_seal(srv)
+    say("the main key has changed: the one before it does not open the data in ${cx.conf.dir} any more")
+}
+
+/// Keeps an eye on what is still in the clear and should not be, or still encrypted.
+struct Vigil { at: i64 = 0, left: bool = false, new: bool = false, on: bool = false }
+
+/// Whether it is time to look again for what is left.
+fn Vigil.waits(v: Vigil, cx: Cx) -> bool { v.left && cx.c.us - v.at > 5_000_000 }
+
+/// `now` when files have come and gone.
+fn Vigil.watch(mut v: Vigil, srv: Server, cx: Cx, now: bool) needs { store.Safe, std.sys.Stdio } {
+    let asked = std.sync.Atomic.load(srv.seal.look, .Relaxed) != 0 && std.sync.Atomic.swap(srv.seal.look, 0, .AcqRel) != 0
+    if !now && !asked && !v.waits(cx) && !(v.new && cx.c.us - v.at > 1_000_000) { return }
+    let f = store.Safe.facts()
+    if !f.main { return }
+    let k = (try store.Safe.look()).ok() ?? return
+    v.at = cx.c.us
+    if v.on != f.on { v.on = f.on; v.left = false }
+    let left = if f.on { k.clear } else { k.sealed }
+    let dir = cx.conf.dir.clone()
+    if left > 0 && !v.left { say("${files_text(left)} in $dir ${if left == 1 { "is" } else { "are" }} still ${if f.on { "in the clear" } else { "encrypted" }}. INFO encryption says when there is none any more") }
+    if left == 0 && v.left { say("nothing in $dir is ${if f.on { "in the clear" } else { "encrypted" }} any more") }
+    v.left = left > 0
+    v.new = f.on && (f.locks == 0 || k.sealed == 0)
+    show_seal(srv)
+}
+
+/// Whether there is anything to tell about encryption.
+fn sealed(srv: Server) -> bool { std.sync.Mutex.with(srv.seal.face) { mut x => x.main || x.locks > 0 } }
+
+/// For `INFO`.
+fn show_encryption(srv: Server, mut t: std.bytes.Bytes) {
+    let f = store.Facts {}
+    std.sync.Mutex.with(srv.seal.face) { mut x => f = x.clone() }
+    let k = f.kept
+    let left = if f.on { k.clear } else { k.sealed }
+    t.push_bytes("encryption_enabled:${if f.on { "1" } else { "0" }}\r\nencryption_complete:${if left == 0 { "1" } else { "0" }}\r\n")
+    t.push_bytes("encryption_clear_files:${k.clear}\r\nencryption_clear_bytes:${k.clear_bytes}\r\nencryption_encrypted_files:${k.sealed}\r\nencryption_encrypted_bytes:${k.sealed_bytes}\r\n")
+    t.push_bytes("encryption_main_key_id:${f.id}\r\nencryption_main_key_since:${f.us / 1_000_000}\r\nencryption_main_keys:${f.locks}\r\nencryption_data_keys:${f.keys}\r\n")
+}

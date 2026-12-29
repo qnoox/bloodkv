@@ -132,12 +132,13 @@ pub fn read_note(srv: Server, cx: Cx, note: [u8]) -> bool needs { std.sys.Clock 
 }
 
 /// Opens the store and brings back what it holds. Answers whether a snapshot must come first.
-pub fn open_store(srv: Server, cx: Cx, dir: str, load: bool) -> store.Store needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, store.Damaged } {
+pub fn open_store(srv: Server, cx: Cx, dir: str, load: bool) -> store.Store needs { store.Files, std.sys.Clock } fails { std.sys.IoError, store.Damaged } {
     let lock = store.claim(dir)?
     let bad: Option<store.Damaged> = .None
     let io: Option<std.sys.IoError> = .None
     let f = store.Found { next: 1, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
     try {
+        store.Safe.ready(dir, true)? // now that nobody else changes the keys in there
         if load {
             f = store.recover(dir, srv.db, .None, true)?
             if f.notes.len() > 0 && !read_note(srv, cx, f.notes[f.notes.len() - 1]) { bad = .Some(store.Damaged { msg: "the functions in the log cannot be loaded" }) }
@@ -164,7 +165,7 @@ fn save_due(cx: Cx, changes: u64, since: i64) -> bool {
 }
 
 /// Writes the log and snapshots until the server stops.
-pub fn scribe(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn scribe(srv: Server, id: u64) needs { store.Files, std.sys.Clock, std.sys.Stdio } {
     let cx = Cx.new(srv, id)
     let st: Vec<store.Store> = Vec.new_linear()
     std.sync.Mutex.with(srv.vault) { mut v => std.mem.swap(mut v, mut st) }
@@ -240,7 +241,7 @@ pub fn lend(srv: Server, s: store.Store) {
 }
 
 /// Begins the log: for good, or only for the servers that follow this one.
-pub fn begin_log(srv: Server, cx: Cx, mut s: store.Store) needs { std.sys.Fs } {
+pub fn begin_log(srv: Server, cx: Cx, mut s: store.Store) needs { store.Files } {
     let base = s.base
     s.base = false
     s.start(srv.db, cx.c.us, base, cx.conf.persist)
@@ -250,7 +251,12 @@ pub fn begin_log(srv: Server, cx: Cx, mut s: store.Store) needs { std.sys.Fs } {
 
 fn show_root(srv: Server, s: store.Store) { let root = s.root; std.sync.Mutex.with(srv.disk.root) { mut r => r = root } }
 
-fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+/// Deletes what history and the others no longer need.
+fn clear_away(srv: Server, cx: Cx) needs { store.Files } {
+    let _ = try store.tidy(cx.conf.dir, cx.c.us, cx.conf.retain_ms.saturating_mul(1000), cx.conf.retain_bytes, std.num.min(floor(srv), std.sync.Atomic.load(srv.backup.floor, .Acquire)))
+}
+
+fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, std.sys.Clock, std.sys.Stdio } {
     let seen: u64 = 0
     let taken: u64 = 0
     let synced_at = cx.clock.us()
@@ -268,6 +274,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
     let alone: i64 = 0        // since when there have been none, µs
     let busy = false          // more has come from the other server
     let root = s.root
+    let vigil = Vigil {}
+    cx.tick()
+    vigil.watch(srv, cx, true) // before the first snapshot, so that it can say what that is for
     loop {
         let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
         if !last && !busy && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
@@ -338,10 +347,14 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { std.sys.Fs, st
                 show_health(srv, s)
                 std.sync.Atomic.store(srv.disk.covered, taken, .Release)
                 let _ = std.sync.Atomic.fetch_add(srv.disk.snaps, 1, .AcqRel)
-                let _ = try store.tidy(cx.conf.dir, us, cx.conf.retain_ms.saturating_mul(1000), cx.conf.retain_bytes, std.num.min(floor(srv), std.sync.Atomic.load(srv.backup.floor, .Acquire)))
+                clear_away(srv, cx)
+                vigil.watch(srv, cx, true)
             }
         }
         show_busy(srv, s, taken)
+        // Without changes there are no snapshots, but history gets old all the same.
+        if vigil.waits(cx) && !s.snapping() { clear_away(srv, cx) }
+        vigil.watch(srv, cx, false)
         if s.misses != misses {
             show_health(srv, s)
             misses = s.misses
@@ -514,7 +527,7 @@ fn settle(srv: Server) needs { std.sys.Clock } {
 
 /// `DEBUG RELOAD` and `DEBUG LOADAOF`: throws the data away and brings it back, from a snapshot in
 /// memory or from the files.
-pub fn reload(srv: Server, cx: Cx, files: bool) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad } {
+pub fn reload(srv: Server, cx: Cx, files: bool) needs { store.Files, std.sys.Clock } fails { engine.Bad } {
     let twin = srv.db.twin(cx.conf.databases)
     let why = ""
     // What comes in from another server meanwhile must not get lost: nobody sends it twice.
@@ -555,7 +568,7 @@ pub fn send_errand(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: en
 }
 
 /// Answers questions about the past until the server stops.
-pub fn librarian(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
+pub fn librarian(srv: Server, id: u64) needs { Source, store.Safe, std.sys.Clock, std.sys.Stdio } {
     let cx = Cx.new(srv, id)
     loop {
         let .Ok(e) = (try std.sync.Channel.recv(srv.disk.errands)) else { break }
@@ -572,12 +585,13 @@ pub fn librarian(srv: Server, id: u64) needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
-fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock } fails { engine.Bad, std.sys.IoError } {
+fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { Source, store.Safe, std.sys.Clock, std.sys.Stdio } fails { engine.Bad, std.sys.IoError } {
     let dir = cx.conf.dir.clone()
     let d: [Vec<u8>] = e.args
     let word = engine.lower(d[0])
     if word == "acl" { if engine.ieq(d[1], b"load") { acl_load(srv, mut cx)? } else { acl_save(srv, cx)? }; o.ok(); return }
     if word == "config" || (word == "debug" && engine.ieq(d[1], b"config-rewrite-force-all")) { rewrite(srv, cx, word == "debug")?; o.ok(); return }
+    if word == "rekey" { rekey(srv, cx)?; o.ok(); return }
     if word == "debug" { reload(srv, cx, engine.ieq(d[1], b"loadaof"))?; o.ok(); return }
     let then = store.look_back(dir, srv.db, e.db, cx.c.us, d, mut o)
     if then.len() == 0 { return }

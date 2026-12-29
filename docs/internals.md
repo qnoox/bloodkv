@@ -54,6 +54,8 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 
 **[Backups](backup.md)** are made of the same files. The log is cut into pieces at frame boundaries, and the name of each piece holds its first and last frame, their times, and two checksums: that of its last frame, and that of the frame before its first. So a list of names is enough to know how far a backup goes, which pieces follow each other, how to get to any moment, and what no moment needs any more; nothing has to be written down in a second place that could contradict it. Data that does not go on from what is there, as after a new start with an empty folder, is noticed the same way and gets a folder of its own. The thread that copies tells the writer up to which frame it has got, and files after that are not cleaned up.
 
+**[Encryption](encryption.md)** sits where a frame goes to the disk and where it comes back (`store/files.blood`), not in a layer around the file system, though Blood would let us wrap `std.sys.Fs` in one. The frame is the unit that everything here relies on: it is there or it is not, it has a number, it is found again from the middle of a file, it is what a backup is cut at and what a torn end is measured in. A layer that knows only bytes and offsets would need blocks of its own, with a tag for each. A power cut in the middle of a write to such a block would look like tampering, appending would mean writing the last one again, with a new nonce to be kept somewhere, and it could not say which frame belongs behind which, which is just what makes a missing one noticeable. So an encrypted file has frames as well, a little longer, with the sum over what is on the disk: `check`, backups and the search behind a damaged spot work on them without any key. All that is above, replay, `ASOF`, feeding replicas, gets the frame in the clear and does not know the difference. The keys are with the service `Safe` (`store/safe.blood`). It does not know where the main key is from (`server/keys.blood`), nor whose cipher it is: the service `Cipher` is OpenSSL in the server (`server/cipher.blood`), Blood's own in the tests, which has not been audited, and none in the libraries. Files in the clear are written and read by the same code as before.
+
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
 
 ## Memory
@@ -84,10 +86,10 @@ Both ends of a rule know each other by name. `RENAME` tells the other side; when
 
 | Part | |
 |---|---|
-| `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write |
+| `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write, in the clear and encrypted |
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
-| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
+| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed. Then both once more with encrypted files |
 | `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |

@@ -4,7 +4,7 @@ namespace server
 /// A folder in the new one for what is not known to be good yet.
 const FETCHED: str = "restoring"
 
-pub fn run_restore(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engine.Bad, std.sys.IoError } {
+pub fn run_restore(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt, store.Safe } fails { engine.Bad, std.sys.IoError } {
     let x = order(a)?
     if x.once || x.list { fail engine.Bad { msg: "there is no option ${if x.once { "--once" } else { "--list" }} here: `bloodkv backup` has it" } }
     if x.rest.len() < 2 { fail engine.Bad { msg: "say from where and into which new folder: bloodkv restore s3://bucket/path DIR [--at TIME]" } }
@@ -12,6 +12,7 @@ pub fn run_restore(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engi
     let dir = x.rest[1].clone()
     let at: Option<i64> = if x.at.len() > 0 { .Some(moment_of(x.at)?) } else { .None }
     if at is .Some(t) { if t > wall_us() { fail engine.Bad { msg: "${clock_text(t)} is yet to come" } } }
+    x.conf.keys.hold(key_env())?
     make_room_in(dir)?
     let d = dest_of(x.rest[0], x.conf.s3.with(s3_env()))?
     let why = ""
@@ -35,13 +36,14 @@ fn make_room_in(dir: str) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoErr
     std.sys.Fs.make_dir_all("$dir/$FETCHED")?
 }
 
-fn bring(mut d: Dest, dir: str, at: Option<i64>) needs { std.sys.Host, Crypt } fails { engine.Bad, std.sys.IoError } {
+fn bring(mut d: Dest, dir: str, at: Option<i64>) needs { std.sys.Host, Crypt, store.Safe } fails { engine.Bad, std.sys.IoError } {
     let into = "$dir/$FETCHED"
     let all = provide { Halt.Never } { all_series(mut d)? }
     let t = at ?? std.i64.MAX
     let good: Vec<str> = []  // what is here already, and as it should be
     let best: Option<i64> = .None // how far it would go if everything was as it should be
     let hurt: Vec<str> = []
+    let open: Option<str> = .None // the series whose keys are here
     loop {
         let i = store.pick_series(all, t) ?? fail engine.Bad { msg: nothing_for(d.name, all, t, hurt) }
         let v = all[i].pieces.clone()
@@ -53,8 +55,15 @@ fn bring(mut d: Dest, dir: str, at: Option<i64>) needs { std.sys.Host, Crypt } f
             if w.then is .Some(next) {
                 if at is .Some(t) { if t > w.to { fail engine.Bad { msg: "the backup does not know what happened between ${exact_text(w.to)} and ${exact_text(next)}. `--at` with either of them brings back what was there then" } } }
                 else { complain("the backup is not complete: it has something from ${exact_text(next)} on, but what came just before that is missing. This is how it was at ${exact_text(w.to)}") }
+            } else if t > w.to {
+                // After the end of one series, and before another begins.
+                let next = std.i64.MAX
+                for j in 0..all.len() { if j != i { for x in store.spans(all[j].pieces) { if x.from > w.to { next = std.num.min(next, x.from) } } } }
+                if at.is_some() && next < std.i64.MAX { complain("the backup does not know what happened between ${exact_text(w.to)} and ${exact_text(next)}, when no server added to it. This is how it was at ${exact_text(w.to)}") }
             }
         }
+        // Whether the main key fits should not come out after hours.
+        if open != .Some(all[i].name.clone()) { let note = get_keys(mut d, all[i].name, into)?; if note != "" { complain(note) }; open = .Some(all[i].name.clone()) }
         if get_all(mut d, all[i].name, v, w, into, mut good, mut hurt)? is .Some(bad) {
             // Perhaps there is a way without it.
             complain("${hurt[hurt.len() - 1]}")
@@ -77,9 +86,40 @@ fn bring(mut d: Dest, dir: str, at: Option<i64>) needs { std.sys.Host, Crypt } f
     }
     db.close()
     if why.len() > 0 { fail engine.Bad { msg: "what came from the backup cannot be read: $why" } }
+    let clear = if store.Safe.facts().locks > 0 { store.Safe.look()?.clear } else { 0 }
+    if clear > 0 { complain("${if clear == 1 { "one of the files is" } else { "$clear of the files are" }} from before the encryption began. Somebody with access to the backup could have changed ${if clear == 1 { "it" } else { "them" }} unnoticed") }
     store.move_in(into, dir)?
     say("brought back $n keys to $dir, ${if at is .Some(t) { "as of ${clock_text(t)}; the last change was" } else { "the last change was" }} ${clock_text(last)}")
     say("start the server with --dir $dir")
+}
+
+/// Fetches the keys of a series, if it has some, and sees whether the main key fits them. Answers what people should
+/// know about them.
+fn get_keys(mut d: Dest, series: str, into: str) -> str needs { Abroad, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    for name in [store.KEYS, store.KEYS_COPY] { if std.sys.Fs.exists("$into/$name")? { std.sys.Fs.remove("$into/$name")? } }
+    let why = ""
+    let bad: Vec<str> = []
+    for x in d.keys.clone() {
+        // The second one is for when something has happened to the first.
+        if x.0 != series || why.len() > 0 { continue }
+        let to = "$into/keys.new"
+        if std.sys.Fs.exists(to)? { std.sys.Fs.remove(to)? }
+        try { provide { Halt.Never } { d.fetch(series, x.1, x.2, to)? } } catch { Woe { msg, .. } => { bad.push("cannot get the keys $series/${x.1}: $msg"); continue } }
+        let k = std.sys.Fs.read(to)?
+        if !store.good_keys(k) { bad.push("the keys $series/${x.1} are damaged in the backup"); continue }
+        store.put_keys(into, k)?
+        let since: Vec<str> = []
+        for l in store.main_keys(k) { since.push(clock_text(l.1)) }
+        why = "that was in use since ${std.text.join(since, " or ")}"
+    }
+    if bad.len() > 0 && why.len() == 0 { fail engine.Bad { msg: "${bad[0]}. Without them nothing there can be read" } }
+    if why.len() > 0 && !store.Safe.facts().main { fail engine.Bad { msg: "the backup is encrypted. It takes the main key $why: say with --encryption-key-file or --encryption-key-command where that is" } }
+    try { store.Safe.ready(into, true)? } catch {
+        store.Damaged { msg } => fail engine.Bad { msg: if why.len() > 0 { "the main key does not open this backup: it takes the one $why" } else { msg.clone() } }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    store.Safe.brought()?
+    if bad.len() > 0 { "${bad[0]}. There is a second file with the same" } else { "" }
 }
 
 fn damage(v: Vec<str>) -> str { if v.len() == 1 { v[0].clone() } else { "${v.len()} files in the backup are missing or damaged" } }
@@ -93,7 +133,7 @@ fn nothing_for(name: str, all: Vec<store.Series>, t: i64, hurt: Vec<str>) -> str
 }
 
 /// Fetches all that is needed and not here yet. Answers the piece that is of no use, if there is one.
-fn get_all(mut d: Dest, series: str, v: Vec<store.Piece>, w: store.Way, into: str, mut good: Vec<str>, mut hurt: Vec<str>) -> Option<store.Piece> needs { Abroad, std.sys.Stdio } fails { engine.Bad, std.sys.IoError } {
+fn get_all(mut d: Dest, series: str, v: Vec<store.Piece>, w: store.Way, into: str, mut good: Vec<str>, mut hurt: Vec<str>) -> Option<store.Piece> needs { Abroad, std.sys.Stdio, store.Safe } fails { engine.Bad, std.sys.IoError } {
     let list: Vec<u64> = []
     if w.snap is .Some(s) { for i in s.parts { list.push(i) } }
     for i in w.logs { list.push(i) }

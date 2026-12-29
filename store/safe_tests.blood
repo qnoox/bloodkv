@@ -1,0 +1,461 @@
+/// Encrypted files on a simulated disk: every promise of the other tests once more, and what only holds for them.
+namespace store
+
+/// Numbers that are never the same.
+linear struct Luck { n: std.sync.Mutex<u64> }
+fn Luck.new(seed: u64) -> Luck { Luck { n: std.sync.Mutex.new(seed.wrapping_mul(1_000_003)) } }
+fn Luck.close(move l: Luck) { let Luck { n } = move l; let _ = std.sync.Mutex.into_inner(move n) }
+fn Luck.next(l: Luck) -> u64 { std.sync.Mutex.with(l.n) { mut x => x = x.wrapping_add(1); x } }
+
+/// Blood's own cipher, which is only good enough for tests: nobody else has had a look at it.
+layer Cipher.Own(t: view Luck): Cipher {
+    fn lacks() -> str { "" }
+    fn dice(many: u64) -> Vec<u8> {
+        let r = std.rand.seeded(t.next().wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        let v: Vec<u8> = []
+        for _ in 0..many { v.push(r.below(256).to_u8()) }
+        v
+    }
+    fn seal(key: [u8; 32], nonce: [u8; 12], head: [u8], d: [u8], mut out: std.bytes.Bytes) -> bool { (try { let k = std.crypto.AesGcmKey.new(key)?; k.seal(nonce, head, d, mut out)?; true }).ok() ?? false }
+    fn open(key: [u8; 32], nonce: [u8; 12], head: [u8], d: [u8], mut out: std.bytes.Bytes) -> bool { (try { let k = std.crypto.AesGcmKey.new(key)?; k.open(nonce, head, d, mut out)?; true }).ok() ?? false }
+}
+
+const MAIN: [u8; 32] = [7; 32]
+
+/// What a server does about its keys: when it starts, and when somebody changes the setting.
+service Start default Start.None { fn keys(dir: str) -> str; fn flip(yes: bool); }
+layer Start.None: Start { fn keys(dir: str) -> str { "" } fn flip(yes: bool) {} }
+
+/// `way` 1: encrypted all the time. 2: on or off, as it comes.
+layer Start.Kept(r: view Ring, way: u64, t: view Luck): Start needs { Cipher, std.sys.Fs } {
+    fn keys(dir: str) -> str {
+        let on = way == 1 || t.next() % 3 > 0
+        try { r.hold(.Some(MAIN), on)?; r.ready(dir, true)?; "" } catch { Damaged { msg } => "keys: $msg", std.sys.IoError { path, kind } => "keys: io $path $kind" }
+    }
+    fn flip(yes: bool) { if way == 2 && yes { let f = r.facts(); let _: Option<bool> = try r.add(.Some(MAIN), !f.on, 5) } }
+}
+
+bundle Trial = { Files, Start }
+
+/// For those who bring their own keys along.
+bundle Held = { std.sys.Fs, Safe, Cipher, Start }
+bundle Bare = { std.sys.MemFs, Safe.None, Cipher.None, Start.None }
+
+/// Every file as it comes, whatever the others are.
+layer Safe.Any(r: view Ring, t: view Luck): Safe needs { Cipher, std.sys.Fs, Safe } {
+    fn on() -> bool { t.next() % 5 < 3 }
+    fn begins(next: u64) -> bool { t.next() % 5 < 3 }
+    fn clear_to() -> u64 { std.u64.MAX }
+    fn seal(mut h: std.bytes.Bytes, d: [u8], mut out: std.bytes.Bytes) fails { std.sys.IoError } { r.seal(mut h, d, mut out)? }
+    fn unseal(h: [u8], d: [u8], mut out: std.bytes.Bytes) -> str { r.unseal(h, d, mut out) }
+    ..
+}
+
+/// Which test, and in which way: 1 encrypted, 2 switched on and off, 3 every file as it comes.
+fn once(what: u64, seed: u64, way: u64) -> str needs { Held } {
+    let t = Luck.new(seed)
+    let r = Ring.new()
+    let why = provide { std.sim.SimDisk } { if way == 3 { provide { std.sys.SimFs, Cipher.Own(t), Safe.Any(r, t), Start.Kept(r, 1, t) } { pick(what, seed) } } else { provide { std.sys.SimFs, Cipher.Own(t), Safe.Kept(r), Start.Kept(r, way, t) } { pick(what, seed) } } }
+    r.close()
+    t.close()
+    if why == "" { "" } else { "seed $seed, way $way: $why" }
+}
+
+fn pick(what: u64, seed: u64) -> str needs { Trial, std.sim.Disk } {
+    match what { 0 => round(seed), 1 => squeezed(seed), 2 => too_big(seed), 3 => look_over(seed), 4 => back_and_forth(seed), _ => { let why = swapped(seed); if why == "the last frame is gone" { "" } else { why } } }
+}
+
+test "encrypted: what was logged comes back the same" (seed: u64) { provide { Bare } { for i in 0..9 { assert once(0, seed * 100 + i, 1 + i % 3) == "" } } }
+test "encrypted: a full disk" (seed: u64) { provide { Bare } { for i in 0..30 { assert once(1, seed * 100 + i, 1 + i % 3) == ""; assert once(2, seed * 100 + i, 1 + i % 3) == "" } } }
+test "encrypted: the past can be had back" (seed: u64) { provide { Bare } { for i in 0..9 { assert once(3, seed * 100 + i, 1 + i % 3) == "" } } }
+test "encrypted: copies bring back any moment" (seed: u64) { provide { Bare } { for i in 0..9 { assert once(4, seed * 100 + i, 1 + i % 3) == ""; assert once(5, seed * 100 + i, 1) == "" } } }
+
+test "encrypted: a power cut loses nothing that was synced" (seed: u64) { provide { Bare } {
+    for i in 0..60 { let s = seed * 1000 + i; assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, 0, 0, 1 + i % 2)}" } }
+    for i in 0..30 { let s = seed * 1000 + i; assert "$s: " == provide { std.sim.SimDisk } { "$s: ${killed_twice(s, 1 + i % 2)}" } }
+} }
+
+test "encrypted: a power cut after a failed write" (seed: u64) { provide { Bare } {
+    for i in 1..80 { let s = seed * 1000 + i; assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, i, 0, 0, 1 + i % 2)}" } }
+    for i in 1..80 { let s = seed * 1000 + i; assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, i + 1, 0, 1 + s % i, 1 + i % 2)}" } }
+    for i in 1..40 { let s = seed * 1000 + i; assert "$s: " == provide { std.sim.SimDisk } { "$s: ${crash_once(s, 0, i * 300, i, 1 + i % 2)}" } }
+} }
+
+/// Two servers with one set of keys, which are not on the disk that fails: for them that is another matter.
+fn pair(what: u64, seed: u64, any: bool, mut tally: [u64]) -> str needs { Held } {
+    let t = Luck.new(seed)
+    let r = Ring.new()
+    let why = provide { Cipher.Own(t), std.sys.MemFs } { try { std.sys.Fs.make_dir_all("/k")?; r.hold(.Some(MAIN), true)?; r.ready("/k", true)?; provide { Safe.Kept(r) } { let _ = Safe.begins(1) }; let h = std.bytes.Bytes.zeroed(64); let out = std.bytes.Bytes.new(); r.seal(mut h, b"x", mut out)?; "" } catch { _ => "no keys" } }
+    if why == "" { why = provide { std.sim.SimDisk } { if any { provide { std.sys.SimFs, Cipher.Own(t), Safe.Any(r, t) } { pick_pair(what, seed, mut tally) } } else { provide { std.sys.SimFs, Cipher.Own(t), Safe.Kept(r) } { pick_pair(what, seed, mut tally) } } } }
+    r.close()
+    t.close()
+    if why == "" { "" } else { "seed $seed: $why" }
+}
+
+fn pick_pair(what: u64, seed: u64, mut tally: [u64]) -> str needs { Files, std.sim.Disk } {
+    let i = seed % 100
+    match what {
+        0 => chase(seed, Bad { eio: 0, space: 0, short: 0 }, mut tally)
+        1 => chase(seed, Bad { eio: 20 + i * 9, space: 0, short: if i % 3 == 0 { 1 + i } else { 0 } }, mut tally)
+        2 => chase(seed, Bad { eio: 0, space: 3000 + i * 700, short: 0 }, mut tally)
+        3 => hand_down(seed)
+        _ => { let past = false; let why = cut_short(what - 3, seed, seed % 2 == 0, mut past); if past { tally[0] = 1 }; why }
+    }
+}
+
+test "encrypted: a follower keeps up with the other server, whatever happens to either" (seed: u64) { provide { Bare } {
+    let tally: [u64; 6] = [0; 6]
+    for i in 0..30 { for what in 0..4 { assert pair(what, seed * 100 + i, i % 2 == 0, mut tally) == "" } }
+    for i in 0..5 { assert tally[i] > 0 }
+} }
+
+test "encrypted: a copy takes the place of all data at once, whenever the power goes" (seed: u64) { provide { Bare } {
+    for k in 0..4 {
+        let tally: [u64; 6] = [0; 6]
+        let at: u64 = 1
+        while tally[0] == 0 { assert "$k $at ${pair(3 + at, seed * 100 + k, k < 2, mut tally)}" == "$k $at "; at += 1 }
+        assert at > 8
+    }
+} }
+
+// ---- what somebody with the disk can do ----
+
+const NOW: i64 = 1_700_000_000_000_000
+
+/// Starts, runs a few commands, and ends: in one or two log files, with a snapshot between them.
+fn some_life(n: u64, snap: bool) -> str needs { Trial } {
+    let _ = vacant("/d")
+    let db = blank()
+    let f = nothing()
+    let why = back(db, mut f)
+    if why != "" { db.close(); return why }
+    let st = try { let l = claim("/d")?; Store.new("/d", move l, f) } catch { Damaged { msg } => { db.close(); return msg.clone() }, std.sys.IoError { .. } => { db.close(); return "io" } }
+    let us = NOW + n.to_i64() * 1000
+    st.start(db, us, f.base, true)
+    let c = engine.Call.new(us)
+    for i in 0..4 {
+        c.us = us + i.to_i64()
+        let _ = say(db, mut c, "SET s$i secret$n")
+        let _ = say(db, mut c, "RPUSH l0 secret$n.$i")
+        st.turn(db, c.us, true, snap && i == 1)
+        while st.snapping() { let _ = st.snap_step(db, c.us, b"secret note") }
+    }
+    let why = st.broken.clone()
+    st.close()
+    db.close()
+    why
+}
+
+/// What the files give: what is wrong, or a digest and what was lost.
+fn outcome() -> (str, str, u64) needs { Trial } {
+    let db = blank_of(31)
+    let f = nothing()
+    let why = back(db, mut f)
+    let d = db.digest(NOW / 1000)
+    db.close()
+    (why, "${d.0} ${d.1}", f.lost + if f.base { 1 } else { 0 })
+}
+
+/// Copies all files of /d, or puts them back.
+fn picture_of(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } { let v: Vec<(str, Vec<u8>)> = []; for e in (try std.sys.Fs.list(dir)).ok() ?? [] { v.push((e.name.clone(), (try std.sys.Fs.read("$dir/${e.name}")).ok() ?? [])) }; v }
+fn put_back(dir: str, v: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(dir); let _ = try std.sys.Fs.make_dir_all(dir); for x in v { let _ = try std.sys.Fs.write("$dir/${x.0}", x.1.clone()) } }
+
+fn mend_sum(mut d: Vec<u8>, at: u64, to: u64) { let x = std.hash.crc32c(d.view_of()[at + 8..to]); for i in 0..4 { d[at + 4 + i] = ((x >> (i * 8).to_u32()) & 255).to_u8() } }
+
+/// With one bit of one file changed. `clever` makes the checksum right again, as an attacker would.
+fn flipped(clever: bool, mut noticed: u64) -> str needs { Trial } {
+    for n in 0..2 { let why = some_life(n, n == 1); if why != "" { return why } }
+    let was = picture_of("/d")
+    let good = outcome()
+    if good.0 != "" || good.2 > 0 { return "not good to begin with: ${good.0}" }
+    let last = ""
+    for x in was { if x.0.starts_with("log-") { last = x.0.clone() } }
+    for x in was {
+        if x.0 == "lock" || x.0 == KEYS_COPY { continue }
+        for i in 0..x.1.len() {
+            let d = x.1.clone()
+            d[i] = d[i] ^ (1u8 << (i % 8).to_u8())
+            if clever {
+                // The frame it is in, or the whole file of keys.
+                let at: u64 = 0
+                if x.0 == KEYS { mend_sum(mut d, 0, d.len()) } else { while span_at(x.1, at) is .Some(to) { if i < to { mend_sum(mut d, at, to); break }; at = to } }
+            }
+            if d.view_of().eq(x.1) { continue } // it was the checksum
+            put_back("/d", was)
+            let _ = try std.sys.Fs.write("/d/${x.0}", d)
+            if x.0 == KEYS && clever { let _ = try std.sys.Fs.write("/d/$KEYS_COPY", d) }
+            let got = outcome()
+            if got.0 != "" || got.2 > 0 { noticed += 1; continue }
+            // Then it must be something that does not matter: an old file, or the other file of keys has it.
+            if got.1 != good.1 { return "${x.0}, byte $i: other data, and nobody noticed" }
+            if clever && x.0 == last { return "${x.0}, byte $i: nobody noticed" }
+        }
+    }
+    ""
+}
+
+/// Runs something with keys that are kept for as long as it takes.
+fn alone(what: u64, mut n: u64) -> str needs { Held } {
+    let t = Luck.new(what)
+    let r = Ring.new()
+    let why = provide { std.sys.MemFs, Cipher.Own(t), Safe.Kept(r), Start.Kept(r, 1, t) } { match what {
+        0 => flipped(false, mut n)
+        1 => flipped(true, mut n)
+        2 => shuffled(mut n)
+        3 => strangers(r)
+        4 => wrong_keys(r)
+        5 => there_and_back(r)
+        _ => in_passing(r)
+    } }
+    r.close()
+    t.close()
+    why
+}
+
+test "every flipped bit is noticed" { provide { Bare } {
+    let n: u64 = 0
+    assert alone(0, mut n) == ""
+    assert n > 250
+    n = 0
+    assert alone(1, mut n) == ""
+    assert n > 250
+} }
+
+/// Frames left out, repeated, exchanged, or taken from another file.
+fn shuffled(mut n: u64) -> str needs { Trial } {
+    for i in 0..3 { let why = some_life(i, i == 1); if why != "" { return why } }
+    let was = picture_of("/d")
+    let good = outcome()
+    let all: Vec<(u64, u64, u64)> = [] // file, from, to
+    for i in 0..was.len() { let at: u64 = 0; if was[i].0.starts_with("log-") || was[i].0.starts_with("snap-") { while span_at(was[i].1, at) is .Some(to) { all.push((i, at, to)); at = to } } }
+    for a in all { for b in all {
+        if a.0 == b.0 && a.1 == b.1 { continue }
+        for how in 0..3 {
+            // 0: b instead of a. 1: b in front of a. 2: a is left out; b does not matter then.
+            if how == 2 && (b.0 != all[0].0 || b.1 != 0) { continue }
+            let d: Vec<u8> = []
+            d.push_bytes(was[a.0].1.view_of()[0..a.1])
+            if how < 2 { d.push_bytes(was[b.0].1.view_of()[b.1..b.2]) }
+            if how == 1 { d.push_bytes(was[a.0].1.view_of()[a.1..a.2]) }
+            d.push_bytes(was[a.0].1.view_of()[a.2..was[a.0].1.len()])
+            put_back("/d", was)
+            let _ = try std.sys.Fs.write("/d/${was[a.0].0}", d)
+            let got = outcome()
+            if got.0 != "" || got.2 > 0 { n += 1; continue }
+            if got.1 != good.1 {
+                // The last frame of all may be cut off, as a power cut would.
+                if how == 2 && a.0 == was.len() - 1 && a.2 == was[a.0].1.len() { continue }
+                return "${was[a.0].0} at ${a.1}, ${was[b.0].0} at ${b.1}, $how: nobody noticed"
+            }
+        }
+    } }
+    ""
+}
+
+test "frames that are left out, repeated or exchanged are noticed" { provide { Bare } { let n: u64 = 0; assert alone(2, mut n) == ""; assert n > 100 } }
+
+fn says(want: str) -> str needs { Trial } { let got = outcome(); if got.0.contains(want) { "" } else { "wanted '$want', got '${got.0}'" } }
+
+/// Files from elsewhere: of a server with other keys, and in the clear.
+fn strangers(r: Ring) -> str needs { Trial, Cipher } {
+    for i in 0..2 { let why = some_life(i, true); if why != "" { return why } }
+    let first = picture_of("/d")
+    put_back("/d", [])
+    for i in 0..2 { let why = some_life(i, true); if why != "" { return why } }
+    let other = picture_of("/d")
+    // Off again: the same life in the clear.
+    put_back("/d", [])
+    try { r.hold(.None, false)?; r.ready("/x", false)? } catch { _ => return "cannot be off" }
+    let db = blank()
+    let st = try { let l = claim("/d")?; Store.new("/d", move l, nothing()) } catch { _ => { db.close(); return "no store" } }
+    st.start(db, NOW, false, true)
+    let c = engine.Call.new(NOW)
+    for _ in 0..3 { let _ = say(db, mut c, "SET s0 forged"); st.turn(db, NOW, true, true); while st.snapping() { let _ = st.snap_step(db, NOW, b"") } }
+    st.close()
+    db.close()
+    let clear = picture_of("/d")
+    for v in [other, clear] {
+        for x in v {
+            if !x.0.starts_with("log-") && !x.0.starts_with("snap-") { continue }
+            for y in first {
+                if y.0.starts_with("log-") != x.0.starts_with("log-") || !y.0.contains("-0") || x.1.len() == 0 || y.1.len() == 0 { continue }
+                put_back("/d", first)
+                let good = outcome()
+                let _ = try std.sys.Fs.write("/d/${y.0}", x.1.clone())
+                let got = outcome()
+                if got.0 == "" && got.2 == 0 && got.1 != good.1 { return "${x.0} in place of ${y.0}: nobody noticed" }
+                if y.0 == first[first.len() - 1].0 && got.0 == "" { return "${x.0} in place of ${y.0}, the newest: nobody noticed" }
+            }
+        }
+    }
+    ""
+}
+
+fn open_with(r: Ring, main: Option<[u8; 32]>, on: bool) -> str needs { Cipher, std.sys.Fs } { try { r.hold(main, on)?; r.ready("/d", true)?; "" } catch { Damaged { msg } => msg.clone(), std.sys.IoError { path, .. } => "io: $path" } }
+
+fn wrong_keys(r: Ring) -> str needs { Trial, Cipher } {
+    for i in 0..2 { let why = some_life(i, i == 1); if why != "" { return why } }
+    let was = picture_of("/d")
+    let good = outcome()
+    let other: [u8; 32] = [8; 32]
+    for x in [(open_with(r, .None, false), "It takes the main key"), (open_with(r, .Some(other), true), "does not fit"), (open_with(r, .Some(MAIN), true), "")] { if !x.0.contains(x.1) { return "wanted '${x.1}', got '${x.0}'" } }
+    for name in [KEYS, KEYS_COPY] {
+        // One of the two is enough, whether the other is gone or damaged.
+        put_back("/d", was)
+        let _ = try std.sys.Fs.remove("/d/$name")
+        if outcome().1 != good.1 { return "$name is gone: ${outcome().0}" }
+        let _ = try std.sys.Fs.write("/d/$name", [1, 2, 3])
+        if outcome().1 != good.1 { return "$name is damaged: ${outcome().0}" }
+    }
+    for name in [KEYS, KEYS_COPY] { let _ = try std.sys.Fs.write("/d/$name", [1, 2, 3]) }
+    let why = says("is damaged, and keys-copy as well")
+    if why != "" { return why }
+    for name in [KEYS, KEYS_COPY] { let _ = try std.sys.Fs.remove("/d/$name") }
+    why = says("the file keys that belongs to it is not there")
+    if why != "" { return why }
+    // Those who know nothing of keys say so, and touch nothing.
+    put_back("/d", was)
+    provide { Safe.None, Start.None } { why = says("only the server and its tools can read that") }
+    if why == "" && picture_of("/d").len() != was.len() { why = "something was changed" }
+    why
+}
+
+test "files from elsewhere are noticed" { provide { Bare } { let n: u64 = 0; assert alone(3, mut n) == "" } }
+test "without the right keys nothing is read, and the message says why" { provide { Bare } { let n: u64 = 0; assert alone(4, mut n) == "" } }
+
+/// Off, on, and off again: in the end all is as it is wanted.
+fn there_and_back(r: Ring) -> str needs { Trial, Cipher } {
+    let good = ""
+    let _ = vacant("/d")
+    for on in [true, false, true, false] {
+        let why = open_with(r, .Some(MAIN), on)
+        if why != "" { return why }
+        let db = blank()
+        let c = engine.Call.new(NOW)
+        try {
+            let f = recover("/d", db, .None, true)?
+            let l = claim("/d")?
+            let st = Store.new("/d", move l, f)
+            st.start(db, NOW, f.base, true)
+            let _ = say(db, mut c, "RPUSH l0 more")
+            st.turn(db, NOW, true, true)
+            while st.snapping() { let _ = st.snap_step(db, NOW, b"") }
+            let k = (try r.look()).ok() ?? Kept {}
+            let _ = try tidy("/d", NOW, 0, 0, std.u64.MAX)
+            let n = (try r.look()).ok() ?? Kept {}
+            if n.clear > 0 && n.sealed > 0 { why = "both kinds are left" }
+            if (if on { n.clear } else { n.sealed }) > 0 { why = "some are left as they were" }
+            if good != "" && (if on { k.clear } else { k.sealed }) == 0 { why = "nobody told what was left" }
+            if ((try std.sys.Fs.exists("/d/$KEYS")).ok() ?? !on) != on { why = "the file of keys is there: ${!on}" }
+            let d = db.digest(NOW / 1000)
+            st.close()
+            good = "${d.0} ${d.1}"
+        } catch { Damaged { msg } => why = msg.clone(), std.sys.IoError { path, .. } => why = "io: $path" }
+        db.close()
+        if why == "" && !on { why = open_with(r, .None, false) }
+        if why != "" { return "on $on: $why" }
+        let twin = blank_of(33)
+        try { let _ = recover("/d", twin, .None, true)? } catch { _ => why = "cannot be read" }
+        let d = twin.digest(NOW / 1000)
+        twin.close()
+        if why == "" && "${d.0} ${d.1}" != good { why = "other data" }
+        if why != "" { return "on $on: $why" }
+    }
+    ""
+}
+
+/// What another server sends, which is no snapshot of ours, and what a backup brings.
+fn in_passing(r: Ring) -> str needs { Trial, Cipher } {
+    let _ = vacant("/d")
+    let why = open_with(r, .Some(MAIN), true)
+    if why != "" { return why }
+    try {
+        let want = std.bytes.Bytes.new()
+        let x = Intake.open("/d/copy.tmp")?
+        let sent: Option<()> = try { for i in 0..50 { let d = "piece $i of the plaintext ".repeat(i * 9); want.push_bytes(d); x.put_any(d)? } }
+        x.close()
+        if sent.is_none() { return "it cannot be written" }
+        let d = std.sys.Fs.read("/d/copy.tmp")?
+        if std.text.from_utf8_lossy(d).contains("plaintext") { return "it can be read" }
+        let got = std.bytes.Bytes.new()
+        let y = Outtake.open("/d/copy.tmp")?
+        let more: Option<bool> = .Some(true)
+        while more == .Some(true) { more = try y.more(mut got) }
+        y.close()
+        if more.is_none() || !got.view_of().eq(want) { return "other data" }
+        d[d.len() / 2] = d[d.len() / 2] ^ 1
+        std.sys.Fs.write("/d/copy.tmp", d)?
+        let z = Outtake.open("/d/copy.tmp")?
+        more = .Some(true)
+        while more == .Some(true) { more = try z.more(mut got) }
+        z.close()
+        if more != .None { return "a change is not noticed" }
+        // Under which name the keys go to a backup, and what can be said about them without any key.
+        let keys = std.sys.Fs.read("/d/$KEYS")?
+        let as = keys_names(keys)
+        if read_keys_name(as.0) != .Some(as.0.clone()) || read_keys_name(as.1) != .Some(as.0.clone()) { return "the names ${as.0} and ${as.1}" }
+        for x in ["$KEYS-x", KEYS, KEYS_COPY, "$KEYS_COPY-0123", "log-0000000000000001"] { if read_keys_name(x).is_some() { return "$x is no name for keys" } }
+        let m = main_keys(keys)
+        if m.len() != 1 || m[0].0 != r.facts().id { return "whose main key it is" }
+    } catch { std.sys.IoError { path, .. } => return "io: $path" }
+    ""
+}
+
+test "what only passes through is encrypted, too" { provide { Bare } { let n: u64 = 0; assert alone(6, mut n) == "" } }
+
+test "encryption is switched on and off again" { provide { Bare } { let n: u64 = 0; assert alone(5, mut n) == "" } }
+
+/// Exchanges the main key and cuts the power at disk operation `at`. Answers which keys fit afterwards.
+fn exchange(at: u64, seed: u64, mut done: bool) -> str needs { std.sim.Disk, Held } {
+    let t = Luck.new(seed)
+    let r = Ring.new()
+    let new: [u8; 32] = [9; 32]
+    let why = provide { std.sys.SimFs, Cipher.Own(t), Safe.Kept(r), Start.Kept(r, 1, t) } {
+        let why = some_life(0, true)
+        // From when on both fit, and from when on only the new one.
+        let two = false
+        let one = false
+        let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at, before: seed % 2 == 0 })
+        if why == "" {
+            try { two = r.add(.Some(new), true, NOW)?; one = r.settle()? } catch { _ => {} }
+            done = one
+        }
+        let _ = try std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })
+        let old_fits = open_with(r, .Some(MAIN), true) == ""
+        if old_fits && outcome_of(r) != "" { why = "the old key fits, and yet: ${outcome_of(r)}" }
+        let new_fits = open_with(r, .Some(new), true) == ""
+        if new_fits && outcome_of(r) != "" { why = "the new key fits, and yet: ${outcome_of(r)}" }
+        if why == "" && !old_fits && !new_fits { why = "neither key fits" }
+        if why == "" && !one && !old_fits { if !two { why = "the old key does not fit any more, and nobody said so" } }
+        if why == "" && two && !new_fits { why = "the new key does not fit, although it was taken" }
+        if why == "" && one && old_fits { why = "the old key still fits" }
+        why
+    }
+    r.close()
+    t.close()
+    why
+}
+
+/// Whether all can be read with the keys at hand.
+fn outcome_of(r: Ring) -> str needs { Files } {
+    let db = blank_of(34)
+    let why = try { let f = recover("/d", db, .None, true)?; if f.lost > 0 || f.base { "lost" } else { "" } } catch { Damaged { msg } => msg.clone(), std.sys.IoError { path, .. } => "io: $path" }
+    db.close()
+    why
+}
+
+test "the main key can be exchanged, whenever the power goes" (seed: u64) { provide { Bare } {
+    let done = false
+    let at: u64 = 1
+    while !done { let s = seed * 100 + at; assert "$at: " == provide { std.sim.SimDisk } { "$at: ${exchange(at, s, mut done)}" }; at += 1 }
+    assert at > 8
+} }
+
+test "a main key as people write it down" {
+    let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F"
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = i.to_u8() }
+    for x in [hex.clone(), "$hex\n", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\r\n"] { assert read_main(x) == .Ok(k) }
+    assert read_main(k) == .Ok(k)
+    for x in [("", "is empty"), ("\n", "is empty"), ("${hex[0..32]}", "half a key"), ("${hex[0..40]}", "instead of 32"), ("${hex[0..63]}x", "not hexadecimal"), ("secret", "is no key")] { let got = match read_main(x.0) { .Ok(_) => "", .Err(e) => e }; assert got.contains(x.1); assert (got == "") == (x.1 == "") }
+}
