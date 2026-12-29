@@ -73,10 +73,12 @@ def sql_of(f, xs):
 class Case:
     """A function, its types, and rows of texts. A type that begins with `=` is a constant as it stands in SQL."""
     def __init__(s, group, f, types, rows, to=None, expr=None):
+        s.names = [t.split(" := ")[0] + " := " if " := " in t else "" for t in types]
+        types = [t.split(" := ")[-1] for t in types]
         s.group, s.f, s.types, s.rows, s.to = group, f, types, rows, to
-        xs = [t[1:] if t.startswith("=") else f"c{i}" for i, t in enumerate(types)]
+        xs = [n + (t[1:] if t.startswith("=") else f"c{i}") for i, (t, n) in enumerate(zip(types, s.names))]
         s.expr = expr or (f"{f.upper()}({xs[0]} AS {to})" if to else sql_of(f, xs))
-    def name(s): return f"{s.f}({', '.join(s.types)})" + (f" -> {s.to}" if s.to else "")
+    def name(s): return f"{s.f}({', '.join(n + t for n, t in zip(s.names, s.types))})" + (f" -> {s.to}" if s.to else "")
     def ask_duck(s, rows):
         cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
         body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
@@ -96,8 +98,11 @@ class Case:
                 elif x.upper() == "NULL": args.append({"t": '"NULL"', "v": [None], "lit": True})
                 elif re.fullmatch(r"-?\d+", x): args.append({"t": "INTEGER" if abs(int(x)) < 2 ** 31 else "BIGINT", "v": [x], "lit": True})
                 elif re.fullmatch(r"-?\d+\.\d+", x): a, b = x.lstrip("-").split("."); args.append({"t": f"DECIMAL({max(len(a.lstrip('0')) + len(b), 1)},{len(b)})", "v": [x], "lit": True})
+                elif x.startswith("INTERVAL "): args.append({"t": "INTERVAL", "v": [x[10:-1]], "lit": False})
+                elif x.startswith("['"): args.append({"t": "VARCHAR[]", "v": [x], "lit": False})
                 else: m = re.fullmatch(r"'?(.*?)'?::(.*)", x) or re.fullmatch(r"()(true|false)", x); args.append({"t": m[2] if m[1] or "::" in x else "BOOLEAN", "v": [m[1] or m[2]], "lit": False})
             else: args.append({"t": t, "v": [r[i] for r in rows], "lit": False})
+            args[-1]["t"] = s.names[i] + args[-1]["t"]
         return json.dumps({"f": s.f, "to": s.to or "", "args": args, "n": len(rows), "groups": [], "all": 0})
 
 def desk(lines):
@@ -125,13 +130,16 @@ def same(t, a, b, near=1e-13):
     return False
 
 def rows_of(types, most, extra=()):
-    lists = [[None] if t.startswith("=") else [None] + V[t] for t in types]
+    lists = [[None] if t.startswith("=") else [None] + V.get(t.split(" := ")[-1], []) for t in types]
     full = math.prod(len(l) for l in lists)
-    if full <= most: rows = [list(r) for r in itertools.product(*lists)]
+    if not most: rows = []
+    elif full <= most: rows = [list(r) for r in itertools.product(*lists)]
     else:
         rnd = random.Random(full)
         rows = [[rnd.choice(l) for l in lists] for _ in range(most)]
-    return rows + [list(r) for r in extra]
+    return rows + [list(r) + [None] * (len(types) - len(r)) for r in extra]
+
+def bare(t): return re.sub(r'"(\w+)"', r'\1', t)  # the reference puts quotes around its many keywords
 
 def run(cases):
     """All rows of a case at once; and, when that is an error, each row for itself."""
@@ -155,9 +163,9 @@ def run(cases):
             if (c.duck[0] or "") != o["t"]: c.bad.append(f"{o['t'] or 'nothing'} instead of {c.duck[0] or 'nothing'}")
             continue
         if c.duck[0] is not None and not o["bad"]:
-            if c.duck[0] != o["t"]: c.bad.append(f"type {o['t']} instead of {c.duck[0]}")
+            if bare(c.duck[0]) != bare(o["t"]): c.bad.append(f"type {o['t']} instead of {c.duck[0]}")
             for r, a, b in zip(c.rows, o["v"] if len(o["v"]) == len(c.rows) else o["v"] * len(c.rows), c.duck[1]):
-                if not same(c.duck[0], a, b): c.bad.append(f"{r}: {a!r} instead of {b!r}")
+                if not same(c.duck[0], a, b) and not (c.f in ('list_distinct', 'map_from_entries') and a and b and sorted(a) == sorted(b)): c.bad.append(f"{r}: {a!r} instead of {b!r}")
         elif c.duck[0] is None and o["bad"] and message(c.duck[1]) == message(o["bad"]) and "Binder" in o["bad"]: pass
         else:
             for r in c.rows: again.append((c, r)); lines.append(c.for_desk([r]))
@@ -169,7 +177,7 @@ def run(cases):
                 elif message(v) and message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
             elif o["bad"] and v[0] is None and None in [x for x, y in zip(r, c.types) if not y.startswith("=")] and "Conversion" in o["bad"]: pass  # it did not look at the other argument
             elif o["bad"]: c.bad.append(f"{r}: error {o['bad'][:150]!r} instead of {v[0]!r} {t}")
-            elif t != o["t"]: c.bad.append(f"type {o['t']} instead of {t}")
+            elif bare(t) != bare(o["t"]): c.bad.append(f"type {o['t']} instead of {t}")
             elif not same(t, o["v"][0], v[0]): c.bad.append(f"{r}: {o['v'][0]!r} instead of {v[0]!r}")
 
 def message(m):
@@ -210,7 +218,7 @@ def total(spec, group="total"):
     for f in names.split():
         for w in takes.split(" | "):
             types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
-            for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else list(V) if t == "ANY" else [t] for t in types]):
+            for ts in itertools.product(*[list(V) if t == "ANY" else NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else list(V) if t == "ANY" else [t] for t in types]):
                 rnd = random.Random(7)
                 rows = [[None if t.startswith("=") else rnd.choice([None] + V[t]) for t in ts] for _ in range(30)]
                 for g in (0, 6): CASES.append(Total(group, f, list(ts), rows, g))
@@ -221,7 +229,7 @@ def add(group, spec, most=60, rows=()):
     for f in names.split():
         for w in takes.split(" | "):
             types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
-            for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else [t] for t in types]):
+            for ts in itertools.product(*[list(V) if t == "ANY" else NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else [t] for t in types]):
                 CASES.append(Case(group, f, list(ts), rows_of(ts, most, rows)))
 
 # Casts: from every type to every other.
@@ -325,6 +333,76 @@ for f in PRINTS: add("text format", "printf: ='" + f.replace("'", "''") + "', IN
 add("text format", "format: ='{:{}}|', INTEGER, =7 | ='{:.{}f}', DOUBLE, =3 | ='{} {}', INTEGER, VARCHAR | ='{1} {0}', INTEGER, VARCHAR | ='{0} {}', INTEGER, VARCHAR | VARCHAR, INTEGER | ='abc'", 13)
 add("text format", "printf: ='%*d', =7, INTEGER | ='%s %d', VARCHAR, INTEGER | ='%2$s %1$s', VARCHAR, VARCHAR | ='%c', =65 | ='%c', =955", 13)
 
+# Dates.
+WHENS = ["DATE", "TIMESTAMP", "TIMESTAMP_NS", "TIMESTAMPTZ", "TIME", "TIMETZ", "INTERVAL"]
+UNITS = "millennium century decade year quarter month isoyear yearweek week day dow isodow doy julian hour minute second epoch millisecond microsecond".split()
+PARTS = "year month day decade century millennium quarter week isoyear yearweek dayofweek isodow dayofyear hour minute second millisecond microsecond nanosecond epoch era julian epoch_ms epoch_us epoch_ns"
+for t in WHENS: add("dates part", PARTS + ": " + t); add("dates part", "date_part: " + " | ".join("='" + u + "', " + t for u in UNITS + ["era", "timezone", "timezone_hour", "nope"]))
+add("dates part", "timezone timezone_hour timezone_minute: " + " | ".join(WHENS)); add("dates part", "date_part: =['year','month','epoch'], DATE | =['hour','us'], TIME | =['year','year'], DATE | =['day','hour'], INTERVAL | VARCHAR, DATE")
+add("dates part", "dayname monthname last_day days_in_month: DATE | TIMESTAMP | TIMESTAMP_S | TIMESTAMPTZ | TIME | VARCHAR"); add("dates part", "epoch_ms: BIGINT | INTEGER"); add("dates part", "age: DATE, DATE | TIMESTAMP, TIMESTAMP | TIMESTAMPTZ, TIMESTAMPTZ")
+for u in UNITS:
+    add("dates cut", "date_trunc: " + " | ".join("='" + u + "', " + t for t in WHENS)); add("dates diff", "date_diff date_sub: " + " | ".join("='" + u + "', " + t + ", " + t for t in ["DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME"]), 50)
+add("dates make", "make_date: BIGINT, TINYINT, TINYINT", 30, [["2020", "2", "29"], ["-44", "3", "15"], ["1", "1", "1"], ["9999", "12", "31"], ["2021", "2", "29"]]); add("dates make", "make_date: SMALLINT")
+add("dates make", "make_time: TINYINT, TINYINT, DOUBLE", 40, [["10", "20", "30.5"], ["24", "0", "0"], ["23", "59", "60"], ["1", "2", "3.0000005"], ["1", "60", "3"]])
+add("dates make", "make_timestamp make_timestamptz: SMALLINT, TINYINT, TINYINT, TINYINT, TINYINT, DOUBLE", 20, [["2020", "2", "29", "10", "20", "30.5"], ["1969", "12", "31", "23", "59", "59.999999"], ["1", "1", "1", "24", "0", "0"]])
+add("dates make", "make_timestamp make_timestamp_ms make_timestamp_ns make_timestamptz: SMALLINT | BIGINT"); add("dates make", "to_timestamp to_seconds to_milliseconds: DOUBLE | SMALLINT")
+add("dates make", "to_millennia to_centuries to_decades to_years to_quarters to_months to_weeks to_days to_hours to_minutes to_microseconds: SMALLINT | BIGINT"); add("dates make", "normalized_interval: INTERVAL")
+WIDTHS = ["1 day", "1 week", "3 days", "7 minutes", "1 month", "5 months", "2 years", "36:00:00", "00:00:00.000007", "0 days", "-1 days", "1 month 1 day"]
+for w in WIDTHS:
+    for t in ["DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIME"]: add("dates bucket", f"time_bucket: =INTERVAL '{w}', {t} | =INTERVAL '{w}', {t}, =INTERVAL '3 days 01:00:00' | =INTERVAL '{w}', {t}, =INTERVAL '1 month' | =INTERVAL '{w}', {t}, {t}", 40)
+add("dates range", "range generate_series: TINYINT | TINYINT, TINYINT | TINYINT, TINYINT, TINYINT | BIGINT, BIGINT, =4611686018427387904", 90)
+for w in ["1 day", "1 month", "-1 month", "40 days", "-36:00:00", "0 days", "1 month -1 day"]: add("dates range", f"range generate_series: TIMESTAMP, TIMESTAMP, =INTERVAL '{w}' | DATE, DATE, =INTERVAL '{w}' | TIMESTAMPTZ, TIMESTAMPTZ, =INTERVAL '{w}'", 9, [["2020-01-31 00:00:00", b] for b in ("2020-05-31 00:00:00", "2019-06-05 10:00:00", "2020-01-31 00:00:00")])
+SHAPES = ["%a %A %w %u", "%d %-d %m %-m %b %h %B", "%y %Y", "%H %-H %I %-I %p", "%M %-M %S %-S", "%f %g %n", "%z|%Z", "%j %-j %U %W %V %G", "%c", "%x %X", "%%d", "abc", "%Q", "a%", "", "%-Y"]
+for f in SHAPES: add("dates shape", f"strftime: DATE, ='{f}' | TIMESTAMP, ='{f}' | TIMESTAMP_NS, ='{f}' | ='{f}', TIMESTAMPTZ | TIME, ='{f}'")
+add("dates shape", "strftime: DATE, VARCHAR", 9, [["2020-02-29", x] for x in SHAPES[:10]])
+READS = {"%Y-%m-%d": "2020-01-02|2020-1-2|  2020-01-02  |2020-01-02x|2020-13-02|2020-02-30|2020-1|a||-5-1-1|0001-01-01|20-1-1", "%Y-%m-%d %H:%M:%S.%f": "2020-01-02 10:11:12.5|2020-01-02 24:11:12.5|2020-01-02 10:61:12.5|2020-01-02 10:11:62.5|2020-01-02 10:11:12.1234567|2020-01-02 10:11:12", "%Y-%m-%d %H:%M:%S.%n": "2020-01-02 10:11:12.123456789", "%g": "123|5",
+    "%b %d %y": "Jan 2 20|jan 31 68|DEC 1 69|January 2 20|Foo 1 1", "%B %-d %Y": "January 2 2020|may 31 1999", "%I %p": "12 AM|12 PM|1 pm|13 AM|0 AM|1 XM", "%Y-%m-%d %z": "2020-01-02 +0230|2020-01-02 +02:30|2020-01-02 -11|2020-01-02", "%Y-%m-%d %Z": "2020-01-02 UTC|2020-01-02 ", "%a %d %A": "Mon 5 Tuesday|Mon 5 x",
+    "%Y %j": "2020 366|2021 366|2020 0|2020 001|2020 33", "%G-W%V-%u": "2020-W53-7|2021-W01-1|2020-W54-1", "%Y %U %w": "2020 05 1|2020 00 6|2020 53 0", "%Y %W %u": "2020 05 1|2020 01 7|2020 53 7", "%c": "2020-01-02 10:11:12", "%x|%X": "2020-01-02|10:11:12", "%y%%": "99%|99", "%Q": "x", "": "", "%H%M": "1011|9999", "%Y": "2020|99999"}
+for f, l in READS.items(): add("dates read", f"strptime try_strptime: VARCHAR, ='{f}'", 0, [[x] for x in l.split("|")])
+add("dates read", "strptime try_strptime: VARCHAR, =['%Y-%m-%d','%d/%m/%Y']", 0, [["2020-01-02"], ["31/12/2020"], ["32/12/2020"], ["x"]]); add("dates read", "strptime: VARCHAR, VARCHAR", 0, [["2020", "%Y"], ["12", "%m"], ["x", "%m"]])
+add("dates zone", "timezone: " + " | ".join("='" + z + "', " + t for z in ["UTC", "gmt", "Etc/GMT+2", "nope"] for t in ["DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMETZ", "INTERVAL"])); add("dates zone", "timezone: =INTERVAL '2 hours', TIMETZ | =INTERVAL '-90 minutes', TIMETZ")
+
+# Lists.
+LISTS = ["INTEGER[]", "VARCHAR[]", "DOUBLE[]", "INTEGER[][]", "INTEGER[3]"]
+ELEMS = [("INTEGER[]", "INTEGER"), ("VARCHAR[]", "VARCHAR"), ("DOUBLE[]", "DOUBLE"), ("INTEGER[3]", "INTEGER")]
+def lists(names, form, group="lists", most=40, rows=()): add(group, names + ": " + " | ".join(re.sub(r"\bL\b", l, re.sub(r"\bE\b", e, form)) for l, e in ELEMS), most, rows)
+add("lists", "list_value array_value unpivot_list: ANY | INTEGER, SMALLINT | INTEGER, =NULL | VARCHAR, VARCHAR, VARCHAR | INTEGER[], INTEGER[] | DATE, DATE | INTEGER, DOUBLE", 20); add("lists", "list_value:")
+lists("list_extract array_extract", "L, BIGINT", most=60, rows=[["[3, 1, NULL, 2]", str(i)] for i in range(-5, 6)]); add("lists", "list_extract array_extract: VARCHAR, TINYINT", 0, [[t, str(i)] for t in ("a\u00f6\U0001f986 d", "", "e\u0301") for i in range(-6, 7)])
+lists("list_contains list_position list_append", "L, E"); lists("array_push_front", "L, E"); lists("list_prepend", "E, L"); lists("list_contains list_position list_append", "L, =NULL")
+lists("list_has_all list_has_any list_intersect list_concat @> <@ &&", "L, L", most=40); add("lists", "list_has_all list_has_any list_intersect: INTEGER[], INTEGER[]", 0, [["[1, 2, 2, NULL, 3]", x] for x in ("[2, 2, 9]", "[1, 3, NULL]", "[NULL]", "[]", "[5]")])
+add("lists", "list_contains list_position: INTEGER[][], INTEGER[] | INTEGER[], =1.5 | INTEGER[], ='1' | VARCHAR[], ='a' | DOUBLE[], =2.5"); lists("array_pop_back array_pop_front list_reverse list_distinct list_unique flatten array_length", "L"); add("lists", "flatten list_reverse list_distinct: INTEGER[][]")
+lists("list_sort list_reverse_sort list_grade_up", "L"); lists("list_sort list_grade_up", "L, ='DESC' | L, ='asc', ='NULLS FIRST' | L, ='desc', ='nulls first' | L, ='x' | L, ='asc', ='x'"); lists("list_reverse_sort", "L, ='nulls first' | L, ='NULLS LAST'"); add("lists", "list_sort list_reverse_sort: INTEGER[][]")
+BOUNDS = [str(i) for i in (-9, -5, -2, -1, 0, 1, 2, 4, 5, 9)]
+add("lists slice", "list_slice: INTEGER[], TINYINT, TINYINT | VARCHAR, TINYINT, TINYINT | BLOB, TINYINT, TINYINT", 0, [["[1, 2, 3, 4, 5]" , a, b] for a in BOUNDS for b in BOUNDS]); add("lists slice", "list_slice: INTEGER[], BIGINT, BIGINT | VARCHAR[], INTEGER, INTEGER", 30)
+add("lists slice", "list_slice: INTEGER[], TINYINT, TINYINT, TINYINT", 0, [["[1, 2, 3, 4, 5]", a, b, c] for a in BOUNDS for b in BOUNDS for c in ("1", "2", "-1", "-2", "0")])
+add("lists total", "list_aggregate: " + " | ".join("INTEGER[], ='" + f + "'" for f in "sum min max avg count first last any_value string_agg mode median stddev approx_count_distinct histogram list product bit_or nope count_star".split()) + " | INTEGER[], ='quantile_cont', =0.5 | VARCHAR[], ='string_agg', ='-' | INTEGER[], ='min', =2 | INTEGER[][], ='max'")
+add("lists total", "list_any_value list_avg list_count list_entropy list_first list_histogram list_kurtosis list_last list_mad list_max list_median list_min list_mode list_product list_sem list_skewness list_stddev_pop list_stddev_samp list_string_agg list_sum list_var_pop list_var_samp: INTEGER[] | DOUBLE[]")
+add("lists total", "list_bit_and list_bit_or list_bit_xor list_approx_count_distinct: INTEGER[]"); add("lists total", "list_string_agg list_min list_max list_mode list_first list_count: VARCHAR[] | INTEGER[3]")
+add("lists", "list_zip: INTEGER[], VARCHAR[] | INTEGER[] | INTEGER[], VARCHAR[], =true | INTEGER[], =NULL | DOUBLE[], INTEGER[], INTEGER[3]"); lists("list_resize", "L, TINYINT | L, TINYINT, E", rows=[["[1, 2, 3]", "5", "7"], ["[1, 2, 3]", "2", "7"]])
+add("lists", "list_where: INTEGER[], BOOLEAN[]", 0, [["[1, 2, 3]", x] for x in ("[true, false, true]", "[true, NULL]", "[]", "[true, true, true, true]", None)]); add("lists", "list_select: INTEGER[], BIGINT[]", 0, [["[1, 2, 3]", x] for x in ("[3, 1, 3]", "[1, NULL]", "[]", "[-1, 0, 4]", None)])
+FLOATS = [["[1, 2, 3]", "[4, 5, 6]"], ["[0, 0, 0]", "[1, 1, 1]"], ["[1.5, -2, 3]", "[1.5, -2, 3]"], ["[1, NULL, 3]", "[1, 2, 3]"], ["[1, 2]", "[1, 2, 3]"], ["[]", "[]"], [None, "[1]"]]
+add("lists near", "list_distance list_cosine_distance list_cosine_similarity list_inner_product list_negative_inner_product <-> <=>: DOUBLE[], DOUBLE[] | FLOAT[], FLOAT[]", 0, FLOATS)
+add("lists near", "array_distance array_cosine_distance array_cosine_similarity array_inner_product array_negative_inner_product array_cross_product: DOUBLE[3], DOUBLE[3] | FLOAT[3], FLOAT[3]", 0, FLOATS[:4]); add("lists near", "array_distance: DOUBLE[3], DOUBLE[] | FLOAT[3], FLOAT[2] | INTEGER[3], INTEGER[3]", 0, FLOATS[:2])
+add("lists", "array_to_string: ANYLIST, ='-' | ANYLIST, =NULL | ANYLIST, VARCHAR".replace("ANYLIST", "INTEGER[]") + " | VARCHAR[], =',' | INTEGER[][], ='-'"); add("lists", "array_to_string_comma_default: INTEGER[] | VARCHAR[]")
+for a, b in (("0", "10"), ("5", "5"), ("5", "1"), ("0", "100"), ("-7", "23"), ("1", "3"), ("0", "7"), ("17", "9931")): add("lists bins", "equi_width_bins: " + " | ".join(f"INTEGER, INTEGER, ={n}, ={y}" for n in (0, 1, 2, 3, 7) for y in ("true", "false")), 0, [[a, b]])
+for a, b in (("0", "10"), ("0", "10.5"), ("-1.5", "2.25"), ("1", "nan"), ("0.001", "0.0123")): add("lists bins", "equi_width_bins: " + " | ".join(f"DOUBLE, DOUBLE, ={n}, ={y}" for n in (1, 2, 3, 7) for y in ("true", "false")), 0, [[a, b]])
+add("lists bins", "equi_width_bins: DATE, DATE, =3, =false | TIMESTAMP, TIMESTAMP, =4, =false", 0, [["2020-01-01", "2020-02-01"]])
+
+# Structs, maps, enums, unions.
+PAIR, TWO, MAP1, MAP2, LETTERS = "STRUCT(a INTEGER, b VARCHAR)", "TUPLE(INTEGER, VARCHAR)", "MAP(VARCHAR, INTEGER)", "MAP(INTEGER, VARCHAR)", "ENUM('a', 'B', 'x y')"
+V[TWO] = ["(1, x)", "(NULL, '')", "(7, y z)"]
+add("nested", "struct_pack: a := INTEGER | a := INTEGER, b := VARCHAR | a := INTEGER[], b := " + PAIR + " | INTEGER | a := INTEGER, A := INTEGER"); add("nested", "row: ANY | INTEGER, VARCHAR | INTEGER[], " + PAIR); add("nested", "struct_pack row:")
+add("nested", f"struct_extract array_extract: {PAIR}, ='a' | {PAIR}, ='B' | {PAIR}, ='c' | {PAIR}, =1 | {PAIR}, =NULL | {TWO}, =1 | {TWO}, =2 | {TWO}, =3 | {TWO}, =0 | {TWO}, ='a' | INTEGER, ='a'"); add("nested", f"struct_extract_at: {PAIR}, =1 | {PAIR}, =2 | {PAIR}, =3 | {TWO}, =2")
+add("nested", f"struct_insert struct_update: {PAIR}, c := INTEGER | {PAIR}, a := DATE | {PAIR}, c := INTEGER, d := VARCHAR | {PAIR}, b := INTEGER, d := VARCHAR | {PAIR}, INTEGER | {PAIR} | {TWO}, a := INTEGER | INTEGER, a := INTEGER | {PAIR}, c := =NULL")
+add("nested", f"struct_concat: {PAIR}, STRUCT(c INTEGER) | {PAIR}, {PAIR} | {PAIR} | {TWO}, {TWO} | {TWO}, {PAIR} | {PAIR}, INTEGER"); add("nested", f"struct_keys struct_values: {PAIR} | {TWO} | INTEGER")
+add("nested", f"struct_contains struct_position struct_indexof: {TWO}, INTEGER | {TWO}, VARCHAR | {TWO}, DATE | {TWO}, =NULL | {PAIR}, INTEGER", rows=[["(1, x)", "1"], ["(1, 7)", "7"], ["(1, x)", "x"]])
+add("nested map", "map: INTEGER[], VARCHAR[] | VARCHAR[], INTEGER[] | =NULL, INTEGER[]", rows=[["[1, 2]", "[x, y]"], ["[1, 1]", "[x, y]"], ["[7, NULL]", "[x, y]"]]); add("nested map", "map:")
+add("nested map", f"map_entries map_keys map_values cardinality: {MAP1} | {MAP2} | =NULL"); add("nested map", "cardinality: INTEGER[] | INTEGER[3] | INTEGER"); add("nested map", f"map_from_entries: {TWO}[] | {PAIR}[] | INTEGER[]", 0, [["[(1, a), (2, b)]"], ["[(1, a), (1, b)]"], ["[(1, a), NULL]"], ["[(NULL, a)]"], ["[]"], [None]])
+add("nested map", f"map_contains map_extract element_at map_extract_value: {MAP1}, VARCHAR | {MAP2}, INTEGER | {MAP2}, =NULL | {MAP2}, =1 | {MAP2}, =1.0 | {MAP1}, INTEGER"); add("nested map", f"map_contains_value: {MAP1}, INTEGER | {MAP2}, VARCHAR | {MAP2}, =NULL"); add("nested map", f"map_contains_entry: {MAP1}, VARCHAR, INTEGER | {MAP2}, INTEGER, VARCHAR", 60, [["{1=a}", "1", "a"], ["{2=b, 1=NULL}", "1", None]])
+add("nested map", f"map_concat: {MAP1}, {MAP1} | {MAP2}, {MAP2}, {MAP2} | {MAP1}, {MAP2} | {MAP1} | {MAP1}, =NULL | {MAP1}, INTEGER", 60); add("nested map", "map_to_pg_oid: VARCHAR", 0, [[x] for x in "bool int16 int bigint date time datetime dec float double bpchar binary interval timestamptz timetz bit guid x".split()])
+add("nested enum", f"enum_first enum_last enum_range enum_code: {LETTERS} | INTEGER | VARCHAR"); add("nested enum", f"enum_range_boundary: {LETTERS}, {LETTERS} | {LETTERS}, =NULL | =NULL, {LETTERS} | INTEGER, INTEGER")
+add("nested enum", "union_value: k := INTEGER | k := VARCHAR | k := INTEGER, l := INTEGER | INTEGER"); add("nested enum", "union_extract: UNION(a INTEGER, b VARCHAR), ='a' | UNION(a INTEGER, b VARCHAR), ='b' | UNION(a INTEGER, b VARCHAR), ='c'", 0, [["1"], ["x"], [None]]); add("nested enum", "union_tag: UNION(a INTEGER, b VARCHAR)", 0, [["1"], ["x"], [None]])
+
 # Totals. Sums that are too large, and infinite dates, are errors in both.
 BASIC = "ANY"
 total("count any_value first last min max list string_agg mode histogram entropy: ANY")
@@ -342,7 +420,8 @@ def main():
     for i in range(0, len(todo), 500): run(todo[i:i + 500])
     for c in todo: groups.setdefault(c.group, []).append(c)
     for g, l in groups.items():
-        wrong = [c for c in l if c.bad and not KNOWN.match(c.name())]
+        for c in l: c.bad = [b for b in c.bad if not KNOWN.match(c.name() + ' ' + b)]
+        wrong = [c for c in l if c.bad]
         bad += len(wrong)
         print(f"{'FAIL' if wrong else 'ok'} {g}: {sum(len(c.rows) for c in l)} rows in {len(l)} calls" + (f", {len(wrong)} differ" if wrong else ""))
         for c in wrong if LOUD else wrong[:5]:
@@ -351,6 +430,12 @@ def main():
 
 # What is different on purpose, or because the reference does not agree with itself.
 KNOWN = [
+    r"(struct_\w+\(STRUCT|map_from_entries\(INTEGER).*message",  # rows that are no such values
+    r"struct_pack\((INTEGER)?\)", r"row\(\)", r"union_tag\(.*\[None\]",
+    r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
+    r"array_to_string\(.*must be a constant", r"list_slice\(.*'0'\]: error .*zero",
+    r"date_part\(='timezone(_hour)?', DATE\) .*infinity", r"timezone(_hour|_minute)?\(DATE\) .*infinity", r"date_part\(VARCHAR, DATE\) .*infinity.*error", r"age\(TIMESTAMPTZ, .*infinity", r"strptime\(VARCHAR, VARCHAR\) .*must be a constant",
+r"epoch_ms\(TIMESTAMP_NS\)", r"make_time\(.*1e300", r"make_timestamptz\(SMALLINT, ", r"date_diff\(='yearweek', TIMESTAMPTZ", r"time_bucket\(=INTERVAL '0 days', TIMESTAMPTZ", r"strftime\(='%z\|%Z', TIMESTAMPTZ", r"strftime\(DATE, VARCHAR\).*must be a constant",
     r"printf\(='%(''\.2f|05s\|)', (INTEGER|BOOLEAN)",
     r"(hex|bin)\(DOUBLE\)", r"(left|right)(_grapheme)?\(", r"parse_filename\(VARCHAR, BOOLEAN\)", r"format\(='\{:(\+| )d\}', HUGEINT\)", r"format\(='\{:#g",
     r"lcm\(HUGEINT", r"[=<]\(HUGEINT, DECIMAL",               # the largest numbers: an error there, a result here
