@@ -17,7 +17,7 @@ fn send_query(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) {
 }
 
 /// Answers questions in SQL until the server stops.
-pub fn analyst(srv: Server, id: u64) needs { Abroad, std.tasks.Tasks } {
+pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks } {
     let cx = Cx.new(srv, id)
     let far = Buckets.new(cx.conf.s3)
     loop {
@@ -93,7 +93,7 @@ fn json_value(x: std.json.Value) -> (tables.Value, tables.Type) {
 }
 
 /// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which.
-fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Out) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, desk.Far } {
+fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Out) needs { store.Files, std.sys.Clock, std.tasks.Tasks, desk.Far } {
     let until = if cx.conf.sql.ms == 0 { 0 } else { std.sys.Clock.wall().ns / 1000 + cx.conf.sql.ms * 1000 }
     let room = desk.Room.new(move gate, true)
     room.limit(until)
@@ -134,18 +134,54 @@ fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Ou
 
 fn known_wish(v: [desk.Wish], key: str) -> bool { for w in v { if w.key == key { return true } }; false }
 
-/// Looks at the keys for these calls and hands on what they show.
-fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], until: i64, f: (desk.Wish, [tables.Field], [tables.Batch]) -> ()) needs { std.sys.Clock } fails { tables.Trouble } {
+/// The time that a call wants to see, as it was written; empty for now.
+fn time_wanted(w: desk.Wish) -> str { for x in w.with.v { if tables.same_word(x.0, "as_of") { if x.1 is .Text { v } { return std.text.from_utf8_lossy(v) } } }; "" }
+
+/// Looks at the keys for these calls and hands on what they show. All that is about now is one moment, and so is
+/// everything with the same `as_of`.
+fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], until: i64, f: (desk.Wish, [tables.Field], [tables.Batch]) -> ()) needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
     let wants: Vec<engine.Want> = []
     for w in wishes { wants.push(want_of(w, q.db)?) }
-    let s = Sight {}
-    let bad = ""
-    std.sync.Mutex.with(srv.disk.eye) { mut _x =>
-        let ms = std.sys.Clock.wall().ns / 1_000_000
-        try { s = look_at(srv.db, wants, ms, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? } catch { tables.Trouble { msg } => bad = msg.clone() }
+    let done: Vec<bool> = Vec.filled(wishes.len(), false)
+    let left = wishes.len()
+    let us = std.sys.Clock.wall().ns / 1000
+    while left > 0 {
+        let first: u64 = 0
+        while done[first] { first += 1 }
+        let then = time_wanted(wishes[first])
+        let some: Vec<engine.Want> = []
+        let which: Vec<u64> = []
+        for j in first..wishes.len() { if !done[j] && time_wanted(wishes[j]) == then { some.push(wants[j].clone()); which.push(j); done[j] = true; left -= 1 } }
+        let s = Sight {}
+        if then.is_empty() {
+            let bad = ""
+            std.sync.Mutex.with(srv.disk.eye) { mut _x => try { s = look_at(srv.db, some, us / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? } catch { tables.Trouble { msg } => bad = msg.clone() } }
+            if bad.len() > 0 { fail wrong(bad) }
+        } else {
+            let t = try { store.moment(then, us)? } catch { engine.Bad { msg } => fail wrong(msg) }
+            if t > us { fail wrong("Binder Error: as_of: that time is still to come") }
+            let twin = past_of(srv, cx, t)?
+            let r = try { look_at(twin, some, t / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? }
+            twin.close()
+            s = r?
+        }
+        for k in 0..which.len() { let (a, b) = s.table(wishes[which[k]], k, q.reads)?; f(wishes[which[k]], a, b) }
     }
-    if bad.len() > 0 { fail wrong(bad) }
-    for j in 0..wishes.len() { let (a, b) = s.table(wishes[j], j, q.reads)?; f(wishes[j], a, b) }
+}
+
+/// Everything as it was at time `t`. It takes as much memory as it did then.
+fn past_of(srv: Server, cx: Cx, t: i64) -> engine.Db needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
+    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail wrong("the past is only kept with appendonly yes") }
+    if std.sync.Atomic.load(srv.used, .Relaxed) > cx.conf.sql.memory.to_i64() { fail wrong("Out of Memory Error: looking at the past needs a copy of everything, and that takes more than ${cx.conf.sql.memory / 1_048_576} MB (sql-memory)") }
+    settle(srv)
+    let twin = engine.Db.new(srv.db.shards(), srv.db.databases(), srv.db.sk, 1)
+    let why = ""
+    try { if store.earliest(cx.conf.dir)? > t { why = "history does not go back that far" } else { let _ = store.recover(cx.conf.dir, twin, .Some(t), false)? } } catch {
+        store.Damaged { msg } => why = msg.clone()
+        std.sys.IoError { path, .. } => why = "cannot read $path"
+    }
+    if why.len() > 0 { twin.close(); fail wrong(why) }
+    twin
 }
 
 /// The rows of the last statement that had some.
