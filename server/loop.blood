@@ -37,12 +37,22 @@ pub service Relief default Relief.None {
 }
 pub layer Relief.None: Relief { fn ease() {} fn tls(c: TlsConf) -> str { "not now" } fn doors(c: Conf) -> str { "not now" } fn keys(c: KeyConf, other: bool) -> str { "not now" } }
 
-/// For what runs inside of a round that is itself inside of one.
-priv layer Inner(srv: view Server): Relief needs { Crypt, Source, store.Safe, std.sys.Net, std.sys.Clock, System } {
-    fn ease() {}
+/// What a thread that serves clients works with: a ring or a poller. One kind for both, because every command and the whole of Lua are built once for
+/// each kind of relief.
+linear struct Floor { ring: Vec<RingFloor>, poll: Vec<PollFloor> }
+
+priv layer OnFloor(srv: view Server, floor: view std.sync.Mutex<Floor>): Relief needs { Crypt, Source, store.Safe, std.sys.Net, std.sys.Poll, std.sys.Clock, System } {
+    fn ease() { ease_floor(srv, floor) }
     fn tls(c: TlsConf) -> str { renewed(srv, c) }
     fn doors(c: Conf) -> str { move_doors(srv, c) }
     fn keys(c: KeyConf, other: bool) -> str { change_keys(srv, c, other) }
+}
+
+/// Another round. What runs inside of a round that is itself inside of one gets no relief: then the floor is taken.
+fn ease_floor(srv: Server, floor: std.sync.Mutex<Floor>) needs { Crypt, Source, store.Safe, std.sys.Net, std.sys.Poll, std.sys.Clock, System } {
+    let _ = std.sync.Mutex.try_with(floor) { mut f =>
+        provide { OnFloor(srv, floor) } { let _ = if f.ring.len() > 0 { ring_round(srv, mut f.ring[0], true) } else { poll_round(srv, mut f.poll[0], true) } }
+    }
 }
 
 /// Sets up a connection for a socket and answers its slot.
@@ -411,19 +421,8 @@ fn tend_ring(srv: Server, mut u: std.sys.Uring, at: u64) needs { std.sys.Net } {
 
 linear struct RingFloor { d: Desk, u: std.sys.Uring }
 
-priv layer OnRing(srv: view Server, floor: view std.sync.Mutex<RingFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Clock, Source, store.Safe, System, Relief } {
-    fn ease() { ease_ring(srv, floor) }
-    fn tls(c: TlsConf) -> str { renewed(srv, c) }
-    fn doors(c: Conf) -> str { move_doors(srv, c) }
-    fn keys(c: KeyConf, other: bool) -> str { change_keys(srv, c, other) }
-}
-
-fn ease_ring(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.sys.Net, std.sys.Clock, Source, store.Safe, System, Relief } {
-    std.sync.Mutex.with(floor) { mut f => provide { Inner(srv) } { let _ = ring_round(srv, mut f, true) } }
-}
-
 /// Serves clients through a ring until the server stops. False when there is no ring to be had.
-pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Clock, Source, store.Safe, System, Relief } {
+pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System } {
     // Any socket will do to ask for a ring.
     let raw: i32 = try { std.os.into_raw(std.sys.Net.socket(.V4, .Stream)?) } catch { std.sys.IoError { .. } => return false }
     let any = std.os.from_raw(raw)
@@ -436,30 +435,35 @@ pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sy
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: [move w], poll: [] }) }
     ring_bell(srv, id, mut u)
     if id == 0 { for i in 0..doors_of(srv) { tend_ring(srv, mut u, i) } }
-    let floor = std.sync.Mutex.new(RingFloor { d: Desk.new(srv, id), u: move u })
-    provide { OnRing(srv, floor) } { ring_loop(srv, floor) }
-    let RingFloor { d, u } = std.sync.Mutex.into_inner(move floor)
-    ring_end(srv, mut d, mut u)
-    u.close()
+    let one: Vec<RingFloor> = Vec.new_linear()
+    one.push_linear(RingFloor { d: Desk.new(srv, id), u: move u })
+    let floor = std.sync.Mutex.new(Floor { ring: move one, poll: [] })
+    provide { OnFloor(srv, floor) } { ring_loop(srv, floor) }
+    let Floor { ring, .. } = std.sync.Mutex.into_inner(move floor)
+    ring.drain_with { move r =>
+        let RingFloor { d, u } = move r
+        ring_end(srv, mut d, mut u)
+        u.close()
+    }
     silence(srv, id)
     true
 }
 
-fn ring_loop(srv: Server, floor: std.sync.Mutex<RingFloor>) needs { Crypt, std.sys.Net, std.sys.Clock, System, Relief } {
+fn ring_loop(srv: Server, floor: std.sync.Mutex<Floor>) needs { Crypt, std.sys.Net, std.sys.Clock, System, Relief } {
     loop {
         let go = true
         let loan: Vec<Loan> = []
         std.sync.Mutex.with(floor) { mut f =>
-            go = ring_round(srv, mut f, false)
-            if go && f.d.parked.len() > 0 { if f.d.lend() is .Some(l) { loan.push(move l) } }
+            go = ring_round(srv, mut f.ring[0], false)
+            if go && f.ring[0].d.parked.len() > 0 { if f.ring[0].d.lend() is .Some(l) { loan.push(move l) } }
         }
         if !go { return }
         while loan.try_pop() is .Some(l) {
             run_loan(srv, mut l)
             loan.push(move l)
             std.sync.Mutex.with(floor) { mut f =>
-                if loan.try_pop() is .Some(x) { f.d.settle(srv, move x) }
-                if f.d.lend() is .Some(n) { loan.push(move n) }
+                if loan.try_pop() is .Some(x) { f.ring[0].d.settle(srv, move x) }
+                if f.ring[0].d.lend() is .Some(n) { loan.push(move n) }
             }
         }
     }
@@ -723,27 +727,18 @@ fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { Crypt, std.s
 
 struct PollFloor { d: Desk, p: std.sys.Poller }
 
-priv layer OnPoll(srv: view Server, floor: view std.sync.Mutex<PollFloor>): Relief needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System, Relief } {
-    fn ease() { ease_poll(srv, floor) }
-    fn tls(c: TlsConf) -> str { renewed(srv, c) }
-    fn doors(c: Conf) -> str { move_doors(srv, c) }
-    fn keys(c: KeyConf, other: bool) -> str { change_keys(srv, c, other) }
-}
-
-fn ease_poll(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System, Relief } {
-    std.sync.Mutex.with(floor) { mut f => provide { Inner(srv) } { let _ = poll_round(srv, mut f, true) } }
-}
-
 /// Serves clients by asking the system which sockets are ready. False when even that fails.
-pub fn run_poll(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System, Relief } {
+pub fn run_poll(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System } {
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
     let w = try { p.waker(std.sys.Token { raw: T_WAKE })? } catch { std.sys.IoError { .. } => { let _ = try std.sys.Poll.close(mut p); return false } }
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: Vec.new_linear(), poll: [move w] }) }
     if id == 0 { for i in 0..doors_of(srv) { tend_poll(srv, mut p, i) } }
-    let floor = std.sync.Mutex.new(PollFloor { d: Desk.new(srv, id), p: move p })
-    provide { OnPoll(srv, floor) } { poll_loop(srv, floor) }
-    let PollFloor { d, p } = std.sync.Mutex.into_inner(move floor)
+    let floor = std.sync.Mutex.new(Floor { ring: Vec.new_linear(), poll: [PollFloor { d: Desk.new(srv, id), p: move p }] })
+    provide { OnFloor(srv, floor) } { poll_loop(srv, floor) }
+    let Floor { ring, poll } = std.sync.Mutex.into_inner(move floor)
+    ring.drain_with { move r => let RingFloor { u, .. } = move r; u.close() }
+    let PollFloor { d, p } = poll.remove(0) ?? return true
     for i in 0..d.conns.len() {
         if d.conns[i].fd < 0 { continue }
         if d.conns[i].open { d.conns[i].leave(srv, mut d.cx) }
@@ -756,21 +751,21 @@ pub fn run_poll(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sy
     true
 }
 
-fn poll_loop(srv: Server, floor: std.sync.Mutex<PollFloor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, System, Relief } {
+fn poll_loop(srv: Server, floor: std.sync.Mutex<Floor>) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, System, Relief } {
     loop {
         let go = true
         let loan: Vec<Loan> = []
         std.sync.Mutex.with(floor) { mut f =>
-            go = poll_round(srv, mut f, false)
-            if go && f.d.parked.len() > 0 { if f.d.lend() is .Some(l) { loan.push(move l) } }
+            go = poll_round(srv, mut f.poll[0], false)
+            if go && f.poll[0].d.parked.len() > 0 { if f.poll[0].d.lend() is .Some(l) { loan.push(move l) } }
         }
         if !go { return }
         while loan.try_pop() is .Some(l) {
             run_loan(srv, mut l)
             loan.push(move l)
             std.sync.Mutex.with(floor) { mut f =>
-                if loan.try_pop() is .Some(x) { f.d.settle(srv, move x) }
-                if f.d.lend() is .Some(n) { loan.push(move n) }
+                if loan.try_pop() is .Some(x) { f.poll[0].d.settle(srv, move x) }
+                if f.poll[0].d.lend() is .Some(n) { loan.push(move n) }
             }
         }
     }

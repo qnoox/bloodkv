@@ -67,6 +67,32 @@ WHERE now.plan <> was.plan;
 
 `as_of` takes `'-10m'`, `'-1h'` or `'2026-01-31T12:00:00Z'`. The server builds the old state next to the current one, which takes a moment and as much memory as the keys need. How far back it goes depends on [how much history is kept](time-travel.md).
 
+## Rows that become keys
+
+The other way round, a file or an answer becomes keys in one line:
+
+```sql
+COPY 'users.csv' TO hashes('user:{id}');
+COPY (SELECT id, name, city FROM 'users.csv' WHERE city = 'Paris') TO json('paris:{id}') (EX 3600);
+```
+
+`{id}` is the column whose value goes there, and there may be several; `{{` stands for a `{`. The other columns become the fields. What is empty is left out.
+
+| | A row becomes | Columns |
+|---|---|---|
+| `hashes('user:{id}')` | the fields of a hash | any |
+| `json('order:{id}')` | a document | any, with lists and structs inside |
+| `strings('page:{id}')` | a string | one |
+| `zset('scores')` | a member | `score` and `member` |
+| `list('jobs')` | an element at the end | one |
+| `set('tags')` | a member | one |
+| `stream('events')` | an entry | `id` if you like, and any others |
+| `series('temp:{room}')` | a sample | `time` if you like, and `value` |
+
+`EX` lets the keys run out after so many seconds. A hash that is there already keeps its other fields, as with `HSET`.
+
+The rows are written once all of them have been read, as commands of whoever asks: with their rights, in the log and on every replica. It is no transaction: others see the first keys before the last ones are there. When a command is refused, for instance because the key is a list, it ends there, and what was written before stays.
+
 ## Tables
 
 `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page. `COPY orders TO 'shop.duckdb'` keeps one, in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
@@ -104,4 +130,10 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - An expression or a query can be nested 500 deep, in DuckDB 1000.
 - `0xFF` and `0b101` are numbers.
 - Both ways to write a lambda work: `lambda x: x + 1` and `x -> x + 1`.
+- Time zones are UTC and fixed offsets (`+02:00`, `Etc/GMT-2`), and names such as `Europe/Berlin` if the system knows them.
+- `hash(x)` gives other numbers, `version()` says BloodKV, and `current_setting` always gives text. `random()` and `uuid()` are not for secrets.
+- The format of `strftime` and `strptime` and separators may be columns, not only constants.
+- `avg` of intervals spreads the last microseconds, too. Which of several equal rows `arg_max(x, y, n)` takes can differ, and so can the order that `list_distinct` gives.
+- `damerau_levenshtein` refuses texts whose lengths multiply to more than 100 million.
+- Also not there: `VARIANT`, `GEOMETRY`, collations by language, and `pg_sleep`, with which a question could hold a thread for nothing.
 - Not there, and said so: triggers, secure views, extensions, `PARTITIONED BY` and `SORTED BY` for tables, `ALTER SEQUENCE`, `ALTER SCHEMA`, `DROP CONSTRAINT`, `ASOF SEMI` and `ASOF ANTI` joins.

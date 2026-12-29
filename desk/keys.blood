@@ -1,0 +1,174 @@
+/// Rows that become keys: `COPY (SELECT ...) TO hashes('user:{id}')`. The same names that show keys as tables take rows, with the
+/// name of a column where each key differs.
+namespace desk
+
+/// What somebody writes keys with. `lits` and `cols` take turns in the name of a key; `rest` are the columns that go into it.
+struct Pen { kind: str, lits: Vec<str>, cols: Vec<u64>, rest: Vec<(u64, str)>, score: u64 = 0, time: Option<u64> = .None, ex: Option<i64> = .None, o: std.bytes.Bytes, n: u64 = 0 }
+
+/// How much may add up before it is sent.
+const PEN_FULL: u64 = 1_048_576
+/// Sinks from here on are pens.
+const PENS: u64 = 1 << 40
+
+/// Which of these functions take rows.
+fn takes_rows(name: str) -> Option<str> { for x in ["hashes", "json", "strings", "zset", "list", "set", "stream", "series"] { if tables.same_word(name, x) { return .Some(x.clone()) } }; .None }
+
+fn Pen.new(kind: str, args: [tables.Value], with: tables.Options, fields: [tables.Field]) -> Pen fails { tables.Trouble } {
+    let of = if args.len() == 1 { text_of(args[0]) ?? "" } else { "" }
+    if of.is_empty() { fail oops("Binder Error: $kind() takes the name of the keys, like $kind('user:{id}') with a column in it") }
+    let p = Pen { kind: kind.clone(), lits: [], cols: [], rest: [], o: std.bytes.Bytes.new() }
+    let names: Vec<str> = []
+    for f in fields { names.push(f.name.clone()) }
+    // {id} is a column, {{x}} is {x}.
+    let d: [u8] = of
+    let lit = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if i + 1 < d.len() && d[i] == d[i + 1] && (d[i] == '{' || d[i] == '}') { lit.push_byte(d[i]); i += 2; continue }
+        if d[i] != '{' { lit.push_byte(d[i]); i += 1; continue }
+        let end = std.bytes.find_byte(d, i, d.len(), '}')
+        if end >= d.len() { fail oops("Binder Error: \"$of\": there is no } behind the {") }
+        let name = std.text.from_utf8_lossy(d[i + 1..end])
+        p.cols.push(place_of(fields, name) ?? fail oops("Binder Error: \"$of\": there is no column \"$name\". There are ${listed(names)}. {{ stands for a {"))
+        p.lits.push(std.text.from_utf8_lossy(lit))
+        lit.clear()
+        i = end + 1
+    }
+    p.lits.push(std.text.from_utf8_lossy(lit))
+    for x in with.v {
+        if tables.same_word(x.0, "ex") || tables.same_word(x.0, "expire") { if x.1 is .Int { v } && v > 0 { p.ex = .Some(v) } else { fail oops("Binder Error: EX is a number of seconds") } }
+        else { fail oops("Binder Error: $kind() has no option ${x.0}. There is EX, the seconds until the keys run out") }
+    }
+    for j in 0..fields.len() { if !p.cols.contains(j) { p.rest.push((j, fields[j].name.clone())) } }
+    if p.cols.is_empty() && (kind == "hashes" || kind == "json" || kind == "strings") { fail oops("Binder Error: every row needs a key of its own: $kind('$of:{${if names.len() > 0 { names[0].clone() } else { "id" }}}')") }
+    match kind {
+        "strings" | "list" => p.only("value")?
+        "set" => p.only("member")?
+        "zset" => { p.score = p.pick("score")?; p.only("member")? }
+        "series" => { p.time = p.pick_maybe("time"); p.only("value")? }
+        "stream" => { p.time = p.pick_maybe("id"); if p.time.is_some() { let _ = p.pick_maybe("time") }; if p.rest.is_empty() { fail oops("Binder Error: an entry needs a field") } }
+        _ => if p.rest.is_empty() { fail oops("Binder Error: there are no columns left for what is in the key") }
+    }
+    p
+}
+
+fn listed(v: [str]) -> str { let t = ""; for i in 0..v.len() { t = if i == 0 { v[i].clone() } else { "$t, ${v[i]}" } }; t }
+
+/// Takes a column out of the rest.
+fn Pen.pick_maybe(mut p: Pen, name: str) -> Option<u64> {
+    for i in 0..p.rest.len() { if tables.same_word(p.rest[i].1, name) { let j = p.rest[i].0; let _ = try p.rest.remove(i); return .Some(j) } }
+    .None
+}
+fn Pen.pick(mut p: Pen, name: str) -> u64 fails { tables.Trouble } { p.pick_maybe(name) ?? fail oops("Binder Error: ${p.kind}() needs a column \"$name\"") }
+/// Leaves nothing but the column with this name. When there is only one, its name does not matter.
+fn Pen.only(mut p: Pen, name: str) fails { tables.Trouble } {
+    if p.rest.len() == 1 { return }
+    for x in p.rest { if tables.same_word(x.1, name) {
+        let others: Vec<str> = []
+        for y in p.rest { if y.0 != x.0 { others.push(y.1.clone()) } }
+        fail oops("Binder Error: ${p.kind}() has no place for ${listed(others)}")
+    } }
+    fail oops("Binder Error: ${p.kind}() needs a column \"$name\"")
+}
+
+/// A command with this many words, and one word.
+fn Pen.command(mut p: Pen, n: u64, name: str) { p.o.push_bytes("*$n\r\n"); p.word(name); p.n += 1 }
+fn Pen.word(mut p: Pen, d: [u8]) { p.o.push_bytes("$$${d.len()}\r\n"); p.o.push_bytes(d); p.o.push_bytes(b"\r\n") }
+/// What is in a row, as text; nothing for NULL.
+fn plain_text(c: tables.Col, i: u64) -> Option<Vec<u8>> {
+    if c.is_null(i) { return .None }
+    match c.type.kind {
+        .Text | .Json | .Blob => .Some(std.slice.to_vec(c.text(i)))
+        .List | .Array | .Struct | .Map => { let o = std.bytes.Bytes.new(); cell_json(c, i, mut o); .Some(std.slice.to_vec(o)) }
+        _ => { let o = std.bytes.Bytes.new(); c.show(i, mut o); .Some(std.slice.to_vec(o)) }
+    }
+}
+
+/// A value as JSON, with the names of what has some.
+pub fn cell_json(c: tables.Col, i: u64, mut o: std.bytes.Bytes) {
+    if c.is_null(i) { o.push_bytes(b"null"); return }
+    match c.type.kind {
+        .Bool => o.push_bytes(if c.ints[i] != 0 { b"true"[..] } else { b"false"[..] })
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => o.push_bytes("${c.ints[i]}")
+        .F32 | .F64 => if c.reals[i].is_finite() { c.show(i, mut o) } else { o.push_bytes(b"null") }
+        .U64 | .I128 | .U128 | .Decimal => c.show(i, mut o)
+        .Json => o.push_bytes(c.text(i))
+        .List | .Array => { let s = c.spans[i]; o.push_byte('['); for j in 0..s.len.to_u64() { if j > 0 { o.push_byte(',') }; cell_json(c.kids[0], s.at.to_u64() + j, mut o) }; o.push_byte(']') }
+        .Struct => { o.push_byte('{'); for j in 0..c.kids.len() { if j > 0 { o.push_byte(',') }; std.json.push_str(mut o, c.type.kids[j].name); o.push_byte(':'); cell_json(c.kids[j], i, mut o) }; o.push_byte('}') }
+        .Map => {
+            let s = c.spans[i]
+            o.push_byte('{')
+            for j in 0..s.len.to_u64() { if j > 0 { o.push_byte(',') }; let at = s.at.to_u64() + j; let k = plain_text(c.kids[0].kids[0], at) ?? []; std.json.push_str(mut o, std.text.from_utf8_lossy(k)); o.push_byte(':'); cell_json(c.kids[0].kids[1], at, mut o) }
+            o.push_byte('}')
+        }
+        _ => std.json.push_str(mut o, std.text.from_utf8_lossy(plain_text(c, i) ?? []))
+    }
+}
+
+fn Pen.add(mut p: Pen, b: tables.Batch) needs { Far } fails { tables.Trouble } {
+    for i in 0..b.n {
+        let key = std.bytes.Bytes.new()
+        for j in 0..p.cols.len() {
+            key.push_bytes(p.lits[j])
+            key.push_bytes(plain_text(b.cols[p.cols[j]], i) ?? fail oops("Invalid Input Error: a row has nothing where its key needs something"))
+        }
+        key.push_bytes(p.lits[p.cols.len()])
+        let first = p.rest[0].0
+        let some = true
+        match p.kind {
+            "hashes" | "stream" => {
+                let v: Vec<Vec<u8>> = []
+                for x in p.rest { if plain_text(b.cols[x.0], i) is .Some(t) { v.push(std.bytes.of_str(x.1)); v.push(move t) } }
+                some = v.len() > 0
+                if !some { continue }
+                if p.kind == "stream" {
+                    let id: Option<Vec<u8>> = if p.time is .Some(j) { plain_text(b.cols[j], i) } else { .None }
+                    p.command(v.len() + 3, "XADD"); p.word(key); p.word(id ?? std.bytes.of_str("*"))
+                } else { p.command(v.len() + 2, "HSET"); p.word(key) }
+                for t in v { p.word(t) }
+            }
+            "json" => {
+                let o = std.bytes.Bytes.new()
+                for j in 0..p.rest.len() { o.push_byte(if j == 0 { '{' } else { ',' }); std.json.push_str(mut o, p.rest[j].1); o.push_byte(':'); cell_json(b.cols[p.rest[j].0], i, mut o) }
+                o.push_byte('}')
+                p.command(4, "JSON.SET"); p.word(key); p.word("$"); p.word(o)
+            }
+            _ => {
+                let t = plain_text(b.cols[first], i) ?? continue
+                match p.kind {
+                    "strings" => { p.command(3, "SET"); p.word(key); p.word(t) }
+                    "list" => { p.command(3, "RPUSH"); p.word(key); p.word(t) }
+                    "set" => { p.command(3, "SADD"); p.word(key); p.word(t) }
+                    "zset" => { let s = plain_text(b.cols[p.score], i) ?? fail oops("Invalid Input Error: a member has no score"); p.command(4, "ZADD"); p.word(key); p.word(s); p.word(t) }
+                    _ => {
+                        let at = std.bytes.of_str("*")
+                        if p.time is .Some(j) { at = stamp_ms(b.cols[j], i) ?? fail oops("Invalid Input Error: a sample has no time") }
+                        p.command(4, "TS.ADD"); p.word(key); p.word(at); p.word(t)
+                    }
+                }
+            }
+        }
+        if p.ex is .Some(s) { p.command(3, "EXPIRE"); p.word(key); p.word("$s") }
+        if p.o.len() > PEN_FULL { p.send()? }
+    }
+}
+
+/// ms since 1970, from a time or a number that is that already.
+fn stamp_ms(c: tables.Col, i: u64) -> Option<Vec<u8>> {
+    if c.is_null(i) { return .None }
+    match c.type.kind {
+        .Date => .Some(std.bytes.of_str("${c.ints[i] * 86_400_000}"))
+        .StampS => .Some(std.bytes.of_str("${c.ints[i] * 1000}"))
+        .Stamp | .StampTz => .Some(std.bytes.of_str("${c.ints[i] / 1000}"))
+        .StampNs => .Some(std.bytes.of_str("${c.ints[i] / 1_000_000}"))
+        _ => plain_text(c, i)
+    }
+}
+
+fn Pen.send(mut p: Pen) needs { Far } fails { tables.Trouble } {
+    if p.n == 0 { return }
+    let n = p.n
+    let o = std.mem.take(mut p.o)
+    p.n = 0
+    Far.tell(o, n)?
+}

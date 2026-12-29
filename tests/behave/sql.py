@@ -80,6 +80,79 @@ def test_live_keys():
         eq(ask(c, "SELECT count(*) FROM keys(db = 0)"), [[108]])
 
 
+def test_rows_become_keys():
+    d = folder()
+    with Server("--sql-dir", d) as s:
+        c = s.conn()
+        eq(ask(c, "COPY (SELECT * FROM 'a.csv') TO hashes('person:{id}')"), [[2]])
+        eq(c.call("HGETALL", "person:1"), [b"name", b"Ana"])
+        eq(ask(c, "COPY 'a.csv' TO hashes('p:{name}') (EX 100)"), [[2]])
+        eq(c.call("KEYS", "p:*") and sorted(c.call("KEYS", "p:*")), [b"p:Ana", b"p:Bo"])
+        assert 90 < c.call("TTL", "p:Bo") <= 100
+        eq(ask(c, "COPY (SELECT * FROM 'p.ndjson') TO json('doc:{id}')"), [[2]])
+        eq(json.loads(c.call("JSON.GET", "doc:1")), {"tags": ["x", "y"]})
+        # What is asked about comes back the same.
+        ask(c, "COPY (SELECT 1 AS id, {'a': [1.5, NULL], 'b': true} AS x, MAP {'k': DATE '2026-01-02'} AS m, 'ü\"' AS t, 9007199254740993 AS n) TO json('j:{id}')")
+        eq(json.loads(c.call("JSON.GET", "j:1")), {"x": {"a": [1.5, None], "b": True}, "m": {"k": "2026-01-02"}, "t": 'ü"', "n": 9007199254740993})
+        # Nothing where there is nothing, and a row without any field makes no key.
+        ask(c, "COPY (VALUES (1, 'x', NULL), (2, NULL, 5), (3, NULL, NULL)) TO hashes('n:{col0}')")
+        eq([c.call("HGETALL", "n:%d" % i) for i in (1, 2, 3)], [[b"col1", b"x"], [b"col2", b"5"], []])
+        ask(c, "COPY (SELECT range AS i, 'v' || range AS v FROM range(3)) TO strings('{{s}}:{i}')"); eq(c.call("GET", "{s}:2"), b"v2")
+        ask(c, "COPY (SELECT range * 1.5 AS score, 'm' || range AS member FROM range(3)) TO zset('z')"); eq(c.call("ZRANGE", "z", 0, -1, "WITHSCORES"), [b"m0", b"0", b"m1", b"1.5", b"m2", b"3"])
+        ask(c, "COPY (SELECT range % 2 AS k, range FROM range(5)) TO list('l:{k}')"); eq(c.call("LRANGE", "l:0", 0, -1), [b"0", b"2", b"4"])
+        ask(c, "COPY (SELECT range % 2 AS member FROM range(5)) TO set('s')"); eq(sorted(c.call("SMEMBERS", "s")), [b"0", b"1"])
+        ask(c, "COPY (SELECT range + 1 || '-0' AS id, range AS a FROM range(2)) TO stream('x')"); eq(c.call("XRANGE", "x", "-", "+"), [[b"1-0", [b"a", b"0"]], [b"2-0", [b"a", b"1"]]])
+        ask(c, "COPY (SELECT TIMESTAMP '2026-01-01' + INTERVAL (range) SECOND AS time, range / 4 AS value FROM range(3)) TO series('t')")
+        eq([x[0] for x in c.call("TS.RANGE", "t", "-", "+")], [1767225600000, 1767225601000, 1767225602000])
+        # There and back: a copy under other names.
+        users(c)
+        ask(c, "COPY (SELECT * FROM hashes('user:*')) TO hashes('copy:{key}')")
+        eq(ask(c, "SELECT count(*) FROM hashes('user:*') a JOIN hashes('copy:*') b ON b.key = 'copy:' || a.key AND a.name = b.name AND a.age = b.age AND a.land = b.land"), [[100]])
+        # A hundred thousand, while others go on.
+        slow, o = 0, s.conn()
+        t = threading.Thread(target=lambda: ask(s.conn(), "COPY (SELECT range AS id, 'name ' || range AS name, range % 7 AS n FROM range(100000)) TO hashes('many:{id}')")); t.start()
+        while t.is_alive(): at = time.time(); o.call("GET", "{s}:1"); slow = max(slow, time.time() - at)
+        t.join(); eq(ask(c, "SELECT count(*), sum(n)::BIGINT FROM hashes('many:*')"), [[100000, sum(i % 7 for i in range(100000))]])
+        assert slow < 0.5, slow
+        for q, why in (
+            ("COPY 'a.csv' TO hashes('person')", "every row needs a key of its own"), ("COPY 'a.csv' TO hashes('x:{nobody}')", "there is no column \"nobody\""), ("COPY 'a.csv' TO hashes('x:{id')", "there is no }"),
+            ("COPY 'a.csv' TO hashes('x:{id}') (FORMAT csv)", "has no option"), ("COPY 'a.csv' TO zset('x:{id}')", "needs a column \"score\""), ("COPY 'a.csv' TO hashes()", "takes the name of the keys"),
+            ("COPY (SELECT 1 AS id, 2 AS id) TO hashes('x:{id}{id}{id_1}')", "no columns left"), ("COPY (SELECT NULL AS id, 1 AS a) TO hashes('x:{id}')", "nothing where its key"),
+            ("COPY (SELECT 'z' AS k, 'one' AS v) TO hashes('{k}')", "WRONGTYPE"),
+        ): fails(c.call("SQL", q), "ERR"); assert why in str(c.call("SQL", q)), (q, c.call("SQL", q))
+        eq(c.call("KEYS", "x:*"), [])
+        # Whoever may ask may not change what they may not change.
+        c.call("ACL", "SETUSER", "ann", "on", ">pw", "~*", "+@read", "+sql"); c.call("ACL", "SETUSER", "bob", "on", ">pw", "~bob:*", "+@all")
+        a, b = s.conn(), s.conn(); a.call("AUTH", "ann", "pw"); b.call("AUTH", "bob", "pw")
+        assert "NOPERM" in str(a.call("SQL", "COPY (SELECT 1 AS id, 2 AS a) TO hashes('ann:{id}')")); assert "NOPERM" in str(b.call("SQL", "COPY (SELECT 1 AS id, 2 AS a) TO hashes('ann:{id}')"))
+        eq(c.call("EXISTS", "ann:1"), 0); ask(b, "COPY (SELECT 1 AS id, 2 AS a) TO hashes('bob:{id}')"); eq(c.call("HGET", "bob:1", "a"), b"2")
+        # Not by a link, not by an agent, not by a board.
+        q = "COPY (SELECT 1 AS id, 2 AS a) TO hashes('web:{id}')"
+        try: got = urllib.request.urlopen("http://127.0.0.1:%d/sql/%s" % (s.port, urllib.request.quote(q, safe=""))).read().decode()
+        except urllib.error.HTTPError as e: got = e.read().decode()
+        assert "Permission Error" in got, got
+        fails(c.call("SQL", json.dumps({"query": q, "readonly": True})), "ERR Permission Error"); eq(c.call("EXISTS", "web:1"), 0)
+        c.call("SELECT", 3); ask(c, q); eq(c.call("DBSIZE"), 1)
+        # The command line hands them to its server.
+        tool("-p", str(s.port), "COPY 'a.csv' TO hashes('cli:{id}')", cwd=d); c.call("SELECT", 0); eq(c.call("HGETALL", "cli:2"), [b"name", b"Bo"])
+        assert "WRONGTYPE" in tool("-p", str(s.port), "COPY (SELECT 'z' AS k, 1 AS v) TO hashes('{k}')", bad=True)
+
+
+def test_rows_that_stay():
+    """They are in the log like any other command, and a replica has them but does not take any."""
+    d = tempfile.mkdtemp(prefix="bloodkv-sql-", dir=os.environ.get("TMPDIR"))
+    q = "COPY (SELECT range AS id, range * 2 AS n FROM range(5000)) TO hashes('k:{id}')"
+    s = Server("--appendonly", "yes", "--appendfsync", "always", dir=d)
+    try:
+        c = s.conn(); ask(c, q)
+        with Server("--replicaof", "127.0.0.1 %d" % s.port) as r:
+            x = r.conn(); until(lambda: x.call("DBSIZE") == 5000)
+            assert "READONLY" in str(x.call("SQL", "COPY (SELECT 1 AS id, 2 AS n) TO hashes('no:{id}')"))
+    finally: s.kill()
+    with Server("--appendonly", "yes", dir=d) as s:
+        eq(ask(s.conn(), "SELECT count(*), sum(n)::BIGINT FROM hashes('k:*')"), [[5000, 5000 * 4999]])
+
+
 def test_one_moment():
     """Money moves between hashes all the time; the sum must always be the same."""
     with Server("--threads", "3") as s:
@@ -258,7 +331,7 @@ def test_the_guides():
         c.call("HSET", "user:1", "plan", "free")
         go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
-        go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'")
+        go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'; COPY (SELECT i AS id, 'n' || i AS name, 'Paris' AS city FROM range(3) r(i)) TO 'users.csv'")
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
         n = 0
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
@@ -267,7 +340,7 @@ def test_the_guides():
                 q = q.replace("'-1h'", "'-1s'").replace("s3://shop/", "")
                 try: got = go(q)
                 except AssertionError as e: raise AssertionError(f"{guide}: {q}\n{e}")
-                assert len(got.splitlines()) > 1, (guide, q, got); n += 1
+                assert "COPY" in q or len(got.splitlines()) > 1, (guide, q, got); n += 1
         assert n > 4, n
         # what the table of the guide says about each function
         for q, want in (("keys('user:*')", "key,type,expires,bytes,items"), ("hashes('page:*')", "key,title"), ("fields('page:*')", "key,field,value"), ("json('order:*')", "key,id,sum"), ("strings('page:*')", "key,value"),
