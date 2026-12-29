@@ -189,6 +189,19 @@ def test_readers_that_do_not_read():
 
 
 @both
+def test_the_list_says_why_somebody_goes():
+    """What a client is owed can be seen until it is cut off for it, and is not wiped a moment before."""
+    with Server("--client-output-buffer-limit", "pubsub 1mb 0 0") as s:
+        c, tops = s.client(), []
+        for _ in range(8):
+            sub = s.client(); sub.call("subscribe", "ch"); last = top = 0
+            while m := re.search(rb"omem=(\d+)[^\n]* cmd=subscribe", c.call("client", "list")): last = int(m[1]); top = max(top, last); c.call("publish", "ch", "x" * 10_000)
+            assert top < 500_000 or last > top - 100_000, (last, top) # on a busy machine many may come at once, and nothing is seen at all
+            tops.append(top)
+        assert max(tops) > 500_000, tops
+
+
+@both
 def test_memory_of_all_clients():
     with Server("--maxmemory-clients", "3mb") as s:
         c = s.client()

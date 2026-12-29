@@ -127,9 +127,10 @@ if docker info > /dev/null 2>&1; then
   while read -r from kind setup; do
     set -- "$t"/pk/*."$kind"; [ -e "$1" ] || continue
     image=bloodkv-try-$(echo "$from" | tr -c 'a-z0-9\n' -)
+    # Docker sets up the network itself, and systemd would wait forever to do it.
     docker build -q ${DOCKER_BUILD:-} -t "$image" - > "$t/said" 2>&1 <<X || bad "$from: no image"
 FROM $from
-RUN $setup
+RUN $setup && ln -sf /dev/null /etc/systemd/system/systemd-networkd-wait-online.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]
 X
