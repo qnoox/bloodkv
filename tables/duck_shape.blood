@@ -1,0 +1,150 @@
+/// GEOMETRY of a DuckDB file, shown as `POINT (1 2)`.
+namespace tables
+
+/// A shape as DuckDB writes it: `POINT (1 2)`.
+fn dk_shape(d: [u8], mut o: std.bytes.Bytes) fails { Trouble } { let at = dk_wkb(d, 0, false, 0, mut o)?; if at != d.len() { fail dk_bad("a GEOMETRY is wrong") } }
+
+const DK_SHAPES: [str; 8] = ["", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"]
+
+/// Shows what begins at `at` and gives where it ends. Within a MULTI the names are left out.
+fn dk_wkb(d: [u8], at: u64, bare: bool, deep: u64, mut o: std.bytes.Bytes) -> u64 fails { Trouble } {
+    let bad = dk_bad("a GEOMETRY is wrong")
+    if at + 9 > d.len() || d[at] != 1 || deep > DK_DEEP { fail bad }
+    let x = std.bytes.load_u32_le(d, at + 1).to_u64()
+    let (kind, more) = (x % 1000, x / 1000)
+    if kind == 0 || kind > 7 || more > 3 { fail bad }
+    let dims: u64 = [2u64, 3, 3, 4][more]
+    if !bare { o.push_str(DK_SHAPES[kind]); o.push_str([" ", " Z ", " M ", " ZM "][more]) }
+    let i = at + 5
+    if kind == 1 {
+        if i + dims * 8 > d.len() { fail bad }
+        let x = std.f64.from_bits(std.bytes.load_u64_le(d, i))
+        if x.is_nan() { o.push_str("EMPTY") } else { o.push_byte('('); dk_corner(d, i, dims, mut o); o.push_byte(')') }
+        return i + dims * 8
+    }
+    let n = std.bytes.load_u32_le(d, i).to_u64()
+    i += 4
+    if n == 0 { o.push_str("EMPTY"); return i }
+    if n > (d.len() - i) / 4 { fail bad }
+    o.push_byte('(')
+    for j in 0..n {
+        if j > 0 { o.push_str(", ") }
+        if kind == 2 { if i + dims * 8 > d.len() { fail bad }; dk_corner(d, i, dims, mut o); i += dims * 8 } else if kind == 3 {
+            if i + 4 > d.len() { fail bad }
+            let m = std.bytes.load_u32_le(d, i).to_u64()
+            i += 4
+            if m > (d.len() - i) / (dims * 8) { fail bad }
+            o.push_byte('(')
+            for k in 0..m { if k > 0 { o.push_str(", ") }; dk_corner(d, i, dims, mut o); i += dims * 8 }
+            o.push_byte(')')
+        } else if kind == 4 {
+            if i + 5 + dims * 8 > d.len() { fail bad }
+            dk_corner(d, i + 5, dims, mut o)
+            i += 5 + dims * 8
+        } else { i = dk_wkb(d, i, kind < 7, deep + 1, mut o)? }
+    }
+    o.push_byte(')')
+    i
+}
+
+fn dk_corner(d: [u8], at: u64, dims: u64, mut o: std.bytes.Bytes) {
+    for i in 0..dims {
+        if i > 0 { o.push_byte(' ') }
+        let x = std.f64.from_bits(std.bytes.load_u64_le(d, at + i * 8))
+        // A whole number has no point here.
+        if x == x.trunc() && x.abs() < 1.0e15 { o.push_i64(x.to_i64()) } else { push_real(mut o, x, false) }
+    }
+}
+
+/// How DuckDB takes shapes apart: points, or lists of them, or lists of those. The kind is the lower half of `shape`.
+fn dk_shape_plan(shape: u64) -> DkPlan fails { Trouble } {
+    let kind = shape & 15
+    if kind < 1 || kind > 6 || (shape >> 4 != 1 && shape >> 4 != 2 && shape >> 4 != 4 && shape >> 4 != 6) { fail dk_bad("a GEOMETRY is kept in a way that is not known") }
+    let kids: Vec<DkPlan> = []
+    let fields: Vec<Field> = []
+    for _ in 0..dk_dims(shape >> 4) { kids.push(dk_plan(23, .F64, .F64)); fields.push(Field { name: "", type: of(.F64) }) }
+    let p = DkPlan { type: record(move fields), keep: .Kids, id: 100, kids: move kids }
+    for _ in 0..[0u64, 0, 1, 2, 1, 2, 3][kind] { p = DkPlan { type: list(p.type.clone()), keep: .List, id: 101, kids: [p.clone()] } }
+    p
+}
+fn dk_dims(more: u64) -> u64 { if more == 1 { 2 } else if more == 6 { 4 } else { 3 } }
+
+/// Puts the next rows of a column of shapes together again.
+fn dk_shapes(mut f: DkFile, mut c: DkCol, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    let x = Col.new(dk_shape_plan(c.shape)?.type.clone())
+    c.kids[0].at = c.at
+    dk_read(mut f, mut c.kids[0], n, mut x)?
+    let more: u64 = match c.shape >> 4 { 1 => 0, 2 => 1000, 4 => 2000, _ => 3000 }
+    o.n = n
+    for i in 0..n {
+        let at = o.data.len()
+        if !x.is_null(i) { dk_push_shape(x, i, (c.shape & 15) + more, mut o.data) }
+        o.push_part(at, o.data.len() - at)
+        if x.is_null(i) { o.mark(i) }
+    }
+}
+
+fn dk_push_shape(c: Col, i: u64, kind: u64, mut o: std.bytes.Bytes) {
+    o.push_byte(1)
+    o.push_u32_le(kind.to_u32())
+    let more = kind / 1000 * 1000
+    match kind % 1000 {
+        1 => dk_push_corner(c, i, mut o)
+        2 => dk_push_corners(c, i, mut o)
+        3 => dk_push_rings(c, i, mut o)
+        x => {
+            let p = c.spans[i]
+            o.push_u32_le(p.len)
+            for j in p.at..p.at + p.len { dk_push_shape(c.kids[0], j.to_u64(), x - 3 + more, mut o) }
+        }
+    }
+}
+fn dk_push_corner(c: Col, i: u64, mut o: std.bytes.Bytes) { for k in c.kids { o.push_u64_le(k.reals[i].to_bits()) } }
+fn dk_push_corners(c: Col, i: u64, mut o: std.bytes.Bytes) { let p = c.spans[i]; o.push_u32_le(p.len); for j in p.at..p.at + p.len { dk_push_corner(c.kids[0], j.to_u64(), mut o) } }
+fn dk_push_rings(c: Col, i: u64, mut o: std.bytes.Bytes) { let p = c.spans[i]; o.push_u32_le(p.len); for j in p.at..p.at + p.len { dk_push_corners(c.kids[0], j.to_u64(), mut o) } }
+
+/// Shapes as they were kept before 1.5: 8 bytes and perhaps the outermost points come first, and the kinds count from 0.
+fn dk_new_shape(d: [u8]) -> Vec<u8> fails { Trouble } {
+    let bad = dk_bad("a GEOMETRY is wrong")
+    if d.len() < 16 { fail bad }
+    let flags = d[1].to_u64()
+    if flags & 0xc0 != 0 { fail Trouble { msg: "the DuckDB file has a GEOMETRY of a version that is not known" } }
+    let dims = 2 + (flags & 1) + ((flags >> 1) & 1)
+    let more = (flags & 1) * 1000 + ((flags >> 1) & 1) * 2000
+    let at = 8 + (if flags & 4 != 0 { dims * 8 } else { 0 })
+    let o: Vec<u8> = []
+    while at < d.len() {
+        if at + 8 > d.len() { fail bad }
+        let kind = std.bytes.load_u32_le(d, at).to_u64() + 1
+        let n = std.bytes.load_u32_le(d, at + 4).to_u64()
+        at += 8
+        if kind > 7 || n > d.len() { fail bad }
+        o.push(1)
+        o.push_u32_le((kind + more).to_u32())
+        if kind == 1 {
+            if n == 0 { for _ in 0..dims { o.push_u64_le(std.f64.NAN.to_bits()) }; continue }
+            if at + dims * 8 > d.len() { fail bad }
+            o.push_bytes(d[at..at + dims * 8])
+            at += dims * 8
+            continue
+        }
+        o.push_u32_le(n.to_u32())
+        if kind == 2 {
+            if n * dims * 8 > d.len() - at { fail bad }
+            o.push_bytes(d[at..at + n * dims * 8])
+            at += n * dims * 8
+        } else if kind == 3 {
+            let sizes = at
+            at += (n + n % 2) * 4
+            if at > d.len() { fail bad }
+            for i in 0..n {
+                let m = std.bytes.load_u32_le(d, sizes + i * 4).to_u64()
+                if m * dims * 8 > d.len() - at { fail bad }
+                o.push_u32_le(m.to_u32())
+                o.push_bytes(d[at..at + m * dims * 8])
+                at += m * dims * 8
+            }
+        }
+    }
+    o
+}

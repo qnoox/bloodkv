@@ -1,0 +1,299 @@
+/// The rows of a group before they are written, column by column, and how they are packed.
+namespace tables
+
+struct DkHold {
+    plan: DkPlan
+    n: u64 = 0
+    holes: u64 = 0                  // how many have no value
+    nulls: Vec<u64> = []            // a bit for each of those
+    raw: Vec<u64> = []              // numbers as they lie in a file; of lists and texts where they end
+    top: Vec<u64> = []
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    kids: Vec<DkHold> = []
+}
+
+/// How the type of a column is kept. TIMESTAMP_NS and the like are there since the first version, TIME_NS is not.
+fn dk_plan_of(t: Type) -> DkPlan {
+    let kids: Vec<DkPlan> = []
+    let (keep, id): (DkKeep, u64) = match t.kind {
+        .Nothing => (.I32, 13), .Bool => (.Bool, 10), .I8 => (.I8, 11), .I16 => (.I16, 12), .I32 => (.I32, 13), .I64 => (.I64, 14), .I128 => (.I128, 50)
+        .U8 => (.U8, 28), .U16 => (.U16, 29), .U32 => (.U32, 30), .U64 => (.U64, 31), .U128 => (.U128, 49), .F32 => (.F32, 22), .F64 => (.F64, 23)
+        .Decimal => (if t.width <= 4 { .I16 } else if t.width <= 9 { .I32 } else if t.width <= 18 { .I64 } else { .I128 }, 21)
+        .Text | .Json => (.Bytes, 25), .Blob => (.Bytes, 26), .Bits => (.Bytes, 36), .Uuid => (.I128, 54)
+        .Date => (.I32, 15), .Time => (.I64, 16), .TimeNs => (.I64, 35), .TimeTz => (.U64, 34)
+        .StampS => (.I64, 17), .StampMs => (.I64, 18), .Stamp => (.I64, 19), .StampNs => (.I64, 20), .StampTz => (.I64, 32), .Interval => (.Span, 27)
+        .Enum => (if t.names.len() <= 255 { .U8 } else if t.names.len() <= 65535 { .U16 } else { .U32 }, 104)
+        .List => { kids.push(dk_plan_of(t.kids[0].type)); (.List, 101) }
+        .Array => { kids.push(dk_plan_of(t.kids[0].type)); (.Array, 108) }
+        .Map => { kids.push(dk_plan_of(record([Field { name: "key", type: t.kids[0].type.clone() }, Field { name: "value", type: t.kids[1].type.clone() }]))); (.List, 102) }
+        .Struct => { for k in t.kids { kids.push(dk_plan_of(k.type)) }; (.Kids, 100) }
+        .Union => { kids.push(dk_plan_of(of(.U8))); for k in t.kids { kids.push(dk_plan_of(k.type)) }; (.Kids, 107) }
+    }
+    DkPlan { type: t.clone(), keep, id, kids: move kids }
+}
+
+/// Tells a type.
+fn DkPlan.push(p: DkPlan, mut o: std.bytes.Bytes) {
+    let t = p.type
+    dk_id(mut o, 100)
+    dk_num(mut o, p.id)
+    let info: u64 = match t.kind { .Decimal => 2, .Json => 1, .List | .Map => 4, .Struct | .Union => 5, .Enum => 6, .Array => 9, _ => 0 }
+    if info > 0 {
+        dk_id(mut o, 101)
+        o.push_byte(1)
+        dk_id(mut o, 100)
+        dk_num(mut o, info)
+        match t.kind {
+            .Decimal => { dk_id(mut o, 200); dk_num(mut o, t.width.to_u64()); if t.scale > 0 { dk_id(mut o, 201); dk_num(mut o, t.scale.to_u64()) } }
+            .Json => { dk_id(mut o, 101); dk_text(mut o, b"JSON") }
+            .List | .Map => { dk_id(mut o, 200); p.kids[0].push(mut o) }
+            .Array => { dk_id(mut o, 200); p.kids[0].push(mut o); dk_id(mut o, 201); dk_num(mut o, t.size) }
+            .Enum => { dk_id(mut o, 200); dk_num(mut o, t.names.len()); dk_id(mut o, 201); dk_num(mut o, t.names.len()); for x in t.names { dk_text(mut o, std.bytes.of_str(x)) } }
+            _ => {
+                dk_id(mut o, 200)
+                dk_num(mut o, p.kids.len())
+                for i in 0..p.kids.len() {
+                    // The first field of a UNION is the tag, without a name.
+                    dk_id(mut o, 0)
+                    let name = if t.kind == .Struct { t.kids[i].name.clone() } else if i > 0 { t.kids[i - 1].name.clone() } else { "" }
+                    dk_text(mut o, std.bytes.of_str(name))
+                    dk_id(mut o, 1)
+                    p.kids[i].push(mut o)
+                    dk_end(mut o)
+                }
+            }
+        }
+        dk_end(mut o)
+    }
+    dk_end(mut o)
+}
+
+fn dk_hold(move p: DkPlan) -> DkHold { let kids: Vec<DkHold> = []; for k in p.kids { kids.push(dk_hold(k.clone())) }; DkHold { plan: move p, kids: move kids } }
+
+fn DkHold.clear(mut h: DkHold) { h.n = 0; h.holes = 0; h.nulls.clear(); h.raw.clear(); h.top.clear(); h.text.clear(); for k in mut h.kids { k.clear() } }
+
+/// Roughly how much memory the rows take. Texts count for more: they grow in large steps, and are copied into blocks.
+fn DkHold.size(h: DkHold) -> u64 { let n = (h.raw.len() + h.top.len()) * 8 + h.text.len() * 4; for k in h.kids { n += k.size() }; n }
+
+/// Notes that row `i` has no value, nor anything within it.
+fn DkHold.void(mut h: DkHold, i: u64) {
+    while h.nulls.len() <= i >> 6 { h.nulls.push(0) }
+    let bit = 1u64 << (i & 63).to_u32()
+    if h.nulls[i >> 6] & bit != 0 { return }
+    h.nulls[i >> 6] = h.nulls[i >> 6] | bit
+    h.holes += 1
+    if h.plan.keep == .Kids { for k in mut h.kids { k.void(i) } }
+    if h.plan.keep == .Array { let n = h.plan.type.size; for j in i * n..(i + 1) * n { h.kids[0].void(j) } }
+}
+
+fn DkHold.empty(h: DkHold, i: u64) -> bool { i >> 6 < h.nulls.len() && (h.nulls[i >> 6] >> (i & 63).to_u32()) & 1 != 0 }
+
+/// Adds `n` rows of `c` from row `from` on.
+fn DkHold.add(mut h: DkHold, c: Col, from: u64, n: u64) fails { Trouble } {
+    let was = h.n
+    let to = from + n
+    match h.plan.keep {
+        .Never | .Bits => {}
+        .F32 => for i in from..to { h.raw.push(c.reals[i].to_f32().to_bits().to_u64()) }
+        .F64 => for i in from..to { h.raw.push(c.reals[i].to_bits()) }
+        .I128 | .U128 => { let turn: i64 = if c.type.kind == .Uuid { std.i64.MIN } else { 0 }; for i in from..to { let x = c.wides[i]; h.raw.push(x.lo); h.top.push((x.hi ^ turn).to_u64()) } }
+        .Span => for i in from..to { let (months, days, us) = c.wides[i].span3(); h.raw.push((months.to_i64().to_u64() & 0xffff_ffff) | (days.to_i64().to_u64() << 32)); h.top.push(us.to_u64()) }
+        .Bytes => for i in from..to {
+            if h.plan.id == 36 { dk_bits_in(c.text(i), mut h.text) } else { h.text.push_bytes(c.text(i)) }
+            h.raw.push(h.text.len())
+        }
+        .List | .Array => dk_hold_lists(mut h, c, from, n)?
+        .Kids => {
+            if c.type.kind == .Union {
+                for i in from..to { h.kids[0].raw.push(c.ints[i].to_u64()) }
+                h.kids[0].n += n
+                for j in 0..c.kids.len() {
+                    h.kids[j + 1].add(c.kids[j], from, n)?
+                    for i in 0..n { if c.ints[from + i] != j.to_i64() { h.kids[j + 1].void(was + i) } }
+                }
+            } else { for j in 0..c.kids.len() { h.kids[j].add(c.kids[j], from, n)? } }
+        }
+        // A type without values has no column of its own kind.
+        _ => match c.type.store() { .Wides => for i in from..to { h.raw.push(c.wides[i].lo) }, _ => for i in from..to { h.raw.push(c.ints[i].to_u64()) } }
+    }
+    h.n += n
+    if c.nulls.len() == 0 { return }
+    let i = from
+    while i < to {
+        // Most words have no bit at all.
+        if i & 63 == 0 && c.nulls[i >> 6] == 0 { i += 64; continue }
+        if c.is_null(i) { h.void(was + i - from) }
+        i += 1
+    }
+}
+
+fn dk_hold_lists(mut h: DkHold, c: Col, from: u64, n: u64) fails { Trouble } {
+    // Lists that lie one after the other are added together.
+    let at: u64 = 0
+    let len: u64 = 0
+    let size = c.type.size
+    for i in from..from + n {
+        let p = c.spans[i]
+        let k = p.len.to_u64()
+        if h.plan.keep == .Array {
+            if c.is_null(i) {
+                h.kids[0].add(c.kids[0], at, len)?
+                len = 0
+                let none = Col.new(c.type.kids[0].type.clone())
+                for _ in 0..size { none.push_null() }
+                h.kids[0].add(none, 0, size)?
+                continue
+            }
+            if k != size { fail Trouble { msg: "an array has $k values and not $size" } }
+        } else {
+            let was = if h.raw.len() == 0 { 0u64 } else { h.raw[h.raw.len() - 1] }
+            if c.is_null(i) { h.raw.push(was); continue }
+            h.raw.push(was + k)
+        }
+        if p.at.to_u64() != at + len { h.kids[0].add(c.kids[0], at, len)?; at = p.at.to_u64(); len = 0 }
+        len += k
+    }
+    h.kids[0].add(c.kids[0], at, len)?
+}
+
+/// A BIT from its characters.
+fn dk_bits_in(d: [u8], mut o: std.bytes.Bytes) {
+    if d.len() == 0 { return }
+    let free = (8 - d.len() % 8) % 8
+    o.push_byte(free.to_u8())
+    // The bits that do not count are set.
+    let x: u64 = (1u64 << free.to_u32()) - 1
+    for i in 0..d.len() { x = (x << 1) | (if d[i] == '1' { 1 } else { 0 }); if (free + i) % 8 == 7 { o.push_byte((x & 0xff).to_u8()); x = 0 } }
+}
+
+/// What is known of some rows, for statistics.
+struct DkSum { nulls: bool = false, some: bool = false, low: Wide = Wide { hi: 0, lo: 0 }, high: Wide = Wide { hi: 0, lo: 0 }, first: Vec<u8> = [], last: Vec<u8> = [], long: u64 = 0, wild: bool = false }
+
+/// A number so that all of a type are in order when compared as `Wide`.
+fn dk_order(keep: DkKeep, lo: u64, hi: u64) -> Wide {
+    match keep {
+        .I128 => Wide { hi: hi.to_i64(), lo }
+        .U128 => Wide { hi: (hi ^ (1u64 << 63)).to_i64(), lo }
+        .I8 | .I16 | .I32 | .I64 => wide(lo.to_i64())
+        // NaN comes last, and what is below zero is turned.
+        .F32 => dk_order_real(std.f32.from_bits(lo.to_u32()).to_f64(), lo)
+        .F64 => dk_order_real(std.f64.from_bits(lo), lo)
+        _ => wide_of(lo)
+    }
+}
+fn dk_order_real(x: f64, lo: u64) -> Wide { if x.is_nan() { return Wide { hi: 2, lo } }; let b = x.to_bits(); if b >> 63 != 0 { Wide { hi: -1, lo: ~b } } else { Wide { hi: 0, lo: b } } }
+
+/// Looks at rows `from` to `to`.
+fn DkHold.sum(h: DkHold, from: u64, to: u64) -> DkSum {
+    let s = DkSum {}
+    let (low, high) = (from, from)
+    let order_low = Wide { hi: 0, lo: 0 }
+    let order_high = order_low
+    let keep = h.plan.keep
+    let wide = h.top.len() > 0
+    let free = h.holes == 0
+    for i in from..to {
+        if !free && h.empty(i) { s.nulls = true; continue }
+        if keep == .Span || keep == .List { s.some = true; continue }
+        let x = dk_order(keep, h.raw[i], if wide { h.top[i] } else { 0 })
+        if !s.some { s.some = true; low = i; high = i; order_low = x; order_high = x; continue }
+        if x.cmp(order_low) == .Less { low = i; order_low = x } else if x.cmp(order_high) == .Greater { high = i; order_high = x }
+    }
+    if s.some && keep != .Span && keep != .List {
+        s.low = Wide { hi: if wide { h.top[low].to_i64() } else { 0 }, lo: h.raw[low] }
+        s.high = Wide { hi: if wide { h.top[high].to_i64() } else { 0 }, lo: h.raw[high] }
+    }
+    s
+}
+
+/// The same for texts, of which the first 8 bytes count.
+fn DkHold.sum_text(h: DkHold, from: u64, to: u64) -> DkSum {
+    let s = DkSum {}
+    let d = h.text.view_of()
+    let (low, high) = (std.u64.MAX, 0u64)
+    for i in from..to {
+        if h.empty(i) { s.nulls = true; continue }
+        let a = if i == 0 { 0u64 } else { h.raw[i - 1] }
+        let b = h.raw[i]
+        let x: u64 = 0
+        if a + 8 <= d.len() { x = std.bytes.load_u64_be(d, a); if b - a < 8 { x = if a == b { 0 } else { x & (std.u64.MAX << (64 - (b - a) * 8).to_u32()) } } } else { for j in a..std.num.min(b, a + 8) { x = x | (d[j].to_u64() << (56 - (j - a) * 8).to_u32()) } }
+        s.some = true
+        if x < low { low = x }
+        if x > high { high = x }
+        if b - a > s.long { s.long = b - a }
+    }
+    let a = if from == 0 { 0u64 } else { h.raw[from - 1] }
+    let b = if to == from { a } else { h.raw[to - 1] }
+    for x in d[a..b] { if x >= 0x80 { s.wild = true; break } }
+    if s.some { let o = std.bytes.Bytes.new(); o.push_u64_be(low); o.push_u64_be(high); s.first = std.slice.to_vec(o.view_range(0, 8)); s.last = std.slice.to_vec(o.view_range(8, 16)) }
+    s
+}
+
+fn DkSum.join(mut s: DkSum, x: DkSum, keep: DkKeep) {
+    s.nulls = s.nulls || x.nulls
+    s.wild = s.wild || x.wild
+    if x.long > s.long { s.long = x.long }
+    if !x.some { return }
+    if !s.some { s.low = x.low; s.high = x.high; s.first = x.first.clone(); s.last = x.last.clone(); s.some = true; return }
+    if keep == .Bytes {
+        if std.slice.cmp(x.first, s.first) == .Less { s.first = x.first.clone() }
+        if std.slice.cmp(x.last, s.last) == .Greater { s.last = x.last.clone() }
+        return
+    }
+    if dk_order(keep, x.low.lo, x.low.hi.to_u64()).cmp(dk_order(keep, s.low.lo, s.low.hi.to_u64())) == .Less { s.low = x.low }
+    if dk_order(keep, x.high.lo, x.high.hi.to_u64()).cmp(dk_order(keep, s.high.lo, s.high.hi.to_u64())) == .Greater { s.high = x.high }
+}
+
+/// Tells statistics. Of what lists and records hold is told only that nothing is known.
+fn dk_push_stat(p: DkPlan, s: DkSum, known: bool, mut o: std.bytes.Bytes) {
+    dk_id(mut o, 100)
+    o.push_byte(if s.nulls || !known { 1 } else { 0 })
+    dk_id(mut o, 101)
+    o.push_byte(if s.some || !known { 1 } else { 0 })
+    dk_id(mut o, 102)
+    dk_num(mut o, 0)
+    dk_id(mut o, 103)
+    match p.keep {
+        .Bytes => {
+            // Nothing at all is told with bounds that are the wrong way round.
+            let none = !known || !s.some
+            dk_id(mut o, 200)
+            dk_num(mut o, 8)
+            if none { for _ in 0..8u64 { o.push_byte(if known { 0xff } else { 0 }) } } else { o.push_bytes(s.first) }
+            dk_id(mut o, 201)
+            dk_num(mut o, 8)
+            if none { for _ in 0..8u64 { o.push_byte(if known { 0 } else { 0xff }) } } else { o.push_bytes(s.last) }
+            dk_id(mut o, 202)
+            o.push_byte(if s.wild || !known { 1 } else { 0 })
+            dk_id(mut o, 203)
+            o.push_byte(if known { 1 } else { 0 })
+            dk_id(mut o, 204)
+            dk_num(mut o, s.long)
+        }
+        .List | .Array => { dk_id(mut o, 200); dk_push_stat(p.kids[0], s, false, mut o) }
+        .Kids => { dk_id(mut o, 200); dk_num(mut o, p.kids.len()); for k in p.kids { dk_push_stat(k, s, false, mut o) } }
+        .Span | .Bits | .Never => {}
+        _ => for i in 0..2u16 {
+            dk_id(mut o, 200 + i)
+            dk_id(mut o, 100)
+            let have = known && s.some
+            o.push_byte(if have { 1 } else { 0 })
+            if have { dk_id(mut o, 101); dk_push_value(p.keep, if i == 0 { s.low } else { s.high }, mut o) }
+            dk_end(mut o)
+        }
+    }
+    dk_end(mut o)
+    dk_end(mut o)
+}
+
+fn dk_push_value(keep: DkKeep, x: Wide, mut o: std.bytes.Bytes) {
+    match keep {
+        .Bool => o.push_byte(x.lo.to_u8())
+        .I8 | .I16 | .I32 | .I64 => dk_int(mut o, x.lo.to_i64())
+        .I128 => { dk_int(mut o, x.hi); dk_num(mut o, x.lo) }
+        .U128 => { dk_num(mut o, x.hi.to_u64()); dk_num(mut o, x.lo) }
+        .F32 => o.push_u32_le(x.lo.to_u32())
+        .F64 => o.push_u64_le(x.lo)
+        _ => dk_num(mut o, x.lo)
+    }
+}

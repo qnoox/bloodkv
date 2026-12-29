@@ -1,28 +1,414 @@
-/// CSV.
+/// CSV and TSV: reads and writes them.
 namespace tables
 
-/// The tables in a file.
-pub fn csv_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: "CSV cannot be read yet" } }
+const CSV_PART: u64 = 8_388_608
 
-pub struct CsvReader { fields: Vec<Field> = [], parts: u64 = 0 }
+/// The only table in a file, with what was found out about how it is written.
+pub fn csv_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    let a = csv_ask(o)?
+    if !a.detect {
+        if a.cols.is_empty() { fail Trouble { msg: "with auto_detect=false, columns has to name the columns and their types" } }
+        let f = CsvFound { way: CsvWay { delim: (a.delim ?? ",").byte(0), more: std.slice.to_vec(std.bytes.of_str(a.delim ?? ",").view_of()[1..(a.delim ?? ",").len()]), quote: a.quote ?? '"', escape: a.escape ?? a.quote ?? '"', comment: a.comment ?? 0, strict: a.strict, max_line: a.max_line }, ends: a.ends, fields: a.cols.clone(), header: a.header ?? false, skip: a.skip ?? 0 }
+        let s = csv_sample(file, o, CsvAsk { sample: 1, ..a.clone() })?
+        f.begin = after_lines(s.d, f.skip + (if f.header { 1 } else { 0 }))
+        return [Sheet { fields: f.fields.clone(), found: f.told() }]
+    }
+    let s = csv_sample(file, o, a)?
+    let f = a.found(mut s)?
+    [Sheet { fields: f.fields.clone(), found: f.told() }]
+}
+
+fn letter_or_none(c: u8) -> Value { .Text { v: if c == 0 { [] } else { [c] } } }
+
+/// As options, in the words of those that people can give.
+fn CsvFound.told(f: CsvFound) -> Options {
+    let w = f.way
+    let d: Vec<u8> = [w.delim]
+    for c in w.more { d.push(c) }
+    Options { v: [("delim", Value.Text { v: move d }), ("quote", letter_or_none(w.quote)), ("escape", letter_or_none(w.escape)), ("comment", letter_or_none(w.comment)), ("new_line", .Text { v: if f.ends == 2 { [13, 10] } else if f.ends == 4 { [13] } else if f.ends == 1 { [10] } else { [] } }),
+        ("header", .Int { v: if f.header { 1 } else { 0 } }), ("skip", .Int { v: f.skip.to_i64() }), ("begin", .Int { v: f.begin.to_i64() }), ("dateformat", .Text { v: std.bytes.of_str(f.date) }), ("timestampformat", .Text { v: std.bytes.of_str(f.stamp) })] }
+}
+
+pub struct CsvReader {
+    fields: Vec<Field> = []
+    parts: u64 = 0
+    file: u64
+    how: CsvHow
+    ends: u8
+    begin: u64              // where the values begin in the text
+    mark: u64 = 0           // bytes at the beginning that are no text
+    t: TextIn
+    o: Options
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0             // in `buf`
+    base: u64 = 0           // where `buf` begins in the text
+    stop: u64 = 0           // where this part ends
+    all: bool = true        // nothing comes after `buf`
+    rows: CsvRows = CsvRows {}
+    grid: Vec<u64> = []     // the values of rows that were not even
+    starts: Vec<u32> = []
+    gaps: bool              // whether empty lines are none
+    keep: Vec<bool>         // columns where nothing is NULL
+}
 
 /// Reads the table `sheet`, one of those from `csv_sheets`.
-pub fn CsvReader.open(file: u64, sheet: Sheet, o: Options) -> CsvReader needs { Files } fails { Trouble } { fail Trouble { msg: "CSV cannot be read yet" } }
+pub fn CsvReader.open(file: u64, sheet: Sheet, o: Options) -> CsvReader needs { Files } fails { Trouble } {
+    if sheet.found.v.is_empty() { let s = csv_sheets(file, o)?; return CsvReader.open(file, Sheet { fields: if sheet.fields.is_empty() { s[0].fields.clone() } else { sheet.fields.clone() }, found: s[0].found.clone() }, o)? }
+    let a = csv_ask(o)?
+    let f = sheet.found
+    let d = f.text("delim")? ?? ","
+    let way = CsvWay { delim: d.byte(0), more: std.slice.to_vec(std.bytes.of_str(d).view_of()[1..d.len()]), quote: f.letter("quote")? ?? 0, escape: f.letter("escape")? ?? 0, comment: f.letter("comment")? ?? 0, strict: a.strict, max_line: a.max_line }
+    let date = f.text("dateformat")? ?? ""
+    let stamp = f.text("timestampformat")? ?? ""
+    let ends: str = f.text("new_line")? ?? ""
+    let simple = a.nulls.len() == 1 && a.nulls[0].is_empty() && a.quoted_nulls && a.point == '.' && a.thousands == 0
+    let keep: Vec<bool> = []
+    for x in sheet.fields { let k = false; for n in a.not_null { if std.text.lower(n) == std.text.lower(x.name) { k = true } }; keep.push(k) }
+    for n in a.not_null { let ok = false; for x in sheet.fields { if std.text.lower(n) == std.text.lower(x.name) { ok = true } }; if !ok { fail Trouble { msg: "force_not_null has a column $n, which the file does not have" } } }
+    let t = TextIn.open(file, o)?
+    let r = CsvReader { file, gaps: sheet.fields.len() > 1 || !a.gap_null(), fields: sheet.fields.clone(), ends: if ends == "\n" { 1 } else if ends == "\r\n" { 2 } else if ends == "\r" { 4 } else { 0 }, begin: (f.count("begin")? ?? 0).to_u64(), t: move t, o: o.clone(), keep: move keep, how: CsvHow { way: move way, simple, date: if date.is_empty() { .None } else { .Some(pattern_of(date)?) }, stamp: if stamp.is_empty() { .None } else { .Some(pattern_of(stamp)?) }, ask: move a } }
+    r.parts = 1
+    if r.t.plain() {
+        let b = std.bytes.Bytes.new()
+        Files.read(file, 0, 3, mut b)?
+        if b.view_of().eq(b"\xef\xbb\xbf"[..]) { r.mark = 3 }
+        // Behind a broken row nobody knows what is in quotes, so files where some may be left out are one part.
+        let n = Files.size(file)? - r.mark
+        if (r.how.way.quote == 0 || (r.how.way.strict && !r.how.ask.pass)) && r.how.way.comment == 0 && n > r.begin + CSV_PART * 2 { r.parts = (n - r.begin + CSV_PART - 1) / CSV_PART }
+    }
+    r.seek(0)?
+    r
+}
 
 /// Goes to the beginning of a part.
-pub fn CsvReader.seek(mut r: CsvReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn CsvReader.seek(mut r: CsvReader, part: u64) needs { Files } fails { Trouble } {
+    r.buf.clear()
+    r.at = 0
+    r.all = false
+    r.stop = std.u64.MAX
+    if part >= r.parts { r.all = true; return }
+    let size = Files.size(r.file)?
+    if r.t.plain() {
+        let from = r.begin
+        if part > 0 { from = r.border(part, size)? ?? { r.all = true; return } }
+        for k in part + 1..r.parts { if r.border(k, size)? is .Some(x) { r.stop = x; break } }
+        r.base = from
+        r.t.go(from + r.mark, size)
+        return
+    }
+    // What is packed has to be read from its beginning.
+    r.t = TextIn.open(r.file, r.o)?
+    r.base = 0
+    while r.base + r.buf.len() < r.begin { r.base += r.buf.len(); r.buf.clear(); if !r.t.more(mut r.buf)? { r.all = true; break } }
+    r.at = std.num.min(r.begin - r.base, r.buf.len())
+}
+
+/// Where the first row begins that belongs to part `k`, or nothing if that does not show there: then the part before it
+/// goes on.
+///
+/// In the middle of a file nobody knows whether a place is inside of quotes. So both are tried. In most files one of them
+/// soon comes upon something that cannot be, like a letter behind a closing quote, or goes on for longer than a line may be.
+fn CsvReader.border(r: CsvReader, k: u64, size: u64) -> Option<u64> needs { Files } fails { Trouble } {
+    let w = r.how.way
+    let x = r.begin + k * CSV_PART + r.mark - 1
+    let d = std.bytes.Bytes.new()
+    let small = true
+    loop {
+        d.clear()
+        let n = std.num.min(if small { 65_536 } else { w.max_line + 131_072 }, size - x)
+        Files.read(r.file, x, n, mut d)?
+        let eof = x + n >= size
+        let at: u64 = 0
+        if w.quote == 0 {
+            while at < d.len() && d.byte(at) != '\n' && d.byte(at) != '\r' { at += 1 }
+            if at + 1 < d.len() || eof { at += 1; if at < d.len() && d.byte(at - 1) == '\r' && d.byte(at) == '\n' { at += 1 }; return .Some(x + at - r.mark) }
+        } else {
+            // Begins behind a character that has no meaning of its own, whether in quotes or not.
+            while at < d.len() && (d.byte(at) == w.quote || d.byte(at) == w.escape || d.byte(at) == w.delim || d.byte(at) < 33 || has(w.more, d.byte(at))) { at += 1 }
+            at += 1
+            if at < d.len() {
+                let out = w.guess_from(d, at, false, eof)
+                let inside = w.guess_from(d, at, true, eof)
+                if out is .Some(a) {
+                    if inside is .Some(b) {
+                        let j: u64 = 0
+                        for y in a { while j < b.len() && b[j] < y { j += 1 }; if j < b.len() && b[j] == y { return .Some(x + y - r.mark) } }
+                    } else if a.len() > 0 { return .Some(x + a[0] - r.mark) }
+                } else if inside is .Some(b) { if b.len() > 0 { return .Some(x + b[0] - r.mark) } } else { return .None }
+            }
+        }
+        if !small || eof { return .None }
+        small = false
+    }
+}
+
+/// Where rows would begin if `at` were in the middle of a value, in quotes or not. Nothing when it cannot be.
+fn CsvWay.guess_from(w: CsvWay, d: [u8], at: u64, quoted: bool, eof: bool) -> Option<Vec<u64>> {
+    let i = at
+    if quoted {
+        loop {
+            while i < d.len() && d[i] != w.quote && !(d[i] == w.escape && w.escape != 0) { i += 1 }
+            if i >= d.len() { return if eof || d.len() - at > w.max_line { .None } else { .Some([]) } }
+            if d[i] == w.escape && (w.escape != w.quote || (i + 1 < d.len() && d[i + 1] == w.quote)) { i += 2; continue }
+            break
+        }
+        i += 1
+        while i < d.len() && d[i] == ' ' { i += 1 }
+        if i < d.len() && d[i] != w.delim && d[i] != '\n' && d[i] != '\r' { return .None }
+    } else { while i < d.len() && d[i] != w.delim && d[i] != '\n' && d[i] != '\r' { i += 1 } }
+    if i >= d.len() { return .Some([]) }
+    let line = d[i] != w.delim
+    if d[i] == '\r' && i + 1 < d.len() && d[i + 1] == '\n' { i += 1 }
+    i += if line { 1 } else { 1 + w.more.len() }
+    if i >= d.len() { return .Some([]) }
+    let r = CsvRows {}
+    let end = w.scan(d, i, eof, std.u64.MAX, mut r)
+    if r.fault != .Fine { return .None }
+    let v: Vec<u64> = []
+    for j in 0..r.len() { if j > 0 || line { v.push(r.starts[j].to_u64()) } }
+    if end < d.len() && (r.len() > 0 || line) { v.push(end) }
+    .Some(move v)
+}
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn CsvReader.next(mut r: CsvReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn CsvReader.next(mut r: CsvReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    let cols = r.fields.len()
+    loop {
+        if r.base + r.at >= r.stop { return false }
+        r.rows.clear()
+        let to = r.how.way.scan(r.buf, r.at, r.all, if cols > 512 { std.num.max(1_048_576 / cols, 1) } else { ROWS }, mut r.rows)
+        let n = r.rows.len()
+        if n == 0 {
+            if r.rows.fault != .Fine {
+                if !r.how.ask.pass { r.broken()? }
+                // Goes on behind this line.
+                let i = r.at
+                while i < r.buf.len() && r.buf.byte(i) != '\n' && r.buf.byte(i) != '\r' { i += 1 }
+                if i < r.buf.len() || r.all { r.at = std.num.min(i + 1, r.buf.len()); continue }
+                r.at = i
+            } else if r.all { return false }
+            r.buf.consume(r.at)
+            r.base += r.at
+            r.at = 0
+            if !r.t.more(mut r.buf)? { r.all = true }
+            continue
+        }
+        if r.how.way.strict && r.ends != 0 && r.rows.ends & (r.ends ^ 0xff) != 0 && !r.how.ask.pass { fail r.trouble(r.odd_end(to), "this line ends in another way than those before it, with \\n, \\r\\n or \\r. strict_mode=false takes all of them")? }
+        let end = to
+        if r.base + end > r.stop {
+            while n > 0 && r.base + r.rows.starts[n - 1].to_u64() >= r.stop { n -= 1; end = r.rows.starts[n].to_u64() }
+            if r.base + end != r.stop { fail r.trouble(r.rows.starts[std.num.max(n, 1) - 1].to_u64(), "a value in quotes does not end where it should")? }
+        }
+        let begin = r.rows.starts[0].to_u64()
+        r.at = end
+        let even = r.even(n, cols)
+        if !even { n = r.shape(n, cols)? }
+        if r.rows.high && (try std.bytes.validate_utf8(r.buf.view_range(begin, end))).is_err() { n = r.letters(n, cols, even)?; even = false }
+        if n == 0 { continue }
+        let cells = if even { r.rows.cells.view_of()[0..n * cols] } else { r.grid.view_of() }
+        let bad: Vec<bool> = if r.how.ask.pass { Vec.filled(n, false) } else { [] }
+        for k in 0..want.len() {
+            let j = want[k]
+            if r.how.fill(mut b.cols[k], r.buf, cells, cols, j, r.keep[j], r.how.ask.pass, mut bad) is .Some(i) { fail r.unfit(cells[i * cols + j], j, if even { r.rows.starts[i].to_u64() } else { r.starts[i].to_u64() })? }
+        }
+        b.n = n
+        let good: Vec<u32> = []
+        for i in 0..bad.len() { if !bad[i] { good.push(i.to_u32()) } }
+        if good.len() < bad.len() { if good.is_empty() { b.clear(); continue }; b = b.pick(good) }
+        return true
+    }
+}
 
-pub struct CsvWriter { file: u64 }
+/// The first row that does not end as those in the sample.
+fn CsvReader.odd_end(r: CsvReader, to: u64) -> u64 {
+    for i in 0..r.rows.len() {
+        let e = if i + 1 < r.rows.len() { r.rows.starts[i + 1].to_u64() } else { to }
+        let k: u8 = if r.buf.byte(e - 1) == '\r' { 4 } else if r.buf.byte(e - 1) != '\n' { r.ends } else if e > 1 && r.buf.byte(e - 2) == '\r' { 2 } else { 1 }
+        if k != r.ends { return r.rows.starts[i].to_u64() }
+    }
+    r.rows.starts[0].to_u64()
+}
 
-pub fn CsvWriter.open(file: u64, o: Options) -> CsvWriter needs { Files } fails { Trouble } { fail Trouble { msg: "CSV cannot be written yet" } }
+/// Whether the first `n` rows have a value for each column and nothing else.
+fn CsvReader.even(r: CsvReader, n: u64, cols: u64) -> bool {
+    if cols == 1 && r.gaps { return false }
+    let k: u64 = 0
+    for i in 1..n + 1 { k += cols; if r.rows.first[i].to_u64() != k { return false } }
+    true
+}
+
+/// Makes `grid` and `starts` from rows of different lengths: comments and empty lines go, and what is missing at the end is NULL if that is wanted.
+fn CsvReader.shape(mut r: CsvReader, n: u64, cols: u64) -> u64 needs { Files } fails { Trouble } {
+    r.grid.clear()
+    r.starts.clear()
+    for i in 0..n {
+        let w = r.rows.width(i)
+        if w == 0 || (r.gaps && r.rows.hollow(i)) { continue }
+        let ok = w == cols || (w == cols + 1 && r.rows.loose_end(i)) || (w < cols && r.how.ask.pad)
+        if !ok {
+            if r.how.ask.pass { continue }
+            fail r.trouble(r.rows.starts[i].to_u64(), "there are $w values where $cols are expected. What helps is ${if w < cols { "null_padding=true for rows that end too early, " } else { "" }}ignore_errors=true to leave out such rows, or delim and quote, if they are not what was found out")?
+        }
+        let from = r.rows.first[i].to_u64()
+        for j in 0..cols { r.grid.push(if j < w { r.rows.cells[from + j] } else { 0 }) }
+        r.starts.push(r.rows.starts[i])
+    }
+    r.starts.len()
+}
+
+/// Leaves out the rows that are not UTF-8, or complains about the first one.
+fn CsvReader.letters(mut r: CsvReader, n: u64, cols: u64, even: bool) -> u64 needs { Files } fails { Trouble } {
+    let from = if even { r.rows.cells.view_of()[0..n * cols].to_vec() } else { r.grid.clone() }
+    let rows = if even { r.rows.starts.clone() } else { r.starts.clone() }
+    r.grid.clear()
+    r.starts.clear()
+    for i in 0..n {
+        let ok = true
+        for j in 0..cols { let x = from[i * cols + j]; if (try std.bytes.validate_utf8(r.buf.view_range(cell_at(x), cell_at(x) + cell_len(x)))).is_err() { ok = false } }
+        if ok { for j in 0..cols { r.grid.push(from[i * cols + j]) }; r.starts.push(rows[i]) } else if !r.how.ask.pass { fail r.trouble(rows[i].to_u64(), "this is not UTF-8. encoding='latin-1' or 'utf-16' says what it is, and ignore_errors=true leaves out such rows")? }
+    }
+    r.starts.len()
+}
+
+/// The line at `at` as it stands there, but not too much of it.
+fn CsvReader.quote_line(r: CsvReader, at: u64) -> str {
+    let end = at
+    while end < r.buf.len() && end < at + 200 && r.buf.byte(end) != '\n' && r.buf.byte(end) != '\r' { end += 1 }
+    "${std.text.from_utf8_lossy(r.buf.view_range(at, end))}${if end == at + 200 { "..." } else { "" }}"
+}
+
+fn CsvReader.trouble(r: CsvReader, at: u64, what: str) -> Trouble needs { Files } fails { Trouble } { let n = text_line(r.file, r.o, r.base + at)?; Trouble { msg: "line $n: $what. The line is: ${r.quote_line(at)}" } }
+
+fn CsvReader.broken(r: CsvReader) needs { Files } fails { Trouble } {
+    let what = match r.rows.fault {
+        .Open => "a value begins with a quote that nothing closes. What helps is strict_mode=false, ignore_errors=true to leave out such rows, or quote='' if quotes are part of the text"
+        .After => "something stands behind the closing quote of a value. What helps is strict_mode=false, ignore_errors=true to leave out such rows, or escape, if quotes within quotes are written in another way"
+        _ => "it has more than max_line_size=${r.how.way.max_line} bytes. A larger max_line_size helps, or quote, if a quote that nothing closes is the reason"
+    }
+    fail r.trouble(r.at, what)?
+}
+
+fn CsvReader.unfit(r: CsvReader, cell: u64, j: u64, at: u64) -> Trouble needs { Files } fails { Trouble } {
+    let spare = std.bytes.Bytes.new()
+    let v = std.text.from_utf8_lossy(r.how.way.value(r.buf, cell, mut spare))
+    let f = r.fields[j]
+    let given = false
+    for n in ["columns", "types", "dtypes", "column_types"] { if r.o.get(n).is_some() { given = true } }
+    let quote = if r.how.way.quote == 0 && r.how.ask.quote.is_none() && v.contains("\"") { "quote='\"' says that quotes stand around values, " } else { "" }
+    let hint = if given { quote } else if !quote.is_empty() { quote } else { "types={'${f.name}': 'VARCHAR'} reads the column as text, sample_size=-1 looks at all rows to find out the type, " }
+    r.trouble(at, "\"$v\" in column \"${f.name}\" is no ${f.type.text()}. What helps: ${hint}nullstr says what stands for a missing value, ignore_errors=true leaves out such rows")?
+}
+
+const CSV_WRITES: [str; 19] = ["sep", "delim", "separator", "delimiter", "null", "nullstr", "dateformat", "date_format", "timestampformat", "timestamp_format", "quote", "escape", "header", "force_quote", "compression", "prefix", "suffix", "new_line", "comment"]
+
+/// Writes a table the way COPY ... TO does.
+pub struct CsvWriter {
+    out: TextOut
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    delim: str
+    quote: u8
+    escape: u8
+    header: bool
+    line: str
+    nullstr: Vec<u8>
+    date: Option<Pattern> = .None
+    stamp: Option<Pattern> = .None
+    forced: Vec<str> = []
+    every: bool = false     // quotes for all columns
+    force: Vec<bool> = []
+    prefix: Option<str> = .None
+    suffix: Option<str> = .None
+    rows: u64 = 0
+    odd: Vec<bool>          // the bytes that make quotes necessary
+    plain: bool = false     // whether whole numbers never need quotes
+    begun: bool = false
+}
+
+pub fn CsvWriter.open(file: u64, o: Options) -> CsvWriter needs { Files } fails { Trouble } {
+    o.only("CSV", CSV_WRITES)?
+    let delim = o.one(["delim", "sep", "separator", "delimiter"])? ?? ","
+    if delim == "\\t" { delim = "\t" }
+    if delim.is_empty() { delim = "," }
+    if delim.len() > 4 { fail Trouble { msg: "delim has no more than four bytes" } }
+    let quote = o.letter("quote")? ?? '"'
+    let nulls = std.bytes.of_str(o.one(["nullstr", "null"])? ?? "")
+    let w = CsvWriter { out: TextOut.open(file, o)?, quote, escape: o.letter("escape")? ?? '"', header: o.flag("header")? ?? true, line: o.text("new_line")? ?? "\n", nullstr: move nulls, prefix: o.text("prefix")?, suffix: o.text("suffix")?, odd: Vec.filled(256, false), delim: move delim }
+    if w.line == "\\n" { w.line = "\n" } else if w.line == "\\r\\n" { w.line = "\r\n" }
+    if o.one(["dateformat", "date_format"])? is .Some(t) { w.date = .Some(pattern_of(t)?) }
+    if o.one(["timestampformat", "timestamp_format"])? is .Some(t) { w.stamp = .Some(pattern_of(t)?) }
+    if o.get("force_quote") is .Some(x) { if x is .Int { v } { w.every = v != 0 } else if o.words("force_quote")? is .Some(v) { for t in v { let s = std.text.from_utf8_lossy(t); if s == "*" { w.every = true } else { w.forced.push(s) } } } }
+    if w.prefix.is_some() != w.suffix.is_some() { fail Trouble { msg: "prefix and suffix come together" } }
+    // The bytes that make quotes necessary. A comment mark is one of them, as others may take it for one.
+    let mark = o.letter("comment")? ?? '#'
+    for c in [10u8, 13, w.quote, w.delim.byte(0), if mark == 0 { 10 } else { mark }] { w.odd[c.to_u64()] = true }
+    w.plain = w.nullstr.is_empty() && !w.odd[45]
+    for i in 48u64..58 { if w.odd[i] { w.plain = false } }
+    w
+}
 
 /// Begins a table.
-pub fn CsvWriter.sheet(mut w: CsvWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn CsvWriter.sheet(mut w: CsvWriter, s: Sheet) needs { Files } fails { Trouble } {
+    if w.begun { fail Trouble { msg: "a CSV file holds only one table" } }
+    w.begun = true
+    for f in s.fields { let k = w.every; for n in w.forced { if std.text.lower(n) == std.text.lower(f.name) { k = true } }; w.force.push(k) }
+    for n in w.forced { let ok = false; for f in s.fields { if std.text.lower(n) == std.text.lower(f.name) { ok = true } }; if !ok { fail Trouble { msg: "force_quote has a column $n, which the table does not have" } } }
+    if w.prefix is .Some(t) { w.buf.push_str(t) }
+    if w.header { for j in 0..s.fields.len() { if j > 0 { w.buf.push_str(w.delim) }; w.text(s.fields[j].name, w.force[j]) }; if w.prefix.is_none() { w.buf.push_str(w.line) } }
+}
 
-pub fn CsvWriter.add(mut w: CsvWriter, b: Batch) needs { Files } fails { Trouble } {}
+/// A text, in quotes if it needs them.
+fn CsvWriter.text(mut w: CsvWriter, d: [u8], force: bool) {
+    let odd = force
+    if !odd { for c in d { if w.odd[c.to_u64()] { odd = true; break } } }
+    if !odd && w.nullstr.view_of().eq(d) { odd = true }
+    if !odd || w.quote == 0 { w.buf.push_bytes(d); return }
+    w.buf.push_byte(w.quote)
+    for c in d { if c == w.quote || c == w.escape { w.buf.push_byte(w.escape) }; w.buf.push_byte(c) }
+    w.buf.push_byte(w.quote)
+}
+
+pub fn CsvWriter.add(mut w: CsvWriter, b: Batch) needs { Files } fails { Trouble } {
+    let t = std.bytes.Bytes.new()
+    for i in 0..b.n {
+        // Between a prefix and a suffix a new line only stands in front of a row.
+        if w.prefix.is_some() && (w.header || w.rows + i > 0) { w.buf.push_str(w.line) }
+        for j in 0..b.cols.len() {
+            if j > 0 { w.buf.push_str(w.delim) }
+            let c = b.cols[j]
+            if c.is_null(i) { w.buf.push_bytes(w.nullstr); continue }
+            if c.type.kind == .Text { w.text(c.text(i), w.force[j]); continue }
+            if c.type.kind == .I64 || c.type.kind == .I32 { if !w.force[j] && w.plain { w.buf.push_i64(c.ints[i]); continue } }
+            t.clear()
+            // Only the two usual kinds of moments follow the format. (So it is in DuckDB.)
+            if !c.dated(i, w.date, if c.type.kind == .Stamp || c.type.kind == .StampTz { w.stamp } else { .None }, mut t) { c.show(i, mut t) }
+            w.text(t, w.force[j])
+        }
+        if w.prefix.is_none() { w.buf.push_str(w.line) }
+    }
+    w.rows += b.n
+    w.out.pour(mut w.buf, false)?
+}
+
+/// Writes a date or a time in a form that was asked for.
+fn Col.dated(c: Col, i: u64, date: Option<Pattern>, stamp: Option<Pattern>, mut o: std.bytes.Bytes) -> bool {
+    match c.type.kind {
+        .Date => { if date is .Some(p) { if c.ints[i] != DAYS_FOREVER && c.ints[i] != -DAYS_FOREVER { p.write(mut o, Moment { day: c.ints[i], ns: 0 }); return true } } }
+        .Stamp | .StampTz | .StampS | .StampMs | .StampNs => {
+            if stamp is .Some(p) {
+                if c.ints[i] == FOREVER || c.ints[i] == -FOREVER { return false }
+                let unit: i64 = match c.type.kind { .StampS => 1_000_000_000, .StampMs => 1_000_000, .StampNs => 1, _ => 1000 }
+                let (day, rest) = floor_div(c.ints[i], 86_400_000_000_000 / unit)
+                p.write(mut o, Moment { day, ns: rest * unit })
+                return true
+            }
+        }
+        _ => {}
+    }
+    false
+}
 
 /// Without this the file is not complete.
-pub fn CsvWriter.finish(mut w: CsvWriter) needs { Files } fails { Trouble } {}
+pub fn CsvWriter.finish(mut w: CsvWriter) needs { Files } fails { Trouble } {
+    if w.suffix is .Some(t) { w.buf.push_str(t) }
+    w.out.finish(mut w.buf)?
+}

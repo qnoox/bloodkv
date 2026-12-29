@@ -1,0 +1,331 @@
+/// The values of JSON as columns.
+namespace tables
+
+const NOWHERE: u64 = std.u64.MAX
+
+/// Where the values with a name go.
+struct JsonPlan {
+    names: Vec<Vec<u8>> = []
+    to: Vec<u64> = []               // the column of each, or NOWHERE
+    index: Map<str, u64> = Map.new()
+    kids: Vec<JsonPlan> = []        // of each name; or the one of elements, or of the values of a map
+}
+
+struct JsonHow {
+    date: Option<Pattern> = .None
+    stamp: Option<Pattern> = .None
+    given: bool = false             // whether the columns were given, so that other names do not matter
+    pass: bool = false              // what does not fit is NULL
+    fold: bool = false
+}
+
+fn plan_of(t: Type, fold: bool) -> JsonPlan {
+    match t.kind {
+        .Struct => { let names: Vec<str> = []; for f in t.kids { names.push(f.name.clone()) }; let p = plan_names(names, fold); for f in t.kids { p.kids.push(plan_of(f.type, fold)) }; p }
+        .List | .Array => JsonPlan { kids: [plan_of(t.kids[0].type, fold)] }
+        .Map => JsonPlan { kids: [plan_of(t.kids[1].type, fold)] }
+        _ => JsonPlan {}
+    }
+}
+
+fn plan_names(names: [str], fold: bool) -> JsonPlan {
+    let p = JsonPlan {}
+    for i in 0..names.len() { p.names.push(std.bytes.of_str(names[i])); p.to.push(i); p.index.insert(if fold { std.text.lower(names[i]) } else { names[i].clone() }, i) }
+    p
+}
+
+/// Which name stands at `at`, where its quote is; `at` goes behind it. `next` is the one that is likely. NOWHERE for a new one.
+@inline
+fn JsonPlan.find(p: JsonPlan, d: [u8], mut at: u64, next: u64, fold: bool, mut spare: std.bytes.Bytes, mut e: JsonWrong) -> Option<u64> {
+    if next < p.names.len() {
+        let n = p.names[next].len()
+        if at + n + 1 < d.len() && d[at + n + 1] == '"' && d[at + 1..at + n + 1].eq(p.names[next].view_of()) { at += n + 2; return .Some(next) }
+    }
+    p.search(d, mut at, fold, mut spare, mut e)
+}
+
+fn JsonPlan.search(p: JsonPlan, d: [u8], mut at: u64, fold: bool, mut spare: std.bytes.Bytes, mut e: JsonWrong) -> Option<u64> {
+    at += 1
+    spare.clear()
+    if !json_text(d, mut at, true, mut spare, mut e) { return .None }
+    let name = std.text.from_utf8_lossy(spare)
+    .Some(p.index.get_cloned(if fold { std.text.lower(name) } else { name }) ?? NOWHERE)
+}
+
+/// Adds the value at `at` to `c`. False when the text is no JSON, or when the value does not fit and has to; then more or
+/// less of it may have been added.
+fn JsonHow.put(h: JsonHow, p: JsonPlan, mut c: Col, d: [u8], mut at: u64, deep: u64, mut spare: std.bytes.Bytes, mut e: JsonWrong) -> bool {
+    json_gap(d, mut at)
+    if at >= d.len() { return e.early(at) }
+    let x = d[at]
+    let kind = c.type.kind
+    let begin = at
+    if x == '"' {
+        if kind == .Text {
+            let was = c.data.len()
+            at += 1
+            let i = json_plain(d, at)
+            if i < d.len() && d[i] == '"' { c.data.push_bytes(d[at..i]); at = i + 1 } else if !json_text(d, mut at, true, mut c.data, mut e) { return false }
+            c.push_part(was, c.data.len() - was)
+            return true
+        }
+        if kind != .Json {
+            at += 1
+            let i = json_plain(d, at)
+            if i < d.len() && d[i] == '"' { let from = at; at = i + 1; if h.word(mut c, d[from..i]) { return true } } else {
+                spare.clear()
+                if !json_text(d, mut at, true, mut spare, mut e) { return false }
+                if h.word(mut c, spare) { return true }
+            }
+            return h.unfit(mut c, begin, mut e)
+        }
+    } else if digit(x) || x == '-' {
+        if kind == .I64 || kind == .I32 {
+            // Whole numbers of up to 18 digits, which most are.
+            let i = if x == '-' { at + 1 } else { at }
+            let from = i
+            let v: i64 = 0
+            while i < d.len() && digit(d[i]) && i - from < 18 { v = v * 10 + (d[i] - '0').to_i64(); i += 1 }
+            if i > from && i < d.len() && !digit(d[i]) && d[i] != '.' && d[i] | 32 != 'e' && (d[from] != '0' || i == from + 1) {
+                if x == '-' { v = -v }
+                if kind == .I64 || fits(kind, v) { c.push_int(v); at = i; return true }
+            }
+        }
+        if kind == .Text || kind == .Blob {
+            let was = c.data.len()
+            let n = json_num(d, mut at, mut e) ?? return false
+            if n.whole || n.word || n.real(d).is_infinite() { n.tidy(d, mut c.data) } else { push_real(mut c.data, n.real(d), false) }
+            c.push_part(was, c.data.len() - was)
+            return true
+        }
+        if kind != .Json {
+            let n = json_num(d, mut at, mut e) ?? return false
+            return h.number(mut c, d, n) || h.unfit(mut c, begin, mut e)
+        }
+    } else if x == 'n' && !(at + 1 < d.len() && d[at + 1] | 32 == 'a') {
+        if !json_word(d, mut at, "null", mut e) { return false }
+        c.push_null()
+        return true
+    } else if x == '[' && (kind == .List || kind == .Array) {
+        if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+        at += 1
+        let from = c.kids[0].n
+        loop {
+            json_gap(d, mut at)
+            if at >= d.len() { return e.early(at) }
+            if d[at] == ']' { at += 1; break }
+            if !h.put(p.kids[0], mut c.kids[0], d, mut at, deep + 1, mut spare, mut e) || !json_comma(d, mut at, ']', mut e) { return false }
+        }
+        let n = c.kids[0].n - from
+        if kind == .Array && n != c.type.size { return h.unfit(mut c, begin, mut e) }
+        c.push_part(from, n)
+        return true
+    } else if x == '{' && kind == .Struct {
+        if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+        at += 1
+        let row = c.n
+        let next: u64 = 0
+        loop {
+            json_gap(d, mut at)
+            if at >= d.len() { return e.early(at) }
+            if d[at] == '}' { at += 1; break }
+            if d[at] != '"' { return e.is(at, "a name has to begin with a quote") }
+            let name = at
+            let k = p.find(d, mut at, next, h.fold, mut spare, mut e) ?? return false
+            if !json_colon(d, mut at, mut e) { return false }
+            if k == NOWHERE || c.kids[k].n > row {
+                if !h.other(d, name, k != NOWHERE, mut e) || !json_pass(d, mut at, deep + 1, false, mut spare, mut e) { return false }
+            } else { next = k + 1; if !h.put(p.kids[k], mut c.kids[k], d, mut at, deep + 1, mut spare, mut e) { return false } }
+            if !json_comma(d, mut at, '}', mut e) { return false }
+        }
+        for k in mut c.kids { if k.n == row { k.push_null() } }
+        c.grow()
+        return true
+    } else if x == '{' && kind == .Map { return h.map(p, mut c, d, mut at, deep, mut spare, mut e) }
+    if kind == .Text || kind == .Json || kind == .Blob {
+        let was = c.data.len()
+        if !json_pass(d, mut at, deep, true, mut c.data, mut e) { return false }
+        c.push_part(was, c.data.len() - was)
+        return true
+    }
+    if x == 't' || x == 'f' {
+        if !json_word(d, mut at, if x == 't' { "true" } else { "false" }, mut e) { return false }
+        let v: i64 = if x == 't' { 1 } else { 0 }
+        match kind {
+            .Bool | .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => c.push_int(v)
+            .I128 | .U64 | .U128 => c.push_wide(wide(v))
+            .F32 | .F64 => c.push_real(v.to_f64())
+            .Decimal => { if !c.read(if v == 1 { b"1"[..] } else { b"0"[..] }) { return h.unfit(mut c, begin, mut e) } }
+            _ => return h.unfit(mut c, begin, mut e)
+        }
+        return true
+    }
+    // Something else, that does not fit if it is JSON at all.
+    if !json_pass(d, mut at, deep, false, mut spare, mut e) { return false }
+    if x | 32 == 'n' || x | 32 == 'i' { if kind == .F64 || kind == .F32 { let was = begin; let n = json_num(d, mut was, mut e) ?? return false; c.push_real(n.real(d)); return true } }
+    h.unfit(mut c, begin, mut e)
+}
+
+/// A value that does not fit is NULL, or it is what is wrong.
+fn JsonHow.unfit(h: JsonHow, mut c: Col, at: u64, mut e: JsonWrong) -> bool {
+    if h.pass {
+        // An object with nothing in it, as DuckDB has it.
+        if c.type.kind == .Struct { for k in mut c.kids { k.push_null() }; c.grow() } else { c.push_null() }
+        return true
+    }
+    e.unfit(at, "this is no ${c.type.text()}")
+}
+
+/// A name that has no place, or that was there already.
+fn JsonHow.other(h: JsonHow, d: [u8], at: u64, twice: bool, mut e: JsonWrong) -> bool {
+    if h.pass || (!twice && h.given) { return true }
+    let i = at
+    let o = std.bytes.Bytes.new()
+    let _ = json_pass(d, mut i, 0, true, mut o, mut e)
+    let name = std.text.from_utf8_lossy(o)
+    e.unfit(at, if twice { "the name $name is there twice in one object" } else { "the name $name did not come up in the sample" })
+}
+
+fn JsonHow.map(h: JsonHow, p: JsonPlan, mut c: Col, d: [u8], mut at: u64, deep: u64, mut spare: std.bytes.Bytes, mut e: JsonWrong) -> bool {
+    if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+    at += 1
+    let from = c.kids[0].n
+    let seen: Map<str, u64> = Map.new()
+    let bad = false
+    loop {
+        json_gap(d, mut at)
+        if at >= d.len() { return e.early(at) }
+        if d[at] == '}' { at += 1; break }
+        if d[at] != '"' { return e.is(at, "a name has to begin with a quote") }
+        let name = at
+        at += 1
+        spare.clear()
+        if !json_text(d, mut at, true, mut spare, mut e) || !json_colon(d, mut at, mut e) { return false }
+        let key = std.text.from_utf8_lossy(spare)
+        let ok = seen.get_cloned(key) is .None
+        if !ok && !h.other(d, name, true, mut e) { return false }
+        if ok {
+            seen.insert(move key, 1)
+            ok = if c.kids[0].kids[0].type.kind == .Text { c.kids[0].kids[0].push_text(spare); true } else { h.word(mut c.kids[0].kids[0], spare) }
+            if !ok { bad = true }
+            if !ok && !h.pass { return e.unfit(name, "this is no ${c.kids[0].kids[0].type.text()}") }
+        }
+        if ok { if !h.put(p.kids[0], mut c.kids[0].kids[1], d, mut at, deep + 1, mut spare, mut e) { return false }; c.kids[0].grow() } else if !json_pass(d, mut at, deep + 1, false, mut spare, mut e) { return false }
+        if !json_comma(d, mut at, '}', mut e) { return false }
+    }
+    // With a key that does not fit there is no map.
+    if bad { c.push_null() } else { c.push_part(from, c.kids[0].n - from) }
+    true
+}
+
+fn JsonHow.number(h: JsonHow, mut c: Col, d: [u8], n: JsonNum) -> bool {
+    let kind = c.type.kind
+    match kind {
+        .F64 | .F32 => {
+            let x = if n.whole && n.x == 0 { 0.0 } else { n.real(d) }
+            let y = if kind == .F32 { x.to_f32().to_f64() } else { x }
+            if y.is_infinite() && !x.is_infinite() { return false }
+            c.push_real(y)
+        }
+        .Bool => { if n.word || n.real(d).is_infinite() || (n.whole && n.digits > 20) { return false }; c.push_int(if n.x != 0 { 1 } else { 0 }) }
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .I128 | .U64 | .U128 => {
+            if kind == .U128 && n.whole && n.x != 0 { return c.read(d[n.from..n.to]) }
+            let v = if n.int() is .Some(v) { wide(v) } else if n.whole { read_wide(d[n.from..n.to]) ?? return false } else {
+                // As other programs do it: a half goes to the even number next to it.
+                let r = n.real(d).round_ties_even()
+                if !(r > -1.7e38 && r < 1.7e38) { return false }
+                if r > -9.0e18 && r < 9.0e18 { wide(r.to_i64()) } else { read_wide(std.bytes.of_str(std.text.fmt_f64_fixed(r, 0))) ?? return false }
+            }
+            match kind {
+                .I128 => c.push_wide(v)
+                .U64 | .U128 => { if v.neg() || (kind == .U64 && v.hi != 0) { return false }; c.push_wide(v) }
+                _ => { let s = v.small() ?? return false; if !fits(kind, s) { return false }; c.push_int(s) }
+            }
+        }
+        .Decimal => return !n.word && (c.read(d[n.from..n.to]) || (n.real(d).abs() < 1.0e-39 && c.read(b"0"[..])))
+        _ => return false
+    }
+    true
+}
+
+/// A date with a year of one or two digits, which is one of 1969 to 2068.
+fn full_year(t: [u8]) -> Option<Vec<u8>> {
+    if t.len() < 5 || !digit(t[0]) { return .None }
+    let n: u64 = if t[1] == '-' { 1 } else if t[2] == '-' && digit(t[1]) { 2 } else { return .None }
+    let y: u64 = 0
+    for c in t[0..n] { y = y * 10 + (c - '0').to_u64() }
+    let v = std.bytes.of_str("${if y > 68 { 1900 + y } else { 2000 + y }}")
+    for c in t[n..] { v.push(c) }
+    .Some(v)
+}
+
+/// A text as a value of another type.
+fn JsonHow.word(h: JsonHow, mut c: Col, v: [u8]) -> bool {
+    match c.type.kind {
+        .Date => {
+            let t = trimmed(v)
+            if special_day(t) { return c.read(whole_word(t)) }
+            if h.date is .Some(p) { let m = p.read(v) ?? return false; c.push_int(m.day); return true }
+            if quick_date(v, 0, v.len()) is .Some(x) { c.push_int(x); return true }
+            if !h.given { if full_year(t) is .Some(x) { return c.read(x) } }
+            if c.read(v) { return true }
+            let (day, _) = floor_div(read_stamp(v, 6, true) ?? return false, 86_400_000_000)
+            c.push_int(day)
+        }
+        .Stamp | .StampTz | .StampS | .StampMs | .StampNs => {
+            let t = trimmed(v)
+            if special_day(t) { return c.read(whole_word(t)) }
+            if h.stamp is .Some(p) { return c.moment(p.read(v) ?? return false) }
+            if c.type.kind == .Stamp { if quick_stamp(v, 0, v.len()) is .Some(x) { c.push_int(x); return true } }
+            if !h.given && c.type.kind == .Stamp { if full_year(t) is .Some(x) { return c.read(x) } }
+            return c.read(v)
+        }
+        .Time => { if c.read(v) { return true }; if special_day(trimmed(v)) { return false }; let (_, us) = floor_div(read_stamp(v, 6, true) ?? return false, 86_400_000_000); c.push_int(us) }
+        .Text | .Json => c.push_text(v)
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 | .I128 | .U64 | .U128 => {
+            if c.read(v) { return true }
+            let w = loose_int(v) ?? return false
+            match c.type.kind {
+                .I128 => c.push_wide(w)
+                .U64 | .U128 => { if w.neg() || (c.type.kind == .U64 && w.hi != 0) { return false }; c.push_wide(w) }
+                _ => { let s = w.small() ?? return false; if !fits(c.type.kind, s) { return false }; c.push_int(s) }
+            }
+        }
+        _ => return c.read(v)
+    }
+    true
+}
+
+/// How long the column and all of its parts are.
+fn Col.sizes(c: Col, mut v: Vec<u64>) { v.push(c.n); for k in c.kids { k.sizes(mut v) } }
+
+/// Takes away what came after `sizes`.
+fn Col.cut(mut c: Col, v: [u64], mut at: u64) {
+    let n = v[at]
+    at += 1
+    if n < c.n {
+        c.n = n
+        c.ints.truncate(n)
+        c.wides.truncate(n)
+        c.reals.truncate(n)
+        c.spans.truncate(n)
+        c.nulls.truncate((n + 63) / 64)
+        if n & 63 != 0 && c.nulls.len() * 64 >= n { let k = n >> 6; c.nulls[k] = c.nulls[k] & ((1u64 << (n & 63).to_u32()) - 1) }
+    }
+    for k in mut c.kids { k.cut(v, mut at) }
+}
+
+/// Adds one JSON text to a column of any type. False when it is no JSON or does not fit; then nothing is added.
+pub fn json_value_into(d: [u8], mut c: Col) -> bool {
+    if (try std.bytes.validate_utf8(d)).is_err() { return false }
+    let sizes: Vec<u64> = []
+    c.sizes(mut sizes)
+    let spare = std.bytes.Bytes.new()
+    let e = JsonWrong {}
+    let at: u64 = 0
+    let h = JsonHow { given: true }
+    if h.put(plan_of(c.type, false), mut c, d, mut at, 0, mut spare, mut e) { json_gap(d, mut at); if at == d.len() { return true } }
+    at = 0
+    c.cut(sizes, mut at)
+    false
+}
