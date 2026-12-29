@@ -54,7 +54,7 @@ fn send_query(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) {
 }
 
 /// Answers questions in SQL until the server stops.
-pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks } {
+pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks, std.sys.Stdio } {
     let cx = Cx.new(srv, id)
     let far = Buckets.new(cx.conf.s3)
     loop {
@@ -184,7 +184,7 @@ fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { 
 
 /// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which. What it returns is the
 /// frame of the log that has to be safe before anybody hears of it.
-fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate, mut o: engine.Out) -> u64 needs { store.Files, std.sys.Clock, std.tasks.Tasks, Abroad } {
+fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate, mut o: engine.Out) -> u64 needs { store.Files, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Abroad } {
     let safe: u64 = 0
     let until = if cx.conf.sql.ms == 0 { 0 } else { std.sys.Clock.wall().ns / 1000 + cx.conf.sql.ms * 1000 }
     let room = desk.Room.new(move gate, true)
@@ -209,10 +209,10 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
         while parts == 0 {
             got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
             let base = sql.Base.new()
-            let cell = std.sync.Mutex.new(move got)
+            let cell = std.sync.Mutex.new(Taker { g: move got, p: [] })
             let told = Batched.shared(cx.conf.sql.memory)
-            let r = try { provide { desk.Far.Batched(far, told) } { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Gather(cell) } { base.run(a.text, a.params)? } } } }
-            got = std.sync.Mutex.into_inner(move cell)
+            let r = try { provide { desk.Far.Batched(far, told) } { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Taker(cell) } { base.run(a.text, a.params)? } } } }
+            got = std.sync.Mutex.into_inner(move cell).g
             let t = Batched.taken(move told)
             let new = room.wishes()
             if new.len() == 0 {
@@ -287,21 +287,36 @@ fn past_of(srv: Server, cx: Cx, t: i64) -> engine.Db needs { store.Files, std.sy
 /// The rows of the last statement that had some.
 struct Gathered { fields: Vec<tables.Field>, b: Vec<tables.Batch>, n: u64, most: u64, said: bool }
 
-layer sql.Answer.Gather(c: view std.sync.Mutex<Gathered>): sql.Answer {
-    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut g => g.fields = std.slice.to_vec(fields); g.b.clear(); g.n = 0; g.said = true } }
+/// Takes in an answer, or prints it when there is a printer. One for both, because everything that SQL consists of is built once for each.
+struct Taker { g: Gathered, p: Vec<Printer> }
+
+layer sql.Answer.Taker(c: view std.sync.Mutex<Taker>): sql.Answer needs { std.sys.Stdio } {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut t => if t.p.len() > 0 { t.p[0].begin(fields) } else { t.g.fields = std.slice.to_vec(fields); t.g.b.clear(); t.g.n = 0; t.g.said = true } } }
     fn rows(b: tables.Batch) fails { tables.Trouble } {
-        let much = std.sync.Mutex.with(c) { mut g => g.n += b.n; if g.n > g.most { g.most } else { g.b.push(b.clone()); 0 } }
+        let much: u64 = 0
+        let full = std.sync.Mutex.with(c) { mut t =>
+            if t.p.len() > 0 {
+                t.p[0].rows(b)
+                // For other programs, rows go out while there are more to come.
+                return if t.p[0].o.len() < 65_536 { std.bytes.Bytes.new() } else { std.mem.take(mut t.p[0].o) }
+            }
+            t.g.n += b.n
+            if t.g.n > t.g.most { much = t.g.most } else { t.g.b.push(b.clone()) }
+            std.bytes.Bytes.new()
+        }
         if much > 0 { fail wrong("Out of Memory Error: the answer has more than $much rows (sql-rows). LIMIT makes it shorter, COPY ... TO writes it to a file") }
+        if full.len() > 0 { try { std.sys.Stdio.write_out(full)? } catch { std.sys.IoError { .. } => fail wrong("nobody reads the answer any more") } }
     }
     fn done(n: Option<u64>) fails { tables.Trouble } {
-        if n is .Some(k) { std.sync.Mutex.with(c) { mut g =>
-            g.fields = [tables.Field { name: "Count", type: tables.of(.I64) }]
-            let b = tables.Batch.new(g.fields)
+        if n is .Some(k) { std.sync.Mutex.with(c) { mut t =>
+            if t.p.len() > 0 { if t.p[0].shape == .Table { t.p[0].end(); t.p[0].o.push_bytes("$k row${if k == 1 { "" } else { "s" }}\n") }; return }
+            t.g.fields = [tables.Field { name: "Count", type: tables.of(.I64) }]
+            let b = tables.Batch.new(t.g.fields)
             b.cols[0].push_int(k.to_i64())
             b.n = 1
-            g.b = [move b]
-            g.n = 1
-            g.said = true
+            t.g.b = [move b]
+            t.g.n = 1
+            t.g.said = true
         } }
     }
 }

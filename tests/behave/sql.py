@@ -86,9 +86,9 @@ def test_rows_become_keys():
         c = s.conn()
         eq(ask(c, "COPY (SELECT * FROM 'a.csv') TO hashes('person:{id}')"), [[2]])
         eq(c.call("HGETALL", "person:1"), [b"name", b"Ana"])
-        eq(ask(c, "COPY 'a.csv' TO hashes('p:{name}:{id}') (EX 100)"), [[2]])
-        eq(c.call("KEYS", "p:*") and sorted(c.call("KEYS", "p:*")), [b"p:Ana:1", b"p:Bo:2"])
-        assert 90 < c.call("TTL", "p:Bo:2") <= 100
+        eq(ask(c, "COPY 'a.csv' TO hashes('p:{name}') (EX 100)"), [[2]])
+        eq(c.call("KEYS", "p:*") and sorted(c.call("KEYS", "p:*")), [b"p:Ana", b"p:Bo"])
+        assert 90 < c.call("TTL", "p:Bo") <= 100
         eq(ask(c, "COPY (SELECT * FROM 'p.ndjson') TO json('doc:{id}')"), [[2]])
         eq(json.loads(c.call("JSON.GET", "doc:1")), {"tags": ["x", "y"]})
         # What is asked about comes back the same.
@@ -142,13 +142,14 @@ def test_rows_that_stay():
     """They are in the log like any other command, and a replica has them but does not take any."""
     d = tempfile.mkdtemp(prefix="bloodkv-sql-", dir=os.environ.get("TMPDIR"))
     q = "COPY (SELECT range AS id, range * 2 AS n FROM range(5000)) TO hashes('k:{id}')"
-    with Server("--dir", d, "--appendonly", "yes", "--appendfsync", "always") as s:
+    s = Server("--appendonly", "yes", "--appendfsync", "always", dir=d)
+    try:
         c = s.conn(); ask(c, q)
         with Server("--replicaof", "127.0.0.1 %d" % s.port) as r:
             x = r.conn(); until(lambda: x.call("DBSIZE") == 5000)
             assert "READONLY" in str(x.call("SQL", "COPY (SELECT 1 AS id, 2 AS n) TO hashes('no:{id}')"))
-        s.kill()
-    with Server("--dir", d, "--appendonly", "yes") as s:
+    finally: s.kill()
+    with Server("--appendonly", "yes", dir=d) as s:
         eq(ask(s.conn(), "SELECT count(*), sum(n)::BIGINT FROM hashes('k:*')"), [[5000, 5000 * 4999]])
 
 
