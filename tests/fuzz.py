@@ -1539,7 +1539,7 @@ def in_script(c, a, b):
     # What comes from a set is in no order, and a zero byte ends a text there, so that several are the same.
     if c[0] == "SORT" and isinstance(a, list) and isinstance(b, list): return len(a) == len(b) and ("LIMIT" in c or sorted(a, key=repr) == sorted(b, key=repr))
     # Which of two commands like this one ran depends on what was there.
-    if c[0] == "XINFO" and len(c) > 2 and isinstance(a, list) and a[:1] == [b"length"]: c = ["XINFO", "STREAM"] + c[2:]
+    if c[0] == "XINFO" and len(c) > 2 and isinstance(a, list): c = ["XINFO", "STREAM" if a[:1] == [b"length"] else "GROUPS"] + c[2:]
     if "EXPIRE" in c[0] and c[-1] in ("GT", "LT"): return True  # than a time that was set in the same millisecond, or not
     return same(c, a, b) or (isinstance(a, Err) and isinstance(b, Err)) or [str(x) for x in c[:2]] == ["OBJECT", "REFCOUNT"] or norm(c, plain(a)) == norm(c, plain(b))
 
@@ -1635,7 +1635,9 @@ def worker(db, a, out):
                 bad.append((c, "%s %r" % (p, ra[i]), "%s %r" % (q, rb[i]), (log + batch[:i])))
                 break
             if not ok:
-                bad.append((c, ra[i], rb[i], (log + batch[:i])))
+                # Of a transaction the command in it that has another reply.
+                odd = [x for x in zip(batch[1:-1], ra[i], rb[i]) if not same(*x)] if c[0] == "EXEC" and isinstance(ra[i], list) and isinstance(rb[i], list) else []
+                bad.append((*(odd[0] if odd else (c, ra[i], rb[i])), (log + batch[:i])))
                 break
         if told and not bad: bad.append((*told, log + batch))
         log = (log + batch)[-4000:]

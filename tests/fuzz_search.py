@@ -646,6 +646,11 @@ def odd_order(conn, c):
         if {"MIN", "MAX", "QUANTILE"} & set(map(str, c[i:])) and "nan" in repr(conn.call(*c[:i], "TIMEOUT", 10000)):
             return True
     made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and ("REDUCE" in c[max(0, i - 4):i] or c[i - 1] == "APPLY")}
+    # After `LOAD *` a second `LOAD` of the same names brings back the texts.
+    stars = [i for i in range(3, len(c) - 1) if c[i] == "LOAD" and c[i + 1] == "*"]
+    named = [[str(x).lstrip("@") for x in c[i + 2:i + 2 + int(c[i + 1])]] for i in range(3, len(c) - 1) if c[i] == "LOAD" and c[i + 1] != "*" and stars and i > stars[0]]
+    if "SORTBY" in c and any(set(named[i]) <= set(sum(named[:i], [])) for i in range(1, len(named))):
+        return True
     # After `LOAD *` a number is a text, and one next to the numbers of a formula is in no order there.
     mixed = {"@" + str(c[i + 3]) for i in range(3, len(c) - 3) if c[i] == "APPLY" and "case(" in str(c[i + 1]) and "'LOAD', '*'" in str(c[:i])}
     for i in range(3, len(c) - 1):
