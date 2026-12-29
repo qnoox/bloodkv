@@ -501,6 +501,7 @@ add("others", "nullif: INTEGER, INTEGER | INTEGER, DOUBLE | VARCHAR, VARCHAR | I
 add("others", "current_schema:"); add("others", "in_search_path: ='memory', ='main'"); add("others", "has_table_privilege: ='a', ='b' | ='a', ='b', ='c'"); add("others", "pg_table_is_visible pg_type_is_visible: INTEGER"); add("others", "setseed: DOUBLE")
 
 KNOWN = [
+    r"is_histogram_other_bin\((BOOLEAN|BIT|INTERVAL|JSON)\) \[None\]",  # NULL alone gives NULL there, among other rows false
     r"switch\(.*constant map|constant_or_null\(.*must be a constant|constant_or_null\(=1, =NULL\)|json_copy_strftime_if_timestamp\(DATE",  # a column does as well here
     r"from_json(_strict)?\(JSON, (VARCHAR|=NULL)|.*strict\(JSON, ='\"BOOLEAN\"'\) \['\"0", r"uuid_extract_version\(.*54",  # structures from a column; '0' - '0' of a hex digit above 9
     r"json_\w+\(VARCHAR, VARCHAR\).*(wildcards if the path is not|message .*path error near)",  # one row is a constant for `desk call`
