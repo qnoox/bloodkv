@@ -1,0 +1,202 @@
+/// Moving values from column to column.
+namespace sql
+
+/// More text than this in one column cannot be told apart by its places, which have 32 bits.
+const TEXT_MAX: u64 = 4_000_000_000
+
+/// Leaves only the rows `rows`, which go up. Text stays where it is.
+pub fn keep_rows(mut c: tables.Col, rows: [u32]) {
+    let n = rows.len()
+    match c.type.store() {
+        .Ints => { for i in 0..n { c.ints[i] = c.ints[rows[i].to_u64()] }; c.ints.truncate(n) }
+        .Wides => { for i in 0..n { c.wides[i] = c.wides[rows[i].to_u64()] }; c.wides.truncate(n) }
+        .Reals => { for i in 0..n { c.reals[i] = c.reals[rows[i].to_u64()] }; c.reals.truncate(n) }
+        .Texts | .Lists => { for i in 0..n { c.spans[i] = c.spans[rows[i].to_u64()] }; c.spans.truncate(n) }
+        .Kids => {
+            if c.type.kind == .Union { for i in 0..n { c.ints[i] = c.ints[rows[i].to_u64()] }; c.ints.truncate(n) }
+            for k in mut c.kids { keep_rows(mut k, rows) }
+        }
+    }
+    if c.nulls.len() > 0 { c.nulls = picked_bits(c.nulls, rows) }
+    c.n = n
+}
+
+fn picked_bits(v: [u64], rows: [u32]) -> Vec<u64> {
+    let any = false
+    for x in v { if x != 0 { any = true; break } }
+    if !any { return [] }
+    let o: Vec<u64> = Vec.filled((rows.len() + 63) / 64, 0)
+    for i in 0..rows.len() { let r = rows[i]; o[i >> 6] = o[i >> 6] | (((v[r.to_u64() >> 6] >> (r & 63)) & 1) << (i & 63)) }
+    o
+}
+
+/// The rows `rows` in that order; they may come up more than once. What the column holds is used again.
+pub fn pick_rows(move c: tables.Col, rows: [u32]) -> tables.Col {
+    let n = rows.len()
+    let r = tables.Col { type: c.type.clone(), n }
+    if c.nulls.len() > 0 { r.nulls = picked_bits(c.nulls, rows) }
+    match c.type.store() {
+        .Ints => { let v: Vec<i64> = Vec.filled(n, 0); for i in 0..n { v[i] = c.ints[rows[i].to_u64()] }; r.ints = move v }
+        .Wides => { let v: Vec<tables.Wide> = Vec.with_capacity(n); for i in rows { v.push(c.wides[i.to_u64()]) }; r.wides = move v }
+        .Reals => { let v: Vec<f64> = Vec.filled(n, 0.0); for i in 0..n { v[i] = c.reals[rows[i].to_u64()] }; r.reals = move v }
+        .Texts | .Lists => { let v: Vec<tables.Part> = Vec.with_capacity(n); for i in rows { v.push(c.spans[i.to_u64()]) }; r.spans = move v; r.data = std.mem.replace(mut c.data, std.bytes.Bytes.new()); r.kids = std.mem.replace(mut c.kids, []) }
+        .Kids => {
+            if c.type.kind == .Union { let v: Vec<i64> = Vec.with_capacity(n); for i in rows { v.push(c.ints[i.to_u64()]) }; r.ints = move v }
+            let kids = std.mem.replace(mut c.kids, [])
+            for k in move kids { r.kids.push(pick_rows(move k, rows)) }
+        }
+    }
+    r
+}
+
+/// The rows `rows` of a column that stays as it is.
+pub fn some_rows(c: tables.Col, rows: [u32]) -> tables.Col {
+    let n = rows.len()
+    let r = tables.Col { type: c.type.clone(), n }
+    match c.type.store() {
+        .Ints => { let v: Vec<i64> = Vec.filled(n, 0); for i in 0..n { v[i] = c.ints[rows[i].to_u64()] }; r.ints = move v }
+        .Reals => { let v: Vec<f64> = Vec.filled(n, 0.0); for i in 0..n { v[i] = c.reals[rows[i].to_u64()] }; r.reals = move v }
+        _ => { r = tables.Col.new(c.type.clone()); r.take(c, rows); return r }
+    }
+    if c.nulls.len() > 0 { r.nulls = picked_bits(c.nulls, rows) }
+    r
+}
+
+/// How many bytes of its texts count.
+fn text_bytes(c: tables.Col) -> u64 { let t: u64 = 0; for p in c.spans { t += p.len.to_u64() }; t }
+
+/// Adds all rows of `o`, which has the same type.
+pub fn append_col(mut c: tables.Col, o: tables.Col) {
+    let was = c.n
+    match c.type.store() {
+        .Ints => c.ints.append_copy(o.ints)
+        .Wides => c.wides.append_copy(o.wides)
+        .Reals => c.reals.append_copy(o.reals)
+        .Texts => {
+            let need = text_bytes(o)
+            c.spans.reserve(o.n)
+            if o.data.len() <= need + need / 4 + 64 {
+                let at = c.data.len().to_u32()
+                c.data.push_bytes(o.data.view_of())
+                for p in o.spans { c.spans.push(tables.Part { at: at + p.at, len: p.len }) }
+            } else {
+                for p in o.spans { let at = c.data.len().to_u32(); let from = p.at.to_u64(); c.data.push_bytes(o.data.view_range(from, from + p.len.to_u64())); c.spans.push(tables.Part { at, len: p.len }) }
+            }
+        }
+        .Lists => {
+            let need: u64 = 0
+            for p in o.spans { need += p.len.to_u64() }
+            if o.kids[0].n <= need + need / 4 + 64 {
+                let at = c.kids[0].n.to_u32()
+                append_col(mut c.kids[0], o.kids[0])
+                for p in o.spans { c.spans.push(tables.Part { at: at + p.at, len: p.len }) }
+            } else {
+                let rows: Vec<u32> = Vec.filled(o.n, 0)
+                for i in 0..o.n { rows[i] = i.to_u32() }
+                c.take(o, rows)
+                return
+            }
+        }
+        .Kids => { if c.type.kind == .Union { c.ints.append_copy(o.ints) }; for i in 0..c.kids.len() { append_col(mut c.kids[i], o.kids[i]) } }
+    }
+    c.n = was + o.n
+    add_nulls(mut c, o.nulls, was)
+}
+
+/// The bits `from` belong to the rows from `was` on.
+fn add_nulls(mut c: tables.Col, from: [u64], was: u64) {
+    let any = false
+    for x in from { if x != 0 { any = true; break } }
+    if c.nulls.len() == 0 && !any { return }
+    while c.nulls.len() * 64 < c.n { c.nulls.push(0) }
+    if !any { return }
+    let sh = was & 63
+    let w = was >> 6
+    for i in 0..from.len() {
+        if from[i] == 0 { continue }
+        c.nulls[w + i] = c.nulls[w + i] | (from[i] << sh)
+        if sh > 0 && from[i] >> (64 - sh) != 0 { c.nulls[w + i + 1] = c.nulls[w + i + 1] | (from[i] >> (64 - sh)) }
+    }
+}
+
+/// A value for all of `n` rows.
+pub fn spread(move c: tables.Col, n: u64) -> tables.Col {
+    if c.n == n { return move c }
+    if c.n == 0 { return no_values(c.type.clone(), n) }
+    if c.is_null(0) { return no_values(c.type.clone(), n) }
+    match c.type.store() {
+        .Ints => { let x = c.ints[0]; tables.Col { type: c.type.clone(), n, ints: Vec.filled(n, x) } }
+        .Reals => { let x = c.reals[0]; tables.Col { type: c.type.clone(), n, reals: Vec.filled(n, x) } }
+        .Wides => { let x = c.wides[0]; tables.Col { type: c.type.clone(), n, wides: Vec.filled(n, x) } }
+        _ => { let rows: Vec<u32> = Vec.filled(n, 0); pick_rows(move c, rows) }
+    }
+}
+
+/// `n` rows without a value.
+pub fn no_values(move t: tables.Type, n: u64) -> tables.Col {
+    let c = tables.Col.new(move t)
+    c.push_null()
+    if n == 1 { return move c }
+    if n == 0 { c.clear(); return move c }
+    let rows: Vec<u32> = Vec.filled(n, 0)
+    pick_rows(move c, rows)
+}
+
+/// One row with a value.
+pub fn one_value(v: tables.Value, move t: tables.Type) -> tables.Col { let c = tables.Col.new(move t); c.put(v); c }
+
+/// Whether the values of two rows are the same. Two without a value are.
+pub fn same_row(a: tables.Col, i: u64, b: tables.Col, j: u64) -> bool {
+    let (x, y) = (a.is_null(i), b.is_null(j))
+    if x || y { return x && y }
+    match a.type.store() {
+        .Ints => a.ints[i] == b.ints[j]
+        .Texts => { let (p, q) = (a.spans[i], b.spans[j]); p.len == q.len && std.slice.eq(a.text(i), b.text(j)) }
+        .Reals => a.reals[i] == b.reals[j] || (a.reals[i].is_nan() && b.reals[j].is_nan())
+        .Wides => a.wides[i] == b.wides[j] || (a.type.kind == .Interval && compare(a, i, b, j) == .Equal)
+        _ => compare(a, i, b, j) == .Equal
+    }
+}
+
+/// About how many bytes it takes.
+pub fn col_bytes(c: tables.Col) -> u64 {
+    let t = c.ints.len() * 8 + c.reals.len() * 8 + c.wides.len() * 16 + c.spans.len() * 8 + c.data.len() + c.nulls.len() * 8
+    for k in c.kids { t += col_bytes(k) }
+    t
+}
+pub fn batch_bytes(b: tables.Batch) -> u64 { let t: u64 = 64; for c in b.cols { t += col_bytes(c) + 200 }; t }
+
+pub fn keep_batch(mut b: tables.Batch, rows: [u32]) { for c in mut b.cols { if c.n == b.n { keep_rows(mut c, rows) } }; b.n = rows.len() }
+pub fn some_batch(b: tables.Batch, rows: [u32]) -> tables.Batch { let v: Vec<tables.Col> = []; for c in b.cols { v.push(if c.n == b.n { some_rows(c, rows) } else { tables.Col.new(c.type.clone()) }) }; tables.Batch { n: rows.len(), cols: move v } }
+pub fn append_batch(mut b: tables.Batch, o: tables.Batch) { for i in 0..b.cols.len() { append_col(mut b.cols[i], o.cols[i]) }; b.n += o.n }
+pub fn empty_batch(out: [Slot]) -> tables.Batch { let v: Vec<tables.Col> = []; for s in out { v.push(tables.Col.new(s.type.clone())) }; tables.Batch { cols: move v } }
+
+/// The rows where a truth value is true.
+pub fn yes_rows(c: tables.Col, n: u64, mut to: Vec<u32>) {
+    to.clear()
+    if c.n == 1 && n != 1 { if c.ints[0] != 0 && !c.is_null(0) { for i in 0..n { to.push(i.to_u32()) } }; return }
+    if c.nulls.len() == 0 { for i in 0..n { if c.ints[i] != 0 { to.push(i.to_u32()) } }; return }
+    for i in 0..n { if c.ints[i] != 0 && !c.is_null(i) { to.push(i.to_u32()) } }
+}
+
+/// `n` rows from `from` on.
+pub fn cut(c: tables.Col, from: u64, n: u64) -> tables.Col {
+    let r = tables.Col { type: c.type.clone(), n }
+    match c.type.store() {
+        .Ints => r.ints = std.slice.to_vec(c.ints[from..from + n])
+        .Reals => r.reals = std.slice.to_vec(c.reals[from..from + n])
+        .Wides => r.wides = std.slice.to_vec(c.wides[from..from + n])
+        _ => { let rows: Vec<u32> = Vec.with_capacity(n); for i in from..from + n { rows.push(i.to_u32()) }; return some_rows(c, rows) }
+    }
+    if c.nulls.len() > 0 { let v: Vec<u64> = Vec.filled((n + 63) / 64, 0); for i in 0..n { if c.is_null(from + i) { v[i >> 6] = v[i >> 6] | (1u64 << (i & 63)) } }; r.nulls = move v }
+    r
+}
+/// Long columns as batches.
+pub fn cut_all(move cols: Vec<tables.Col>, n: u64) -> Vec<tables.Batch> {
+    if n == 0 { return [] }
+    if n <= tables.ROWS { return [tables.Batch { n, cols: move cols }] }
+    let r: Vec<tables.Batch> = []
+    let at: u64 = 0
+    while at < n { let k = std.num.min(n - at, tables.ROWS); let b = tables.Batch { n: k }; for c in cols { b.cols.push(cut(c, at, k)) }; r.push(move b); at += k }
+    r
+}
