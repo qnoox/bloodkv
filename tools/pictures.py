@@ -208,6 +208,16 @@ ORDER BY month;`;
     await p.screenshot({ path: `${a[1]}/sql-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, d)
 
 
+def notebook():
+    """Text, questions and charts in one plain .sql file."""
+    with Server() as s:
+        browser("""for (const scheme of ["light", "dark"]) {
+    const p = await see(a[0] + "/#sql", 1280, 900, scheme);
+    await p.setInputFiles("#b-file", a[2]); await p.getByRole("button", { name: "Run all" }).click();
+    await p.locator(".cell", { hasText: "earned" }).last().locator("td").first().waitFor(); await rest(900);
+    await p.screenshot({ path: `${a[1]}/notebook-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, os.path.join(ROOT, "examples/coffee.sql"))
+
+
 def seats():
     with Server() as s:
         port = free_port(); p = subprocess.Popen(["php", "-S", f"127.0.0.1:{port}", "examples/seats.php"], env={**os.environ, **at(s)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
