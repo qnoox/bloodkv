@@ -1,0 +1,199 @@
+/// Text in files: packed with gzip or zstd or not, in UTF-8 or something else. What comes out is always UTF-8, as far
+/// as the file is what it claims to be, and comes in pieces, so a large file never has to be in memory.
+namespace tables
+
+const PIECE: u64 = 1_048_576
+
+@derive(Copy, Eq) pub enum Pack { Plain, Gzip, Zstd }
+@derive(Copy, Eq) pub enum Letters { Utf8, Utf16, Utf16Big, Latin1, Windows1252 }
+
+/// How a file is packed: by what was asked for, or by its first bytes, which nobody writes by accident.
+fn pack_of(file: u64, o: Options) -> Pack needs { Files } fails { Trouble } {
+    if o.text("compression")? is .Some(c) {
+        for x in [("none", Pack.Plain), ("uncompressed", .Plain), ("gzip", .Gzip), ("gz", .Gzip), ("zstd", .Zstd), ("zst", .Zstd)] { if same_word(c, x.0) { return x.1 } }
+        if !same_word(c, "auto") && !same_word(c, "infer") { fail Trouble { msg: "there is no compression $c, only gzip, zstd, none and auto" } }
+    }
+    let b = std.bytes.Bytes.new()
+    Files.read(file, 0, 4, mut b)?
+    let d = b.view_of()
+    if d.len() >= 2 && d[0] == 0x1f && d[1] == 0x8b { return .Gzip }
+    if d.eq(b"\x28\xb5\x2f\xfd"[..]) { .Zstd } else { .Plain }
+}
+
+fn letters_of(o: Options) -> Letters fails { Trouble } {
+    let e = o.text("encoding")? ?? return .Utf8
+    for x in [("utf-8", Letters.Utf8), ("utf8", .Utf8), ("utf-16", .Utf16), ("utf16", .Utf16), ("utf-16le", .Utf16), ("utf-16-le", .Utf16), ("utf-16be", .Utf16Big), ("utf-16-be", .Utf16Big), ("latin-1", .Latin1), ("latin1", .Latin1), ("latin_1", .Latin1),
+        ("iso-8859-1", .Latin1), ("iso8859-1", .Latin1), ("iso_8859-1", .Latin1), ("windows-1252", .Windows1252), ("cp1252", .Windows1252), ("cp-1252", .Windows1252)] { if same_word(e, x.0) { return x.1 } }
+    fail Trouble { msg: "the encoding $e is not known, only utf-8, utf-16, utf-16be, latin-1 and windows-1252" }
+}
+
+/// Reads the text of a file from the beginning to the end.
+pub struct TextIn {
+    file: u64
+    at: u64 = 0             // in the file
+    end: u64                // read no further than here
+    pack: Pack
+    letters: Letters
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()    // from the file, not unpacked yet
+    used: u64 = 0           // of `raw`
+    odd: std.bytes.Bytes = std.bytes.Bytes.new()    // unpacked, not decoded yet
+    gz: Vec<std.compress.gzip.Decoder> = []
+    zs: Vec<std.compress.zstd.Decoder> = []
+    begun: bool = false
+    over: bool = false
+}
+
+pub fn TextIn.open(file: u64, o: Options) -> TextIn needs { Files } fails { Trouble } {
+    let pack = pack_of(file, o)?
+    let t = TextIn { file, end: Files.size(file)?, pack, letters: letters_of(o)? }
+    if pack == .Gzip { t.gz.push(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })) }
+    if pack == .Zstd { t.zs.push(std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 134_217_728 })) }
+    t
+}
+
+/// Whether its text is in the file as it is, so that one can begin anywhere.
+pub fn TextIn.plain(t: TextIn) -> bool { t.pack == .Plain && t.letters == .Utf8 }
+
+/// Goes to a place in a file that is plain, and reads to `end`.
+pub fn TextIn.go(mut t: TextIn, at: u64, end: u64) { t.at = at; t.end = end; t.begun = at > 0; t.over = false }
+
+/// Adds a piece of text to `out`. False when nothing is left.
+pub fn TextIn.more(mut t: TextIn, mut out: std.bytes.Bytes) -> bool needs { Files } fails { Trouble } {
+    let was = out.len()
+    if !t.over {
+        if t.letters == .Utf8 { t.unpack(mut out)? } else {
+            let b = std.mem.take(mut t.odd)
+            t.unpack(mut b)?
+            let n = t.decode(b, mut out)?
+            b.consume(n)
+            t.odd = move b
+        }
+    }
+    if !t.begun && out.len() > was {
+        t.begun = true
+        // A mark at the beginning that says that this is UTF-8, or which byte comes first, is no text.
+        if out.len() >= was + 3 && out.byte(was) == 0xef && out.byte(was + 1) == 0xbb && out.byte(was + 2) == 0xbf {
+            let rest = std.slice.to_vec(out.view_range(was + 3, out.len()))
+            out.truncate(was)
+            out.push_bytes(rest)
+        }
+    }
+    out.len() > was || !t.over
+}
+
+/// The next bytes of the file, unpacked. Sets `over` at the end.
+fn TextIn.unpack(mut t: TextIn, mut out: std.bytes.Bytes) needs { Files } fails { Trouble } {
+    if t.pack == .Plain {
+        let n = std.num.min(PIECE, t.end - std.num.min(t.at, t.end))
+        if n > 0 { let was = out.len(); Files.read(t.file, t.at, n, mut out)?; if out.len() != was + n { fail Trouble { msg: "the file has become shorter while it was read" } }; t.at += n }
+        t.over = t.at >= t.end
+        return
+    }
+    let was = out.len()
+    while out.len() - was < PIECE {
+        if t.used == t.raw.len() {
+            t.raw.clear()
+            t.used = 0
+            let n = std.num.min(PIECE / 4, t.end - t.at)
+            if n > 0 { Files.read(t.file, t.at, n, mut t.raw)?; t.at += n }
+            if t.raw.is_empty() {
+                let left = out.len()
+                if t.pack == .Gzip { std.bytes.Bytes.with_vec(mut out) { mut v => t.gz[0].finish_bounded(PIECE, mut v) catch { e => fail Trouble { msg: bad_gzip(e) } } } } else { std.bytes.Bytes.with_vec(mut out) { mut v => t.zs[0].finish_reuse(mut v) catch { e => fail Trouble { msg: bad_zstd(e) } } } }
+                if t.pack == .Zstd || out.len() == left { t.over = true; return }
+                continue
+            }
+        }
+        let room = PIECE - (out.len() - was)
+        let got = if t.pack == .Gzip { std.bytes.Bytes.with_vec(mut out) { mut v => t.gz[0].push_bounded(t.raw.view_range(t.used, t.raw.len()), room, mut v) catch { e => fail Trouble { msg: bad_gzip(e) } } } } else { std.bytes.Bytes.with_vec(mut out) { mut v => t.zs[0].push_bounded(t.raw.view_range(t.used, t.raw.len()), room, mut v) catch { e => fail Trouble { msg: bad_zstd(e) } } } }
+        t.used += got.0
+        if got.0 == 0 && got.1 == 0 { fail Trouble { msg: "the file cannot be unpacked" } }
+    }
+}
+
+fn bad_gzip(e: std.compress.gzip.Error) -> str { match e { .BadMagic => "this is not packed with gzip", .Truncated => "the file ends in the middle of what gzip has packed", .ChecksumMismatch => "the file is damaged: what gzip has packed does not have the right checksum", _ => "the file is damaged: gzip cannot unpack it" } }
+fn bad_zstd(e: std.compress.zstd.Error) -> str { match e { .BadMagic => "this is not packed with zstd", .Truncated => "the file ends in the middle of what zstd has packed", .ChecksumMismatch => "the file is damaged: what zstd has packed does not have the right checksum", .UnsupportedDict | .DictMismatch => "the file was packed with a dictionary for zstd, which is not in it", .WindowTooLarge => "zstd would need more than 128 MB to unpack this", _ => "the file is damaged: zstd cannot unpack it" } }
+
+/// What stands for the bytes 0x80 to 0x9f in Windows. 0 is nothing.
+const WINDOWS: [u32; 32] = [0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178]
+
+/// Adds `d` to `out` as UTF-8, and answers how much of it that was.
+fn TextIn.decode(mut t: TextIn, d: [u8], mut out: std.bytes.Bytes) -> u64 fails { Trouble } {
+    if t.letters == .Latin1 || t.letters == .Windows1252 {
+        for c in d { if c < 128 { out.push_byte(c) } else { let _ = out.push_scalar(if t.letters == .Windows1252 && c < 0xa0 { WINDOWS[(c - 128).to_u64()] } else { c.to_u32() }) } }
+        return d.len()
+    }
+    let i: u64 = 0
+    if !t.begun && d.len() >= 2 {
+        if d[0] == 0xff && d[1] == 0xfe { t.letters = .Utf16; i = 2 } else if d[0] == 0xfe && d[1] == 0xff { t.letters = .Utf16Big; i = 2 }
+    }
+    let hi: u64 = if t.letters == .Utf16 { 1 } else { 0 }
+    while i + 2 <= d.len() {
+        let c = (d[i + hi].to_u32() << 8) | d[i + 1 - hi].to_u32()
+        if c < 128 { out.push_byte(c.to_u8()); i += 2; continue }
+        if c < 0xd800 || c >= 0xe000 { let _ = out.push_scalar(c); i += 2; continue }
+        if i + 4 > d.len() { if t.over { fail Trouble { msg: "the text ends in the middle of a character of UTF-16" } }; break }
+        let e = (d[i + 2 + hi].to_u32() << 8) | d[i + 3 - hi].to_u32()
+        if c >= 0xdc00 || e < 0xdc00 || e >= 0xe000 { fail Trouble { msg: "this is no text in UTF-16: half a character stands alone" } }
+        let _ = out.push_scalar(0x10000 + ((c - 0xd800) << 10) + (e - 0xdc00))
+        i += 4
+    }
+    if t.over && i < d.len() { fail Trouble { msg: "the text ends in the middle of a character of UTF-16" } }
+    i
+}
+
+/// Writes text into a file, packed if wanted.
+pub struct TextOut {
+    file: u64
+    at: u64 = 0
+    pack: Pack
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    zs: Vec<std.compress.zstd.Encoder> = []
+    deflate: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+}
+
+pub fn TextOut.open(file: u64, o: Options) -> TextOut fails { Trouble } {
+    let pack: Pack = .Plain
+    if o.text("compression")? is .Some(c) {
+        if same_word(c, "gzip") || same_word(c, "gz") { pack = .Gzip } else if same_word(c, "zstd") || same_word(c, "zst") { pack = .Zstd } else if !same_word(c, "none") && !same_word(c, "uncompressed") && !same_word(c, "auto") { fail Trouble { msg: "there is no compression $c, only gzip, zstd and none" } }
+    }
+    let t = TextOut { file, pack }
+    if pack == .Zstd { t.zs.push(std.compress.zstd.Encoder.new()) }
+    t
+}
+
+/// Writes what is in `b` when that is enough to be worth it, or when `all` is set, and empties it.
+pub fn TextOut.pour(mut t: TextOut, mut b: std.bytes.Bytes, all: bool) needs { Files } fails { Trouble } {
+    if b.is_empty() || (b.len() < PIECE && !all) { return }
+    if t.pack == .Plain { Files.write(t.file, t.at, b)?; t.at += b.len(); b.clear(); return }
+    if t.pack == .Gzip {
+        // Several members behind each other are one file for everybody who reads gzip.
+        std.bytes.Bytes.with_vec(mut t.out) { mut v => let _ = std.compress.gzip.compress_with_scratch_into(b, mut t.deflate, mut v) }
+    } else { std.bytes.Bytes.with_vec(mut t.out) { mut v => t.zs[0].push(b, mut v) } }
+    b.clear()
+    t.send()?
+}
+
+fn TextOut.send(mut t: TextOut) needs { Files } fails { Trouble } { if !t.out.is_empty() { Files.write(t.file, t.at, t.out)?; t.at += t.out.len(); t.out.clear() } }
+
+pub fn TextOut.finish(mut t: TextOut, mut b: std.bytes.Bytes) needs { Files } fails { Trouble } {
+    t.pour(mut b, true)?
+    if t.pack == .Gzip && t.at == 0 { std.bytes.Bytes.with_vec(mut t.out) { mut v => let _ = std.compress.gzip.compress_into([], mut v) } }
+    if t.pack == .Zstd { std.bytes.Bytes.with_vec(mut t.out) { mut v => t.zs[0].finish_reuse(mut v) catch { _ => fail Trouble { msg: "zstd could not pack the text" } } } }
+    t.send()?
+}
+
+/// Which line of the text the place `left` is in.
+fn text_line(file: u64, o: Options, place: u64) -> u64 needs { Files } fails { Trouble } {
+    let left = place
+    let t = TextIn.open(file, o)?
+    let d = std.bytes.Bytes.new()
+    let n: u64 = 1
+    let last: u8 = 0
+    while left > 0 {
+        d.clear()
+        if !t.more(mut d)? { break }
+        for c in d.view_range(0, std.num.min(left, d.len())) { if c == '\r' || (c == '\n' && last != '\r') { n += 1 }; last = c }
+        left -= std.num.min(left, d.len())
+    }
+    n
+}

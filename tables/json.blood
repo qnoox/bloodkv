@@ -1,28 +1,390 @@
-/// JSON.
+/// JSON: reads and writes it.
 namespace tables
 
-/// The tables in a file.
-pub fn json_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: "JSON cannot be read yet" } }
+const JSON_PART: u64 = 8_388_608
 
-pub struct JsonReader { fields: Vec<Field> = [], parts: u64 = 0 }
+/// The values of a file, one after the other.
+struct JsonIn {
+    file: u64
+    o: Options
+    t: TextIn
+    form: JsonForm
+    largest: u64
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0             // in `buf`
+    base: u64 = 0           // where `buf` begins in the text
+    stop: u64 = std.u64.MAX // where this part ends
+    all: bool = false       // nothing comes after `buf`
+    inside: bool = false    // behind the [ of a file that is one list
+    over: bool = false      // behind its ]
+    any: bool = false       // whether that list had a value
+}
+
+fn JsonIn.open(file: u64, o: Options, a: JsonAsk) -> JsonIn needs { Files } fails { Trouble } { JsonIn { file, o: o.clone(), t: TextIn.open(file, o)?, form: a.form, largest: a.largest } }
+
+/// Gets more of the text. What was read already goes.
+fn JsonIn.more(mut r: JsonIn) needs { Files } fails { Trouble } {
+    r.buf.consume(r.at)
+    r.base += r.at
+    r.at = 0
+    r.small(0, r.buf.len())?
+    if !r.t.more(mut r.buf)? { r.all = true }
+}
+
+fn JsonIn.small(r: JsonIn, at: u64, end: u64) needs { Files } fails { Trouble } { if end - at > r.largest { fail r.trouble(at, "a value has more than maximum_object_size=${r.largest} bytes")? } }
+
+/// Where the next value begins and ends in `buf`, with `at` behind it. Nothing at the end. The value is checked unless it is on
+/// a line of its own.
+fn JsonIn.next(mut r: JsonIn) -> Option<(u64, u64)> needs { Files } fails { Trouble } {
+    loop {
+        json_gap(r.buf, mut r.at)
+        if r.base + r.at >= r.stop { return .None }
+        if r.at >= r.buf.len() { if r.all { if r.inside { fail r.trouble(r.at, "the text ends before the list does")? }; return .None }; r.more()?; continue }
+        let at = r.at
+        if r.form == .Lines {
+            let end = std.bytes.find_byte(r.buf, at, r.buf.len(), '\n')
+            if end == r.buf.len() && !r.all { r.more()?; continue }
+            r.at = end
+            r.small(at, end)?
+            return .Some((at, end))
+        }
+        let e = JsonWrong {}
+        if r.form == .Array {
+            if r.over { fail r.trouble(at, "something comes after the end of the list")? }
+            if !r.inside {
+                if r.buf.byte(at) != '[' { fail r.trouble(at, "with format='array' the text has to begin with [")? }
+                r.inside = true
+                r.at += 1
+                continue
+            }
+            if r.any {
+                if json_comma(r.buf, mut at, ']', mut e) && r.buf.byte(at) != ']' { json_gap(r.buf, mut at) } else if !e.what.is_empty() { fail r.trouble(e.at, e.what)? }
+            }
+            if at < r.buf.len() && r.buf.byte(at) == ']' && (!r.any || r.buf.byte(r.at) == ']') { r.inside = false; r.over = true; r.at = at + 1; continue }
+        }
+        let from = at
+        let none = std.bytes.Bytes.new()
+        if json_pass(r.buf, mut at, 0, false, mut none, mut e) {
+            if at < r.buf.len() || r.all { r.at = at; r.any = true; r.small(from, at)?; return .Some((from, at)) }
+        } else if !e.cut || r.all { fail r.trouble(e.at, if e.cut { "the text ends in the middle of a value" } else { e.what })? }
+        r.more()?
+    }
+}
+
+/// How the values in the first piece of the text follow each other.
+fn JsonIn.find(mut r: JsonIn, pass: bool) needs { Files } fails { Trouble } {
+    loop {
+        json_gap(r.buf, mut r.at)
+        if r.at < r.buf.len() || r.all { break }
+        r.more()?
+    }
+    if r.form != .Auto { return }
+    if !r.all && r.buf.len() < 65_536 { r.more()? }
+    r.form = .Lines
+    if r.at >= r.buf.len() { return }
+    let d: [u8] = r.buf
+    let list = d[r.at] == '['
+    let at = r.at
+    let good: u64 = 0
+    let bad: u64 = 0
+    let first = true
+    // Looks at some lines: whether each of them is one value.
+    while at < d.len() && good + bad < 10 {
+        json_gap(d, mut at)
+        if at >= d.len() { break }
+        let end = at
+        while end < d.len() && d[end] != '\n' { end += 1 }
+        if end == d.len() && !r.all && good + bad > 0 { break }
+        let e = JsonWrong {}
+        let i = at
+        let none = std.bytes.Bytes.new()
+        let ok = json_pass(d[0..end], mut i, 0, false, mut none, mut e)
+        if ok { json_gap(d[0..end], mut i); if i < end { ok = false } }
+        if first && !ok {
+            // The first value goes over several lines, or there are several on the first one.
+            i = at
+            e = JsonWrong {}
+            let whole = json_pass(d, mut i, 0, false, mut none, mut e)
+            r.form = if pass && !whole && !(e.cut && !r.all) { .Lines } else if list && !(whole && !json_end(d, i)) { .Array } else { .Row }
+            return
+        }
+        if ok { good += 1 } else { bad += 1 }
+        first = false
+        at = end
+    }
+    if list && good < 2 && bad == 0 { r.form = .Array; return }
+    if bad == 0 || pass { return }
+    // Some lines are values, others are not. Perhaps the values do not care about lines.
+    at = r.at
+    let e = JsonWrong {}
+    let none = std.bytes.Bytes.new()
+    for _ in 0..good + bad { json_gap(d, mut at); if at < d.len() && !json_pass(d, mut at, 0, false, mut none, mut e) { if !e.cut || r.all { return } } }
+    r.form = .Row
+}
+
+/// What is wrong at `at` of `buf`.
+fn JsonIn.trouble(r: JsonIn, at: u64, what: str) -> Trouble needs { Files } fails { Trouble } {
+    let n = text_line(r.file, r.o, r.base + at)?
+    let from = at
+    while from > 0 && at - from < 120 && r.buf.byte(from - 1) != '\n' { from -= 1 }
+    let end = at
+    while end < r.buf.len() && end - from < 200 && r.buf.byte(end) != '\n' && r.buf.byte(end) != '\r' { end += 1 }
+    Trouble { msg: "line $n: $what. ${if from == at { "The text there is" } else { "The text around it is" }}: ${std.text.from_utf8_lossy(r.buf.view_range(from, end))}" }
+}
+
+/// The only table in a file, with what was found out about how it is written.
+pub fn json_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    let a = json_ask(o)?
+    let r = JsonIn.open(file, o, a)?
+    r.find(a.pass)?
+    let l = JsonLook {}
+    let spare = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let places: u64 = 0
+    // With columns given, one value that is there says whether they are the names in objects.
+    while n < a.sample {
+        let (at, end) = r.next()? ?? break
+        n += 1
+        let e = JsonWrong { places }
+        let d = r.buf.view_range(0, end)
+        let from = at
+        let ok = (try std.bytes.validate_utf8(d[at..end])).is_ok() || e.is(at, "this is not UTF-8")
+        if ok && a.pass { ok = json_pass(d, mut from, 0, false, mut spare, mut e) }
+        if ok && (!a.pass || json_end(d, from)) { ok = l.see(d, mut at, 0, a, mut spare, mut e) && (json_end(d, at) || e.is(at, "something comes behind the value on this line")) }
+        places = e.places
+        if !ok && !a.pass { fail r.trouble(e.at, e.what)? }
+        if a.cols.len() > 0 && (l.kinds & (0x3ff - NULLS - OBJECTS) != 0 || !l.kids.is_empty()) { break }
+    }
+    let keys: Vec<Value> = []
+    let fields: Vec<Field> = []
+    let rows = a.records ?? if a.cols.len() > 1 { true } else { json_group(l.kinds) == 5 && a.levels > 0 && (if a.cols.len() == 1 { !l.kids.is_empty() } else { !l.map(a, false) }) }
+    if a.cols.len() > 0 {
+        if !rows && a.cols.len() != 1 { fail Trouble { msg: "records=false gives one column, so columns has to have one" } }
+        fields = a.cols.clone()
+        for f in a.cols { keys.push(.Text { v: std.bytes.of_str(f.name) }) }
+    } else if rows {
+        if l.kinds != 0 && json_group(l.kinds) != 5 && json_group(l.kinds) != 0 { fail Trouble { msg: "records=true needs objects, but there are other values. records=false or 'auto' takes them" } }
+        let taken: Map<str, u64> = Map.new()
+        for i in 0..l.kids.len() {
+            let name = l.names[i].clone()
+            keys.push(.Text { v: std.bytes.of_str(name) })
+            loop { let k = std.text.lower(name); let m = taken.get_cloned(k) ?? { taken.insert(k, 0); break }; taken.insert(k, m + 1); name = "${name}_${m + 1}" }
+            fields.push(Field { name: move name, type: l.kids[i].type(a, 1) })
+        }
+        if fields.is_empty() { fail Trouble { msg: "records=true needs objects with names in them" } }
+    } else { fields.push(Field { name: "json", type: if l.kinds == 0 || a.levels == 0 { of(.Json) } else { l.type(a, 0) } }) }
+    let form = match r.form { .Array => "array", .Row => "unstructured", _ => "newline_delimited" }
+    [Sheet { fields: move fields, found: Options { v: [("format", Value.Text { v: std.bytes.of_str(form) }), ("records", .Int { v: if rows { 1 } else { 0 } }), ("keys", .Many { v: move keys })] } }]
+}
+
+pub struct JsonReader {
+    fields: Vec<Field> = []
+    parts: u64 = 0
+    a: JsonAsk
+    r: JsonIn
+    how: JsonHow
+    rows: bool              // whether values are rows, or all of them one column
+    plan: JsonPlan
+    mark: u64 = 0           // bytes at the beginning that are no text
+    spare: std.bytes.Bytes = std.bytes.Bytes.new()
+}
 
 /// Reads the table `sheet`, one of those from `json_sheets`.
-pub fn JsonReader.open(file: u64, sheet: Sheet, o: Options) -> JsonReader needs { Files } fails { Trouble } { fail Trouble { msg: "JSON cannot be read yet" } }
+pub fn JsonReader.open(file: u64, sheet: Sheet, o: Options) -> JsonReader needs { Files } fails { Trouble } {
+    if sheet.found.v.is_empty() { let s = json_sheets(file, o)?; return JsonReader.open(file, Sheet { fields: if sheet.fields.is_empty() { s[0].fields.clone() } else { sheet.fields.clone() }, found: s[0].found.clone() }, o)? }
+    let a = json_ask(o)?
+    let form = sheet.found.text("format")? ?? ""
+    a.form = if form == "array" { .Array } else if form == "unstructured" { .Row } else { .Lines }
+    let rows = sheet.found.flag("records")? ?? true
+    let names: Vec<str> = []
+    for k in sheet.found.words("keys")? ?? [] { names.push(std.text.from_utf8_lossy(k)) }
+    let plan = if rows { plan_names(names, a.fold) } else { JsonPlan {} }
+    for f in sheet.fields { plan.kids.push(plan_of(f.type, a.fold)) }
+    let r = JsonReader { fields: sheet.fields.clone(), r: JsonIn.open(file, o, a)?, how: JsonHow { date: a.date.clone(), stamp: a.stamp.clone(), given: a.cols.len() > 0, pass: a.pass, fold: a.fold }, rows, plan: move plan, a: move a }
+    r.parts = 1
+    if r.r.t.plain() && r.a.form == .Lines {
+        let b = std.bytes.Bytes.new()
+        Files.read(file, 0, 3, mut b)?
+        if b.view_of().eq(b"\xef\xbb\xbf"[..]) { r.mark = 3 }
+        let n = Files.size(file)? - r.mark
+        if n > JSON_PART * 2 { r.parts = (n + JSON_PART - 1) / JSON_PART }
+    }
+    r.seek(0)?
+    r
+}
 
 /// Goes to the beginning of a part.
-pub fn JsonReader.seek(mut r: JsonReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn JsonReader.seek(mut r: JsonReader, part: u64) needs { Files } fails { Trouble } {
+    r.r = JsonIn.open(r.r.file, r.r.o, r.a)?
+    if part >= r.parts { r.r.all = true; return }
+    if r.parts == 1 { return }
+    let size = Files.size(r.r.file)?
+    let from = if part == 0 { 0 } else { r.border(part, size)? ?? { r.r.all = true; return } }
+    for k in part + 1..r.parts { if r.border(k, size)? is .Some(x) { r.r.stop = x; break } }
+    r.r.base = from
+    r.r.t.go(from + r.mark, size)
+}
+
+/// Where the first line begins that belongs to part `k`; nothing when a line goes past all of it.
+fn JsonReader.border(r: JsonReader, k: u64, size: u64) -> Option<u64> needs { Files } fails { Trouble } {
+    let x = k * JSON_PART + r.mark - 1
+    let end = std.num.min(x + JSON_PART, size)
+    let d = std.bytes.Bytes.new()
+    while x < end {
+        d.clear()
+        Files.read(r.r.file, x, std.num.min(65_536, end - x), mut d)?
+        if d.is_empty() { return .None }
+        if std.bytes.find_byte_opt(d, '\n') is .Some(i) { return .Some(x + i + 1 - r.mark) }
+        x += d.len()
+    }
+    .None
+}
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn JsonReader.next(mut r: JsonReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn JsonReader.next(mut r: JsonReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.rows { for i in 0..r.plan.to.len() { r.plan.to[i] = NOWHERE }; for k in 0..want.len() { r.plan.to[want[k]] = k } }
+    let n: u64 = 0
+    let first = r.r.base + r.r.at
+    while n < ROWS {
+        // Not more than one piece of the text goes into a batch, so that large values do not add up.
+        if n > 0 && r.r.at + 1 >= r.r.buf.len() { break }
+        if n > 0 && r.r.base + r.r.at - first > 16_777_216 { break }
+        let (at, end) = r.r.next()? ?? break
+        let e = JsonWrong {}
+        let ok = (try std.bytes.validate_utf8(r.r.buf.view_range(at, end))).is_ok() || e.is(at, "this is not UTF-8")
+        if ok && r.a.pass && r.r.form == .Lines {
+            // What is no JSON must not leave half a row behind.
+            let i = at
+            ok = json_pass(r.r.buf.view_range(0, end), mut i, 0, false, mut r.spare, mut e)
+            if !ok || !json_end(r.r.buf.view_range(0, end), i) { for c in mut b.cols { c.push_null() }; n += 1; continue }
+        }
+        if ok { ok = r.row(at, end, want, n, mut b, mut e) }
+        if !ok { fail r.r.trouble(e.at, if e.value { "${e.what}. What helps: ${if r.how.given { "" } else { "sample_size=-1 looks at all values to find out the types, columns={'name': 'VARCHAR', ...} gives them, " }}ignore_errors=true makes it NULL" } else { e.what })? }
+        n += 1
+    }
+    b.n = n
+    n > 0
+}
 
-pub struct JsonWriter { file: u64 }
+/// Adds one value as a row.
+fn JsonReader.row(mut r: JsonReader, from: u64, end: u64, want: [u64], n: u64, mut b: Batch, mut e: JsonWrong) -> bool {
+    let at = from
+    let d = r.r.buf.view_range(0, end)
+    if !r.rows {
+        if want.len() == 0 { return true }
+        if !r.how.put(r.plan.kids[0], mut b.cols[0], d, mut at, 0, mut r.spare, mut e) { return false }
+    } else if d[at] == '{' {
+        at += 1
+        let next: u64 = 0
+        loop {
+            json_gap(d, mut at)
+            if at >= end { return e.early(at) }
+            if d[at] == '}' { at += 1; break }
+            if d[at] != '"' { return e.is(at, "a name has to begin with a quote") }
+            let name = at
+            let k = r.plan.find(d, mut at, next, r.how.fold, mut r.spare, mut e) ?? return false
+            if !json_colon(d, mut at, mut e) { return false }
+            let c = if k == NOWHERE { k } else { next = k + 1; r.plan.to[k] }
+            if k == NOWHERE || (c != NOWHERE && b.cols[c].n > n) {
+                if !r.how.other(d, name, k != NOWHERE, mut e) || !json_pass(d, mut at, 1, false, mut r.spare, mut e) { return false }
+            } else if c == NOWHERE { if !json_pass(d, mut at, 1, false, mut r.spare, mut e) { return false } } else if !r.how.put(r.plan.kids[k], mut b.cols[c], d, mut at, 1, mut r.spare, mut e) { return false }
+            if !json_comma(d, mut at, '}', mut e) { return false }
+        }
+        for c in mut b.cols { if c.n == n { c.push_null() } }
+    } else {
+        let begin = at
+        if !json_pass(d, mut at, 0, false, mut r.spare, mut e) { return false }
+        if d[begin] != 'n' && !r.a.pass { return e.unfit(begin, "an object with the values of a row is expected here") }
+        for c in mut b.cols { c.push_null() }
+    }
+    json_end(d, at) || e.is(at, "something comes behind the value on this line")
+}
 
-pub fn JsonWriter.open(file: u64, o: Options) -> JsonWriter needs { Files } fails { Trouble } { fail Trouble { msg: "JSON cannot be written yet" } }
+/// Writes a table the way COPY ... TO (FORMAT json) does.
+pub struct JsonWriter {
+    out: TextOut
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    list: bool              // all rows in one list
+    date: Option<Pattern> = .None
+    stamp: Option<Pattern> = .None
+    names: Vec<std.bytes.Bytes> = []
+    rows: u64 = 0
+    begun: bool = false
+}
+
+pub fn JsonWriter.open(file: u64, o: Options) -> JsonWriter needs { Files } fails { Trouble } {
+    o.only("JSON", ["array", "compression", "dateformat", "date_format", "timestampformat", "timestamp_format"])?
+    let w = JsonWriter { out: TextOut.open(file, o)?, list: o.flag("array")? ?? false }
+    if o.one(["dateformat", "date_format"])? is .Some(t) { w.date = json_form(t)? }
+    if o.one(["timestampformat", "timestamp_format"])? is .Some(t) { w.stamp = json_form(t)? }
+    w
+}
 
 /// Begins a table.
-pub fn JsonWriter.sheet(mut w: JsonWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn JsonWriter.sheet(mut w: JsonWriter, s: Sheet) needs { Files } fails { Trouble } {
+    if w.begun { fail Trouble { msg: "a JSON file holds only one table" } }
+    w.begun = true
+    for i in 0..s.fields.len() { let b = std.bytes.Bytes.new(); b.push_byte(if i == 0 { '{' } else { ',' }); push_json(mut b, s.fields[i].name); b.push_byte(':'); w.names.push(move b) }
+    if w.list { w.buf.push_bytes(b"[\n\t") }
+}
 
-pub fn JsonWriter.add(mut w: JsonWriter, b: Batch) needs { Files } fails { Trouble } {}
+pub fn JsonWriter.add(mut w: JsonWriter, b: Batch) needs { Files } fails { Trouble } {
+    for i in 0..b.n {
+        if w.list && w.rows + i > 0 { w.buf.push_bytes(b",\n\t") }
+        for j in 0..b.cols.len() { w.buf.push_bytes(w.names[j]); b.cols[j].json_in(i, mut w.buf, w.date, w.stamp) }
+        w.buf.push_byte('}')
+        if !w.list { w.buf.push_byte('\n') }
+    }
+    w.rows += b.n
+    w.out.pour(mut w.buf, false)?
+}
 
 /// Without this the file is not complete.
-pub fn JsonWriter.finish(mut w: JsonWriter) needs { Files } fails { Trouble } {}
+pub fn JsonWriter.finish(mut w: JsonWriter) needs { Files } fails { Trouble } {
+    if w.list { w.buf.push_bytes(b"\n]\n") }
+    w.out.finish(mut w.buf)?
+}
+
+/// Adds value `i` as JSON, like to_json.
+pub fn Col.json(c: Col, i: u64, mut o: std.bytes.Bytes) { c.json_in(i, mut o, .None, .None) }
+
+fn Col.json_in(c: Col, i: u64, mut o: std.bytes.Bytes, date: Option<Pattern>, stamp: Option<Pattern>) {
+    if c.is_null(i) { o.push_bytes(b"null"); return }
+    match c.type.kind {
+        .Nothing => o.push_bytes(b"null")
+        .Bool | .I8 | .I16 | .I32 | .I64 | .I128 | .U8 | .U16 | .U32 | .U64 | .U128 => c.show(i, mut o)
+        .F32 | .F64 => push_json_real(mut o, c.reals[i])
+        .Decimal => if c.type.width > 15 { c.show(i, mut o) } else { push_json_real(mut o, c.ints[i].to_f64() / TENS[c.type.scale.to_u64()]) }
+        .Text => push_json(mut o, c.text(i))
+        .Json => {
+            let d = c.text(i)
+            let at: u64 = 0
+            let e = JsonWrong {}
+            let was = o.len()
+            if !json_pass(d, mut at, 0, true, mut o, mut e) { o.truncate(was); push_json(mut o, d) }
+        }
+        .List | .Array => {
+            let p = c.spans[i]
+            o.push_byte('[')
+            for j in p.at.to_u64()..p.at.to_u64() + p.len.to_u64() { if j > p.at.to_u64() { o.push_byte(',') }; c.kids[0].json_in(j, mut o, date, stamp) }
+            o.push_byte(']')
+        }
+        .Map => {
+            let p = c.spans[i]
+            o.push_byte('{')
+            let t = std.bytes.Bytes.new()
+            for j in p.at.to_u64()..p.at.to_u64() + p.len.to_u64() {
+                if j > p.at.to_u64() { o.push_byte(',') }
+                t.clear()
+                if !c.kids[0].kids[0].dated(j, date, stamp, mut t) { c.kids[0].kids[0].show(j, mut t) }
+                push_json(mut o, t)
+                o.push_byte(':')
+                c.kids[0].kids[1].json_in(j, mut o, date, stamp)
+            }
+            o.push_byte('}')
+        }
+        .Struct => { for j in 0..c.kids.len() { o.push_byte(if j == 0 { '{' } else { ',' }); push_json(mut o, c.type.kids[j].name); o.push_byte(':'); c.kids[j].json_in(i, mut o, date, stamp) }; if c.kids.is_empty() { o.push_byte('{') }; o.push_byte('}') }
+        .Union => { let k = c.ints[i].to_u64(); o.push_byte('{'); push_json(mut o, c.type.kids[k].name); o.push_byte(':'); c.kids[k].json_in(i, mut o, date, stamp); o.push_byte('}') }
+        _ => { let t = std.bytes.Bytes.new(); if !c.dated(i, date, stamp, mut t) { c.show(i, mut t) }; push_json(mut o, t) }
+    }
+}
