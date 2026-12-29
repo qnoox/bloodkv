@@ -368,6 +368,7 @@ def test_sentinels_of_the_old_server_cannot_fetch_it_back():
         # As long as it follows, they may tell it whom.
         two = Old(rdb(value("a", 1)), id=old.id); two.history = old.history
         eq(as_sentinel(s, "127.0.0.1", two.port)[0], "QUEUED")
+        until(two.psyncs)  # until then, INFO still speaks of the first one, which is just as far
         heard(s, two)
         c = s.client()
         eq(c.call("REPLICAOF", "NO", "ONE"), "OK")
