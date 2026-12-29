@@ -112,6 +112,18 @@ def test_the_past():
         fails(c.call("SQL", "SELECT * FROM keys(as_of = '-100d')"), "ERR")
 
 
+def test_nobody_waits():
+    """Who leaves takes the question along, whether it is being answered or still waits for its turn."""
+    with Server("--sql-timeout", "60000") as s:
+        c = s.conn()
+        for _ in range(10):
+            x = s.conn(); x.send("SQL", "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE (i * j) % 7 = 3")
+            time.sleep(0.05); x.close()
+        start = time.time()
+        eq(ask(c, "SELECT 1"), [[1]])
+        assert time.time() - start < 5, time.time() - start
+
+
 def test_what_a_server_allows():
     d = folder()
     with Server() as s:
