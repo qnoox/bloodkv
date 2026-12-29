@@ -2,7 +2,7 @@
 BLOOD ?= $(or $(shell command -v blood 2> /dev/null),$(HOME)/.blood/bin/blood)
 PREFIX ?= /usr/local
 SO := $(if $(filter Darwin,$(shell uname)),dylib,so)
-SRC := $(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood) workspace.blood
+SRC := $(filter-out server/page.blood,$(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood tables/*.blood sql/*.blood desk/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood)) workspace.blood
 
 # What comes out runs on every 64-bit x86 and ARM processor. `make CPU=native` is for this machine only and
 # makes the most of it; any name Clang knows will do. A Mac has just one kind.
@@ -21,14 +21,14 @@ build/cpu: FORCE
 	@mkdir -p build
 	@echo "$(CPU)" | cmp -s - $@ || echo "$(CPU)" > $@
 
-build/bloodkv: $(SRC) server/look.blood build/cpu
+build/bloodkv: $(SRC) server/look.blood server/page.blood build/cpu
 	$(FOR_CPU) $(BLOOD) build server.main --lto thin -o $@
 
 # for other machines than this one, see docs/install.md
-portable: server/look.blood
+portable: server/look.blood server/page.blood
 	@mkdir -p build/$(PLATFORM)
 	BLOOD=$(BLOOD) tools/portable.sh glibc $(ARCH) build/$(PLATFORM)/bloodkv
-static: server/look.blood
+static: server/look.blood server/page.blood
 	@mkdir -p build/$(PLATFORM)
 	BLOOD=$(BLOOD) tools/portable.sh static $(ARCH) build/$(PLATFORM)/bloodkv-static
 
@@ -53,6 +53,15 @@ playground: wasm
 
 server/look.blood: $(wildcard web/*) tools/gen_web.py
 	python3 tools/gen_web.py
+
+# SQL for the page of the server, as WebAssembly. Only what is packed into server/page.blood is needed later.
+build/sql.wasm.gz: $(wildcard tables/*.blood sql/*.blood desk/*.blood page/*.blood) workspace.blood
+	@mkdir -p build
+	$(BLOOD) build page --release --opt s --emit cdylib --target wasm32-unknown-unknown -o build/sql.wasm
+	gzip -9 -n -f build/sql.wasm
+server/page.blood: build/sql.wasm.gz tools/gen_web.py
+	python3 tools/gen_web.py
+	@touch $@
 
 test: build/bloodkv
 	tests/run.sh build/bloodkv
