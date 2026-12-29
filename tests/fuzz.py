@@ -1269,6 +1269,10 @@ def grow(ours, theirs):
     CLAMPS.extend([1] if knows(theirs, "xdelex") else [])
     theirs.call("RPUSH", "sortme", "")
     PICKY.extend([1] if isinstance(theirs.call("SORT", "sortme"), Err) else [])
+    # Before Valkey 9.1, SORT in a script refuses all numbers after a command that met one that was too large.
+    theirs.call("DEL", "sortme"), theirs.call("RPUSH", "sortme", "1.5")
+    STALE.extend([1] if isinstance(theirs.call("EVAL", "redis.pcall('ZADD', KEYS[2], '1e400', 'a') return redis.pcall('SORT', KEYS[1])", 2, "sortme", "sortmetoo"), Err) else [])
+    theirs.call("DEL", "sortme", "sortmetoo")
     theirs.call("DEL", "sortme")
     for fam, name, word, f in NEWER:
         if all(knows(c, name, word) for c in (ours, theirs)):
@@ -1312,6 +1316,7 @@ def script():
     for i in range(1, R.randint(1, 5) + 1):
         c = R.choice(fam)()
         # Ranges by name mean nothing for a sorted set with several scores, which another key may well be.
+        if STALE and c[0].startswith("SORT") and "ALPHA" not in c: continue
         if len(c) < 2 or c[0] == "MULTI" or "LEX" in c[0] or "BYLEX" in c: continue
         n = len(inner) + 1
         if R.random() < 0.15:
@@ -1446,7 +1451,7 @@ def nth(d, key, x):
     return d.setdefault(x, len(d))
 
 
-CLAMPS, IS_REDIS, PICKY = [], [], []  # PICKY: an empty text is no number for SORT, as in Redis 8.12 and Valkey 9.1
+CLAMPS, IS_REDIS, PICKY, STALE = [], [], [], []  # PICKY: an empty text is no number for SORT, as in Redis 8.12 and Valkey 9.1; STALE: see `grow`
 HTTLS = {"HTTL": 1, "HPTTL": 1500, "HEXPIRETIME": 1, "HPEXPIRETIME": 1500}
 
 
@@ -1511,7 +1516,7 @@ def same(c, a, b):
     if name in HTTLS and isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(x == y or (x > 0 and y > 0 and abs(x - y) <= HTTLS[name]) for x, y in zip(a, b))
     if isinstance(a, Err) and isinstance(b, Err):
-        if a == b or (isinstance(c, Script) and a.split(", on ")[-1] == b.split(", on ")[-1]):
+        if a == b or (isinstance(c, Script) and a.split("on @")[-1] == b.split("on @")[-1]):
             return True
         return a.split(" ")[0] == b.split(" ")[0] and (loose_words or (name, str(b)[:40]) in WORDING)
     if name in ("TTL", "PTTL") and isinstance(a, int) and isinstance(b, int):
