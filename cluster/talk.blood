@@ -226,12 +226,14 @@ fn Mesh.take_ping(mut m: Mesh, l: u64, who: u64, d: [u8], kind: u64, flags: u32,
     if !m.links[l].live || m.links[l].ver != ver { return }
     if !m.links[l].inbound && kind == K_PONG {
         m.nodes[i].pong_at = m.now
+        if m.nodes[i].ping_sent != 0 { m.nodes[i].knew_at = m.nodes[i].ping_sent }
         m.nodes[i].ping_sent = 0
         if m.is(i, DOUBT) { m.nodes[i].flags = m.nodes[i].flags & ~DOUBT; m.act = true; m.save(false) } else if m.is(i, FAILED) { m.unfail(i) }
     }
     if who == NONE { return }
     if leads { if was_replica { m.raise(who) } } else if !m.note_boss(who, d, epoch, was_primary) { return }
     let slots = d[H_SLOTS..H_SLOTS + BITS]
+    if leads && m.fresh.len() > 0 { for j in m.fresh.keys() { if !has_bit(slots, j) && m.not_yet(j, who) { let _ = m.fresh.remove(j) } } }
     if leads && (was_replica || !m.nodes[who].slots.view_of().eq(slots)) {
         m.take_slots(who, epoch, slots)
         // Does it claim something that somebody else has got since?
@@ -312,8 +314,16 @@ fn Mesh.note_boss(mut m: Mesh, who: u64, d: [u8], epoch: u64, was_primary: bool)
     true
 }
 
+/// Whether a slot has come to us from the shard of that primary, which has not let go of it yet.
+fn Mesh.not_yet(m: Mesh, j: u64, who: u64) -> bool {
+    let (from, _) = m.fresh.lookup(j) ?? { return false }
+    from == who || m.kin(from, who)
+}
+
 /// The slots that a primary has, in the epoch it has got them.
 fn Mesh.take_slots(mut m: Mesh, who: u64, epoch: u64, slots: [u8]) {
+    // Whoever has taken over from us decides what is whose.
+    if m.kin(who, ME) && epoch > m.nodes[ME].epoch { m.fresh.clear() }
     let mine = m.lead_of(ME)
     let kin = m.kin(who, ME)
     let (all, lost): (u64, u64) = (0, 0)
@@ -329,6 +339,9 @@ fn Mesh.take_slots(mut m: Mesh, who: u64, epoch: u64, slots: [u8]) {
             if !has_bit(slots, j) { if old == who { set_bit(mut m.unsure, j) }; continue }
             if old == who { clear_bit(mut m.unsure, j); continue }
             if !m.unclaimed(j) && m.nodes[old].epoch >= epoch { continue }
+            // It said that before it was told that the slot is ours, or its replica has taken over and was not told. If we
+            // gave it back, nobody would have it in the end, and what is in it would be gone.
+            if old == ME && m.not_yet(j, who) { let (from, since) = m.fresh.lookup(j) ?? (who, 0); if since == 0 { m.fresh.insert(j, (from, m.now)) }; continue }
             if !m.unclaimed(j) && !m.kin(old, who) {
                 if from != NONE && (whose != old || j != to + 1) { m.log_move(from, to, whose, who); from = NONE }
                 if from == NONE { from = j; whose = old }
@@ -380,18 +393,64 @@ fn Mesh.follow_moves(mut m: Mesh, who: u64, epoch: u64, slots: [u8]) {
         m.save(true)
     }
     if !m.is(ME, PRIMARY) { return }
-    let bump = false
     for j in m.coming.keys() {
         if has_bit(slots, j) || m.coming.lookup(j) != .Some(who) { continue }
-        // It has given the slot away while we got it from there: to us, then.
-        m.log(NOTICE, "Slot $j is no longer being imported from node ${m.called(who)} in shard ${m.nodes[who].shard}; Clear my importing source for the slot.")
-        let _ = m.coming.remove(j)
-        if m.owner[j] != ME { m.take(j); m.give(ME, j); bump = true }
-        m.act = true
-        m.redraw = true
-        m.save(true)
+        // It has given the slot away while we got it from there: to us, most likely.
+        if m.owner[j] != ME && m.unclaimed(j) { if !m.given.contains(j) { m.given.insert(j, m.now) } } else { m.end_coming(j, who) }
     }
-    if bump { let _ = m.bump() }
+}
+
+fn Mesh.end_coming(mut m: Mesh, j: u64, who: u64) {
+    m.log(NOTICE, "Slot $j is no longer being imported from node ${m.called(who)} in shard ${m.nodes[who].shard}; Clear my importing source for the slot.")
+    let _ = m.coming.remove(j)
+    m.act = true
+    m.redraw = true
+    m.save(true)
+}
+
+/// Takes the slots that somebody has given away on the way to us, once it is sure that they are for us. We may have been
+/// gone when that was done, and a replica of ours may have taken over and got them. With a higher epoch than it has we
+/// would take everything back, and what was written since would be lost. So first, whoever gave them away and most
+/// primaries have to answer to what we claim, and nobody may object.
+fn Mesh.take_given(mut m: Mesh) {
+    let took = false
+    for j in m.given.keys() {
+        let since = m.given.lookup(j) ?? m.now
+        let from = m.coming.lookup(j) ?? NONE
+        if from == NONE || !m.is(ME, PRIMARY) || m.owner[j] == ME || !m.unclaimed(j) { let _ = m.given.remove(j); continue }
+        if m.now - since < m.grace() || m.nodes[from].knew_at < since || !m.most_know(since) { continue }
+        let _ = m.given.remove(j)
+        m.end_coming(j, from)
+        m.take(j)
+        m.give(ME, j)
+        took = true
+    }
+    if took { let _ = m.bump() }
+}
+
+/// Takes a higher epoch when somebody still claims, in a higher one than ours, slots that have come to us. The same
+/// care as above: when a replica has taken over from us, it is not for us to say.
+fn Mesh.keep_fresh(mut m: Mesh) {
+    let over = false
+    for j in m.fresh.keys() {
+        let (from, since) = m.fresh.lookup(j) ?? (NONE, 0)
+        if !m.is(ME, PRIMARY) || m.owner[j] != ME || m.kin(from, ME) { let _ = m.fresh.remove(j); continue }
+        if since == 0 || m.now - since < m.grace() || !m.most_know(since) { continue }
+        m.fresh.insert(j, (from, 0))
+        over = true
+    }
+    if over { let _ = m.bump() }
+}
+
+/// Whether most primaries have answered to what we have said since then.
+fn Mesh.most_know(m: Mesh, since: i64) -> bool {
+    let (size, n): (u64, u64) = (0, 0)
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].live || !m.votes(i) { continue }
+        size += 1
+        if i == ME || m.nodes[i].knew_at >= since { n += 1 }
+    }
+    n >= size / 2 + 1
 }
 
 fn Mesh.log_move(mut m: Mesh, from: u64, to: u64, old: u64, new: u64) {

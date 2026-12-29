@@ -340,8 +340,8 @@ def story():
         elif x < 0.18: cmds += [command(mood) for _ in range(R.randint(1, 3))]
         i = R.randrange(CLIENTS)
         # Whoever is thrown out stays for a moment, as another thread sees to it.
-        # News for those who track by prefix goes out a little later, to those who still do.
-        alone = [c for c in cmds if c[:2] in (["CLIENT", "KILL"], ["CLIENT", "TRACKING"]) or c == ["RESET"] or 0.02 in c]
+        # News for those who track by prefix goes out a little later, to those who still do, or do by then.
+        alone = [c for c in cmds if c[:2] in (["CLIENT", "KILL"], ["CLIENT", "TRACKING"], ["SUBSCRIBE", "__redis__:invalidate"]) or c in (["RESET"], ["UNSUBSCRIBE"]) or 0.02 in c]
         if alone: cmds = alone[:1]
         steps.append((i, cmds))
     return steps

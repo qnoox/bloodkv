@@ -647,7 +647,7 @@ def same_rows(c, a, b):
     if "APPLY" in c:
         odd += [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] == "COUNT_DISTINCT"]
     if odd:
-        a, b = ([{k: v for k, v in x.items() if k not in odd} if isinstance(x, dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in odd] if isinstance(x, list) else x for x in r] if isinstance(r, list) else r for r in (a, b))
+        a, b = (without(odd, r) for r in (a, b))
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
     # Where no document has words there is no average length, and it answers that `*` is worth no number.
     for i in range(min(len(x), len(y))):
@@ -659,6 +659,15 @@ def same_rows(c, a, b):
             if isinstance(v, list) and isinstance(u, list) and v[-1:] == [b"none"]:
                 v[-1] = u[-1]
     return near(*odd_lists(x, y))
+
+
+def without(names, r):
+    """An answer without some columns, in the old protocol and in the new one."""
+    if isinstance(r, dict):
+        return {k: [{**x, "extra_attributes": without(names, [x["extra_attributes"]])[0]} if isinstance(x.get("extra_attributes"), dict) else x for x in v] if k == "results" else v for k, v in r.items()}
+    if not isinstance(r, list):
+        return r
+    return [{k: v for k, v in x.items() if k not in names} if isinstance(x, dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in names] if isinstance(x, list) else x for x in r]
 
 
 def odd_lists(x, y):

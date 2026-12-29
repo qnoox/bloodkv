@@ -28,14 +28,12 @@ class Disk:
         os.rmdir(self.at)
 
     def fill(self, spare=0):
-        """Leaves `spare` bytes."""
+        """Leaves `spare` bytes. It is never full for a moment in between, when the server may be writing."""
+        s = os.statvfs(self.seen)
         with open(self.seen + "/hog", "wb", 0) as f:
             try:
-                while True:
-                    f.write(bytes(4096))
-            except OSError:
-                pass
-            f.truncate(max(0, f.tell() - spare))
+                for _ in range(max(0, s.f_bavail * s.f_bsize - spare) // 4096 if spare else 1 << 30): f.write(bytes(4096))
+            except OSError: pass
 
     def make_room(self):
         os.remove(self.seen + "/hog")

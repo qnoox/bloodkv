@@ -102,15 +102,16 @@ def clerk(node, stop, bad):
         c = node.conn()
         r = c.call("SQL", "CREATE TABLE IF NOT EXISTS rows (n INT, v INT)")
         if isinstance(r, Err): return
-        n = rows(c)[1]
+        n, m = rows(c)[1], 0
         while not stop.is_set():
-            m = R.choice((1, 1, 1, 100))
-            for q in (f"INSERT INTO rows SELECT {n} + i, 0 FROM range(1, {m + 1}) t(i)", "UPDATE rows SET v = 1 WHERE v = 0 AND n % 10 = 0"):
+            # The first time, it only ends what the last one was killed in the middle of.
+            for q in ([f"INSERT INTO rows SELECT {n} + i, 0 FROM range(1, {m + 1}) t(i)"] if m else []) + ["UPDATE rows SET v = 1 WHERE v = 0 AND n % 10 = 0"]:
                 r = c.call("SQL", q)
                 if isinstance(r, Err):
                     if not any(x in r for x in ("READONLY", "read-only", "LOADING")): bad.append(f"{q}: {r}")
                     return
             n += m
+            m = R.choice((1, 1, 1, 100))
     except (OSError, EOFError, ConnectionError):
         pass
 
@@ -214,7 +215,7 @@ def main():
             acked[i] = n
             sure[i] = 0
         t = rows(c)
-        if not isinstance(t, Err) and (t[0] != t[1] or not t[1] // 10 - 10 <= t[2] <= t[1] // 10): bad.append(f"torn table: {t}")
+        if not isinstance(t, Err) and (t[0] != t[1] or t[2] not in [(t[1] - m) // 10 for m in (0, 1, 100)]): bad.append(f"torn table: {t}")
         if R.random() < 0.3: c.call("BGSAVE")
         stop = threading.Event()
         ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, sure, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead] + [threading.Thread(target=clerk, args=(lead, stop, bad))]
