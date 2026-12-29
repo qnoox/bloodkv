@@ -1,0 +1,156 @@
+/// Arithmetic with dates, times and intervals.
+namespace sql
+
+/// A moment in µs, and months, days and µs later. A month later is the same day, or the last one if there is no such day.
+fn later(x: i64, by: tables.Wide) -> Option<i64> {
+    if x == ENDLESS || x == -ENDLESS { return .Some(x) }
+    let (m, d, us) = by.span3()
+    let (day, rest) = tables.floor_div(x, DAY_US)
+    let to = months_on(day, m.to_i64()) + d.to_i64()
+    if to > 110_000_000 || to < -110_000_000 { return .None }
+    let y = to.checked_mul(DAY_US) catch { _ => return .None }
+    let z = y.checked_add(rest) catch { _ => return .None }
+    let r = z.checked_add(us) catch { _ => return .None }
+    if r == ENDLESS || r <= -ENDLESS { .None } else { .Some(r) }
+}
+
+/// The day `n` months after this one.
+fn months_on(day: i64, n: i64) -> i64 {
+    if n == 0 { return day }
+    let (y, m, d) = tables.civil(day)
+    let (years, month) = tables.floor_div(m - 1 + n, 12)
+    tables.day_of(y + years, month + 1, std.num.min(d, tables.days_in(y + years, month + 1)))
+}
+
+fn opposite(x: tables.Wide) -> Option<tables.Wide> { let (m, d, us) = x.span3(); if m == std.i32.MIN || d == std.i32.MIN || us == std.i64.MIN { .None } else { .Some(tables.span3(-m, -d, -us)) } }
+fn span_far(minus: bool) -> tables.Trouble { tables.Trouble { msg: "Out of Range Error: Overflow in ${if minus { "subtraction" } else { "addition" }} of INTERVAL" } }
+fn no_stamp() -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Date and time not in timestamp range" } }
+
+/// An interval times a number: what is left of a month becomes days, and what is left of a day µs.
+fn stretched(x: tables.Wide, by: f64) -> Option<tables.Wide> {
+    let (m, d, us) = x.span3()
+    let months = m.to_f64() * by
+    let whole = months.trunc()
+    let days = d.to_f64() * by + near_whole((months - whole) * 30.0)
+    let full = days.trunc()
+    let rest = us.to_f64() * by + near_whole((days - full) * DAY_US.to_f64())
+    if !(whole.abs() < 2_147_483_648.0 && full.abs() < 2_147_483_648.0 && rest.abs() < 9.2e18) { return .None }
+    .Some(tables.span3(whole.to_i32(), full.to_i32(), rest.round_ties_even().to_i64()))
+}
+/// 28.799999999999997 is 28.8.
+fn near_whole(x: f64) -> f64 { let y = (x * 1_000_000.0).round() / 1_000_000.0; if (y - x).abs() < 1.0e-6 { y } else { x } }
+
+fn time_math(op: str, args: [tables.Col], mut out: tables.Col) fails { tables.Trouble } {
+    if args.len() == 1 { each(mut out) { o, i => o.wides.push(opposite(wide_at(args[0], i)) ?? fail tables.Trouble { msg: "Out of Range Error: Overflow in negation of INTERVAL" }) }; return }
+    // `iv + date` is `date + iv`.
+    let turned = op == "+" && (args[0].type.kind == .Interval && args[1].type.kind != .Interval || args[0].type.kind == .I32)
+    let a: view tables.Col = if turned { args[1] } else { args[0] }
+    let b: view tables.Col = if turned { args[0] } else { args[1] }
+    let from = a.type.kind
+    let by = b.type.kind
+    let minus = op == "-"
+    if by == .Interval && from != .Interval {
+        if op == "*" { return stretch_run(op, b, a, mut out)? }
+        match from {
+            .Time | .TimeTz | .TimeNs => each(mut out) { o, i =>
+                let us = wide_at(b, i).lo.to_i64()
+                let x = int_at(a, i)
+                let (t, east): (i64, i64) = if from == .TimeTz { tables.time_tz_parts(x) } else { (x, 0) }
+                let part = us % DAY_US
+                let y = tables.floor_div(t + (if minus { -part } else { part }), DAY_US).1
+                o.ints.push(if from == .TimeTz { tables.time_tz(y, east) } else { y })
+            }
+            _ => {
+                let unit = if from == .Date { DAY_US } else { TENS[6 - std.num.min(fine(from), 6)] }
+                let ns = from == .StampNs
+                each(mut out) { o, i =>
+                    let x = int_at(a, i)
+                    let w = wide_at(b, i)
+                    if minus { w = opposite(w) ?? fail no_stamp() }
+                    let end = if from == .Date { DAY_END } else { ENDLESS }
+                    if x == end || x == -end { o.ints.push(if x > 0 { ENDLESS } else { -ENDLESS }); return }
+                    if ns {
+                        let (us, rest) = tables.floor_div(x, 1000)
+                        let y = later(us, w) ?? fail no_stamp()
+                        if y > ENDLESS / 1000 - 1 || y < -(ENDLESS / 1000) { fail no_stamp() }
+                        o.ints.push(y * 1000 + rest)
+                    } else { o.ints.push(later(x.checked_mul(unit) catch { _ => fail no_stamp() }, w) ?? fail no_stamp()) }
+                }
+            }
+        }
+        return
+    }
+    if from == .Interval {
+        if op == "*" || op == "/" { return stretch_run(op, a, b, mut out)? }
+        return each(mut out) { o, i =>
+            let (m, d, us) = wide_at(a, i).span3()
+            let w = wide_at(b, i)
+            if minus { w = opposite(w) ?? fail tables.Trouble { msg: "Out of Range Error: Overflow in subtraction of INTERVAL" } }
+            let (n, e, vs) = w.span3()
+            o.wides.push(tables.span3(m.checked_add(n) catch { _ => fail span_far(minus) }, d.checked_add(e) catch { _ => fail span_far(minus) }, us.checked_add(vs) catch { _ => fail span_far(minus) }))
+        }
+    }
+    if by == .Date && from == .Date { return ints2(a, b, mut out) { x, y => x - y } }
+    if from == .Date && (by == .Time || by == .TimeTz) || by == .Date {
+        let day: view tables.Col = if by == .Date { b } else { a }
+        let time: view tables.Col = if by == .Date { a } else { b }
+        return each(mut out) { o, i =>
+            let x = int_at(day, i)
+            let (t, east): (i64, i64) = if time.type.kind == .TimeTz { tables.time_tz_parts(int_at(time, i)) } else { (int_at(time, i), 0) }
+            if x == DAY_END || x == -DAY_END { o.ints.push(if x > 0 { ENDLESS } else { -ENDLESS }); return }
+            o.ints.push((x.checked_mul(DAY_US) catch { _ => fail no_stamp() }).checked_add(t - east * 1_000_000) catch { _ => fail no_stamp() })
+        }
+    }
+    if from == .Date {
+        return each(mut out) { o, i =>
+            let x = int_at(a, i)
+            if x == DAY_END || x == -DAY_END { o.ints.push(x); return }
+            let y = if minus { x - int_at(b, i) } else { x + int_at(b, i) }
+            if y >= DAY_END || y <= -DAY_END { fail tables.Trouble { msg: "Out of Range Error: Date out of range" } }
+            o.ints.push(y)
+        }
+    }
+    // One moment minus another.
+    each(mut out) { o, i =>
+        let x = int_at(a, i)
+        let y = int_at(b, i)
+        if x == ENDLESS || x == -ENDLESS || y == ENDLESS || y == -ENDLESS { fail tables.Trouble { msg: "Invalid Input Error: Cannot subtract infinite timestamps" } }
+        let d = x.checked_sub(y) catch { _ => fail tables.Trouble { msg: "Conversion Error: Timestamp difference is out of bounds" } }
+        o.wides.push(tables.span3(0, (d / DAY_US).to_i32(), d % DAY_US))
+    }
+}
+
+fn stretch_run(op: str, a: tables.Col, b: tables.Col, mut out: tables.Col) fails { tables.Trouble } {
+    let far = tables.Trouble { msg: "Out of Range Error: Overflow in multiplication of INTERVAL" }
+    each(mut out) { o, i =>
+        let x = wide_at(a, i)
+        if b.type.store() == .Ints {
+            let n = int_at(b, i)
+            if n > std.i32.MAX.to_i64() || n < std.i32.MIN.to_i64() { fail tables.Trouble { msg: "Invalid Input Error: Type INT64 with value $n can't be cast because the value is out of range for the destination type INT32" } }
+            let (m, d, us) = x.span3()
+            let p = m.to_i64() * n
+            let q = d.to_i64() * n
+            if p.abs() > std.i32.MAX.to_i64() || q.abs() > std.i32.MAX.to_i64() { fail far.clone() }
+            o.wides.push(tables.span3(p.to_i32(), q.to_i32(), us.checked_mul(n) catch { _ => fail far.clone() }))
+            return
+        }
+        let y = real_at(b, i)
+        if op == "/" {
+            if y == 0.0 { fail tables.Trouble { msg: "Invalid Input Error: Division by zero in expression ('${shown(a, i)}'::INTERVAL / ${shown(b, i)}). Use TRY(...) to return NULL for this expression, or SET error_on_division_by_zero=false to return NULL for all divisions by zero." } }
+            y = 1.0 / y
+        }
+        o.wides.push(stretched(x, y) ?? fail far.clone())
+    }
+}
+
+/// Lists behind each other.
+fn joined(args: [tables.Col], mut out: tables.Col) fails { tables.Trouble } {
+    let kid = tables.Col.new(out.type.kids[0].type.clone())
+    let rows: Vec<u32> = []
+    each(mut out) { o, i =>
+        let from = kid.n
+        for a in args { let p = part_at(a, i); rows.clear(); for j in p.at..p.at + p.len { rows.push(j) }; kid.take(a.kids[0], rows) }
+        o.spans.push(tables.Part { at: from.to_u32(), len: (kid.n - from).to_u32() })
+    }
+    out.kids[0] = move kid
+}

@@ -46,13 +46,29 @@ fn in_order(move v: Vec<Load>) -> Vec<tables.Batch> {
     for x in move all { r.append_move(move x.1) }
     r
 }
-pub fn rows_in(v: [tables.Batch]) -> u64 { let n: u64 = 0; for b in v { n += b.n }; n }
+pub fn count_rows(v: [tables.Batch]) -> u64 { let n: u64 = 0; for b in v { n += b.n }; n }
+
+/// Where the rows of `flow` go: into a sink of `Data`, or the first ones into `heap`, or nowhere.
+struct Goal { sink: Option<u64> = .None, skip: u64 = 0, left: u64 = 0, heap: Vec<tables.Batch> = [], total: u64 = 0 }
+fn Goal.take(mut g: Goal, mut b: tables.Batch, j: Job) -> bool needs { Data } fails { tables.Trouble } {
+    if b.n == 0 { return true }
+    if g.sink is .Some(s) { for c in mut b.cols { tidy(mut c) }; Data.add(s, b)?; g.total += b.n; return true }
+    if g.left == 0 { return true }
+    if b.n <= g.skip { g.skip -= b.n; return true }
+    let from = g.skip
+    g.skip = 0
+    let n = std.num.min(b.n - from, g.left)
+    if from > 0 || n < b.n { let rows: Vec<u32> = []; for i in from..from + n { rows.push(i.to_u32()) }; keep_batch(mut b, rows) }
+    g.left -= n
+    pile_up(mut g.heap, mut b, j)?
+    g.left > 0
+}
 
 /// Gives what comes out of a pipe to `out`, in its order and on this thread, while others work ahead. `out` says whether it wants more.
-pub fn flow(p: Pipe, j: Job, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+pub fn flow(p: Pipe, j: Job, mut g: Goal) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     if j.width == 1 || p.parts <= 1 {
         let h = Hand.new(j, 0)
-        for i in 0..p.parts { if !p.part(i, j, mut h, out)? { break } }
+        for i in 0..p.parts { if !p.part(i, j, mut h, { mut b, _ => try { g.take(mut b, j)? } })? { break } }
         h.turn(j, 0)
         return
     }
@@ -64,7 +80,6 @@ pub fn flow(p: Pipe, j: Job, out: (mut tables.Batch, mut Hand) -> Result<bool, t
     let lines: Vec<std.sync.Channel<Result<tables.Batch, tables.Trouble>>> = Vec.new_linear()
     for _ in 0..lots { lines.push_linear(std.sync.Channel.new(16)) }
     let bad: Option<tables.Trouble> = .None
-    let mine = Hand.new(j, 0)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         for k in 0..std.num.min(j.width, lots) {
@@ -89,7 +104,56 @@ pub fn flow(p: Pipe, j: Job, out: (mut tables.Batch, mut Hand) -> Result<bool, t
                 if halt.load(.Relaxed) { continue }
                 match move x {
                     .Err(e) => { bad = .Some(move e); halt.store(true, .Relaxed) }
-                    .Ok(b) => { let o = move b; match out(mut o, mut mine) { .Ok(more) => if !more { halt.store(true, .Relaxed) }, .Err(e) => { bad = .Some(e.clone()); halt.store(true, .Relaxed) } } }
+                    .Ok(b) => { let o = move b; let r = try { g.take(mut o, j)? }; if r is .Ok(more) { if !more { halt.store(true, .Relaxed) } }; if move r is .Err(e) { bad = .Some(move e); halt.store(true, .Relaxed) } }
+                }
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    lines.drain_with { move c => std.sync.Channel.release(move c) }
+    if bad is .Some(e) { fail e.clone() }
+}
+/// The same into `Answer`, which only this thread may call.
+pub fn answers(p: Pipe, j: Job) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    if j.width == 1 || p.parts <= 1 {
+        let h = Hand.new(j, 0)
+        for i in 0..p.parts { p.part(i, j, mut h, { mut b, _ => try { if b.n > 0 { Answer.rows(b)? }; true } })? }
+        h.turn(j, 0)
+        return
+    }
+    // More parts than this are taken several at a time, so that there are not too many channels.
+    let group = (p.parts + 4095) / 4096
+    let lots = (p.parts + group - 1) / group
+    let next = std.sync.Atomic.new(0u64)
+    let halt = std.sync.Atomic.new(false)
+    let lines: Vec<std.sync.Channel<Result<tables.Batch, tables.Trouble>>> = Vec.new_linear()
+    for _ in 0..lots { lines.push_linear(std.sync.Channel.new(16)) }
+    let bad: Option<tables.Trouble> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for k in 0..std.num.min(j.width, lots) {
+            tasks.push_linear(fork {
+                let h = Hand.new(j, k)
+                loop {
+                    let i = next.fetch_add(1, .Relaxed)
+                    if i >= lots { break }
+                    if !halt.load(.Relaxed) {
+                        for q in i * group..std.num.min((i + 1) * group, p.parts) {
+                            let r = try p.part(q, j, mut h, { mut b, mut h => if b.n > 0 && !halt.load(.Relaxed) { let _ = lines[i].send(.Ok(std.mem.replace(mut b, tables.Batch {}))) }; .Ok(!halt.load(.Relaxed)) })
+                            if move r is .Err(e) { let _ = lines[i].send(.Err(e.clone())); break }
+                        }
+                    }
+                    std.sync.Channel.close(lines[i])
+                }
+                let _ = h.turn(j, 0)
+            })
+        }
+        for i in 0..lots {
+            while (try lines[i].recv()).ok() is .Some(x) {
+                if halt.load(.Relaxed) { continue }
+                match move x {
+                    .Err(e) => { bad = .Some(move e); halt.store(true, .Relaxed) }
+                    .Ok(b) => { let o = move b; let r = try { Answer.rows(o)? }; if move r is .Err(e) { bad = .Some(move e); halt.store(true, .Relaxed) } }
                 }
             }
         }
@@ -101,22 +165,10 @@ pub fn flow(p: Pipe, j: Job, out: (mut tables.Batch, mut Hand) -> Result<bool, t
 
 /// The rows from `skip` on, `count` of them, and no more work than needed for that.
 fn some_of(p: Pipe, skip: u64, count: u64, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
-    let r: Vec<tables.Batch> = []
-    if count == 0 { return move r }
-    let skipped: u64 = 0
-    let left = count
-    flow(p, j) { mut b, mut h => try {
-        if skipped + b.n <= skip { skipped += b.n; true } else {
-            let from = skip - skipped
-            skipped = skip
-            let n = std.num.min(b.n - from, left)
-            if from > 0 || n < b.n { let rows: Vec<u32> = []; for i in from..from + n { rows.push(i.to_u32()) }; keep_batch(mut b, rows) }
-            left -= n
-            pile_up(mut r, mut b, j)?
-            left > 0
-        }
-    } }?
-    r
+    if count == 0 { return [] }
+    let g = Goal { skip, left: count }
+    flow(p, j, mut g)?
+    g.heap
 }
 
 /// For every row that comes in, one for each of its values: `Unnest`, `Series` and `Values`. The columns of the row are given again each time.
@@ -257,7 +309,7 @@ fn thin(p: Plan, mut b: tables.Batch, mut m: Moment) -> bool {
     b.n > 0
 }
 
-/// How many bytes the kept rows of a pipe take.
+/// Meet many bytes the kept rows of a pipe take.
 fn Pipe.held(p: Pipe) -> u64 { let t: u64 = 0; for b in p.heap { t += batch_bytes(b) }; for s in p.steps { for f in s.fit { t += f.held } }; for q in p.pipes { t += q.held() }; t }
 
 /// Everything of a pipe, which is of no use afterwards.
@@ -331,7 +383,7 @@ fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fa
             let q = j.pipe(move kid)?
             if p.percent {
                 let v = j.empty(move q)?
-                let n = rows_in(v)
+                let n = count_rows(v)
                 let part = p.size / 100.0 * n.to_f64()
                 return Pipe.known(some_of(Pipe.known(move v), skip, part.to_u64(), j)?)
             }
@@ -469,7 +521,7 @@ fn Load.cut_to(mut l: Load, by: [Sorter], n: u64, j: Job) -> Vec<tables.Batch> n
     let old = std.mem.replace(mut l.parts, [])
     old.sort_by { a, b => a.0.cmp(b.0) }
     for x in move old { let (no, v) = move x; for b in move v { heap.push(move b); part.push(no) } }
-    let total = rows_in(heap)
+    let total = count_rows(heap)
     let ids = row_ids(heap)
     ids = sort_alone(heap, by, move ids)
     let bar: Vec<tables.Batch> = []
@@ -490,7 +542,7 @@ fn Load.cut_to(mut l: Load, by: [Sorter], n: u64, j: Job) -> Vec<tables.Batch> n
 }
 
 fn beside(a: [tables.Batch], x: [u32], b: [tables.Batch], y: [u32], types: [tables.Type]) -> Pipe {
-    let n = std.num.max(rows_in(a), rows_in(b))
+    let n = std.num.max(count_rows(a), count_rows(b))
     let (p, q) = (row_ids(a), row_ids(b))
     let v: Vec<tables.Batch> = []
     let at: u64 = 0
@@ -580,7 +632,7 @@ fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } f
         alive()?
         if !p.all { new = only_new(move new, mut g) }
         if p.by.len() > 0 { new = by_key(move new, mut g, p.by, mut r, mut last, types) }
-        if rows_in(new) == 0 { break }
+        if count_rows(new) == 0 { break }
         if p.by.len() == 0 { for b in new { r.push(b.clone()); j.hold(batch_bytes(b))? } } else { j.kept[at + 1].v = in_that_order(r, last, types) }
         for b in j.kept[at].v { j.let_go(batch_bytes(b)) }
         j.kept[at].v = move new
