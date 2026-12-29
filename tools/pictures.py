@@ -212,9 +212,9 @@ def notebook():
     """Text, questions and charts in one plain .sql file."""
     with Server() as s:
         browser("""for (const scheme of ["light", "dark"]) {
-    const p = await see(a[0] + "/#sql", 1280, 900, scheme);
+    const p = await see(a[0] + "/#sql", 1280, 1060, scheme);
     await p.setInputFiles("#b-file", a[2]); await p.getByRole("button", { name: "Run all" }).click();
-    await p.locator(".cell", { hasText: "earned" }).last().locator("td").first().waitFor(); await rest(900);
+    await p.locator("#b-note td", { hasText: "espresso" }).waitFor(); await rest(900);
     await p.screenshot({ path: `${a[1]}/notebook-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, os.path.join(ROOT, "examples/coffee.sql"))
 
 
@@ -288,6 +288,6 @@ p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;backgrou
 
 
 if __name__ == "__main__":
-    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, seats, chat, board, social)}
+    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, notebook, seats, chat, board, social)}
     for name in wanted or all_of_them:
         t = time.time(); all_of_them[name](); print(f"{name:12} {time.time() - t:5.1f}s", flush=True)

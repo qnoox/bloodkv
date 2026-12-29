@@ -18,7 +18,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   const state = (t) => p.locator("#b-state", { hasText: t }).waitFor();
   const cells = async () => (await p.locator(".sheet .line").allInnerTexts()).map((x) => x.split(/\n/).slice(1));
   // Rows are drawn a little later than they are counted.
-  const shows = async (want, name) => { for (let i = 0; i < 60 && JSON.stringify(await cells()) !== JSON.stringify(want); i++) await p.waitForTimeout(50); eq(await cells(), want, name); };
+  const shows = async (want, name, part = (x) => x) => { const now = async () => part(await cells()); for (let i = 0; i < 60 && JSON.stringify(await now()) !== JSON.stringify(want); i++) await p.waitForTimeout(50); eq(await now(), want, name); };
   const wipe = () => p.evaluate(() => { document.querySelector("#b-state").textContent = ""; });     // what was said before does not count
   const run = async (q, want) => { await wipe(); await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); if (want) await state(want); };
 
@@ -29,13 +29,13 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
 
   await p.uncheck("#b-live");
   await wipe(); await p.setInputFiles("#b-file", dir + "/sales.csv"); await state("1,000 rows");
-  eq((await cells())[0], ["2026-01-01", "de", "0.5"], "a file that is opened shows its rows");
+  await shows(["2026-01-01", "de", "0.5"], "a file that is opened shows its rows", (x) => x[0]);
   await run("SELECT land, count(*) AS n, sum(amount) AS sold FROM 'sales.csv' GROUP BY land ORDER BY land", "3 rows");
-  eq((await cells()).map((r) => r.slice(0, 2)), [["de", "1667"], ["fr", "1667"], ["se", "1666"]], "a question about a file");
+  await shows([["de", "1667"], ["fr", "1667"], ["se", "1666"]], "a question about a file", (x) => x.map((r) => r.slice(0, 2)));
   eq(sent.some(([, d]) => d.includes("sales.csv")), false, "nothing about it goes to the server");
 
   await run("SELECT s.land, count(*) AS n FROM 'sales.csv' s JOIN hashes('user:*') u ON u.land = s.land GROUP BY ALL ORDER BY 1", "3 rows");
-  eq((await cells()).map((r) => r[1]), ["16670", "16670", "16660"], "a file and live keys in one question");
+  await shows(["16670", "16670", "16660"], "a file and live keys in one question", (x) => x.map((r) => r[1]));
   await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["49"]], "keys alone");
   await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "1 row"); await shows( [["3"]], "and says how many");
   eq(await cmd("HGETALL", "land:fr"), ["n", "1667", "t", "ü"], "a file becomes keys");
@@ -70,7 +70,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT nothing FROM 'sales.csv'"); await p.locator("#b-got .bad", { hasText: 'Referenced column "nothing" not found' }).waitFor(); checks.push("a mistake is explained");
   await p.fill("#b-text", "select land,count(*) from 'sales.csv' where amount>5 group by land"); await p.click("#b-tidy");
   await p.waitForFunction(() => document.querySelector("#b-text").value.includes("\nFROM 'sales.csv'\nWHERE")); checks.push("a text can be laid out");
-  await p.check("#b-live"); await p.fill("#b-text", "SELECT land FROM 'sales.csv' LIMIT 2"); await state("Preview"); eq((await cells()).length, 2, "rows show up while typing");
+  await p.check("#b-live"); await p.fill("#b-text", "SELECT land FROM 'sales.csv' LIMIT 2"); await state("Preview"); await shows(2, "rows show up while typing", (x) => x.length);
   await p.uncheck("#b-live");
 
   await run("SELECT count(*) FROM range(100000000) a(i), range(1000) b(j) WHERE (i * j) % 7 = 3"); await p.waitForTimeout(300); await p.click("#b-stop"); await p.locator("#b-run").waitFor({ timeout: 6000 }); checks.push("a question can be stopped");

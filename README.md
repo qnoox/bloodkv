@@ -191,6 +191,13 @@ GROUP BY ALL ORDER BY sold DESC;
 
 Files that you drop there are read by an engine within the page: they stay on your computer.
 
+**Notebooks** are plain `.sql` files: text, questions and charts on one page, which also run as a whole on the command line. Try `bloodkv open examples/coffee.sql`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/notebook-dark.png">
+  <img src="docs/images/notebook-light.png" alt="A notebook: a text, a number, and a question in SQL with a chart of what sells month by month">
+</picture>
+
 **A dashboard,** part of the binary, with a timeline next to every key:
 
 <picture>
