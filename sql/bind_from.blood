@@ -1,0 +1,332 @@
+/// FROM: tables, functions that give tables, queries, joins.
+namespace sql
+
+/// The plan for something behind FROM. What it is called goes into the scope on top.
+fn Base.from(mut b: Base, f: From) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    b.w.deep += 1
+    if b.w.deep > 1000 { fail no("Binder Error: Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.") }
+    let r = match f {
+        .Table { at, name, as: alias, sample, past } => {
+            if past.is_some() { fail b.wrong("Not implemented Error: AT is not possible for this table", at) }
+            let p = b.table(name, alias, at)?
+            if sample is .Some(s) { b.sampled(move p, s)? } else { move p }
+        }
+        .Call { at, call, as: alias, counted, sample } => { let p = b.table_call(call, alias, counted, at)?; if sample is .Some(s) { b.sampled(move p, s)? } else { move p } }
+        .Sub { q, as: alias, sample } => {
+            let p = b.sub_query(q)?
+            b.sight(alias.name, [], alias.cols, p.out)?
+            if sample is .Some(s) { b.sampled(move p, s)? } else { move p }
+        }
+        .Join { at, how, natural, using, on, a, b: z } => b.join_from(at, how, natural, using, on, a, z)?
+        .Pivot { at, .. } => b.pivot(f, at)?
+        .Unpivot { at, .. } => b.unpivot(f, at)?
+    }
+    b.w.deep -= 1
+    r
+}
+
+/// Puts a table into the scope on top.
+fn Base.sight(mut b: Base, name: str, path: [str], cols: [str], out: [Slot]) fails { tables.Trouble } {
+    let o = out.to_vec()
+    named_slots(mut o, cols, if name.is_empty() { "unnamed_subquery" } else { name })?
+    apart_names(mut o)
+    let v: Vec<Seen> = []
+    for s in o { v.push(Seen { name: s.name.clone(), x: X.col(s) }) }
+    let here = b.w.scopes.len() - 1
+    b.w.scopes[here].sights.push(Sight { name: name.clone(), path: path.to_vec(), cols: move v })
+}
+fn fresh_cols(mut b: Base, cols: [Slot]) -> Vec<Slot> { let v: Vec<Slot> = []; for c in cols { v.push(b.slot(c.name, c.type)) }; v }
+
+/// A table by its name: a CTE, one of our own, a view, or what `Data` knows.
+fn Base.table(mut b: Base, name: [str], alias: Alias, at: u32) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let last = name[name.len() - 1].clone()
+    let called = if alias.name.len() > 0 { alias.name.clone() } else { last.clone() }
+    if name.len() == 1 || (name.len() == 2 && same_name(name[0], "recurring")) {
+        let want = if name.len() == 2 { "recurring.$last" } else { last.clone() }
+        let i = b.w.seats.len()
+        while i > 0 {
+            i -= 1
+            if !same_name(b.w.seats[i].name, want) { continue }
+            let (id, cols) = (b.w.seats[i].id, b.w.seats[i].cols.clone())
+            let out = fresh_cols(mut b, cols)
+            b.sight(called, [], alias.cols, out)?
+            let seats: Vec<u64> = []
+            for k in 0..out.len() { seats.push(k) }
+            return Plan { op: .Read, table: id, want: move seats, out: move out }
+        }
+    }
+    if b.own_table(name) is .Some(k) {
+        let t = b.job.store.tables[k]
+        let (no, path, n) = (t.no, [t.db.clone(), t.schema.clone()], t.live)
+        let out: Vec<Slot> = []
+        let want: Vec<u64> = []
+        let cols: Vec<(str, tables.Type)> = []
+        for c in t.cols { cols.push((c.name.clone(), c.type.clone())) }
+        for c in cols { want.push(out.len()); out.push(b.slot(c.0, c.1)) }
+        b.sight(called, path, alias.cols, out)?
+        let row = b.slot("rowid", tables.of(.I64))
+        want.push(out.len())
+        out.push(row.clone())
+        let here = b.w.scopes.len() - 1
+        let s = b.w.scopes[here].sights.len() - 1
+        b.w.scopes[here].sights[s].extra = [Seen { name: "rowid", x: X.col(row) }]
+        return Plan { op: .Mine, table: no, want: move want, out: move out, size: n.to_f64(), name: move last }
+    }
+    if b.view_named(name) is .Some(k) {
+        let v = b.views[k].clone()
+        let p = b.apart_from(v.q)?
+        named_slots(mut p.out, v.cols, v.name)?
+        apart_names(mut p.out)
+        b.sight(called, [v.db.clone(), v.schema.clone()], alias.cols, p.out)?
+        return move p
+    }
+    if b.system_table(name)? is .Some(k) { let p = b.known(k.0, k.1); b.sight(called, [], alias.cols, p.out)?; return move p }
+    if b.placed(at, try { Data.find(name)? })? is .Some(t) {
+        let path: Vec<str> = []
+        if name.len() > 1 { for w in name[0..name.len() - 1] { path.push(w.clone()) } }
+        if alias.name.is_empty() && name.len() == 1 { called = stem(last) }
+        return b.elsewhere(t, called, path, alias.cols, last)?
+    }
+    if name.len() > 1 { let s = name[name.len() - 2].clone(); if !b.has_schema(s) && !same_name(s, b.db) { fail b.wrong("Catalog Error: Table with name \"${join_names(name)}\" does not exist because schema \"$s\" does not exist.", at) } }
+    let near: Vec<str> = []
+    for t in b.job.store.tables { near.push(t.name.clone()) }
+    for v in b.views { near.push(v.name.clone()) }
+    for t in try { Data.all()? } catch { tables.Trouble { .. } => [] } { near.push(t.2.clone()) }
+    for t in ["pg_tables", "duckdb_tables", "duckdb_columns", "sqlite_master"] { near.push(t.clone()) }
+    fail b.wrong("Catalog Error: Table with name $last does not exist!\nDid you mean \"${like_best(near, last)[0]}\"?", at)
+}
+pub fn join_names(v: [str]) -> str { let o = ""; for i in 0..v.len() { o = if i > 0 { "$o.${v[i]}" } else { v[i].clone() } }; o }
+/// How a file is called as a table: 'a/b.csv.gz' is b.
+fn stem(path: str) -> str {
+    let d: [u8] = path
+    let from: u64 = 0
+    for i in 0..d.len() { if d[i] == '/' || d[i] == '\\' { from = i + 1 } }
+    if from == 0 && !path.contains(".") { return path.clone() }
+    let to = from
+    while to < d.len() && d[to] != '.' { to += 1 }
+    if to == from { to = d.len() }
+    std.text.from_utf8_lossy(d[from..to])
+}
+/// A table that `Data` has found.
+pub fn Base.elsewhere(mut b: Base, t: Table, called: str, path: [str], cols: [str], what: str) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if t.sql.len() > 0 {
+        let q = match parse(t.sql)?[0].s { .Ask { q } => q.clone(), .MakeView { q, .. } => q.clone(), _ => fail no("Binder Error: the view \"$called\" is not a query") }
+        let p = b.apart_from(q)?
+        apart_names(mut p.out)
+        b.sight(called, path, cols, p.out)?
+        return move p
+    }
+    let out: Vec<Slot> = []
+    let want: Vec<u64> = []
+    for f in t.fields { want.push(out.len()); out.push(b.slot(f.name, f.type)) }
+    b.sight(called, path, cols, out)?
+    Plan { op: .Scan, table: t.id, parts: t.parts, size: match t.rows { .Some(n) => n.to_f64(), .None => 100_000.0 }, want: move want, out: move out, name: what.clone(), all: t.rows.is_some() }
+}
+/// A query that sees nothing of what is around it.
+pub fn Base.apart_from(mut b: Base, q: Query) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let scopes = std.mem.replace(mut b.w.scopes, [])
+    let seats = std.mem.replace(mut b.w.seats, [])
+    let text = std.mem.replace(mut b.w.text, "")
+    let r = try { b.sub_query(q)? }
+    b.w.scopes = move scopes
+    b.w.seats = move seats
+    b.w.text = move text
+    r?
+}
+/// Rows that are known already.
+pub fn Base.known(mut b: Base, fields: [tables.Field], v: [tables.Batch]) -> Plan {
+    let out: Vec<Slot> = []
+    let want: Vec<u64> = []
+    for f in fields { want.push(out.len()); out.push(b.slot(f.name, f.type)) }
+    Plan { op: .Known, heap: v.to_vec(), size: rows_in(v).to_f64(), want: move want, out: move out }
+}
+
+/// Functions that give a table.
+fn Base.table_call(mut b: Base, c: Call, alias: Alias, counted: bool, at: u32) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let name = c.name[c.name.len() - 1].clone()
+    let called = if alias.name.len() > 0 { alias.name.clone() } else { name.clone() }
+    if b.table_macro(c.name, c.args.len()) is .Some(k) { let p = b.use_table_macro(k, c, at)?; b.sight(called, [], alias.cols, p.out)?; return move p }
+    // With a single column and only one name, that is what the column is called.
+    let col = if alias.name.len() > 0 { alias.name.clone() } else { name.clone() }
+    match name {
+        "unnest" | "unlist" => {
+            let x = b.unnest(c, at)?
+            let list = if x.op == .Unnest { x.kids[0].clone() } else { x.clone() }
+            if list.type.kind == .Struct { let t = tables.list(list.type.clone()); list = X.of(.List, [move list], move t) }
+            let of = if list.type.kids.len() > 0 { list.type.kids[0].type.clone() } else { tables.of(.Nothing) }
+            let out: Vec<Slot> = [b.slot(col, of)]
+            if counted { out.push(b.slot("ordinality", tables.of(.I64))) }
+            let p = Plan { op: .Unnest, kids: [Plan { op: .One }], xs: [move list], out: move out }
+            if x.soft && of.kind == .Struct { let xs: Vec<X> = []; let o: Vec<Slot> = []; for f in of.kids { let y = b.field(X.col(p.out[0]), f.name, at)?; o.push(b.slot(f.name, y.type)); xs.push(move y) }; p = Plan.project(move p, move xs, move o) }
+            b.sight(called, [], alias.cols, p.out)?
+            return move p
+        }
+        "range" | "generate_series" => {
+            let v = b.args(c)?
+            if v.is_empty() || v.len() > 3 { fail b.wrong("Binder Error: No function matches the given name and argument types '$name()'. You might need to add explicit type casts.", at) }
+            let stamp = false
+            for x in v { if x.type.kind == .Date || x.type.kind == .Stamp || x.type.kind == .StampTz { stamp = true } }
+            let zone = v[0].type.kind == .StampTz
+            let t = tables.of(if zone { .StampTz } else if stamp { .Stamp } else { .I64 })
+            if stamp && v.len() != 3 { fail b.wrong("Binder Error: No function matches the given name and argument types '$name(...)'. You might need to add explicit type casts.", at) }
+            let xs: Vec<X> = []
+            if v.len() == 1 { xs.push(X.int(0)); xs.push(b.fold(v[0].clone().to(t))) } else { xs.push(b.fold(v[0].clone().to(t))); xs.push(b.fold(v[1].clone().to(t))) }
+            xs.push(if v.len() == 3 { let w = if stamp { tables.of(.Interval) } else { t.clone() }; b.fold(v[2].clone().to(w)) } else { X.int(1) })
+            let size = 1000.0
+            if !stamp && xs[0].v is .Int { v: lo } { if xs[1].v is .Int { v: hi } { if xs[2].v is .Int { v: by } { if by != 0 { size = std.f64.max((hi.to_f64() - lo.to_f64()) / by.to_f64(), 0.0) + 1.0 } } } }
+            let out: Vec<Slot> = [b.slot(col, t)]
+            let p = Plan { op: .Series, kids: [Plan { op: .One }], xs: move xs, out: out.clone(), all: name == "generate_series", size }
+            if counted { let o = b.slot("ordinality", tables.of(.I64)); out.push(move o); p = Plan { op: .Number, kids: [move p], table: 1, out: out.clone() } }
+            b.sight(called, [], alias.cols, out)?
+            return move p
+        }
+        "repeat" | "repeat_row" => {
+            let v: Vec<X> = []
+            let n = X.int(0)
+            for a in c.args { let x = b.expr(a.x)?; if same_name(a.name, "num_rows") { n = move x } else { v.push(move x) } }
+            if name == "repeat" { n = v.pop() catch { _ => X.int(0) } }
+            let count = b.fold(n.to(tables.of(.I64)))
+            let idle = b.slot("", tables.of(.I64))
+            let s = Plan { op: .Series, kids: [Plan { op: .One }], xs: [X.int(0), move count, X.int(1)], out: [move idle], all: false, size: 1000.0 }
+            let out: Vec<Slot> = []
+            for i in 0..v.len() { out.push(b.slot(if name == "repeat" { col } else { "column$i" }, v[i].type)) }
+            b.sight(called, [], alias.cols, out)?
+            return Plan.project(move s, move v, move out)
+        }
+        "query" => {
+            let t = b.expr(c.args[0].x)?.said() ?? fail b.wrong("Binder Error: query() takes a constant text", at)
+            let all = parse(t)?
+            if all.len() != 1 { fail b.wrong("Parser Error: Expected a single SELECT statement", at) }
+            let q = match all[0].s { .Ask { q } => q.clone(), _ => fail b.wrong("Parser Error: Expected a single SELECT statement", at) }
+            let p = b.sub_query(q)?
+            b.sight(called, [], alias.cols, p.out)?
+            return move p
+        }
+        "query_table" => {
+            let x = b.expr(c.args[0].x)?
+            let names: Vec<str> = []
+            if x.said() is .Some(n) { names.push(n.clone()) }
+            if x.v is .Many { v } { for w in v { if w is .Text { v: t } { names.push(std.text.from_utf8_lossy(t)) } } }
+            if names.is_empty() { fail b.wrong("Binder Error: query_table() takes the names of tables", at) }
+            let kids: Vec<Plan> = []
+            b.push_scope(Scope {})
+            for n in names { let parts: Vec<str> = []; if n.contains("/") { parts.push(n.clone()) } else { for w in n.split(".") { parts.push(w.clone()) } }; let p = b.table(parts, Alias {}, at)?; p.out = p.out.filter({ s => s.name != "rowid" }); kids.push(move p) }
+            let _ = b.pop_scope()
+            if kids.len() == 1 { let p = kids.pop() catch { _ => Plan { op: .Empty } }; b.sight(called, [], alias.cols, p.out)?; return move p }
+            let types = types_of(kids[0].out)
+            let out = fresh_cols(mut b, kids[0].out)
+            let same: Vec<Plan> = []
+            for k in move kids { if k.out.len() != types.len() { fail no("Binder Error: Set operations can only apply to expressions with the same number of result columns") }; same.push(b.as_types(move k, types)) }
+            b.sight(called, [], alias.cols, out)?
+            return Plan { op: .Union, kids: move same, out: move out }
+        }
+        "describe" | "summarize" => {
+            let q = match c.args[0].x { .Sub { q, .. } => q.clone(), _ => fail b.wrong("Binder Error: $name takes a query", at) }
+            let p = if name == "describe" { let (f, v) = b.describe(q)?; b.known(f, v) } else { b.summarize(q)? }
+            b.sight(called, [], alias.cols, p.out)?
+            return move p
+        }
+        "show" => { let (f, v) = b.show(b.expr(c.args[0].x)?.said() ?? "tables", [])?; let p = b.known(f, v); b.sight(called, [], alias.cols, p.out)?; return move p }
+        _ => {}
+    }
+    if b.system_call(name, c, at)? is .Some(k) { let p = b.known(k.0, k.1); b.sight(called, [], alias.cols, p.out)?; return move p }
+    // Functions that read files.
+    let args: Vec<tables.Value> = []
+    let with = tables.Options {}
+    for a in c.args {
+        let v = match a.x {
+            .Name { parts, .. } if b.w.scopes.len() <= 1 && parts.len() == 1 && a.name.len() > 0 => tables.Value.Text { v: std.bytes.of_str(parts[0]) }
+            _ => { let x = b.option(a.x)?; move x }
+        }
+        if a.name.len() > 0 { with.v.push((a.name.clone(), move v)) } else { args.push(move v) }
+    }
+    if b.placed(at, try { Data.call(name, args, with)? })? is .Some(t) {
+        let own = if alias.name.len() > 0 { alias.name.clone() } else { name.clone() }
+        return b.elsewhere(t, own, [], alias.cols, name)?
+    }
+    if nearest(name) is .Some(n) { if n == name { fail b.wrong("Binder Error: Function \"$name\" is a scalar function but it was used as a table function. Try calling it with \"SELECT ${call_tree(at, name, []).text()}\" instead.", at) } }
+    fail b.wrong("Catalog Error: Table Function with name $name does not exist!\nDid you mean \"${like_best(["range", "generate_series", "unnest", "read_csv", "read_parquet", "read_json", "read_text", "glob", "summary", "duckdb_tables", "pragma_table_info", "repeat"], name)[0]}\"?", at)
+}
+/// The value of an option. A struct has the names of its fields, for things like columns = {'a': 'INTEGER'}.
+pub fn Base.option(mut b: Base, e: Expr) -> tables.Value needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if e is .Record { v, .. } { let o: Vec<tables.Value> = []; for f in v { o.push(.Many { v: [tables.Value.Text { v: std.bytes.of_str(f.0) }, b.option(f.1)?] }) }; return .Many { v: move o } }
+    let (v, t) = b.value(e, "an option")?
+    if t.kind == .Text || t.kind == .Bool || t.kind == .Nothing || t.store() == .Lists || t.store() == .Ints && t.kind != .Decimal { return move v }
+    let one = tables.Col.new(t.clone())
+    one.put(v)
+    .Text { v: to_text(one).text(0).to_vec() }
+}
+
+/// a JOIN b
+fn Base.join_from(mut b: Base, at: u32, how: Joint, natural: bool, using: [str], on: Option<Expr>, a: From, z: From) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let here = b.w.scopes.len() - 1
+    let start = b.w.scopes[here].sights.len()
+    let p = b.from(a)?
+    let mid = b.w.scopes[here].sights.len()
+    let q = b.from(z)?
+    let end = b.w.scopes[here].sights.len()
+    let kind: How = match how { .Inner | .Cross | .Asof | .Beside => How.Inner, .Left | .AsofLeft => .Left, .Right | .AsofRight => .Right, .Full | .AsofFull => .Full, .Semi => .Semi, .Anti => .Anti }
+    let asof = how == .Asof || how == .AsofLeft || how == .AsofRight || how == .AsofFull
+    let xs: Vec<X> = []
+    let names: Vec<str> = []
+    for u in using { names.push(u.clone()) }
+    if natural {
+        for s in b.w.scopes[here].sights[start..mid] { for c in s.cols { if c.hide || names.any({ n => same_name(n, c.name) }) { continue }; for t in b.w.scopes[here].sights[mid..end] { for d in t.cols { if !d.hide && same_name(d.name, c.name) && !names.any({ n => same_name(n, c.name) }) { names.push(c.name.clone()) } } } } }
+        if names.is_empty() { fail b.wrong("Binder Error: No columns found to join on in NATURAL JOIN.\nUse CROSS JOIN if you intended for this to be a cross-product.", at) }
+    }
+    for i in 0..names.len() {
+        let n = names[i].clone()
+        let (x, many) = b.only(here, start, mid, n)
+        let (y, more) = b.only(here, mid, end, n)
+        let l = x ?? { let v: Vec<str> = []; for s in b.w.scopes[here].sights[start..mid] { for c in s.cols { v.push(c.name.clone()) } }; fail b.wrong("Binder Error: Column \"$n\" does not exist on left side of join!\nCandidate bindings: ${quoted_list(like_best(v, n))}", at) }
+        let r = y ?? { let v: Vec<str> = []; for s in b.w.scopes[here].sights[mid..end] { for c in s.cols { v.push(c.name.clone()) } }; fail b.wrong("Binder Error: Column \"$n\" does not exist on right side of join!\nCandidate bindings: ${quoted_list(like_best(v, n))}", at) }
+        if many.len() > 1 { fail b.wrong("Binder Error: Column name \"$n\" is ambiguous: it exists more than once on left side of join.", at) }
+        if more.len() > 1 { fail b.wrong("Binder Error: Column name \"$n\" is ambiguous: it exists more than once on right side of join.", at) }
+        xs.push(b.compare(if asof && i + 1 == names.len() { ">=" } else { "=" }, l.clone(), r.clone(), at)?)
+        // Alone, the name means both.
+        let one = match kind { .Right => r.clone(), .Full => { let t = b.common_type([l.clone(), r.clone()], at)?; X.of(.Coalesce, [l.clone().to(t), r.clone().to(t)], t.clone()) }, _ => l.clone() }
+        for s in start..end { for c in mut b.w.scopes[here].sights[s].cols { if !c.hide && same_name(c.name, n) { if c.own.is_empty() { c.own = [c.x.clone()] }; if s < mid { c.x = one.clone() } else { c.hide = true } } } }
+    }
+    if on is .Some(e) {
+        let s = b.w.scopes[here]
+        let (low, clause, wins) = (s.low, s.clause.clone(), s.no_wins.clone())
+        b.w.scopes[here].low = start
+        b.w.scopes[here].clause = "JOIN clause"
+        b.w.scopes[here].no_wins = "JOIN clause"
+        let x = b.expr(e)?
+        xs.push(b.bool(move x))
+        b.w.scopes[here].low = low
+        b.w.scopes[here].clause = move clause
+        b.w.scopes[here].no_wins = move wins
+    }
+    if kind == .Semi || kind == .Anti { b.w.scopes[here].sights.truncate(mid) }
+    if how == .Beside {
+        let out = p.out.clone()
+        for s in q.out { out.push(s.clone()) }
+        return Plan { op: .Beside, kids: [move p, move q], out: move out }
+    }
+    if asof {
+        let v: Vec<X> = []
+        for x in move xs { split_and(move x, mut v) }
+        let r = Plan.join(move p, move q, kind, [])
+        let eq: Vec<X> = []
+        let less: Vec<X> = []
+        for x in move v { let n = if x.op == .Call { x.f[0].name.clone() } else { "" }; if n == "<" || n == "<=" || n == ">" || n == ">=" { less.push(move x) } else if n == "=" || n == "is_not_distinct_from" { eq.push(move x) } else { fail b.wrong("Binder Error: Invalid ASOF JOIN comparison", at) } }
+        if less.is_empty() { fail no("Binder Error: Missing ASOF JOIN inequality") }
+        if less.len() > 1 { fail no("Binder Error: Multiple ASOF JOIN inequalities") }
+        eq.append_move(move less)
+        r.op = .Asof
+        r.on = move eq
+        return move r
+    }
+    if q.free().meets(p.gives()) && (kind == .Right || kind == .Full) { fail b.wrong("Binder Error: The combining JOIN type must be INNER or LEFT for a LATERAL reference", at) }
+    let cond = X.and(move xs)
+    if cond.has_query() {
+        if kind != .Inner { fail b.wrong("Not implemented Error: a subquery in the condition of an outer join", at) }
+        let j = b.join(move p, move q, .Inner, [], [], false)?
+        return b.only_where(move j, move cond)?
+    }
+    let v: Vec<X> = []
+    split_and(move cond, mut v)
+    b.join(move p, move q, kind, move v, [], false)?
+}

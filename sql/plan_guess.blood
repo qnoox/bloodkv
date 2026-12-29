@@ -1,0 +1,153 @@
+/// How many rows there may be. For our own tables the smallest and largest whole numbers are known, and that says a lot about keys.
+namespace sql
+
+/// What is known of a column: about how many different values it has, and from where to where they go.
+struct Hint { id: u32, kinds: f64, lo: i64 = std.i64.MIN, hi: i64 = std.i64.MAX }
+struct Guess { n: f64, cols: Vec<Hint> = [] }
+
+fn Guess.of(g: Guess, id: u32) -> Option<u64> { g.cols.find_index({ h => h.id == id }) }
+fn Guess.kinds(g: Guess, x: X) -> f64 { if x.op == .Col { if g.of(x.id) is .Some(i) { return at_least(std.f64.min(g.cols[i].kinds, g.n), 1.0) } }; at_least(g.n * 0.3, 1.0) }
+fn at_least(x: f64, y: f64) -> f64 { if x > y { x } else { y } }
+fn int_in(v: tables.Value) -> Option<i64> { match v { .Int { v } => .Some(v), _ => .None } }
+fn Hint.known(h: Hint) -> bool { h.lo != std.i64.MIN && h.hi != std.i64.MAX && h.hi >= h.lo }
+
+/// Which part of the rows is left by a condition.
+fn Guess.part(g: Guess, x: X) -> f64 {
+    match x.op {
+        .Const => if x.v is .Int { v: 1 } { 1.0 } else { 0.0 }
+        .And => { let r = 1.0; for k in x.kids { r = r * g.part(k) }; r }
+        .Or => { let r = 0.0; for k in x.kids { r = r + g.part(k) }; std.f64.min(r, 1.0) }
+        .Not => 1.0 - std.f64.min(g.part(x.kids[0]), 0.95)
+        .IsNull => 0.05
+        .NotNull => 0.95
+        .In => std.f64.min((x.kids.len() - 1).to_f64() / g.kinds(x.kids[0]), 0.9)
+        .Call if x.f.len() > 0 && x.kids.len() == 2 => {
+            let n = x.f[0].name.clone()
+            let (a, c) = if x.kids[0].op == .Const { (1u64, 0u64) } else { (0u64, 1u64) }
+            if n == "=" || n == "is_not_distinct_from" { return 1.0 / g.kinds(x.kids[a]) }
+            if n == "<>" { return 0.9 }
+            if (n == "<" || n == "<=" || n == ">" || n == ">=") && x.kids[a].op == .Col && x.kids[c].op == .Const {
+                if g.of(x.kids[a].id) is .Some(i) { if g.cols[i].known() { if int_in(x.kids[c].v) is .Some(v) {
+                    let h = g.cols[i]
+                    let wide = h.hi.to_f64() - h.lo.to_f64() + 1.0
+                    let below = std.f64.min(at_least((v.to_f64() - h.lo.to_f64()) / wide, 0.0), 1.0)
+                    let less = (n == "<" || n == "<=") == (a == 0)
+                    return at_least(if less { below } else { 1.0 - below }, 0.0001)
+                } } }
+            }
+            if n == "~~" || n == "~~*" || n == "contains" || n == "^@" || n == "ends_with" { return 0.1 }
+            0.3
+        }
+        _ => 0.3
+    }
+}
+/// The columns as they are when only so many rows are left.
+fn Guess.cut(mut g: Guess, n: f64) { g.n = n; for h in mut g.cols { h.kinds = std.f64.min(h.kinds, at_least(n, 1.0)) } }
+
+fn Job.guess(j: Job, p: Plan) -> Guess {
+    match p.op {
+        .Empty => Guess { n: 0.0 }
+        .One => Guess { n: 1.0 }
+        .Scan | .Known | .Read | .Loop => {
+            let n = if p.op == .Known { rows_in(p.heap).to_f64() } else if p.op == .Scan { p.size } else if p.size > 0.0 { p.size } else { 1000.0 }
+            let g = Guess { n }
+            for s in p.out { g.cols.push(Hint { id: s.id, kinds: at_least(n * 0.5, 1.0) }) }
+            g
+        }
+        .Mine => {
+            let at = j.store.find(p.table) ?? return Guess { n: 1.0 }
+            let t = j.store.tables[at]
+            let n = t.live.to_f64()
+            let g = Guess { n }
+            for i in 0..p.out.len() {
+                let c = p.want[i]
+                let h = Hint { id: p.out[i].id, kinds: at_least(n, 1.0) }
+                if c < t.cols.len() {
+                    let (lo, hi) = t.range(c)
+                    if lo <= hi { h.lo = lo; h.hi = hi; h.kinds = std.f64.min(h.kinds, hi.to_f64() - lo.to_f64() + 1.0) } else if !t.unique.any({ u => u.cols.len() == 1 && u.cols[0] == c }) { h.kinds = at_least(n * 0.1, std.f64.min(n, 100.0)) }
+                }
+                g.cols.push(move h)
+            }
+            g
+        }
+        .Filter => { let g = j.guess(p.kids[0]); let r = 1.0; for x in p.xs { r = r * g.part(x) }; for x in p.xs { g.narrow(x) }; g.cut(at_least(g.n * r, 1.0)); g }
+        .Project => {
+            let g = j.guess(p.kids[0])
+            let r = Guess { n: g.n }
+            for i in 0..p.xs.len() { let h = Hint { id: p.out[i].id, kinds: g.kinds(p.xs[i]) }; if p.xs[i].op == .Col { if g.of(p.xs[i].id) is .Some(k) { h.lo = g.cols[k].lo; h.hi = g.cols[k].hi; h.kinds = g.cols[k].kinds } }; r.cols.push(move h) }
+            r
+        }
+        .Group => {
+            let g = j.guess(p.kids[0])
+            let n = 1.0
+            for x in p.xs { n = n * g.kinds(x) }
+            if p.xs.len() > 1 { n = std.f64.min(n, at_least(g.n * 0.5, 1.0)) }
+            n = std.f64.min(n, g.n) * at_least(p.sets.len().to_f64(), 1.0)
+            let r = Guess { n: at_least(n, 1.0) }
+            for i in 0..p.out.len() { let h = Hint { id: p.out[i].id, kinds: at_least(n, 1.0) }; if i < p.xs.len() { h.kinds = g.kinds(p.xs[i]); if p.xs[i].op == .Col { if g.of(p.xs[i].id) is .Some(k) { h.lo = g.cols[k].lo; h.hi = g.cols[k].hi } } }; r.cols.push(move h) }
+            r
+        }
+        .Join | .Asof => {
+            let a = j.guess(p.kids[0])
+            let c = j.guess(p.kids[1])
+            let r = a.n * c.n
+            let both = Guess { n: at_least(r, 1.0), cols: a.cols.clone() }
+            both.cols.append_move(c.cols.clone())
+            for x in p.on { r = r * both.link(x) }
+            let n = match p.how {
+                .Inner => r
+                .Left => at_least(r, a.n)
+                .Right => at_least(r, c.n)
+                .Full => at_least(r, a.n + c.n)
+                .Semi => std.f64.min(r, a.n * 0.7)
+                .Anti => a.n * 0.3 + 1.0
+                .RightSemi => std.f64.min(r, c.n * 0.7)
+                .RightAnti => c.n * 0.3 + 1.0
+                .Mark | .Single => a.n
+            }
+            if p.op == .Asof { n = a.n }
+            both.cut(at_least(n, 1.0))
+            both
+        }
+        .Beside => { let a = j.guess(p.kids[0]); let c = j.guess(p.kids[1]); let n = at_least(a.n, c.n); a.cols.append_move(c.cols.clone()); a.n = n; a }
+        .Union => { let n = 0.0; for k in p.kids { n = n + j.guess(k).n }; let g = Guess { n }; for s in p.out { g.cols.push(Hint { id: s.id, kinds: at_least(n * 0.5, 1.0) }) }; g }
+        .Limit | .Sort => { let g = j.guess(p.kids[0]); if p.count is .Some(c) { g.cut(std.f64.min(g.n, c.to_f64())) }; g }
+        .With => j.guess(p.kids[1])
+        .Unnest => { let g = j.guess(p.kids[0]); g.n = g.n * 5.0; g }
+        .Series => { let g = j.guess(p.kids[0]); g.n = g.n * at_least(p.size, 1.0); g }
+        .Values => { let g = j.guess(p.kids[0]); g.n = g.n * p.rows.len().to_f64(); g }
+        .Sample => { let g = j.guess(p.kids[0]); let n = if p.percent { g.n * p.size / 100.0 } else { std.f64.min(g.n, p.size) }; g.cut(at_least(n, 1.0)); g }
+        _ => if p.kids.len() > 0 { j.guess(p.kids[0]) } else { Guess { n: 1000.0 } }
+    }
+}
+/// How much of a cross product is left by a condition between two sides.
+fn Guess.link(g: Guess, x: X) -> f64 {
+    if x.op == .Call && x.f.len() > 0 && x.kids.len() == 2 && (x.f[0].name == "=" || x.f[0].name == "is_not_distinct_from") {
+        let a = if x.kids[0].op == .Col && g.of(x.kids[0].id) is .Some(i) { g.cols[i].kinds } else { 1000.0 }
+        let c = if x.kids[1].op == .Col && g.of(x.kids[1].id) is .Some(i) { g.cols[i].kinds } else { 1000.0 }
+        return 1.0 / at_least(at_least(a, c), 1.0)
+    }
+    g.part(x)
+}
+/// `a < 5` says something about the largest a.
+fn Guess.narrow(mut g: Guess, x: X) {
+    if x.op != .Call || x.f.is_empty() || x.kids.len() != 2 || x.kids[0].op != .Col || x.kids[1].op != .Const { return }
+    let i = g.of(x.kids[0].id) ?? return
+    let v = int_in(x.kids[1].v) ?? return
+    if !g.cols[i].known() { return }
+    let was = g.cols[i].hi.to_f64() - g.cols[i].lo.to_f64() + 1.0
+    match x.f[0].name { "=" => { g.cols[i].lo = v; g.cols[i].hi = v }, "<" | "<=" => if v < g.cols[i].hi { g.cols[i].hi = v }, ">" | ">=" => if v > g.cols[i].lo { g.cols[i].lo = v }, _ => return }
+    if g.cols[i].hi < g.cols[i].lo { g.cols[i].hi = g.cols[i].lo }
+    let now = g.cols[i].hi.to_f64() - g.cols[i].lo.to_f64() + 1.0
+    if now < was { g.cols[i].kinds = at_least(g.cols[i].kinds * now / was, 1.0) }
+}
+/// From where to where the values of a column go; the other way round if that is not known.
+fn Own.range(t: Own, c: u64) -> (i64, i64) {
+    let k = t.cols[c].type.kind
+    if t.cols[c].type.store() != .Ints || k == .Enum { return (1, 0) }
+    let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+    for x in t.chunks {
+        if x.low.len() > c { if x.low[c] <= x.high[c] { if x.low[c] < lo { lo = x.low[c] }; if x.high[c] > hi { hi = x.high[c] } } } else if t.chunks.len() < 3 { for i in 0..x.n { if !x.cols[c].is_null(i) { let v = x.cols[c].ints[i]; if v < lo { lo = v }; if v > hi { hi = v } } } }
+    }
+    (lo, hi)
+}

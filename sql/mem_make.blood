@@ -1,0 +1,492 @@
+/// CREATE, DROP and ALTER.
+namespace sql
+
+fn missing(kind: str, name: str) -> tables.Trouble { no("Catalog Error: $kind with name $name does not exist!") }
+fn there_is(kind: str, name: str) -> tables.Trouble { no("Catalog Error: $kind with name \"$name\" already exists!") }
+
+pub fn Base.has_db(b: Base, n: str) -> bool { b.dbs.any({ d => same_name(d, n) }) }
+fn Base.has_schema(b: Base, n: str) -> bool { b.schemas.any({ s => same_name(s.name, n) }) || b.has_db(n) || same_name(n, "information_schema") || same_name(n, "pg_catalog") }
+
+/// Whether something is meant by `name`: x, s.x, d.x, d.s.x. Without a schema it is the current one, then `main`, then what is temporary.
+fn Base.is_called(b: Base, name: [str], db: str, schema: str, own: str) -> bool {
+    let n = name.len()
+    if n == 0 || !same_name(name[n - 1], own) { return false }
+    if n == 1 { return (same_name(db, b.db) && (same_name(schema, b.schema) || same_name(schema, "main"))) || db == "temp" }
+    if n == 2 { return (same_name(name[0], schema) && (same_name(db, b.db) || db == "temp")) || (same_name(name[0], db) && same_name(schema, if same_name(db, b.db) { b.schema } else { "main" })) || (same_name(name[0], db) && same_name(schema, "main")) }
+    same_name(name[0], db) && same_name(name[1], schema)
+}
+/// Which of several is closest: temporary ones first, then the current schema.
+fn Base.near(b: Base, db: str, schema: str) -> u64 { if db == "temp" { 3 } else if same_name(db, b.db) && same_name(schema, b.schema) { 2 } else { 1 } }
+
+fn Base.own_table(b: Base, name: [str]) -> Option<u64> {
+    let r: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..b.job.store.tables.len() { let t = b.job.store.tables[i]; if b.is_called(name, t.db, t.schema, t.name) { let k = b.near(t.db, t.schema); if k > best { best = k; r = .Some(i) } } }
+    r
+}
+fn Base.view_named(b: Base, name: [str]) -> Option<u64> {
+    let r: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..b.views.len() { let t = b.views[i]; if b.is_called(name, t.db, t.schema, t.name) { let k = b.near(t.db, t.schema); if k > best { best = k; r = .Some(i) } } }
+    r
+}
+fn Base.macro_of(b: Base, name: [str], table: bool) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    let r: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..b.macros.len() { let t = b.macros[i]; if t.table == table && b.is_called(name, t.db, t.schema, t.name) { let k = b.near(t.db, t.schema); if k > best { best = k; r = .Some(i) } } }
+    r
+}
+fn Base.macro_named(b: Base, name: [str]) -> Option<u64> { if b.macros.is_empty() { return .None }; b.macro_of(name, false) }
+fn Base.table_macro(b: Base, name: [str], n: u64) -> Option<u64> { b.macro_of(name, true) }
+fn Base.type_named(b: Base, name: [str]) -> Option<u64> { b.types.find_index({ t => b.is_called(name, t.db, t.schema, t.name) }) }
+fn Base.seq_named(b: Base, name: [str]) -> Option<u64> { for i in 0..b.job.store.seqs.len() { let q = b.job.store.seqs[i]; if b.is_called(name, q.db, q.schema, q.name) { return .Some(i) } }; .None }
+fn Base.named_type(mut b: Base, name: [str], at: u32) -> tables.Type fails { tables.Trouble } {
+    if b.type_named(name) is .Some(i) { return b.types[i].type.clone() }
+    fail b.wrong("Catalog Error: Type with name ${name[name.len() - 1]} does not exist!", at)
+}
+fn Base.sequence(b: Base, n: str, at: u32) -> str fails { tables.Trouble } {
+    let parts: Vec<str> = []
+    for w in n.split(".") { parts.push(tidy_name(w)) }
+    if b.seq_named(parts) is .Some(i) { return b.job.store.seqs[i].path() }
+    fail b.wrong("Catalog Error: Sequence with name ${parts[parts.len() - 1]} does not exist!", at)
+}
+fn tidy_name(w: str) -> str { let d: [u8] = w; if d.len() > 1 && d[0] == '"' && d[d.len() - 1] == '"' { std.text.from_utf8_lossy(d[1..d.len() - 1]) } else { w.clone() } }
+
+/// Where something new belongs.
+fn Base.place_for(b: Base, name: [str], temp: bool) -> (str, str, str) fails { tables.Trouble } {
+    let n = name.len()
+    let own = name[n - 1].clone()
+    if temp { if n > 1 && !same_name(name[0], "temp") && !same_name(name[n - 2], "main") { fail no("Parser Error: TEMPORARY table names can *only* use the \"temp\" catalog") }; return ("temp", "main", move own) }
+    if n == 1 { return (b.db.clone(), b.schema.clone(), move own) }
+    let schema = name[n - 2].clone()
+    let db = if n > 2 { name[0].clone() } else { b.db.clone() }
+    for s in b.schemas { if same_name(s.db, db) && same_name(s.name, schema) { return (s.db.clone(), s.name.clone(), move own) } }
+    if n == 2 { for s in b.schemas { if same_name(s.db, schema) && s.name == "main" { return (s.db.clone(), "main", move own) } } }
+    fail no("Catalog Error: Schema with name $schema does not exist!")
+}
+
+fn Base.use_place(mut b: Base, name: [str]) fails { tables.Trouble } {
+    let parts: Vec<str> = []
+    for w in name { for v in w.split(".") { parts.push(tidy_name(v)) } }
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() == 1 {
+        for s in b.schemas { if same_name(s.name, last) && same_name(s.db, b.db) { b.schema = s.name.clone(); return } }
+        for d in b.dbs { if same_name(d, last) { b.db = d.clone(); b.schema = "main"; return } }
+    } else { for s in b.schemas { if same_name(s.name, last) && same_name(s.db, parts[0]) { b.db = s.db.clone(); b.schema = s.name.clone(); return } } }
+    fail no("Catalog Error: SET schema: No catalog + schema named \"${join_names(name)}\" found.")
+}
+/// Everything of a database is gone.
+fn Base.forget(mut b: Base, db: str) {
+    b.job.store.tables = b.job.store.tables.filter({ t => !same_name(t.db, db) })
+    b.job.store.seqs = b.job.store.seqs.filter({ t => !same_name(t.db, db) })
+    b.views = b.views.filter({ t => !same_name(t.db, db) })
+    b.macros = b.macros.filter({ t => !same_name(t.db, db) })
+    b.types = b.types.filter({ t => !same_name(t.db, db) })
+    b.schemas = b.schemas.filter({ t => !same_name(t.db, db) })
+}
+
+/// Whether one that has this name already is in the way: true when nothing is to be done.
+fn Base.clash_of(mut b: Base, clash: Clash, db: str, schema: str, name: str, view: bool) -> bool fails { tables.Trouble } {
+    let t = b.job.store.named(db, schema, name)
+    let v = b.views.find_index({ x => same_name(x.name, name) && same_name(x.schema, schema) && same_name(x.db, db) })
+    if t.is_none() && v.is_none() { return false }
+    let is_view = v.is_some()
+    if clash == .Leave { if is_view != view { fail no("Catalog Error: Existing object $name is of type ${if is_view { "View" } else { "Table" }}, trying to replace with type ${if view { "View" } else { "Table" }}") }; return true }
+    if clash == .Refuse { fail there_is(if is_view { "View" } else { "Table" }, name) }
+    if is_view != view { fail no("Catalog Error: Existing object $name is of type ${if is_view { "View" } else { "Table" }}, trying to replace with type ${if view { "View" } else { "Table" }}") }
+    if t is .Some(i) { b.drop_table_at(i)? }
+    if v is .Some(i) { let _ = try b.views.remove(i) }
+    false
+}
+fn Base.drop_table_at(mut b: Base, i: u64) fails { tables.Trouble } {
+    let (no_, name) = (b.job.store.tables[i].no, b.job.store.tables[i].name.clone())
+    for t in b.job.store.tables { if t.no != no_ { for f in t.ties { if b.own_table(f.table) is .Some(k) { if k == i { fail no("Catalog Error: Could not drop the table because this table is main key table of the table \"${t.name}\".") } } } } }
+    let t = b.job.store.tables.remove(i) catch { _ => return }
+    b.marks = b.marks.filter({ m => m.table != no_ })
+    b.job.store.undo.push(.Dropped { t: move t })
+}
+
+fn Base.make_table(mut b: Base, s: Statement, said: str) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let (at, name, clash, temp, cols, rules, from, data) = match s { .MakeTable { at, name, clash, temp, cols, rules, from, data } => (at, name.clone(), clash, temp, cols.clone(), rules.clone(), from.clone(), data), _ => return }
+    let (db, schema, own) = b.place_for(name, temp)?
+    if clash == .Leave { if b.clash_of(clash, db, schema, own, false)? { return Answer.done(.None)? } }
+    if clash == .Refuse && b.job.store.named(db, schema, own).is_some() { let _ = b.clash_of(clash, db, schema, own, false)? }
+    let t = Own { no: b.job.store.next_no, db: move db, schema: move schema, name: move own, temp, cols: [] }
+    b.job.store.next_no += 1
+    let rows: Vec<tables.Batch> = []
+    if from is .Some(q) {
+        let p = b.planned(q)?
+        let out = p.out.clone()
+        apart_names(mut out)
+        if cols.len() > out.len() { fail no("Binder Error: Target table has more colum names than query result.") }
+        for i in 0..out.len() { t.cols.push(Pillar { name: if i < cols.len() { cols[i].name.clone() } else { out[i].name.clone() }, type: out[i].type.clone() }) }
+        if data { let l = b.job.pipe(move p)?; rows = b.job.empty(move l)? }
+    }
+    let as_query = from.is_some()
+    for c in cols {
+        if as_query { continue }
+        if t.col(c.name).is_some() { fail no("Catalog Error: Column with name ${c.name} already exists!") }
+        let type = if c.type is .Some(y) { b.type_of(y, at)? } else { tables.of(.Nothing) }
+        t.cols.push(Pillar { name: c.name.clone(), type: move type, default: c.default.clone(), made: c.made.clone(), not_null: c.not_null || c.primary })
+        let i = t.cols.len() - 1
+        if c.primary { t.add_unique([i], true)? } else if c.unique { t.add_unique([i], false)? }
+        for x in c.check { t.checks.push((x.clone(), "CHECK(${x.text()})")) }
+        if c.refers is .Some(r) { t.ties.push(Ties { cols: [i], table: r.table.clone(), to: r.to.clone() }) }
+    }
+    for r in rules {
+        match r {
+            .Primary { cols: k } => { if t.unique.any({ u => u.primary }) { fail no("Parser Error: table \"${t.name}\" has more than one primary key") }; let v = t.places(k)?; for i in v { t.cols[i].not_null = true }; t.add_unique(v, true)? }
+            .Unique { cols: k } => { let v = t.places(k)?; t.add_unique(v, false)? }
+            .Check { x } => t.checks.push((x.clone(), "CHECK(${x.text()})"))
+            .Refers { r } => { let v = t.places(r.cols)?; t.ties.push(Ties { cols: move v, table: r.table.clone(), to: r.to.clone() }) }
+        }
+    }
+    if t.cols.is_empty() { fail no("Parser Error: Table must have at least one column!") }
+    if !t.cols.any({ c => c.made.is_none() }) { fail no("Binder Error: Creating a table without physical (non-generated) columns is not supported") }
+    b.check_rules(mut t)?
+    t.text = t.create_text()
+    let _ = b.clash_of(clash, t.db, t.schema, t.name, false)?
+    let no_ = t.no
+    b.job.store.tables.push(move t)
+    b.job.store.undo.push(.Made { no: no_ })
+    if as_query {
+        let n = rows_in(rows)
+        for r in mut rows { for c in mut r.cols { tidy(mut c) } }
+        let i = b.job.store.tables.len() - 1
+        b.job.store.append(i, move rows)
+        Answer.done(.Some(n))?
+    } else { Answer.done(.None)? }
+}
+fn Own.places(t: Own, names: [str]) -> Vec<u64> fails { tables.Trouble } { let v: Vec<u64> = []; for n in names { let i = t.col(n) ?? fail no("Parser Error: column \"$n\" named in key does not exist"); if v.contains(i) { fail no("Parser Error: column \"$n\" appears twice in primary key constraint") }; v.push(i) }; v }
+fn Own.add_unique(mut t: Own, cols: [u64], primary: bool) fails { tables.Trouble } {
+    if primary && t.unique.any({ u => u.primary }) { fail no("Parser Error: table \"${t.name}\" has more than one primary key") }
+    t.unique.push(Unique { cols: cols.to_vec(), primary, g: Groups.new([]), stale: true })
+}
+/// Defaults, checks and foreign keys must make sense.
+fn Base.check_rules(mut b: Base, mut t: Own) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    b.w.scopes = []
+    for i in 0..t.cols.len() {
+        if t.cols[i].default is .Some(e) {
+            b.push_scope(Scope { clause: "DEFAULT clause", no_wins: "DEFAULT clause" })
+            let r = try { b.expr(e)? }
+            let _ = b.pop_scope()
+            let x = match move r { .Ok(x) => x, .Err(e) => { if e.msg.contains("Referenced column") { fail no("Binder Error: DEFAULT value contains column names") }; fail move e } }
+            if x.has_query() { fail no("Binder Error: DEFAULT values cannot contain subqueries") }
+        }
+    }
+    let slots: Vec<Slot> = []
+    for c in t.cols { slots.push(b.slot(c.name, c.type)) }
+    // A generated column may ask for others that come later.
+    for _ in 0..t.cols.len() { for i in 0..t.cols.len() { if t.cols[i].made is .Some(e) { if t.cols[i].type.kind == .Nothing && t.cols[i].type.names.is_empty() {
+        b.push_scope(Scope {})
+        b.sight(t.name, [], [], slots)?
+        let r = try { b.expr(e)? }
+        let _ = b.pop_scope()
+        let x = r?
+        if x.type.kind != .Nothing { t.cols[i].type = x.type.clone(); slots[i].type = x.type.clone() }
+    } } } }
+    for i in 0..t.cols.len() { if t.cols[i].made is .Some(e) {
+        b.push_scope(Scope { clause: "generated column", no_wins: "generated column" })
+        b.sight(t.name, [], [], slots)?
+        let r = try { b.expr(e)? }
+        let _ = b.pop_scope()
+        let x = r?
+        if x.has_query() { fail no("Parser Error: Expression of generated column \"${t.cols[i].name}\" contains a subquery, which isn't allowed") }
+        if x.used().has(slots[i].id) { fail no("Binder Error: Circular dependency encountered when resolving generated column expressions") }
+    } }
+    for c in t.checks {
+        b.push_scope(Scope { clause: "CHECK constraints", no_wins: "CHECK constraints" })
+        b.sight(t.name, [], [], slots)?
+        let r = try { b.expr(c.0)? }
+        let _ = b.pop_scope()
+        let x = match move r { .Ok(x) => x, .Err(e) => { if e.msg.contains("Referenced column") { fail no(e.msg.replace("Referenced column", "Table does not contain column").replace(" not found in FROM clause!", " referenced in check constraint!")) }; fail move e } }
+        if x.has_query() { fail no("Binder Error: cannot use subquery in CHECK constraint") }
+    }
+    for f in mut t.ties {
+        let own = f.table.len() == 1 && same_name(f.table[0], t.name)
+        let (names, keys) = if own { let n: Vec<str> = []; for c in t.cols { n.push(c.name.clone()) }; (move n, t.unique.map({ u => (u.primary, u.cols.clone()) })) } else {
+            let i = b.own_table(f.table) ?? fail missing("Table", f.table[f.table.len() - 1])
+            let o = b.job.store.tables[i]
+            let n: Vec<str> = []
+            for c in o.cols { n.push(c.name.clone()) }
+            (move n, o.unique.map({ u => (u.primary, u.cols.clone()) }))
+        }
+        if f.to.is_empty() { for k in keys { if k.0 { for c in k.1 { f.to.push(names[c].clone()) } } } }
+        if f.to.is_empty() { fail no("Binder Error: Failed to create foreign key: there is no primary key for referenced table \"${f.table[f.table.len() - 1]}\"") }
+        let want: Vec<u64> = []
+        for n in f.to { want.push(names.find_index({ m => same_name(m, n) }) ?? fail no("Binder Error: Failed to create foreign key: referenced table \"${f.table[f.table.len() - 1]}\" does not have a column named \"$n\"")) }
+        if want.len() != f.cols.len() { fail no("Binder Error: Failed to create foreign key: number of referencing (${f.cols.len()}) and referenced columns (${want.len()}) differ") }
+        if !keys.any({ k => k.1.len() == want.len() && k.1.all({ c => want.contains(c) }) }) { fail no("Binder Error: Failed to create foreign key: referenced table \"${f.table[f.table.len() - 1]}\" does not have a primary key or unique constraint on the columns ${join_with(f.to, ", ")}") }
+    }
+}
+fn join_with(v: [str], by: str) -> str { let o = ""; for i in 0..v.len() { o = if i > 0 { "$o$by${v[i]}" } else { v[i].clone() } }; o }
+
+/// CREATE TABLE as DuckDB writes it.
+fn Own.create_text(t: Own) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("CREATE ${if t.db == "temp" { "TEMP " } else { "" }}TABLE ${if t.schema != "main" { "${tables.quoted(t.schema)}." } else { "" }}${tables.quoted(t.name)}(")
+    for i in 0..t.cols.len() {
+        let c = t.cols[i]
+        if i > 0 { o.push_str(", ") }
+        o.push_str("${tables.quoted(c.name)} ${c.type.text()}")
+        if c.default is .Some(e) { o.push_str(" DEFAULT(${e.text()})") }
+        if c.made is .Some(e) { o.push_str(" GENERATED ALWAYS AS(${e.text()})") }
+        let alone = t.unique.find_index({ u => u.cols.len() == 1 && u.cols[0] == i })
+        if alone is .Some(k) { o.push_str(if t.unique[k].primary { " PRIMARY KEY" } else { " UNIQUE" }) } else if c.not_null { o.push_str(" NOT NULL") }
+    }
+    for c in t.checks { o.push_str(", ${c.1}") }
+    for u in t.unique { if u.cols.len() > 1 { let n: Vec<str> = []; for c in u.cols { n.push(tables.quoted(t.cols[c].name)) }; o.push_str(", ${if u.primary { "PRIMARY KEY" } else { "UNIQUE" }}(${join_with(n, ", ")})") } }
+    for f in t.ties { let n: Vec<str> = []; for c in f.cols { n.push(tables.quoted(t.cols[c].name)) }; o.push_str(", FOREIGN KEY (${join_with(n, ", ")}) REFERENCES ${join_names(f.table)}(${join_with(f.to, ", ")})") }
+    o.push_str(");")
+    std.text.from_utf8_lossy(o)
+}
+
+fn Base.make_view(mut b: Base, s: Statement, said: str) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let (at, name, clash, temp, cols, q, text) = match s { .MakeView { at, name, clash, temp, cols, q, text } => (at, name.clone(), clash, temp, cols.clone(), q.clone(), text.clone()), _ => return }
+    let (db, schema, own) = b.place_for(name, temp)?
+    if b.job.store.named(db, schema, own).is_some() || clash != .Replace { if b.clash_of(clash, db, schema, own, true)? { return Answer.done(.None)? } }
+    let p = b.query(q)?
+    if cols.len() > p.out.len() { fail no("Binder Error: More VIEW aliases than columns in query result") }
+    let _ = b.clash_of(clash, db, schema, own, true)?
+    b.views.push(View { db: move db, schema: move schema, name: move own, temp, cols: move cols, q: move q, text: if text.len() > 0 { move text } else { said.clone() } })
+    Answer.done(.None)?
+}
+
+fn Base.make(mut b: Base, s: Statement, said: str) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    match s {
+        .MakeSchema { name, clash } => {
+            let n = name[name.len() - 1].clone()
+            let db = if name.len() > 1 { name[0].clone() } else { b.db.clone() }
+            if !b.has_db(db) { fail no("Binder Error: Catalog \"$db\" does not exist!") }
+            if b.schemas.any({ p => same_name(p.name, n) && same_name(p.db, db) }) { if clash == .Leave { return }; if clash == .Refuse { fail there_is("Schema", n) }; b.schemas = b.schemas.filter({ p => !(same_name(p.name, n) && same_name(p.db, db)) }) }
+            b.schemas.push(Place { db: move db, name: move n })
+        }
+        .MakeSequence { name, clash, temp, start, step, min, max, cycle } => {
+            let (db, schema, own) = b.place_for(name, temp)?
+            if b.seq_named([db.clone(), schema.clone(), own.clone()]) is .Some(i) { if clash == .Leave { return }; if clash == .Refuse { fail there_is("Sequence", own) }; let _ = try b.job.store.seqs.remove(i) }
+            let by = step ?? 1
+            if by == 0 { fail no("Parser Error: Increment must not be zero") }
+            let lo = min ?? if by > 0 { 1 } else { std.i64.MIN }
+            let hi = max ?? if by > 0 { std.i64.MAX } else { -1 }
+            if lo >= hi { fail no("Parser Error: MINVALUE ($lo) must be less than MAXVALUE ($hi)") }
+            let from = start ?? if by > 0 { lo } else { hi }
+            if from < lo { fail no("Parser Error: START value ($from) cannot be less than MINVALUE ($lo)") }
+            if from > hi { fail no("Parser Error: START value ($from) cannot be greater than MAXVALUE ($hi)") }
+            b.job.store.seqs.push(Seq { db: move db, schema: move schema, name: move own, temp, start: from, step: by, min: lo, max: hi, cycle, next: std.sync.Atomic.new(from), last: std.sync.Atomic.new(0i64), used: std.sync.Atomic.new(0u64) })
+        }
+        .MakeType { name, clash, type, from } => {
+            let (db, schema, own) = b.place_for(name, false)?
+            if b.types.any({ t => same_name(t.name, own) && same_name(t.schema, schema) && same_name(t.db, db) }) { if clash == .Leave { return }; if clash == .Refuse { fail there_is("Type", own) }; b.types = b.types.filter({ t => !(same_name(t.name, own) && same_name(t.schema, schema) && same_name(t.db, db)) }) }
+            let t = if from is .Some(q) { b.enum_of(q)? } else { b.type_of(type, 0)? }
+            if t.kind == .Enum { for i in 0..t.names.len() { for k in 0..i { if t.names[k] == t.names[i] { fail no("Invalid Input Error: Attempted to create ENUM type with duplicate value ${t.names[i]}") } } } }
+            b.types.push(Named { db: move db, schema: move schema, name: move own, type: move t })
+        }
+        .MakeMacro { name, clash, temp, params, body, more } => {
+            let (db, schema, own) = b.place_for(name, temp)?
+            let table = body is .Table { .. }
+            if b.macros.any({ t => t.table == table && same_name(t.name, own) && same_name(t.schema, schema) && same_name(t.db, db) }) { if clash == .Leave { return }; if clash == .Refuse { fail there_is(if table { "Table Macro Function" } else { "Macro Function" }, own) }; b.macros = b.macros.filter({ t => !(t.table == table && same_name(t.name, own) && same_name(t.schema, schema) && same_name(t.db, db)) }) }
+            let ways: Vec<(Vec<Arg2>, MacroBody)> = [(params.clone(), body.clone())]
+            for m in more { ways.push((m.0.clone(), m.1.clone())) }
+            b.macros.push(Macro { db: move db, schema: move schema, name: move own, temp, ways: move ways, table })
+        }
+        .MakeIndex { name, clash, unique, table, on } => {
+            let i = b.own_table(table) ?? fail missing("Table", table[table.len() - 1])
+            let t = b.job.store.tables[i]
+            let (no_, db, schema) = (t.no, t.db.clone(), t.schema.clone())
+            let own = if name.is_empty() { "" } else { name[name.len() - 1].clone() }
+            if b.marks.any({ m => same_name(m.name, own) && same_name(m.schema, schema) && same_name(m.db, db) }) { if clash == .Leave { return }; fail there_is("Index", own) }
+            let cols: Vec<str> = []
+            let at: Vec<u64> = []
+            for e in on { if e is .Name { parts, .. } { let c = t.col(parts[parts.len() - 1]) ?? fail no("Binder Error: Table \"${t.name}\" does not have a column named \"${parts[parts.len() - 1]}\""); at.push(c); cols.push(t.cols[c].name.clone()) } else { cols.push(e.text()) } }
+            if unique {
+                if at.len() != on.len() { fail no("Not implemented Error: a unique index on an expression") }
+                b.touch(i)
+                b.job.store.tables[i].unique.push(Unique { cols: move at, name: own.clone(), g: Groups.new([]), stale: true })
+                let k = b.job.store.tables[i].unique.len() - 1
+                if b.job.store.index(i, k).is_some() { fail no("Constraint Error: Data contains duplicates on indexed column(s)") }
+            }
+            b.marks.push(Mark { name: move own, table: no_, schema: move schema, db: move db, unique, cols: move cols, text: said.clone() })
+        }
+        _ => {}
+    }
+}
+/// Remembers all of a table before it gets another shape.
+fn Base.touch(mut b: Base, i: u64) { let t = b.job.store.tables[i].clone(); b.job.store.undo.push(.Changed { t: move t }) }
+fn Base.enum_of(mut b: Base, q: Query) -> tables.Type needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let p = b.query(q)?
+    if p.out.len() != 1 { fail no("Binder Error: The query must return a single column") }
+    if p.out[0].type.kind != .Text && p.out[0].type.kind != .Enum { fail no("Binder Error: The query must return a VARCHAR column") }
+    let names: Vec<str> = []
+    let g = Groups.new([tables.of(.Text)])
+    let to: Vec<u32> = []
+    for o in b.rows_of(move p)? {
+        let c = to_text(o.cols[0])
+        for i in 0..o.n { if c.is_null(i) { fail no("Conversion Error: Attempted to create ENUM type with NULL value!") } }
+        g.add([c.clone()], o.n, mut to)
+        for i in 0..o.n { if to[i].to_u64() == names.len() { names.push(std.text.from_utf8_lossy(c.text(i))) } }
+    }
+    tables.Type { kind: .Enum, names: move names }
+}
+
+fn Base.drop(mut b: Base, what: str, name: [str], maybe: bool, cascade: bool, at: u32) fails { tables.Trouble } {
+    let own = name[name.len() - 1].clone()
+    match what {
+        "table" => {
+            if b.own_table(name) is .Some(i) { b.drop_table_at(i)?; return }
+            if b.view_named(name).is_some() { fail no("Catalog Error: Existing object $own is of type View, trying to drop type Table") }
+            if !maybe { fail missing("Table", own) }
+        }
+        "view" => {
+            if b.view_named(name) is .Some(i) { let _ = try b.views.remove(i); return }
+            if b.own_table(name).is_some() { fail no("Catalog Error: Existing object $own is of type Table, trying to drop type View") }
+            if !maybe { fail missing("View", own) }
+        }
+        "schema" => {
+            let db = if name.len() > 1 { name[0].clone() } else { b.db.clone() }
+            let i = b.schemas.find_index({ s => same_name(s.name, own) && same_name(s.db, db) })
+            if i.is_none() { if maybe { return }; fail missing("Schema", own) }
+            if same_name(own, "main") { fail no("Catalog Error: Cannot drop entry \"main\" because it is an internal system entry") }
+            let used = b.job.store.tables.any({ t => same_name(t.schema, own) && same_name(t.db, db) }) || b.views.any({ t => same_name(t.schema, own) && same_name(t.db, db) }) || b.job.store.seqs.any({ t => same_name(t.schema, own) && same_name(t.db, db) }) || b.types.any({ t => same_name(t.schema, own) && same_name(t.db, db) })
+            if used && !cascade { fail no("Dependency Error: Cannot drop entry \"$own\" because there are entries that depend on it.\nUse DROP...CASCADE to drop all dependents.") }
+            while b.job.store.tables.find_index({ t => same_name(t.schema, own) && same_name(t.db, db) }) is .Some(k) { b.drop_table_at(k)? }
+            b.views = b.views.filter({ t => !(same_name(t.schema, own) && same_name(t.db, db)) })
+            b.macros = b.macros.filter({ t => !(same_name(t.schema, own) && same_name(t.db, db)) })
+            b.types = b.types.filter({ t => !(same_name(t.schema, own) && same_name(t.db, db)) })
+            b.job.store.seqs = b.job.store.seqs.filter({ t => !(same_name(t.schema, own) && same_name(t.db, db)) })
+            let _ = try b.schemas.remove(i ?? 0)
+            if same_name(b.schema, own) { b.schema = "main" }
+        }
+        "sequence" => { if b.seq_named(name) is .Some(i) { let _ = try b.job.store.seqs.remove(i); return }; if !maybe { fail missing("Sequence", own) } }
+        "type" => { if b.type_named(name) is .Some(i) { let _ = try b.types.remove(i); return }; if !maybe { fail missing("Type", own) } }
+        "macro" | "macro table" | "function" => { if b.macro_of(name, what == "macro table") is .Some(i) { let _ = try b.macros.remove(i); return }; if !maybe { fail missing(if what == "macro table" { "Table Macro Function" } else { "Macro Function" }, own) } }
+        "index" => {
+            if b.marks.find_index({ m => b.is_called(name, m.db, m.schema, m.name) }) is .Some(i) {
+                let m = b.marks.remove(i) catch { _ => return }
+                if m.unique { if b.job.store.find(m.table) is .Some(k) { b.touch(k); b.job.store.tables[k].unique = b.job.store.tables[k].unique.filter({ u => u.name != m.name || u.name.is_empty() }) } }
+                return
+            }
+            if !maybe { fail missing("Index", own) }
+        }
+        _ => fail no("Not implemented Error: DROP $what")
+    }
+}
+
+fn Base.comment(mut b: Base, what: str, name: [str], text: Option<str>) fails { tables.Trouble } {
+    if what == "column" {
+        if name.len() < 2 { fail no("Binder Error: the column must be written with its table") }
+        let i = b.own_table(name[0..name.len() - 1]) ?? fail missing("Table", name[name.len() - 2])
+        let c = b.job.store.tables[i].col(name[name.len() - 1]) ?? fail no("Binder Error: Table \"${b.job.store.tables[i].name}\" does not have a column with name \"${name[name.len() - 1]}\"")
+        b.job.store.tables[i].cols[c].comment = text.clone()
+        return
+    }
+    if what == "view" { let i = b.view_named(name) ?? fail missing("View", name[name.len() - 1]); b.views[i].comment = text.clone(); return }
+    if what == "table" { let i = b.own_table(name) ?? fail missing("Table", name[name.len() - 1]); b.job.store.tables[i].comment = text.clone(); return }
+    if what == "sequence" { let i = b.seq_named(name) ?? fail missing("Sequence", name[name.len() - 1]); b.job.store.seqs[i].comment = text.clone() }
+}
+
+fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (at, name, view, maybe, how) = match s { .Alter { at, table, view, maybe, how } => (at, table.clone(), view, maybe, how), _ => return }
+    if view {
+        let i = b.view_named(name)
+        if i.is_none() { if maybe { return }; fail missing("View", name[name.len() - 1]) }
+        if how is .RenameAll { to } { b.views[i ?? 0].name = to.clone() } else { fail no("Catalog Error: Can only modify view with ALTER VIEW statement") }
+        return
+    }
+    let i = b.own_table(name) ?? { if maybe { return }; if b.view_named(name).is_some() { fail no("Catalog Error: Can only modify view with ALTER VIEW statement") }; fail missing("Table", name[name.len() - 1]) }
+    let title = b.job.store.tables[i].name.clone()
+    let find = "Table \"$title\" does not have a column with name"
+    b.touch(i)
+    match how {
+        .RenameAll { to } => { let t = b.job.store.tables[i]; if b.job.store.named(t.db, t.schema, to).is_some() { fail no("Catalog Error: Could not rename \"$title\" to \"$to\": another entry with this name already exists!") }; b.job.store.tables[i].name = to.clone() }
+        .Rename { col, to } => {
+            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            let c = b.job.store.tables[i].col(col[0]) ?? fail no("Binder Error: $find \"${col[0]}\"")
+            if b.job.store.tables[i].col(to).is_some() { fail no("Catalog Error: Column with name $to already exists!") }
+            for x in b.job.store.tables[i].checks { if tree_names(x.0, col[0]) { fail no("Catalog Error: Cannot rename column \"${col[0]}\" because there are check constraints that depend on it") } }
+            b.job.store.tables[i].cols[c].name = to.clone()
+        }
+        .Default { col, x } => { let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\""); b.job.store.tables[i].cols[c].default = x.clone() }
+        .NotNull { col, yes } => {
+            let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\"")
+            if yes { let t = b.job.store.tables[i]; for k in t.chunks { for r in 0..k.n { if k.cols[c].is_null(r) && !(k.gone.len() > 0 && (k.gone[r >> 6] >> (r & 63)) & 1 != 0) { fail no("Constraint Error: NOT NULL constraint failed: $title.$col") } } } }
+            b.job.store.tables[i].cols[c].not_null = yes
+        }
+        .Primary { cols } => {
+            let v = b.job.store.tables[i].places(cols)?
+            for c in v { b.job.store.tables[i].cols[c].not_null = true }
+            b.job.store.tables[i].add_unique(v, true)?
+            let k = b.job.store.tables[i].unique.len() - 1
+            if b.job.store.index(i, k).is_some() { fail no("Constraint Error: Data contains duplicates on indexed column(s)") }
+        }
+        .Add { col, maybe: soft } => {
+            if b.job.store.tables[i].col(col.name).is_some() { if soft { return }; fail no("Catalog Error: Column with name ${col.name} already exists!") }
+            if col.primary || col.unique || col.check.len() > 0 || col.refers.is_some() { fail no("Parser Error: Adding columns with constraints not yet supported") }
+            let type = if col.type is .Some(t) { b.type_of(t, at)? } else { fail no("Binder Error: the new column needs a type") }
+            let p = Pillar { name: col.name.clone(), type: type.clone(), default: col.default.clone(), made: col.made.clone(), not_null: col.not_null }
+            let x = if col.default is .Some(e) { let y = b.expr(e)?; b.fold(y.to(type)) } else { null_of(type) }
+            let t = std.mem.replace(mut b.job.store.tables[i], blank_own())
+            let r = try {
+                let m = b.job.moment.clone()
+                for c in mut t.chunks { let one = tables.Batch { n: c.n }; let v = eval(x, mut one, b.job, mut m)?; c.cols.push(spread(move v, c.n)); c.low.clear(); c.high.clear() }
+            }
+            t.cols.push(move p)
+            t.measure()
+            b.job.store.tables[i] = move t
+            r?
+        }
+        .Drop { col, maybe: soft } => {
+            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            let found = b.job.store.tables[i].col(col[0])
+            if found.is_none() { if soft { return }; fail no("Binder Error: $find \"${col[0]}\"") }
+            let c = found ?? 0
+            let t = std.mem.replace(mut b.job.store.tables[i], blank_own())
+            let bad = if t.cols.len() == 1 { "Catalog Error: Cannot drop column: table only has one column remaining!" } else if t.unique.any({ u => u.cols.contains(c) }) { "Catalog Error: Cannot drop column \"${col[0]}\" because there is a UNIQUE constraint that depends on it" } else if t.checks.any({ x => tree_names(x.0, col[0]) }) { "Catalog Error: Cannot drop column \"${col[0]}\" because there is a CHECK constraint that depends on it" } else { "" }
+            if bad.is_empty() {
+                let _ = try t.cols.remove(c)
+                for k in mut t.chunks { let _ = try k.cols.remove(c); k.low.clear(); k.high.clear() }
+                for u in mut t.unique { for q in mut u.cols { if q > c { q -= 1 } }; u.stale = true }
+                for f in mut t.ties { for q in mut f.cols { if q > c { q -= 1 } } }
+                t.measure()
+            }
+            b.job.store.tables[i] = move t
+            if bad.len() > 0 { fail no(bad) }
+        }
+        .Type { col, to, using } => {
+            let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\"")
+            let type = b.type_of(to, at)?
+            // The new values come from a query over the table itself.
+            let e = if using is .Some(u) { u.clone() } else { Expr.Name { at: 0, parts: [col.clone()] } }
+            b.push_scope(Scope {})
+            let p = b.table(name, Alias {}, at)?
+            let x = b.expr(e)?.to(type)
+            let _ = b.pop_scope()
+            let row = p.out[p.out.len() - 1].clone()
+            let v = b.rows_of(Plan.project(move p, [X.col(row), move x], [row.clone(), b.slot("", type)]))?
+            let t = std.mem.replace(mut b.job.store.tables[i], blank_own())
+            for k in mut t.chunks { k.cols[c] = no_values(type.clone(), k.n); k.low.clear(); k.high.clear() }
+            t.cols[c].type = type.clone()
+            t.measure()
+            for u in mut t.unique { u.stale = true }
+            b.job.store.tables[i] = move t
+            for o in v { let rows: Vec<u64> = []; for r in o.cols[0].ints { rows.push(r.to_u64()) }; b.job.store.change(i, [c], rows, o.cols[1..2]) }
+        }
+    }
+    let text = b.job.store.tables[i].create_text()
+    b.job.store.tables[i].text = move text
+}
+fn blank_own() -> Own { Own { no: 0, db: "", schema: "", name: "", cols: [] } }
+fn Own.measure(mut t: Own) { for c in mut t.chunks { if c.n == tables.ROWS { c.measure() } }; t.weigh() }
+/// Whether a name comes up in an expression.
+fn tree_names(e: Expr, n: str) -> bool { let t = std.text.ascii_lower_str(e.text()); let w = std.text.ascii_lower_str(n); for p in t.split(" ") { for q in p.split("(") { for r in q.split(")") { for s in r.split(",") { if s == w || s == "\"$w\"" { return true } } } } }; false }
+
+/// What there is of our own: database, schema, name.
+pub fn Base.own_tables(b: Base) -> Vec<(str, str, str)> { let v: Vec<(str, str, str)> = []; for t in b.job.store.tables { v.push((t.db.clone(), t.schema.clone(), t.name.clone())) }; v }
+/// The rows of one of our own tables, without those that are gone.
+pub fn Base.take(b: Base, name: [str]) -> Option<(Vec<tables.Field>, Vec<tables.Batch>)> {
+    let i = b.own_table(name) ?? return .None
+    let t = b.job.store.tables[i]
+    let v: Vec<tables.Batch> = []
+    for c in t.chunks { let o = tables.Batch { n: c.n, cols: c.cols.clone() }; if c.gone.len() > 0 { let rows: Vec<u32> = []; for r in 0..c.n { if (c.gone[r >> 6] >> (r & 63)) & 1 == 0 { rows.push(r.to_u32()) } }; keep_batch(mut o, rows) }; if o.n > 0 { v.push(move o) } }
+    .Some((t.fields(), move v))
+}

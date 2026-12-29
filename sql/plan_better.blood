@@ -1,0 +1,666 @@
+/// Makes a plan faster without changing what comes out.
+namespace sql
+
+pub fn Base.better(mut b: Base, move p: Plan) -> Plan fails { tables.Trouble } {
+    let r = joined_in(move p)
+    r = b.push(move r, [])?
+    let need = r.gives()
+    r = pruned(move r, need)
+    r = shared(move r, mut b.w.next)
+    r = b.job.turned(move r)
+    r = first_only(move r)
+    b.job.sized(mut r)
+    r
+}
+
+// ---- WITH
+
+fn count_reads(p: Plan, table: u64, times: u64) -> u64 { let n: u64 = if p.op == .Read && p.table == table { times } else { 0 }; for i in 0..p.kids.len() { n += count_reads(p.kids[i], table, if p.op == .Loop && i == 1 { times + 1 } else { times }) }; n }
+/// What is read only once is done where it is read.
+fn joined_in(move p: Plan) -> Plan {
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(joined_in(move k)) }
+    if p.op != .With { return move p }
+    let n = count_reads(p.kids[1], p.table, 1)
+    if n == 0 { return p.kid(1) }
+    if p.deep || (n > 1 && p.all) { return move p }
+    let what: Vec<Plan> = [p.kid(0)]
+    let r = p.kid(1)
+    if n > 1 { return move p }
+    put_read(mut r, p.table, mut what)
+    r
+}
+fn put_read(mut p: Plan, table: u64, mut what: Vec<Plan>) {
+    if p.op == .Read && p.table == table {
+        let w = what.pop() catch { _ => return }
+        let xs: Vec<X> = []
+        for i in p.want { xs.push(X.col(w.out[i])) }
+        p = Plan.project(move w, move xs, p.out.clone())
+        return
+    }
+    for k in mut p.kids { put_read(mut k, table, mut what) }
+}
+
+// ---- Conditions go down
+
+fn no_rows(p: Plan) -> Plan { Plan { op: .Empty, out: p.out.clone() } }
+fn never(xs: [X]) -> bool { xs.any({ x => x.op == .Const && !(x.v is .Int { v: 1 }) }) }
+fn left_with(move p: Plan, move xs: Vec<X>) -> Plan { Plan.filter(move p, move xs) }
+
+/// Does `xs`, which have only columns that come out of `p`, as far down as possible.
+fn Base.push(mut b: Base, move p: Plan, move xs: Vec<X>) -> Plan fails { tables.Trouble } {
+    let all: Vec<X> = []
+    for x in move xs { let y = b.simpler(move x); split_and(move y, mut all) }
+    if never(all) { return no_rows(p) }
+    // What gives something else each time stays where it is.
+    let wild: Vec<X> = []
+    let go: Vec<X> = []
+    for x in move all { if x.fixed() { go.push(move x) } else { wild.push(move x) } }
+    if wild.len() > 0 { return left_with(b.push(move p, move go)?, move wild) }
+    match p.op {
+        .Filter => {
+            let k = p.kid(0)
+            let own = std.mem.replace(mut p.xs, [])
+            if own.any({ x => !x.fixed() }) { let r = b.push(move k, [])?; return left_with(Plan.filter(move r, move own), move go) }
+            go.append_move(move own)
+            b.push(move k, move go)?
+        }
+        .Project => {
+            let map: Vec<(u32, X)> = []
+            let bad = Ids {}
+            for i in 0..p.out.len() { if p.xs[i].fixed() { map.push((p.out[i].id, p.xs[i].clone())) } else { bad.add(p.out[i].id) } }
+            let (stay, down) = apart_by(move go, { x => x.used().meets(bad) })
+            for x in mut down { x.put(map) }
+            let k = p.kid(0)
+            p.kids = [b.push(move k, move down)?]
+            for x in mut p.xs { x = b.simpler(std.mem.replace(mut x, X.bool(true))) }
+            left_with(move p, move stay)
+        }
+        .Join => b.push_join(move p, move go)?
+        .Asof => {
+            let (l, r) = (p.kid(0), p.kid(1))
+            let own = l.gives()
+            let (down, stay) = apart_by(move go, { x => (p.how == .Inner || p.how == .Left) && x.used().within(own) })
+            p.kids = [b.push(move l, move down)?, b.push(move r, [])?]
+            left_with(move p, move stay)
+        }
+        .Group => {
+            let ids = Ids {}
+            let map: Vec<(u32, X)> = []
+            if p.sets.is_empty() { for i in 0..p.xs.len() { ids.add(p.out[i].id); map.push((p.out[i].id, p.xs[i].clone())) } }
+            let (down, stay) = apart_by(move go, { x => { let u = x.used(); !u.is_empty() && u.within(ids) } })
+            for x in mut down { x.put(map) }
+            let k = p.kid(0)
+            p.kids = [b.push(move k, move down)?]
+            left_with(move p, move stay)
+        }
+        .Window => {
+            let ids = Ids {}
+            for s in p.kids[0].out { if p.wins.all({ w => w.split.any({ x => x.op == .Col && x.id == s.id }) }) { ids.add(s.id) } }
+            let (down, stay) = apart_by(move go, { x => { let u = x.used(); !u.is_empty() && u.within(ids) } })
+            let k = p.kid(0)
+            p.kids = [b.push(move k, move down)?]
+            left_with(move p, move stay)
+        }
+        .Pick => {
+            let ids = Ids {}
+            for x in p.xs { if x.op == .Col { ids.add(x.id) } }
+            let (down, stay) = apart_by(move go, { x => { let u = x.used(); !u.is_empty() && u.within(ids) } })
+            let k = p.kid(0)
+            p.kids = [b.push(move k, move down)?]
+            left_with(move p, move stay)
+        }
+        .Sort if p.count.is_none() && p.count_x.is_empty() && p.skip == 0 && p.skip_x.is_empty() => { let k = p.kid(0); p.kids = [b.push(move k, move go)?]; p }
+        .Unnest | .Series | .Values => {
+            let ids = p.kids[0].gives()
+            let (down, stay) = apart_by(move go, { x => { let u = x.used(); !u.is_empty() && u.within(ids) } })
+            let k = p.kid(0)
+            p.kids = [b.push(move k, move down)?]
+            left_with(move p, move stay)
+        }
+        .Union => {
+            let kids: Vec<Plan> = []
+            for i in 0..p.kids.len() {
+                let k = p.kid(i)
+                let map: Vec<(u32, X)> = []
+                for q in 0..p.out.len() { map.push((p.out[q].id, X.col(k.out[q]))) }
+                let down = go.clone()
+                for x in mut down { x.put(map) }
+                let out = k.out.clone()
+                let r = b.push(move k, move down)?
+                kids.push(just(move r, out))
+            }
+            p.kids = move kids
+            p
+        }
+        .With => {
+            let (a, c) = (p.kid(0), p.kid(1))
+            p.kids = [b.push(move a, [])?, b.push(move c, move go)?]
+            p
+        }
+        _ => {
+            let n = p.kids.len()
+            let kids: Vec<Plan> = []
+            for i in 0..n { let k = p.kid(i); let out = k.out.clone(); let r = b.push(move k, [])?; kids.push(if p.op == .Loop { just(move r, out) } else { move r }) }
+            p.kids = move kids
+            left_with(move p, move go)
+        }
+    }
+}
+/// With exactly these columns, in this order.
+fn just(move p: Plan, out: [Slot]) -> Plan {
+    if p.out.len() == out.len() { let same = true; for i in 0..out.len() { if out[i].id != p.out[i].id { same = false } }; if same { return move p } }
+    Plan.project(move p, cols_of(out), out.to_vec())
+}
+fn apart_by(move v: Vec<X>, yes: X -> bool) -> (Vec<X>, Vec<X>) { let a: Vec<X> = []; let c: Vec<X> = []; for x in move v { if yes(x) { a.push(move x) } else { c.push(move x) } }; (move a, move c) }
+
+/// Constants are worked out again, for what has been put into it; and what all sides of an OR have in common is taken out.
+fn Base.simpler(mut b: Base, move x: X) -> X {
+    if x.op == .Col || x.op == .Const { return move x }
+    let kids = std.mem.replace(mut x.kids, [])
+    for k in move kids { x.kids.push(b.simpler(move k)) }
+    if x.op == .And {
+        let v: Vec<X> = []
+        for k in std.mem.replace(mut x.kids, []) { split_and(k.clone(), mut v) }
+        if v.any({ k => k.op == .Const && k.v is .Int { v: 0 } }) { return X.bool(false) }
+        if v.len() < 2 { return X.and(move v) }
+        x.kids = move v
+        return move x
+    }
+    if x.op == .Or {
+        let v: Vec<X> = []
+        for k in std.mem.replace(mut x.kids, []) { if k.op == .Or { for q in k.kids { v.push(q.clone()) } } else if !(k.op == .Const && k.v is .Int { v: 0 }) { v.push(k.clone()) } }
+        if v.any({ k => k.op == .Const && k.v is .Int { v: 1 } }) { return X.bool(true) }
+        if v.is_empty() { return X.bool(false) }
+        if v.len() == 1 { return v[0].clone() }
+        let common: Vec<X> = []
+        let first: Vec<X> = []
+        split_and(v[0].clone(), mut first)
+        for f in first { if v[1..].all({ k => { let w: Vec<X> = []; split_and(k.clone(), mut w); w.any({ q => q.same(f) }) } }) { common.push(f.clone()) } }
+        if common.len() > 0 {
+            let rest: Vec<X> = []
+            for k in v { let w: Vec<X> = []; split_and(k.clone(), mut w); let o: Vec<X> = []; for q in w { if !common.any({ c => c.same(q) }) { o.push(q.clone()) } }; rest.push(X.and(move o)) }
+            if !rest.any({ r => r.op == .Const }) { common.push(X { kids: move rest, ..move x }) }
+            return X.and(move common)
+        }
+        x.kids = move v
+        return move x
+    }
+    b.fold(move x)
+}
+
+/// Whether it cannot be true when all of `ids` are NULL.
+fn X.needs(x: X, ids: Ids) -> bool {
+    match x.op {
+        .And => x.kids.any({ k => k.needs(ids) })
+        .Or => x.kids.all({ k => k.needs(ids) })
+        .NotNull | .Not | .Cast | .In => x.kids[0].needs(ids) || (x.kids[0].op == .Col && ids.has(x.kids[0].id))
+        .Call => x.f.len() > 0 && (!x.f[0].keep_null || x.f[0].name == "=" || x.f[0].name == "<>" || x.f[0].name == "<" || x.f[0].name == ">" || x.f[0].name == "<=" || x.f[0].name == ">=") && x.kids.any({ k => (k.op == .Col && ids.has(k.id)) || k.needs(ids) })
+        _ => false
+    }
+}
+
+fn Base.push_join(mut b: Base, move p: Plan, move go: Vec<X>) -> Plan fails { tables.Trouble } {
+    if p.how == .Left || p.how == .Full || p.how == .Right || p.how == .Single {
+        let (l, r) = (p.kids[0].gives(), p.kids[1].gives())
+        let right = go.any({ x => x.needs(r) })
+        let left = go.any({ x => x.needs(l) })
+        if p.how == .Full { if right && left { p.how = .Inner } else if left { p.how = .Left } else if right { p.how = .Right } } else if (p.how == .Left && right) || (p.how == .Right && left) { p.how = .Inner }
+    }
+    if p.how == .Inner { return b.cluster(move p, move go)? }
+    let on = std.mem.replace(mut p.on, [])
+    let known: Vec<X> = []
+    for x in move on { let y = b.simpler(move x); split_and(move y, mut known) }
+    let (l, r) = (p.kid(0), p.kid(1))
+    let (own, other) = (l.gives(), r.gives())
+    let up: Vec<X> = []
+    let to_left: Vec<X> = []
+    let to_right: Vec<X> = []
+    let l_safe = p.how != .Right && p.how != .Full
+    let r_safe = p.how == .Right
+    for x in move go { let u = x.used(); if l_safe && u.within(own) && !u.is_empty() { to_left.push(move x) } else if r_safe && u.within(other) && !u.is_empty() { to_right.push(move x) } else { up.push(move x) } }
+    for x in move known {
+        let u = x.used()
+        if u.is_empty() && !(x.op == .Const) { p.on.push(move x); continue }
+        if (p.how == .Left || p.how == .Semi || p.how == .Anti || p.how == .Mark || p.how == .Single) && u.within(other) && !u.is_empty() { to_right.push(move x) } else if (p.how == .Right || p.how == .Semi) && u.within(own) && !u.is_empty() { to_left.push(move x) } else { p.on.push(move x) }
+    }
+    if p.how == .Semi && l.op == .Join && l.how == .Inner {
+        // Perhaps it belongs to only one of the tables that are joined.
+        let need = Ids {}
+        for x in p.on { x.uses(mut need) }
+        let r2 = b.push(move r, move to_right)?
+        let c = b.cluster_with(move l, move to_left, .Some((Plan { op: .Join, how: .Semi, on: p.on.clone(), kids: [move r2] }, move need)))?
+        return left_with(just(move c, p.out), move up)
+    }
+    p.kids = [b.push(move l, move to_left)?, b.push(move r, move to_right)?]
+    if p.kids[0].op == .Empty && p.how != .Right && p.how != .Full { return no_rows(p) }
+    if p.kids[1].op == .Empty && (p.how == .Semi || p.how == .Right) { return no_rows(p) }
+    left_with(move p, move up)
+}
+
+/// All tables of joins in a row.
+fn flat(move p: Plan, mut to: Vec<Plan>, mut conds: Vec<X>) {
+    if p.op == .Join && p.how == .Inner { for x in std.mem.replace(mut p.on, []) { split_and(x.clone(), mut conds) }; let (a, c) = (p.kid(0), p.kid(1)); flat(move a, mut to, mut conds); flat(move c, mut to, mut conds); return }
+    if p.op == .Filter && p.kids[0].op == .Join && p.kids[0].how == .Inner && !p.xs.any({ x => !x.fixed() }) { for x in std.mem.replace(mut p.xs, []) { conds.push(x.clone()) }; let k = p.kid(0); flat(move k, mut to, mut conds); return }
+    to.push(move p)
+}
+fn Base.cluster(mut b: Base, move p: Plan, move go: Vec<X>) -> Plan fails { tables.Trouble } { b.cluster_with(move p, move go, .None)? }
+fn Base.cluster_with(mut b: Base, move p: Plan, move go: Vec<X>, move semi: Option<(Plan, Ids)>) -> Plan fails { tables.Trouble } {
+    let out = p.out.clone()
+    let rels: Vec<Plan> = []
+    let raw = move go
+    flat(move p, mut rels, mut raw)
+    let conds: Vec<X> = []
+    let wild: Vec<X> = []
+    for x in move raw { let y = b.simpler(move x); if y.fixed() { split_and(move y, mut conds) } else { wild.push(move y) } }
+    if never(conds) { return Plan { op: .Empty, out: move out } }
+    let n = rels.len()
+    let gives: Vec<Ids> = []
+    for r in rels { gives.push(r.gives()) }
+    // What is said about one column is true for those that are equal to it.
+    let more: Vec<X> = []
+    for x in conds { if x.op == .Call && x.f.len() > 0 && x.f[0].name == "=" && x.kids[0].op == .Col && x.kids[1].op == .Col {
+        for y in conds {
+            let u = y.used()
+            for s in [0u64, 1] {
+                let a = x.kids[s].clone()
+                let c = x.kids[1 - s].clone()
+                if a.type == c.type && u.has(a.id) && u.list().len() == 1 && y.kids.len() > 0 && !y.risky() { let z = y.clone(); z.put([(a.id, c.clone())]); if !conds.any({ q => q.same(z) }) && !more.any({ q => q.same(z) }) { more.push(move z) } }
+            }
+        }
+    } }
+    conds.append_move(move more)
+    let down: Vec<Vec<X>> = []
+    for _ in 0..n { down.push([]) }
+    let links: Vec<X> = []
+    for x in move conds {
+        let u = x.used()
+        let done = false
+        if !u.is_empty() { for i in 0..n { if u.within(gives[i]) { down[i].push(x.clone()); done = true; break } } }
+        if done { continue }
+        // (a = 1 and b = 2) or (a = 2 and b = 1): a is 1 or 2.
+        if x.op == .Or { for i in 0..n { if !u.meets(gives[i]) { continue }; let alts: Vec<X> = []; for k in x.kids { let w: Vec<X> = []; split_and(k.clone(), mut w); let own: Vec<X> = []; for q in w { let v = q.used(); if !v.is_empty() && v.within(gives[i]) { own.push(q.clone()) } }; if own.is_empty() { break }; alts.push(X.and(move own)) }; if alts.len() == x.kids.len() { down[i].push(X.of(.Or, move alts, tables.of(.Bool))) } } }
+        links.push(move x)
+    }
+    let ready: Vec<Plan> = []
+    let k: u64 = 0
+    for r in move rels { ready.push(b.push(move r, std.mem.replace(mut down[k], []))?); k += 1 }
+    if ready.any({ r => r.op == .Empty }) { return Plan { op: .Empty, out: move out } }
+    let guesses: Vec<Guess> = []
+    for r in ready { guesses.push(b.job.guess(r)) }
+    let late: Option<Plan> = .None
+    if move semi is .Some(s) {
+        let (q, need) = move s
+        let left = Ids {}
+        for g in gives { for i in need.list() { if g.has(i) { left.add(i) } } }
+        let at: Option<u64> = .None
+        for i in 0..n { if left.within(gives[i]) { at = .Some(i) } }
+        let whole_n = 1.0
+        for g in guesses { whole_n = whole_n * g.n }
+        let every = Guess { n: whole_n }
+        for g in guesses { every.cols.append_move(g.cols.clone()) }
+        for x in links { whole_n = whole_n * every.link(x) }
+        if at is .Some(i) && guesses[i].n <= whole_n * 1.5 {
+            let one = std.mem.replace(mut ready[i], Plan { op: .Empty })
+            let o = one.out.clone()
+            q.kids.insert(0, move one) catch { _ => {} }
+            q.out = move o
+            ready[i] = move q
+            guesses[i] = b.job.guess(ready[i])
+        } else { late = .Some(move q) }
+    }
+    let r = ordered_joins(move ready, guesses, gives, move links)
+    if move late is .Some(q) { let o = r.out.clone(); q.kids.insert(0, move r) catch { _ => {} }; q.out = move o; r = move q }
+    left_with(move r, move wild)
+}
+
+fn equal_to(same: [Vec<(u32, u64, f64)>], id: u32) -> Option<u64> { same.find_index({ c => c.any({ m => m.0 == id }) }) }
+fn member(id: u32, guesses: [Guess], gives: [Ids]) -> (u32, u64, f64) { let r: u64 = 0; for i in 0..gives.len() { if gives[i].has(id) { r = i } }; (id, r, if guesses[r].of(id) is .Some(k) { guesses[r].cols[k].kinds } else { at_least(guesses[r].n, 1.0) }) }
+/// In which order to join: all of them are tried when there are few tables, and otherwise the smallest next step is taken each time.
+fn ordered_joins(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move links: Vec<X>) -> Plan {
+    let n = rels.len()
+    if n == 1 { let p = rels.pop() catch { _ => Plan { op: .Empty } }; return Plan.filter(move p, move links) }
+    // Columns that are all equal. Between two sets of tables, one comparison for each of these is enough.
+    let same: Vec<Vec<(u32, u64, f64)>> = []       // column, table, how many kinds
+    let types: Vec<X> = []
+    let other: Vec<X> = []
+    for x in move links {
+        let ok = x.op == .Call && x.f.len() > 0 && x.f[0].name == "=" && x.kids[0].op == .Col && x.kids[1].op == .Col && x.kids[0].type == x.kids[1].type
+        if !ok { other.push(move x); continue }
+        let (a, c) = (x.kids[0].id, x.kids[1].id)
+        let (i, k) = (equal_to(same, a), equal_to(same, c))
+        let (ea, ec) = (member(a, guesses, gives), member(c, guesses, gives))
+        match (i, k) {
+            (.None, .None) => { same.push([ea, ec]); types.push(move x) }
+            (.Some(i), .None) => same[i].push(ec)
+            (.None, .Some(k)) => same[k].push(ea)
+            (.Some(i), .Some(k)) => if i != k { let v = same[k].clone(); same[i].append_move(move v); same[k] = [] }
+        }
+    }
+    let sizes: Vec<f64> = []
+    for g in guesses { sizes.push(at_least(g.n, 1.0)) }
+    let f = Field { n: move sizes, same: move same, eq: move types, other: [], uses: [] }
+    for x in other { let m: u64 = 0; let u = x.used(); for i in 0..n { if u.meets(gives[i]) { m |= 1u64 << i } }; f.uses.push(m); let every = Guess { n: 1000.0 }; for g in guesses { every.cols.append_move(g.cols.clone()) }; f.weight.push(every.link(x)) }
+    f.other = move other
+    let tree = if n <= 10 { f.best() } else { f.greedy() }
+    let ready: Vec<Option<Plan>> = []
+    for r in move rels { ready.push(.Some(move r)) }
+    let done: Vec<bool> = Vec.filled(f.other.len(), false)
+    f.build(tree, tree.len() - 1, mut ready, mut done)
+}
+/// The tables of a join and what holds them together. Sets of tables are bits.
+struct Field { n: Vec<f64>, same: Vec<Vec<(u32, u64, f64)>>, eq: Vec<X>, other: Vec<X>, uses: Vec<u64>, weight: Vec<f64> = [] }
+/// `a` and `b` are places of other branches, or for a single table `a` is that and `b` nothing.
+@derive(Copy) struct Branch { set: u64, a: u64, b: u64 }
+const ALONE: u64 = 0xffff
+
+fn Field.size(f: Field, set: u64) -> f64 {
+    let r = 1.0
+    for i in 0..f.n.len() { if (set >> i) & 1 != 0 { r = r * f.n[i] } }
+    for c in f.same {
+        // One of each table, and of these all but the one with the fewest kinds.
+        let (low, all, had, k) = (0.0f64, 1.0f64, 0u64, 0u64)
+        for m in c { if (set >> m.1) & 1 == 0 || (had >> m.1) & 1 != 0 { continue }; had |= 1u64 << m.1; k += 1; all = all * at_least(m.2, 1.0); if low == 0.0 || m.2 < low { low = m.2 } }
+        if k > 1 { r = r / (all / at_least(low, 1.0)) }
+    }
+    for i in 0..f.other.len() { if f.uses[i] & ~set == 0 { r = r * f.weight[i] } }
+    at_least(r, 1.0)
+}
+fn Field.linked(f: Field, a: u64, b: u64) -> bool {
+    for c in f.same { let (x, y) = (false, false); for m in c { if (a >> m.1) & 1 != 0 { x = true }; if (b >> m.1) & 1 != 0 { y = true } }; if x && y { return true } }
+    for u in f.uses { if u & a != 0 && u & b != 0 && u & ~(a | b) == 0 { return true } }
+    false
+}
+fn join_cost(a: f64, b: f64, out: f64) -> f64 { let (big, small) = if a > b { (a, b) } else { (b, a) }; big + small * 3.0 + out }
+
+fn Field.best(f: Field) -> Vec<Branch> {
+    let n = f.n.len()
+    let end = 1u64 << n
+    let size: Vec<f64> = Vec.filled(end, 0.0)
+    let cost: Vec<f64> = Vec.filled(end, 0.0)
+    let how: Vec<u64> = Vec.filled(end, 0)
+    for s in 1..end {
+        size[s] = f.size(s)
+        if s & (s - 1) == 0 { continue }
+        let low = 1.0e300
+        let pick: u64 = 0
+        for only in [true, false] {
+            let a = (s - 1) & s
+            while a > 0 {
+                let c = s & ~a
+                if a < c { a = (a - 1) & s; continue }
+                if cost[a] < 1.0e299 && cost[c] < 1.0e299 && (!only || f.linked(a, c)) {
+                    let x = cost[a] + cost[c] + join_cost(size[a], size[c], size[s]) * (if only { 1.0 } else { 10.0 })
+                    if x < low { low = x; pick = a }
+                }
+                a = (a - 1) & s
+            }
+            if pick != 0 { break }
+        }
+        cost[s] = low
+        how[s] = pick
+    }
+    let v: Vec<Branch> = []
+    let _ = f.unfold(how, end - 1, mut v)
+    v
+}
+fn Field.unfold(f: Field, how: [u64], s: u64, mut v: Vec<Branch>) -> u64 {
+    if s & (s - 1) == 0 { let i: u64 = 0; while (s >> i) & 1 == 0 { i += 1 }; v.push(Branch { set: s, a: i, b: ALONE }); return v.len() - 1 }
+    let a = f.unfold(how, how[s], mut v)
+    let c = f.unfold(how, s & ~how[s], mut v)
+    v.push(Branch { set: s, a, b: c })
+    v.len() - 1
+}
+fn Field.greedy(f: Field) -> Vec<Branch> {
+    let v: Vec<Branch> = []
+    let live: Vec<u64> = []
+    let size: Vec<f64> = []
+    for i in 0..f.n.len() { let bit: u64 = if i < 64 { 1u64 << i } else { 0 }; v.push(Branch { set: bit, a: i, b: ALONE }); live.push(i); size.push(f.n[i]) }
+    while live.len() > 1 {
+        let (x, y, low) = (0u64, 1u64, 1.0e300f64)
+        for i in 0..live.len() { for k in 0..i {
+            let (s, t) = (v[live[i]].set, v[live[k]].set)
+            let c = join_cost(size[live[i]], size[live[k]], f.size(s | t)) * (if f.linked(s, t) { 1.0 } else { 1.0e30 })
+            if c < low { low = c; x = i; y = k }
+        } }
+        let (p, q) = (live[x], live[y])
+        v.push(Branch { set: v[p].set | v[q].set, a: p, b: q })
+        size.push(f.size(v[p].set | v[q].set))
+        live[y] = v.len() - 1
+        let _ = try live.remove(x)
+    }
+    v
+}
+fn Field.build(f: Field, tree: [Branch], at: u64, mut rels: Vec<Option<Plan>>, mut done: Vec<bool>) -> Plan {
+    let t = tree[at]
+    if t.b == ALONE { return std.mem.replace(mut rels[t.a], .None) ?? Plan { op: .Empty } }
+    let (x, y) = (t.a, t.b)
+    // The larger one stays on the left, the smaller one is kept in memory.
+    let (sx, sy) = (f.size(tree[x].set), f.size(tree[y].set))
+    if sx < sy || (sx == sy && x > y) { x = t.b; y = t.a }
+    let (a, c) = (tree[x].set, tree[y].set)
+    let on: Vec<X> = []
+    for i in 0..f.same.len() {
+        let (l, r): (Option<u32>, Option<u32>) = (.None, .None)
+        for m in f.same[i] { if (a >> m.1) & 1 != 0 && l.is_none() { l = .Some(m.0) }; if (c >> m.1) & 1 != 0 && r.is_none() { r = .Some(m.0) } }
+        if l is .Some(p) { if r is .Some(q) { let e = f.eq[i].clone(); e.kids[0].id = p; e.kids[1].id = q; on.push(move e) } }
+    }
+    for i in 0..f.other.len() { if !done[i] && f.uses[i] & ~(a | c) == 0 && f.uses[i] & a != 0 && f.uses[i] & c != 0 { done[i] = true; on.push(f.other[i].clone()) } }
+    if at + 1 == tree.len() { for i in 0..f.other.len() { if !done[i] && (f.uses[i] & ~(a | c) != 0 || f.uses[i] == 0) { done[i] = true; on.push(f.other[i].clone()) } } }
+    let p = f.build(tree, x, mut rels, mut done)
+    let q = f.build(tree, y, mut rels, mut done)
+    Plan.join(move p, move q, .Inner, move on)
+}
+
+// ---- Only the columns that somebody wants
+
+fn some_out(out: [Slot], need: Ids) -> Vec<Slot> { let v: Vec<Slot> = []; for s in out { if need.has(s.id) { v.push(s.clone()) } }; v }
+fn pruned(move p: Plan, need: Ids) -> Plan {
+    let below = need.clone()
+    match p.op {
+        .Scan | .Mine | .Known | .Read | .Empty => {
+            let want: Vec<u64> = []
+            let out: Vec<Slot> = []
+            for i in 0..p.out.len() { if need.has(p.out[i].id) { if i < p.want.len() { want.push(p.want[i]) }; out.push(p.out[i].clone()) } }
+            p.want = move want
+            p.out = move out
+            return move p
+        }
+        .One => return move p
+        .Project => {
+            let xs: Vec<X> = []
+            let out: Vec<Slot> = []
+            for i in 0..p.out.len() { if need.has(p.out[i].id) { xs.push(p.xs[i].clone()); out.push(p.out[i].clone()) } }
+            p.xs = move xs
+            p.out = move out
+            below = used_all(p.xs)
+        }
+        .Group => {
+            let base = p.xs.len()
+            let totals: Vec<Total> = []
+            let out: Vec<Slot> = []
+            for s in p.out[0..base] { out.push(s.clone()) }
+            for i in 0..p.totals.len() { if need.has(p.out[base + i].id) { totals.push(p.totals[i].clone()); out.push(p.out[base + i].clone()) } }
+            for s in p.out[base + p.totals.len()..] { out.push(s.clone()) }
+            p.totals = move totals
+            p.out = move out
+            below = Ids {}
+            p.each { x => x.uses(mut below) }
+        }
+        .Window => {
+            let base = p.out.len() - p.wins.len()
+            let wins: Vec<Win> = []
+            let out = some_out(p.out[0..base], need)
+            for i in 0..p.wins.len() { if need.has(p.out[base + i].id) { wins.push(p.wins[i].clone()); out.push(p.out[base + i].clone()) } }
+            p.wins = move wins
+            p.out = move out
+            p.each { x => x.uses(mut below) }
+        }
+        .Union => {
+            let at: Vec<u64> = []
+            for i in 0..p.out.len() { if need.has(p.out[i].id) { at.push(i) } }
+            let kids: Vec<Plan> = []
+            for i in 0..p.kids.len() {
+                let k = p.kid(i)
+                let want: Vec<Slot> = []
+                let ids = Ids {}
+                for q in at { ids.add(k.out[q].id); want.push(k.out[q].clone()) }
+                kids.push(just(pruned(move k, ids), want))
+            }
+            p.kids = move kids
+            p.out = some_out(p.out, need)
+            return move p
+        }
+        .With => {
+            let first = p.kid(0)
+            let then = pruned(p.kid(1), need)
+            let at: Vec<u64> = []
+            then.wants(p.table, mut at)
+            at.sort()
+            let ids = Ids {}
+            for i in at { ids.add(first.out[i].id) }
+            let old = first.out.clone()
+            let q = pruned(move first, ids)
+            let map: Vec<u64> = []
+            for i in 0..old.len() { map.push(q.out.find_index({ s => s.id == old[i].id }) ?? 0) }
+            then.remap(p.table, map)
+            p.kids = [move q, move then]
+            p.out = p.kids[1].out.clone()
+            return move p
+        }
+        .Loop => {
+            let kids: Vec<Plan> = []
+            for i in 0..2u64 { let k = p.kid(i); let out = k.out.clone(); let ids = k.gives(); kids.push(just(pruned(move k, ids), out)) }
+            p.kids = move kids
+            return move p
+        }
+        .Unnest | .Series | .Values | .Number => {
+            // What it makes itself stays: that goes by place.
+            let own = p.kids[0].gives()
+            let out: Vec<Slot> = []
+            for s in p.out { if need.has(s.id) || !own.has(s.id) { out.push(s.clone()) } }
+            p.out = move out
+            p.each { x => x.uses(mut below) }
+        }
+        _ => {
+            p.each { x => x.uses(mut below) }
+            if p.how == .Mark && p.op == .Join {
+                let mark = p.out[p.out.len() - 1].clone()
+                p.out = some_out(p.out[0..p.out.len() - 1], need)
+                p.out.push(move mark)
+            } else { p.out = some_out(p.out, need) }
+        }
+    }
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(pruned(move k, below)) }
+    if p.op == .Number || p.op == .Beside { for i in 0..p.kids.len() { let k = p.kid(i); let o = some_out(p.out, k.gives()); p.kids[i] = just(move k, o) } }
+    p
+}
+fn Plan.wants(p: Plan, table: u64, mut at: Vec<u64>) { if p.op == .Read && p.table == table { for w in p.want { if !at.contains(w) { at.push(w) } } }; for k in p.kids { k.wants(table, mut at) } }
+fn Plan.remap(mut p: Plan, table: u64, map: [u64]) { if p.op == .Read && p.table == table { for w in mut p.want { w = map[w] } }; for k in mut p.kids { k.remap(table, map) } }
+
+// ---- What is worked out more than once
+
+fn X.weight(x: X) -> u64 { if x.op == .Col || x.op == .Const { return 0 }; let n: u64 = 1; for k in x.kids { n += k.weight() }; n }
+fn repeats(x: X, mut seen: Vec<(X, u64)>, sure: bool) {
+    if x.op == .Col || x.op == .Const || x.op == .Lambda || !x.fixed() { return }
+    if sure || !x.risky() { if seen.len() < 200 { if seen.find_index({ s => s.0.same(x) }) is .Some(i) { seen[i].1 += 1; return }; seen.push((x.clone(), 1)) } }
+    let first = x.op == .Case || x.op == .Coalesce || x.op == .And || x.op == .Or
+    for k in x.kids { repeats(k, mut seen, sure && !first) }
+}
+fn put_same(mut x: X, from: X, to: Slot) { if x.same(from) { x = X.col(to); return }; x.each_mut { mut k => put_same(mut k, from, to) } }
+/// Expressions that come more than once in the aggregates of a step, or in a list, get a column of their own before.
+fn shared(move p: Plan, mut next: u32) -> Plan {
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(shared(move k, mut next)) }
+    if (p.op != .Group && p.op != .Project) || p.kids.len() != 1 { return move p }
+    for _ in 0..8 {
+        let seen: Vec<(X, u64)> = []
+        p.each { x => repeats(x, mut seen, true) }
+        let best: Option<u64> = .None
+        for i in 0..seen.len() { if seen[i].1 > 1 && seen[i].0.weight() > (if best is .Some(k) { seen[k].0.weight() } else { 0 }) { best = .Some(i) } }
+        let i = best ?? break
+        let x = seen[i].0.clone()
+        let s = Slot { id: next, type: x.type.clone() }
+        next += 1
+        p.each_mut { mut y => put_same(mut y, x, s) }
+        let k = p.kid(0)
+        if k.op == .Project && k.deep { let map: Vec<(u32, X)> = []; for q in 0..k.out.len() { map.push((k.out[q].id, k.xs[q].clone())) }; if !x.used().list().any({ u => k.out.any({ o => o.id == u }) && !k.xs.any({ y => y.op == .Col && y.id == u }) }) { k.xs.push(move x); k.out.push(move s); p.kids = [move k]; continue } }
+        let used = Ids {}
+        p.each { y => y.uses(mut used) }
+        let xs: Vec<X> = []
+        let out: Vec<Slot> = []
+        for o in k.out { if used.has(o.id) { xs.push(X.col(o)); out.push(o.clone()) } }
+        xs.push(move x)
+        out.push(move s)
+        p.kids = [Plan { deep: true, ..Plan.project(move k, move xs, move out) }]
+    }
+    p
+}
+
+// ---- Which side is kept, and only the first rows
+
+fn Job.turned(j: Job, move p: Plan) -> Plan {
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(j.turned(move k)) }
+    if p.op != .Join { return move p }
+    let other: How = match p.how { .Left => .Right, .Right => .Left, .Semi => .RightSemi, .Anti => .RightAnti, .Inner => .Inner, .Full => .Full, _ => return move p }
+    let (l, r) = (j.guess(p.kids[0]).n, j.guess(p.kids[1]).n)
+    if !p.on.any({ x => x.op == .Call && x.f.len() > 0 && (x.f[0].name == "=" || x.f[0].name == "is_not_distinct_from") }) && p.how != .Inner { return move p }
+    let much = if p.how == .Inner { 1.0 } else if p.how == .Semi || p.how == .Anti { 4.0 } else { 3.0 }
+    let better = if p.how == .Right { l * 1.5 > r } else { l * much < r }
+    if better { p.how = other; p.kids.reverse() }
+    p
+}
+
+fn first_only(move p: Plan) -> Plan {
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(first_only(move k)) }
+    if p.op != .Limit || p.percent || p.count_x.len() > 0 || p.skip_x.len() > 0 { return move p }
+    let count = p.count ?? return move p
+    let k = p.kid(0)
+    if k.op == .Sort && k.count.is_none() && k.count_x.is_empty() { k.count = .Some(count); k.skip = p.skip; return move k }
+    if k.op == .Project && !k.xs.any({ x => !x.fixed() }) {
+        let below = k.kid(0)
+        let out = below.out.clone()
+        k.kids = [first_only(Plan { op: .Limit, count: p.count, skip: p.skip, kids: [move below], out: move out })]
+        return move k
+    }
+    p.kids = [move k]
+    p
+}
+
+// ---- Numbers for each step, and what tables are told
+
+fn Job.sized(j: Job, mut p: Plan) {
+    for k in mut p.kids { j.sized(mut k) }
+    if p.op == .Filter && (p.kids[0].op == .Scan || p.kids[0].op == .Mine) {
+        let v: Vec<tables.Limit> = []
+        for x in p.xs { limit_of(x, p.kids[0], mut v) }
+        p.kids[0].limits = move v
+    }
+    if p.op != .Series && p.op != .Sample && p.op != .Scan { p.size = j.guess(p).n }
+}
+/// Which column of its table this is.
+fn Plan.col_of(p: Plan, id: u32) -> Option<u64> { match p.out.find_index({ s => s.id == id }) { .Some(i) => .Some(p.want[i]), .None => .None } }
+fn limit_of(x: X, p: Plan, mut v: Vec<tables.Limit>) {
+    if x.op == .In && x.kids[0].op == .Col && x.kids[0].type.store() == .Ints && x.kids[0].type.kind != .Enum {
+        let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+        for k in x.kids[1..] { if k.v is .Int { v: w } { if w < lo { lo = w }; if w > hi { hi = w } } else if !(k.v is .Null) { return } }
+        if lo <= hi { if p.col_of(x.kids[0].id) is .Some(c) { v.push(tables.Limit { col: c, low: .Int { v: lo }, high: .Int { v: hi } }) } }
+        return
+    }
+    if x.op != .Call || x.f.is_empty() || x.kids.len() != 2 { return }
+    let turned = x.kids[1].op == .Col && x.kids[0].op == .Const
+    let a = x.kids[if turned { 1 } else { 0 }]
+    let c = x.kids[if turned { 0 } else { 1 }]
+    if a.op != .Col || c.op != .Const { return }
+    if a.type != c.type || a.type.store() == .Kids || a.type.store() == .Lists || a.type.kind == .Enum || c.v is .Null { return }
+    let at = p.col_of(a.id) ?? return
+    match x.f[0].name {
+        "=" => v.push(tables.Limit { col: at, low: c.v.clone(), high: c.v.clone() })
+        "<" | "<=" => v.push(if turned { tables.Limit { col: at, low: c.v.clone() } } else { tables.Limit { col: at, high: c.v.clone() } })
+        ">" | ">=" => v.push(if turned { tables.Limit { col: at, high: c.v.clone() } } else { tables.Limit { col: at, low: c.v.clone() } })
+        _ => {}
+    }
+}

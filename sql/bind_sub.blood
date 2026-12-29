@@ -1,0 +1,466 @@
+/// Queries within queries, turned into joins.
+///
+/// A query that has columns from further out would have to run once for every row there. Instead it is joined: if all it does with such a column
+/// is to compare it, the comparison moves up into the condition of the join (`lift`). Otherwise it runs once for all the different values
+/// of those columns together (`spread_over`), and every step of it keeps them apart: by one key more in GROUP BY, one more in PARTITION BY, and so on.
+namespace sql
+
+fn Base.tie(mut b: Base, a: X, c: X) -> X fails { tables.Trouble } { b.function("is_not_distinct_from", [a.clone(), c.clone()], 0)? }
+
+/// Other numbers for all columns that a plan makes, so that it can be there twice.
+pub fn Base.renew(mut b: Base, mut p: Plan) {
+    let made = Ids {}
+    p.made(mut made)
+    let to: Vec<(u32, u32)> = []
+    for i in made.list() { to.push((i, b.id())) }
+    p.rename(to)
+}
+fn new_id(to: [(u32, u32)], id: u32) -> u32 {
+    let (lo, hi) = (0u64, to.len())
+    while lo < hi { let mid = (lo + hi) / 2; if to[mid].0 < id { lo = mid + 1 } else { hi = mid } }
+    if lo < to.len() && to[lo].0 == id { to[lo].1 } else { id }
+}
+/// `to` is sorted.
+pub fn Plan.rename(mut p: Plan, to: [(u32, u32)]) {
+    for s in mut p.out { s.id = new_id(to, s.id) }
+    p.each_mut { mut x => x.rename(to) }
+    for k in mut p.kids { k.rename(to) }
+}
+pub fn X.rename(mut x: X, to: [(u32, u32)]) {
+    if x.op == .Col { x.id = new_id(to, x.id); return }
+    x.each_mut { mut k => k.rename(to) }
+    for p in mut x.plan { p.rename(to) }
+}
+
+/// Puts what a query within an expression stands for into the plan, and a column in its place.
+pub fn Base.attach(mut b: Base, move p: Plan, mut xs: Vec<X>) -> Plan fails { tables.Trouble } {
+    let done: Vec<(u32, X)> = []
+    for x in mut xs { if x.has_query() { p = b.attach_in(move p, mut x, mut done)? } }
+    p
+}
+fn X.has_query(x: X) -> bool { x.any({ k => k.op == .One || k.op == .Exists || k.op == .Any }) }
+fn Base.attach_in(mut b: Base, move p: Plan, mut x: X, mut done: Vec<(u32, X)>) -> Plan fails { tables.Trouble } {
+    if x.op != .One && x.op != .Exists && x.op != .Any {
+        if !x.has_query() { return move p }
+        let hold: Vec<Plan> = [move p]
+        let bad: Vec<tables.Trouble> = []
+        x.each_mut { mut k => if bad.is_empty() && k.has_query() { let q = hold.pop() catch { _ => Plan { op: .Empty } }; match try { b.attach_in(move q, mut k, mut done)? } { .Ok(r) => hold.push(move r), .Err(e) => bad.push(move e) } } }
+        for e in bad { fail e.clone() }
+        return hold.pop() catch { _ => Plan { op: .Empty } }
+    }
+    for d in done { if d.0 == x.id { x = d.1.clone(); return move p } }
+    let id = x.id
+    for k in mut x.kids { if k.has_query() { p = b.attach_in(move p, mut k, mut done)? } }
+    let q = x.plan.pop() catch { _ => Plan { op: .Empty } }
+    if b.w.joined.has(id) { b.renew(mut q) }
+    b.w.joined.add(id)
+    let type = x.type.clone()
+    if x.op == .One {
+        let (r, v) = b.join_one(move p, move q)?
+        x = v.to(type)
+        done.push((id, x.clone()))
+        return move r
+    }
+    let mark = b.slot("", tables.of(.Bool))
+    let on: Vec<X> = []
+    if x.op == .Any { for i in 0..x.kids.len() { on.push(b.function("=", [x.kids[i].clone(), X.col(q.out[i])], x.at)?) } }
+    let deep = x.op == .Any
+    let r = b.join(move p, move q, .Mark, move on, [mark.clone()], deep)?
+    x = X.col(mark)
+    done.push((id, x.clone()))
+    r
+}
+
+/// WHERE, HAVING and QUALIFY. What asks whether there are rows can be a join that keeps or drops, without any column for the answer.
+pub fn Base.only_where(mut b: Base, move p: Plan, move x: X) -> Plan fails { tables.Trouble } {
+    let v: Vec<X> = []
+    split_and(move x, mut v)
+    let plain: Vec<X> = []
+    let more: Vec<X> = []
+    for y in move v { if y.has_query() { more.push(move y) } else { plain.push(move y) } }
+    p = Plan.filter(move p, move plain)
+    let rest: Vec<X> = []
+    for y in move more {
+        let turned = y.op == .Not
+        let q = if turned { y.kids[0].clone() } else { y.clone() }
+        let simple = (q.op == .Exists || (q.op == .Any && !turned)) && !q.kids.any({ k => k.has_query() })
+        if !simple { rest.push(move y); continue }
+        let sub = q.plan.pop() catch { _ => Plan { op: .Empty } }
+        if b.w.joined.has(q.id) { b.renew(mut sub) }
+        b.w.joined.add(q.id)
+        let on: Vec<X> = []
+        for i in 0..q.kids.len() { on.push(b.function("=", [q.kids[i].clone(), X.col(sub.out[i])], q.at)?) }
+        p = b.join(move p, move sub, if turned { .Anti } else { .Semi }, move on, [], false)?
+    }
+    if rest.is_empty() { return move p }
+    p = b.attach(move p, mut rest)?
+    Plan.filter(move p, move rest)
+}
+
+/// Whether there is exactly one row, whatever the tables say.
+fn Plan.always_one(p: Plan) -> bool { match p.op { .One => true, .Project => p.kids[0].always_one(), .Group => p.xs.is_empty() && p.sets.is_empty(), .Sort => p.count.is_none() && p.count_x.is_empty() && p.kids[0].always_one(), _ => false } }
+
+/// A query as a value: the plan that has it, and what to read there.
+fn Base.join_one(mut b: Base, move p: Plan, move q: Plan) -> (Plan, X) fails { tables.Trouble } {
+    let v = X.col(q.out[0])
+    // What is worked out from a single row needs no step of its own.
+    while q.op == .Project && !q.xs.any({ x => !x.fixed() || x.has_query() }) && (q.kids[0].op == .Project || q.kids[0].op == .One || q.kids[0].op == .Group) && q.always_one() {
+        let map: Vec<(u32, X)> = []
+        for i in 0..q.out.len() { map.push((q.out[i].id, q.xs[i].clone())) }
+        v.put(map)
+        q = q.kid(0)
+    }
+    if q.op == .One { return (move p, move v) }
+    let far = q.free()
+    let own = p.gives()
+    let one = q.always_one()
+    if q.op == .Group && one && far.meets(own) {
+        // The rows without a partner still have a value: that of the aggregate over nothing.
+        let map: Vec<(u32, X)> = []
+        for i in 0..q.totals.len() { let e = b.of_nothing(q.totals[i])?; if e.v is .Null { continue }; let c = X.col(q.out[q.xs.len() + i]); let t = c.type.clone(); map.push((c.id, X.of(.Coalesce, [c.clone(), move e], move t))) }
+        v.put(map)
+    }
+    let r = b.join(move p, move q, if one { .Left } else { .Single }, [], [], false)?
+    (move r, move v)
+}
+/// What an aggregate gives when there are no rows.
+pub fn Base.of_nothing(b: Base, t: Total) -> X fails { tables.Trouble } {
+    let g: Vec<Given> = []
+    for a in t.args { g.push(a.given()) }
+    let s = Totals.new(t.f.clone(), g)?
+    let c = s.done(1)?
+    X.lit(if c.is_null(0) { .Null } else { c.get(0) }, c.type.clone())
+}
+
+/// Joins two plans, the second of which may have columns of the first in it. For Mark, `extra` is the column with the answer, and with `deep` it can be NULL.
+pub fn Base.join(mut b: Base, move p: Plan, move q: Plan, how: How, move on: Vec<X>, move extra: Vec<Slot>, deep: bool) -> Plan fails { tables.Trouble } {
+    let own = p.gives()
+    if !q.free().meets(own) { return two_joined(move p, move q, how, move on, move extra, deep) }
+    // Steps that do something for each row by itself can do it for the rows of the other side right away.
+    if (how == .Inner || (how == .Left && on.is_empty() && q.op != .Filter && q.op != .Project)) && q.stands_alone(how == .Inner) {
+        let r = grafted(move q, mut p, how == .Left)
+        return Plan.filter(move r, move on)
+    }
+    let up: Vec<X> = []
+    let q2 = q.clone()
+    if b.lift(mut q2, own, mut up, how == .Semi || how == .Anti || how == .Mark)? {
+        // With a NULL among what is compared, IN has to know which rows belong together: that is what the other keys are for.
+        if how != .Mark || !deep || up.is_empty() || !up.any({ x => !is_equal(x, own) }) {
+            up.append_move(move on)
+            return two_joined(move p, move q2, how, move up, move extra, deep)
+        }
+    }
+    // Once for all the different values.
+    let far = q.free()
+    let cs: Vec<Slot> = []
+    for s in p.out { if far.has(s.id) { cs.push(s.clone()) } }
+    let table = b.id().to_u64()
+    let a = Plan { op: .Read, table, out: p.out.clone() }
+    let keys: Vec<X> = []
+    let vals: Vec<Slot> = []
+    let from: Vec<Slot> = []
+    let map: Vec<(u32, u32)> = []
+    for s in p.out { let n = b.slot(s.name, s.type); map.push((s.id, n.id)); from.push(move n) }
+    for c in cs { let id = new_in(map, c.id); keys.push(X.col(Slot { id, type: c.type.clone() })); vals.push(b.slot(c.name, c.type)) }
+    let few = Few { cs: cs.clone(), plan: Plan { op: .Group, kids: [Plan { op: .Read, table, out: move from }], xs: move keys, out: vals.clone() } }
+    let (r, to) = b.spread_over(move q, few)?
+    let ties: Vec<X> = []
+    for i in 0..cs.len() { ties.push(b.tie(X.col(cs[i]), X.col(to[i]))?) }
+    ties.append_move(move on)
+    let j = two_joined(move a, move r, how, move ties, move extra, deep)
+    let out = j.out.clone()
+    Plan { op: .With, table, kids: [move p, move j], out: move out }
+}
+fn new_in(map: [(u32, u32)], id: u32) -> u32 { for m in map { if m.0 == id { return m.1 } }; id }
+fn two_joined(move p: Plan, move q: Plan, how: How, move on: Vec<X>, move extra: Vec<Slot>, deep: bool) -> Plan { let j = Plan.join(move p, move q, how, move on); for s in move extra { j.out.push(move s) }; j.deep = deep; j }
+fn is_equal(x: X, own: Ids) -> bool { x.op == .Call && x.f.len() > 0 && (x.f[0].name == "=" || x.f[0].name == "is_not_distinct_from") && x.kids.len() == 2 && ((x.kids[0].used().within(own) && !x.kids[1].used().meets(own)) || (x.kids[1].used().within(own) && !x.kids[0].used().meets(own))) }
+
+/// Whether this begins at a single row, and has only steps that go row by row.
+fn Plan.stands_alone(p: Plan, any: bool) -> bool {
+    match p.op { .One => true, .Unnest | .Series | .Values => p.kids[0].stands_alone(any) && (any || p.kids[0].op == .One), .Filter | .Project => any && p.kids[0].stands_alone(any), _ => false }
+}
+/// The same with the rows of `p` instead of that one, whose columns are kept.
+fn grafted(move q: Plan, mut p: Plan, deep: bool) -> Plan {
+    if q.op == .One { return std.mem.replace(mut p, Plan { op: .Empty }) }
+    let keep = p.out.clone()
+    let k = q.kid(0)
+    q.kids = [grafted(move k, mut p, deep)]
+    if deep && q.op == .Unnest { q.deep = true }
+    if q.op == .Project { for s in keep { q.xs.push(X.col(s)) }; for s in keep { q.out.push(s.clone()) } } else { let o = move keep; o.append_move(std.mem.replace(mut q.out, [])); q.out = move o }
+    q
+}
+
+/// Takes the conditions with columns of `own` out of a plan. False if there is more than conditions; then the plan is of no use any more.
+/// With `loose` it does not matter how often a row comes, nor in which order.
+fn Base.lift(mut b: Base, mut p: Plan, own: Ids, mut up: Vec<X>, loose: bool) -> bool fails { tables.Trouble } {
+    if !p.free().meets(own) { return true }
+    match p.op {
+        .Filter => {
+            let k = p.kid(0)
+            if !b.lift(mut k, own, mut up, loose)? { return false }
+            let stay: Vec<X> = []
+            let old = std.mem.replace(mut p.xs, [])
+            for x in move old { if x.used().meets(own) { up.push(move x) } else { stay.push(move x) } }
+            p = Plan.filter(move k, move stay)
+            true
+        }
+        .Project => {
+            for x in p.xs { if x.used().meets(own) { return false } }
+            let k = p.kid(0)
+            let from = up.len()
+            if !b.lift(mut k, own, mut up, loose)? { return false }
+            p.kids = [move k]
+            // What the conditions need has to come out here.
+            for i in from..up.len() { let u = up[i].used(); for s in p.kids[0].out { if u.has(s.id) && !p.out.any({ o => o.id == s.id }) { p.xs.push(X.col(s)); p.out.push(s.clone()) } } }
+            true
+        }
+        .Join if p.how == .Inner => {
+            let x = p.kid(0)
+            let y = p.kid(1)
+            if !b.lift(mut x, own, mut up, loose)? || !b.lift(mut y, own, mut up, loose)? { return false }
+            let stay: Vec<X> = []
+            let old = std.mem.replace(mut p.on, [])
+            for o in move old { if o.used().meets(own) { up.push(move o) } else { stay.push(move o) } }
+            p = Plan.join(move x, move y, .Inner, move stay)
+            true
+        }
+        .Group if p.sets.is_empty() => {
+            for x in p.xs { if x.used().meets(own) { return false } }
+            for t in p.totals { let bad = false; t.each { x => if x.used().meets(own) { bad = true } }; if bad { return false } }
+            let k = p.kid(0)
+            let mine: Vec<X> = []
+            if !b.lift(mut k, own, mut mine, false)? { return false }
+            for x in mine { if !is_equal(x, own) { return false } }
+            let n = p.xs.len()
+            let slots: Vec<Slot> = []
+            for x in mut mine {
+                let i: u64 = if x.kids[0].used().within(own) { 1 } else { 0 }
+                let s = b.slot("", x.kids[i].type)
+                p.xs.push(x.kids[i].clone())
+                x.kids[i] = X.col(s)
+                slots.push(move s)
+            }
+            for i in 0..slots.len() { p.out.insert(n + i, slots[i].clone()) catch { _ => {} } }
+            up.append_move(move mine)
+            p.kids = [move k]
+            true
+        }
+        .Sort if p.count.is_none() && p.count_x.is_empty() && p.skip == 0 && p.skip_x.is_empty() => {
+            for k in p.keys { if k.x.used().meets(own) { return false } }
+            let k = p.kid(0)
+            let from = up.len()
+            if !b.lift(mut k, own, mut up, loose)? { return false }
+            for i in from..up.len() { let u = up[i].used(); for s in k.out { if u.has(s.id) && !p.out.any({ o => o.id == s.id }) { p.out.push(s.clone()) } } }
+            p.kids = [move k]
+            true
+        }
+        _ => false
+    }
+}
+
+/// The different values of the columns `cs`, as a plan that can be there several times.
+struct Few { cs: Vec<Slot>, plan: Plan, loops: Vec<(u64, Vec<Slot>)> = [] }
+fn Base.few(mut b: Base, d: Few) -> (Plan, Vec<Slot>) { let p = d.plan.clone(); b.renew(mut p); let o = p.out.clone(); (move p, move o) }
+fn put_slots(mut p: Plan, cs: [Slot], to: [Slot]) { let map: Vec<(u32, X)> = []; for i in 0..cs.len() { map.push((cs[i].id, X.col(to[i]))) }; p.each_mut { mut x => x.put(map) } }
+fn cols_of(v: [Slot]) -> Vec<X> { let r: Vec<X> = []; for s in v { r.push(X.col(s)) }; r }
+
+/// The plan with all columns of `d.cs` worked in: it does everything for each of the values, and tells in the columns that are given back which they were.
+fn Base.spread_over(mut b: Base, move p: Plan, d: Few) -> (Plan, Vec<Slot>) fails { tables.Trouble } {
+    let far = Ids {}
+    for c in d.cs { far.add(c.id) }
+    if p.op == .Read { for l in d.loops { if l.0 == p.table { let to: Vec<Slot> = []; for s in l.1 { to.push(b.slot("", s.type)) }; for s in to { p.out.push(s.clone()) }; return (move p, move to) } } }
+    if p.op == .One { return b.few(d) }
+    let looped = d.loops.any({ l => p.reads(l.0) })
+    if !p.free().meets(far) && !looped { let (f, to) = b.few(d); return (two_joined(move f, move p, .Inner, [], [], false), move to) }
+    let n = p.kids.len()
+    match p.op {
+        .Filter | .Sample | .Unnest | .Series | .Values | .Number => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            let o = to.clone()
+            o.append_move(std.mem.replace(mut p.out, []))
+            p.out = move o
+            (move p, move to)
+        }
+        .Project => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            let mine: Vec<Slot> = []
+            for s in to { let t = b.slot("", s.type); p.xs.push(X.col(s)); p.out.push(t.clone()); mine.push(move t) }
+            (move p, move mine)
+        }
+        .Group => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            let keys = p.xs.len()
+            let mine: Vec<Slot> = []
+            for i in 0..to.len() {
+                let t = b.slot("", to[i].type)
+                for s in mut p.sets { s.push(p.xs.len().to_u32()) }
+                p.xs.push(X.col(to[i]))
+                p.out.insert(keys + i, t.clone()) catch { _ => {} }
+                mine.push(move t)
+            }
+            if keys > 0 || p.sets.len() > 0 { return (move p, move mine) }
+            // Without GROUP BY there is a row even for those that have none below.
+            let (f, all) = b.few(d)
+            let on: Vec<X> = []
+            for i in 0..all.len() { on.push(b.tie(X.col(all[i]), X.col(mine[i]))?) }
+            let fill: Vec<(u64, X)> = []
+            for i in 0..p.totals.len() { let e = b.of_nothing(p.totals[i])?; if !(e.v is .Null) { fill.push((mine.len() + i, move e)) } }
+            let out = p.out.clone()
+            let r = two_joined(move f, move p, .Left, move on, [], false)
+            if fill.is_empty() { return (move r, move all) }
+            let xs = cols_of(all)
+            let slots = all.clone()
+            let same: Vec<Slot> = []
+            for s in all { let t = b.slot("", s.type); same.push(move t) }
+            slots = same.clone()
+            // The number of a column stays the same for whoever reads it above, so below it needs another one.
+            for i in mine.len()..out.len() {
+                let low = b.slot("", out[i].type)
+                r.swap_out(out[i].id, low.id)
+                let c = X.col(low)
+                for x in fill { if x.0 == i { let t = c.type.clone(); c = X.of(.Coalesce, [move c, x.1.clone()], move t); break } }
+                xs.push(move c)
+                slots.push(out[i].clone())
+            }
+            (Plan.project(move r, move xs, move slots), move same)
+        }
+        .Join | .Asof | .Beside => {
+            let x = p.kid(0)
+            let y = p.kid(1)
+            let need = Ids {}
+            for o in p.on { o.uses(mut need) }
+            let left = x.free().meets(far) || d.loops.any({ l => x.reads(l.0) })
+            let right = y.free().meets(far) || d.loops.any({ l => y.reads(l.0) })
+            if p.op == .Beside || p.op == .Asof { left = true; right = true }
+            match p.how { .Inner => if !left && !right { left = true }, .Right | .RightSemi | .RightAnti => right = true, .Full => { left = true; right = true }, _ => left = true }
+            let a: Vec<Slot> = []
+            let c: Vec<Slot> = []
+            if left { let (q, to) = b.spread_over(move x, d)?; x = move q; a = move to }
+            if right { let (q, to) = b.spread_over(move y, d)?; y = move q; c = move to }
+            let turned = p.how == .Right || p.how == .RightSemi || p.how == .RightAnti || !left
+            put_slots(mut p, d.cs, if turned { c } else { a })
+            if left && right { let ties: Vec<X> = []; for i in 0..a.len() { ties.push(b.tie(X.col(a[i]), X.col(c[i]))?) }; ties.append_move(std.mem.replace(mut p.on, [])); p.on = move ties }
+            p.kids = [move x, move y]
+            if p.op == .Beside { fail no("Not implemented Error: POSITIONAL JOIN in a correlated subquery") }
+            for s in if turned { c } else { a } { p.out.push(s.clone()) }
+            if p.how != .Full { return (move p, if turned { move c } else { move a }) }
+            for s in c { p.out.push(s.clone()) }
+            let xs: Vec<X> = []
+            let out: Vec<Slot> = []
+            let mine: Vec<Slot> = []
+            for i in 0..a.len() { let t = b.slot("", a[i].type); xs.push(X.of(.Coalesce, [X.col(a[i]), X.col(c[i])], a[i].type.clone())); out.push(t.clone()); mine.push(move t) }
+            for s in p.out { if a.any({ t => t.id == s.id }) || c.any({ t => t.id == s.id }) { continue }; xs.push(X.col(s)); out.push(s.clone()) }
+            (Plan.project(move p, move xs, move out), move mine)
+        }
+        .Sort if p.count.is_none() && p.count_x.is_empty() && p.skip == 0 && p.skip_x.is_empty() => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            for s in to { p.out.push(s.clone()) }
+            (move p, move to)
+        }
+        // The first rows for each of the values: those with a small number, counted for each by itself.
+        .Sort | .Limit => {
+            if p.percent { fail no("Not implemented Error: a percentage as LIMIT in a correlated subquery") }
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            let row = b.slot("", tables.of(.I64))
+            let out = q.out.clone()
+            out.push(row.clone())
+            let w = Plan { op: .Window, kids: [move q], wins: [Win { name: "row_number", type: tables.of(.I64), split: cols_of(to), order: p.keys.clone() }], out: move out }
+            let xs: Vec<X> = []
+            let skip = if p.skip_x.len() > 0 { p.skip_x[0].clone() } else { X.int(p.skip.to_i64()) }
+            if p.skip > 0 || p.skip_x.len() > 0 { xs.push(b.function(">", [X.col(row), skip.clone()], 0)?) }
+            if p.count_x.len() > 0 { let end = b.function("+", [skip.clone(), p.count_x[0].clone()], 0)?; let c = b.function("<=", [X.col(row), move end], 0)?; xs.push(X.of(.Or, [move c, X.of(.IsNull, [p.count_x[0].clone()], tables.of(.Bool))], tables.of(.Bool))) }
+            if p.count is .Some(c) { xs.push(b.function("<=", [X.col(row), X.int(std.num.min(c + p.skip, 1 << 62).to_i64())], 0)?) }
+            let r = Plan.filter(move w, move xs)
+            r.out = move p.out
+            for s in to { r.out.push(s.clone()) }
+            (move r, move to)
+        }
+        .Window => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            for w in mut p.wins { for s in to { w.split.push(X.col(s)) } }
+            for i in 0..to.len() { p.out.insert(i, to[i].clone()) catch { _ => {} } }
+            (move p, move to)
+        }
+        .Pick => {
+            let k = p.kid(0)
+            let (q, to) = b.spread_over(move k, d)?
+            put_slots(mut p, d.cs, to)
+            p.kids = [move q]
+            for s in to { p.xs.push(X.col(s)); p.out.push(s.clone()) }
+            (move p, move to)
+        }
+        .Union => {
+            let kids: Vec<Plan> = []
+            for i in 0..n {
+                let k = p.kid(i)
+                let place: Vec<Slot> = k.out.clone()
+                let (q, to) = b.spread_over(move k, d)?
+                let xs = cols_of(place)
+                let out: Vec<Slot> = []
+                xs.append_move(cols_of(to))
+                for x in xs { out.push(b.slot("", x.type)) }
+                kids.push(Plan.project(move q, move xs, move out))
+            }
+            p.kids = move kids
+            let mine: Vec<Slot> = []
+            for c in d.cs { mine.push(b.slot("", c.type)) }
+            for s in mine { p.out.push(s.clone()) }
+            (move p, move mine)
+        }
+        .With => {
+            let first = p.kid(0)
+            let then = p.kid(1)
+            if first.free().meets(far) { fail no("Not implemented Error: a materialized CTE with columns of another query") }
+            let (q, to) = b.spread_over(move then, d)?
+            p.out = q.out.clone()
+            p.kids = [move first, move q]
+            (move p, move to)
+        }
+        .Loop => {
+            let first = p.kid(0)
+            let place = first.out.clone()
+            let (q, to) = b.spread_over(move first, d)?
+            let xs = cols_of(place)
+            xs.append_move(cols_of(to))
+            let out: Vec<Slot> = []
+            for x in xs { out.push(b.slot("", x.type)) }
+            let mine: Vec<Slot> = []
+            for c in d.cs { mine.push(b.slot("", c.type)) }
+            let e = d.clone()
+            e.loops.push((p.table, mine.clone()))
+            e.loops.push((p.table + 1, mine.clone()))
+            let then = p.kid(1)
+            let last = then.out.clone()
+            let (r, more) = b.spread_over(move then, e)?
+            let ys = cols_of(last)
+            ys.append_move(cols_of(more))
+            let end: Vec<Slot> = []
+            for x in ys { end.push(b.slot("", x.type)) }
+            for i in 0..mine.len() { if p.by.len() > 0 { p.by.push((p.out.len() + i).to_u32()) } }
+            for s in mine { p.out.push(s.clone()) }
+            p.kids = [Plan.project(move q, move xs, move out), Plan.project(move r, move ys, move end)]
+            (move p, move mine)
+        }
+        _ => fail no("Not implemented Error: this kind of correlated subquery")
+    }
+}
+pub fn Plan.reads(p: Plan, table: u64) -> bool { (p.op == .Read && p.table == table) || p.kids.any({ k => k.reads(table) }) }
+/// The column `from` comes out as `to`, wherever in here it is made.
+fn Plan.swap_out(mut p: Plan, from: u32, to: u32) { for s in mut p.out { if s.id == from { s.id = to } }; p.each_mut { mut x => x.swap(from, to) }; for k in mut p.kids { k.swap_out(from, to) } }
