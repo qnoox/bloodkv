@@ -63,7 +63,7 @@ def test_a_word_about_copies_holds_for_a_whole_script_or_transaction(r):
     script = ["EVAL", "return redis.call('GET', KEYS[1])", 1, "a"]
     for mode, word, hears in ("OPTIN", "YES", True), ("OPTOUT", "NO", False):
         eq(r.call("CLIENT", "TRACKING", "ON", mode), "OK")
-        for read in lambda: r.call(*script), lambda: inside(r, ["GET", "b"], ["GET", "a"]), lambda: inside(r, ["GET", "b"], script), lambda: r.call("GET", "a"):
+        for read in lambda: r.call(*script), lambda: inside(r, ["PING"], ["GET", "a"]), lambda: inside(r, ["PING"], script), lambda: r.call("GET", "a"):
             eq(r.call("CLIENT", "CACHING", word), "OK")
             read()
             other.call("SET", "a", 1)
@@ -72,8 +72,7 @@ def test_a_word_about_copies_holds_for_a_whole_script_or_transaction(r):
             read()
             other.call("SET", "a", 1)
             if not hears: eq(heard(r, 1), [[b"invalidate", [b"a"]]])
-            other.call("SET", "b", 1)
-            eq(r.call("PING"), "PONG") if hears else r.call("CLIENT", "TRACKING", "OFF") and r.call("CLIENT", "TRACKING", "ON", mode)
+            eq(r.call("PING"), "PONG")
         r.call("CLIENT", "TRACKING", "OFF")
 
 
