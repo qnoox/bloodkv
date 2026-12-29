@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, Err, eq, fails, main, until
+from rig import BIN, Err, eq, fails, freeze, main, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -292,7 +292,7 @@ def test_a_slot_lost_on_the_way_out():
         a, b, _, c = ms
         k = LOW + "k"
         eq(a.call("SET", k, 0), "OK"); eq(a.call("WAIT", 1, 5000), 1)
-        c.p.send_signal(signal.SIGSTOP)
+        freeze(c.p)
         try:
             eq(a.call("INCR", k), 1); a.p.terminate()
             until(lambda: int(a.info("shutdown_in_milliseconds") or 0) > 0, 10)

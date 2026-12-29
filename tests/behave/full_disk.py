@@ -3,7 +3,7 @@
 have in a namespace of their own; where that is not allowed, those tests are left out."""
 import os, re, shutil, signal, subprocess, sys, tempfile, time
 import rig
-from rig import Server, eq, fails, main, until
+from rig import Server, eq, fails, freeze, main, until
 
 
 class Disk:
@@ -327,7 +327,7 @@ def test_replicas_get_what_does_not_fit():
                     eq(x.conn().call("REPLICAOF", "127.0.0.1", d.s.port), "OK")
                 eq(c.call("SET", "first", 1), "OK")
                 eq(c.call("WAIT", 2, 9000), 2)
-                late.p.send_signal(signal.SIGSTOP)
+                freeze(late.p)
                 d.fill(200_000)
                 if args:
                     # The files are there only for the replicas. Nobody is refused anything.
