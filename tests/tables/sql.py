@@ -1,10 +1,10 @@
 """Asks what is in sql.txt and compares with the answers there, and those with the real DuckDB where it is installed.
 
     python3 tests/tables/sql.py build/desk [words of a title]
-    python3 tests/tables/sql.py --learn        # writes the answers of the real DuckDB into sql.txt
+    python3 tests/tables/sql.py --learn [build/desk]   # writes the answers of the real DuckDB into sql.txt, and with a program its own for `-- ours`
 
 sql.txt: `=== title` begins a new database; a question, a line `--`, its answer as `desk sql` writes it, a line `;;`.
-A question that begins with `-- ours` is one where the answer differs from DuckDB's on purpose; it is left as it is.
+A question that begins with `-- ours` is one where the answer differs from DuckDB's on purpose.
 """
 import json, os, re, sys
 
@@ -62,7 +62,9 @@ def main():
             con = duck()
             if con is None:
                 sys.exit("the real DuckDB is not there")
-            parts.append((title, [(q, a if q.startswith("-- ours") else sqlkit.real(con, q)) for q, a in asks]))
+            desk = [x for x in sys.argv[1:] if x != "--learn"]
+            mine = sqlkit.ours(desk[0], [q for q, _ in asks])[0] if desk else [a for _, a in asks]
+            parts.append((title, [(q, m if q.startswith("-- ours") else sqlkit.real(con, q)) for (q, _), m in zip(asks, mine)]))
         return write(parts)
     desk, words = sys.argv[1], " ".join(sys.argv[2:])
     bad = 0

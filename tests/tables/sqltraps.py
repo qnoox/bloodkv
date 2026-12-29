@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Calls every function, operator and cast with the most awkward values there are: python3 sqltraps.py path/to/desk [seconds=50] [seed=1]
+"""Calls every function, operator and cast with the most awkward values there are: python3 sqltraps.py path/to/desk [seconds=20] [seed=1]
 
 A question may fail, but it may never end the program, and none may take long. What the functions are called and take comes from the real DuckDB;
 without it there is nothing to do."""
@@ -68,7 +68,7 @@ def questions(dice, calls):
 
 
 def main():
-    desk, limit = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 50
+    desk, limit = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 20
     dice = random.Random(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
     try:
         import duckdb

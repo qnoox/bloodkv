@@ -111,6 +111,8 @@ def same(a, b, ordered=True, names=True, errors=False):
         return f"ours: {a!r}\n    DuckDB: {b!r}"
     if a.bad is not None:
         x, y = first(a.bad), first(b.bad)
+        if x.startswith("Out of Memory Error"):
+            errors = False      # the numbers in it are never the same
         return f"error\n    ours:   {x}\n    DuckDB: {y}" if (x != y if errors else x.split(":")[0] != y.split(":")[0]) else None
     if names and (a.names != b.names or a.types != b.types):
         return f"columns\n    ours:   {list(zip(a.names, a.types))}\n    DuckDB: {list(zip(b.names, b.types))}"
