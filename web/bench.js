@@ -61,11 +61,11 @@ function dyed(t) {
 // ---- the editor ----
 
 const tab = () => bench.tabs[bench.at];
-const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text }) => ({ name, text })) });
+const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board }) => ({ name, text, ...(board ? { board } : {}) })) });
 function add_tab(text = "", name) {
   const now = tab();
   // An empty one is used up first.
-  if (now && !now.text.trim() && !now.got) { now.text = text; if (name) now.name = name; } else { bench.tabs.push({ name: name || next_name(), text }); bench.at = bench.tabs.length - 1; }
+  if (now && !now.text.trim() && !now.got && !now.board) { now.text = text; if (name) now.name = name; } else { bench.tabs.push({ name: name || next_name(), text }); bench.at = bench.tabs.length - 1; }
   save_tabs(); show_tab();
 }
 const next_name = () => { let n = 1; while (bench.tabs.some((t) => t.name === "Query " + n)) n++; return "Query " + n; };
@@ -74,7 +74,11 @@ function show_tab() {
     el("button", { class: "pick", title: "Double click to rename", onclick: () => { bench.at = i; save_tabs(); show_tab(); }, ondblclick: () => { const n = prompt("Name", t.name); if (n) { t.name = n; save_tabs(); show_tab(); } } }, t.name),
     el("button", { class: "shut", "aria-label": "Close " + t.name, onclick: () => shut_tab(i) }, "×"))),
     el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"));
-  $("b-text").value = tab().text; paint(); show_got();
+  const b = !!tab().board;
+  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b;
+  $("b-board").hidden = !b; board_turn++; clearTimeout(board_wait);
+  if (b) return show_board();
+  $("b-text").value = tab().text; paint(); show_got(); pin_list();
 }
 function shut_tab(i) {
   bench.tabs.splice(i, 1);
@@ -406,6 +410,7 @@ async function refresh_keys() {
 
 const KNOWN = /\.(csv|tsv|txt|json|ndjson|jsonl|parquet|xlsx|xls|ods|duckdb|db)(\.(gz|zst))?$/i;
 async function take_files(list) {
+  const board = list.find(([n]) => n.endsWith(".board.json")); if (board) return open_board(await board[1].text());
   const add = list.filter(([n]) => KNOWN.test(n) && !n.split("/").some((p) => p.startsWith(".")));
   if (!add.length) throw new Error(list.length ? "None of these files is one that can be read here: " + list.slice(0, 3).map((x) => x[0]).join(", ") : "Nothing was dropped.");
   await call("files", { add }); for (const [n, f] of add) { bench.files.set(n, f); bench.cols.delete(n); }
@@ -472,13 +477,14 @@ function begin_bench() {
   for (const id of ["b-file", "b-folder"]) $(id).addEventListener("change", safe(async (e) => { const v = [...e.target.files].map((f) => [f.webkitRelativePath || f.name, f]); e.target.value = ""; await take_files(v); }));
   $("b-open").addEventListener("click", () => $("b-file").click());
   $("b-looks").addEventListener("click", (e) => { if (e.target.value) { tab().got.look = e.target.value; show_got(); } });
+  $("b-pin").addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; if (v) pin(v); });
   menu("b-copy", [["tsv", "for a spreadsheet"], ["csv", "as CSV"], ["markdown", "as Markdown"], ["insert", "as INSERT"], ["in", "as a list for IN"]], (v) => copy(tab().got, v));
   menu("b-save", ["csv", "tsv", "json", "ndjson", "parquet", "xlsx", "ods", "xls", "duckdb"].map((x) => [x, "." + x]), (v) => write_out(tab().got, v));
   const over = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }

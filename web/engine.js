@@ -57,7 +57,7 @@ async function there(body) {
 const only = (e) => /Permission Error|Catalog Error|Binder Error|IO Error/.test(e);
 
 /** One statement. What is only about keys, or about files of the server, is asked there as a whole. */
-async function ask({ query, params, rows, ms, as_of, here }) {
+async function ask({ query, params, rows, ms, as_of, here, readonly }) {
   let q = { query, params, rows, ms }, asked = false;
   for (;;) {
     const a = JSON.parse(out.decode(take(lend(JSON.stringify(q), (p, n) => m.page_ask(den, p, n)))));
@@ -67,7 +67,7 @@ async function ask({ query, params, rows, ms, as_of, here }) {
     if (!server) throw new Error(lost ? a.error : "Catalog Error: there is no server here whose keys could be shown");
     if (!asked) {
       asked = true;
-      const d = JSON.parse(out.decode(await there(JSON.stringify({ query, params, as_of }))));
+      const d = JSON.parse(out.decode(await there(JSON.stringify({ query, params, as_of, readonly }))));
       if (d.result) return { ...d.result, count: d.result.rows.length, there: true };
       if (lost) throw new Error(only(d.error) ? a.error : d.error);
       if (!only(d.error)) throw new Error(d.error.replace(/^ERR /, ""));

@@ -83,4 +83,4 @@ if (!db("DBSIZE")) for (const cmd of [
 
 // Nobody answers questions in SQL about keys here: only files, and tables made of them.
 self.BLOODKV_ALONE = true;
-for (const name of ["app", "plot", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s); }
+for (const name of ["app", "plot", "board", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s); }

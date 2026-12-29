@@ -61,6 +61,14 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT count(*) FROM range(100000000) a(i), range(1000) b(j) WHERE (i * j) % 7 = 3"); await p.waitForTimeout(300); await p.click("#b-stop"); await p.locator("#b-run").waitFor({ timeout: 6000 }); checks.push("a question can be stopped");
   await run("SELECT 41 + 1 AS x", "1 row"); eq(await cells(), [["42"]], "and the next one works");
 
+  await p.selectOption("#b-pin", "new"); await p.locator("#b-board .figure", { hasText: "42" }).waitFor(); checks.push("an answer can be pinned to a board");
+  await p.click('#b-tabs button[aria-label="New query"]'); await run("SELECT land, count(*) AS n FROM hashes('user:*') GROUP BY ALL ORDER BY land", "3 rows");
+  await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); await p.selectOption("#b-pin", { index: 1 }); await p.locator("#b-board svg.chart").waitFor(); checks.push("and a chart of live keys next to it");
+  const [f] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a file")]); await f.saveAs(dir + "/mine.board.json");
+  await p.click('#b-tabs button[aria-label="Close Board 1"]');
+  await p.setInputFiles("#b-file", dir + "/mine.board.json"); await p.locator("#b-board svg.chart").waitFor(); eq(await p.locator("#b-board article").count(), 2, "a board can be saved and opened");
+  await p.click('#b-tabs button[aria-label="New query"]');
+
   await cmd("HSET", "user:0", "age", "99"); await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); eq(await cells(), [["99"]], "keys are always current");
   await p.reload(); await p.locator("#b-text").waitFor(); eq(await p.inputValue("#b-text"), "SELECT max(age) AS oldest FROM hashes('user:*')", "the text is there after a reload");
   await p.setViewportSize({ width: 360, height: 700 }); eq(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "it fits a phone");

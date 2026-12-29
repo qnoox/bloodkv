@@ -95,6 +95,7 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - **Rows.** Any number of them. Click a name to sort, type below it to filter (`>5`, `=x`, `null`), pull over cells and copy them for a spreadsheet, as CSV, Markdown or `INSERT`.
 - **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
 - **Overview.** What is in each column: how many are empty, how many different, from where to where, and which are the most frequent.
+- **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read.
 - **Save.** The whole answer as CSV, Excel, Parquet or any other format that can be written.
 - **Keys as of.** The same question, about the keys as they were.
 
