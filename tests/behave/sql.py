@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
-import json, os, subprocess, sys, tempfile, threading, time, urllib.request
+import json, os, re, subprocess, sys, tempfile, threading, time, urllib.request
 from rig import Conn, Err, Server, eq, fails, main, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from s3 import S3
@@ -155,6 +155,7 @@ def test_what_a_server_allows():
         eq(open(d + "/out.csv").read(), "name,age\nu0,0\nu1,1\nu2,2\nu3,3\nu4,4\n")
         os.symlink("/tmp", d + "/away")
         fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
+        fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
 
 
 def test_http_and_agents():
@@ -240,6 +241,36 @@ def test_tool_with_a_server():
         eq(go("SELECT count(*) AS n FROM 'users.csv'"), "n\n10\n")
         go("CREATE TABLE t AS SELECT * FROM hashes('user:*')")
     assert "connect" in tool("-p", "1", "SELECT * FROM keys()", bad=True).lower()
+
+
+def test_the_guides():
+    """Every question in the guides gets an answer."""
+    d = folder()
+    for sub in ("sales", "logs/a"): os.makedirs(os.path.join(d, sub), exist_ok=True)
+    with Server("--appendonly", "yes", "--sql-dir", d, "--sql-write", "yes") as s:
+        c = s.conn()
+        for i in range(20): c.call("HSET", "user:%d" % i, "name", "u%d" % i, "age", 20 + i, "plan", ("free", "pro")[i % 2], "land", ("de", "fr", "se")[i % 3])
+        c.call("HSET", "page:1", "title", "x"); c.call("JSON.SET", "order:1", "$", '{"id":1,"sum":3.5}'); c.call("ZADD", "scores", 1, "a"); c.call("RPUSH", "jobs", "a")
+        c.call("SADD", "tags", "a"); c.call("XADD", "events", "*", "kind", "x"); c.call("TS.ADD", "temp:1", "*", 20.5); c.call("SET", "page:x", "y")
+        time.sleep(1.2)
+        c.call("HSET", "user:1", "plan", "free")
+        go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
+        sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
+        go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'")
+        go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
+        n = 0
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
+            for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
+                q = q.replace("'-1h'", "'-1s'").replace("s3://shop/", "")
+                try: got = go(q)
+                except AssertionError as e: raise AssertionError(f"{guide}: {q}\n{e}")
+                assert len(got.splitlines()) > 1, (guide, q, got); n += 1
+        assert n > 4, n
+        # what the table of the guide says about each function
+        for q, want in (("keys('user:*')", "key,type,expires,bytes,items"), ("hashes('page:*')", "key,title"), ("fields('page:*')", "key,field,value"), ("json('order:*')", "key,id,sum"), ("strings('page:*')", "key,value"),
+                        ("zset('scores')", "key,member,score"), ("list('jobs')", "key,index,value"), ("set('tags')", "key,member"), ("stream('events')", "key,id,time,kind"), ("series('temp:*')", "key,time,value")):
+            got = go("SELECT * FROM " + q).splitlines(); eq((got[0], len(got) > 1), (want, True))
 
 
 def test_buckets():
