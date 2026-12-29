@@ -16,7 +16,7 @@ COPY (SELECT * FROM 'logs/**/*.json') TO 'logs.parquet';
 | `.xlsx` `.xls` `.ods` | ✓, one table for each sheet | ✓ |
 | `.duckdb` | ✓, as a database with its tables | ✓ |
 
-Text files can be packed, too: `.csv.gz`, `.json.zst`. `folder/` is every file in it and below, patterns like `logs/2026-*.csv` or `logs/**/*.json` work as well, and all of it with `s3://bucket/…` in front. Where the name does not say it, or with options, call the format by its name: `read_csv('data.txt', header = false)`.
+Text files can be packed, too: `.csv.gz`, `.json.zst`. `folder/` is every file in it and below, patterns like `logs/2026-*.csv` or `logs/**/*.json` work as well, and all of it with `s3://bucket/…` in front. A file on the web is one, too: `SELECT * FROM 'https://example.com/sales.parquet'`. Of such files only the parts that a question needs are fetched, if the server on the other side can send parts. Where the name does not say it, or with options, call the format by its name: `read_csv('data.txt', header = false)`.
 
 ## CSV and TSV
 

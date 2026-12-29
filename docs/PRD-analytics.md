@@ -72,7 +72,7 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 
 - P0 **A folder** is every data file inside, and a pattern like `data/*.csv` or `logs/**/*.parquet` is what fits. `filename = true` tells where a row is from, `union_by_name = true` puts together files that differ, and `year=2026/month=01/` become columns.
 - P0 **`s3://`** and everything that speaks its protocol. Reads only the parts of a file that are needed. Keys come from the same places as for [backups](backup.md).
-- P1 `https://` files.
+- P1 ✓ `https://` files. In parts where the other side can do that. A server only asks the hosts that its owner names.
 - P0 Broken and hostile files end in an error with the place in the file, never in a crash, and never in endless memory. A zip bomb is one.
 
 ### 6.2 SQL (phases 1 and 2)

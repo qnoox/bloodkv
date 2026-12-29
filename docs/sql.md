@@ -99,12 +99,13 @@ The rows are written once all of them have been read, as commands of whoever ask
 
 ## What a server allows
 
-By default a server answers questions about keys, and nothing else: no files, no buckets. Its owner decides.
+By default a server answers questions about keys, and nothing else: no files, no buckets, nothing on the web. Its owner decides.
 
 | Setting | Default | |
 |---|---|---|
 | `sql-dir` | none | The folder whose files can be read. Nothing outside of it, not through links either |
 | `sql-buckets` | `no` | Whether `s3://` can be read, with the keys of the [backup settings](backup.md) |
+| `sql-web` | none | The hosts whose files can be read with `https://`, like `data.example.com *.example.org`. `*` is every host on the web, but none in the network of the server: those have to be named |
 | `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets |
 | `sql-timeout` | 30000 | Milliseconds until a question is stopped |
 | `sql-memory` | 1 GB | What a question may take |
