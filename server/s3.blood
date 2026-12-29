@@ -8,6 +8,8 @@ namespace server
 /// Tells whoever waits for another machine that there is no point any more.
 pub service Halt default Halt.Never { fn now() -> bool; }
 pub layer Halt.Never: Halt { fn now() -> bool { false } }
+/// At a moment in milliseconds, as `mono_ms` counts them; 0 is never.
+pub layer Halt.Until(at: i64): Halt needs { std.sys.Clock } { fn now() -> bool { at > 0 && mono_ms() > at } }
 
 /// All it takes to talk to another machine about files.
 pub layer Abroad = { Crypt.Real, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.SystemFs }
@@ -33,6 +35,9 @@ pub struct Bucket {
     secret: str = ""
     token: str = ""
     ca: str = ""
+    plain: bool = false     // no bucket but any host on the web: nothing is signed, and a path is taken as it is
+    outside: bool = false   // only if it is not in our own network
+    via: str = ""           // the address of a proxy, like http://name:password@host:port
 }
 
 /// An address for people to read. One with an @ may hold a password.
@@ -87,6 +92,9 @@ fn Bucket.go_to(mut b: Bucket, endpoint: str) fails { engine.Bad } {
 
 fn Bucket.amazon_host(b: Bucket) -> str { "${if b.by_path { "" } else { "${b.name}." }}s3.${b.zone}.amazonaws.com${if b.zone.starts_with("cn-") { ".cn" } else { "" }}" }
 
+/// What a connection is good for.
+fn Bucket.whom(b: Bucket) -> str { "${b.server()}:${b.port}${if b.plain { if b.secure { " on the web" } else { " on the web, in the clear" } } else { "" }}" }
+
 /// Whom to connect to, and what goes into `Host`.
 fn Bucket.server(b: Bucket) -> str { if b.amazon || b.by_path { b.host.clone() } else { "${b.name}.${b.host}" } }
 
@@ -96,8 +104,12 @@ fn Bucket.host_line(b: Bucket) -> str {
     if b.port == (if b.secure { 443 } else { 80 }) { h } else { "$h:${b.port}" }
 }
 
+/// The same with a port in any case.
+fn Bucket.host_line_full(b: Bucket) -> str { let h = b.server(); if h.contains(":") { "[$h]:${b.port}" } else { "$h:${b.port}" } }
+
 /// The path of an object; of the bucket itself without a name.
 fn Bucket.path(b: Bucket, key: str) -> str {
+    if b.plain { return key.clone() }
     let p = if b.by_path { "${b.base}/${b.name}" } else { b.base.clone() }
     if key.len() > 0 { "$p/${b.full(key)}" } else if p.len() > 0 { p } else { "/" }
 }
@@ -140,6 +152,7 @@ fn Plea.query_text(w: Plea) -> str {
 /// Adds the header that proves who we are. `at` is the time like 20130524T000000Z.
 fn Plea.sign(mut w: Plea, b: Bucket, host: str, at: str) {
     w.heads.push(("host", host.clone()))
+    if b.plain { return }
     w.heads.push(("x-amz-content-sha256", w.sum.clone()))
     w.heads.push(("x-amz-date", at.clone()))
     if b.token.len() > 0 { w.heads.push(("x-amz-security-token", b.token.clone())) }
@@ -212,7 +225,7 @@ const S3_STILL: i64 = 30_000
 const S3_THINK: i64 = 120_000
 
 /// The connection to a bucket. It stays open from one request to the next.
-pub struct Wire3 { p: std.sys.Poller, raw: i32 = -1, veil: Vec<Veil> = [], lib: Ossl = Ossl {}, ctx: u64 = 0, rx: std.bytes.Bytes, used: bool = false, whom: str = "" }
+pub struct Wire3 { p: std.sys.Poller, raw: i32 = -1, veil: Vec<Veil> = [], lib: Ossl = Ossl {}, ctx: u64 = 0, rx: std.bytes.Bytes, used: bool = false, whom: str = "", name: str = "", most: u64 = std.u64.MAX }
 
 pub fn Wire3.new() -> Wire3 needs { std.sys.Poll } fails { Woe } {
     let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind, .. } => fail Woe { msg: "the system does not let us wait for a connection: $kind" } }
@@ -251,19 +264,23 @@ fn Wire3.wait(mut w: Wire3, out: bool, until: i64) -> bool needs { std.sys.Poll,
 fn Wire3.dial(mut w: Wire3, b: Bucket) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, Halt } fails { Woe } {
     let host = b.server()
     let whom = "$host:${b.port}"
-    if w.raw >= 0 && w.whom == whom { return }
+    let kind = b.whom()
+    if w.raw >= 0 && w.whom == kind { return }
     w.hang_up()
     if b.secure && w.ctx == 0 {
         try { w.ctx = Crypt.make(mut w.lib, TlsConf { ca: b.ca.clone() }, true)? } catch { engine.Bad { msg } => fail Woe { msg: msg.clone(), lasting: true } }
     }
+    let (near, port, pass) = if b.via.len() > 0 { read_proxy(b.via)? } else { (host.clone(), b.port, "") }
     let tries: Vec<str> = []
-    let plain = if host.contains(":") { "[$host]:${b.port}" } else { whom.clone() }
-    if (try std.sys.SocketAddr.parse_bytes(plain)).is_ok() { tries.push(move plain) } else {
-        for ip in (try { std.sys.Dns.resolve(host)? } catch { _ => fail Woe { msg: "there is no host called $host" } }) { tries.push(if ip.contains(":") { "[$ip]:${b.port}" } else { "$ip:${b.port}" }) }
+    let plain = if near.contains(":") { "[$near]:$port" } else { "$near:$port" }
+    if (try std.sys.SocketAddr.parse_bytes(plain)).is_ok() { tries.push(plain.clone()) } else {
+        for ip in (try { std.sys.Dns.resolve(near)? } catch { _ => fail Woe { msg: "there is no host called $near" } }) { tries.push(if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }) }
     }
     let why = "it has no address"
+    let inside = false
     for t in tries {
         let .Ok(addr) = (try std.sys.SocketAddr.parse_bytes(t)) else { continue }
+        if b.outside && !is_public(addr.ip()) { inside = true; continue }
         let there = false
         try {
             match std.sys.Net.connect_start(addr)? { .Connected { fd } => { there = true; w.raw = std.os.into_raw(move fd) }, .InProgress { fd } => w.raw = std.os.into_raw(move fd) }
@@ -278,9 +295,12 @@ fn Wire3.dial(mut w: Wire3, b: Bucket) needs { Crypt, std.sys.Net, std.sys.Poll,
         if there { break }
         w.hang_up()
     }
-    if w.raw < 0 { fail Woe { msg: "cannot reach $whom: $why" } }
-    w.whom = whom.clone()
+    if w.raw < 0 && inside { fail Woe { msg: "$host is in the network of the server. Only its owner can allow that, by its name in sql-web", code: 1, lasting: true } }
+    if w.raw < 0 { fail Woe { msg: "cannot reach $plain: $why" } }
+    w.whom = kind
+    w.name = whom.clone()
     if !b.secure { return }
+    if b.via.len() > 0 { try { w.pass_through("${b.host_line_full()}", pass)? } catch { Woe { msg, code, lasting, .. } => { w.hang_up(); fail Woe { msg: msg.clone(), code, lasting } } } }
     let .Some(v) = Crypt.open(w.lib, w.ctx, true) else { w.hang_up(); fail Woe { msg: "OpenSSL has no memory left" } }
     Crypt.expect(w.lib, v, host)
     Crypt.begin(w.lib, mut v)
@@ -290,6 +310,36 @@ fn Wire3.dial(mut w: Wire3, b: Bucket) needs { Crypt, std.sys.Net, std.sys.Poll,
     while !w.veil[0].up {
         let ok = try { w.send_some(mut none)?; w.wait(w.veil[0].wire.len() > 0, until)? && { let _ = w.hear()?; true } } catch { Woe { msg, lasting, .. } => { w.hang_up(); fail Woe { msg: msg.clone(), lasting } } }
         if !ok { w.hang_up(); fail Woe { msg: "$whom does not answer" } }
+    }
+}
+
+/// What the address of a proxy says: its host, its port, and what proves who we are.
+fn read_proxy(t: str) -> (str, u64, str) fails { Woe } {
+    let from: u64 = if t.starts_with("http://") { 7 } else { 0 }
+    if t.starts_with("https://") || t.contains("socks") { fail Woe { msg: "only a proxy whose address begins with http:// can be used", lasting: true } }
+    let at = std.bytes.rfind(t, b"@") ?? 0
+    let pass = ""
+    if at > from { pass = "Basic ${std.enc.base64_str(desk.unescape(t[from..at].clone()), .Standard)}"; from = at + 1 }
+    let b = Bucket { name: "", prefix: "", port: 80, by_path: true }
+    try { b.go_to("http://${t[from..t.len()]}")? } catch { engine.Bad { .. } => fail Woe { msg: "that is no address of a proxy", lasting: true } }
+    (b.host, b.port, pass)
+}
+
+/// Asks a proxy to pass on everything that comes, unread.
+fn Wire3.pass_through(mut w: Wire3, to: str, pass: str) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Halt } fails { Woe } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes("CONNECT $to HTTP/1.1\r\nhost: $to\r\n${if pass.len() > 0 { "proxy-authorization: $pass\r\n" } else { "" }}\r\n")
+    let until = mono_ms() + S3_STILL
+    loop {
+        w.send_some(mut tx)?
+        if !w.wait(tx.len() > 0, until)? { fail Woe { msg: "the proxy does not answer" } }
+        if !w.hear()? { fail Woe { msg: "the proxy closed the connection" } }
+        let .Some(end) = find_text(w.rx, 0, b"\r\n\r\n") else { continue }
+        let first = std.text.from_utf8_lossy(w.rx.view_of()[0..find_text(w.rx, 0, b"\r\n") ?? end])
+        w.rx.consume(end + 4)
+        let v = first.split(" ")
+        if v.len() < 2 || !v[1].starts_with("2") { fail Woe { msg: "the proxy does not let us through: $first", lasting: true } }
+        return
     }
 }
 
@@ -332,10 +382,10 @@ fn Wire3.hear(mut w: Wire3) -> bool needs { Crypt, std.sys.Net } fails { Woe } {
     if bad.len() > 0 { fail Woe { msg: move bad } }
     if dry { return true }
     if w.veil.len() == 0 { return n > 0 }
-    if n == 0 { if !w.veil[0].up { fail Woe { msg: "${w.whom} closed the connection before it was encrypted" } }; return false }
+    if n == 0 { if !w.veil[0].up { fail Woe { msg: "${w.name} closed the connection before it was encrypted" } }; return false }
     let why = ""
     let seen = Crypt.unveil(w.lib, mut w.veil[0], mut w.rx, mut why)
-    if seen == .Failed { fail Woe { msg: distrust(w.whom, why), lasting: why.contains("certificate") || why.contains("mismatch") || why.contains("self") } }
+    if seen == .Failed { fail Woe { msg: distrust(w.name, why), lasting: why.contains("certificate") || why.contains("mismatch") || why.contains("self") } }
     seen != .Ended
 }
 
@@ -343,7 +393,7 @@ fn Wire3.hear(mut w: Wire3) -> bool needs { Crypt, std.sys.Net } fails { Woe } {
 fn distrust(whom: str, why: str) -> str {
     if why.contains("wrong version number") || why.contains("packet length too long") || why.contains("record layer failure") { return "what answers at $whom does not speak TLS ($why). Without encryption the endpoint has to begin with http://" }
     if why.contains("mismatch") { return "the certificate of $whom is for another name ($why)" }
-    if why.contains("certificate") || why.contains("self") { return "the certificate of $whom cannot be trusted ($why). s3-ca-cert-file names the authority that signed it; for a public one, the system needs its package ca-certificates" }
+    if why.contains("certificate") || why.contains("self") { return "the certificate of $whom cannot be trusted ($why). s3-ca-cert-file names the authority that signed it, for the web SSL_CERT_FILE does; for a public one, the system needs its package ca-certificates" }
     "no encrypted connection to $whom: $why"
 }
 
@@ -424,12 +474,13 @@ fn Wire3.trade(mut w: Wire3, b: Bucket, move q: Plea, runs: [store.Run], mut sin
     let len = q.len
     let query = q.query_text()
     let method = q.method.clone()
-    let first = "$method ${escaped(q.path, true)}${if query.len() > 0 { "?$query" } else { "" }} HTTP/1.1\r\n"
+    let first = "$method ${if b.plain { "${if b.via.len() > 0 && !b.secure { "http://${b.host_line()}" } else { "" }}${q.path}" } else { escaped(q.path, true) }}${if query.len() > 0 { "?$query" } else { "" }} HTTP/1.1\r\n"
     q.sign(b, b.host_line(), stamp_of_secs(std.sys.Clock.wall().ns / 1_000_000_000))
     let tx = std.bytes.Bytes.new()
     tx.push_bytes(first)
     for h in q.heads { tx.push_bytes("${h.0}: ${h.1}\r\n") }
     if len > 0 || method == "PUT" { tx.push_bytes("content-length: $len\r\n") }
+    if b.via.len() > 0 && !b.secure { let pass = read_proxy(b.via)?.2; if pass.len() > 0 { tx.push_bytes("proxy-authorization: $pass\r\n") } }
     tx.push_bytes("user-agent: bloodkv\r\n\r\n")
     let sent: u64 = 0
     let until = mono_ms() + S3_STILL
@@ -443,17 +494,17 @@ fn Wire3.trade(mut w: Wire3, b: Bucket, move q: Plea, runs: [store.Run], mut sin
         if left < before { until = mono_ms() + S3_STILL }
         if left == 0 && sent == len { break }
         if left == 0 { if Halt.now() { fail Woe { msg: "stopped", lasting: true } }; continue }
-        if !w.wait(true, until)? { fail Woe { msg: "${w.whom} takes no more" } }
-        if !w.hear()? { fail Woe { msg: "${w.whom} closed the connection" } }
+        if !w.wait(true, until)? { fail Woe { msg: "${w.name} takes no more" } }
+        if !w.hear()? { fail Woe { msg: "${w.name} closed the connection" } }
         got = read_echo(mut w.rx)?
         if got.is_some() { break }
     }
     until = mono_ms() + S3_THINK
     while got.is_none() {
-        if !w.wait(false, until)? { fail Woe { msg: "${w.whom} does not answer" } }
+        if !w.wait(false, until)? { fail Woe { msg: "${w.name} does not answer" } }
         let more = w.hear()?
         got = read_echo(mut w.rx)?
-        if !more && got.is_none() { fail Woe { msg: "${w.whom} closed the connection without an answer" } }
+        if !more && got.is_none() { fail Woe { msg: "${w.name} closed the connection without an answer" } }
     }
     let e = got ?? fail Woe { msg: "no answer" }
     w.take_body(mut e, mut sink, bare)?
@@ -485,33 +536,34 @@ fn Wire3.take_body(mut w: Wire3, mut e: Echo, mut sink: Vec<std.os.Fd>, bare: bo
                 for c in ld {
                     let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { break }
                     any = true
-                    if left > 0xff_ffff_ffff { fail Woe { msg: "${w.whom} answers in a way that makes no sense" } }
+                    if left > 0xff_ffff_ffff { fail Woe { msg: "${w.name} answers in a way that makes no sense" } }
                     left = (left << 4) | x.to_u64()
                 }
-                if !any { fail Woe { msg: "${w.whom} answers in a way that makes no sense" } }
+                if !any { fail Woe { msg: "${w.name} answers in a way that makes no sense" } }
                 phase = if left == 0 { 3 } else { 1 }
                 continue
             }
             let n = std.num.min(left, w.rx.len())
             if n > 0 {
                 if to_file { try { std.sys.Fs.write_all(sink.view_linear()[0], w.rx.view_of()[0..n])? } catch { std.sys.IoError { kind, .. } => fail Woe { msg: "cannot write down what comes: $kind", what: "file", lasting: true } } }
-                else if e.body.len() + n > 67_108_864 { fail Woe { msg: "${w.whom} does not stop talking" } }
+                else if e.body.len() + n > 67_108_864 { fail Woe { msg: "${w.name} does not stop talking" } }
                 else { e.body.push_bytes(w.rx.view_of()[0..n]) }
                 w.rx.consume(n)
                 e.got += n
+                if e.got > w.most { fail Woe { msg: "it is longer than ${w.most} bytes, and cannot be read in parts", code: 1, lasting: true } }
                 left -= n
             }
             if left > 0 || !chunked { break }
             phase = 2
         }
         if !chunked && left == 0 { return }
-        if !w.wait(false, until)? { fail Woe { msg: "${w.whom} stopped in the middle of its answer" } }
+        if !w.wait(false, until)? { fail Woe { msg: "${w.name} stopped in the middle of its answer" } }
         let was = w.rx.len()
         let more = w.hear()?
         if w.rx.len() > was { until = mono_ms() + S3_STILL }
         else if !more {
             if !chunked && size.is_none() { w.hang_up(); return }
-            fail Woe { msg: "${w.whom} closed the connection in the middle of its answer" }
+            fail Woe { msg: "${w.name} closed the connection in the middle of its answer" }
         }
     }
 }
@@ -548,12 +600,12 @@ fn Wire3.insist(mut w: Wire3, mut b: Bucket, method: str, key: str, query: Vec<(
         let bad = Woe { msg: "" }
         try {
             let e = w.ask(b, Plea { method: method.clone(), path: b.path(key), query: query.clone(), heads: heads.clone(), sum: sum.clone(), len }, runs, mut sink)?
-            if e.code == 200 || e.code == 204 || e.code == 206 { return e }
+            if e.code == 200 || e.code == 204 || e.code == 206 || (b.plain && e.code >= 300 && e.code < 400) { return e }
             // It tells where the bucket really is.
             let i: u64 = 0
             let there = e.head("x-amz-bucket-region")
             if there.len() == 0 { there = between(std.text.from_utf8_lossy(e.body), "Region", mut i) ?? "" }
-            if !moved && there.len() > 0 && there.len() < 64 && there != b.zone && (e.code == 301 || e.code == 307 || e.code == 400 || e.code == 403) {
+            if !moved && !b.plain && there.len() > 0 && there.len() < 64 && there != b.zone && (e.code == 301 || e.code == 307 || e.code == 400 || e.code == 403) {
                 moved = true
                 b.zone = there
                 if b.amazon { b.host = b.amazon_host() }
@@ -592,7 +644,7 @@ pub fn Wire3.list(mut w: Wire3, mut b: Bucket, under: str, folders: bool) -> Vec
         let e = try w.insist(mut b, "GET", "", q, [], [], NO_BODY, mut none, 0)
         none.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
         let t = std.text.from_utf8_lossy(e?.body)
-        if !t.contains("<ListBucketResult") { fail Woe { msg: "${w.whom} answers, but not as S3 does. Is the endpoint right?", lasting: true } }
+        if !t.contains("<ListBucketResult") { fail Woe { msg: "${w.name} answers, but not as S3 does. Is the endpoint right?", lasting: true } }
         let at: u64 = 0
         while between(t, if folders { "CommonPrefixes" } else { "Contents" }, mut at) is .Some(x) {
             let i: u64 = 0
@@ -604,7 +656,7 @@ pub fn Wire3.list(mut w: Wire3, mut b: Bucket, under: str, folders: bool) -> Vec
         if (between(t, "IsTruncated", mut i) ?? "") != "true" { return out }
         let j: u64 = 0
         let token = between(t, "NextContinuationToken", mut j) ?? ""
-        if token.len() == 0 || token == next { fail Woe { msg: "${w.whom} does not say how its list goes on", lasting: true } }
+        if token.len() == 0 || token == next { fail Woe { msg: "${w.name} does not say how its list goes on", lasting: true } }
         next = token
     }
 }

@@ -1,0 +1,196 @@
+/// Files on the web, for SQL: what `https://example.com/some/file.parquet` means there.
+///
+/// Read in parts where the other side can do that. Where it cannot, the file is fetched once and kept until the question is answered.
+/// A server only asks hosts that its owner has named: whoever may put a question to it could look around in its network otherwise.
+namespace server
+
+/// How often one address may point to another.
+const HOPS: u64 = 8
+
+/// The way to an address, and what comes after its host.
+fn read_link(t: str) -> (Bucket, str) fails { Woe } {
+    let secure = t.starts_with("https://")
+    let d: [u8] = t
+    let from: u64 = if secure { 8 } else { 7 }
+    let i = from
+    while i < d.len() && d[i] != '/' && d[i] != '?' && d[i] != '#' { i += 1 }
+    let host = engine.lower(d[from..i])
+    if host.contains("@") { fail Woe { msg: "a name and a password in an address are not supported", lasting: true } }
+    let b = Bucket { name: "", prefix: "", by_path: true, plain: true, secure }
+    try { b.go_to("${if secure { "https" } else { "http" }}://$host")? } catch { engine.Bad { .. } => fail Woe { msg: "that is no address", lasting: true } }
+    let o: Vec<u8> = []
+    if i == d.len() || d[i] != '/' { o.push('/') }
+    let digits = b"0123456789ABCDEF"
+    while i < d.len() && d[i] != '#' {
+        let c = d[i]
+        i += 1
+        if c > ' ' && c < 127 && c != '"' && c != '<' && c != '>' && c != '\\' { o.push(c) } else { o.push('%'); o.push(digits[(c >> 4).to_u64()]); o.push(digits[(c & 15).to_u64()]) }
+    }
+    (b, std.text.from_utf8_lossy(o))
+}
+
+/// Where `to` leads that somebody at the address `from` says.
+fn next_link(from: str, to: str) -> str {
+    if to.starts_with("http://") || to.starts_with("https://") { return to.clone() }
+    let d: [u8] = from
+    let front: u64 = if from.starts_with("https://") { 8 } else { 7 }
+    if to.starts_with("//") { return "${from[0..front - 2]}$to" }
+    let host = front
+    while host < d.len() && d[host] != '/' && d[host] != '?' && d[host] != '#' { host += 1 }
+    if to.starts_with("/") { return "${from[0..host]}$to" }
+    let last = host
+    let i = host
+    while i < d.len() && d[i] != '?' && d[i] != '#' { if d[i] == '/' { last = i }; i += 1 }
+    "${from[0..last]}/$to"
+}
+
+/// Whether anybody can reach an address, or only those in the same network.
+fn is_public(ip: std.sys.IpAddr) -> bool {
+    let v4 = match ip {
+        .V4(x) => x.addr
+        .V6(x) => {
+            // An IPv4 address in the clothes of the new kind.
+            if x.hi == 0x0064_ff9b_0000_0000 && x.lo >> 32 == 0 { (x.lo & 0xffff_ffff).to_u32() }
+            else { return x.hi >> 61 == 1 && x.hi >> 48 != 0x2002 && x.hi >> 32 != 0x2001_0000 && x.hi >> 32 != 0x2001_0db8 }
+        }
+    }
+    let a = v4 >> 24
+    let b = v4 >> 16
+    if a == 0 || a == 10 || a == 127 || a >= 224 || b == 0xa9fe || b == 0xc0a8 { return false }
+    // 172.16/12, 100.64/10, 198.18/15, 192.0.0/24
+    !(v4 >> 20 == 0xac1 || v4 >> 22 == 0x191 || v4 >> 17 == 0x6309 || v4 >> 8 == 0xc00000)
+}
+
+/// Who stands between us and the web, as the environment has it.
+pub struct Proxy { plain: str = "", secure: str = "", not_for: str = "" }
+
+pub fn proxy_env() -> Proxy needs { std.sys.Env } {
+    let all = env_of("all_proxy", "ALL_PROXY")
+    let p = Proxy { plain: env_of("http_proxy", ""), secure: env_of("https_proxy", "HTTPS_PROXY"), not_for: env_of("no_proxy", "NO_PROXY") }
+    if p.plain.is_empty() { p.plain = all.clone() }
+    if p.secure.is_empty() { p.secure = all }
+    p
+}
+
+/// The proxy for a host, or nothing.
+fn Proxy.way(p: Proxy, host: str, secure: bool) -> str {
+    for x in p.not_for.split(",") {
+        let t = engine.lower(x.trim())
+        while t.starts_with("*") || t.starts_with(".") { if t == "*" { return "" }; t = t[1..t.len()].clone() }
+        if t.len() > 0 && (host == t || host.ends_with(".$t")) { return "" }
+    }
+    if secure { p.secure.clone() } else { p.plain.clone() }
+}
+
+/// Whether the owner allows this host. `*` is everything on the web, but nothing in the network of the server: that has to be named.
+fn Buckets.may(b: Buckets, mut t: Bucket) fails { Woe } {
+    let port = "${t.host}:${t.port}"
+    let any = false
+    for p in b.web.split(" ") {
+        if p.is_empty() || !(desk.fits(engine.lower(p), t.host) || desk.fits(engine.lower(p), port)) { continue }
+        if !(p == "*" || p.starts_with("*:")) || b.free { return }
+        any = true
+    }
+    if !any { fail Woe { msg: "the host ${t.host} is not allowed here (sql-web names those that are)", code: 1, lasting: true } }
+    t.outside = true
+}
+
+/// Asks for what is at an address, or where that leads. Answers with the address where it was.
+fn Buckets.walk(b: Buckets, address: str, heads: Vec<(str, str)>, mut sink: Vec<std.os.Fd>) -> (Echo, str) needs { Abroad } fails { Woe } {
+    let at = address.clone()
+    for _ in 0..HOPS {
+        let (t, path) = read_link(at)?
+        b.may(mut t)?
+        t.via = b.proxy.way(t.host, t.secure)
+        let w = b.wire(t)?
+        w.most = b.most
+        let r = try { provide { Halt.Until(if b.ms > 0 { mono_ms() + b.ms } else { 0 }) } { w.insist(mut t, "GET", path, [], heads, [], NO_BODY, mut sink, 0)? } }
+        b.back(move w)
+        let e = r?
+        if e.code < 300 || e.code == 304 { return (e, at) }
+        let to = e.head("location")
+        if to.is_empty() { fail Woe { msg: "it answers with status ${e.code}", code: e.code, lasting: true } }
+        let next = next_link(at, to)
+        if at.starts_with("https://") && !next.starts_with("https://") { fail Woe { msg: "it leads to an address that is not encrypted", lasting: true } }
+        at = next
+    }
+    fail Woe { msg: "one address leads to the next, and none to the file", lasting: true }
+}
+
+fn web_trouble(address: str, msg: str, code: u64) -> tables.Trouble { tables.Trouble { msg: "${if code == 1 { "Permission" } else { "IO" }} Error: $address: $msg" } }
+
+/// Finds out how long a file is, and what it begins with.
+fn Buckets.look_web(b: Buckets, address: str) -> FarFile needs { Abroad } fails { tables.Trouble } {
+    let (pid, seed) = std.sys.Fs.temp_seed("web")
+    let tmp = "${b.spare}/bloodkv-$pid-${std.text.show(seed)}"
+    let sink: Vec<std.os.Fd> = Vec.new_linear()
+    let why: Option<Woe> = .None
+    let r: Option<(Echo, str)> = .None
+    try {
+        sink.push(std.sys.Fs.open(tmp, .CreateNew)?)
+        r = .Some(b.walk(address, [("accept", "*/*"), ("range", "bytes=0-${FETCH - 1}")], mut sink)?)
+    } catch {
+        std.sys.IoError { kind, .. } => why = .Some(Woe { msg: "there is no place to put it: $kind", lasting: true })
+        Woe { msg, code, .. } => why = .Some(Woe { msg: msg.clone(), code })
+    }
+    sink.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    let f = FarFile { address: address.clone(), size: 0, tag: "" }
+    let first: Option<Echo> = .None
+    if r is .Some(x) {
+        f.at = x.1.clone()
+        f.tag = version_of(x.0)
+        if x.0.code == 200 { f.size = x.0.got; f.whole = tmp.clone() }
+        else {
+            let t = x.0.head("content-range")
+            let i = std.bytes.find_byte(t, 0, t.len(), '/')
+            if i < t.len() && engine.parse_uint(t[i + 1..t.len()]) is .Some(n) { f.size = n } else { why = .Some(Woe { msg: "the other side does not say how long it is" }) }
+        }
+    }
+    if f.whole.is_empty() { let _ = try std.sys.Fs.remove(tmp) }
+    // A part of nothing cannot be had.
+    if why is .Some(x) { if x.code != 416 { fail web_trouble(address, x.msg, x.code) } }
+    if r is .Some(x) {
+        if f.whole.is_empty() && x.0.body.len() == std.num.min(f.size, FETCH) {
+            let d = std.bytes.Bytes.new()
+            d.push_bytes(x.0.body)
+            b.keep_block(f, 0, move d)
+        }
+    }
+    b.note(f)
+    f
+}
+
+/// What tells one version of a file from another.
+fn version_of(e: Echo) -> str { let t = e.head("etag"); if t.len() > 0 { t } else { e.head("last-modified") } }
+
+fn Buckets.web_piece(b: Buckets, r: FarFile, at: u64, n: u64) -> std.bytes.Bytes needs { Abroad } fails { tables.Trouble } {
+    let out = std.bytes.Bytes.new()
+    if r.whole.len() > 0 {
+        try {
+            let fd = std.sys.Fs.open(r.whole, .Read)?
+            let bad: Option<std.sys.IoError> = .None
+            while out.len() < n && bad.is_none() { try { if std.sys.Fs.read_at(fd, at + out.len(), n - out.len(), mut out)? == 0 { break } } catch { std.sys.IoError { kind, path } => bad = .Some(std.sys.IoError { kind, path: path.clone() }) } }
+            std.sys.Fs.close_quiet(move fd)
+            if bad is .Some(e) { fail e.clone() }
+        } catch { std.sys.IoError { kind, .. } => fail web_trouble(r.address, "what was fetched of it cannot be read any more: $kind", 0) }
+        if out.len() != n { fail web_trouble(r.address, "what was fetched of it is not all there any more", 0) }
+        return out
+    }
+    let from = r.at.clone()
+    for again in 0..2 {
+        let none: Vec<std.os.Fd> = Vec.new_linear()
+        let got = try b.walk(from, [("accept", "*/*"), ("range", "bytes=$at-${at + n - 1}")], mut none)
+        none.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+        let (e, _) = try { got? } catch { Woe { msg, code, .. } => {
+            // What an address leads to may only be good for a while.
+            if again == 0 && from != r.address && code >= 400 && code < 500 { from = r.address.clone(); continue }
+            fail web_trouble(r.address, msg, code)
+        } }
+        if version_of(e) != r.tag { fail web_trouble(r.address, "it has been changed while it was read", 0) }
+        if e.code == 200 && e.body.len() >= at + n { out.push_bytes(e.body.view_range(at, at + n)); return out }
+        if e.body.len() != n { fail web_trouble(r.address, "$n bytes were wanted and ${e.body.len()} came", 0) }
+        let Echo { body, .. } = move e
+        return body
+    }
+    out
+}

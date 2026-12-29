@@ -130,8 +130,8 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
   -- # Sales in January
   -- What **sells** best.
 
-  -- %% By country {"chart":"bar","x":"country","y":["sold"]}
-  SELECT country, sum(amount) AS sold FROM 'sales.csv' GROUP BY country
+  -- %% By country {"chart":"bar","x":"land","y":["sold"]}
+  SELECT land, sum(amount) AS sold FROM 'sales.csv' GROUP BY land
   ```
 
   Drop such a file on the page to go on with it. It asks nothing before you press *Run*.
