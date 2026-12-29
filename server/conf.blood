@@ -87,6 +87,12 @@ pub struct Conf {
     backup_keep: i64 = 0    // µs; 0 is for ever
     s3: S3Conf = S3Conf {}
     tls: TlsConf = TlsConf {}
+    cluster: bool = false
+    nodes_file: str = "nodes.conf"
+    bus: u64 = 0            // the port for other members of the cluster
+    slot_stats: bool = false
+    lax_file: bool = false  // go on when what we know of the cluster cannot be written down
+    mesh: cluster.Terms = cluster.Terms {}
 }
 
 fn p(name: str, kind: Kind, val: str) -> Param {
@@ -137,7 +143,7 @@ pub fn params() -> Vec<Param> {
     v.push(num("tls-session-cache-timeout", "300", 0, 2_147_483_647))
     v.push(num("tls-auto-reload-interval", "60", 0, 2_147_483_647))
     v.push(quiet(p("tls-dh-params-file", .Text, "")))
-    v.push(quiet(p("tls-cluster", .Bool, NO)))
+    v.push(p("tls-cluster", .Bool, NO))
     // memory
     v.push(p("maxmemory", .Mem, "0"))
     v.push(pick("maxmemory-policy", "noeviction", "volatile-lru volatile-lfu volatile-random volatile-ttl allkeys-lru allkeys-lfu allkeys-random noeviction"))
@@ -198,6 +204,23 @@ pub fn params() -> Vec<Param> {
     v.push(p("replica-announce-ip", .Text, ""))
     v.push(num("replica-announce-port", "0", 0, 65_535))
     v.push(p("replica-announced", .Bool, YES))
+    // in a cluster
+    v.push(fixed(p("cluster-enabled", .Bool, NO)))
+    v.push(fixed(p("cluster-config-file", .Text, "nodes.conf")))
+    v.push(fixed(num("cluster-port", "0", 0, 65_535)))
+    v.push(fixed(num("cluster-databases", "1", 1, 255)))
+    v.push(num("cluster-node-timeout", "15000", 0, std.i64.MAX))
+    v.push(num("cluster-replica-validity-factor", "10", 0, 2_147_483_647))
+    v.push(num("cluster-migration-barrier", "1", 0, 2_147_483_647))
+    v.push(num("cluster-manual-failover-timeout", "5000", 1, 2_147_483_647))
+    v.push(num("cluster-blacklist-ttl", "60", 0, 2_147_483_647))
+    v.push(p("cluster-link-sendbuf-limit", .Mem, "0"))
+    for x in [("cluster-require-full-coverage", YES), ("cluster-replica-no-failover", NO), ("cluster-allow-reads-when-down", NO), ("cluster-allow-pubsubshard-when-down", YES), ("cluster-allow-replica-migration", YES), ("cluster-slot-stats-enabled", NO)] { v.push(p(x.0, .Bool, x.1)) }
+    for x in ["cluster-announce-ip", "cluster-announce-hostname", "cluster-announce-human-nodename", "cluster-announce-client-ipv4", "cluster-announce-client-ipv6", "availability-zone"] { v.push(p(x, .Text, "")) }
+    for x in ["cluster-announce-port", "cluster-announce-tls-port", "cluster-announce-bus-port", "cluster-announce-client-port", "cluster-announce-client-tls-port"] { v.push(num(x, "0", 0, 65_535)) }
+    v.push(pick("cluster-preferred-endpoint-type", "ip", "ip hostname unknown-endpoint"))
+    v.push(pick("cluster-config-save-behavior", "sync", "sync best-effort"))
+    for x in [num("cluster-message-gossip-perc", "10", 1, 100), num("cluster-ping-interval", "0", 0, std.i64.MAX)] { let y = x.clone(); y.hidden = true; v.push(move y) }
     // running
     v.push(num("hz", "10", 1, 500))
     v.push(num("slowlog-log-slower-than", "10000", -1, std.i64.MAX))
@@ -253,6 +276,8 @@ pub fn alias(name: str) -> str {
         "primaryuser" => "masteruser"
         "slave-serve-stale-data" => "replica-serve-stale-data"
         "slave-announce-port" => "replica-announce-port"
+        "cluster-slave-validity-factor" => "cluster-replica-validity-factor"
+        "cluster-slave-no-failover" => "cluster-replica-no-failover"
         "commandlog-execution-slower-than" => "slowlog-log-slower-than"
         "commandlog-slow-execution-max-len" => "slowlog-max-len"
         _ => name.clone()
@@ -262,7 +287,7 @@ pub fn alias(name: str) -> str {
 /// A setting's name and the older ones it also answers to.
 pub fn names_of(x: Param) -> Vec<str> {
     let v: Vec<str> = [x.name.clone()]
-    for old in ["hash-max-ziplist-entries", "hash-max-ziplist-value", "list-max-ziplist-size", "zset-max-ziplist-entries", "zset-max-ziplist-value", "lua-time-limit", "min-slaves-to-write", "min-slaves-max-lag", "slave-priority", "slaveof", "slave-read-only", "slave-serve-stale-data", "slave-announce-ip", "slave-announce-port", "primaryauth", "primaryuser", "commandlog-execution-slower-than", "commandlog-slow-execution-max-len"] { if alias(old) == x.name { v.push(old.clone()) } }
+    for old in ["hash-max-ziplist-entries", "hash-max-ziplist-value", "list-max-ziplist-size", "zset-max-ziplist-entries", "zset-max-ziplist-value", "lua-time-limit", "min-slaves-to-write", "min-slaves-max-lag", "slave-priority", "slaveof", "slave-read-only", "slave-serve-stale-data", "slave-announce-ip", "slave-announce-port", "cluster-slave-validity-factor", "cluster-slave-no-failover", "primaryauth", "primaryuser", "commandlog-execution-slower-than", "commandlog-slow-execution-max-len"] { if alias(old) == x.name { v.push(old.clone()) } }
     v
 }
 
@@ -326,6 +351,18 @@ pub fn check(x: Param, val: str) -> str fails { engine.Bad } {
         .Text => {
             if x.name == "unixsocketperm" && octal(val).is_none() { fail engine.Bad { msg: "it takes permissions the way chmod does, like 700" } }
             if x.name == "tls-protocols" && protocols_of(val).is_none() { fail engine.Bad { msg: "it takes TLSv1.2, TLSv1.3 or both. Older versions are not safe" } }
+            match x.name {
+                "cluster-config-file" => if v.len() == 0 { fail engine.Bad { msg: "cluster-config-file can't be empty" } }
+                "cluster-announce-hostname" => {
+                    if v.len() >= 256 { fail engine.Bad { msg: "Hostnames must be less than 256 characters" } }
+                    if !cluster.is_host(v) || std.bytes.count_byte(v, '_') > 0 { fail engine.Bad { msg: "Hostnames may only contain alphanumeric characters, hyphens or dots" } }
+                }
+                "cluster-announce-human-nodename" => if !cluster.is_human(v) { fail engine.Bad { msg: "Announced human node name contained invalid character" } }
+                "cluster-announce-client-ipv4" => if v.len() > 0 && (std.bytes.count_byte(v, ':') > 0 || cluster.plain_ip(v).len() == 0) { fail engine.Bad { msg: "Invalid IPv4 address" } }
+                "cluster-announce-client-ipv6" => if v.len() > 0 && (std.bytes.count_byte(v, ':') == 0 || cluster.plain_ip(v).len() == 0) { fail engine.Bad { msg: "Invalid IPv6 address" } }
+                "availability-zone" => if !cluster.is_human(v) { fail engine.Bad { msg: "availability-zone contained invalid character" } }
+                _ => {}
+            }
             val.clone()
         }
         .Bool => {
@@ -450,6 +487,7 @@ pub fn words(t: str) -> Vec<str> {
 pub fn load(v: Vec<Param>) -> Conf {
     let c = Conf {}
     let part: u64 = 0
+    let dbs: u64 = 1
     let ways = engine.Habits {}
     let autos: Vec<engine.Auto> = []
     for x in v {
@@ -540,7 +578,7 @@ pub fn load(v: Vec<Param>) -> Conf {
             "tls-ca-cert-file" => c.tls.ca = x.val.clone()
             "tls-ca-cert-dir" => c.tls.ca_dir = x.val.clone()
             "tls-auth-clients" => c.tls.clients = x.val.clone()
-            "tls-replication" => c.tls.links = on
+            "tls-replication" => { c.tls.links = on; c.mesh.tls_copies = on }
             "tls-protocols" => c.tls.protocols = x.val.clone()
             "tls-ciphers" => c.tls.ciphers = x.val.clone()
             "tls-ciphersuites" => c.tls.suites = x.val.clone()
@@ -558,6 +596,38 @@ pub fn load(v: Vec<Param>) -> Conf {
                 c.owed_replica = Owed { hard: n[5], soft: n[6], secs: n[7].to_i64() }
                 c.owed_pubsub = Owed { hard: n[9], soft: n[10], secs: n[11].to_i64() }
             }
+            "tls-cluster" => { c.mesh.tls = on; c.tls.mesh = on }
+            "cluster-enabled" => c.cluster = on
+            "cluster-config-file" => c.nodes_file = x.val.clone()
+            "cluster-port" => c.bus = u
+            "cluster-databases" => dbs = u
+            "cluster-node-timeout" => c.mesh.timeout = std.num.min(n, 1_000_000_000_000)
+            "cluster-replica-validity-factor" => c.mesh.validity = n
+            "cluster-migration-barrier" => c.mesh.barrier = u
+            "cluster-manual-failover-timeout" => c.mesh.handover = n
+            "cluster-blacklist-ttl" => c.mesh.forget = n
+            "cluster-link-sendbuf-limit" => c.mesh.sendbuf = u
+            "cluster-require-full-coverage" => c.mesh.full = on
+            "cluster-replica-no-failover" => c.mesh.no_failover = on
+            "cluster-allow-reads-when-down" => c.mesh.reads_down = on
+            "cluster-allow-pubsubshard-when-down" => c.mesh.pubsub_down = on
+            "cluster-allow-replica-migration" => c.mesh.migrate = on
+            "cluster-slot-stats-enabled" => c.slot_stats = on
+            "cluster-announce-ip" => c.mesh.ip = x.val.clone()
+            "cluster-announce-hostname" => c.mesh.host = x.val.clone()
+            "cluster-announce-human-nodename" => c.mesh.human = x.val.clone()
+            "cluster-announce-client-ipv4" => c.mesh.v4 = x.val.clone()
+            "cluster-announce-client-ipv6" => c.mesh.v6 = x.val.clone()
+            "availability-zone" => c.mesh.zone = x.val.clone()
+            "cluster-announce-port" => c.mesh.port = u
+            "cluster-announce-tls-port" => c.mesh.tls_port = u
+            "cluster-announce-bus-port" => c.mesh.bus = u
+            "cluster-announce-client-port" => c.mesh.client_port = u
+            "cluster-announce-client-tls-port" => c.mesh.client_tls = u
+            "cluster-preferred-endpoint-type" => c.mesh.endpoint = match x.val { "hostname" => .Host, "unknown-endpoint" => .Unknown, _ => .Ip }
+            "cluster-config-save-behavior" => c.lax_file = x.val != "sync"
+            "cluster-message-gossip-perc" => c.mesh.gossip = u
+            "cluster-ping-interval" => c.mesh.ping_every = n
             "notify-keyspace-events" => c.engine.notify = parse_events(x.val) ?? 0
             "lfu-log-factor" => c.engine.lfu_log = u.to_u32()
             "lfu-decay-time" => c.engine.lfu_decay = u.to_u32()
@@ -590,6 +660,13 @@ pub fn load(v: Vec<Param>) -> Conf {
     c.engine.lfu = c.policy == .Lfu
     c.engine.aging = c.maxmemory > 0 && (c.policy == .Lfu || c.policy == .Lru)
     if part > 0 { c.clients_max = c.maxmemory / 100 * part }
+    if c.cluster {
+        c.databases = dbs
+        if c.bus == 0 { c.bus = (if c.mesh.tls { c.tls.port } else { c.port }) + 10_000 }
+        if c.mesh.port == 0 { c.mesh.port = c.port }
+        if c.mesh.tls_port == 0 { c.mesh.tls_port = c.tls.port }
+        if c.mesh.bus == 0 { c.mesh.bus = c.bus }
+    }
     c
 }
 

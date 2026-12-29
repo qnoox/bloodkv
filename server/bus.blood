@@ -1,0 +1,505 @@
+/// The thread that talks to the other members of the cluster, see the package `cluster`. It moves the bytes,
+/// tells the rules what time it is and how much data we have, and does what they decide.
+///
+/// The order is what counts. What the rules have decided is written down first. Then clients lose or get
+/// slots, then this server follows somebody else, or nobody. And only when all of that is so do the others,
+/// and those who asked for it, hear of it.
+namespace server
+
+const T_BUS_WAKE: u64 = 0      // tokens: doors come next, then connections
+const T_STRANDS: u64 = 1024
+
+/// One connection to another member.
+linear struct Strand {
+    link: u64
+    ver: u64
+    sock: std.os.Fd
+    raw: i32
+    there: bool              // connected
+    known: bool              // the rules have heard that it is
+    veil: Vec<Veil>
+    tx: std.bytes.Bytes
+    at: u64
+    keen: bool               // it waits until more can be sent
+}
+
+/// What the thread remembers between rounds.
+struct Weaver {
+    due: i64 = 0
+    file: str
+    last: Vec<u8>                // what clients have been told of every slot
+    fresh: bool = false          // and that is to change
+    drawn: u64 = 0
+    bad: str = ""                // why the file could not be written
+    stale: bool = true           // it has to be
+    goal: u64 = 0                // the change of roles that is under way
+    flush: bool = false          // everything we have has to go
+    check: bool = false          // keys without slots have to
+    owed: Vec<(u64, Vec<u8>)> = [] // answers
+    nudged: i64 = 0
+}
+
+/// Opens the ports for the other members.
+pub fn open_bus(c: Conf) -> Vec<i32> needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { engine.Bad } {
+    if c.bus > 65_535 { fail engine.Bad { msg: "the port for the other members of the cluster is this one's plus 10000, which is more than 65535: use a lower port, or set cluster-port" } }
+    let v: Vec<i32> = []
+    let all = hosts(c)
+    let four = false
+    for h in all { if !h.0.contains(":") { four = true } }
+    for h in all {
+        let s = Spot { at: if h.0.contains(":") { "[${h.0}]:${c.bus}" } else { "${h.0}:${c.bus}" }, host: h.0.clone(), port: c.bus, only: four && h.0 == "::" }
+        try { v.push(listen_soon(s)?) } catch { std.sys.IoError { kind, .. } => if !h.1 { for raw in v { shut_raw(raw) }; fail engine.Bad { msg: cannot(s, kind) } } }
+    }
+    v
+}
+
+pub fn weaver(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    if !srv.circle.on { return }
+    let cx = Cx.new(srv, id)
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { complain("the system does not let us wait for connections"); return } }
+    try { let w = p.waker(std.sys.Token { raw: T_BUS_WAKE })?; std.sync.Mutex.with(srv.circle.waker) { mut v => v.push_linear(move w) } } catch { std.sys.IoError { .. } => {} }
+    let doors: Vec<i32> = []
+    std.sync.Mutex.with(srv.circle.doors) { mut v => doors = v.clone() }
+    for i in 0..doors.len() { let _ = try std.sys.Poll.register(mut p, doors[i], std.sys.Token { raw: i + 1 }, std.sys.Interest.of(.Readable)) }
+    let w = Weaver { file: in_dir(cx.conf, cx.conf.nodes_file), last: Vec.filled(engine.SLOTS, engine.G_NOBODY), check: true }
+    let strands: Vec<Strand> = Vec.new_linear()
+    let events: Vec<std.sys.PollEvent> = []
+    let l = Ossl {}
+    let ver = cx.ver
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 2 {
+        cx.tick()
+        cx.refresh(srv)
+        if ver != cx.ver { ver = cx.ver; new_terms(srv, cx.conf) }
+        w.look_around(srv, cx)
+        w.finish(srv, mut cx)
+        w.hear_motions(srv, mut cx)
+        w.finish(srv, mut cx)
+        w.answer(srv)
+        // Clients that wait for a slot look again, but not all the time.
+        if std.sync.Atomic.load(srv.circle.held, .SeqCst) != 0 && cx.c.now - w.nudged >= 2 { std.sync.Atomic.store(srv.circle.held, 0, .SeqCst); w.nudged = cx.c.now; nudge_all(srv) }
+        // As long as it is not written down, nobody hears of it.
+        if w.bad.len() == 0 || cx.conf.lax_file {
+            if cx.conf.mesh.tls { std.sync.Mutex.with(srv.tls) { mut t => l = t.lib } }
+            strands = keep_strands(srv, move strands, mut p, l)
+            open_strands(srv, cx, mut strands, mut p, l)
+            for i in 0..strands.len() { strands[i].push_out(srv, cx, mut p, l) }
+        }
+        events.clear()
+        let soon = w.fresh || w.goal != 0 || std.sync.Atomic.load(srv.circle.held, .SeqCst) != 0
+        cx.tick()
+        let ms = if soon { 1 } else { std.num.clamp(w.due - cx.c.now, 0, 100) }
+        let _ = try std.sys.Poll.wait(mut p, mut events, .Some(ms.to_u64() * 1_000_000))
+        cx.tick()
+        for e in events {
+            if e.token.raw == T_BUS_WAKE { continue }
+            if e.token.raw < T_STRANDS { if e.token.raw <= doors.len() { let_in(srv, cx, doors[e.token.raw - 1], mut strands, mut p, l) }; continue }
+            for i in 0..strands.len() { if strands[i].ver + T_STRANDS == e.token.raw { strands[i].take_in(srv, cx, l, e.writable) } }
+        }
+    }
+    strands.drain_with { move s => s.end(mut p, l) }
+    for raw in doors { let _ = try std.sys.Poll.deregister(mut p, raw); shut_raw(raw) }
+    std.sync.Mutex.with(srv.circle.doors) { mut v => v.clear() }
+    let _ = try std.sys.Poll.close(mut p)
+}
+
+/// Somebody has changed settings.
+pub fn new_terms(srv: Server, c: Conf) {
+    with_mesh(srv) { mut m =>
+        if m.t == c.mesh { return }
+        if c.mesh.ip.len() == 0 && m.t.ip.len() > 0 { m.forget_ip() }
+        m.t = c.mesh.clone()
+        m.settle_terms()
+    }
+}
+
+/// Whether nothing is under way between this server and the one it follows, or has just stopped following.
+fn settled(srv: Server) -> bool { std.sync.Atomic.load(srv.pair.ver, .Acquire) == std.sync.Atomic.load(srv.pair.done, .Acquire) }
+
+/// Tells the rules what time it is and how much data we have, and passes on what was published.
+fn Weaver.look_around(mut w: Weaver, srv: Server, cx: Cx) {
+    let now = cx.c.now
+    let alone = stand(srv) == ALONE
+    let linked = !alone && std.sync.Atomic.load(srv.pair.link, .Acquire) == 4
+    let applied = std.sync.Atomic.load(srv.pair.applied, .Acquire)
+    let amount = if alone { srv.db.newest() + 1 } else if led(srv) { std.sync.Atomic.load(srv.pair.heeded, .Acquire) } else if applied == 0 && !linked { 0 } else { applied + 1 }
+    let age = if alone { 0 } else if linked { now - std.sync.Atomic.load(srv.pair.heard, .Relaxed) } else { now - std.sync.Atomic.load(srv.pair.since, .Relaxed) }
+    let words: Vec<Shout> = []
+    std.sync.Mutex.with(srv.circle.words) { mut v => if v.len() > 0 { std.mem.swap(mut v, mut words) } }
+    let still = std.sync.Atomic.swap(srv.circle.still, 0, .SeqCst)
+    with_mesh(srv) { mut m =>
+        m.now = now
+        m.have(if still != 0 { still } else { amount }, std.num.max(age, 0), linked)
+        if still != 0 { m.held() }
+        for x in words { m.publish(x.chan, x.msg, x.shard) }
+        if now >= w.due { m.tick(now); w.due = now + cluster.PACE }
+    }
+}
+
+/// Does what clients have asked for.
+fn Weaver.hear_motions(mut w: Weaver, srv: Server, mut cx: Cx) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        // Nobody can count keys while a script runs.
+        if !enter(srv, cx.id) { return }
+        let next: Option<Motion> = .None
+        std.sync.Mutex.with(srv.circle.asks) { mut v => next = v.try_remove(0) }
+        let .Some(x) = next else { step_out(srv, cx.id); return }
+        let d = std.bytes.Bytes.new()
+        let v: Vec<engine.Span> = []
+        for y in x.args { engine.note_arg(mut d, mut v, y) }
+        let a = engine.Args { d, v }
+        let f = x.facts.clone()
+        let o = engine.Out.new(f.v3)
+        f.keys = count_keys(srv.db)
+        // Nobody puts a key into a slot that is just being given away.
+        let slot: Option<u64> = if a.is(1, b"setslot") && a.n() > 2 { (try cluster.slot_arg(a.get(2))).ok() } else { .None }
+        if slot is .Some(j) { freeze(srv, j); f.held = srv.db.keys_of_slot(j) }
+        step_out(srv, cx.id)
+        let known = true
+        let bad = ""
+        with_mesh(srv) { mut m => try { known = m.ask(a, f, mut o)? } catch { engine.Bad { msg } => bad = msg.clone() } }
+        if bad.len() > 0 { o.b.clear(); o.err(bad) } else if !known { o.b.clear(); o.err(bad_sub(a).msg) }
+        let quiet = bad.len() > 0 || !known
+        w.finish(srv, mut cx)
+        if slot is .Some(j) { thaw(srv, j) }
+        if w.bad.len() > 0 && !quiet && !cx.conf.lax_file { o.b.clear(); o.err("ERR error saving the cluster node config: ${w.bad}") }
+        if x.to != 0 { w.owed.push((x.to, std.bytes.Bytes.into_vec(move o.b))) }
+    }
+}
+
+/// Answers those whose wish has come true.
+fn Weaver.answer(mut w: Weaver, srv: Server) {
+    if w.owed.len() == 0 || w.goal != 0 || w.flush || w.fresh { return }
+    for x in std.mem.take(mut w.owed) { post(srv, .Done, x.0, x.1.clone()) }
+}
+
+/// Holds back changes to a slot. As often as this is called, `thaw` has to be, too.
+pub fn freeze(srv: Server, slot: u64) {
+    std.sync.Mutex.with(srv.circle.frozen) { mut v => v.push(slot); srv.db.freeze(slot, true) }
+}
+
+pub fn thaw(srv: Server, slot: u64) {
+    std.sync.Mutex.with(srv.circle.frozen) { mut v =>
+        for i in 0..v.len() { if v[i] == slot { let _ = v.try_remove(i); break } }
+        if !v.contains(slot) { srv.db.freeze(slot, false) }
+    }
+}
+
+/// Everything that has been decided takes effect.
+fn Weaver.finish(mut w: Weaver, srv: Server, mut cx: Cx) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..16 {
+        if w.goal != 0 && std.sync.Atomic.load(srv.pair.done, .Acquire) >= w.goal { w.goal = 0 }
+        let ready = w.goal == 0 && stand(srv) == ALONE && settled(srv)
+        let news: Vec<cluster.News> = []
+        let deeds: Vec<cluster.Deed> = []
+        let text: Option<str> = .None
+        let second = false
+        with_mesh(srv) { mut m =>
+            m.settle()
+            std.mem.swap(mut m.news, mut news)
+            std.mem.swap(mut m.deeds, mut deeds)
+            if m.dirty || w.stale { m.dirty = false; m.sync = false; text = .Some(m.file()) }
+            second = m.is(cluster.ME, cluster.REPLICA)
+        }
+        w.tell(cx.conf, news)
+        if text is .Some(t) { w.write_down(t) }
+        let done = w.draw(srv, mut cx, ready)
+        for d in deeds { w.do_deed(srv, d) }
+        if ready && !second && w.flush { w.flush = !drop_all(srv, mut cx) }
+        if second { w.check = false }
+        if ready && w.check && done && !w.flush { w.check = !settle_keys(srv, mut cx); continue }
+        if deeds.len() == 0 { return }
+    }
+}
+
+fn Weaver.tell(w: Weaver, c: Conf, news: Vec<cluster.News>) needs { std.sys.Stdio } {
+    if news.len() == 0 { return }
+    let least = match c.level { "debug" => cluster.DEBUG, "verbose" => cluster.VERBOSE, "notice" => cluster.NOTICE, "warning" => cluster.WARNING, _ => 9 }
+    for n in news { if n.level >= least { say(n.text) } }
+}
+
+/// Writes down what we know. As long as that does not work, it is tried again and again.
+fn Weaver.write_down(mut w: Weaver, t: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let why = ""
+    try { write_whole(w.file, t)? } catch { std.sys.IoError { kind, .. } => why = "${w.file}: $kind" }
+    if why.len() > 0 && w.bad.len() == 0 { complain("WARNING: cannot write the cluster config file, and a restart would forget what has changed: $why") }
+    if why.len() == 0 && w.bad.len() > 0 { say("the cluster config file can be written again") }
+    w.stale = why.len() > 0
+    w.bad = why
+}
+
+/// Lets clients know who may use which slot by now, and drops the keys of those that a primary has lost.
+/// `ready` when nobody else has a say in our data. False when a script runs: then later.
+fn Weaver.draw(mut w: Weaver, srv: Server, mut cx: Cx, ready: bool) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let table: Option<Vec<u8>> = .None
+    let second = false
+    let name = ""
+    with_mesh(srv) { mut m =>
+        let now: u64 = (if ready { 1 } else { 0 }) | (if m.up { 2 } else { 0 }) | (if m.t.reads_down { 4 } else { 0 })
+        if !m.redraw && !w.fresh && now == w.drawn { return }
+        w.drawn = now
+        m.redraw = false
+        second = m.is(cluster.ME, cluster.REPLICA)
+        table = .Some(gates_of(m, ready))
+        name = m.nodes[cluster.ME].name.clone()
+    }
+    let .Some(t) = table else { return true }
+    if t == w.last && !w.fresh { return true }
+    w.fresh = true
+    if !enter(srv, cx.id) { return false }
+    cx.c.db = 0
+    let lost: Vec<u64> = []
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => for j in s.regate(mut cx.c, t, second) { lost.push(j) } } }
+    if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+    for j in lost { if srv.db.keys_of_slot(j) > 0 { say("Deleting keys in dirty slot $j on node $name after migration to another node"); drop_slot(srv, mut cx, j) } }
+    step_out(srv, cx.id)
+    // Nobody hears here any more what is said in the channels of a slot that is gone.
+    let ours = engine.G_MINE | engine.G_LEAD
+    let gone = false
+    for j in 0..t.len() { if (w.last[j] & ours) != 0 && (t[j] & ours) == 0 { gone = true; break } }
+    if gone { hush_channels(srv, t) }
+    w.last = t.clone()
+    w.fresh = false
+    if std.sync.Atomic.load(srv.circle.held, .SeqCst) != 0 { std.sync.Atomic.store(srv.circle.held, 0, .SeqCst); nudge_all(srv) }
+    true
+}
+
+/// What every slot is to this server.
+fn gates_of(m: cluster.Mesh, ready: bool) -> Vec<u8> {
+    let v: Vec<u8> = Vec.filled(engine.SLOTS, 0)
+    let lead = m.lead_of(cluster.ME)
+    let second = m.is(cluster.ME, cluster.REPLICA)
+    let all: u8 = if m.up { 0 } else if m.t.reads_down { engine.G_READS } else { engine.G_DOWN }
+    for j in 0..v.len() {
+        let i = m.owner[j]
+        v[j] = all | (if i == cluster.NONE { engine.G_NOBODY } else if i == cluster.ME { if ready && !second { engine.G_MINE } else { 0 } } else if second && i == lead { engine.G_LEAD } else { 0 })
+    }
+    m.leaving.for_each { j, _ => v[j] = v[j] | engine.G_LEAVING }
+    m.coming.for_each { j, _ => v[j] = v[j] | engine.G_COMING }
+    v
+}
+
+/// Tells those who listen in channels that are not ours that they will hear nothing more.
+fn hush_channels(srv: Server, t: Vec<u8>) {
+    let v: Vec<(u64, Vec<u8>)> = []
+    std.sync.Mutex.with(srv.hub) { mut h =>
+        for c in h.shards.ents { if (t[engine.slot_of(c.name)] & (engine.G_MINE | engine.G_LEAD)) == 0 { for s in c.subs { v.push((s.to, c.name.clone())) } } }
+    }
+    for x in v { post(srv, .Hush, x.0, x.1.clone()) }
+}
+
+/// Deletes all keys of a slot, a few at a time. For whoever may touch the data.
+fn drop_slot(srv: Server, mut cx: Cx, slot: u64) needs { std.sys.Clock } {
+    loop {
+        let left: u64 = 0
+        srv.db.on(slot & srv.db.mask) { mut s => left = s.empty_slot(mut cx.c, slot, 256) }
+        wrote(srv, mut cx)
+        if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+        if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+        if left == 0 { return }
+    }
+}
+
+/// Deletes everything. False when a script runs: then later.
+fn drop_all(srv: Server, mut cx: Cx) -> bool needs { std.sys.Clock } {
+    if !enter(srv, cx.id) { return false }
+    let d = std.bytes.Bytes.new()
+    let v: Vec<engine.Span> = []
+    engine.note_arg(mut d, mut v, b"flushall")
+    let o = engine.Out.new(false)
+    cx.c.db = 0
+    if srv.db.lookup("flushall") is .Some(row) { srv.db.run(mut cx.c, engine.spec(row), engine.Args { d, v }, mut o) }
+    wrote(srv, mut cx)
+    all_stale(srv)
+    if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+    if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+    step_out(srv, cx.id)
+    true
+}
+
+/// Puts keys and slots in order: slots that nobody has and that we have keys of are ours, and keys of slots that
+/// others have go. False when a script runs: then later.
+fn settle_keys(srv: Server, mut cx: Cx) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    if !enter(srv, cx.id) { return false }
+    let count = srv.db.slot_counts()
+    let not_ours: Vec<u64> = []
+    with_mesh(srv) { mut m =>
+        m.adopt(count)
+        for j in 0..count.len() { if count[j] > 0 && m.owner[j] != cluster.ME && m.owner[j] != cluster.NONE && !m.coming.contains(j) { not_ours.push(j) } }
+    }
+    for j in not_ours { say("I have keys for slot $j, but the slot is assigned to another node. Deleting keys in the slot."); drop_slot(srv, mut cx, j) }
+    step_out(srv, cx.id)
+    true
+}
+
+fn Weaver.do_deed(mut w: Weaver, srv: Server, d: cluster.Deed) {
+    match d {
+        .Follow { ip, port, anew } => {
+            let same = false
+            std.sync.Mutex.with(srv.pair.goal) { mut g => same = g.host == ip && g.port == port }
+            if (same && !anew) || ip.len() == 0 { return }
+            w.goal = aim(srv, ip, port, .None, false)
+            ring(srv)
+        }
+        .Lead => {
+            let same = false
+            std.sync.Mutex.with(srv.pair.goal) { mut g => same = g.host.len() == 0 }
+            if same { return }
+            w.goal = aim(srv, "", 0, .None, false)
+            ring(srv)
+        }
+        .Flush => w.flush = true
+        .Hold { until: _ } => {
+            std.sync.Mutex.with(srv.pair.swap) { mut x => x.no += 1; if swapping(srv) == 0 { std.sync.Atomic.store(srv.pair.swapping, HOLDS, .SeqCst) } }
+            ring(srv)
+        }
+        .Free => { let was = false; std.sync.Mutex.with(srv.pair.swap) { mut _x => was = swapping(srv) == HOLDS; if was { std.sync.Atomic.store(srv.pair.swapping, 0, .SeqCst) } }; if was { nudge_all(srv) } }
+        .Say { chan, msg, shard } => { let _ = publish(srv, chan, msg, shard, 0) }
+        .Check => w.check = true
+    }
+}
+
+// ---- connections ----
+
+fn Strand.end(move s: Strand, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let Strand { sock, raw, veil, .. } = move s
+    let _ = try std.sys.Poll.deregister(mut p, raw)
+    for x in mut veil { Crypt.drop(l, mut x) }
+    std.sys.Net.close_quiet(move sock)
+}
+
+fn wanted_link(m: cluster.Mesh, l: u64, ver: u64) -> bool { l < m.links.len() && m.links[l].live && m.links[l].ver == ver }
+
+/// Closes the connections that are not wanted any more.
+fn keep_strands(srv: Server, move strands: Vec<Strand>, mut p: std.sys.Poller, l: Ossl) -> Vec<Strand> needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let stay: Vec<u64> = []
+    with_mesh(srv) { mut m => for s in strands.view_linear() { if wanted_link(m, s.link, s.ver) { stay.push(s.ver) } } }
+    if stay.len() == strands.len() { return strands }
+    let out: Vec<Strand> = Vec.new_linear()
+    strands.drain_with { move s => if stay.contains(s.ver) { out.push_linear(move s) } else { s.end(mut p, l) } }
+    out
+}
+
+fn lost_link(srv: Server, link: u64, ver: u64) { with_mesh(srv) { mut m => m.lost(link, ver) } }
+
+fn address(ip: str, port: u64) -> str { if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" } }
+
+/// Begins the connections that the rules want and that are not there yet.
+fn open_strands(srv: Server, cx: Cx, mut strands: Vec<Strand>, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let want: Vec<(u64, u64, str)> = []
+    with_mesh(srv) { mut m =>
+        for i in 0..m.links.len() {
+            let x = m.links[i]
+            if !x.live || x.inbound || x.open { continue }
+            let there = false
+            for s in strands.view_linear() { if s.ver == x.ver { there = true; break } }
+            if !there { want.push((i, x.ver, address(m.nodes[x.node].ip, m.nodes[x.node].bus))) }
+        }
+    }
+    for x in want {
+        let .Ok(addr) = (try std.sys.SocketAddr.parse_bytes(x.2)) else { lost_link(srv, x.0, x.1); continue }
+        let v: Vec<std.os.Fd> = Vec.new_linear()
+        let there = false
+        try { match std.sys.Net.connect_start(addr)? { .Connected { fd } => { there = true; v.push_linear(move fd) }, .InProgress { fd } => v.push_linear(move fd) } } catch { std.sys.IoError { .. } => {} }
+        if v.len() == 0 { lost_link(srv, x.0, x.1) }
+        v.drain_with { move fd => add_strand(srv, cx, mut strands, mut p, l, x.0, x.1, std.os.into_raw(move fd), there, true) }
+    }
+}
+
+fn add_strand(srv: Server, cx: Cx, mut strands: Vec<Strand>, mut p: std.sys.Poller, l: Ossl, link: u64, ver: u64, raw: i32, there: bool, outgoing: bool) needs { Crypt, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let veil: Vec<Veil> = []
+    if cx.conf.mesh.tls {
+        std.sync.Mutex.with(srv.tls) { mut t => let with = if outgoing { t.client } else { t.bus }; if with != 0 { if Crypt.open(l, with, outgoing) is .Some(x) { veil.push(x) } } }
+        if veil.len() == 0 { shut_raw(raw); lost_link(srv, link, ver); return }
+        if outgoing { Crypt.begin(l, mut veil[0]) }
+    }
+    let _ = try std.os.Libc.setsockopt(raw, 6, 1, std.os.SockOpt { value: 1 }, 4) // do not wait for more to send
+    let i = std.sys.Interest.of(.Readable)
+    let bye = (try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: ver + T_STRANDS }, i.with(.Writable))).is_err()
+    strands.push_linear(Strand { link, ver, sock: std.os.from_raw(raw), raw, there, known: !outgoing, veil: move veil, tx: std.bytes.Bytes.new(), at: 0, keen: true })
+    if bye { lost_link(srv, link, ver) }
+}
+
+/// Other members have come to our door.
+fn let_in(srv: Server, cx: Cx, door: i32, mut strands: Vec<Strand>, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let d = std.os.from_raw(door)
+    for _ in 0..64 {
+        let fd: Option<i32> = try { .Some(std.os.into_raw(std.sys.Net.accept_nonblocking(d)?)) } catch { std.sys.IoError { .. } => .None }
+        let .Some(raw) = fd else { break }
+        // Nobody needs more than a few from every member, and there cannot be more members than that.
+        if strands.len() >= 4096 { shut_raw(raw); continue }
+        let (link, ver): (u64, u64) = (0, 0)
+        let (peer, own) = (bare_ip(peer_name(raw, true, "")), bare_ip(peer_name(raw, false, "")))
+        with_mesh(srv) { mut m => link = m.come(peer, own); ver = m.links[link].ver }
+        add_strand(srv, cx, mut strands, mut p, l, link, ver, raw, true, false)
+    }
+    let _ = std.os.into_raw(move d)
+}
+
+/// The address in `address:port`.
+fn bare_ip(s: str) -> str { match (try s.rfind(":")) { .Ok(at) => { let t = s[0..at].clone(); t.replace("[", "").replace("]", "") }, .Err(_) => s.clone() } }
+
+/// Sends what there is to say, as far as it goes.
+fn Strand.push_out(mut s: Strand, srv: Server, cx: Cx, mut p: std.sys.Poller, l: Ossl) needs { Crypt, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if s.there && !s.known && (s.veil.len() == 0 || s.veil[0].up) {
+        s.known = true
+        let (peer, own) = (bare_ip(peer_name(s.raw, true, "")), bare_ip(peer_name(s.raw, false, "")))
+        with_mesh(srv) { mut m => m.reached(s.link, s.ver, peer, own) }
+    }
+    let gone = false
+    if s.there {
+        for _ in 0..8 {
+            if s.at >= s.tx.len() {
+                s.tx.clear()
+                s.at = 0
+                if s.known {
+                    // What waits stays with the rules, which end a connection when that gets too much.
+                    let d = std.bytes.Bytes.new()
+                    let ok = true
+                    with_mesh(srv) { mut m => ok = wanted_link(m, s.link, s.ver); if ok { std.mem.swap(mut m.links[s.link].tx, mut d) } }
+                    if !ok { return }
+                    if s.veil.len() == 0 { s.tx = move d } else if d.len() > 0 && !Crypt.veil(l, mut s.veil[0], d) { gone = true; break }
+                }
+                if s.veil.len() > 0 && s.veil[0].wire.len() > 0 { let d = std.mem.take(mut s.veil[0].wire); s.tx.push_bytes(d) }
+                if s.tx.len() == 0 { break }
+            }
+            let stop = false
+            try { let n = std.sys.Net.send_from(s.sock, s.tx, s.at)?; s.at += n; if n == 0 { stop = true } } catch { std.sys.IoError { kind, .. } => { stop = true; if kind != .WouldBlock { gone = true } } }
+            if stop { break }
+        }
+    }
+    if gone { lost_link(srv, s.link, s.ver); return }
+    let keen = !s.there || s.at < s.tx.len()
+    if keen == s.keen { return }
+    s.keen = keen
+    let i = std.sys.Interest.of(.Readable)
+    let _ = try std.sys.Poll.modify(mut p, s.raw, std.sys.Token { raw: s.ver + T_STRANDS }, if keen { i.with(.Writable) } else { i })
+}
+
+/// Takes in what has come.
+fn Strand.take_in(mut s: Strand, srv: Server, cx: Cx, l: Ossl, writable: bool) needs { Crypt, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    if !s.there {
+        if !writable { return }
+        if (try std.sys.Net.connect_finish(s.sock)).is_err() { lost_link(srv, s.link, s.ver); return }
+        s.there = true
+    }
+    let rx = std.bytes.Bytes.new()
+    let gone = false
+    for _ in 0..16 {
+        let n: u64 = 0
+        try { n = if s.veil.len() > 0 { std.sys.Net.recv_upto(s.sock, mut s.veil[0].raw, 262_144)? } else { std.sys.Net.recv_upto(s.sock, mut rx, 262_144)? } } catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { gone = true }; break } }
+        if n == 0 { gone = true; break }
+        if s.veil.len() == 0 { continue }
+        let why = ""
+        let seen = Crypt.unveil(l, mut s.veil[0], mut rx, mut why)
+        if seen == .Failed { gone = true; complain("no encrypted connection to a member of the cluster at ${peer_name(s.raw, true, "")}: $why") }
+        if seen == .Ended { gone = true }
+        if gone { break }
+    }
+    let now = cx.c.now
+    with_mesh(srv) { mut m =>
+        if !wanted_link(m, s.link, s.ver) { return }
+        m.now = now
+        if rx.len() > 0 { m.hear(s.link, s.ver, rx) }
+        if gone { m.lost(s.link, s.ver) }
+    }
+}

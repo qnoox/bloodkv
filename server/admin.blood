@@ -79,6 +79,7 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
                 cn.sends = false
                 cn.now.sends = false
                 cn.reads = false
+                cn.asks = 0
                 cn.authed = false
                 cn.user = "default"
                 cn.now.user = "default"
@@ -111,13 +112,16 @@ pub fn special(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine
             }
             .Acl => cmd_acl(srv, mut cx, mut cn, a, mut o)?
             .Role => if srv.sentry.on { ask_watcher(srv, mut cn, a) } else { cmd_role(srv, mut w, mut o) }
+            .Replicaof | .Slaveof if srv.circle.on => fail engine.Bad { msg: "ERR REPLICAOF not allowed in cluster mode." }
+            .Failover if srv.circle.on => fail engine.Bad { msg: "ERR FAILOVER not allowed in cluster mode. Use CLUSTER FAILOVER command instead." }
             .Replicaof | .Slaveof => cmd_replicaof(srv, mut cx, mut cn, a, mut o)?
             .Follow => cmd_follow(srv, cx, mut cn, a, mut o)?
             .Failover => cmd_failover(srv, mut cx, mut cn, a, mut o)?
             .Wait | .Waitaof => cmd_wait(srv, cx, mut cn, sp, a, cx.c.nested, mut o)?
+            .Asking => if srv.circle.on { cn.asks = 2; o.ok() } else { fail engine.Bad { msg: NO_CLUSTER } }
             .Readonly => { cn.reads = true; o.ok() }
             .Readwrite => { cn.reads = false; o.ok() }
-            .Cluster => cmd_cluster(srv, a, mut o)?
+            .Cluster => cmd_cluster(srv, mut cx, mut cn, a, mut w, mut o)?
             .Module => if a.is(1, b"list") { o.arr(0) } else { fail engine.Bad { msg: "ERR modules are not supported" } }
             .Debug => if !may_debug(cx, cn) { fail engine.Bad { msg: NO_DEBUG } } else { cmd_debug(srv, mut cx, mut cn, a, mut w, mut o)? }
             .Eval | .Evalsha | .EvalRo | .EvalshaRo => cmd_eval(srv, mut cx, mut cn, sp, a, mut w, mut o)?
@@ -164,7 +168,7 @@ pub fn cmd_help(sp: engine.Spec, mut o: engine.Out) -> bool {
         .Xgroup => v = ["CREATE <key> <groupname> <id|$$> [option]", "    Create a consumer group. Options: MKSTREAM, ENTRIESREAD <n>.", "CREATECONSUMER <key> <groupname> <consumer>", "    Add a consumer.", "DELCONSUMER <key> <groupname> <consumer>", "    Remove a consumer.", "DESTROY <key> <groupname>", "    Remove a group.", "SETID <key> <groupname> <id|$$> [ENTRIESREAD <n>]", "    Set the group's last delivered ID."]
         .Xinfo => v = ["CONSUMERS <key> <groupname>", "    The consumers of a group.", "GROUPS <key>", "    The groups of a stream.", "STREAM <key> [FULL [COUNT <count>]]", "    Everything about a stream."]
         .Module => v = ["LIST", "    Always empty: BloodKV has no modules."]
-        .Cluster => v = ["INFO", "KEYSLOT <key>", "COUNTKEYSINSLOT <slot>", "GETKEYSINSLOT <slot> <count>", "MYID", "NODES", "SHARDS", "SLOTS"]
+        .Cluster => { for x in CLUSTER_HELP { v.push(x.clone()) } }
         .Debug => v = ["JMAP", "PROTOCOL <type>", "    Reply with a test value of that type.", "RELOAD", "    Save and load again.", "SET-ACTIVE-EXPIRE <0|1>", "    Whether expired keys are removed by themselves.", "SLEEP <seconds>", "    Stop the thread for a while."]
         .Sentinel => { for x in SENTINEL_HELP { v.push(x.clone()) } }
         _ => return false
@@ -305,7 +309,7 @@ fn cmd_hello(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Ou
     o.bulk(b"id")
     o.len(cn.id)
     o.bulk(b"mode")
-    o.bulk(if srv.sentry.on { b"sentinel"[..] } else { b"standalone"[..] })
+    o.bulk(if srv.sentry.on { b"sentinel"[..] } else if srv.circle.on { b"cluster"[..] } else { b"standalone"[..] })
     if !srv.sentry.on {
         o.bulk(b"role")
         o.bulk(if stand(srv) == ALONE { b"master"[..] } else { b"replica"[..] })
@@ -974,6 +978,7 @@ pub fn apply_conf(srv: Server, mut cx: Cx, pairs: Vec<(str, str)>, mut w: engine
     if cx.conf.maxmemory > 0 && w.held.len() == 0 { std.sync.Atomic.store(srv.used, count_used(srv).to_i64(), .Relaxed); if over(srv, cx) { let _ = make_room(srv, mut cx) } }
     trim_copies(srv, mut cx, mut w)
     count_good(srv, cx)
+    if srv.circle.on { new_terms(srv, cx.conf); wake_weaver(srv) }
 }
 
 // ---- MEMORY ----
@@ -1085,29 +1090,6 @@ fn cmd_slowlog(srv: Server, a: engine.Args, mut o: engine.Out, any: bool) fails 
             }
         }
     }
-}
-
-fn cmd_cluster(srv: Server, a: engine.Args, mut o: engine.Out) fails { engine.Bad } {
-    if a.is(1, b"info") { o.verbatim("cluster_enabled:0\r\n"); return }
-    if a.is(1, b"keyslot") && a.n() == 3 { o.int(key_slot(a.get(2))); return }
-    if a.is(1, b"myid") { o.bulk(srv.run_id); return }
-    fail engine.Bad { msg: "ERR This instance has cluster support disabled" }
-}
-
-/// CRC16 (XMODEM) of the key, or of what stands between the first braces.
-fn key_slot(k: [u8]) -> i64 {
-    let d = k
-    for i in 0..k.len() {
-        if k[i] != '{' { continue }
-        for j in (i + 1)..k.len() { if k[j] == '}' { if j > i + 1 { d = k[i + 1..j] }; break } }
-        break
-    }
-    let crc: u32 = 0
-    for c in d {
-        crc = crc ^ (c.to_u32() << 8)
-        for _ in 0..8 { crc = if (crc & 0x8000) != 0 { ((crc << 1) ^ 0x1021) & 0xffff } else { (crc << 1) & 0xffff } }
-    }
-    (crc % 16384).to_i64()
 }
 
 // ---- ACL ----

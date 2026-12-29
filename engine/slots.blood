@@ -202,53 +202,115 @@ pub const G_NOBODY: u8 = 128
 pub const ASKS: u8 = 1         // this comes from a client, so slots matter
 pub const ASKING: u8 = 2       // another server has sent it here for one command
 pub const READS: u8 = 4        // it does not mind old data
+pub const QUEUES: u8 = 8       // the command waits for EXEC
+pub const WAITS: u8 = 16       // the client has waited here for a key
+pub const HEARS: u8 = 32       // channels work when the cluster is down
 
 /// What becomes of a command for a slot.
 @derive(Copy, Eq) pub enum Fate { Serve, Cross, Again, Down, OnlyReads, Nobody, Moved, Ask, Wait }
 
-/// Decides in the order in which Valkey does. `odd` is for what involves another database.
-fn judge(g: u8, gate: u8, second: bool, write: bool, odd: bool, many: bool, have: u64, miss: u64) -> Fate {
-    if (g & G_NOBODY) != 0 { return .Nobody }
-    let reads = (gate & READS) != 0
-    let leaving = (g & G_LEAVING) != 0 && ((g & G_MINE) != 0 || ((g & G_LEAD) != 0 && reads))
-    let coming = !leaving && (g & G_COMING) != 0 && (!second || reads)
-    if (leaving || coming) && odd { return .Again }
-    if (g & G_DOWN) != 0 { return .Down }
-    if (g & G_READS) != 0 && write { return .OnlyReads }
-    if leaving && miss > 0 { return if have > 0 { .Again } else { .Ask } }
-    if coming && (gate & ASKING) != 0 { return if many && miss > 0 { .Again } else { .Serve } }
-    if reads && !write && second && (g & G_LEAD) != 0 { return .Serve }
-    if (g & G_MINE) == 0 { return .Moved }
-    if write && (g & G_FROZEN) != 0 { .Wait } else { .Serve }
+/// What counts of a command, or of a whole transaction, to say who serves it.
+pub struct Need {
+    none: bool = true           // no keys so far
+    slot: u64 = 0
+    cross: bool = false         // keys in several slots
+    write: bool = false
+    chan: bool = false          // it is about channels
+    odd: bool = false           // it involves another database
+    script: bool = false        // which may write
+    mover: bool = false         // MIGRATE
+    first: Vec<u8> = []
+    many: bool = false          // several different keys
+    names: Vec<(u64, Vec<u8>)> = [] // the keys, and their databases
 }
 
-/// Whether a command cannot be served here. Then `c.fate` says why, and `c.slot` which slot this is about.
-/// `at` is where its keys are, all of them in one slot.
-@cold
-fn Shard.turns_away(s: Shard, mut c: Call, sp: Spec, a: Args, at: [u64]) -> bool {
-    let slot = slot_of(a.get(at[0]))
-    let g = s.gates[s.place(slot)]
-    let (have, miss, many): (u64, u64, bool) = (0, 0, false)
-    if (g & (G_LEAVING | G_COMING)) != 0 {
-        for i in at {
-            if s.lives(c.db, a.get(i), c.now) { have += 1 } else { miss += 1 }
-            if !a.get(i).eq(a.get(at[0])) { many = true }
-        }
+/// Adds a command to it.
+pub fn Need.add(mut n: Need, db: u64, sp: Spec, a: Args, at: [u64]) {
+    if (sp.flags & W) != 0 || sp.id == .Migrate { n.write = true }
+    if (sp.flags & SCR) != 0 { n.script = true }
+    if sp.id == .Migrate { n.mover = true }
+    if sp.id == .Spublish || sp.id == .Ssubscribe || sp.id == .Sunsubscribe { n.chan = true }
+    if sp.id == .Move || (sp.id == .Copy && copies_away(a, db)) { n.odd = true }
+    for i in at {
+        let k = a.get(i)
+        let slot = slot_of(k)
+        if n.none { n.none = false; n.slot = slot; n.first = own(k) }
+        else { if slot != n.slot { n.cross = true }; if !n.first.view_of().eq(k) { n.many = true } }
+        if !n.chan { n.names.push((db, own(k))) }
     }
-    let odd = sp.id == .Move || (sp.id == .Copy && a.is(3, b"db") && a.n() > 4 && parse_int(a.get(4)) != .Some(c.db.to_i64()))
-    c.fate = judge(g, c.gate, s.second, (sp.flags & W) != 0, odd, many, have, miss)
-    c.slot = slot
+}
+
+fn copies_away(a: Args, db: u64) -> bool {
+    for i in 3..a.n() { if a.is(i, b"db") && i + 1 < a.n() { return parse_int(a.get(i + 1)) != .Some(db.to_i64()) } }
+    false
+}
+
+/// Decides in the order in which Valkey does.
+fn judge(n: Need, g: u8, gate: u8, second: bool, have: u64, miss: u64) -> Fate {
+    if (g & G_NOBODY) != 0 { return .Nobody }
+    let reads = (gate & READS) != 0
+    let leaving = (g & G_LEAVING) != 0 && (!second || reads) && (gate & WAITS) == 0
+    let coming = !leaving && (g & G_COMING) != 0 && (!second || reads)
+    if (leaving || coming) && n.odd && (gate & QUEUES) == 0 { return .Again }
+    if (g & (G_DOWN | G_READS)) != 0 {
+        if n.chan { if (gate & HEARS) == 0 { return .Down } }
+        else if (g & G_DOWN) != 0 { return .Down }
+        else if n.write { return .OnlyReads }
+    }
+    if n.mover && !second && (g & (G_LEAVING | G_COMING)) != 0 { return .Serve }
+    if leaving && miss > 0 { return if have > 0 { .Again } else { .Ask } }
+    if coming && (gate & WAITS) != 0 { return .Serve }
+    if coming && (gate & ASKING) != 0 { return if n.many && miss > 0 { .Again } else { .Serve } }
+    if second && (g & G_LEAD) != 0 && (n.chan || (reads && !n.write)) { return .Serve }
+    if (g & G_MINE) == 0 { return .Moved }
+    if (n.write || n.script) && !n.mover && (g & G_FROZEN) != 0 { .Wait } else { .Serve }
+}
+
+/// Whether something cannot be served by this shard, which has the slot.
+@cold
+fn Shard.rules_out(s: Shard, mut c: Call, n: Need) -> bool {
+    let g = s.gates[s.place(n.slot)]
+    let (have, miss): (u64, u64) = (0, 0)
+    if (g & (G_LEAVING | G_COMING)) != 0 && (c.gate & QUEUES) == 0 { for x in n.names { if s.lives(x.0, x.1, c.now) { have += 1 } else { miss += 1 } } }
+    c.slot = n.slot
+    c.fate = judge(n, g, c.gate, s.second, have, miss)
     c.fate != .Serve
 }
 
-/// The same for a command that is not run by a shard. The one with the slot is asked.
-pub fn Db.turns_away(db: Db, mut c: Call, sp: Spec, a: Args, at: [u64]) -> bool {
-    if at.len() == 0 { return false }
-    c.slot = slot_of(a.get(at[0]))
-    for i in at { if slot_of(a.get(i)) != c.slot { c.fate = .Cross; return true } }
+/// Whether a command with one key, which is in this shard, cannot be served here. Then `c.fate` says why, and
+/// `c.slot` which slot this is about.
+@cold
+fn Shard.turns_away(s: Shard, mut c: Call, sp: Spec, a: Args, at: [u64]) -> bool {
+    let n = Need {}
+    n.add(c.db, sp, a, at)
+    s.rules_out(mut c, n)
+}
+
+/// The same for anything, while its shard may be held already.
+pub fn Db.turns_away(db: Db, w: World, mut c: Call, n: Need) -> bool {
+    if n.none { return false }
+    if n.cross { c.fate = .Cross; c.slot = n.slot; return true }
+    let i = n.slot & db.mask
+    if w.held.len() > 0 && w.covers_shard(i) { return w.held[w.at[i].to_u64()][0].rules_out(mut c, n) }
     let no = false
-    db.on(c.slot & db.mask) { mut s => no = s.gates[s.place(c.slot)] != G_MINE && s.turns_away(mut c, sp, a, at) }
+    db.on(i) { mut s => no = s.rules_out(mut c, n) }
     no
+}
+
+/// And for one command whose shards are held.
+fn World.turns_away(w: World, mut c: Call, sp: Spec, a: Args) -> bool {
+    let at: Vec<u64> = []
+    if (try keys_of(sp, a, mut at)).is_err() || at.len() == 0 { return false }
+    // All in one slot, and that one ours, is how it nearly always is.
+    let slot = slot_of(a.get(at[0]))
+    let one = true
+    for i in 1..at.len() { if slot_of(a.get(at[i])) != slot { one = false; break } }
+    if one && w.covers_shard(slot & w.mask) { let s = w.held[w.at[slot & w.mask].to_u64()][0]; if s.gates[s.place(slot)] == G_MINE { return false } }
+    let n = Need {}
+    n.add(c.db, sp, a, at)
+    if n.cross { c.fate = .Cross; c.slot = n.slot; return true }
+    if !w.covers_shard(n.slot & w.mask) { return false }
+    w.held[w.at[n.slot & w.mask].to_u64()][0].rules_out(mut c, n)
 }
 
 /// What a server knows of a slot by now.
@@ -258,6 +320,9 @@ pub fn Db.gate(db: Db, slot: u64) -> u8 { let g: u8 = 0; db.on(slot & db.mask) {
 pub fn Db.freeze(db: Db, slot: u64, on: bool) {
     db.on(slot & db.mask) { mut s => let n = s.place(slot); s.gates[n] = if on { s.gates[n] | G_FROZEN } else { s.gates[n] & (255 - G_FROZEN) } }
 }
+
+/// Whether clients who wait for a key of such a slot have to go. While it only moves, they stay.
+pub fn turns_out(g: u8) -> bool { (g & (G_MINE | G_COMING)) == 0 || (g & (G_DOWN | G_READS)) != 0 }
 
 /// Who has the slots of this shard has changed. Clients who wait for keys that are not served any more are
 /// to look again. Answers which slots a primary has lost for good, whose keys have to go.
@@ -269,11 +334,11 @@ pub fn Shard.regate(mut s: Shard, mut c: Call, gates: [u8], second: bool) -> Vec
         let old = s.gates[i]
         let new = gates[(i << s.shift) | s.id] | (old & G_FROZEN)
         if old == new { continue }
-        if new != G_MINE { news = true }
+        if turns_out(new) { news = true }
         if (old & (G_MINE | G_COMING)) != 0 && (new & (G_MINE | G_COMING | G_NOBODY)) == 0 && !second { lost.push(i * n + s.id) }
         s.gates[i] = new
     }
     s.second = second
-    if news { for w in s.wait.ents { if s.gates[s.place(slot_of(w.k.view_of()[1..w.k.len()]))] != G_MINE && !c.ready.contains(w.k) { c.ready.push(w.k.clone()) } } }
+    if news { for w in s.wait.ents { if turns_out(s.gates[s.place(slot_of(w.k.view_of()[1..w.k.len()]))]) && !c.ready.contains(w.k) { c.ready.push(w.k.clone()) } } }
     lost
 }

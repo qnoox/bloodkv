@@ -1,0 +1,301 @@
+/// A server that is one of a cluster: what its threads share of that, what CLUSTER says, and where clients
+/// are sent whose keys are elsewhere. The rules are in the package `cluster`; the thread that lives by them
+/// and talks to the others is in `bus.blood`.
+///
+/// Every shard knows of each of its slots who may use it, see `engine/slots.blood`. That is looked at under
+/// the lock of the shard, so nothing is ever done for a slot that has just gone. Only when the answer is not
+/// "everybody" does anyone ask for `state`, to say where to go. Whoever has that lock never waits for one of
+/// a shard; the other way around is fine.
+namespace server
+
+pub struct Circle {
+    on: bool                                    // this server is one of a cluster; that never changes
+    state: std.sync.Mutex<Vec<cluster.Mesh>>    // one, when it is
+    asks: std.sync.Mutex<Vec<Motion>>
+    words: std.sync.Mutex<Vec<Shout>>
+    waker: std.sync.Mutex<Vec<std.sys.Waker>>
+    doors: std.sync.Mutex<Vec<i32>>             // where other members come in
+    still: std.sync.Atomic<u64>                 // how much there is, once nothing changes any more for a handover
+    held: std.sync.Atomic<u64>                  // clients wait for a slot that is about to be ours
+    frozen: std.sync.Mutex<Vec<u64>>            // slots that do not change just now, each as often as somebody wants that
+}
+
+/// A command that changes what we know of the cluster.
+pub struct Motion { to: u64, args: Vec<Vec<u8>>, facts: cluster.Facts }
+
+/// Something published, for the others.
+pub struct Shout { chan: Vec<u8>, msg: Vec<u8>, shard: bool }
+
+pub fn Circle.new(move start: Vec<cluster.Mesh>, move doors: Vec<i32>) -> Circle {
+    Circle { on: start.len() > 0, state: std.sync.Mutex.new(move start), asks: std.sync.Mutex.new([]), words: std.sync.Mutex.new([]), waker: std.sync.Mutex.new(Vec.new_linear()), doors: std.sync.Mutex.new(move doors), still: std.sync.Atomic.new(0), held: std.sync.Atomic.new(0), frozen: std.sync.Mutex.new([]) }
+}
+
+pub fn Circle.close(move c: Circle) {
+    let Circle { state, asks, words, waker, doors, still, held, frozen, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move state)
+    let _ = std.sync.Mutex.into_inner(move asks)
+    let _ = std.sync.Mutex.into_inner(move words)
+    { let v = std.sync.Mutex.into_inner(move waker); v.drain_with { move w => std.sys.Waker.release(move w) } }
+    let _ = std.sync.Mutex.into_inner(move doors)
+    let _ = std.sync.Atomic.into_inner(move still)
+    let _ = std.sync.Atomic.into_inner(move held)
+    let _ = std.sync.Mutex.into_inner(move frozen)
+}
+
+pub fn wake_weaver(srv: Server) { std.sync.Mutex.with(srv.circle.waker) { mut w => let v = w.view_linear(); if v.len() > 0 { v[0].wake() } } }
+
+/// Looks at or changes what we know of the cluster. Only when this server is in one.
+pub fn with_mesh(srv: Server, f: (mut cluster.Mesh) -> ()) { std.sync.Mutex.with(srv.circle.state) { mut v => f(mut v[0]) } }
+
+// ---- who is served here ----
+
+/// What a client has said that matters for slots. 0 when they do not.
+@inline
+pub fn Conn.pass(cn: Conn, cx: Cx, id: engine.Cmd) -> u8 {
+    if !cx.conf.cluster || cn.led { return 0 }
+    engine.ASKS | (if cn.asks > 0 || id == .RestoreAsking { engine.ASKING } else { 0 }) | (if cn.reads { engine.READS } else { 0 }) | (if cx.conf.mesh.pubsub_down { engine.HEARS } else { 0 })
+}
+
+pub fn Conn.facts(cn: Conn) -> cluster.Facts { cluster.Facts { tls: cn.veil.len() > 0, v6: cn.now.addr.starts_with("["), v3: cn.o.v3, caller: cn.now.addr.clone() } }
+
+/// What to tell somebody whose command is not for this server, see `c.fate`. Empty when it is, only not at
+/// this very moment.
+pub fn way_to(srv: Server, c: engine.Call, f: cluster.Facts) -> str {
+    let why = ""
+    let j = c.slot
+    match c.fate {
+        .Cross => return CROSS
+        .Again => return "TRYAGAIN Multiple keys request during rehashing of slot"
+        .Down => return "CLUSTERDOWN The cluster is down"
+        .OnlyReads => return "CLUSTERDOWN The cluster is down and only accepts read commands"
+        .Nobody | .Moved => with_mesh(srv) { mut m =>
+            let i = m.owner[j]
+            if i == cluster.NONE { why = "CLUSTERDOWN Hash slot not served" } else if i != cluster.ME { why = m.elsewhere("MOVED", j, i, f) }
+        }
+        .Ask => with_mesh(srv) { mut m => if m.leaving.get_view(j) is .Some(i) { why = m.elsewhere("ASK", j, i, f) } }
+        .Wait | .Serve => {}
+    }
+    if why.len() == 0 { std.sync.Atomic.store(srv.circle.held, 1, .SeqCst); wake_weaver(srv) }
+    why
+}
+
+const CROSS: str = "CROSSSLOT Keys in request don't hash to the same slot"
+
+/// Sends a client to where its command belongs, or has it wait until that is clear.
+@cold
+fn point_away(srv: Server, cx: Cx, mut cn: Conn) {
+    let why = way_to(srv, cx.c, cn.facts())
+    if why.len() == 0 { cn.now.held = true } else { refuse(mut cn, why) }
+}
+
+/// Whether a command that no shard runs, or that does not run at once, is for somebody else. Then it has its
+/// answer.
+@cold
+fn astray(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args) -> bool {
+    if !find_fate(srv, mut cx, cn, sp, a) { return false }
+    if sp.id != .Exec { point_away(srv, cx, mut cn); return true }
+    let why = way_to(srv, cx.c, cn.facts())
+    if why.len() == 0 { cn.now.held = true } else { cn.unqueue(); cn.unwatch(srv); cn.o.err(why) }
+    true
+}
+
+/// Whether a script has to wait for its keys, before it asks for all the data.
+@cold
+fn too_early(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args) -> bool {
+    if find_fate(srv, mut cx, cn, sp, a) && way_to(srv, cx.c, cn.facts()).len() == 0 { cn.now.held = true }
+    cn.now.held
+}
+
+/// Looks up what becomes of a command. False when it can be served.
+fn find_fate(srv: Server, mut cx: Cx, cn: Conn, sp: engine.Spec, a: engine.Args) -> bool {
+    if cn.led { return false }
+    let n = engine.Need {}
+    if sp.id == .Exec { if !cn.multi || cn.bad { return false }; cn.needs(srv, mut n) } else {
+        let at: Vec<u64> = []
+        if (try engine.keys_of(sp, a, mut at)).is_err() || at.len() == 0 { return false }
+        n.add(cn.db, sp, a, at)
+    }
+    let none = engine.World.none(srv.db)
+    cx.c.db = cn.db
+    cx.c.fate = .Serve
+    cx.c.gate = cn.pass(cx, sp.id) | if cn.multi && !runs_in_multi(sp.id) { engine.QUEUES } else { 0 }
+    let away = srv.db.turns_away(none, mut cx.c, n)
+    cx.c.gate = 0
+    away
+}
+
+/// What all commands of a transaction need together.
+fn Conn.needs(cn: Conn, srv: Server, mut n: engine.Need) {
+    let from: u64 = 0
+    let at: Vec<u64> = []
+    for k in cn.qn {
+        let a = engine.Args { d: cn.qd, v: cn.qv[from..from + k] }
+        from += k
+        let sp = engine.spec(srv.db.lookup(a.get(0)) ?? 0)
+        if (try engine.keys_of(sp, a, mut at)).is_ok() { n.add(cn.db, sp, a, at) }
+    }
+}
+
+/// Why a script may not do what it wants to, in a cluster.
+fn astray_script(c: engine.Call, name: [u8]) -> str {
+    match c.fate {
+        .OnlyReads => "ERR Script attempted to execute a write command while the cluster is down and readonly"
+        .Down => "ERR Script attempted to execute a command while the cluster is down"
+        .Cross => "ERR Command '${engine.lower(name)}' in script attempted to access keys that don't hash to the same slot"
+        .Again | .Wait => "ERR Unable to execute command '${engine.lower(name)}' in script because undeclared keys were accessed during rehashing of the slot"
+        .Nobody => "ERR Script attempted to access a slot not served"
+        _ => "ERR Script attempted to access a non local key in a cluster node"
+    }
+}
+
+// ---- CLUSTER ----
+
+const NO_CLUSTER: str = "ERR This instance has cluster support disabled"
+
+fn cmd_cluster(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) fails { engine.Bad } {
+    let n = a.n()
+    if a.is(1, b"keyslot") && n == 3 { o.len(engine.slot_of(a.get(2))); return }
+    if !srv.circle.on {
+        if a.is(1, b"info") { o.verbatim("cluster_enabled:0\r\n"); return }
+        if a.is(1, b"myid") { o.bulk(srv.run_id); return }
+        fail engine.Bad { msg: NO_CLUSTER }
+    }
+    if a.is(1, b"countkeysinslot") && n == 3 {
+        let j = a.int(2)?
+        if j < 0 || j >= engine.SLOTS.to_i64() { fail engine.Bad { msg: "ERR Invalid slot" } }
+        let k: u64 = 0
+        with_slot(srv, mut w, j.to_u64()) { mut s => k = s.slot_keys(cn.db, j.to_u64()) }
+        o.len(k)
+        return
+    }
+    if a.is(1, b"getkeysinslot") && n == 4 {
+        let (j, most) = (a.int(2)?, a.int(3)?)
+        if j < 0 || j >= engine.SLOTS.to_i64() || most < 0 { fail engine.Bad { msg: "ERR Invalid slot or number of keys" } }
+        let v: Vec<Vec<u8>> = []
+        with_slot(srv, mut w, j.to_u64()) { mut s => v = s.keys_in(cn.db, j.to_u64(), most.to_u64()) }
+        o.arr(v.len())
+        for k in v { o.bulk(k) }
+        return
+    }
+    if a.is(1, b"flushslot") && (n == 3 || n == 4) {
+        let j = cluster.slot_arg(a.get(2))?
+        if n == 4 && !a.is(3, b"async") && !a.is(3, b"sync") { fail engine.Bad { msg: engine.SYNTAX } }
+        if stand(srv) != ALONE { fail engine.Bad { msg: engine.READONLY } }
+        with_slot(srv, mut w, j) { mut s => let _ = s.empty_slot(mut cx.c, j, std.u64.MAX) }
+        cx.c.nested = w.held.len() > 0
+        o.ok()
+        return
+    }
+    if a.is(1, b"slot-stats") { slot_stats(srv, cn, a, mut w, mut o)?; return }
+    let f = cn.facts()
+    let alters = cluster.changes(a.get(1))
+    if alters && w.held.len() == 0 {
+        // The thread that talks to the others does it, and answers when it has taken effect.
+        let v: Vec<Vec<u8>> = []
+        for i in 0..n { v.push(engine.own(a.get(i))) }
+        cn.blocked = true
+        let to = cn.to
+        std.sync.Mutex.with(srv.circle.asks) { mut l => l.push(Motion { to, args: v.clone(), facts: f.clone() }) }
+        wake_weaver(srv)
+        return
+    }
+    if alters {
+        for s in w.held { for d in 0..s[0].ks.len() { f.keys += s[0].ks[d].len() } }
+        if a.is(1, b"setslot") && n > 2 { let j = cluster.slot_arg(a.get(2))?; with_slot(srv, mut w, j) { mut s => for d in 0..s.ks.len() { f.held += s.slot_keys(d, j) } } }
+    }
+    let known = false
+    let bad: Option<str> = .None
+    let now = cx.c.now
+    with_mesh(srv) { mut m => try { if alters { m.now = now }; known = m.ask(a, f, mut o)? } catch { engine.Bad { msg } => bad = .Some(msg.clone()) } }
+    if bad is .Some(msg) { fail engine.Bad { msg } }
+    if !known { fail bad_sub(a) }
+    if alters { wake_weaver(srv) }
+}
+
+/// The shard that has a slot, be it held already or not.
+fn with_slot(srv: Server, mut w: engine.World, slot: u64, f: (mut engine.Shard) -> ()) {
+    let i = slot & srv.db.mask
+    if w.held.len() > 0 && w.covers_shard(i) { let j = w.at[i].to_u64(); f(mut w.held[j][0]) } else { srv.db.on(i, f) }
+}
+
+fn keys_there(srv: Server, mut w: engine.World, j: u64) -> u64 { let k: u64 = 0; with_slot(srv, mut w, j) { mut s => for d in 0..s.ks.len() { k += s.slot_keys(d, j) } }; k }
+
+/// `CLUSTER SLOT-STATS`: how many keys our slots have.
+fn slot_stats(srv: Server, cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) fails { engine.Bad } {
+    let n = a.n()
+    let mine: Vec<bool> = Vec.filled(engine.SLOTS, false)
+    with_mesh(srv) { mut m => let lead = m.lead_of(cluster.ME); for j in 0..engine.SLOTS { if m.owner[j] == lead { mine[j] = true } } }
+    let rows: Vec<(u64, u64)> = []
+    if a.is(2, b"slotsrange") && n == 5 {
+        let (from, to) = (cluster.slot_arg(a.get(3))?, cluster.slot_arg(a.get(4))?)
+        if from > to { fail engine.Bad { msg: "ERR Start slot number $from is greater than end slot number $to" } }
+        for j in from..to + 1 { if mine[j] { rows.push((j, keys_there(srv, mut w, j))) } }
+    } else if a.is(2, b"orderby") && n >= 4 {
+        if !a.is(3, b"key-count") { fail engine.Bad { msg: "ERR Unrecognized sort metric for ORDERBY." } }
+        let (most, down): (u64, bool) = (engine.SLOTS, true)
+        let i: u64 = 4
+        while i < n {
+            if a.is(i, b"limit") && i + 1 < n {
+                let k = engine.parse_int(a.get(i + 1)) ?? 0
+                if k < 1 || k > engine.SLOTS.to_i64() { fail engine.Bad { msg: "ERR Limit has to lie in between 1 and 16384 (maximum number of slots)." } }
+                most = k.to_u64()
+                i += 2
+            } else if a.is(i, b"asc") || a.is(i, b"desc") { down = a.is(i, b"desc"); i += 1 } else { fail engine.Bad { msg: engine.SYNTAX } }
+        }
+        for j in 0..engine.SLOTS { if mine[j] { rows.push((j, keys_there(srv, mut w, j))) } }
+        rows.sort_by { x, y => if x.1 == y.1 { if x.0 < y.0 { .Less } else { .Greater } } else if (x.1 < y.1) != down { .Less } else { .Greater } }
+        rows.truncate(most)
+    } else { fail bad_sub(a) }
+    o.arr(rows.len())
+    for r in rows { o.arr(2); o.len(r.0); o.map(1); o.bulk("key-count"); o.len(r.1) }
+}
+
+const CLUSTER_HELP: [str; 57] = [
+    "ADDSLOTS <slot> [<slot> ...]", "    Give slots to this node.",
+    "ADDSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]", "    Give ranges of slots to this node.",
+    "BUMPEPOCH", "    Advance the epoch of this node.",
+    "COUNT-FAILURE-REPORTS <node-id>", "    How many nodes say that a node is gone.",
+    "COUNTKEYSINSLOT <slot>", "    The number of keys in a slot.",
+    "DELSLOTS <slot> [<slot> ...]", "    Forget who has these slots.",
+    "DELSLOTSRANGE <start slot> <end slot> [<start slot> <end slot> ...]", "    Forget who has these ranges of slots.",
+    "FAILOVER [FORCE|TAKEOVER]", "    Have this replica take over from its primary.",
+    "FLUSHSLOT <slot> [ASYNC|SYNC]", "    Delete all keys of a slot.",
+    "FLUSHSLOTS", "    Take all slots from this node.",
+    "FORGET <node-id>", "    Remove a node from the cluster.",
+    "GETKEYSINSLOT <slot> <count>", "    Names of keys in a slot.",
+    "INFO", "    How the cluster is.",
+    "KEYSLOT <key>", "    The slot of a key.",
+    "LINKS", "    The connections between this node and the others.",
+    "MEET <ip> <port> [<bus-port>]", "    Connect to another node.",
+    "MYID", "    The ID of this node.",
+    "MYSHARDID", "    The ID that this node has in common with its replicas or its primary.",
+    "NODES", "    The cluster as this node sees it, a line for each node:", "    <id> <ip:port@bus-port[,hostname]> <flags> <primary> <pings> <pongs> <epoch> <link> <slot> ...",
+    "REPLICAS <node-id>", "    The replicas of a node.",
+    "REPLICATE <node-id>", "    Make this node a replica of another one.",
+    "RESET [HARD|SOFT]", "    Have this node forget the cluster (default: soft).",
+    "SAVECONFIG", "    Write what is known of the cluster to disk.",
+    "SET-CONFIG-EPOCH <epoch>", "    Set the epoch of a new node.",
+    "SETSLOT <slot> (IMPORTING <node-id>|MIGRATING <node-id>|STABLE|NODE <node-id>)", "    Say who has a slot, or that it is moving.",
+    "SHARDS", "    Which slots which shards have, and their nodes.",
+    "SLOT-STATS (SLOTSRANGE <start slot> <end slot>|ORDERBY key-count [LIMIT <n>] [ASC|DESC])", "    How many keys there are in the slots of this node.",
+    "SLOTS", "    Which slots which nodes have.",
+]
+
+// ---- at the start ----
+
+/// Reads what this server knew of the cluster when it stopped, or makes it a new one.
+pub fn recall(conf: Conf, now: i64, seed: u64) -> cluster.Mesh needs { std.sys.Fs } fails { engine.Bad } {
+    let path = in_dir(conf, conf.nodes_file)
+    let text = try { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } catch { std.sys.IoError { kind, .. } => { if kind != .NotFound { fail engine.Bad { msg: "cannot read the cluster config file $path: $kind" } }; "" } }
+    let m = cluster.Mesh.new("", "", now, seed, conf.mesh)
+    if text.len() > 0 { m = try { cluster.Mesh.load(text, now, seed, conf.mesh)? } catch { cluster.Torn { why } => fail engine.Bad { msg: "Unrecoverable error: $why" } } } else {
+        let (name, shard) = (m.new_name(), m.new_name())
+        m = cluster.Mesh.new(name, shard, now, m.seed, conf.mesh)
+        m.dirty = true
+    }
+    // Before anybody comes: that it can be written is certain.
+    try { write_whole(path, m.file())? } catch { std.sys.IoError { kind, .. } => fail engine.Bad { msg: "Could not write the cluster config file $path: $kind" } }
+    m
+}
+
+fn in_dir(conf: Conf, path: str) -> str { if path.starts_with("/") { path.clone() } else { "${conf.dir}/$path" } }
