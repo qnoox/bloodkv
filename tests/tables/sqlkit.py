@@ -1,5 +1,5 @@
 """What the tests of SQL share: asking `desk sql`, and asking the real DuckDB the same."""
-import json, os, re, subprocess, tempfile
+import json, os, re, resource, subprocess, tempfile
 
 
 class Answer:
@@ -12,6 +12,11 @@ class Answer:
         return "! " + self.bad if self.bad is not None else f"{list(zip(self.names, self.types))} {self.rows[:8]} {self.count or ''}"
 
 
+def lean():
+    """A question that takes too much memory must not take the machine with it."""
+    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
+
+
 def ours(desk, texts, limit=60, threads=1):
     """Runs all texts in one database. A text that was never answered, because the program ended, is None."""
     pre = [f"set threads={threads}"] if threads != 1 else []
@@ -20,7 +25,7 @@ def ours(desk, texts, limit=60, threads=1):
         f.write(said.encode())
         f.seek(0)
         try:
-            p = subprocess.run([desk, "sql"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit)
+            p = subprocess.run([desk, "sql"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=limit, preexec_fn=lean)
             out, how = p.stdout, p.returncode
         except subprocess.TimeoutExpired as e:
             out, how = e.stdout or b"", "too long"
@@ -69,7 +74,7 @@ def real(con, text):
             r = con.execute(text)
             d = r.description or []
             a.names, a.types = [x[0] for x in d], [str(x[1]) for x in d]
-            a.rows = [tuple(None if x is None else str(x) for x in y) for y in r.fetchall()] if d else []
+            a.rows = [tuple(None if x is None else str(x).lower() if isinstance(x, bool) else str(x) for x in y) for y in r.fetchall()] if d else []
             if a.names == ["Count"]:
                 a.count = int(a.rows[0][0]) if a.rows else -1
                 a.names, a.types, a.rows = [], [], []
