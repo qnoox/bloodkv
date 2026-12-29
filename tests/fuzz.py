@@ -1321,7 +1321,7 @@ def script():
         if len(c) < 2 or c[0] == "MULTI" or "LEX" in c[0] or "BYLEX" in c: continue
         n = len(inner) + 1
         if R.random() < 0.15:
-            a, b = call(c), call(next((d for d in (R.choice(fam)() for _ in range(30)) if d[0] == c[0] and len(d) == len(c)), c))
+            a, b = call(c), call(next((d for d in (R.choice(fam)() for _ in range(30)) if d[0] == c[0] and len(d) == len(c) and ("ALPHA" in d) == ("ALPHA" in c)), c))
             lines.append("if redis.call('exists', %s) == 1 then r[%d] = %s else r[%d] = %s end" % (word("s1"), n, a, n, b))
         elif R.random() < 0.1 and "FLOAT" not in c[0]: lines.append("local k = %s for i = 1, 3 do r[%d] = redis.pcall('%s', k%s) end" % (word("s1"), n, c[0], "".join(", " + word(x) for x in c[2:])))
         # What is in other keys does not add up to the letter, see `exact`.

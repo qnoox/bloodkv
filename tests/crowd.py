@@ -195,9 +195,15 @@ def play(steps):
         raise e
 
 
+def forgotten(cmds):
+    """Valkey wakes nobody when a list or a sorted set takes the place of something of another kind (SORT ... STORE over a
+    stream). Then a client waits for what is there already. Redis 8 serves it, and so do we."""
+    return "valkey_version" in ABOUT and any(str(THEIRS.boss.call("TYPE", k)).strip("b'") == ("zset" if c[0][:2] == "BZ" else "list") for c in cmds if c[0][0] == "B" for k in c[1:] if isinstance(k, str) and k[0] in "lzx" and len(k) == 2)
+
+
 def act(steps, at):
     for s in SIDES: s.fresh()
-    p, behind = [None] * CLIENTS, []
+    p, behind, asked = [None] * CLIENTS, [], {}
     for n, (i, cmds) in enumerate(steps):
         at[0] = n
         # A client with more to do behind something it waits for: when it gets that, it runs on next to the others,
@@ -211,6 +217,7 @@ def act(steps, at):
             if cmds[0] != ["MULTI"]: cmds = cmds[:1]
         if waits and blocks and cmds[0] != ["MULTI"]: cmds = cmds[:blocks[0] + 1]
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
+        if blocks and i not in waits: asked[i] = cmds
         # One that gives up by itself: wait until it has.
         short = 0.02 in cmds[0] and not (p[i] and "b" in p[i]["flags"])
         for s in SIDES:
@@ -226,6 +233,7 @@ def act(steps, at):
             quiet = not a[i][0] and not a[i][1] and p[i] and "b" not in p[i]["flags"]
             if a == b and p == q and not quiet and not (short and p[i] and "b" in p[i]["flags"]): break
             if time.time() > end:
+                if any("b" in q[k]["flags"] and "b" not in p[k]["flags"] and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
                 why = [] if not quiet else ["client %d hears nothing, and does not wait for anything" % i]
                 for k in range(CLIENTS):
                     if a[k] != b[k]:
