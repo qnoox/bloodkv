@@ -46,6 +46,9 @@ async function start({ module, flag }) {
   den = m.page_open();
 }
 
+/** What the server says. Whole numbers that JavaScript would round stay texts. */
+const read = (d) => JSON.parse(out.decode(d), (k, v, c) => (typeof v === "number" && Number.isInteger(v) && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source) ? c.source : v));
+
 /** Asks the server. `null` when there is none. */
 async function there(body) {
   if (!server) return null;
@@ -67,7 +70,7 @@ async function ask({ query, params, rows, ms, as_of, here, readonly }) {
     if (!server) throw new Error(lost ? a.error : "Catalog Error: there is no server here whose keys could be shown");
     if (!asked) {
       asked = true;
-      const d = JSON.parse(out.decode(await there(JSON.stringify({ query, params, as_of, readonly }))));
+      const d = read(await there(JSON.stringify({ query, params, as_of, readonly })));
       if (d.result) return { ...d.result, count: d.result.rows.length, there: true };
       if (lost) throw new Error(only(d.error) ? a.error : d.error);
       if (!only(d.error)) throw new Error(d.error.replace(/^ERR /, ""));
@@ -83,7 +86,7 @@ const does = {
   files({ add = [], drop = [] }) { for (const k of drop) files.delete(k); for (const [k, f] of add) files.set(k, f); return [...files].map(([name, f]) => ({ name, size: f.size })); },
   server(x) { server = x; },
   /** Asks the server alone. */
-  async far({ query }) { const d = JSON.parse(out.decode(await there(JSON.stringify({ query, readonly: true })))); if (d.error) throw new Error(d.error); return d.result; },
+  async far({ query }) { const d = read(await there(JSON.stringify({ query, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
   /** Where each statement begins and ends, counted in characters. */
   split({ text }) {
     const v = JSON.parse(out.decode(take(lend(text, (p, n) => m.page_split(den, p, n)))));

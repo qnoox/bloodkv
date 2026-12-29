@@ -107,7 +107,7 @@ def test_the_past():
         c.call("HSET", "h", "v", 1)
         time.sleep(1.1); t = time.time(); time.sleep(0.1)
         c.call("HSET", "h", "v", 2); c.call("HSET", "h2", "v", 3)
-        eq(ask(c, "SELECT now.v, then.v FROM hashes('h') now JOIN hashes('*', as_of = '%.3f') then USING (key)" % t), [[2, 1]])
+        eq(ask(c, "SELECT now.v, was.v FROM hashes('h') now JOIN hashes('*', as_of = '%.3f') was USING (key)" % t), [[2, 1]])
         eq(ask(c, "SELECT count(*) FROM keys(as_of = '%.3f')" % t), [[1]])
         fails(c.call("SQL", "SELECT * FROM keys(as_of = '-100d')"), "ERR")
 
