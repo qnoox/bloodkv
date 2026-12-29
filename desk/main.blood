@@ -1,0 +1,119 @@
+/// `desk`: shows and converts files. Its tests use it to compare what comes out with other programs.
+///
+///     desk sheets FILE [option=value ...]
+///     desk dump FILE [sheet=NAME] [option=value ...]
+///     desk convert FROM TO [sheet=NAME] [option=value ...] [to.option=value ...]
+///     desk sql < TEXT
+namespace desk
+
+fn say(t: [u8]) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(t) }
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let a = std.os.args()
+    let d = Drawer.new()
+    let code = provide { std.sys.SystemFs, std.tasks.PoolTasks } { with_disk(d, a) }
+    d.close()
+    code
+}
+
+fn with_disk(d: Drawer, a: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    provide { tables.Files.Disk(d) } { try { work(d, a)?; 0 } catch { tables.Trouble { msg } => { let _ = try std.sys.Stdio.write_err_bytes("$msg\n"); 1 } } }
+}
+
+/// A value from the command line: a number, true or false, or else text. `[a,b]` is a list, and `(a=b,c=d)` pairs of names and values.
+fn read_option(t: str) -> tables.Value {
+    let d: [u8] = t
+    if tables.read_int(d) is .Some(v) { return .Int { v } }
+    if t == "true" { return .Int { v: 1 } }
+    if t == "false" { return .Int { v: 0 } }
+    if d.len() >= 2 && ((d[0] == '[' && d[d.len() - 1] == ']') || (d[0] == '(' && d[d.len() - 1] == ')')) {
+        let v: Vec<tables.Value> = []
+        let inner = t[1..t.len() - 1].clone()
+        for x in inner.split(",") {
+            if x.is_empty() { continue }
+            if d[0] == '[' { v.push(read_option(x)); continue }
+            let p = x.split("=")
+            v.push(.Many { v: [.Text { v: std.bytes.of_str(p[0]) }, read_option(if p.len() > 1 { p[1] } else { "" })] })
+        }
+        return .Many { v: move v }
+    }
+    .Text { v: std.bytes.of_str(t) }
+}
+
+fn work(d: Drawer, a: Vec<str>) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, tables.Files } fails { tables.Trouble } {
+    let what = if a.len() > 0 { a[0].clone() } else { "" }
+    if what == "sql" { ask()?; return }
+    let n: u64 = if what == "convert" { 3 } else { 2 }
+    if a.len() < n || (what != "sheets" && what != "dump" && what != "convert") { fail tables.Trouble { msg: "desk sheets FILE | dump FILE | convert FROM TO | sql, and options as name=value" } }
+    let o = tables.Options {}
+    let to = tables.Options {}
+    let sheet: Option<str> = .None
+    for i in n..a.len() {
+        let at = a[i].find("=") catch { _ => fail tables.Trouble { msg: "${a[i]} is no option: name=value" } }
+        let name = a[i][0..at].clone()
+        let v = a[i][at + 1..a[i].len()].clone()
+        if name == "sheet" { sheet = .Some(v) } else if name.starts_with("to.") { to.v.push((name[3..name.len()].clone(), read_option(v))) } else { o.v.push((move name, read_option(v))) }
+    }
+    let f = tables.format_of(a[1]) ?? fail tables.Trouble { msg: "${a[1]}: what format that is does not show in its name" }
+    let file = d.open(a[1])?
+    let all = tables.sheets(file, f, o)?
+    if what == "sheets" {
+        for s in all {
+            say("${if s.schema.is_empty() { "" } else { "${s.schema}." }}${s.name} ${if s.rows is .Some(k) { "$k" } else { "?" }}${if s.sql.is_empty() { "" } else { " view" }}\n")
+            for x in s.fields { say("  ${tables.quoted(x.name)} ${x.type.text()}\n") }
+        }
+        return
+    }
+    let one: Vec<tables.Sheet> = []
+    for s in all { if (sheet ?? s.name) == s.name && (one.is_empty() || what == "convert") { one.push(s.clone()) } }
+    if one.is_empty() { fail tables.Trouble { msg: "there is no table ${sheet ?? ""}" } }
+    if what == "dump" {
+        let r = tables.Reader.open(file, f, one[0], o)?
+        let want: Vec<u64> = []
+        for i in 0..r.fields().len() { want.push(i) }
+        let b = tables.Batch.new(r.fields())
+        for p in 0..r.parts() {
+            r.seek(p)?
+            while r.next(want, [], mut b)? { dump(b) }
+        }
+        return
+    }
+    let g = tables.format_of(a[2]) ?? fail tables.Trouble { msg: "${a[2]}: what format that is does not show in its name" }
+    let out = d.create(a[2])?
+    let done = try {
+        let w = tables.Writer.open(out, g, to)?
+        for s in one {
+            let r = tables.Reader.open(file, f, s, o)?
+            let want: Vec<u64> = []
+            for i in 0..r.fields().len() { want.push(i) }
+            w.sheet(tables.Sheet { schema: s.schema.clone(), name: s.name.clone(), fields: r.fields(), rows: s.rows })?
+            let b = tables.Batch.new(r.fields())
+            for p in 0..r.parts() {
+                r.seek(p)?
+                while r.next(want, [], mut b)? { w.add(b)? }
+            }
+        }
+        w.finish()?
+    }
+    if done.is_err() { d.drop(out) }
+    done?
+    d.keep(out, a[2])?
+}
+
+/// Each row as a line: a JSON list with the text of every value, and null where there is none.
+fn dump(b: tables.Batch) needs { std.sys.Stdio } {
+    let o = std.bytes.Bytes.with_capacity(b.n * 64)
+    let t = std.bytes.Bytes.new()
+    for i in 0..b.n {
+        o.push_byte('[')
+        for j in 0..b.cols.len() {
+            if j > 0 { o.push_byte(',') }
+            if b.cols[j].is_null(i) { o.push_bytes(b"null"); continue }
+            t.clear()
+            b.cols[j].show(i, mut t)
+            std.json.push_str(mut o, std.text.from_utf8_lossy(t))
+        }
+        o.push_bytes(b"]\n")
+    }
+    say(o)
+}

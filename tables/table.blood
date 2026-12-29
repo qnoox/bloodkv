@@ -1,0 +1,245 @@
+/// What a table is made of: types, columns, and batches of rows.
+///
+/// Work is done on one column after the other, for some thousand rows at a time. That is what makes it fast: the loops
+/// are short, and what they need next is next in memory.
+namespace tables
+
+/// Something is wrong with a file or with what was asked. `msg` is a sentence for people, without a capital letter at
+/// the beginning, and says where.
+pub struct Trouble { msg: str }
+
+/// How many rows a batch should have at most. Readers may give fewer, never more than this.
+pub const ROWS: u64 = 2048
+
+/// The types are those of DuckDB.
+@derive(Copy, Eq) pub enum Kind {
+    Nothing                                        // the type of NULL alone
+    Bool
+    I8, I16, I32, I64, I128
+    U8, U16, U32, U64, U128
+    F32, F64
+    Decimal                                        // `width` digits, `scale` of them after the point
+    Text, Json, Blob, Bits
+    Uuid
+    Date                                           // days since 1970
+    Time, TimeNs, TimeTz                           // µs or ns since midnight
+    StampS, StampMs, Stamp, StampNs                // since 1970, no time zone: in seconds, ms, µs, ns
+    StampTz                                        // µs since 1970, a moment
+    Interval
+    Enum                                           // `names`
+    List                                           // kids[0]
+    Array                                          // kids[0], `size` of them in every row
+    Struct                                         // kids
+    Map                                            // kids[0] is the key, kids[1] the value
+    Union                                          // kids, one of which counts
+}
+
+/// A type, with all there is to know about it. Two fields refer to each other through a `Vec`, so types can be nested.
+@derive(Eq) pub struct Type { kind: Kind, width: u8 = 0, scale: u8 = 0, size: u64 = 0, names: Vec<str> = [], kids: Vec<Field> = [] }
+
+/// A column by name.
+@derive(Eq) pub struct Field { name: str, type: Type }
+
+pub fn of(k: Kind) -> Type { Type { kind: k } }
+pub fn decimal(width: u8, scale: u8) -> Type { Type { kind: .Decimal, width, scale } }
+pub fn list(move of: Type) -> Type { Type { kind: .List, kids: [Field { name: "", type: move of }] } }
+pub fn record(move kids: Vec<Field>) -> Type { Type { kind: .Struct, kids: move kids } }
+pub fn map(move key: Type, move value: Type) -> Type { Type { kind: .Map, kids: [Field { name: "key", type: move key }, Field { name: "value", type: move value }] } }
+
+/// Where the values of a type are.
+@derive(Copy, Eq) pub enum Store {
+    Ints    // `ints`: Bool as 0 and 1, whole numbers up to 63 bits, dates, times, Enum as the place of the name, Decimal up to 18 digits
+    Wides   // `wides`: U64, I128, U128 (as its bits), Uuid (as its bits), Decimal from 19 digits on, Interval (see `Span3`)
+    Reals   // `reals`: F32, too
+    Texts   // `spans` into `data`: Text and Json are always UTF-8, Blob is anything, Bits are the characters 0 and 1
+    Lists   // `spans` into the rows of kids[0]. The kid of a Map is a Struct of key and value
+    Kids    // Struct and Union: a column for each, all as long as this one. A Union has its tag in `ints`
+}
+
+pub fn Type.store(t: Type) -> Store {
+    match t.kind {
+        .F32 | .F64 => .Reals
+        .U64 | .I128 | .U128 | .Uuid | .Interval => .Wides
+        .Decimal => if t.width > 18 { .Wides } else { .Ints }
+        .Text | .Json | .Blob | .Bits => .Texts
+        .List | .Array | .Map => .Lists
+        .Struct | .Union => .Kids
+        _ => .Ints
+    }
+}
+
+/// A piece of `data`, or some rows of a kid.
+@derive(Copy, Eq) pub struct Part { at: u32, len: u32 }
+
+/// One column of a batch. Whatever the type, there is an entry for each row, also where there is no value: that one is
+/// 0 or empty, and has its bit in `nulls`.
+pub struct Col {
+    type: Type
+    n: u64 = 0
+    nulls: Vec<u64> = []        // a bit for each row that has no value; empty when all have one
+    ints: Vec<i64> = []
+    wides: Vec<Wide> = []
+    reals: Vec<f64> = []
+    spans: Vec<Part> = []       // in any order, and two may be the same: a value that comes up often need be there only once
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    kids: Vec<Col> = []
+}
+
+/// Some rows of a table.
+pub struct Batch { n: u64 = 0, cols: Vec<Col> = [] }
+
+/// A single value, for constants and limits.
+pub enum Value {
+    Null
+    Int { v: i64 }
+    Wide { v: Wide }
+    Real { v: f64 }
+    Text { v: Vec<u8> }
+    Many { v: Vec<Value> }      // a list; the values of a Struct in order; a Map as pairs; a Union as tag and value
+}
+
+pub fn Col.new(move t: Type) -> Col {
+    let kids: Vec<Col> = []
+    match t.kind {
+        .List | .Array => kids.push(Col.new(t.kids[0].type.clone()))
+        .Map => kids.push(Col.new(record(t.kids.clone())))
+        .Struct | .Union => for f in t.kids { kids.push(Col.new(f.type.clone())) }
+        _ => {}
+    }
+    Col { type: move t, kids: move kids }
+}
+
+pub fn Batch.new(fields: [Field]) -> Batch { let v: Vec<Col> = []; for f in fields { v.push(Col.new(f.type.clone())) }; Batch { cols: move v } }
+
+/// Empties it and keeps the memory.
+pub fn Col.clear(mut c: Col) {
+    c.n = 0
+    c.nulls.clear()
+    c.ints.clear()
+    c.wides.clear()
+    c.reals.clear()
+    c.spans.clear()
+    c.data.clear()
+    for k in mut c.kids { k.clear() }
+}
+pub fn Batch.clear(mut b: Batch) { b.n = 0; for c in mut b.cols { c.clear() } }
+
+@inline
+pub fn Col.is_null(c: Col, i: u64) -> bool { c.nulls.len() > 0 && (c.nulls[i >> 6] >> (i & 63).to_u32()) & 1 != 0 }
+
+pub fn Col.any_null(c: Col) -> bool { for x in c.nulls { if x != 0 { return true } }; false }
+
+/// One row more, which has a value. Call it after the value has been added.
+@inline
+pub fn Col.grow(mut c: Col) { c.n += 1; if c.nulls.len() > 0 && c.nulls.len() * 64 < c.n { c.nulls.push(0) } }
+
+/// Marks row `i` as having no value.
+pub fn Col.mark(mut c: Col, i: u64) {
+    while c.nulls.len() * 64 < c.n { c.nulls.push(0) }
+    c.nulls[i >> 6] = c.nulls[i >> 6] | (1u64 << (i & 63).to_u32())
+}
+
+@inline
+pub fn Col.push_int(mut c: Col, x: i64) { c.ints.push(x); c.grow() }
+@inline
+pub fn Col.push_wide(mut c: Col, x: Wide) { c.wides.push(x); c.grow() }
+@inline
+pub fn Col.push_real(mut c: Col, x: f64) { c.reals.push(x); c.grow() }
+pub fn Col.push_text(mut c: Col, d: [u8]) { let at = c.data.len(); c.data.push_bytes(d); c.push_part(at, d.len()) }
+
+/// For text whose bytes are in `data` already, and for a list whose elements are in the kid.
+@inline
+pub fn Col.push_part(mut c: Col, at: u64, len: u64) { c.spans.push(Part { at: at.to_u32(), len: len.to_u32() }); c.grow() }
+
+pub fn Col.push_null(mut c: Col) {
+    match c.type.store() {
+        .Ints => c.ints.push(0)
+        .Wides => c.wides.push(Wide { hi: 0, lo: 0 })
+        .Reals => c.reals.push(0.0)
+        .Texts => c.spans.push(Part { at: 0, len: 0 })
+        .Lists => c.spans.push(Part { at: 0, len: 0 })
+        .Kids => { if c.type.kind == .Union { c.ints.push(0) }; for k in mut c.kids { k.push_null() } }
+    }
+    c.grow()
+    c.mark(c.n - 1)
+}
+
+/// The bytes of a text.
+@inline
+pub fn Col.text(c: Col, i: u64) -> [u8] from { c } { let p = c.spans[i]; c.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()) }
+
+pub fn Col.get(c: Col, i: u64) -> Value {
+    if c.is_null(i) { return .Null }
+    match c.type.store() {
+        .Ints => .Int { v: c.ints[i] }
+        .Wides => .Wide { v: c.wides[i] }
+        .Reals => .Real { v: c.reals[i] }
+        .Texts => .Text { v: std.slice.to_vec(c.text(i)) }
+        .Lists => { let p = c.spans[i]; let v: Vec<Value> = []; for j in p.at.to_u64()..p.at.to_u64() + p.len.to_u64() { v.push(c.kids[0].get(j)) }; .Many { v: move v } }
+        .Kids => {
+            let v: Vec<Value> = []
+            if c.type.kind == .Union { v.push(.Int { v: c.ints[i] }); v.push(c.kids[c.ints[i].to_u64()].get(i)) } else { for k in c.kids { v.push(k.get(i)) } }
+            .Many { v: move v }
+        }
+    }
+}
+
+/// Adds a value that `get` of a column with the same type could have given.
+pub fn Col.put(mut c: Col, x: Value) {
+    match x {
+        .Null => c.push_null()
+        .Int { v } => c.push_int(v)
+        .Wide { v } => c.push_wide(v)
+        .Real { v } => c.push_real(v)
+        .Text { v } => c.push_text(v)
+        .Many { v } => {
+            if c.type.store() == .Lists {
+                let at = c.kids[0].n
+                for e in v { c.kids[0].put(e) }
+                c.push_part(at, v.len())
+            } else if c.type.kind == .Union {
+                let tag: i64 = if v[0] is .Int { v } { v } else { 0 }
+                for j in 0..c.kids.len() { if j == tag.to_u64() { c.kids[j].put(v[1]) } else { c.kids[j].push_null() } }
+                c.push_int(tag)
+            } else {
+                for j in 0..v.len() { c.kids[j].put(v[j]) }
+                c.grow()
+            }
+        }
+    }
+}
+
+/// Adds the rows `rows` of `from`, which has the same type.
+pub fn Col.take(mut c: Col, from: Col, rows: [u32]) {
+    let was = c.n
+    match c.type.store() {
+        .Ints => for i in rows { c.ints.push(from.ints[i.to_u64()]) }
+        .Wides => for i in rows { c.wides.push(from.wides[i.to_u64()]) }
+        .Reals => for i in rows { c.reals.push(from.reals[i.to_u64()]) }
+        .Texts => for i in rows { let p = from.spans[i.to_u64()]; let at = c.data.len(); c.data.push_bytes(from.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64())); c.spans.push(Part { at: at.to_u32(), len: p.len }) }
+        .Lists => {
+            let all: Vec<u32> = []
+            let at = c.kids[0].n
+            for i in rows { let p = from.spans[i.to_u64()]; c.spans.push(Part { at: (at + all.len()).to_u32(), len: p.len }); for j in 0..p.len { all.push(p.at + j) } }
+            c.kids[0].take(from.kids[0], all)
+        }
+        .Kids => {
+            if c.type.kind == .Union { for i in rows { c.ints.push(from.ints[i.to_u64()]) } }
+            for j in 0..c.kids.len() { c.kids[j].take(from.kids[j], rows) }
+        }
+    }
+    c.n += rows.len()
+    if c.nulls.len() > 0 { while c.nulls.len() * 64 < c.n { c.nulls.push(0) } }
+    if from.nulls.len() > 0 { for j in 0..rows.len() { if from.is_null(rows[j].to_u64()) { c.mark(was + j) } } }
+}
+
+/// The rows `rows` of `b` as a batch of their own.
+pub fn Batch.pick(b: Batch, rows: [u32]) -> Batch {
+    let v: Vec<Col> = []
+    for c in b.cols { let x = Col.new(c.type.clone()); x.take(c, rows); v.push(move x) }
+    Batch { n: rows.len(), cols: move v }
+}
+
+/// Months, days and µs, each with a sign of its own: `hi` holds the months above and the days below, `lo` the µs.
+pub fn span3(months: i32, days: i32, us: i64) -> Wide { Wide { hi: (months.to_i64() << 32) | (days.to_i64() & 0xffff_ffff), lo: us.to_u64() } }
+pub fn Wide.span3(a: Wide) -> (i32, i32, i64) { ((a.hi >> 32).to_i32(), ((a.hi << 32) >> 32).to_i32(), a.lo.to_i64()) }

@@ -1,0 +1,118 @@
+/// Where the bytes are, and what every format is asked for.
+///
+/// A format is two things: a reader and a writer. A file holds one table or several, and a table comes in parts that
+/// can be read in any order, also at the same time by several threads with a reader each.
+namespace tables
+
+/// Files by number. Whoever uses this package says what is behind them: a disk, a bucket, a page in a browser.
+pub shareable service Files {
+    fn size(file: u64) -> u64 fails { Trouble };
+    /// Adds `n` bytes from `at` on to `out`. There are fewer only where the file ends.
+    fn read(file: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { Trouble };
+    /// Puts `d` at `at`, which is the end of the file or before it. Best is one piece after the other: some of those
+    /// behind this have to keep everything until the file is closed if a writer comes back.
+    fn write(file: u64, at: u64, d: [u8]) fails { Trouble };
+}
+
+/// Files that are only in memory.
+pub struct Shelf { v: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>> }
+pub fn Shelf.new() -> Shelf { Shelf { v: std.sync.Shared.new_mutex([]) } }
+pub fn Shelf.close(move s: Shelf) { let Shelf { v } = move s; std.sync.Shared.release_mutex(move v) }
+/// Puts one there and answers its number.
+pub fn Shelf.put(s: Shelf, d: [u8]) -> u64 { let b = std.bytes.Bytes.new(); b.push_bytes(d); let n: u64 = 0; std.sync.Shared.with_mutex(s.v) { mut v => n = v.len(); v.push(move b) }; n }
+pub fn Shelf.get(s: Shelf, file: u64) -> Vec<u8> { let d: Vec<u8> = []; std.sync.Shared.with_mutex(s.v) { mut v => if file < v.len() { d = std.slice.to_vec(v[file].view_of()) } }; d }
+
+pub layer Files.Memory(s: Shelf): Files {
+    fn size(file: u64) -> u64 fails { Trouble } { let n: u64 = 0; std.sync.Shared.with_mutex(s.v) { mut v => if file < v.len() { n = v[file].len() } }; n }
+    fn read(file: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { Trouble } {
+        std.sync.Shared.with_mutex(s.v) { mut v => if file < v.len() && at < v[file].len() { out.push_bytes(v[file].view_range(at, at + std.num.min(n, v[file].len() - at))) } }
+    }
+    fn write(file: u64, at: u64, d: [u8]) fails { Trouble } {
+        let ok = false
+        std.sync.Shared.with_mutex(s.v) { mut v =>
+            if file < v.len() && at <= v[file].len() {
+                let old = std.mem.take(mut v[file])
+                let b = std.bytes.Bytes.with_capacity(at + d.len())
+                if at == old.len() { old.push_bytes(d); b = move old } else {
+                    b.push_bytes(old.view_range(0, at))
+                    b.push_bytes(d)
+                    if at + d.len() < old.len() { b.push_bytes(old.view_range(at + d.len(), old.len())) }
+                }
+                v[file] = move b
+                ok = true
+            }
+        }
+        if !ok { fail Trouble { msg: "there is no such place in the file" } }
+    }
+}
+
+/// Everything in one file, if that is no more than `max` bytes.
+pub fn whole(file: u64, max: u64) -> std.bytes.Bytes needs { Files } fails { Trouble } {
+    let n = Files.size(file)?
+    if n > max { fail Trouble { msg: "the file has ${n / 1_048_576} MB, more than the ${max / 1_048_576} MB that can be read at once" } }
+    let b = std.bytes.Bytes.with_capacity(n)
+    Files.read(file, 0, n, mut b)?
+    if b.len() != n { fail Trouble { msg: "the file has become shorter while it was read" } }
+    b
+}
+
+@derive(Copy, Eq) pub enum Format { Csv, Tsv, Json, Ndjson, Parquet, Xlsx, Xls, Ods, Duck }
+
+/// What comes after the last point tells the format. `.gz` and `.zst` behind that only say how text is packed.
+pub fn format_of(path: str) -> Option<Format> {
+    let v = path.split("/")
+    let name = v[v.len() - 1].split(".")
+    let i = name.len() - 1
+    if i > 1 && (same_word(name[i], "gz") || same_word(name[i], "zst")) { i -= 1 }
+    if i == 0 { return .None }
+    for x in [("csv", Format.Csv), ("txt", .Csv), ("tsv", .Tsv), ("tab", .Tsv), ("json", .Json), ("ndjson", .Ndjson), ("jsonl", .Ndjson), ("parquet", .Parquet), ("parq", .Parquet), ("xlsx", .Xlsx), ("xls", .Xls), ("ods", .Ods), ("duckdb", .Duck), ("ddb", .Duck)] {
+        if same_word(name[i], x.0) { return .Some(x.1) }
+    }
+    .None
+}
+
+/// What somebody wants done differently: `header = true`. The names are those of DuckDB.
+pub struct Options { v: Vec<(str, Value)> = [] }
+
+/// The value of an option, which now counts as known.
+pub fn Options.get(o: Options, name: str) -> Option<Value> { for x in o.v { if same_word(x.0, name) { return .Some(x.1.clone()) } }; .None }
+pub fn Options.text(o: Options, name: str) -> Option<str> fails { Trouble } {
+    match o.get(name) { .None => .None, .Some(x) => if x is .Text { v } { .Some(std.text.from_utf8_lossy(v)) } else { fail Trouble { msg: "$name takes text" } } }
+}
+pub fn Options.flag(o: Options, name: str) -> Option<bool> fails { Trouble } {
+    match o.get(name) {
+        .None => .None
+        .Some(x) => match x { .Int { v } => .Some(v != 0), .Text { v } => .Some(read_bool(v) ?? fail Trouble { msg: "$name is true or false" }), _ => fail Trouble { msg: "$name is true or false" } }
+    }
+}
+pub fn Options.count(o: Options, name: str) -> Option<i64> fails { Trouble } { match o.get(name) { .None => .None, .Some(x) => if x is .Int { v } { .Some(v) } else { fail Trouble { msg: "$name takes a whole number" } } } }
+/// Refuses what a format knows nothing of.
+pub fn Options.only(o: Options, format: str, names: [str]) fails { Trouble } { for x in o.v { let ok = false; for n in names { if same_word(x.0, n) { ok = true } }; if !ok { fail Trouble { msg: "$format has no option ${x.0}. There are: ${std.text.join(std.slice.to_vec(names), ", ")}" } } } }
+
+/// A table in a file.
+pub struct Sheet {
+    schema: str = ""        // only databases have them
+    name: str = ""          // empty where a file is one table
+    fields: Vec<Field>
+    rows: Option<u64> = .None // when that is known without reading everything
+    sql: str = ""           // what a view stands for; then there is nothing to read
+}
+
+/// What the rows that somebody wants have in common: a column of the table with a value from `low` to `high`, both
+/// included, where Null means that there is no limit on that side. A reader may leave out rows that it knows to be outside,
+/// and need not. Rows without a value there are not wanted either.
+pub struct Limit { col: u64, low: Value = .Null, high: Value = .Null }
+
+/// Whether nothing from `min` to `max` can be wanted. Where the order is not known, the answer is no.
+pub fn Limit.misses(l: Limit, min: Value, max: Value) -> bool { above(l.low, max) || above(min, l.high) }
+
+/// Whether `a` is certainly above `b`.
+fn above(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Int { v }, .Int { v: w }) => v > w
+        (.Wide { v }, .Wide { v: w }) => v.cmp(w) == .Greater
+        (.Real { v }, .Real { v: w }) => v > w      // never for NaN, which DuckDB sorts last: it stays in
+        (.Text { v }, .Text { v: w }) => std.slice.cmp(v, w) == .Greater
+        _ => false
+    }
+}

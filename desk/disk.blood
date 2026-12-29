@@ -1,0 +1,91 @@
+/// Files of the system, by number.
+namespace desk
+
+/// What is known by a number. Files are opened for each read and closed again: that is a small part of what a large
+/// read takes, several threads can do it at once, and nothing is left open.
+pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>> }
+
+struct Paper {
+    path: str
+    size: u64
+    inode: u64
+    time: i64       // when it was changed, to notice when that happens again
+    own: bool       // it is ours, and still being written
+}
+
+pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]) } }
+pub fn Drawer.close(move d: Drawer) { let Drawer { v } = move d; std.sync.Shared.release_mutex(move v) }
+
+/// What went wrong, for people.
+pub fn told(e: std.sys.IoError) -> str {
+    let why = match e.kind { .NotFound => "there is no such file", .Denied | .NotPermitted => "not allowed", .IsDir => "that is a folder", .NotDir => "a part of the path is not a folder", .Exists => "it exists already", _ => "the disk does not answer as it should" }
+    "${e.path}: $why"
+}
+
+fn Drawer.look(d: Drawer, file: u64) -> Paper fails { tables.Trouble } {
+    let p: Option<Paper> = std.sync.Shared.with_mutex(d.v) { mut v => v.get_cloned(file) }
+    p ?? fail tables.Trouble { msg: "no file has the number $file" }
+}
+
+fn Drawer.put(d: Drawer, move p: Paper) -> u64 { std.sync.Shared.with_mutex(d.v) { mut v => v.push(move p); v.len() - 1 } }
+
+/// An existing file, to read it.
+pub fn Drawer.open(d: Drawer, path: str) -> u64 needs { std.sys.Fs } fails { tables.Trouble } {
+    let s = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+    if s.kind != .File { fail tables.Trouble { msg: "$path: that is no file" } }
+    d.put(Paper { path: path.clone(), size: s.len, inode: s.inode, time: s.modified.ns, own: false })
+}
+
+/// A new file. It gets its name with `keep`, so that nobody ever sees half of one, and an old one stays until then.
+pub fn Drawer.create(d: Drawer, path: str) -> u64 needs { std.sys.Fs } fails { tables.Trouble } {
+    let (_, seed) = std.sys.Fs.temp_seed("table")
+    let to = "$path.${std.text.show(seed)}.part"
+    try { let fd = std.sys.Fs.open(to, .CreateNew)?; std.sys.Fs.close(move fd)? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+    d.put(Paper { path: move to, size: 0, inode: 0, time: 0, own: true })
+}
+
+/// Makes sure that a new file is on the disk, and gives it its name.
+pub fn Drawer.keep(d: Drawer, file: u64, path: str) needs { std.sys.Fs } fails { tables.Trouble } {
+    let p = d.look(file)?
+    try {
+        let fd = std.sys.Fs.open(p.path, .ReadWrite)?
+        let done = try std.sys.Fs.sync(fd, .Stable)
+        std.sys.Fs.close(move fd)?
+        done?
+        std.sys.Fs.rename(p.path, path)?
+    } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+}
+
+/// Removes a new file that nobody wants any more.
+pub fn Drawer.drop(d: Drawer, file: u64) needs { std.sys.Fs } { if (try d.look(file)) is .Ok(p) { if p.own { let _ = try std.sys.Fs.remove(p.path) } } }
+
+pub layer tables.Files.Disk(d: Drawer): tables.Files needs { std.sys.Fs } {
+    fn size(file: u64) -> u64 fails { tables.Trouble } { d.look(file)?.size }
+    fn read(file: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } {
+        let p = d.look(file)?
+        let same = true
+        try {
+            let fd = std.sys.Fs.open(p.path, .Read)?
+            let got = try {
+                let s = std.sys.Fs.stat_fd(fd)?
+                same = p.own || (s.len == p.size && s.inode == p.inode && s.modified.ns == p.time)
+                let left = if same { n } else { 0 }
+                while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k }
+            }
+            std.sys.Fs.close(move fd)?
+            got?
+        } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+        if !same { fail tables.Trouble { msg: "${p.path} has been changed while it was read" } }
+    }
+    fn write(file: u64, at: u64, data: [u8]) fails { tables.Trouble } {
+        let p = d.look(file)?
+        if !p.own { fail tables.Trouble { msg: "${p.path} is only open for reading" } }
+        try {
+            let fd = std.sys.Fs.open(p.path, .ReadWrite)?
+            let done = try { let i: u64 = 0; while i < data.len() { i += std.sys.Fs.write_at(fd, at + i, data[i..data.len()])? } }
+            std.sys.Fs.close(move fd)?
+            done?
+        } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+        std.sync.Shared.with_mutex(d.v) { mut v => if v[file].size < at + data.len() { v[file].size = at + data.len() } }
+    }
+}
