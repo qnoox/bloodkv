@@ -7,8 +7,10 @@ from rig import *
 rnd = random.Random(5)
 DEBUG = ("--enable-debug-command", "yes")
 WORDS = "lamp lantern shoe boot red green sea ship shop shelf oak pine iron steel glass".split()
-HASHES = ("FT.CREATE", "h", "ON", "HASH", "PREFIX", 2, "a:", "b:", "STOPWORDS", 0, "SCHEMA", "t", "TEXT", "NOSTEM", "g", "TAG", "n", "NUMERIC", "SORTABLE", "m", "NUMERIC")
-DOCS = ("FT.CREATE", "j", "ON", "JSON", "PREFIX", 1, "j:", "STOPWORDS", 0, "SCHEMA", "$.t", "AS", "t", "TEXT", "NOSTEM", "$.g[*]", "AS", "g", "TAG", "$.n", "AS", "n", "NUMERIC", "SORTABLE")
+HASHES = ("FT.CREATE", "h", "ON", "HASH", "PREFIX", 2, "a:", "b:", "STOPWORDS", 0, "SCHEMA", "t", "TEXT", "NOSTEM", "g", "TAG", "n", "NUMERIC", "SORTABLE", "m", "NUMERIC", "v", "VECTOR", "HNSW", 6, "TYPE", "UINT8", "DIM", 3, "DISTANCE_METRIC", "L2")
+DOCS = ("FT.CREATE", "j", "ON", "JSON", "PREFIX", 1, "j:", "STOPWORDS", 0, "SCHEMA", "$.t", "AS", "t", "TEXT", "NOSTEM", "$.g[*]", "AS", "g", "TAG", "$.n", "AS", "n", "NUMERIC", "SORTABLE", "$.v", "AS", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
+# The vector that queries ask for in either.
+HERE = {"h": b"mmm", "j": struct.pack("<2f", 5, 5)}
 
 
 def ready(r, *names):
@@ -20,6 +22,7 @@ def field(l, name):
 
 
 def found(r, name, q, *more):
+    if "$v" in q: more += ("PARAMS", 2, "v", HERE[name])
     a = r.call("FT.SEARCH", name, q, "NOCONTENT", "LIMIT", 0, 1000000, *more)
     assert isinstance(a, list), (q, a)
     eq(a[0], len(a) - 1)
@@ -35,12 +38,12 @@ def document(r, k):
             return None
         d = json.loads(d)
         g = d.get("g")
-        return dict(t=d.get("t"), g=[x.lower() for x in g] if g is not None else [], n=d.get("n"))
+        return dict(t=d.get("t"), g=[x.lower() for x in g] if g is not None else [], n=d.get("n"), far=sum((x - 5) ** 2 for x in d["v"]) if d.get("v") else None)
     d = r.call("HGETALL", k)
     if isinstance(d, Err) or not d:
         return None
     d = {a.decode(): b.decode() for a, b in zip(d[::2], d[1::2])}
-    return dict(t=d.get("t"), g=[x.strip().lower() for x in d["g"].split(",") if x.strip()] if "g" in d else [], n=float(d["n"]) if "n" in d else None, m=float(d["m"]) if "m" in d else None)
+    return dict(t=d.get("t"), g=[x.strip().lower() for x in d["g"].split(",") if x.strip()] if "g" in d else [], n=float(d["n"]) if "n" in d else None, m=float(d["m"]) if "m" in d else None, far=sum((ord(x) - ord("m")) ** 2 for x in d["v"]) if "v" in d else None)
 
 
 def naive(r, prefixes, test):
@@ -73,14 +76,31 @@ def ask():
         ("@n:[%d (%d]" % (a, b + 1), lambda d: d["n"] is not None and a <= d["n"] < b + 1),
         ("@n>=%d" % a, lambda d: d["n"] is not None and d["n"] >= a),
         ("-@n:[%d %d]" % (a, b), lambda d: d["n"] is None or not a <= d["n"] <= b),
+        ("@v:[VECTOR_RANGE %d $v]" % (a * 4), lambda d: d["far"] is not None and d["far"] <= a * 4),
+        ("%s -@v:[VECTOR_RANGE %d $v]" % (w, b * 4), lambda d: has(d, w) and (d["far"] is None or d["far"] > b * 4)),
         ("*", lambda d: True)])
+
+
+def nearest(r, name, q, k):
+    """How far away the nearest are that match a query."""
+    a = r.call("FT.SEARCH", name, "%s=>[KNN %d @v $v AS far]" % (q if q == "*" else "(%s)" % q, k), "PARAMS", 2, "v", HERE[name], "SORTBY", "far", "RETURN", 1, "far", "LIMIT", 0, 1000)
+    assert isinstance(a, list), (q, a)
+    return [float(x[1]) for x in a[2::2]]
 
 
 def agrees(r, n=40, names=("h", "j")):
     """Whether the indexes find what a look at every document finds."""
     for _ in range(n):
         q, test = ask()
+        k = rnd.randrange(1, 30)
         for name in names:
+            for _ in range(200):
+                a = nearest(r, name, q, k)
+                far = []
+                naive(r, ("a:", "b:") if name == "h" else ("j:",), lambda d: test(d) and d["far"] is not None and far.append(d["far"]))
+                if a == nearest(r, name, q, k) and a == sorted(far)[:k]:
+                    break
+            assert a == sorted(far)[:k], "%s the nearest %d of %s\n      are %r\n   not %r" % (name, k, q, sorted(far)[:k], a)
             for _ in range(200):  # what runs out between two looks makes them differ
                 a = found(r, name, q)
                 want = naive(r, ("a:", "b:") if name == "h" else ("j:",), test)
@@ -101,13 +121,14 @@ def write(r):
     """One change of some kind."""
     a, b, j, k = ("%s:%d" % (p, rnd.randrange(60)) for p in ("a", "b", "j", "j"))
     n, ms = rnd.randrange(20), rnd.randrange(1, 60)
-    doc = '{"t":"%s","g":["%s"],"n":%d}' % (text(), '","'.join(tags()), n)
+    v, w = "".join(rnd.choice("hijklmnopqrs") for _ in range(3)), "[%d,%d]" % (rnd.randrange(12), rnd.randrange(12))
+    doc = '{"t":"%s","g":["%s"],"n":%d,"v":%s}' % (text(), '","'.join(tags()), n, w)
     c = rnd.choice([
-        ("HSET", a, "t", text(), "g", ",".join(tags()), "n", n), ("HSET", b, "t", text(), "g", ",".join(tags()), "n", n), ("HSET", a, "t", text()), ("HSET", b, "g", rnd.choice(WORDS)), ("HSET", a, "n", n, "m", n),
-        ("HMSET", a, "t", text(), "n", n), ("HSETNX", b, "t", text()), ("HDEL", a, rnd.choice("tgnm")), ("HINCRBY", b, "n", 1), ("HINCRBYFLOAT", a, "m", 0.5), ("HGETDEL", a, "FIELDS", 1, "t"), ("HSETEX", b, "PX", ms, "FIELDS", 1, "n", n),
-        ("HPEXPIRE", a, ms, "FIELDS", 1, rnd.choice("tgn")), ("HPERSIST", a, "FIELDS", 1, "t"), ("PEXPIRE", rnd.choice((a, b, j)), ms), ("PERSIST", a), ("DEL", rnd.choice((a, b, j))), ("UNLINK", rnd.choice((a, b, j))),
+        ("HSET", a, "t", text(), "g", ",".join(tags()), "n", n), ("HSET", b, "t", text(), "g", ",".join(tags()), "n", n), ("HSET", a, "t", text()), ("HSET", b, "g", rnd.choice(WORDS)), ("HSET", a, "n", n, "m", n), ("HSET", a, "v", v), ("HSET", b, "v", v, "n", n), ("JSON.SET", j, "$.v", w),
+        ("HMSET", a, "t", text(), "n", n), ("HSETNX", b, "t", text()), ("HDEL", a, rnd.choice("tgnmv")), ("HINCRBY", b, "n", 1), ("HINCRBYFLOAT", a, "m", 0.5), ("HGETDEL", a, "FIELDS", 1, "t"), ("HSETEX", b, "PX", ms, "FIELDS", 1, "n", n),
+        ("HPEXPIRE", a, ms, "FIELDS", 1, rnd.choice("tgnv")), ("HPERSIST", a, "FIELDS", 1, "t"), ("PEXPIRE", rnd.choice((a, b, j)), ms), ("PERSIST", a), ("DEL", rnd.choice((a, b, j))), ("UNLINK", rnd.choice((a, b, j))),
         ("RENAME", a, b), ("RENAME", b, "c:1"), ("RENAME", "c:1", a), ("RENAMENX", b, a), ("COPY", a, b, "REPLACE"), ("COPY", j, k, "REPLACE"), ("RENAME", j, k), ("SET", a, "a text"), ("MOVE", a, 3),
-        ("JSON.SET", j, "$", doc), ("JSON.SET", k, "$", doc), ("JSON.SET", j, "$.t", '"%s"' % text()), ("JSON.SET", j, "$.n", n), ("JSON.NUMINCRBY", j, "$.n", 1), ("JSON.DEL", j, "$." + rnd.choice("tgn")),
+        ("JSON.SET", j, "$", doc), ("JSON.SET", k, "$", doc), ("JSON.SET", j, "$.t", '"%s"' % text()), ("JSON.SET", j, "$.n", n), ("JSON.NUMINCRBY", j, "$.n", 1), ("JSON.DEL", j, "$." + rnd.choice("tgnv")),
         ("JSON.ARRAPPEND", j, "$.g", '"%s"' % rnd.choice(WORDS)), ("JSON.ARRPOP", j, "$.g"), ("JSON.MERGE", j, "$", '{"n":%d,"t":null}' % n), ("JSON.STRAPPEND", j, "$.t", '" oak"'), ("JSON.MSET", j, "$", doc, k, "$", doc),
         ("EVAL", "redis.call('HSET', KEYS[1], 't', ARGV[1]); redis.call('HDEL', KEYS[2], 'n'); return redis.call('RENAME', KEYS[1], KEYS[2])", 2, a, b, text()),
         ("JSON.NUMPOWBY", j, "$.n", 1), ("MSETEX", 1, a, "a text", "PX", ms), ("HSETEX", a, "NX", "FIELDS", 1, "t", text()),
@@ -116,7 +137,7 @@ def write(r):
         d = r.call("DUMP", c[1])
         return d and r.call("RESTORE", c[2], rnd.choice((0, ms)), d, "REPLACE")
     if c[0] == "multi":
-        r.call("MULTI"); r.call("HSET", a, "t", text(), "n", n); r.call("DEL", b); r.call("RENAME", a, b); r.call("HSET", a, "g", "oak")
+        r.call("MULTI"); r.call("HSET", a, "t", text(), "n", n, "v", v); r.call("DEL", b); r.call("RENAME", a, b); r.call("HSET", a, "g", "oak")
         return r.call("EXEC")
     return r.call(*c)
 
@@ -435,18 +456,63 @@ def test_limits(r):
     eq(r.call("PING"), "PONG")
 
 
+def test_limits_of_vectors(r):
+    """However many, however long, however odd: an answer or an error, soon, and nobody waits."""
+    dim = 64
+    vec = lambda: struct.pack("<%df" % dim, *(rnd.gauss(0, 1) for _ in range(dim)))
+    eq(r.call("FT.CREATE", "x", "SCHEMA", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", dim, "DISTANCE_METRIC", "COSINE", "w", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", dim, "DISTANCE_METRIC", "L2", "n", "NUMERIC", "SORTABLE"), "OK")
+    for at in range(0, 20000, 500):
+        for i in range(at, at + 500): r.send("HSET", "d:%d" % i, "v", vec(), "w", vec(), "n", i)
+        for _ in range(500): r.read()
+    slow, stop = [0], []
+    port = r.s.getpeername()[1]
+
+    def other():
+        c = Conn(port)
+        while not stop:
+            t = time.time(); c.call("SET", "k%d" % rnd.randrange(1000), 1); slow[0] = max(slow[0], time.time() - t)
+    w = threading.Thread(target=other); w.start()
+    v = vec()
+    near = lambda n, far, field="w": " | ".join("@%s:[VECTOR_RANGE %s $v]=>{$yield_distance_as: d%d}" % (field, far, i) for i in range(n))
+    for q in ("*=>[KNN 10 @v $v]", "*=>[KNN 1000000 @v $v]", "*=>[KNN 1000000 @w $v]", "*=>[KNN 10 @v $v EF_RUNTIME 65536]", "*=>[KNN 0 @v $v]", "(@n:[0 5])=>[KNN 10 @v $v]", "@w:[VECTOR_RANGE 1e300 $v]", near(256, 200),
+              near(256, 200, "v"), "(%s)=>[KNN 1000 @v $v AS far]" % near(255, 200), "((((%s))))=>[KNN 1000 @v $v AS far]" % near(20, 100)):
+        for more in ((), ("SORTBY", "n"), ("LIMIT", 0, 1000000, "NOCONTENT")):
+            t = time.time()
+            a = r.call("FT.SEARCH", "x", q, "TIMEOUT", 200, "PARAMS", 2, "v", v, *more)
+            assert time.time() - t < 4, (q[:60], more, time.time() - t)
+            assert isinstance(a, list) or "LIMIT" in a or "Timeout" in a or "too " in a, (q[:60], a)
+    stop.append(1); w.join()
+    assert slow[0] < 1, slow
+    for q in (near(257, 1), near(5000, 1), "*=>[KNN 9999999999 @v $v]", "*=>[KNN 1000001 @v $v]", "*=>[KNN %s @v $v]" % ("9" * 1000), "*=>[KNN -1 @v $v]", "*=>[KNN 1 @v $v EF_RUNTIME 0]", "*=>[KNN 1 @v $v EF_RUNTIME 99999999999]", "*=>[KNN 1 @n $v]",
+              "*=>[KNN 1 @v $v AS]", "*=>[KNN" * 1000, "*" + "=>[KNN 1 @v $v]" * 1000, "@v:[VECTOR_RANGE -1 $v]", "@v:[VECTOR_RANGE nan $v]", "@v:[VECTOR_RANGE 1 $nobody]"):
+        fails(r.call("FT.SEARCH", "x", q, "PARAMS", 2, "v", v))
+    for bad in (b"", v[:-1], v + b"\0", b"x" * 1_000_000):
+        fails(r.call("FT.SEARCH", "x", "*=>[KNN 1 @v $v]", "PARAMS", 2, "v", bad))
+        eq(r.call("HSET", "d:bad", "v", bad, "n", -5), 2 if bad == b"" else 0)
+        eq(r.call("FT.SEARCH", "x", "@n:[-5 -5]"), [0])  # a document with a vector that does not fit is not in the index
+    for shape in (("FLAT", 6, "TYPE", "FLOAT32", "DIM", 10**12, "DISTANCE_METRIC", "L2"), ("FLAT", 6, "TYPE", "FLOAT64", "DIM", 2**61, "DISTANCE_METRIC", "L2"), ("FLAT", 6, "TYPE", "FLOAT32", "DIM", 0, "DISTANCE_METRIC", "L2"),
+                  ("FLAT", 6, "TYPE", "FLOAT32", "DIM", -1, "DISTANCE_METRIC", "L2"), ("HNSW", 8, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2", "M", 0), ("HNSW", 2**62, "TYPE", "FLOAT32"), ("HNSW", 4, "TYPE", "FLOAT32", "DIM", 2), ("HNSW", 0), ("FLAT",)):
+        fails(r.call("FT.CREATE", "y", "SCHEMA", "v", "VECTOR", *shape))
+    # The largest there are.
+    eq(r.call("FT.CREATE", "y", "PREFIX", 1, "y:", "SCHEMA", "y", "VECTOR", "HNSW", 10, "TYPE", "FLOAT32", "DIM", 65536, "DISTANCE_METRIC", "L2", "M", 512, "EF_CONSTRUCTION", 4096), "OK")
+    for i in range(5): eq(r.call("HSET", "y:%d" % i, "y", struct.pack("<f", i) * 65536), 1)
+    eq(r.call("FT.SEARCH", "y", "*=>[KNN 2 @y $v AS d]", "PARAMS", 2, "v", struct.pack("<f", 3) * 65536, "NOCONTENT", "SORTBY", "d", "LIMIT", 0, 1), [2, b"y:3"])
+    eq(r.call("PING"), "PONG")
+
+
 def test_memory_counts():
     with Server(*DEBUG, "--maxmemory", "30mb", "--maxmemory-policy", "allkeys-lru") as s:
         r = s.conn()
         used = lambda: int(re.search(rb"used_memory:(\d+)", r.call("INFO", "memory"))[1])
-        for i in range(2000): r.call("HSET", "x:%d" % i, "t", text(), "n", i)
+        vec = lambda i: ("v", struct.pack("<16f", *(rnd.gauss(0, 1) for _ in range(16)))) if i % 20 == 0 else ()
+        for i in range(2000): r.call("HSET", "x:%d" % i, "t", text(), "n", i, *vec(i))
         before = used()
-        r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE"); ready(r, "x")
+        r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 16, "DISTANCE_METRIC", "L2"); ready(r, "x")
         with_it = used()
         assert before + 2000 * 50 < with_it < before + 2000 * 1000, (before, with_it)
         r.call("FT.DROPINDEX", "x"); until(lambda: used() < before * 1.05 + 100000)
-        r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE")
-        for i in range(200000): r.send("HSET", "x:%d" % i, "t", text(), "n", i) or (i % 1000 == 999 and [r.read() for _ in range(1000)])
+        r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 16, "DISTANCE_METRIC", "L2")
+        for i in range(200000): r.send("HSET", "x:%d" % i, "t", text(), "n", i, *vec(i)) or (i % 1000 == 999 and [r.read() for _ in range(1000)])
         assert used() < 32 << 20
         eq(found(r, "x", "*"), sorted(r.call("KEYS", "x:*")))
 

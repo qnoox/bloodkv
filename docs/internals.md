@@ -94,6 +94,10 @@ That raises two questions. *Is what it finds still true when it is handed over?*
 
 **No search is endless.** Whatever takes time is paid for from an account that `TIMEOUT` fills, in steps rather than by a clock, as the engine has none. An empty account ends the search with what it has: less than there is, but nothing that does not match. No shard is held for more than about 30 ms, however long the time limit is; a common search holds one for far less than a millisecond. Queries can be nested 200 levels deep and have 65,536 parts.
 
+**Sums and groups** use the same way through the shards (`engine/tour.blood`). Each shard puts its documents into groups under its lock as far as the first steps allow; everything after that works on rows that are nobody's, without a lock. Rows for `WITHCURSOR` wait in the first shard, 128 cursors at most, and count towards the memory.
+
+**Vectors** are in a graph for each shard, the same as for vector sets, with the row number of a document as the name of its vector (`engine/nearby.blood`). A search among few documents, by a filter or because the shard is small, compares with each of them; the graph is only walked when that takes less. The nearest are found in two rounds: every shard names its best, the best of those are the answer, and a shard where one of them has changed since is asked again.
+
 ## Tests
 
 `tests/run.sh build/bloodkv` runs all of it; name parts to run only those.

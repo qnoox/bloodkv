@@ -40,6 +40,37 @@ FT.SEARCH articles "@name:$word @price:[-inf $most]" PARAMS 4 word lamp most 50
 
 The best ones come first (BM25, with the weights of the fields), or in the order of `SORTBY`. For JSON documents, a field is a path: `SCHEMA $.name AS name TEXT $.tags[*] AS tags TAG`.
 
+## Sums and groups
+
+`FT.AGGREGATE` takes what a query finds through a row of steps: `LOAD` a field, `APPLY` a formula, `FILTER`, `GROUPBY`, `SORTBY`, `LIMIT`, in any order and as often as you like.
+
+```
+FT.AGGREGATE articles * LOAD 1 @tags APPLY split(@tags) AS tag GROUPBY 1 @tag REDUCE COUNT 0 AS n REDUCE AVG 1 @price AS price SORTBY 4 @n DESC @tag ASC
+  → 4 [tag light n 2 price 60] [tag big n 1 price 250] [tag small n 1 price 30] [tag wood n 1 price 250]
+```
+
+`COUNT`, `COUNT_DISTINCT`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`, `QUANTILE`, `TOLIST`, `FIRST_VALUE`, `RANDOM_SAMPLE` and `COLLECT` make one value of a group. Formulas have `+ - * / % ^`, comparisons, `&& || !`, `case(...)`, and functions for numbers, texts and dates. With `WITHCURSOR COUNT 100` the rows come in pieces of 100, the next one with `FT.CURSOR READ articles <cursor>`.
+
+## What is alike
+
+A `VECTOR` field holds what a model made of a text or a picture: a row of numbers. Alike is what is near.
+
+```python
+import redis, struct
+db = redis.Redis()
+numbers = lambda *x: struct.pack("<%df" % len(x), *x)
+
+db.execute_command(*"FT.CREATE pictures SCHEMA look VECTOR HNSW 6 TYPE FLOAT32 DIM 3 DISTANCE_METRIC COSINE price NUMERIC".split())
+db.hset("sunset", mapping={"look": numbers(9, 3, 1), "price": 20})
+db.hset("forest", mapping={"look": numbers(1, 8, 2), "price": 30})
+db.hset("ocean",  mapping={"look": numbers(1, 3, 9), "price": 60})
+
+found = db.ft("pictures").search("(@price:[0 50])=>[KNN 2 @look $like AS far]", {"like": numbers(1, 4, 8)})
+print([(d.id, round(float(d.far), 2)) for d in found.docs])  # [('forest', 0.29), ('sunset', 0.66)]
+```
+
+Whatever stands before `=>` filters first, so there are always as many as asked for if there are as many that match. `@look:[VECTOR_RANGE 0.3 $like]` finds all within a distance and can be a part of any query. `FLAT` compares with every vector, `HNSW` has a graph for when there are many. In a JSON document, a vector is a list of numbers.
+
 ## Good to know
 
 - **It is always up to date.** When `HSET` has answered, the next search knows. A document that is found matches at the moment it is handed over, also while others write, and what has run out is not found.

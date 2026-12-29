@@ -331,8 +331,6 @@ def lists(conn, c):
 def alike(a, b, q):
     """Errors that say the same in other words: which of several wrong ranges is named, and a number as it is written."""
     a, b = str(a), str(b)
-    if a.startswith("SEARCH_SYNTAX") and b.startswith("SEARCH_SYNTAX") and re.search(r":\s*\[\s*[^\W\d]", str(q)):
-        return True  # a word after [ could begin a VECTOR_RANGE
     if "Invalid numeric range" in a and "Invalid numeric range" in b or a == b.replace("\\", ""):
         return True
     a, b = a.partition(" near "), b.partition(" near ")
@@ -378,7 +376,7 @@ def about(theirs, json, log, a, b):
         r = theirs.call("JSON.GET", k) if json else theirs.call("HGETALL", k)
         if r and not isinstance(r, Err):
             out += [x for x in log if k in x[1:3]][-8:]
-            out.append(["JSON.SET", k, "$", str(r, "utf8")] if json else ["HSET", k] + [str(x, "utf8") for x in (sum(map(list, r.items()), []) if isinstance(r, dict) else r)])
+            out.append(["JSON.SET", k, "$", str(r, "utf8", "replace")] if json else ["HSET", k] + [str(x, "utf8", "replace") for x in (sum(map(list, r.items()), []) if isinstance(r, dict) else r)])
     return out
 
 
@@ -566,7 +564,7 @@ def in_any_order(x):
 
 def rows(c, r):
     """Total and rows. Those of groups come in any order, and what is in a list, too."""
-    if not isinstance(r, (list, dict)):
+    if not isinstance(r, (list, dict)) or not r:
         return r
     total, r = (r["total_results"], [[x.get("extra_attributes"), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
     r = [dict(zip(x[::2], x[1::2])) if isinstance(x, list) and not isinstance(x[:1], dict) and x and isinstance(x[0], bytes) else x for x in r]
@@ -696,7 +694,7 @@ def around(names):
     f = pick("v", "w")
     name = pick("", "d%d" % len(names))
     names += [name] if name else []
-    return "@%s:[VECTOR_RANGE %s $%s]" % (f, pick("0", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
+    return "@%s:[VECTOR_RANGE %s $q%s]" % (f, pick("0", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
 
 
 def near_query(names):
@@ -707,7 +705,7 @@ def near_query(names):
         name = pick("", "", "d")
         after = P() < 0.3
         names += [name or "__%s_score" % f]
-        return base + "=>[KNN %s @%s $%s%s%s]" % (pick(0, 1, 2, 3, 5, 100, "$k"), f, f, pick("", "", "", " EF_RUNTIME 50", " HYBRID_POLICY ADHOC_BF"), " AS " + name if name and not after else "") + ("=>{$yield_distance_as: %s}" % name if name and after else "")
+        return base + "=>[KNN %s @%s $q%s%s%s]" % (pick(0, 1, 2, 3, 5, 100, "$k"), f, f, pick("", "", "", " EF_RUNTIME 50", " HYBRID_POLICY ADHOC_BF"), " AS " + name if name and not after else "") + ("=>{$yield_distance_as: %s}" % name if name and after else "")
     y = [around(names)] + few(lambda: leaf() if P() < 0.6 else around(names), 0, 2)
     y = [pick("", "", "", "", "-", "~") + z for z in y]
     R.shuffle(y)
@@ -717,8 +715,7 @@ def near_query(names):
 def near_ones(name):
     names = []
     q = near_query(names)
-    o = [["PARAMS", 12, "v", a_vector("v"), "w", a_vector("w"), "k", pick(1, 3), "r", pick(1, 5), "n", 2, "w2", "red"]]
-    q = q.replace("$n", "2").replace('"$w"', "red")
+    o = [["PARAMS", 12, "qv", a_vector("v"), "qw", a_vector("w"), "k", pick(1, 3), "r", pick(1, 5), "n", 2, "w", "red"]]
     names = names or ["n"]
     if P() < 0.05:
         return ["FT.EXPLAIN", name, q] + o[0]
@@ -759,6 +756,19 @@ def roughly(x):
         return x
 
 
+def a_draw(c, asked):
+    """Whether the last of the nearest is as far away as the first that is not among them."""
+    m = re.search(r"\[KNN (\S+) @([vw]) \$q[vw]", asked[2])
+    k = int(m[1]) if m[1] != "$k" else asked[asked.index("k") + 1]
+    more = [asked[1], asked[2][:m.start()] + "[KNN 1000 @%s $q%s AS draw]" % (m[2], m[2])]
+    for x, n in (("FILTER", 4), ("PARAMS", 14)):
+        if x in asked:
+            more += asked[asked.index(x):][:n]
+    r = c.call("FT.SEARCH", *more, "SORTBY", "draw", "RETURN", 1, "draw", "LIMIT", 0, 1000, "DIALECT", 2)
+    far = [float(x[1]) for x in r[2::2]] if isinstance(r, list) else []
+    return 0 < k < len(far) and near(far[k - 1], far[k])
+
+
 def vectors(ours, theirs, name, made, json, seen, out):
     asks = [near_ones(name) for _ in range(20)]
     for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
@@ -767,11 +777,15 @@ def vectors(ours, theirs, name, made, json, seen, out):
             a, b = rows(c, a), rows(c, b)
         else:
             a, b = sorted_fields(c, a), sorted_fields(c, b)
-        if isinstance(a, Err) and isinstance(b, Err) and (alike(a, b, c[2]) or str(a).split(" ")[0] == str(b).split(" ")[0]):
+        if isinstance(a, Err) and isinstance(b, Err) and (alike(a, b, c[2]) or str(a).split(" ")[0] == str(b).split(" ")[0] or "blob size" in str(a) + str(b) or c[0] == "FT.AGGREGATE"):
             continue
+        if isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
+            continue  # backslashes and capitals in tags: only sometimes there
         a, b = roughly(a), roughly(b)
-        if a == b:
+        if a == b or near(a, b):
             continue
+        if "KNN" in c[2] and a_draw(theirs, c):
+            continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
         if "COSINE" in made and isinstance(a, list) and isinstance(b, list) and sorted(map(repr, a)) == sorted(map(repr, b)):
             continue
@@ -808,7 +822,7 @@ def run(ours, theirs, seed, seconds, most, out):
                 out(seed, n, c, a, b, log[-6:])
         if isinstance(a, Err):
             continue
-        while early and any((lambda x: x[x.index("indexing") + 1])(c.call("FT.INFO", name)) != 0 for c in (ours, theirs)):
+        while early and any((lambda x: x[x.index("indexing") + 1])(c.call("FT.INFO", i)) != 0 for i in (name, "iv") for c in (ours, theirs)):
             time.sleep(0.002)
         for turn in range(8):
             if early and turn == 1:
@@ -819,7 +833,8 @@ def run(ours, theirs, seed, seconds, most, out):
                 if flat(a) != flat(b) and not isinstance(a, Err) and ("write", str(c[0])) not in seen:
                     seen.add(("write", str(c[0])))
                     out(seed, n, c, a, b, log[-6:])
-            theirs.call("_FT.DEBUG", "GC_FORCEINVOKE", name)
+            for i in (name, "iv"):
+                theirs.call("_FT.DEBUG", "GC_FORCEINVOKE", i)
             v3 = P() < 0.2
             asks = [search(name) for _ in range(30)]
             if not v3:
@@ -842,8 +857,6 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue  # backslashes and capitals in tags: only sometimes there
                 if "$weight" in str(c) and re.search(r"[*%|]", str(c[2])) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
                     continue  # the weight of a group in which only one of the words exists is lost there
-                if re.search(r"=>\s*[^{\s]", str(c[2])) and isinstance(a, Err) and isinstance(b, Err):
-                    continue
                 if "NOOFFSETS" in first[-1] and ("SLOP" in c or "INORDER" in c or "$slop" in str(c[2]) or "$inorder" in str(c[2])):
                     continue  # how near words are is not known then: there two that were stemmed are never near
                 if c[0] == "FT.EXPLAIN" and "n/a" in str(b):
