@@ -636,7 +636,11 @@ def odd_order(conn, c):
         if {"MIN", "MAX", "QUANTILE"} & set(map(str, c[i:])) and "nan" in repr(conn.call(*c[:i], "TIMEOUT", 10000)):
             return True
     made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and ("REDUCE" in c[max(0, i - 4):i] or c[i - 1] == "APPLY")}
+    # After `LOAD *` a number is a text, and one next to the numbers of a formula is in no order there.
+    mixed = {"@" + str(c[i + 3]) for i in range(3, len(c) - 3) if c[i] == "APPLY" and "case(" in str(c[i + 1]) and "'LOAD', '*'" in str(c[:i])}
     for i in range(3, len(c) - 1):
+        if c[i] == "SORTBY" and mixed & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
+            return True
         if c[i] == "SORTBY" and many & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
             return True
         if c[i] == "SORTBY" and made & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
@@ -701,7 +705,7 @@ def without(names, r):
         return {k: [{**x, "extra_attributes": without(names, [x["extra_attributes"]])[0]} if isinstance(x.get("extra_attributes"), dict) else x for x in v] if k == "results" else v for k, v in r.items()}
     if not isinstance(r, list):
         return r
-    return [{k: v for k, v in x.items() if k not in names} if isinstance(x, dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in names] if isinstance(x, list) else x for x in r]
+    return [{k: v for k, v in x.items() if k not in names} if isinstance(x, dict) else [without(names, x[:1])[0], *x[1:]] if isinstance(x, list) and isinstance((x or [0])[0], dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in names] if isinstance(x, list) else x for x in r]
 
 
 def odd_lists(x, y):
