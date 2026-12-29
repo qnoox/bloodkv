@@ -130,13 +130,13 @@ function accept() { const p = picks[pick]; hide_picks(); type_in(p.t, pick_from,
 /** The statements to run: what is selected, everything, or the one the cursor stands in. */
 async function chosen(all) {
   const a = $("b-text"), t = a.value;
-  if (a.selectionStart !== a.selectionEnd) return (await parts(t.slice(a.selectionStart, a.selectionEnd)));
+  if (a.selectionStart !== a.selectionEnd) return (await cut_up(t.slice(a.selectionStart, a.selectionEnd)));
   const v = await call("split", { text: t });
   if (all) return v.map(([x, y]) => t.slice(x, y).trim());
   const at = a.selectionStart, hit = v.find(([, y]) => at <= y + 1) || v.at(-1);
   return hit ? [t.slice(...hit).trim()] : [];
 }
-const parts = async (t) => (await call("split", { text: t })).map(([x, y]) => t.slice(x, y).trim());
+const cut_up = async (t) => (await call("split", { text: t })).map(([x, y]) => t.slice(x, y).trim());
 
 async function ask_all(list) {
   if (bench.busy || !list.length) return;
@@ -180,7 +180,7 @@ async function local(got) {
 }
 /** Rows of a result that is not here as a whole, sorted and filtered by the engine. */
 async function window_of(got, at, n) {
-  if (!got.table) { const t = `"~${++bench.no}"`; await sql(`CREATE TEMP TABLE ${t} AS ${got.query}`, { as_of: got.then || undefined }); got.table = t; }
+  if (!got.table) { const t = `"~${++bench.no}"`; await sql(`CREATE OR REPLACE TEMP TABLE ${t} AS ${got.query}`, { as_of: got.then || undefined }); got.table = t; }
   const w = Object.entries(got.only).filter(([, f]) => f).map(([i, f]) => rule(got.columns[i], f));
   const tail = (w.length ? ` WHERE ${w.join(" AND ")}` : "");
   if (got.fresh !== false) { got.shown = Number((await sql(`SELECT count(*) FROM ${got.table}${tail}`)).rows[0][0]); got.fresh = false; }
@@ -252,7 +252,7 @@ function rows_view(g, box) {
   const row = (i) => { if (full || (plain && i < g.rows.length)) return rows[i]; return chunks.get(Math.floor(i / CHUNK))?.[i % CHUNK]; };
   const nums = g.types.map(is_number);
   const wide = g.columns.map((c, i) => Math.min(44, Math.max(c.length + 3, g.types[i].length > 14 ? 9 : 6, ...g.rows.slice(0, 200).map((r) => shown(r[i]).length))) * 7.8 + 22);
-  const cols = `56px ${wide.map((w) => Math.round(w) + "px").join(" ")}`, all = 56 + wide.reduce((a, b) => a + Math.round(b), 0);
+  const first = Math.max(44, String(g.count).length * 7 + 20), cols = `${first}px ${wide.map((w) => Math.round(w) + "px").join(" ")}`, all = first + wide.reduce((a, b) => a + Math.round(b), 0);
   const line = (kids, props) => { const e = el("div", { role: "row", ...props }, kids); e.style.gridTemplateColumns = cols; return e; };
   const body = el("div", { class: "body", role: "rowgroup" }), sheet = el("div", { class: "sheet", role: "table", tabindex: "0", "aria-label": "Answer", "aria-rowcount": String(g.count) },
     el("div", { class: "head", role: "rowgroup" }, line([el("span", { role: "columnheader" }), g.columns.map((c, i) => el("button", { role: "columnheader", class: nums[i] ? "num" : null, title: `${c}: ${g.types[i]}. Click to sort.`, "aria-sort": g.sort?.by === i ? (g.sort.down ? "descending" : "ascending") : null, onclick: () => { g.sort = g.sort?.by !== i ? { by: i, down: false } : g.sort.down ? null : { by: i, down: true }; again(); } }, el("b", {}, c), el("small", {}, g.types[i].toLowerCase() + (g.sort?.by === i ? (g.sort.down ? " ↓" : " ↑") : ""))))]),

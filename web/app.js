@@ -10,10 +10,10 @@ function el(tag, props, ...kids) {
     else if (k === "value") e.value = v;
     else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const x of kids.flat()) if (x !== null && x !== undefined) e.append(x);
+  for (const x of kids.flat(Infinity)) if (x !== null && x !== undefined && x !== false) e.append(x);
   return e;
 }
-const fill = (box, ...kids) => { box.replaceChildren(...kids.flat().filter((x) => x !== null && x !== undefined)); return box; };
+const fill = (box, ...kids) => { box.replaceChildren(...kids.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false)); return box; };
 
 // ---- talking to the server ----
 
