@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
 runs twice, once with io_uring and once with plain polling."""
-import math, os, random, re, signal, socket, threading, time
+import json, math, os, random, re, signal, socket, threading, time, urllib.request
 import rig
 from rig import Err, eq, fails, main, until
 
@@ -439,6 +439,25 @@ def test_nothing_is_confirmed_too_early():
         n = c.call("WAITAOF", 1, 0, 1)[0]
         if n == 0: until(lambda: c.call("WAITAOF", 1, 0, 100)[0] == 1)
         s.stop()
+
+
+def test_a_setting_of_the_log_is_in_force_when_it_is_answered():
+    """What is written right after `CONFIG SET appendonly yes` is in the log, and with `always` it is safe."""
+    for how in range(6):
+        with Server("--appendonly", "no", "--save", "", "--appendfsync", "always" if how % 2 else "everysec") as s:
+            c = s.conn(); c.call("SET", "a", 1)
+            if how < 4: eq(c.call("CONFIG", "SET", "appendonly", "yes"), "OK")
+            else: eq(json.load(urllib.request.urlopen("http://127.0.0.1:%d/config/set/appendonly/yes" % s.port, timeout=9)), {"result": "OK"})
+            c.call("SET", "b", 2)
+            if how % 2 == 0: eq(c.call("WAITAOF", 1, 0, 0), [1, 0])
+            s.kill(); s.args = ["--appendonly", "yes"]; s.start(); c = s.conn()
+            eq((c.call("GET", "a"), c.call("GET", "b")), (b"1", b"2"))
+            # Several at once, from several clients, while the log goes on and off.
+            cs = [s.conn() for _ in range(8)]
+            for i in range(4):
+                for n, x in enumerate(cs): x.send("CONFIG", "SET", "appendonly", "yes" if (n + i) % 2 else "no")
+                eq([x.read() for x in cs], ["OK"] * 8)
+            eq(c.call("MULTI"), "OK"); c.call("CONFIG", "SET", "appendonly", "yes"); eq(c.call("EXEC"), ["OK"])
 
 
 def test_save_covers_everything_before_it():

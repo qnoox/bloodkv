@@ -1,5 +1,5 @@
 "use strict";
-// The worker of the workbench. SQL runs in here, in build/sql.wasm. Files that were dropped are read piece by piece where they
+// The worker of the workbench. SQL runs in here, in build/sql.wasm, packed as sql.lz. Files that were dropped are read piece by piece where they
 // are, and never leave the computer. Only what is about the keys of a server is asked there.
 const files = new Map();          // name → File
 const out = new TextDecoder(), into = new TextEncoder();
@@ -36,12 +36,63 @@ const host = {
   page_now: () => (stop && Atomics.load(stop, 0) ? Infinity : Date.now() * 1000),
 };
 
+/** Undoes LZMA: a header of 13 bytes that says how large it is, then one stream. This is a quarter smaller than gzip. */
+function unpack(d) {
+  const lc = d[0] % 9, lp = Math.floor(d[0] / 9) % 5, pb = Math.floor(d[0] / 45), size = new DataView(d.buffer, d.byteOffset).getUint32(5, true), to = new Uint8Array(size);
+  const odds = (n) => new Uint16Array(n).fill(1024), lengths = () => ({ how: odds(2), low: odds(16 << 3), mid: odds(16 << 3), high: odds(256) });
+  const lit = odds(0x300 << (lc + lp)), match = odds(12 << 4), rep = odds(12), rep0 = odds(12), rep1 = odds(12), rep2 = odds(12), long = odds(12 << 4), slots = odds(4 << 6), far = odds(128), low4 = odds(16), len = lengths(), again = lengths();
+  let at = 18, n = 0, code = new DataView(d.buffer, d.byteOffset).getUint32(14), range = 0xffffffff, st = 0, r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+  const bit = (p, i) => {
+    const x = p[i], b = (range >>> 11) * x;
+    let y;
+    if (code < b) { range = b; p[i] = x + ((2048 - x) >> 5); y = 0; } else { range -= b; code -= b; p[i] = x - (x >> 5); y = 1; }
+    if (range < 0x1000000) { range = (range << 8) >>> 0; code = ((code << 8) | d[at++]) >>> 0; }
+    return y;
+  };
+  const tree = (p, from, bits) => { let m = 1; for (let i = 0; i < bits; i++) m = (m << 1) | bit(p, from + m); return m - (1 << bits); };
+  const back = (p, from, bits) => { let m = 1, x = 0; for (let i = 0; i < bits; i++) { const b = bit(p, from + m); m = (m << 1) | b; x |= b << i; } return x; };
+  const length = (l, s) => (!bit(l.how, 0) ? tree(l.low, s << 3, 3) : !bit(l.how, 1) ? 8 + tree(l.mid, s << 3, 3) : 16 + tree(l.high, 0, 8));
+  while (n < size) {
+    const s = n & ((1 << pb) - 1);
+    if (!bit(match, (st << 4) + s)) {
+      const p = 0x300 * (((n & ((1 << lp) - 1)) << lc) + ((n ? to[n - 1] : 0) >> (8 - lc)));
+      let m = 1;
+      if (st >= 7) { let x = to[n - r0 - 1]; do { const b = (x >> 7) & 1, y = bit(lit, p + ((1 + b) << 8) + m); x <<= 1; m = (m << 1) | y; if (b !== y) break; } while (m < 256); }
+      while (m < 256) m = (m << 1) | bit(lit, p + m);
+      to[n++] = m; st = st < 4 ? 0 : st < 10 ? st - 3 : st - 6;
+      continue;
+    }
+    let k;
+    if (bit(rep, st)) {
+      if (!bit(rep0, st)) { if (!bit(long, (st << 4) + s)) { st = st < 7 ? 9 : 11; to[n] = to[n - r0 - 1]; n++; continue; } }
+      else { let x; if (!bit(rep1, st)) x = r1; else { if (!bit(rep2, st)) x = r2; else { x = r3; r3 = r2; } r2 = r1; } r1 = r0; r0 = x; }
+      k = length(again, s); st = st < 7 ? 8 : 11;
+    } else {
+      r3 = r2; r2 = r1; r1 = r0; k = length(len, s); st = st < 7 ? 7 : 10;
+      const slot = tree(slots, Math.min(k, 3) << 6, 6);
+      if (slot < 4) r0 = slot;
+      else {
+        const more = (slot >> 1) - 1; r0 = ((2 | (slot & 1)) << more) >>> 0;
+        if (slot < 14) r0 += back(far, r0 - slot, more);
+        else {
+          let x = 0;
+          for (let i = 0; i < more - 4; i++) { range >>>= 1; if (code >= range) { code -= range; x = x * 2 + 1; } else x *= 2; if (range < 0x1000000) { range = (range << 8) >>> 0; code = ((code << 8) | d[at++]) >>> 0; } }
+          r0 += x * 16 + back(low4, 0, 4);
+        }
+      }
+    }
+    if (r0 >= n) throw new Error("SQL for this page is damaged.");
+    for (k = Math.min(k + 2, size - n); k > 0; k--) { to[n] = to[n - r0 - 1]; n++; }
+  }
+  return to;
+}
+
 async function start({ module, flag }) {
   reader = new FileReaderSync();
   stop = flag && new Int32Array(flag);
   const r = await fetch(module);
   if (!r.ok) throw new Error("SQL cannot be loaded into this page.");
-  m = (await WebAssembly.instantiate(await r.arrayBuffer(), { env: host })).instance.exports;
+  m = (await WebAssembly.instantiate(unpack(new Uint8Array(await r.arrayBuffer())), { env: host })).instance.exports;
   m.__wasm_call_ctors?.();
   den = m.page_open();
 }

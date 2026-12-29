@@ -8,6 +8,9 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   const b = await chromium.launch(), p = await b.newPage({ viewport: { width: 1280, height: 800 }, acceptDownloads: true }), wrong = [], sent = [];
   page = p;
   p.setDefaultTimeout(8000);
+  // WEB=web tries the files of a folder without building the server again.
+  const rules = (await fetch(at + "/")).headers.get("content-security-policy");
+  if (process.env.WEB) await p.route((u) => /\.(js|css|lz)$/.test(u.pathname) || u.pathname === "/", (r) => { const n = new URL(r.request().url()).pathname.slice(1) || "index.html"; return r.fulfill({ headers: { "Content-Security-Policy": rules }, body: readFileSync(n === "sql.lz" ? "build/sql.lz" : process.env.WEB + "/" + n), contentType: { js: "text/javascript", css: "text/css", html: "text/html", lz: "application/octet-stream" }[n.split(".").at(-1)] }); });
   p.on("pageerror", (e) => wrong.push(e.message));
   p.on("console", (m) => { if (m.type() === "error" && !/status of 40[01]/.test(m.text())) wrong.push(m.text()); });
   p.on("request", (r) => { if (!r.url().startsWith("blob:")) sent.push([r.url(), r.postData() || ""]); });
@@ -34,7 +37,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT s.land, count(*) AS n FROM 'sales.csv' s JOIN hashes('user:*') u ON u.land = s.land GROUP BY ALL ORDER BY 1", "3 rows");
   eq((await cells()).map((r) => r[1]), ["16670", "16670", "16660"], "a file and live keys in one question");
   await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["49"]], "keys alone");
-  await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "3 rows");
+  await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "1 row"); await shows( [["3"]], "and says how many");
   eq(await cmd("HGETALL", "land:fr"), ["n", "1667", "t", "ü"], "a file becomes keys");
   await run("COPY (SELECT 1 AS id) TO hashes('no key')"); await p.locator("#b-got", { hasText: "every row needs a key of its own" }).waitFor(); checks.push("and says why when it cannot");
 
@@ -73,12 +76,40 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT count(*) FROM range(100000000) a(i), range(1000) b(j) WHERE (i * j) % 7 = 3"); await p.waitForTimeout(300); await p.click("#b-stop"); await p.locator("#b-run").waitFor({ timeout: 6000 }); checks.push("a question can be stopped");
   await run("SELECT 41 + 1 AS x", "1 row"); await shows( [["42"]], "and the next one works");
 
+  await run("SELECT i % 10 AS k, count(*) AS n FROM range(300000) t(i) JOIN range(1000) u(j) ON i = j GROUP BY k ORDER BY k", "10 rows"); await p.click('#b-looks button[value="plan"]'); await p.locator(".plan .most").waitFor();
+  const steps = (await p.locator(".plan tbody b").allInnerTexts()); eq([steps[0], steps.includes("Hash join"), steps.filter((x) => x === "Generate series").length], ["Order by", true, 2], "a plan shows where the time goes");
+  await run("EXPLAIN SELECT 1 AS a"); await p.locator(".plan .note", { hasText: "without doing it" }).waitFor(); checks.push("and EXPLAIN looks like one");
+  await run("SELECT 41 + 1 AS x", "1 row");
   await p.selectOption("#b-pin", "new"); await p.locator("#b-board .figure", { hasText: "42" }).waitFor(); checks.push("an answer can be pinned to a board");
   await p.click('#b-tabs button[aria-label="New query"]'); await run("SELECT land, count(*) AS n FROM hashes('user:*') GROUP BY ALL ORDER BY land", "3 rows");
   await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); await p.selectOption("#b-pin", { index: 1 }); await p.locator("#b-board svg.chart").waitFor(); checks.push("and a chart of live keys next to it");
   const [f] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a file")]); await f.saveAs(dir + "/mine.board.json");
+  const [bp] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a page")]); await bp.saveAs(dir + "/board.html");
+  const wall = await b.newPage(); wall.on("console", (m) => { if (m.type() === "error") wrong.push(m.text()); }); await wall.goto("file://" + dir + "/board.html");
+  eq([await wall.locator("article").count(), await wall.locator(".figure").innerText(), await wall.locator("svg").count(), await wall.locator("script, button").count()], [2, "42", 1, 0], "a board can be shown around as a page"); await wall.close();
   await p.click('#b-tabs button[aria-label="Close Board 1"]');
   await wipe(); await p.setInputFiles("#b-file", dir + "/mine.board.json"); await p.locator("#b-board svg.chart").waitFor(); eq(await p.locator("#b-board article").count(), 2, "a board can be saved and opened");
+  await p.click('#b-tabs button[aria-label="New query"]');
+
+  // Notebooks: SQL, words and charts in one plain file.
+  await p.click("#b-tabs >> text=+ Notebook"); await p.locator("#b-note h1", { hasText: "A notebook" }).waitFor(); await p.click("#note-all"); await p.locator("#b-note svg.chart").waitFor(); checks.push("a new notebook has words and a chart");
+  const note = "-- %% [markdown]\n-- # Sales\n-- What **sells** <b>best</b>, see [docs](https://example.com/x).\n--\n-- - one\n-- - two\n\n-- %% By land {\"chart\":\"bar\",\"x\":\"land\",\"y\":[\"n\"]}\nSELECT land, count(*) AS n FROM hashes('user:*') GROUP BY land ORDER BY land\n\n-- %% {\"fold\":true}\nSELECT 6 * 7 AS answer\n\n-- %% Oops\nSELECT nothing\n\n-- %%\nSELECT 'never'\n";
+  await p.setInputFiles("#b-file", { name: "sales notes.sql", mimeType: "application/sql", buffer: Buffer.from(note) });
+  await p.locator("#b-note .words strong", { hasText: "sells" }).waitFor(); eq(await p.locator("#b-note .words b").count(), 0, "words are never markup of the page");
+  eq(await p.locator("#b-note .words a").getAttribute("rel"), "noopener noreferrer", "a link does not tell where it comes from");
+  eq([await p.locator("#b-note article").count(), await p.locator("#b-note .got > *").count()], [5, 0], "a notebook that is opened asks nothing by itself");
+  await p.click("#note-all"); await p.locator("#b-note .bad", { hasText: "nothing" }).waitFor(); await p.locator("#note-state", { hasText: "Stopped at a mistake" }).waitFor();
+  eq([await p.locator("#b-note .figure").innerText(), await p.locator('#b-note .got[data-cell="1"] svg.chart').count(), await p.locator('#b-note .got[data-cell="4"] > *').count()], ["42", 1, 0], "all cells run, up to the first mistake");
+  await p.fill('#b-note textarea[aria-label="SQL of cell 4"]', "SELECT 1 AS a, 'x|y' AS b"); await p.press('#b-note textarea[aria-label="SQL of cell 4"]', "Control+Enter"); await p.locator('#b-note .got[data-cell="3"] td', { hasText: "x|y" }).waitFor(); checks.push("a cell can be changed and run alone");
+  await p.locator('#b-note .got[data-cell="1"] select').first().selectOption("line"); await p.locator("#b-note .words").click(); await p.fill('#b-note textarea[aria-label="Text of cell 1"]', "# Sold"); await p.press('#b-note textarea[aria-label="Text of cell 1"]', "Escape"); await p.locator("#b-note h1", { hasText: "Sold" }).waitFor();
+  const saved = async (how) => { const [f] = await Promise.all([p.waitForEvent("download"), p.selectOption('#b-note select[aria-label="Save the notebook"]', how)]); await f.saveAs(dir + "/note." + how); return [f.suggestedFilename(), readFileSync(dir + "/note." + how, "utf8")]; };
+  const [name, plain] = await saved("sql"); eq(name, "sales notes.sql", "it is saved under its name");
+  eq(plain, note.replace(/^[^]*?(?=\n\n-- %% By)/, "-- %% [markdown]\n-- # Sold").replace('"bar"', '"line"').replace("-- %% Oops\nSELECT nothing", "-- %% Oops\nSELECT 1 AS a, 'x|y' AS b"), "and comes back as the same text");
+  const [, md] = await saved("md"); eq([md.startsWith("# Sold\n"), md.includes("```sql\nSELECT 6 * 7 AS answer\n```\n\n| answer |"), md.includes("x\\|y")], [true, true, true], "as Markdown");
+  const nb = JSON.parse((await saved("ipynb"))[1]); eq(nb.cells.map((c) => [c.cell_type, Object.keys(c.outputs?.[0]?.data || {})[0] || null]), [["markdown", null], ["code", "image/svg+xml"], ["code", "text/html"], ["code", "text/html"], ["code", null]], "for Jupyter");
+  await saved("html"); const alone = await b.newPage(), asks = []; alone.on("request", (r) => asks.push(r.url())); alone.on("console", (m) => { if (m.type() === "error") wrong.push(m.text()); }); await alone.goto("file://" + dir + "/note.html");
+  eq([await alone.locator("h1").innerText(), await alone.locator("svg").count(), await alone.locator(".figure").innerText(), await alone.locator("button, input, script, textarea, select").count(), asks.length], ["Sold", 1, "42", 0, 1], "and as a page that needs no server"); await alone.close();
+  await p.click("#b-note >> text=As plain SQL"); eq(await p.inputValue("#b-text"), plain, "it can be changed as plain SQL"); await p.click("#b-cells"); await p.locator("#b-note h1").waitFor(); checks.push("and be a notebook again");
   await p.click('#b-tabs button[aria-label="New query"]');
 
   await cmd("HSET", "user:0", "age", "99"); await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["99"]], "keys are always current");

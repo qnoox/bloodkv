@@ -8,6 +8,7 @@ function el(tag, props, ...kids) {
     if (v === undefined || v === null || v === false) continue;
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "value") e.value = v;
+    else if (k === "style") Object.assign(e.style, v);      // the page may not use the attribute
     else e.setAttribute(k, v === true ? "" : v);
   }
   for (const x of kids.flat(Infinity)) if (x !== null && x !== undefined && x !== false) e.append(x);
@@ -421,7 +422,19 @@ function ask_in(why) {
   $("login").hidden = false; $("wrong").textContent = why.replace(/^WRONGPASS /, "").replace(/^./, (c) => c.toUpperCase()); $("pass").value = ""; $("pass").focus();
 }
 
+/** What a link brings along: a question (`ask`, or packed as `sql`), a `file` of the server, and the password that `bloodkv open` made up.
+ *  All of it stands behind the #, so it is sent nowhere, and it leaves the address at once. */
+let brought = null;
+function arrive() {
+  if (!/^#(ask|sql|file|key)=/.test(location.hash)) return;
+  const x = new URLSearchParams(location.hash.slice(1).replaceAll("+", "%2B"));
+  history.replaceState(null, "", "#sql");
+  if (x.get("key")) { state.auth = "Basic " + btoa("default:" + x.get("key")); keep("auth", state.auth); }
+  brought = x;
+}
+
 const go = safe(async () => {
+  arrive();
   const at = ["keys", "sql", "console", "activity"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "keys";
   if (!state.dbs) {
     const [i, d] = await all([["PING"], ["CONFIG", "GET", "databases"]]);
@@ -433,7 +446,7 @@ const go = safe(async () => {
   for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== at;
   for (const a of document.querySelectorAll("nav a")) if (a.hash === "#" + at) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   if (at === "keys") { if (!state.key) nothing(); await load_keys(); }
-  if (at === "sql") await open_bench();
+  if (at === "sql") { await open_bench(); if (brought) { const x = brought; brought = null; await unpack_link(x); } }
   if (at === "console") await open_console();
   await beat();
 });

@@ -50,22 +50,21 @@ build/desk: $(wildcard tables/*.blood sql/*.blood desk/*.blood probe/*.blood) wo
 	$(BLOOD) build probe.main --lto off --opt 1 -o $@
 
 # the dashboard on top of the WebAssembly module: a page that needs no server
-playground: wasm build/sql.wasm.gz
+playground: wasm build/sql.wasm
 	@mkdir -p build/playground
-	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/bench.js web/bench.css web/plot.js web/board.js web/engine.js web/logo.svg build/playground/
-	@gzip -dc build/sql.wasm.gz > build/playground/sql.wasm
-	@sed -e 's|"/\([a-z]*\.[a-z]*\)"|"./\1"|g' -e 's|<script src="./app.js">|<script type="module" src="./play.js">|' -e '/<script src="\.\/\(plot\|board\|bench\)\.js">/d' \
+	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/bench.js web/bench.css web/plot.js web/board.js web/note.js web/engine.js web/logo.svg build/playground/
+	@python3 tools/gen_web.py && cp build/sql.lz build/playground/sql.lz
+	@sed -e 's|"/\([a-z]*\.[a-z]*\)"|"./\1"|g' -e 's|<script src="./app.js">|<script type="module" src="./play.js">|' -e '/<script src="\.\/\(plot\|board\|note\|bench\)\.js">/d' \
 	  -e 's|<title>BloodKV|&, in your browser|' -e 's|^  </nav>|    <a href="https://github.com/qnoox/bloodkv">What is this?</a>\n&|' web/index.html > build/playground/index.html
 
 server/look.blood: $(wildcard web/*) tools/gen_web.py
 	python3 tools/gen_web.py
 
 # SQL for the page of the server, as WebAssembly. Only what is packed into server/page.blood is needed later.
-build/sql.wasm.gz: $(wildcard tables/*.blood sql/*.blood desk/*.blood page/*.blood) workspace.blood
+build/sql.wasm: $(wildcard tables/*.blood sql/*.blood desk/*.blood page/*.blood) workspace.blood
 	@mkdir -p build
 	$(BLOOD) build page --release --opt s --emit cdylib --target wasm32-unknown-unknown -o build/sql.wasm
-	gzip -9 -n -f build/sql.wasm
-server/page.blood: build/sql.wasm.gz tools/gen_web.py
+server/page.blood: build/sql.wasm tools/gen_web.py
 	python3 tools/gen_web.py
 	@touch $@
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Two servers that swap roles with FAILOVER, clients that are told where to go, and published messages that reach replicas."""
 import json, os, signal, threading, time, urllib.request
-from rig import Conn, Err, Server, eq, fails, main, until
+from rig import Conn, Err, Server, eq, fails, freeze, main, until
 from copies import DEBUG, fill, info, pair, same, up
 
 LOCAL = "127.0.0.1"
@@ -20,7 +20,7 @@ def done(c, seconds=10):
 
 
 def stop(s):
-    s.p.send_signal(signal.SIGSTOP)
+    freeze(s.p)
 
 
 def go(s):
@@ -478,7 +478,7 @@ def test_clients_are_told_where_to_go():
             c.call("CLIENT", "CAPA", "REDIRECT")
         stop(y)
         cx.call("SET", "k", 2)
-        cx.call("FAILOVER", "TO", LOCAL, y.port, "TIMEOUT", 100, "FORCE")
+        eq(cx.call("FAILOVER", "TO", LOCAL, y.port, "TIMEOUT", 100, "FORCE"), "OK")
         until(lambda: state(cx) == "failover-in-progress")
         g.send("GET", "k"); s.send("SET", "k", 4)
         time.sleep(0.2)

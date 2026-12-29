@@ -244,6 +244,13 @@ def test_http_and_agents():
         assert not r.get("isError") and '"n"' in r["content"][0]["text"] and "2" in r["content"][0]["text"], r
 
 
+def test_a_plan_is_a_text():
+    t = tool("EXPLAIN ANALYZE SELECT i % 3 AS k, count(*) FROM range(9) t(i) GROUP BY k")
+    eq(t.startswith("Total Time: ") and "\nPROJECTION" in t or "GROUP_BY" in t, True)
+    eq("│" in t or "\\n" in t, False)
+    eq(json.loads(tool("--json", "EXPLAIN SELECT 1"))[0]["explain_key"], "physical_plan")
+
+
 def test_tool_on_files():
     d = folder()
     eq(tool("--csv", "SELECT * FROM 'a.csv'", cwd=d), "id,name\n1,Ana\n2,Bo\n")

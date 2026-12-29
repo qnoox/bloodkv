@@ -2,7 +2,7 @@
 """Servers started with --sentinel: they watch over a primary and its replicas, and replace a primary that is gone."""
 import os, signal, subprocess, threading, time
 import rig
-from rig import BIN, Conn, Err, Server, eq, fails, main, until
+from rig import BIN, Conn, Err, Server, eq, fails, freeze, main, until
 from copies import DEBUG, info, same
 from full_disk import Disk, can_have_disks
 
@@ -130,7 +130,7 @@ def test_a_primary_that_is_gone_is_replaced_and_nothing_promised_is_lost():
                 if how == "killed":
                     was.kill()
                 else:
-                    was.p.send_signal(signal.SIGSTOP)
+                    freeze(was.p)
                 new = moved(guards, old)
                 with Conn(new) as c:
                     for n in range(4):

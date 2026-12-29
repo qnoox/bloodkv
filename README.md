@@ -152,7 +152,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [423 commands](docs/commands.md), no modules to install for JSON, search, vectors, Bloom filters or time series.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [More than 420 commands](docs/commands.md), no modules to install for JSON, search, vectors, Bloom filters or time series.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -278,7 +278,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 51 units, about 2,840 tests, and those for its Sentinel. Then once more with every connection encrypted |
+| **Valkey's own test suite** | 51 units, about 2,840 tests, and those for its Sentinel and its cluster. Then once more with every connection encrypted |
 | **Side by side with Valkey** | Random commands to both; every reply has to be the same |
 | **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
@@ -298,7 +298,7 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | **A machine I do not have** | [Windows](docs/install.md#windows), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **A weekend** | [Faster scripts](https://github.com/qnoox/bloodkv/issues/22), what [search](docs/compatibility.md) does not have yet, or charts that filter each other in the [workbench](docs/PRD-analytics.md) |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).

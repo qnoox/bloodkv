@@ -204,11 +204,14 @@ function histogram(g, rows, p, W, H) {
 const DRAW = { bar: (g, r, p, W, H) => bars(g, r, p, W, H, false), stack: (g, r, p, W, H) => bars(g, r, p, W, H, true), line: (g, r, p, W, H) => line_plot(g, r, p, W, H, false), area: (g, r, p, W, H) => line_plot(g, r, p, W, H, true), dots, pie: parts_plot, heat, histogram };
 
 /** The picture on its own: what the style sheet says goes into it. */
-function save_plot(box) {
-  const s = box.querySelector("svg.chart"); if (!s) return;
+function picture(s) {
   const c = s.cloneNode(true), from = [s, ...s.querySelectorAll("*")], to = [c, ...c.querySelectorAll("*")];
   from.forEach((e, i) => { const y = getComputedStyle(e); for (const k of ["fill", "stroke", "stroke-width", "font-size", "font-family", "fill-opacity"]) to[i].setAttribute(k, y.getPropertyValue(k)); to[i].removeAttribute("style"); to[i].removeAttribute("class"); });
-  c.setAttribute("xmlns", "http://www.w3.org/2000/svg"); const back = svg("rect", { width: "100%", height: "100%", fill: getComputedStyle(document.documentElement).getPropertyValue("--card").trim() }); c.prepend(back);
+  c.setAttribute("xmlns", "http://www.w3.org/2000/svg"); return c;
+}
+function save_plot(box) {
+  const s = box.querySelector("svg.chart"); if (!s) return;
+  const c = picture(s), back = svg("rect", { width: "100%", height: "100%", fill: getComputedStyle(document.documentElement).getPropertyValue("--card").trim() }); c.prepend(back);
   save_as(tab().name.replace(/[^\w-]+/g, "-") + ".svg", new Blob([new XMLSerializer().serializeToString(c)], { type: "image/svg+xml" }));
 }
 
@@ -233,4 +236,33 @@ async function overview(g, box) {
     }
     return el("article", {}, el("h2", {}, c, " ", el("small", {}, t.toLowerCase())), more, el("dl", {}, facts.map(([k, x]) => el("div", {}, el("dt", {}, k), el("dd", {}, x)))));
   })), n < g.count && el("p", { class: "note" }, `Of the first ${n.toLocaleString("en-US")} of ${g.count.toLocaleString("en-US")} rows. SUMMARIZE looks at all of them.`));
+}
+
+// ---- where the time goes ----
+
+/** The text of EXPLAIN as steps: how deep, what, how many rows, how long. */
+function steps_of(text) {
+  const v = []; let total = null;
+  for (const l of text.split("\n")) {
+    const t = l.match(/^Total Time: ([\d.]+)ms/), m = l.match(/^((?:  )*)([A-Z][A-Z_]+)(?:  \((~?)(\d+) rows(?:, ([\d.]+)ms)?\))?$/), d = l.match(/^ *· (.*)$/);
+    if (t) total = Number(t[1]); else if (m) v.push({ deep: m[1].length / 2, name: m[2], more: [], about: !!m[3], rows: m[4] === undefined ? null : Number(m[4]), ms: m[5] === undefined ? null : Number(m[5]) }); else if (v.length && d) v.at(-1).more.push(d[1]); else if (v.length && l.trim()) v.at(-1).more.push(l.trim());
+  }
+  return { steps: v, total };
+}
+const is_plan = (g) => g.columns.length === 2 && g.columns[0] === "explain_key" && g.columns[1] === "explain_value" && g.rows.length > 0;
+/** Every step of a question, with its share of the time. What a step reads from stands below it, further to the right. */
+async function plan_view(g, box) {
+  if (!g.steps) {
+    if (!is_plan(g)) fill(box, el("p", { class: "empty" }, "Running it once more, with a clock…"));
+    g.steps = steps_of(is_plan(g) ? g.rows[0][1] : (await sql(`EXPLAIN ${READS.test(g.query) ? "ANALYZE " : ""}${g.query}`, g.then ? { as_of: g.then } : {})).rows[0][1]);
+  }
+  const { steps, total } = g.steps, sum = steps.reduce((a, s) => a + (s.ms || 0), 0), most = steps.reduce((a, s) => (s.ms > (a?.ms || 0) ? s : a), null), time = (ms) => (ms < 1 ? ms.toFixed(2) : ms < 100 ? ms.toFixed(1) : Math.round(ms).toLocaleString("en-US")) + " ms";
+  if (tab().got !== g || g.look !== "plan") return;
+  fill(box, el("div", { class: "plan" }, el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "Step"), el("th", { class: "num" }, "Rows"), sum > 0 && el("th", { class: "num" }, "Time"), sum > 0 && el("th", {}, "Share"))),
+    el("tbody", {}, steps.map((s) => el("tr", { class: s === most ? "most" : null },
+      el("td", {}, el("div", { style: { paddingLeft: Math.min(s.deep, 24) * 18 + "px" } }, el("b", {}, s.name[0] + s.name.slice(1).toLowerCase().replaceAll("_", " ")), s.more.map((m) => el("small", { title: m }, m)))),
+      el("td", { class: "num" }, s.rows === null ? "" : (s.about ? "about " : "") + s.rows.toLocaleString("en-US")), sum > 0 && el("td", { class: "num" }, s.ms === null ? "" : time(s.ms)),
+      sum > 0 && el("td", {}, el("i", { style: { width: ((s.ms || 0) / sum) * 100 + "%" } }), el("span", {}, Math.round(((s.ms || 0) / sum) * 100) + " %")))))),
+    el("p", { class: "note" }, total === null ? "What it would do, without doing it." : `${time(total)} in all. Steps that work side by side can take more than that together.`)));
 }

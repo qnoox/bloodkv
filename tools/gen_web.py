@@ -2,12 +2,12 @@
 """Puts the dashboard (web/) into server/look.blood, so that it is part of the binary."""
 import pathlib, re
 root = pathlib.Path(__file__).resolve().parent.parent
-files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_BOARD_JS", "board.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
+files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_BOARD_JS", "board.js"), ("PAGE_NOTE_JS", "note.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
 out = ["/// The files of the dashboard. Generated from web/ by tools/gen_web.py; do not edit.", "namespace server", ""]
 
 # The scripts of the page share their names: one that is there twice would stop the second script as a whole.
 owner = {}
-for file in ("app.js", "plot.js", "board.js", "bench.js"):
+for file in ("app.js", "plot.js", "board.js", "note.js", "bench.js"):
     for line in (root / "web" / file).read_bytes().decode().split("\n"):
         m = re.match(r"(?:async )?(?:function|const|let|class) ([\w$]+)(.*)", line)
         if not m: continue
@@ -22,10 +22,24 @@ for name, file in files:
     out.append(f'const {name}: str = r{marks}"{text}"{marks}\n')
 (root / "server" / "look.blood").write_bytes("\n".join(out).encode())
 
-# The module that runs SQL in the page. It is too large for the repository, so `make` builds it first; without it the page says so.
-import base64, sys
-made = root / "build" / "sql.wasm.gz"
-wasm = base64.b64encode(made.read_bytes()).decode() if made.exists() and "--without" not in sys.argv else ""
-text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm.gz; not part of the repository.\nnamespace server\n\nconst PAGE_SQL: str = "%s"\n' % wasm
+# The module that runs SQL in the page, packed as tightly as it goes: web/engine.js unpacks it. It is too large for the
+# repository, so `make` builds it first; without it the page says so.
+import lzma, struct, sys
+made = root / "build" / "sql.wasm"
+packed = root / "build" / "sql.lz"
+lz = b""
+if made.exists() and "--without" not in sys.argv:
+    raw = made.read_bytes()
+    lz = lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 23, "lc": 4, "lp": 0, "pb": 0}])
+    lz = lz[:5] + struct.pack("<Q", len(raw)) + lz[13:]
+    if not packed.exists() or packed.read_bytes() != lz: packed.write_bytes(lz)
+# Text that takes 7 bits of it with each character. The compiler needs far too much memory for bytes as they are.
+bits = int.from_bytes(lz, "big"); n = -(-len(lz) * 8 // 7); bits <<= n * 7 - len(lz) * 8
+seven = bytearray(n)
+# In pieces, because each step on one huge number takes as long as the number is.
+raw7 = bin(bits)[2:].zfill(n * 7) if n else ""
+for k in range(n): seven[k] = int(raw7[k * 7:k * 7 + 7], 2)
+marks = [chr(b) if 32 <= b < 127 and chr(b) not in '"\\${}' else "\\x%02x" % b for b in range(128)]
+text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm; not part of the repository.\nnamespace server\n\nconst PAGE_SQL: str = "%s"\n' % "".join(marks[b] for b in seven)
 to = root / "server" / "page.blood"
 if not to.exists() or to.read_bytes() != text.encode(): to.write_bytes(text.encode())

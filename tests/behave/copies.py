@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Servers that follow other servers: REPLICAOF, what a replica answers, what it refuses, and how it finds its way back."""
 import os, random, signal, socket, threading, time, urllib.error, urllib.request
-from rig import Conn, Err, Server, eq, fails, free_port, main, until
+from rig import Conn, Err, Server, eq, fails, free_port, freeze, main, until
 
 DEBUG = ("--enable-debug-command", "yes", "--threads", "2")
 
@@ -389,7 +389,7 @@ def test_wait():
         eq(cx.call("WAITAOF", 1, 1, 0), [1, 1])
         fails(cy.call("WAIT", 1, 0), "ERR WAIT cannot be used with replica instances"); fails(cy.call("WAITAOF", 0, 1, 0), "ERR WAITAOF cannot be used with replica instances")
         # one that has nothing to wait for, although the replica is behind
-        y.p.send_signal(signal.SIGSTOP)
+        freeze(y.p)
         other = x.conn(); eq(other.call("INCR", "n"), 1)
         eq(cx.call("WAIT", 1, 50), 1)
         # in a script or a transaction it only counts
@@ -567,7 +567,7 @@ def test_no_changes_without_replicas():
         until(lambda: cx.call("SET", "a", 1) == "OK"); eq(info(cx, "min_slaves_good_slaves"), "1")
         # it does not apply on a replica, and what comes from the primary is no change of its own
         cy.call("CONFIG", "SET", "min-replicas-to-write", 3); cx.call("SET", "a", 2); until(lambda: cy.call("GET", "a") == b"2"); fails(cy.call("SET", "a", 3), "READONLY")
-        y.p.send_signal(signal.SIGSTOP)
+        freeze(y.p)
         until(lambda: cx.call("INCR", "n") == NO, 5)
         eq(info(cx, "min_slaves_good_slaves"), "0")
         eq(cx.call("GET", "a"), b"2")
@@ -619,7 +619,7 @@ def test_stopping_waits_for_replicas():
         with x, y:
             cx.call("SET", "k", 1)
             until(lambda: cy.call("GET", "k") == b"1")
-            y.p.send_signal(signal.SIGSTOP)
+            freeze(y.p)
             for i in range(300): cx.call("INCR", "k")
             other, third, writer = x.conn(), x.conn(), x.conn()
             fails(other.call("SHUTDOWN", "ABORT"), "ERR No shutdown in progress."); fails(other.call("SHUTDOWN", "ABORT", "NOW"), "ERR syntax error")
@@ -643,13 +643,13 @@ def test_stopping_waits_for_replicas():
     # not for ever, and not when told so
     x, y, cx, cy = pair(a=["--shutdown-timeout", "1"])
     with x, y:
-        y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
+        freeze(y.p); cx.call("INCR", "k")
         t = time.time(); x.p.send_signal(signal.SIGTERM); eq(x.p.wait(5), 0); assert 0.9 < time.time() - t < 2, time.time() - t
         assert "stopping, although not every replica has the last changes: 127.0.0.1:%d" % y.port in x.output(), x.output()
         for first, then in (("NOW", None), (None, "NOW"), ("FORCE", "NOW")): # FORCE alone waits, too
             y.p.send_signal(signal.SIGCONT); x.start(); cx = x.conn(); until(lambda: info(cx, "connected_slaves") == "1"); cx.call("CONFIG", "SET", "shutdown-timeout", 30)
             cx.call("INCR", "k"); eq(cx.call("WAIT", 1, 5000), 1)
-            y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
+            freeze(y.p); cx.call("INCR", "k")
             t = time.time(); cx.send("SHUTDOWN", *([first] if first else []))
             if then: time.sleep(0.2); eq(x.p.poll(), None); x.conn().send("SHUTDOWN", then)
             eq(x.p.wait(5), 0); assert time.time() - t < 1.5, time.time() - t
@@ -883,7 +883,7 @@ def test_a_replica_that_stands_still():
     with x, y:
         cx.call("SET", "a", 1)
         same(cx, cy)
-        y.p.send_signal(signal.SIGSTOP)
+        freeze(y.p)
         t = time.time()
         for i in range(400):
             cx.call("SET", "big%d" % (i % 40), os.urandom(100_000))

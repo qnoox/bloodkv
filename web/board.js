@@ -30,6 +30,7 @@ function show_board() {
   fill(box, el("div", { class: "board-bar" }, el("button", { class: "go", onclick: () => run_board() }, "Refresh"),
     el("label", {}, "Asks again ", el("select", { onchange: (e) => { b.every = Number(e.target.value); save_tabs(); run_board(); } }, EVERY.map(([v, t]) => el("option", { value: String(v), selected: v === b.every }, t)))),
     el("button", { onclick: () => save_as(tab().name.replace(/[^\w -]+/g, " ").trim() + ".board.json", new Blob([JSON.stringify({ bloodkv: "board", name: tab().name, ...b }, null, 2)])) }, "Save as a file"),
+    el("button", { title: "One file that shows this as it is now, without a server", onclick: () => save_as(file_name("html"), new Blob([whole_page(tab().name, [...box.querySelectorAll(".tile")].map((x, i) => `<article class="box"><h2 class="t">${safe_text(b.tiles[i].title)}</h2>${still(x)}</article>`).join("\n"))], { type: "text/html" })) }, "Save as a page"),
     document.fullscreenEnabled && el("button", { onclick: () => box.requestFullscreen() }, "Full screen"), el("span", { id: "board-note", role: "status" })),
   b.tiles.length ? el("div", { class: "tiles" }, b.tiles.map(tile)) : el("p", { class: "empty" }, "Nothing is pinned here yet. Ask something, then press Pin next to the answer."));
   run_board();

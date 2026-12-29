@@ -114,6 +114,14 @@ def fails(got, start=""):
     assert isinstance(got, Err) and got.startswith(start), "wanted an error starting with %r, got %r" % (start, got)
 
 
+def freeze(p):
+    """Stops a process as if it hung. The signal alone is not enough: the other threads go on for some milliseconds."""
+    p.send_signal(signal.SIGSTOP)
+    if not os.path.isdir("/proc/%d/task" % p.pid): return time.sleep(0.2)
+    def still(): return all(open("/proc/%d/task/%s/stat" % (p.pid, t)).read().rpartition(")")[2].split()[0] in "TtZX" for t in os.listdir("/proc/%d/task" % p.pid))
+    until(still, 20)
+
+
 def until(f, seconds=5):
     end = time.time() + seconds
     while True:

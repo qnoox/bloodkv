@@ -18,7 +18,7 @@ function engine() {
     if (e !== undefined) p?.no(new Error(e)); else p?.yes(v);
   };
   w.onerror = () => restart();
-  bench.ready = send("start", { module: "sql.wasm", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
+  bench.ready = send("start", { module: "sql.lz", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
   bench.ready.catch(() => { bench.ready = null; });
   return bench.ready;
 }
@@ -61,7 +61,7 @@ function dyed(t) {
 // ---- the editor ----
 
 const tab = () => bench.tabs[bench.at];
-const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board }) => ({ name, text, ...(board ? { board } : {}) })) });
+const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board, flat }) => ({ name, text, ...(board ? { board } : {}), ...(flat ? { flat } : {}) })) });
 function add_tab(text = "", name) {
   const now = tab();
   // An empty one is used up first.
@@ -73,11 +73,14 @@ function show_tab() {
   fill($("b-tabs"), bench.tabs.map((t, i) => el("span", { class: "tab", "aria-current": i === bench.at ? "true" : null },
     el("button", { class: "pick", title: "Double click to rename", onclick: () => { bench.at = i; save_tabs(); show_tab(); }, ondblclick: () => { const n = prompt("Name", t.name); if (n) { t.name = n; save_tabs(); show_tab(); } } }, t.name),
     el("button", { class: "shut", "aria-label": "Close " + t.name, onclick: () => shut_tab(i) }, "×"))),
-    el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"));
-  const b = !!tab().board;
-  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b;
-  $("b-board").hidden = !b; board_turn++; clearTimeout(board_wait);
+    el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"),
+    el("button", { class: "quiet", title: "SQL, words and charts, one below the other", onclick: () => new_note() }, "+ Notebook"));
+  const b = !!tab().board, n = is_note(tab());
+  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b || n;
+  $("b-board").hidden = !b; $("b-note").hidden = !n; board_turn++; clearTimeout(board_wait);
   if (b) return show_board();
+  if (n) return show_note();
+  $("b-cells").hidden = !MARK.test(tab().text);
   $("b-text").value = tab().text; paint(); show_got(); pin_list();
 }
 function shut_tab(i) {
@@ -179,7 +182,7 @@ async function ask_all(list) {
     for (const query of list) {
       const start = performance.now(), then = $("b-then").value, r = await sql(query, then ? { as_of: then } : {});
       const ms = performance.now() - start;
-      if (r.columns) mine.got = { ...r, query, ms, then, look: mine.got?.look === "plot" ? "plot" : "rows", plot: null, sort: null, only: {} };
+      if (r.columns) mine.got = { ...r, query, ms, then, look: is_plan(r) ? "plan" : mine.got?.look === "plot" ? "plot" : "rows", plot: null, sort: null, only: {} };
       else mine.got = { columns: [], types: [], rows: [], count: 0, query, ms, done: true, look: "rows", only: {} };
       remember({ query, ms: Math.round(ms), rows: r.count ?? 0, when: Date.now() });
     }
@@ -258,7 +261,7 @@ function show_got() {
   if (g.error) return fill(box, el("pre", { class: "bad", role: "alert" }, g.error));
   if (!g.columns.length) { $("b-state").textContent = took(g.ms); return fill(box, el("p", { class: "empty" }, "Done.")); }
   for (const b of $("b-looks").children) b.setAttribute("aria-pressed", String(b.value === g.look));
-  if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else safe(overview)(g, box);
+  if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else if (g.look === "plan") safe(plan_view)(g, box); else safe(overview)(g, box);
   tell(g);
 }
 const tell = (g, more = "") => { if (g.peek) return void ($("b-state").textContent = g.count < 200 ? `Preview · ${took(g.ms)}` : `Preview · the first ${g.count} rows`); const n = g.shown ?? g.count; $("b-state").textContent = `${n.toLocaleString("en-US")}${n !== g.count ? ` of ${g.count.toLocaleString("en-US")}` : ""} row${n === 1 ? "" : "s"} · ${took(g.ms)}${g.there ? " · from the server" : ""}${more}`; };
@@ -353,7 +356,7 @@ const AS = {
   in: ({ types, rows }) => "(" + [...new Set(rows.flatMap((r) => r.map((x, i) => literal(x, types[i]))))].filter((x) => x !== "NULL").join(", ") + ")",
 };
 const literal = (x, t) => (x === null ? "NULL" : is_number(t) || typeof x === "boolean" ? String(x) : typeof x === "object" ? quote(JSON.stringify(x)) : quote(x));
-async function copy(g, how) { await navigator.clipboard.writeText(AS[how](picked(g))); $("b-state").textContent = "Copied."; }
+async function copy(g, how) { if (how === "link") return copy_link(); await copy_text(AS[how](picked(g))); $("b-state").textContent = "Copied."; }
 
 async function write_out(g, end) {
   const name = tab().name.replace(/[^\w -]+/g, " ").trim().replace(/\s+/g, "-").toLowerCase() || "result";
@@ -414,16 +417,22 @@ async function refresh_keys() {
 const KNOWN = /\.(csv|tsv|txt|json|ndjson|jsonl|parquet|xlsx|xls|ods|duckdb|db)(\.(gz|zst))?$/i;
 async function take_files(list) {
   const board = list.find(([n]) => n.endsWith(".board.json")); if (board) return open_board(await board[1].text());
+  const text = list.filter(([n]) => /\.sql$/i.test(n)); for (const [n, f] of text) new_note(await f.text(), n.split("/").at(-1).slice(0, -4).slice(0, 40)); if (text.length && text.length === list.length) return;
   const add = list.filter(([n]) => KNOWN.test(n) && !n.split("/").some((p) => p.startsWith(".")));
   if (!add.length) throw new Error(list.length ? "None of these files is one that can be read here: " + list.slice(0, 3).map((x) => x[0]).join(", ") : "Nothing was dropped.");
   await call("files", { add }); for (const [n, f] of add) { bench.files.set(n, f); bench.cols.delete(n); }
   bench.open.add("files"); show_tree();
   const [n] = add[0], folder = n.includes("/") && add.length > 1;
   if (/\.(duckdb|db)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); const all = `SELECT schema, name, column_names, column_types\nFROM (SHOW ALL TABLES)\nWHERE database = ${quote(as)}`; add_tab(all + ";", as); return ask_all([all]); }
+  const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1));
+  await show_file(same ? n.split("/")[0] + "/" : n);
+}
+/** Asks for what is in a file or folder, in a tab of its own. */
+async function show_file(n) {
+  const as = n.replace(/\/$/, "").split("/").at(-1).slice(0, 30), show = (q) => { add_tab(q, as); return ask_all([q.slice(0, -1)]); };
   const sheets = /\.(xlsx|xls|ods)$/i.test(n) ? (await sql(`SELECT * FROM sheets(${quote(n)})`).catch(() => ({ rows: [] }))).rows : [];
-  if (sheets.length > 1) { const q = `-- Sheets: ${sheets.map((s) => s[0]).join(", ")}\nSELECT *\nFROM read_xlsx(${quote(n)}, sheet = ${quote(sheets[0][0])})\nLIMIT 1000;`; add_tab(/\.xlsx$/i.test(n) ? q : q.replace("read_xlsx", /\.ods$/i.test(n) ? "read_ods" : "read_xls"), n.split("/").at(-1)); return ask_all([q.replace(/;$/, "")]); }
-  const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1)), q = `SELECT *\nFROM ${quote(same ? n.split("/")[0] + "/" : n)}\nLIMIT 1000;`;
-  add_tab(q, (same ? n.split("/")[0] : n.split("/").at(-1)).slice(0, 30)); await ask_all([q.slice(0, -1)]);
+  if (sheets.length > 1) return show(`-- Sheets: ${sheets.map((s) => s[0]).join(", ")}\nSELECT *\nFROM read_${n.split(".").at(-1).toLowerCase()}(${quote(n)}, sheet = ${quote(sheets[0][0])})\nLIMIT 1000;`);
+  await show(`SELECT *\nFROM ${quote(n)}\nLIMIT 1000;`);
 }
 /** Everything in what was dropped, folders too. */
 async function dropped(items) {
@@ -448,7 +457,8 @@ async function open_bench() {
 }
 function begin_bench() {
   const a = $("b-text"), menu = (id, list, f) => fill($(id), el("option", { value: "" }, $(id).dataset.title), list.map(([v, t]) => el("option", { value: v }, t))).addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; safe(f)(v); });
-  a.addEventListener("input", () => { tab().text = a.value; save_tabs(); paint(); suggest(); peek(); });
+  a.addEventListener("input", () => { tab().text = a.value; if (MARK.test(a.value)) tab().flat = true; $("b-cells").hidden = !tab().flat || !MARK.test(a.value); save_tabs(); paint(); suggest(); peek(); });
+  $("b-cells").addEventListener("click", () => { delete tab().flat; tab().cells = null; save_tabs(); show_tab(); });
   a.addEventListener("scroll", () => { follow(); hide_picks(); });
   a.addEventListener("blur", hide_picks);
   a.addEventListener("keydown", (e) => {
@@ -481,13 +491,13 @@ function begin_bench() {
   $("b-open").addEventListener("click", () => $("b-file").click());
   $("b-looks").addEventListener("click", (e) => { if (e.target.value) { tab().got.look = e.target.value; show_got(); } });
   $("b-pin").addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; if (v) pin(v); });
-  menu("b-copy", [["tsv", "for a spreadsheet"], ["csv", "as CSV"], ["markdown", "as Markdown"], ["insert", "as INSERT"], ["in", "as a list for IN"]], (v) => copy(tab().got, v));
+  menu("b-copy", [["tsv", "for a spreadsheet"], ["csv", "as CSV"], ["markdown", "as Markdown"], ["insert", "as INSERT"], ["in", "as a list for IN"], ["link", "a link to the question"]], (v) => copy(tab().got, v));
   menu("b-save", ["csv", "tsv", "json", "ndjson", "parquet", "xlsx", "ods", "xls", "duckdb"].map((x) => [x, "." + x]), (v) => write_out(tab().got, v));
   const over = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview" && g.look !== "plan") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }
