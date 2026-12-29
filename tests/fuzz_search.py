@@ -298,6 +298,14 @@ def a_set(conn, c):
     return {d["id"] for d in r["results"]} if isinstance(r, dict) else set(r[1::2]) if isinstance(r, list) else None
 
 
+def as_far(ours, theirs, c):
+    """Whether both find the same with the same distances, but for the last digits, when nothing is left out."""
+    i = c.index("LIMIT")
+    a, b = ({d["id"]: d.get("extra_attributes") for d in r["results"]} if isinstance(r, dict) else dict(zip(r[1::2], r[2::2])) if isinstance(r, list) else None
+            for r in (roughly(sorted_fields(c, flat(x.call(*c[:i], "LIMIT", 0, 1000, *c[i + 3:])))) for x in (ours, theirs)))
+    return bool(a) and a == b
+
+
 def renew(*conns):
     """Writes to every document: the order in which an index takes in what was there is chance."""
     for k in KEYS:
@@ -632,10 +640,27 @@ def odd_order(conn, c):
     return False
 
 
+def two_zeros(theirs, c):
+    """Whether there are two groups for the same there: 0 and -0, which it writes alike."""
+    for i in range(3, len(c) - 1):
+        if c[i] == "GROUPBY" and " * " in str(c[:i]):
+            r = flat(theirs.call(*c[:i + 2 + int(c[i + 1])], "TIMEOUT", 10000))
+            keys = [] if isinstance(r, (Err, bytes)) else [repr(x) for x in rows(c, r)[1:]]
+            if len(set(keys)) < len(keys):
+                return True
+    return False
+
+
+def odd_groups(ours, c):
+    """Whether it makes a group for every member of a list in which something is not a number. See `plain_nan`."""
+    lists = {"@" + str(c[i + 5]): i for i in range(3, len(c) - 5) if c[i:i + 3] == ["REDUCE", "TOLIST", 1]}
+    return any(c[i] == "GROUPBY" and any(x in lists and "nan" in repr(ours.call(*c[:lists[x] + 6], "TIMEOUT", 10000)) for x in map(str, c[i + 2:i + 2 + int(c[i + 1])])) for i in range(3, len(c) - 1))
+
+
 def same_rows(c, a, b):
     if isinstance(a, Err) and isinstance(b, Err):
         return True  # which of several mistakes it finds first is chance
-    if isinstance(b, Err) and "LIMIT" in c and str(b).startswith(("SEARCH_VALUE_NOT_FOUND", "SEARCH_NUMERIC_VALUE_INVALID", "SEARCH_PARSE_ARGS to_number")):
+    if isinstance(b, Err) and "LIMIT" in c and str(b).startswith(("SEARCH_VALUE_NOT_FOUND", "SEARCH_NUMERIC_VALUE_INVALID", "SEARCH_PARSE_ARGS to_number", "SEARCH_PARSE_ARGS Invalid type")):
         return True  # it goes on to rows that nobody wants to see, and one of them has a mistake
     if isinstance(a, Err) and "LIMIT" in c and c[c.index("LIMIT") + 1:][:2] == [0, 0]:
         return True  # nothing is looked at after that there
@@ -721,7 +746,7 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # how many there are is a guess there
         if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |\^ |sqrt\()", str(c)):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
-        if odd_order(theirs, c):
+        if odd_order(theirs, c) or odd_groups(ours, c) or two_zeros(theirs, c):
             continue
         if re.search(r"'LIMIT'.*'LOAD'.*@", str(c)):
             continue  # a step after those takes what the index keeps for sorting, but shows what is in the hash
@@ -932,6 +957,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # which of the distances are the same number
         if "COSINE" in made and (re.search(r"VECTOR_RANGE (\d|\$r) ", c[2]) or "VECTOR_RANGE" in c[2] and "LIMIT" in c and "SORTBY" in c):
             continue  # whether 0.99999994 is 1, and which of two distances that differ in the last digit is less
+        if "COSINE" in made and "KNN" in c[2] and "LIMIT" in c and "SORTBY" in c and as_far(ours, theirs, c):
+            continue  # the same, where only some of them are asked for
         if "KNN" in c[2] and "WITHSCORES" in c and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and no_scores(c, a) == no_scores(c, b):
             continue  # it leaves out what the filter counted when it takes it for useless
         if c[0] == "FT.SEARCH" and ("KNN" in c[2] and "SORTBY" not in c or re.search(PATTERN, c[2])) and not isinstance(a, Err) and not isinstance(b, Err) and a_set(ours, c) == a_set(theirs, c):
