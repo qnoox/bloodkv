@@ -181,6 +181,29 @@ def test_migrate_says_what_is_wrong():
         assert "secret" not in str(x.call("SLOWLOG", "GET", 10)) and "redacted" in str(x.call("SLOWLOG", "GET", 10))
 
 
+def test_a_key_stays_when_the_other_server_falls_silent():
+    """It has the key, but its replica does not, and it may be dying. Then the replica would take over without the key."""
+    with cluster(2, 2) as ms:
+        a, b, _, copy = ms
+        k = LOW + "k"; j = slot(k)
+        a.call("SET", k, "x"); begin(a, b, j)
+        copy.freeze()
+        said = []
+        t = threading.Thread(target=lambda: said.append(a.conn().call("MIGRATE", "127.0.0.1", b.port, k, 0, 600)))
+        try:
+            t.start()
+            until(lambda: b.call("CLUSTER", "COUNTKEYSINSLOT", j) == 1, 5)  # and now it asks its replica
+            b.freeze()
+            t.join()
+        finally: b.thaw(); copy.thaw()
+        fails(said[0], "IOERR")
+        eq(a.call("GET", k), b"x")
+        settled(ms)
+        until(lambda: a.call("MIGRATE", "127.0.0.1", b.port, k, 0, 2000, "REPLACE") == "OK", 5)
+        end(a, b, j)
+        eq(b.call("GET", k), b"x")
+
+
 def test_who_waits_is_told():
     with cluster() as (a, b):
         j, w = slot(LOW), a.conn()
