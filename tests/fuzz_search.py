@@ -717,6 +717,13 @@ def odd_lists(x, y):
     return x, y
 
 
+def small(x):
+    """Everything in small letters."""
+    if isinstance(x, (list, dict)):
+        return [small(v) for v in x] if isinstance(x, list) else {k: small(v) for k, v in x.items()}
+    return str(x, "utf8", "replace").lower() if isinstance(x, bytes) else x
+
+
 def plain_nan(x):
     if isinstance(x, dict):
         return {k: plain_nan(v) for k, v in x.items()}
@@ -761,10 +768,13 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # the same, where a step before has made it
         if re.search(r"(hour|day|dayofweek|dayofmonth|dayofyear|month|monthofyear|minute|year|timefmt)\(", str(c)) and any(float(x) > 1e11 for x in re.findall(r"\d{12,}", repr(a) + repr(b))):
             continue  # it reckons days of years with more than four digits wrong
+        broken = isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes))
         if odd_order(theirs, c) or odd_groups(ours, c) or two_zeros(theirs, c):
             continue
         if re.search(r"'LIMIT'.*'LOAD'.*@", str(c)):
             continue  # a step after those takes what the index keeps for sorting, but shows what is in the hash
+        if "'LOAD', '*'" in str(c) and "SORTABLE" in made and not broken and small(rows(c, a)) == small(rows(c, b)):
+            continue  # the same: what is kept for sorting is in small letters
         if "GROUPBY" in c and " % " in str(c):
             continue  # 0 and -0 are two groups there
         if isinstance(a, Err) and no_rows(b) and (str(a).endswith("not loaded nor in schema") or re.search(r"'LIMIT', 0, 0,", str(c))):
@@ -779,7 +789,6 @@ def aggregates(ours, theirs, name, made, json, seen, out):
         if kind in seen:
             continue
         seen.add(kind)
-        broken = isinstance(a, Err) or isinstance(b, Err)
         out(c, a if broken else rows(c, a), b if broken else rows(c, b), [] if broken else x, [] if broken else y)
     return len(asks)
 
