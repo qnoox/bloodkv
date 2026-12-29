@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
-import json, os, shutil, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+import json, os, shutil, signal, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
 from rig import BIN, Err, eq, fails, main, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
@@ -284,6 +284,25 @@ def test_leaving_in_good_order():
             until(lambda: new.nodes()[new.id()]["boss"] == "-" and new.info("cluster_state") == "ok", 1.5)
             eq(new.call("GET", LOW + "k"), b"%d" % i)
             if not i: old.start(); settled(ms); until(lambda: old.info("master_link_status", "replication") == "up", 20)
+
+
+def test_a_slot_lost_on_the_way_out():
+    """A server that waits for its replica before it stops still learns that a slot went away, and drops its keys."""
+    with cluster(3, 1, "--shutdown-timeout", "60", "--shutdown-on-sigterm", "force") as ms:
+        a, b, _, c = ms
+        k = LOW + "k"
+        eq(a.call("SET", k, 0), "OK"); eq(a.call("WAIT", 1, 5000), 1)
+        c.p.send_signal(signal.SIGSTOP)
+        try:
+            eq(a.call("INCR", k), 1); a.p.terminate()
+            until(lambda: int(a.info("shutdown_in_milliseconds") or 0) > 0, 10)
+            b.call("CLUSTER", "BUMPEPOCH"); eq(b.call("CLUSTER", "SETSLOT", slot(k), "NODE", b.id()), "OK")
+            until(lambda: "Deleting keys in dirty slot" in a.log(), 10)
+            assert a.alive()
+        finally: c.p.send_signal(signal.SIGCONT)
+        eq(a.p.wait(20), 0)
+        until(lambda: c.nodes()[c.id()]["boss"] == "-", 20)
+        eq(c.call("CLUSTER", "COUNTKEYSINSLOT", slot(k)), 0)
 
 
 def test_data_of_a_server_that_was_alone():
