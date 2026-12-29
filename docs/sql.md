@@ -135,12 +135,13 @@ What only needs the server is done there. For the rest its table travels, packed
 
 ## What a server allows
 
-By default a server answers questions about keys, and nothing else: no files, no buckets. Its owner decides.
+By default a server answers questions about keys, and nothing else: no files, no buckets, nothing on the web. Its owner decides.
 
 | Setting | Default | |
 |---|---|---|
 | `sql-dir` | none | The folder whose files can be read. Nothing outside of it, not through links either |
 | `sql-buckets` | `no` | Whether `s3://` can be read, with the keys of the [backup settings](backup.md) |
+| `sql-web` | none | The hosts whose files can be read with `https://`, like `data.example.com *.example.org`. `*` is every host on the web, but none in the network of the server: those have to be named |
 | `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets |
 | `sql-timeout` | 30000 | Milliseconds until a question is stopped |
 | `sql-memory` | 1 GB | What a question may take |
@@ -168,8 +169,8 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
   -- # Sales in January
   -- What **sells** best.
 
-  -- %% By country {"chart":"bar","x":"country","y":["sold"]}
-  SELECT country, sum(amount) AS sold FROM 'sales.csv' GROUP BY country
+  -- %% By country {"chart":"bar","x":"land","y":["sold"]}
+  SELECT land, sum(amount) AS sold FROM 'sales.csv' GROUP BY land
   ```
 
   Drop such a file on the page to go on with it. It asks nothing before you press *Run*.

@@ -1552,8 +1552,8 @@ def plain(r):
 
 def about(x):
     """What COMMAND INFO says about a command, without what only one server has: tips, some flags, that Valkey 9.1
-    has another argument for SCRIPT DEBUG, and that Redis 8.12 lets nobody subscribe when the memory is full."""
-    return x and [x[0], x[1] if x[0] != b"script|debug" else 3, sorted((KNOWN_FLAGS - ({"denyoom"} if x[0].endswith(b"subscribe") else set())) & {str(f) for f in x[2]}), x[3:6], sorted(str(k) for k in x[6])]
+    has another argument for SCRIPT DEBUG and CLUSTER REPLICATE, and that Redis 8.12 lets nobody subscribe when the memory is full."""
+    return x and [x[0], x[1] if x[0] not in (b"script|debug", b"cluster|replicate") else 3, sorted((KNOWN_FLAGS - ({"denyoom"} if x[0].endswith(b"subscribe") else set())) & {str(f) for f in x[2]}), x[3:6], sorted(str(k) for k in x[6])]
 
 
 def xinfo(r):
