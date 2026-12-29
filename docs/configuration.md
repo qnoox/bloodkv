@@ -38,6 +38,8 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `http-origins`, `http-hosts` | none | Web pages that may talk to the server, and names it goes by |
 | `notify-keyspace-events` | none | Publish what happens to keys, as in Redis |
 | `slowlog-log-slower-than` | `10000` | In microseconds |
+| `commandlog-request-larger-than`, `commandlog-reply-larger-than` | `1048576` | Requests and replies with more bytes are noted, and shown by `COMMANDLOG GET 10 LARGE-REPLY`. `-1` for none |
+| `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | For how many seconds, and how many of each sender, a new stream remembers the names messages were sent under with `XADD ... IDMP`. `XCFGSET` changes it for one stream |
 | `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
 | `pidfile` | none | A file with the number of the process, for as long as it runs |
 

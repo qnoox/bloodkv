@@ -446,13 +446,73 @@ fn cmd_hrandfield(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } 
 }
 
 /// `... FIELDS n f1 f2 ...` starting at argument `at`; answers where the fields begin.
-fn fields_at(a: Args, at: u64, step: u64) -> u64 fails { Bad } {
+fn fields_at(a: Args, at: u64) -> u64 fails { Bad } {
     if !a.is(at, b"fields") { fail Bad { msg: "ERR Mandatory argument FIELDS is missing or not at the right position" } }
-    if at + 1 >= a.n() { fail Bad { msg: SYNTAX } }
-    let n = parse_int(a.get(at + 1)) ?? 0
-    if n <= 0 { fail Bad { msg: "ERR Parameter `numFields` should be greater than 0" } }
-    if n.to_u64() * step != a.n() - at - 2 { fail Bad { msg: "ERR The `numfields` parameter must match the number of arguments" } }
+    let n = if at + 1 < a.n() { parse_int(a.get(at + 1)) ?? 0 } else { 0 }
+    if n <= 0 { fail Bad { msg: "ERR Number of fields must be a positive integer" } }
+    if n.to_u64() != a.n() - at - 2 { fail Bad { msg: "ERR The `numfields` parameter must match the number of arguments" } }
     at + 2
+}
+
+/// Which fields a command is about, `per` arguments for each, and under what conditions.
+struct FieldOpts {
+    from: u64 = 0
+    to: u64 = 0
+    exp: i64 = -1 // the time asked for, if one was
+    keep: bool = false // or KEEPTTL, or PERSIST
+    fnx: bool = false // no field may be there
+    fxx: bool = false // or all have to be
+    nx: bool = false // the key may not be there
+    xx: bool = false // or has to be
+}
+
+/// The options of `HGETEX` and, with `sets`, `HSETEX`, before or after the fields.
+fn field_opts(c: Call, a: Args, sets: bool) -> FieldOpts fails { Bad } {
+    let r = FieldOpts {}
+    let per: u64 = if sets { 2 } else { 1 }
+    let name = if sets { "hsetex" } else { "hgetex" }
+    let i: u64 = 2
+    while i < a.n() {
+        if a.is(i, b"fields") {
+            if r.from != 0 { fail Bad { msg: "ERR FIELDS keyword specified multiple times" } }
+            if i + 1 >= a.n() { fail Bad { msg: "ERR wrong number of arguments for '$name' command" } }
+            let n = parse_int(a.get(i + 1)) ?? 0
+            if n <= 0 || n > std.i32.MAX.to_i64() { fail Bad { msg: "ERR invalid number of fields" } }
+            r.from = i + 2
+            r.to = r.from + n.to_u64() * per
+            if r.to > a.n() { fail Bad { msg: "ERR wrong number of arguments" } }
+            i = r.to
+            continue
+        }
+        let ttl = is_ttl_word(a.get(i))
+        if ttl || a.is(i, if sets { b"keepttl"[..] } else { b"persist"[..] }) {
+            if r.exp >= 0 || r.keep { fail Bad { msg: "ERR Only one of EX, PX, EXAT, PXAT or ${if sets { "KEEPTTL" } else { "PERSIST" }} arguments can be specified" } }
+            if ttl {
+                if i + 1 >= a.n() { fail Bad { msg: "ERR missing expire time" } }
+                r.exp = field_deadline(c, a.get(i + 1), a.is(i, b"ex") || a.is(i, b"exat"), a.is(i, b"exat") || a.is(i, b"pxat"), name)?
+                i += 1
+            } else { r.keep = true }
+        } else if sets && (a.is(i, b"fnx") || a.is(i, b"fxx")) {
+            if r.fnx || r.fxx { fail Bad { msg: "ERR Only one of FXX or FNX arguments can be specified" } }
+            if a.is(i, b"fnx") { r.fnx = true } else { r.fxx = true }
+        }
+        else if sets && a.is(i, b"nx") && !r.xx { r.nx = true }
+        else if sets && a.is(i, b"xx") && !r.nx { r.xx = true }
+        else { fail Bad { msg: "ERR unknown argument: ${std.text.from_utf8_lossy(a.get(i))}" } }
+        i += 1
+    }
+    if r.from == 0 { fail Bad { msg: "ERR missing FIELDS argument" } }
+    r
+}
+
+/// When a field is to go. That may well be now, or long ago.
+fn field_deadline(c: Call, d: [u8], secs: bool, at: bool, name: str) -> i64 fails { Bad } {
+    let v = int_arg(d)?
+    if v < 0 { fail Bad { msg: "ERR invalid expire time, must be >= 0" } }
+    if secs { if v > 281_474_976_710_655 / 1000 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }; v *= 1000 }
+    if !at { v = v.saturating_add(c.now) }
+    if v > 281_474_976_710_655 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
+    v
 }
 
 fn Hash.set_exp(mut h: Hash, j: u64, exp: i64) {
@@ -471,21 +531,37 @@ fn Shard.retimed(mut s: Shard, db: u64, i: u64) {
 
 /// `HEXPIRE key time [NX|XX|GT|LT] FIELDS n field ...` and its three siblings.
 fn cmd_hexpire(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool, name: str) fails { Bad } {
-    let v = a.int(2)?
-    if v < 0 { fail Bad { msg: "ERR invalid expire time, must be >= 0" } }
-    if secs { if v > 281_474_976_710_655 / 1000 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }; v *= 1000 }
-    if !at { v = v.saturating_add(c.now) }
-    if v > 281_474_976_710_655 { fail Bad { msg: "$BAD_EXPIRE '$name' command" } }
-    let p: u64 = 3
+    let v = field_deadline(c, a.get(2), secs, at, name)?
+    let from: u64 = 0
+    let to: u64 = 0
     let cond: u8 = 0
-    if a.is(3, b"nx") { cond = 1; p = 4 } else if a.is(3, b"xx") { cond = 2; p = 4 }
-    else if a.is(3, b"gt") { cond = 3; p = 4 } else if a.is(3, b"lt") { cond = 4; p = 4 }
-    let from = fields_at(a, p, 1)?
+    let conds: u64 = 0
+    let j: u64 = 3
+    while j < a.n() {
+        if a.is(j, b"fields") {
+            if from != 0 { fail Bad { msg: "ERR FIELDS keyword specified multiple times" } }
+            if j + 2 >= a.n() { fail Bad { msg: "ERR FIELDS requires at least numfields and one field argument" } }
+            let n = parse_int(a.get(j + 1)) ?? 0
+            if n <= 0 || n > std.i32.MAX.to_i64() { fail Bad { msg: "ERR Parameter `numFields` should be greater than 0" } }
+            from = j + 2
+            to = from + n.to_u64()
+            if to > a.n() { fail Bad { msg: "ERR wrong number of arguments" } }
+            j = to
+            continue
+        }
+        let x: u8 = if a.is(j, b"nx") { 1 } else if a.is(j, b"xx") { 2 } else if a.is(j, b"gt") { 3 } else if a.is(j, b"lt") { 4 }
+            else { fail Bad { msg: "ERR unknown argument: ${std.text.from_utf8_lossy(a.get(j))}" } }
+        if x != cond { conds += 1 }
+        cond = x
+        j += 1
+    }
+    if from == 0 { fail Bad { msg: "ERR missing FIELDS argument" } }
+    if conds > 1 { fail Bad { msg: "ERR Multiple condition flags specified" } }
     let found = s.edit_hash(mut c, key_at(c.h, a, 1))?
-    o.arr(a.n() - from)
-    let .Some(i) = found else { for _ in from..a.n() { o.int(-2) }; return }
+    o.arr(to - from)
+    let .Some(i) = found else { for _ in from..to { o.int(-2) }; return }
     let hits: u64 = 0
-    for f in from..a.n() {
+    for f in from..to {
         let .Some(p) = s.field(c.db, i, a.get(f)) else { o.int(-2); continue }
         let old = s.field_exp(c.db, i, p)
         let no = (cond == 1 && old != 0) || (cond == 2 && old == 0) || (cond == 3 && (old == 0 || v <= old)) || (cond == 4 && old != 0 && v >= old)
@@ -501,8 +577,8 @@ fn cmd_hexpire(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: b
 
 /// `HTTL`, `HPTTL`, `HEXPIRETIME` and `HPEXPIRETIME`.
 fn cmd_httl(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool) fails { Bad } {
-    let from = fields_at(a, 2, 1)?
     let found = s.look_hash(mut c, key_at(c.h, a, 1))?
+    let from = fields_at(a, 2)?
     o.arr(a.n() - from)
     for f in from..a.n() {
         let .Some(i) = found else { o.int(-2); continue }
@@ -515,8 +591,8 @@ fn cmd_httl(mut s: Shard, mut c: Call, a: Args, mut o: Out, secs: bool, at: bool
 }
 
 fn cmd_hpersist(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let from = fields_at(a, 2, 1)?
     let found = s.edit_hash(mut c, key_at(c.h, a, 1))?
+    let from = fields_at(a, 2)?
     o.arr(a.n() - from)
     let hits: u64 = 0
     for f in from..a.n() {
@@ -532,8 +608,8 @@ fn cmd_hpersist(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 /// `HGETDEL key FIELDS n field ...`
 fn cmd_hgetdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let from = fields_at(a, 2, 1)?
     let found = s.edit_hash(mut c, key_at(c.h, a, 1))?
+    let from = fields_at(a, 2)?
     o.arr(a.n() - from)
     let gone: u64 = 0
     for f in from..a.n() {
@@ -548,66 +624,49 @@ fn cmd_hgetdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 
 /// `HGETEX key [EX s|PX ms|EXAT s|PXAT ms|PERSIST] FIELDS n field ...`
 fn cmd_hgetex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let exp: i64 = -1
-    let p: u64 = 2
-    if a.is(2, b"persist") { exp = 0; p = 3 }
-    else if a.n() > 4 && is_ttl_word(a.get(2)) { exp = deadline(c, a.get(2), a.get(3), "hgetex")?; p = 4 }
-    let from = fields_at(a, p, 1)?
+    let q = field_opts(c, a, false)?
     let found = s.edit_hash(mut c, key_at(c.h, a, 1))?
-    o.arr(a.n() - from)
+    o.arr(q.to - q.from)
+    let .Some(i) = found else { for _ in q.from..q.to { o.nil() }; return }
     let hits: u64 = 0
-    for f in from..a.n() {
-        let .Some(i) = found else { o.nil(); continue }
+    for f in q.from..q.to {
         let .Some(p) = s.field(c.db, i, a.get(f)) else { o.nil(); continue }
         o.bulk(s.value(c.db, i, p))
-        if exp < 0 { continue }
-        if exp == 0 && s.field_exp(c.db, i, p) == 0 { continue }
+        if q.exp < 0 && (!q.keep || s.field_exp(c.db, i, p) == 0) { continue }
         hits += 1
-        if exp != 0 && exp <= c.now { s.cut(c.db, i, p) } else { s.time_field(c.db, i, a.get(f), exp) }
+        if q.exp >= 0 && q.exp <= c.now { s.cut(c.db, i, p) } else { s.time_field(c.db, i, a.get(f), std.num.max(q.exp, 0)) }
     }
     if hits == 0 { return }
-    let .Some(i) = found else { return }
-    if exp > 0 { s.retimed(c.db, i) }
-    s.hash_done(mut c, i, if exp == 0 { "hpersist" } else { "hexpire" })
+    if q.exp >= 0 { s.retimed(c.db, i) }
+    s.hash_done(mut c, i, if q.exp < 0 { "hpersist" } else if q.exp <= c.now { "hdel" } else { "hexpire" })
 }
 
-/// `HSETEX key [FNX|FXX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL] FIELDS n field value ...`
+/// `HSETEX key [NX|XX] [FNX|FXX] [EX s|PX ms|EXAT s|PXAT ms|KEEPTTL] FIELDS n field value ...`: NX and
+/// XX are about the key, FNX and FXX about its fields.
 fn cmd_hsetex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let nx = false
-    let xx = false
-    let keep = false
-    let exp: i64 = 0
-    let p: u64 = 2
-    while p < a.n() && !a.is(p, b"fields") {
-        if a.is(p, b"fnx") && !xx { nx = true }
-        else if a.is(p, b"fxx") && !nx { xx = true }
-        else if a.is(p, b"keepttl") && exp == 0 { keep = true }
-        else if is_ttl_word(a.get(p)) && !keep && exp == 0 && p + 1 < a.n() { exp = deadline(c, a.get(p), a.get(p + 1), "hsetex")?; p += 1 }
-        else { fail Bad { msg: SYNTAX } }
-        p += 1
-    }
-    let from = fields_at(a, p, 2)?
+    let q = field_opts(c, a, true)?
     let k = key_at(c.h, a, 1)
-    if nx || xx {
+    if q.fnx || q.fxx || q.nx || q.xx {
         let found = s.edit_hash(mut c, k)?
-        let j = from
-        while j < a.n() {
+        if (q.nx && found.is_some()) || (q.xx && found.is_none()) { o.int(0); return }
+        let j = q.from
+        while j < q.to && (q.fnx || q.fxx) {
             let has = if found is .Some(i) { s.field(c.db, i, a.get(j)).is_some() } else { false }
-            if has == nx { o.int(0); return }
+            if has == q.fnx { o.int(0); return }
             j += 2
         }
     }
     let i = s.hash_for(mut c, k, 0)?
     let longest: u64 = 0
-    let j = from
-    while j < a.n() {
+    let j = q.from
+    while j < q.to {
         longest = std.num.max(longest, std.num.max(a.get(j).len(), a.get(j + 1).len()))
-        let _ = s.put_field(c.db, i, a.get(j), a.get(j + 1), keep)
-        if exp > c.now { s.time_field(c.db, i, a.get(j), exp) }
-        else if exp != 0 { if s.field(c.db, i, a.get(j)) is .Some(p) { s.cut(c.db, i, p) } }
+        let _ = s.put_field(c.db, i, a.get(j), a.get(j + 1), q.keep)
+        if q.exp > c.now { s.time_field(c.db, i, a.get(j), q.exp) }
+        else if q.exp >= 0 { if s.field(c.db, i, a.get(j)) is .Some(p) { s.cut(c.db, i, p) } }
         j += 2
     }
-    if exp != 0 { s.retimed(c.db, i) } else if !s.is_packed(c.db, i) { s.hashes.items[s.ks[c.db].ents[i].id].retime() }
+    if q.exp >= 0 { s.retimed(c.db, i) } else if !s.is_packed(c.db, i) { s.hashes.items[s.ks[c.db].ents[i].id].retime() }
     s.hash_grew(c.db, i, longest)
     s.hash_done(mut c, i, "hset")
     o.int(1)

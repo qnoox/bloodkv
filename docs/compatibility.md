@@ -1,9 +1,9 @@
 # How compatible is it?
 
-Compatible with Redis 7.2 and Valkey 8 as clients see them. This is how that is tested, all of it by `tests/run.sh`:
+Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of what Redis 8 and Valkey 9 added](#what-redis-8-and-valkey-9-added). This is how that is tested, all of it by `tests/run.sh`:
 
 - **Valkey's own test suite.** 51 units of the suite of Valkey 8.0.6, about 2,840 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
-- **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey and compares every reply, in ten families of commands, and in three more against a Redis with its Bloom module. A run counts as passed at zero differences, and if a replica holds the same data in the end.
+- **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey or Redis and compares every reply, in a dozen families of commands, and in three more against a Redis with its Bloom module. The newer commands are compared when the other one has them: with Redis 8.12 and Valkey 9.1 beside it there are no differences either, but for the few below. A run counts as passed at zero differences, and if a replica holds the same data in the end.
 - **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
 
 | Language | Libraries |
@@ -30,6 +30,30 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 [How to move without stopping anything](moving.md).
 
 `DUMP` and `RESTORE` use the same bytes, too. Config files are read as they are: settings that do nothing here are accepted, and the server says at the start which ones it ignores.
+
+## What Redis 8 and Valkey 9 added
+
+With the same arguments, replies and error texts as Redis 8.12 or, where only that has them, Valkey 9.1:
+
+| | |
+|---|---|
+| **Strings** | `SET` with `IFEQ`, `IFNE`, `IFDEQ` and `IFDNE`, `DELEX`, `DIGEST`, `DELIFEQ`, `MSETEX`, `INCREX`, `BITOP` with `DIFF`, `DIFF1`, `ANDOR` and `ONE`, `BITRANGEINTARRAY` |
+| **Hashes** | `HGETEX`, `HSETEX` and `HGETDEL`, with the options of both |
+| **Lists, sets, sorted sets** | `LMOVEM` and `BLMOVEM`, `SDIFFCARD`, `SUNIONCARD`, `ZMOVE`, `BZMOVE` and `ZMOVEMEMBER`, `AGGREGATE COUNT` |
+| **Streams** | `XDELEX`, `XACKDEL` and `XNACK`, `KEEPREF`, `DELREF` and `ACKED` for `XADD` and `XTRIM`, `XREADGROUP ... CLAIM`, `XREAD` with `MAXCOUNT` and `MAXSIZE`, and `XADD` with `IDMP` and `IDMPAUTO`, which takes a message only once however often it is sent, with `XCFGSET` and `XIDMPRECORD` |
+| **Geo, JSON, vectors** | `GEOSEARCH ... BYPOLYGON`, `JSON.RESP`, `JSON.DEBUG MEMORY`, `JSON.NUMPOWBY`, vector sets |
+| **The server** | `COMMANDLOG` with its settings, the filters of `CLIENT LIST` and `CLIENT KILL` with `NOT-...` and all |
+
+Not there: arrays (`ARSET` and the others), times for members of sets (`SADDEX`, `SEXPIRE` and the others), `HIMPORT`, `BLESS`, `BACKUP`, `HOTKEYS`, and `FORMAT BSON` and `FPHA` in `JSON.SET`.
+
+Where the two differ from each other, BloodKV does as Redis does. Where it differs from both:
+
+- `XREADGROUP ... CLAIM` hands out entries that have waited equally long by their ID.
+- `JSON.NUMPOWBY`, like the other JSON commands with numbers, changes all the places a path finds or none.
+- `JSON.DEBUG MEMORY` says how much memory it takes here.
+- `JSON.MERGE` with `null` deletes what is at the path, as RFC 7396 says. Redis 8.12 writes `null` there.
+- `JSON.DEL` of everything in the outermost object leaves `{}`. Redis deletes the key.
+- While the memory is full, clients can still subscribe. Redis 8.12 refuses that.
 
 ## What is different
 

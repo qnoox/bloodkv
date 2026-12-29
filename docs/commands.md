@@ -2,14 +2,14 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-358 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+379 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
 | Command | What it does |
 |---|---|
 | **GET** key | Returns the string value of a key. |
-| **SET** key value [NX \| XX \| IFEQ value] [GET] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] | Sets the string value of a key, whatever it held before. IFEQ sets it only while it still holds a certain value. |
+| **SET** key value [NX \| XX \| IFEQ value \| IFNE value \| IFDEQ digest \| IFDNE digest] [GET] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] | Sets the string value of a key, whatever it held before. IFEQ sets it only while it still holds a certain value, IFNE only when it does not, IFDEQ and IFDNE compare with what DIGEST answers. |
 | **SETNX** key value | Set the string value of a key only when the key doesn't exist. |
 | **SETEX** key seconds value | Sets the string value and expiration time of a key. Creates the key if it doesn't exist. |
 | **PSETEX** key milliseconds value | Sets both string value and expiration time in milliseconds of a key. The key is created if it doesn't exist. |
@@ -17,9 +17,12 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **GETDEL** key | Returns the string value of a key after deleting the key. |
 | **GETEX** key [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| PERSIST] | Returns the string value of a key after setting its expiration time. |
 | **DELIFEQ** key value | Deletes a key only while it still holds this value. |
+| **DELEX** key [IFEQ value \| IFNE value \| IFDEQ digest \| IFDNE digest] | Deletes a key, or only if its value is or is not a certain one, given as it is or by its digest. |
+| **DIGEST** key | Returns a hash of a string value (XXH3, 16 hexadecimal digits), to compare it without sending it. |
 | **MGET** key [key ...] | Atomically returns the string values of one or more keys. |
 | **MSET** key value [key value ...] | Atomically creates or modifies the string values of one or more keys. |
 | **MSETNX** key value [key value ...] | Atomically modifies the string values of one or more keys only when all keys don't exist. |
+| **MSETEX** numkeys key value [key value ...] [NX \| XX] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] | Sets several keys at once, with one expiry for all of them. NX sets them only if none exists, XX only if all do. |
 | **APPEND** key value | Appends a string to the value of a key. Creates the key if it doesn't exist. |
 | **STRLEN** key | Returns the length of a string value. |
 | **INCR** key | Increments the integer value of a key by one. Uses 0 as initial value if the key doesn't exist. |
@@ -27,6 +30,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **INCRBY** key increment | Increments the integer value of a key by a number. Uses 0 as initial value if the key doesn't exist. |
 | **DECRBY** key decrement | Decrements a number from the integer value of a key. Uses 0 as initial value if the key doesn't exist. |
 | **INCRBYFLOAT** key increment | Increment the floating point value of a key by a number. Uses 0 as initial value if the key doesn't exist. |
+| **INCREX** key [BYFLOAT number \| BYINT integer] [LBOUND number] [UBOUND number] [SATURATE] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| PERSIST] [ENX] | Adds to the number at a key, within limits, and sets its expiry. Answers the new number and what was added: 0 when a limit is in the way, or less than asked for with SATURATE. ENX leaves an expiry alone that is there. |
 | **GETRANGE** key start end | Returns a substring of the string stored at a key. |
 | **SUBSTR** key start end | Returns a substring from a string value. |
 | **SETRANGE** key offset value | Overwrites a part of a string value with another by an offset. Creates the key if it doesn't exist. |
@@ -40,7 +44,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **GETBIT** key offset | Returns a bit value by offset. |
 | **BITCOUNT** key [start [end [BYTE \| BIT]]] | Counts the number of set bits (population counting) in a string. |
 | **BITPOS** key bit [start [end [BYTE \| BIT]]] | Finds the first set (1) or clear (0) bit in a string. |
-| **BITOP** &lt;AND \| OR \| XOR \| NOT&gt; destkey key [key ...] | Performs bitwise operations on multiple strings, and stores the result. |
+| **BITRANGEINTARRAY** key start end [BYTE \| BIT] [LIMIT count] [ZEROS] | Lists the positions of the bits that are set, or not set, in a range. |
+| **BITOP** &lt;AND \| OR \| XOR \| NOT \| DIFF \| DIFF1 \| ANDOR \| ONE&gt; destkey key [key ...] | Performs bitwise operations on multiple strings, and stores the result. |
 | **BITFIELD** key [GET encoding offset \| [OVERFLOW WRAP \| SAT \| FAIL] &lt;SET encoding offset value \| INCRBY encoding offset increment&gt; ...] | Performs arbitrary bitfield integer operations on strings. |
 | **BITFIELD_RO** key [GET encoding offset [GET encoding offset ...]] | Performs arbitrary read-only bitfield integer operations on strings. |
 
@@ -75,7 +80,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **HPERSIST** key FIELDS count field [field ...] | Lets fields of a hash live forever again. |
 | **HGETDEL** key FIELDS count field [field ...] | Returns fields of a hash and removes them. |
 | **HGETEX** key [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| PERSIST] FIELDS count field [field ...] | Returns fields of a hash and sets how long they live. |
-| **HSETEX** key [FNX \| FXX] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] FIELDS count field value [field value ...] | Sets fields of a hash together with how long they live. |
+| **HSETEX** key [NX \| XX] [FNX \| FXX] [EX seconds \| PX ms \| EXAT unix-seconds \| PXAT unix-ms \| KEEPTTL] FIELDS count field value [field value ...] | Sets fields of a hash together with how long they live. |
 
 ## Lists
 
@@ -101,6 +106,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **BLPOP** key [key ...] timeout | Removes and returns the first element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
 | **BRPOP** key [key ...] timeout | Removes and returns the last element in a list. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
 | **BLMOVE** source destination &lt;LEFT \| RIGHT&gt; &lt;LEFT \| RIGHT&gt; timeout | Pops an element from a list, pushes it to another list and returns it. Blocks until an element is available otherwise. Deletes the list if the last element was moved. |
+| **LMOVEM** source destination &lt;LEFT \| RIGHT&gt; &lt;LEFT \| RIGHT&gt; [&lt;COUNT \| EXACTLY&gt; count &lt;OBO \| BULK&gt;] | Moves several elements from an end of one list to an end of another and returns them. |
+| **BLMOVEM** source destination &lt;LEFT \| RIGHT&gt; &lt;LEFT \| RIGHT&gt; timeout [&lt;COUNT \| EXACTLY&gt; count &lt;OBO \| BULK&gt;] | Moves several elements from one list to another. Waits when there are none, or with EXACTLY fewer than asked for. |
 | **BRPOPLPUSH** source destination timeout | Pops an element from a list, pushes it to another list and returns it. Block until an element is available otherwise. Deletes the list if the last element was popped. |
 | **BLMPOP** timeout numkeys key [key ...] &lt;LEFT \| RIGHT&gt; [COUNT count] | Pops the first element from one of multiple lists. Blocks until an element is available otherwise. Deletes the list if the last element was popped. |
 
@@ -125,6 +132,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **SUNIONSTORE** destination key [key ...] | Stores the union of multiple sets in a key. |
 | **SDIFFSTORE** destination key [key ...] | Stores the difference of multiple sets in a key. |
 | **SINTERCARD** numkeys key [key ...] [LIMIT limit] | Returns the number of members of the intersect of multiple sets. |
+| **SDIFFCARD** numkeys key [key ...] [LIMIT limit] | Counts the members of the first set that are in none of the others. |
+| **SUNIONCARD** numkeys key [key ...] [APPROX] [LIMIT limit] | Counts the members that are in at least one of the sets. |
 
 ## Sorted sets
 
@@ -158,24 +167,27 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **BZMPOP** timeout numkeys key [key ...] &lt;MIN \| MAX&gt; [COUNT count] | Removes and returns a member by score from one or more sorted sets. Blocks until a member is available otherwise. Deletes the sorted set if the last element was popped. |
 | **ZRANDMEMBER** key [count [WITHSCORES]] | Returns one or more random members from a sorted set. |
 | **ZSCAN** key cursor [MATCH pattern] [COUNT count] [NOSCORES] | Iterates over members and scores of a sorted set. |
-| **ZUNION** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] [WITHSCORES] | Returns the union of multiple sorted sets. |
-| **ZINTER** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] [WITHSCORES] | Returns the intersect of multiple sorted sets. |
+| **ZUNION** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX \| COUNT&gt;] [WITHSCORES] | Returns the union of multiple sorted sets. |
+| **ZINTER** numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX \| COUNT&gt;] [WITHSCORES] | Returns the intersect of multiple sorted sets. |
 | **ZDIFF** numkeys key [key ...] [WITHSCORES] | Returns the difference between multiple sorted sets. |
-| **ZUNIONSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] | Stores the union of multiple sorted sets in a key. |
-| **ZINTERSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX&gt;] | Stores the intersect of multiple sorted sets in a key. |
+| **ZUNIONSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX \| COUNT&gt;] | Stores the union of multiple sorted sets in a key. |
+| **ZINTERSTORE** destination numkeys key [key ...] [WEIGHTS weight [weight ...]] [AGGREGATE &lt;SUM \| MIN \| MAX \| COUNT&gt;] | Stores the intersect of multiple sorted sets in a key. |
 | **ZDIFFSTORE** destination numkeys key [key ...] | Stores the difference of multiple sorted sets in a key. |
 | **ZINTERCARD** numkeys key [key ...] [LIMIT limit] | Returns the number of members of the intersect of multiple sorted sets. |
+| **ZMOVE** source destination &lt;MIN \| MAX \| BYSCORE min max&gt; [COUNT count] | Moves members with the lowest or highest scores, or with scores in a range, to another sorted set. |
+| **BZMOVE** source destination &lt;MIN \| MAX&gt; timeout [COUNT count] | Moves members with the lowest or highest scores to another sorted set. Waits when there are none. |
+| **ZMOVEMEMBER** source destination [NX \| XX] MEMBERS num-members member [member ...] | Moves the named members to another sorted set with their scores. |
 
 ## Streams
 
 | Command | What it does |
 |---|---|
-| **XADD** key [NOMKSTREAM] [&lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count]] &lt;&#42; \| id&gt; field value [field value ...] | Appends a new message to a stream. Creates the key if it doesn't exist. |
+| **XADD** key [NOMKSTREAM] [KEEPREF \| DELREF \| ACKED] [IDMPAUTO producer \| IDMP producer name] [&lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count]] &lt;&#42; \| id&gt; field value [field value ...] | Appends a new message to a stream. Creates the key if it doesn't exist. With IDMP a message that its producer sends a second time is not added again: the answer is the ID it already has. |
 | **XLEN** key | Return the number of messages in a stream. |
 | **XRANGE** key start end [COUNT count] | Returns the messages from a stream within a range of IDs. |
 | **XREVRANGE** key end start [COUNT count] | Returns the messages from a stream within a range of IDs in reverse order. |
-| **XREAD** [COUNT count] [BLOCK ms] STREAMS key [key ...] ID [ID ...] | Returns messages from multiple streams with IDs greater than the ones requested. Blocks until a message is available otherwise. |
-| **XREADGROUP** GROUP group consumer [COUNT count] [BLOCK ms] [NOACK] STREAMS key [key ...] ID [ID ...] | Returns new or historical messages from a stream for a consumer in a group. Blocks until a message is available otherwise. |
+| **XREAD** [COUNT count] [MAXCOUNT count] [MAXSIZE bytes] [BLOCK ms] STREAMS key [key ...] ID [ID ...] | Returns messages from multiple streams with IDs greater than the ones requested. Blocks until a message is available otherwise. |
+| **XREADGROUP** GROUP group consumer [COUNT count] [MAXCOUNT count] [MAXSIZE bytes] [BLOCK ms] [CLAIM min-idle-time] [NOACK] STREAMS key [key ...] ID [ID ...] | Returns new or historical messages from a stream for a consumer in a group. Blocks until a message is available otherwise. |
 | **XGROUP** | A container for consumer groups commands. |
 | **XACK** key group ID [ID ...] | Returns the number of messages that were successfully acknowledged by the consumer group member of a stream. |
 | **XPENDING** key group [[IDLE min-idle-time] start end count [consumer]] | Returns the information and entries from a stream consumer group's pending entries list. |
@@ -183,23 +195,29 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **XAUTOCLAIM** key group consumer min-idle-time start [COUNT count] [JUSTID] | Changes, or acquires, ownership of messages in a consumer group, as if the messages were delivered to as consumer group member. |
 | **XINFO** | A container for stream introspection commands. |
 | **XDEL** key ID [ID ...] | Returns the number of messages after removing them from a stream. |
-| **XTRIM** key &lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count] | Deletes messages from the beginning of a stream. |
+| **XDELEX** key [KEEPREF \| DELREF \| ACKED] IDS count ID [ID ...] | Deletes messages and says for each what came of it: 1 deleted, -1 not there, 2 kept because a group still needs it. DELREF makes all groups forget the messages, ACKED deletes only what every group has read and acknowledged. |
+| **XACKDEL** key group [KEEPREF \| DELREF \| ACKED] IDS count ID [ID ...] | Acknowledges messages in a group and deletes them, as XDELEX does. |
+| **XNACK** key group &lt;SILENT \| FAIL \| FATAL&gt; IDS count ID [ID ...] [RETRYCOUNT count] [FORCE] | Gives pending messages back, so that any consumer can claim them at once. SILENT takes back the delivery, FAIL counts it, FATAL marks the message as one that never works. |
+| **XCFGSET** key [IDMP-DURATION seconds] [IDMP-MAXSIZE count] | Sets for how long, and for how many messages of each producer, a stream knows what was sent with IDMP. Forgets what it knew. |
+| **XIDMPRECORD** key producer name ID | Notes that a message in the stream is one that a producer sent under a name, as XADD with IDMP does. |
+| **XTRIM** key &lt;MAXLEN \| MINID&gt; [= \| ~] threshold [LIMIT count] [KEEPREF \| DELREF \| ACKED] | Deletes messages from the beginning of a stream. |
 | **XSETID** key last-id [ENTRIESADDED entries-added] [MAXDELETEDID max-deleted-id] | An internal command for replicating stream values. |
 
 ## JSON documents
 
 | Command | What it does |
 |---|---|
-| **JSON.SET** key path value [NX \| XX] | Sets the value at a path of a JSON document. |
+| **JSON.SET** key path value [NX \| XX] [FORMAT &lt;STRING \| JSON&gt;] | Sets the value at a path of a JSON document. |
 | **JSON.GET** key [INDENT text] [NEWLINE text] [SPACE text] [path [path ...]] | Returns the values at one or more paths of a JSON document. |
 | **JSON.MGET** key [key ...] path | Returns the values at a path of several JSON documents. |
 | **JSON.MSET** key path value [key path value ...] | Sets values in several JSON documents at once. |
-| **JSON.MERGE** key path value | Merges a JSON value into a document, as RFC 7396 says. |
+| **JSON.MERGE** key path value [FORMAT &lt;STRING \| JSON&gt;] | Merges a JSON value into a document, as RFC 7396 says. |
 | **JSON.DEL** key [path] | Deletes what is at a path of a JSON document. |
 | **JSON.FORGET** key [path] | Deletes what is at a path of a JSON document. |
 | **JSON.TYPE** key [path] | Returns the type of what is at a path of a JSON document. |
 | **JSON.NUMINCRBY** key path number | Adds to a number inside a JSON document. |
 | **JSON.NUMMULTBY** key path number | Multiplies a number inside a JSON document. |
+| **JSON.NUMPOWBY** key path number | Raises a number inside a JSON document to a power. |
 | **JSON.STRAPPEND** key [path] value | Appends to a string inside a JSON document. |
 | **JSON.STRLEN** key [path] | Returns the length of a string inside a JSON document. |
 | **JSON.ARRAPPEND** key path value [value ...] | Appends to an array inside a JSON document. |
@@ -212,6 +230,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **JSON.OBJLEN** key [path] | Returns how many names an object inside a JSON document has. |
 | **JSON.TOGGLE** key path | Turns true into false and back. |
 | **JSON.CLEAR** key [path] | Empties arrays and objects and sets numbers to 0. |
+| **JSON.RESP** key [path] | Returns a JSON document in the types of the protocol. |
+| **JSON.DEBUG** &lt;MEMORY key [path] \| HELP&gt; | Tells how many bytes a value in a JSON document takes. |
 
 ## Vectors
 
@@ -239,8 +259,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **GEOPOS** key [member [member ...]] | Returns the longitude and latitude of members from a geospatial index. |
 | **GEODIST** key member1 member2 [m \| km \| ft \| mi] | Returns the distance between two members of a geospatial index. |
 | **GEOHASH** key [member [member ...]] | Returns members from a geospatial index as geohash strings. |
-| **GEOSEARCH** key &lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt; &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt;&gt; [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH] | Queries a geospatial index for members inside an area of a box or a circle. |
-| **GEOSEARCHSTORE** destination source &lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt; &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt;&gt; [ASC \| DESC] [COUNT count [ANY]] [STOREDIST] | Queries a geospatial index for members inside an area of a box or a circle, optionally stores the result. |
+| **GEOSEARCH** key [&lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt;] &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt; \| BYPOLYGON num-vertices longitude latitude [longitude latitude ...]&gt; [ASC \| DESC] [COUNT count [ANY]] [WITHCOORD] [WITHDIST] [WITHHASH] | Queries a geospatial index for members inside an area of a box, a circle or a polygon. |
+| **GEOSEARCHSTORE** destination source [&lt;FROMMEMBER member \| FROMLONLAT longitude latitude&gt;] &lt;BYRADIUS radius &lt;m \| km \| ft \| mi&gt; \| BYBOX width height &lt;m \| km \| ft \| mi&gt; \| BYPOLYGON num-vertices longitude latitude [longitude latitude ...]&gt; [ASC \| DESC] [COUNT count [ANY]] [STOREDIST] | Queries a geospatial index for members inside an area of a box, a circle or a polygon, optionally stores the result. |
 | **GEORADIUS** key longitude latitude radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key] | Queries a geospatial index for members within a distance from a coordinate, optionally stores the result. |
 | **GEORADIUS_RO** key longitude latitude radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] | Returns members from a geospatial index that are within a distance from a coordinate. |
 | **GEORADIUSBYMEMBER** key member radius &lt;m \| km \| ft \| mi&gt; [WITHCOORD] [WITHDIST] [WITHHASH] [COUNT count [ANY]] [ASC \| DESC] [STORE key \| STOREDIST key] | Queries a geospatial index for members within a distance from a member, optionally stores the result. |
@@ -475,6 +495,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
 | **DEBUG** | A container for debugging commands. |
 | **SLOWLOG** | A container for slow log commands. |
+| **COMMANDLOG** | The logs of commands that took long, asked for much or answered with much. |
 | **LATENCY** | A container for latency diagnostics commands. |
 | **MONITOR** | Listens for all requests received by the server in real-time. |
 | **ROLE** | Returns the replication role. |

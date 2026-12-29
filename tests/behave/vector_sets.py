@@ -97,7 +97,8 @@ def test_filters(r):
     eq(names("not .old && .score >= 8"), ["Heat", "Up"])
     eq(names("(.year - 1900) / 10 < 8 || .score * 2 == 14.4"), ["Alien", "Cube"])
     eq(names(".year % 2 == 1 and .year ** 2 > 0"), ["Alien", "Cube", "Heat", "Up"])
-    eq(names(".nothing == 1 or .year == 1979"), ["Alien"])
+    eq(names(".nothing == 1 or .year == 1979"), [])  # as in Redis: who lacks what is asked for does not match
+    eq(names("0 == 1 or .year == 1979"), ["Alien"])
     eq(names(".genre != 'horror'"), ["Heat", "Up"])
     eq(names("2 ** 3 ** 2 == 512 and -.year < 0 and .year == 1995"), ["Heat"])
     for bad in ["", ".year >", "(.year", ".year 5", "[1,2", ".", "foo", "'x", "(" * 9999]:

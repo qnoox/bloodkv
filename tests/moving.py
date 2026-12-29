@@ -91,6 +91,15 @@ def fields():
         ["HGETEX", h, "PX", ms, "FIELDS", 1, f], ["HSET", h, f, R.randint(0, 9)], ["HINCRBY", h, f, 1], ["HDEL", h, f], ["HGETDEL", h, "FIELDS", 1, f], ["HSETEX", h, "KEEPTTL", "FIELDS", 1, f, "w"]])
 
 
+def newest():
+    """Only for servers of the latest kind."""
+    ms, x, id = R.choice([1, 5, 40, 150]), "x%d" % R.randint(0, 4), "%d-0" % R.randint(1, 30)
+    return R.choice([
+        ["INCREX", "s1", "BYINT", 2, "UBOUND", 50, "PX", ms], ["INCREX", "s2", "PX", ms, "ENX"], ["INCREX", "s3", "BYFLOAT", "0.5", "SATURATE", "UBOUND", 9], ["MSETEX", 2, "s1", 1, "s4", 2, "PX", ms],
+        ["XADD", x, "IDMP", "p1", "m%d" % R.randint(0, 9), "*", "f", 1], ["XADD", x, "IDMPAUTO", "p2", "*", "f", R.randint(0, 9)], ["XADD", x, "ACKED", "MAXLEN", "~", 20, "*", "f", 1],
+        ["XREADGROUP", "GROUP", "g0", "c1", "COUNT", 2, "CLAIM", 0, "STREAMS", x, ">"], ["XNACK", x, "g0", "FAIL", "IDS", 2, id, "7-0", "FORCE"], ["XACKDEL", x, "g0", "DELREF", "IDS", 1, id]])
+
+
 SCRIPTS = [
     ["redis.call('incr', KEYS[1]); return redis.call('rpush', KEYS[2], ARGV[1])", 2, "s0", "l2", "x"],
     ["for i = 1, 20 do redis.call('hset', KEYS[1], 'f' .. i % 7, i) end; redis.call('pexpire', KEYS[1], 30)", 1, "h2"],
@@ -161,6 +170,7 @@ def look(c, k, kinds):
         body = {n: f[n] for n in (b"length", b"last-generated-id", b"max-deleted-entry-id", b"entries-added", b"entries")}
         # Their own replicas do not always learn how many entries a group has read, how often one was looked at again,
         # or of a consumer that got none. Times may be off by a moment.
+        body.update({n: f[n] for n in (b"idmp-duration", b"idmp-maxsize", b"iids-added", b"iids-duplicates") if n in f and "xnack" in kinds})
         body["groups"] = [(g[b"name"], g[b"last-delivered-id"], [(p[0], p[1]) for p in g.get(b"pel", g.get(b"pending"))], [x[1] for x in sorted(g[b"consumers"]) if dict(zip(x[::2], x[1::2]))[b"pel-count"]]) for g in gs]
     elif t == "hash":
         r = c.call("HGETALL", k)
@@ -218,7 +228,9 @@ a = Node("theirs", THEIRS, "--save", "", "--repl-diskless-sync-delay", "0", "--r
 b = Node("ours", BIN, "--threads", "2", "--replicaof", "127.0.0.1", a.port)
 c = Node("replica", BIN, "--threads", "2", "--replicaof", "127.0.0.1", b.port)
 ca = a.start()
-kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL") if x}
+kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL", "XNACK") if x}
+fuzz.grow(ca, ca)
+if "xnack" in kinds: FAMILIES.append([newest] * 3)
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
 if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
 stop, count = threading.Event(), [0]

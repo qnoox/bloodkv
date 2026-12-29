@@ -76,7 +76,7 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
-| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
 | `clients` | Client libraries in eight languages, and a shell |

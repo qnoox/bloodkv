@@ -264,32 +264,37 @@ fn read_stream(kind: u8, d: [u8], mut at: u64, node: u64, node_bytes: u64) -> St
                 s.groups[g].pel.insert(x, Pend { who: id, at: p.at, n: p.n })
             }
         }
-        // Redis 8.8 lets a consumer give an entry back. It belongs to nobody then, which does not exist
-        // here: it stays with a consumer without a name, from which others can claim it as before.
-        let back: Vec<Sid> = []
-        if kind >= 27 { for _ in 0..rdb_count(d, mut at)? { back.push(read_sid_be(rdb_part(d, mut at, 16)?)) } }
-        if back.len() > 0 {
-            let id = s.groups[g].next
-            s.groups[g].next += 1
-            s.groups[g].who.push(Consumer { name: [], id, seen: 0, active: 0 })
-            for x in back {
+        // Redis 8.8 lets a consumer give an entry back: they come in the order they did.
+        if kind >= 27 {
+            for _ in 0..rdb_count(d, mut at)? {
+                let x = read_sid_be(rdb_part(d, mut at, 16)?)
                 let .Some(p) = s.groups[g].pel.get_cloned(x) else { fail Cut {} }
-                if p.who != 0 { fail Cut {} }
-                s.groups[g].pel.insert(x, Pend { who: id, at: p.at, n: p.n })
+                if p.who != 0 || p.at < 0 { fail Cut {} }
+                s.groups[g].give_back(x, p.n)
             }
         }
         let stray = false
-        s.groups[g].pel.for_each { _, p => if p.who == 0 { stray = true } }
+        s.groups[g].pel.for_each { _, p => if p.who == 0 && p.at >= 0 { stray = true } }
         if stray { fail Cut {} }
     }
     // What Redis 8.6 remembers to tell when a producer sends something twice.
     if kind >= 26 {
-        for _ in 0..2 { let _ = rdb_len(d, mut at, mut odd)? }
+        let x = Once.new(1, 1)
+        x.keep = std.num.min(rdb_len(d, mut at, mut odd)?, 100_000).to_i64() * 1000
+        x.most = rdb_len(d, mut at, mut odd)?
         for _ in 0..rdb_count(d, mut at)? {
-            let _ = rdb_text(d, mut at)?
-            for _ in 0..rdb_count(d, mut at)? { let _ = rdb_text(d, mut at)?; for _ in 0..2 { let _ = rdb_len(d, mut at, mut odd)? } }
+            let who = rdb_text(d, mut at)?
+            let v: Vec<Sent> = []
+            for _ in 0..rdb_count(d, mut at)? {
+                let name = rdb_text(d, mut at)?
+                v.push(Sent { id: Sid { ms: rdb_len(d, mut at, mut odd)?, seq: rdb_len(d, mut at, mut odd)? }, h: xxh3(name), name: move name })
+            }
+            x.put(who, move v)
         }
-        for _ in 0..2 { let _ = rdb_len(d, mut at, mut odd)? }
+        x.added = rdb_len(d, mut at, mut odd)?
+        x.twice = rdb_len(d, mut at, mut odd)?
+        if !x.sane() { fail Cut {} }
+        if !x.by.is_empty() || x.added > 0 || x.twice > 0 || x.keep != ONCE_S.to_i64() * 1000 || x.most != ONCE_MOST { s.once.push(move x) }
     }
     s
 }
@@ -547,7 +552,8 @@ fn put_back(mut b: std.bytes.Bytes, from: u64) {
     for i in 0..size { b.push_byte(((n >> ((size - 1 - i) * 7)) & 127).to_u8() | (if i > 0 { 128 } else { 0 })) }
 }
 
-fn Stream.write_rdb(s: Stream, mut b: std.bytes.Bytes) {
+/// Without `odd` as versions before Redis 8.8 have it: what was given back is with a consumer without a name.
+fn Stream.write_rdb(s: Stream, odd: bool, mut b: std.bytes.Bytes) {
     // Long blocks are cut up: a listpack counts its pieces in 16 bits before it gets slow.
     let parts: u64 = 0
     for k in s.b { parts += (k.ids.len() + 127) / 128 }
@@ -603,25 +609,64 @@ fn Stream.write_rdb(s: Stream, mut b: std.bytes.Bytes) {
         g.pel.for_each { k, p =>
             put_big_endian(mut b, k.ms, 8)
             put_big_endian(mut b, k.seq, 8)
-            b.push_u64_le(p.at.to_u64())
+            b.push_u64_le(std.num.max(p.at, 0).to_u64())
             put_rdb_len(mut b, p.n)
         }
-        put_rdb_len(mut b, g.who.len())
+        let lost = if odd { 0 } else { g.homeless() }
+        let nameless = false
+        for w in g.who { if w.name.len() == 0 { nameless = true } }
+        let extra = lost > 0 && !nameless
+        put_rdb_len(mut b, g.who.len() + (if extra { 1 } else { 0 }))
+        if extra {
+            put_rdb_text(mut b, b"")
+            for _ in 0..16 { b.push_byte(0) }
+            put_rdb_len(mut b, lost)
+            g.pel.for_each { k, p => if p.who == 0 { put_big_endian(mut b, k.ms, 8); put_big_endian(mut b, k.seq, 8) } }
+        }
         for w in g.who {
             put_rdb_text(mut b, w.name)
             b.push_u64_le(w.seen.to_u64())
             b.push_u64_le(w.active.to_u64())
+            let too = lost > 0 && w.name.len() == 0
             let n: u64 = 0
-            g.pel.for_each { _, p => if p.who == w.id { n += 1 } }
+            g.pel.for_each { _, p => if p.who == w.id || (too && p.who == 0) { n += 1 } }
             put_rdb_len(mut b, n)
-            g.pel.for_each { k, p => if p.who == w.id { put_big_endian(mut b, k.ms, 8); put_big_endian(mut b, k.seq, 8) } }
+            g.pel.for_each { k, p => if p.who == w.id || (too && p.who == 0) { put_big_endian(mut b, k.ms, 8); put_big_endian(mut b, k.seq, 8) } }
+        }
+        if odd {
+            // In the order they were given back.
+            let v: Vec<Given> = []
+            g.pel.for_each { k, p => if p.who == 0 { v.push(Given { at: p.at, id: k }) } }
+            v.sort()
+            put_rdb_len(mut b, v.len())
+            for x in v { put_big_endian(mut b, x.id.ms, 8); put_big_endian(mut b, x.id.seq, 8) }
         }
     }
+    if !odd { return }
+    if s.once.len() > 0 { s.once[0].write_rdb(s.last, mut b) } else { Once.new(ONCE_S, ONCE_MOST).write_rdb(s.last, mut b) }
+}
+
+fn Once.write_rdb(x: Once, last: Sid, mut b: std.bytes.Bytes) {
+    put_rdb_len(mut b, (x.keep / 1000).to_u64())
+    put_rdb_len(mut b, x.most)
+    let now = std.num.min(last.ms, std.i64.MAX.to_u64()).to_i64()
+    put_rdb_len(mut b, x.count(now).0)
+    x.by.for_each { k, v =>
+        let n: u64 = 0
+        for y in v { if x.fresh(y.id, now) { n += 1 } }
+        if n > 0 {
+            put_rdb_text(mut b, k)
+            put_rdb_len(mut b, n)
+            for y in v { if x.fresh(y.id, now) { put_rdb_text(mut b, y.name); put_rdb_len(mut b, y.id.ms); put_rdb_len(mut b, y.id.seq) } }
+        }
+    }
+    put_rdb_len(mut b, x.added)
+    put_rdb_len(mut b, x.twice)
 }
 
 /// The value at `i` as `DUMP` answers it: in their format when it has one, so that `RESTORE` works
-/// on either side, else in ours.
-pub fn Shard.payload(s: Shard, db: u64, i: u64) -> Vec<u8> {
+/// on either side, else in ours. `old` is for versions that do not know all that streams can have now.
+pub fn Shard.payload(s: Shard, db: u64, i: u64, old: bool) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     let id = s.ks[db].ents[i].id.to_u64()
     let version = RDB_PLAIN
@@ -648,7 +693,7 @@ pub fn Shard.payload(s: Shard, db: u64, i: u64) -> Vec<u8> {
             put_rdb_len(mut b, s.fields(db, i))
             s.each_field(db, i) { f, v, _ => put_rdb_text(mut b, f); put_rdb_text(mut b, v) }
         }
-        .Stream => { version = RDB_STREAMS; b.push_byte(21); s.streams.items[id].write_rdb(mut b) }
+        .Stream => { version = RDB_STREAMS; let odd = !old && s.streams.items[id].odd(); b.push_byte(if odd { 27 } else { 21 }); s.streams.items[id].write_rdb(odd, mut b) }
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => { b.push_byte(7); s.sketches.write_rdb(s.ks[db].ents[i].kind, id, mut b) }
         _ => plain = false
     }
@@ -742,8 +787,9 @@ const CRC64: [u64; 256] = [
 ]
 
 /// Writes everything Redis and Valkey also have as an `.rdb` file. `left` counts the keys they do not
-/// know the kind of. Answers how many went in.
-pub fn Db.export_rdb(db: Db, now: i64, mut b: std.bytes.Bytes, mut left: u64) -> u64 {
+/// know the kind of. With `old`, versions that do not know all that streams can have now read it as well.
+/// Answers how many went in.
+pub fn Db.export_rdb(db: Db, now: i64, old: bool, mut b: std.bytes.Bytes, mut left: u64) -> u64 {
     b.push_bytes(b"REDIS0011")
     let total: u64 = 0
     for no in 0..db.databases() {
@@ -763,7 +809,7 @@ pub fn Db.export_rdb(db: Db, now: i64, mut b: std.bytes.Bytes, mut left: u64) ->
                         let p = std.bytes.Bytes.new()
                         if times == 0 { p.push_byte(4); put_rdb_len(mut p, n); p.push_bytes(body); p.push_bytes([0u8; 10][..]) }
                         std.bytes.Bytes.into_vec(move p)
-                    } else { s.payload(no, e) }
+                    } else { s.payload(no, e, old) }
                     if d.len() < 11 || (d[d.len() - 10].to_u64() | (d[d.len() - 9].to_u64() << 8)) == DUMP_VERSION.to_u64() { left += 1; continue }
                     if !open { open = true; b.push_byte(0xfe); put_rdb_len(mut b, no) }
                     if exp != 0 { b.push_byte(0xfc); b.push_u64_le(exp.to_u64()) }

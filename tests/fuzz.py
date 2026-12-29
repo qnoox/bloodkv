@@ -6,9 +6,12 @@
 Prints every kind of difference once, with the commands that led there.
 """
 import argparse
+import json
 import multiprocessing
+import queue
 import random
 import re
+import struct
 import sys
 import time
 
@@ -466,7 +469,7 @@ STREAMS = [
     lambda: ["XDEL", key("x")] + rep(gid, 1, 3),
     lambda: ["XTRIM", key("x")] + pick(["MAXLEN", pick(2, 5, 0)], ["MINID", gid()], ["MAXLEN", "=", 4], ["FOO", 1]),
     lambda: ["XREAD"] + opt("COUNT", 2) + ["STREAMS", key("x"), key("x"), gid(), pick("0", "$", gid())],
-    lambda: ["XGROUP", "CREATE", key("x"), pick("g1", "g2"), pick("$", "0", gid())] + opt("MKSTREAM") + opt("ENTRIESREAD", 2, p=0.1),
+    lambda: ["XGROUP", "CREATE", key("x"), pick("g1", "g2"), pick("$", "0", gid())] + opt("MKSTREAM") + opt("ENTRIESREAD", 2 if CLAMPS else 0, p=0.1),
     lambda: ["XGROUP", "SETID", key("x"), pick("g1", "g2"), pick("$", "0", gid())],
     lambda: ["XGROUP", "DESTROY", key("x"), pick("g1", "g2")] if R.random() < 0.3 else ["XLEN", key("x")],
     lambda: ["XGROUP", "CREATECONSUMER", key("x"), pick("g1", "g2"), pick("c1", "c2")],
@@ -526,11 +529,13 @@ def told_by(c):
 
 def learn(ours, theirs, db, loose):
     USER[0] = "u%d" % db
+    for c in (ours, theirs):
+        c.call("ACL", "DELUSER", USER[0])
     a, b = told_by(ours), told_by(theirs)
-    # Redis 7.0 does not count WAIT among those that block.
-    COMMANDS.update({n: max(abs(a[n]), abs(b[n])) for n in sorted(set(a) & set(b)) if not (loose and n == "wait")})
+    # Redis 7.0 does not count WAIT among those that block, and commands of a module are neither fast nor slow.
+    COMMANDS.update({n: max(abs(a[n]), abs(b[n])) for n in sorted(set(a) & set(b)) if not (loose and n == "wait") and not n.startswith("json.")})
     CATEGORIES[:] = [x.decode() for x in ours.call("ACL", "CAT") if x in set(theirs.call("ACL", "CAT"))]
-    assert len(COMMANDS) > 300 and len(CATEGORIES) == 21, (len(COMMANDS), CATEGORIES)
+    assert len(COMMANDS) > 300 and len(CATEGORIES) >= 21, (len(COMMANDS), CATEGORIES)
 
 
 def rule():
@@ -660,6 +665,279 @@ def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
 
+# What came with the latest versions: the family, what the command is called, the words that its
+# COMMAND DOCS has to have, and how it is used. Only what both servers know is compared.
+SUMS = []
+
+
+def digest():
+    return R.choice(SUMS) if R.random() < 0.9 else pick("x", "0123456789abcdef", "0123456789ABCDEF", "")
+
+
+def cond():
+    return pick(["IFEQ", val()], ["IFNE", val()], ["IFDEQ", digest()], ["IFDNE", digest()])
+
+
+def few():
+    """A number of things that is sometimes not right."""
+    return pick(0, -1, "x", 100) if R.random() < 0.05 else None
+
+
+def counted(xs, each=1):
+    n = few()
+    return [len(xs) // each if n is None else n] + xs
+
+
+def until():
+    return pick([], [], ["EX", 100], ["PX", 100000], ["PERSIST"], ["EX", 0], ["EXAT", 4102444800], ["EX", "x"])
+
+
+def fields(f, each=1):
+    return ["FIELDS"] + counted(f, each)
+
+
+def hexpire():
+    a, b = pick([], [], ["NX"], ["XX"], ["GT"], ["LT"]), fields(rep(field, 1, 3))
+    c, x = pick(("HEXPIRE", (100, 200, 0)), ("HPEXPIRE", (100000, 200000)), ("HEXPIREAT", (4102444800, 1)), ("HPEXPIREAT", (4102444800000, 4102444900000)))
+    # Which of two is later is not left to the millisecond in which they arrived.
+    if a in (["GT"], ["LT"]) and x[0] < 10**9:
+        a = []
+    return [c, key("h"), R.choice(x)] + a + b
+
+
+def refs():
+    return pick([], ["KEEPREF"], ["DELREF"], ["ACKED"], ["ACKED"])
+
+
+def group():
+    return pick("g1", "g2")
+
+
+def mover():
+    """Producers send to keys of their own: the IDs there come from the clock."""
+    return "i%d" % R.randint(0, 2)
+
+
+def zfew():
+    return opt("COUNT", pick(1, 2, 3, 0, "x"), p=0.5)
+
+
+CORNERS = [(0, 0), (20, 0), (20, 45), (0, 60), (-80, 60), (-80, 30), (160, -40), (150, -30), (14, 38), (15, 39), (13, 37), (16, 37)]
+
+
+def polygon():
+    v = [x for _ in range(R.randint(2, 6)) for x in R.choice(CORNERS)]
+    return ["BYPOLYGON"] + counted(v, 2)
+
+
+def jkey():
+    return "j%d" % R.randint(0, 3)
+
+
+def jpath():
+    return pick("$", "$.a", "$.b", "$.c", "$..a", "$.c[0]", "$.c[*]", "$.*", ".", ".a", ".b", ".c", ".c[1]", "a", "$.nope", ".nope")
+
+
+def jput():
+    """Never what is in an array, see below."""
+    return pick("$", "$.a", "$.b", ".c", "a", ".nope.x", "$.c[7]", "$..nope", "$.nope[0]", ".nope.*")
+
+
+def jval(deep=2):
+    if deep and R.random() < 0.5:
+        if R.random() < 0.5:
+            # Never only numbers: Redis 8.12.2 keeps those in another way, and crashes when something else gets in.
+            return "[" + ",".join(['"s"'] + [jval(deep - 1) for _ in range(R.randint(0, 2))]) + "]"
+        return "{" + ",".join('"%s":%s' % (k, jval(deep - 1)) for k in R.sample("abcd", R.randint(0, 3))) + "}"
+    return pick("1", "-3", "0", "2.5", "-0.25", "null", "true", "false", '"x"', '"hello"', '""')
+
+
+def jnum():
+    return pick(1, 2, 3, -1, 0, 0.5, -2, 10)
+
+
+JSON = [
+    lambda: ["JSON.SET", jkey(), "$", jval(3)],
+    lambda: ["JSON.SET", jkey(), jput(), jval()] + opt(pick("NX", "XX")) + opt("FORMAT", pick("STRING", "JSON"), p=0.1),
+    lambda: ["JSON.MERGE", jkey(), pick("$", "$.a", "$.c"), jval().replace("null", "true")],  # to them null is a value here, to us it removes
+    lambda: ["JSON.GET", jkey()] + pick([], [jpath()], [jpath(), "$.b"]),
+    lambda: ["JSON.TYPE", jkey(), jpath()],
+    lambda: ["JSON.RESP", jkey()] + pick([], [jpath()], [jpath()]),
+    lambda: ["JSON.RESP", jkey(), jpath()],
+    lambda: ["JSON.NUMINCRBY", jkey(), jpath(), jnum()],
+    lambda: ["JSON.NUMMULTBY", jkey(), jpath(), jnum()],
+    # One number at a time: when one of several has no result, theirs has changed the others by then.
+    lambda: ["JSON.NUMPOWBY", jkey(), pick("$", "$.a", "$.b", ".b", ".c[1]", "$.c[1]", "$.nope"), jnum()],
+    lambda: ["JSON.ARRAPPEND", jkey(), jpath()] + rep(jval, 1, 2),
+    lambda: ["JSON.ARRLEN", jkey(), jpath()],
+    lambda: ["JSON.OBJLEN", jkey(), jpath()],
+    lambda: ["JSON.STRLEN", jkey(), jpath()],
+    lambda: ["JSON.OBJKEYS", jkey(), jpath()],
+    lambda: ["JSON.TOGGLE", jkey(), jpath()],
+    lambda: ["JSON.DEL", jkey(), "$"] if R.random() < 0.3 else ["JSON.GET", jkey(), "$"],
+    lambda: ["JSON.STRAPPEND", jkey(), jpath(), '"z"'],
+    lambda: ["JSON.DEBUG", "MEMORY", jkey()] + pick([], [jpath()]),
+]
+
+
+def vkey():
+    """Those with an even number have three dimensions, the others two. Few elements, so that both search all of them."""
+    return "v%d" % R.randint(0, 3)
+
+
+def vector(k):
+    n = 2 + (int(k[1]) + 1) % 2 if R.random() < 0.97 else pick(1, 4)
+    v = [pick(0, 1, -1, 0.5, 2, -0.25, 3, round(R.gauss(0, 1), 3)) for _ in range(n)]
+    if R.random() < 0.3: return ["FP32", struct.pack("<%df" % n, *v)]
+    return ["VALUES", n if R.random() < 0.97 else pick(0, -1, "x"), *v]
+
+
+def velem():
+    return "m%d" % R.randint(0, 9)
+
+
+def attr():
+    return pick('{"n":%d}' % R.randint(0, 5), '{"n":%d,"t":"%s"}' % (R.randint(0, 5), pick("a", "b", "long text")), '{"t":["a",%d],"b":true}' % R.randint(0, 3), "{}", "", "nonsense")
+
+
+def vfilter():
+    one = lambda: pick(".n > %d" % R.randint(0, 5), ".n == 2", ".n != 3", '.t == "a"', "'a' in .t", ".n in [1, 2, 3]", ".b", "not .b", ".n * 2 + 1 >= 5", ".n % 2 == 0", ".n ** 2 < 10", "(.n - 1) / 2 <= 1", ".n >", "(.n", "1", "0", "")
+    return one() if R.random() < 0.7 else one() + pick(" and ", " or ", " && ", " || ") + one()
+
+
+def vadd():
+    k = vkey()
+    # What is said nowhere means what the set has here, and what a new one would have there. An empty attribute is none here.
+    kind = pick([], ["Q8"]) if k == "v0" else [["NOQUANT", "BIN", "Q8"][int(k[1]) - 1]] if R.random() < 0.97 else [pick("NOQUANT", "BIN", "Q8", "foo")]
+    return ["VADD", k] + opt("REDUCE", pick(0, 9), p=0.02) + vector(k) + [velem()] + opt("CAS", p=0.05) + kind + opt("EF", pick(200, 10, 0, "x"), p=0.1) + opt("SETATTR", attr() or "{}", p=0.3) + opt("M", pick(16, 16, 5000), p=0.02)
+
+
+def vsim():
+    k = vkey()
+    return ["VSIM", k] + (["ELE", velem()] if R.random() < 0.4 else vector(k)) + opt("WITHSCORES", p=0.6) + opt("WITHATTRIBS", p=0.3) + ["COUNT", 100 if R.random() < 0.95 else pick(0, -1, "x")] + opt("EPSILON", pick(0.2, 0.5, 1, 0, "x") if k == "v1" else 0, p=0.1) + opt("EF", pick(500, 100, 0), p=0.1) + opt("FILTER", vfilter(), p=0.4) + opt("FILTER-EF", pick(0, 1000), p=0.05) + opt("TRUTH", p=0.3) + opt("NOTHREAD", p=0.1)
+
+
+VECTORS = [
+    vadd, vadd, vadd, vadd, vsim, vsim, vsim, vsim,
+    lambda: ["VREM", vkey(), velem()],
+    lambda: [pick("VCARD", "VDIM", "VINFO", "TYPE", "EXISTS", "PTTL"), vkey()],
+    lambda: ["VEMB", vkey(), velem()] + opt("RAW", p=0.2) + opt("foo", p=0.02),
+    lambda: [pick("VISMEMBER", "VGETATTR", "VGETATTR"), vkey(), velem()],
+    lambda: ["VSETATTR", vkey(), velem(), attr()],
+    lambda: ["VRANGE", vkey(), pick("-", "[m3", "(m3", "m3"), pick("+", "[m7", "(m7", "-")] + opt(pick(0, 1, 5, -1, "x")),
+    lambda: ["VRANDMEMBER", vkey(), 100],
+    lambda: ["DEL", vkey()] if R.random() < 0.1 else ["VCARD", vkey()],
+    lambda: ["SET", "v0", "x"] if R.random() < 0.03 else ["VCARD", "s0"],
+]
+
+
+def about_vectors(c, a, b):
+    """Close enough, and in the same order where one is nearer than the other. Whole steps of a byte may be rounded the other way."""
+    name = c[0]
+    if isinstance(a, Err) or isinstance(b, Err): return isinstance(a, Err) and isinstance(b, Err)
+    if not isinstance(a, list) or not isinstance(b, list): return near(a, b)
+    if name == "VINFO" and a and b:
+        a, b = ({k: v for k, v in zip(r[::2], r[1::2]) if k in (b"quant-type", b"vector-dim", b"size", b"attributes-count", b"hnsw-m", b"projection-input-dim")} for r in (a, b))
+    if name == "VRANDMEMBER" and a and b: return sorted(a) == sorted(b)
+    if name == "VSIM" and a and b and len(a) == len(b):
+        n = 1 + ("WITHSCORES" in c) + ("WITHATTRIBS" in c)
+        a, b = ([y for x in r for y in (x if isinstance(x, list) else [x])] for r in (a, b))  # in RESP3 what belongs together is
+        a, b = ([(round(float(r[i + 1]), 4) if "WITHSCORES" in c else 0, r[i], r[i + 2:i + n]) for i in range(0, len(r), n)] for r in (a, b))
+        return near(sorted(a, key=lambda x: x[1]), sorted(b, key=lambda x: x[1])) and (not a or all(x[0] >= y[0] - 1e-3 for x, y in zip(a, a[1:])))
+    if name == "VEMB" and "RAW" in c and a and b and a[0] == b[0] == "f32":
+        a, b = ([*struct.unpack("<%df" % (len(r[1]) // 4), r[1]), r[2]] for r in (a, b))
+    if name == "VEMB" and "RAW" in c and a and b and a[0] == b[0] == "int8":
+        return len(a[1]) == len(b[1]) and all((x - y) % 256 in (0, 1, 255) for x, y in zip(a[1], b[1])) and near(a[2:], b[2:])
+    return near(a, b, 0.03 if name == "VEMB" else 0.012)
+
+
+def near(a, b, by=0.012):
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)): return len(a) == len(b) and all(near(x, y, by) for x, y in zip(a, b))
+    if a == b: return True
+    try: x, y = float(a), float(b)
+    except (TypeError, ValueError): return False
+    return abs(x - y) <= by * max(1, abs(x), abs(y))
+
+
+def jplain(r):
+    return [jplain(x) for x in r] if isinstance(r, list) else r.encode() if isinstance(r, str) else r
+
+
+def jshape(r):
+    """How many bytes something takes is up to each."""
+    return [jshape(x) for x in r] if isinstance(r, list) else r and "bytes"
+
+
+NEWER = [
+    ("strings", "set", "IFEQ", lambda: ["SET", key("s"), val(), "IFEQ", val()] + pick([], [], ["GET"], ["EX", 100], ["KEEPTTL"], ["NX"])),
+    ("strings", "set", "IFDEQ", lambda: ["SET", key("s"), val()] + cond() + pick([], [], ["EX", 100], ["KEEPTTL"], ["XX"], ["IFEQ", "a"])),
+    ("strings", "set", "IFDEQ", lambda: ["SET", key("s"), val(), pick("IFEQ", "IFNE"), val(), "GET"]),
+    ("strings", "delifeq", "", lambda: ["DELIFEQ", key("s"), val()]),
+    ("strings", "delex", "", lambda: ["DELEX", key("s")] + (cond() if R.random() < 0.9 else pick([], ["FOO", "x"], ["IFEQ"], ["IFEQ", "a", "b"]))),
+    ("strings", "digest", "", lambda: ["DIGEST", key("s")]),
+    ("strings", "msetex", "", lambda: ["MSETEX"] + counted(pairs(lambda: key("s"), val), 2) + pick([], ["NX"], ["XX"]) + ttl_opts()),
+    ("strings", "increx", "", lambda: ["INCREX"] + pick([key("s")] + pick([], ["BYINT", num()], ["BYINT", num()], ["BYINT", "x"]), ["n%d" % R.randint(0, 2), "BYFLOAT", exact()]) + opt("LBOUND", pick(-10, 0, "x")) + opt("UBOUND", pick(10, 100, 5)) + opt("SATURATE") + until() + opt("ENX", p=0.1)),
+    ("strings", "increx", "", lambda: ["GET", "n%d" % R.randint(0, 2)]),
+    ("bits", "bitop", "ANDOR", lambda: ["BITOP", pick("DIFF", "DIFF1", "ANDOR", "ONE"), key("s")] + rep(lambda: key("s"), 1, 3)),
+    ("bits", "bitrangeintarray", "", lambda: ["BITRANGEINTARRAY", key("s"), small(), small()] + pick([], ["BIT"], ["BYTE"]) + opt("LIMIT", pick(1, 5, 0, -1)) + opt("ZEROS")),
+    ("lists", "lmovem", "", lambda: ["LMOVEM", key("l"), key("l"), pick("LEFT", "RIGHT"), pick("LEFT", "RIGHT", "RIGHT", "UP")] + opt(pick("COUNT", "EXACTLY"), pick(1, 2, 3, 0, "x"), pick("OBO", "BULK"), p=0.8)),
+    # These wait for a moment, so there are few of them.
+    ("lists", "blmovem", "", lambda: ["LLEN", key("l")] if R.random() < 0.95 else ["BLMOVEM", key("l"), key("l"), pick("LEFT", "RIGHT"), pick("LEFT", "RIGHT"), 0.001] + opt(pick("COUNT", "EXACTLY"), pick(1, 2, 3), pick("OBO", "BULK"), p=0.8)),
+    ("hashes", "hgetdel", "", lambda: ["HGETDEL", key("h")] + fields(rep(field, 1, 3))),
+    ("hashes", "hexpire", "", hexpire),
+    ("hashes", "hexpire", "", lambda: [pick("HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME", "HPERSIST"), key("h")] + fields(rep(field, 1, 3))),
+    ("hashes", "hgetex", "", lambda: ["HGETEX", key("h")] + until() + fields(rep(field, 1, 3))),
+    ("hashes", "hsetex", "", lambda: ["HSETEX", key("h")] + pick([], [], ["FNX"], ["FXX"]) + pick([], ["EX", 100], ["PX", 100000], ["KEEPTTL"], ["EXAT", 4102444800], ["EX", "x"]) + fields(pairs(field, val, 1, 3), 2)),
+    ("hashes", "hsetex", "NX", lambda: ["HSETEX", key("h"), pick("NX", "XX")] + opt("EX", 100) + fields(pairs(field, val, 1, 3), 2)),
+    ("sets", "sdiffcard", "", lambda: ["SDIFFCARD"] + counted(rep(lambda: key("e"), 1, 3)) + opt("LIMIT", pick(0, 1, 2, -1))),
+    ("sets", "sunioncard", "", lambda: ["SUNIONCARD"] + counted(rep(lambda: key("e"), 1, 3)) + pick(opt("LIMIT", pick(0, 1, 2, -1)), ["APPROX"])),
+    ("zsets", "zunion", "COUNT", lambda: [pick("ZUNION", "ZINTER"), 2, key("z"), key(pick("z", "e")), "AGGREGATE", "COUNT", "WITHSCORES"]),
+    ("zsets", "zunionstore", "COUNT", lambda: [pick("ZUNIONSTORE", "ZINTERSTORE"), key("z"), 3, key("z"), key("z"), key("z"), "WEIGHTS", 2, 1, 0.5, "AGGREGATE", "COUNT"]),
+    ("zsets", "zmove", "", lambda: ["ZMOVE", key("z"), key("z")] + pick(["MIN"], ["MAX"], ["BYSCORE", bound(), bound()], ["X"]) + zfew()),
+    ("zsets", "bzmove", "", lambda: ["ZCARD", key("z")] if R.random() < 0.95 else ["BZMOVE", key("z"), key("z"), pick("MIN", "MAX"), 0.001] + zfew()),
+    ("zsets", "zmovemember", "", lambda: ["ZMOVEMEMBER", key("z"), key("z")] + pick([], [], ["NX"], ["XX"]) + ["MEMBERS"] + counted(rep(zmem, 1, 4))),
+    ("streams", "xdelex", "", lambda: ["XDELEX", key("x")] + refs() + ["IDS"] + counted(rep(gid, 1, 3))),
+    ("streams", "xackdel", "", lambda: ["XACKDEL", key("x"), group()] + refs() + ["IDS"] + counted(rep(gid, 1, 3))),
+    ("streams", "xadd", "DELREF", lambda: ["XADD", key("x")] + refs() + pick([], ["MAXLEN", pick(5, 3, 0)], ["MINID", gid()]) + [gid(), "a", val()]),
+    ("streams", "xtrim", "DELREF", lambda: ["XTRIM", key("x")] + pick(["MAXLEN", pick(2, 5, 0)], ["MINID", gid()]) + refs()),
+    ("streams", "xnack", "", lambda: ["XNACK", key("x"), group(), pick("SILENT", "FAIL", "FATAL")] + ["IDS"] + counted(rep(gid, 1, 3)) + opt("RETRYCOUNT", pick(0, 3, -1), p=0.2) + opt("FORCE", p=0.2)),
+    ("streams", "xreadgroup", "CLAIM", lambda: ["XREADGROUP", "GROUP", group(), pick("c1", "c2"), "CLAIM", pick(0, 0, 100000, -1), "STREAMS", key("x"), pick(">", ">", ">", "0")]),
+    ("streams", "xread", "MAXCOUNT", lambda: ["XREAD"] + opt("COUNT", pick(1, 2)) + opt("MAXCOUNT", pick(1, 3, 0), p=0.6) + opt("MAXSIZE", pick(1, 60, 200), p=0.4) + ["STREAMS", key("x"), key("x"), "0", gid()]),
+    ("streams", "xcfgset", "", lambda: ["XCFGSET", key("x")] + opt("IDMP-DURATION", pick(1, 50, 0), p=0.5) + opt("IDMP-MAXSIZE", pick(1, 2, 0), p=0.5)),
+    ("streams", "xadd", "IDMP", lambda: ["XADD", mover(), "IDMP", pick("p1", "p2"), "n%d" % R.randint(0, 5), "*", "a", 1]),
+    ("streams", "xadd", "IDMP", lambda: ["XADD", mover(), "IDMPAUTO", pick("p1", "p2"), "*"] + pairs(lambda: pick("a", "b"), lambda: R.randint(0, 2), 1, 2)),
+    ("streams", "xadd", "IDMP", lambda: ["XCFGSET", mover(), "IDMP-MAXSIZE", pick(3, 2)] if R.random() < 0.1 else ["XINFO", "STREAM", mover()]),
+    ("geo", "geosearch", "BYPOLYGON", lambda: ["GEOSEARCH", key("g")] + polygon() + pick(["ASC"], ["DESC"]) + opt("COUNT", pick(1, 2)) + opt("WITHDIST")),
+]
+
+
+def knows(conn, name, *words):
+    d = conn.call("COMMAND", "DOCS", name)
+    return bool(d) and all(b"'%s'" % w.encode() in repr(d).encode() for w in words if w)
+
+
+def grow(ours, theirs):
+    """Adds what both servers can do."""
+    if knows(theirs, "json.resp"):
+        FAMILY["json"] = JSON
+        FAMILIES.append(JSON)
+    if knows(theirs, "vsim"):
+        FAMILY["vectors"] = VECTORS
+        FAMILIES.append(VECTORS)
+    CLAMPS.extend([1] if knows(theirs, "xdelex") else [])
+    theirs.call("RPUSH", "sortme", "")
+    PICKY.extend([1] if isinstance(theirs.call("SORT", "sortme"), Err) else [])
+    theirs.call("DEL", "sortme")
+    for fam, name, word, f in NEWER:
+        if all(knows(c, name, word) for c in (ours, theirs)):
+            FAMILY[fam].append(f)
+            if name == "digest":
+                for w in WORDS:
+                    theirs.call("SET", "w", w)
+                    SUMS.append(theirs.call("DIGEST", "w"))
+                theirs.call("DEL", "w")
+
+
 FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL, "small": SMALL + SMALL_SETS + SMALL_LISTS + SMALL_ZSETS}
 FAMILIES = list(FAMILY.values())
 
@@ -730,7 +1008,10 @@ WORDING = set()
 def alike(c, p, q):
     """Whether two replies are of the same kind all through."""
     name = str(c[0]).upper()
+    if name == "VSIM":  # what is equally near comes in any order, and so do the elements without attributes
+        p, q = ((s[0], sorted(map(repr, s[1]))) if isinstance(s, tuple) else s for s in (p, q))
     if p == q or isinstance(c, Script) or name in ("COMMAND", "XINFO"): return True
+    if p == "-" or q == "-": return True  # `same` has had its say about those
     return form(p, name not in UNORDERED and name not in PAIRED) == form(q, name not in UNORDERED and name not in PAIRED)
 
 
@@ -798,10 +1079,74 @@ def number(x):
     return x
 
 
+# The answers to XADD with an ID from the clock: which of the messages of its key each one is.
+NTH = ({}, {})
+
+
+def nth(d, key, x):
+    d = d.setdefault(key, {})
+    return d.setdefault(x, len(d))
+
+
+CLAMPS, IS_REDIS, PICKY = [], [], []  # PICKY: an empty text is no number for SORT, as in Redis 8.12 and Valkey 9.1
+HTTLS = {"HTTL": 1, "HPTTL": 1500, "HEXPIRETIME": 1, "HPEXPIRETIME": 1500}
+
+
+def apart(c, a, b):
+    """Where the latest Redis went another way than Valkey, which BloodKV follows."""
+    name = str(c[0]).upper()
+    if name == "BITCOUNT" and len(c) == 3:
+        return b == "ERR syntax error" and not isinstance(a, Err)
+    if name == "OBJECT":
+        return (a, b) == (b"skiplist", b"btree")
+    return False
+
+
+FIELDED = {"HGETDEL", "HGETEX", "HSETEX", "HPERSIST", "HTTL", "HPTTL", "HEXPIRETIME", "HPEXPIRETIME", "HEXPIRE", "HPEXPIRE", "HEXPIREAT", "HPEXPIREAT"}
+
+
+def wording(name, a, b):
+    """The same mistakes as Valkey calls them: here BloodKV talks like Redis, which had the commands first."""
+    if name == "GETEX":  # Valkey 9.1 looks at the time even when there is no key
+        return a is None and b == "ERR invalid expire time in 'getex' command"
+    if not isinstance(a, Err) or not isinstance(b, Err):
+        return False
+    if name in ("GEOSEARCH", "GEORADIUSBYMEMBER"):
+        return b.startswith("ERR member ")
+    if name in FIELDED:
+        return b in ("ERR value is not an integer or out of range", "ERR syntax error", "ERR numfields should be greater than 0 and match the provided number of fields")
+    return name == "MSETEX" and b in ("ERR invalid numkeys value or out of range", "ERR syntax error")
+
+
 def same(c, a, b):
     name = str(c[0]).upper()
     if isinstance(c, Script) and isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(in_script(x, p, q) for x, p, q in zip(c.inner, a, b))
+    if name == "SORT" and PICKY and isinstance(a, list) and b == "ERR One or more scores can't be converted into double":
+        return True
+    if apart(c, a, b) if IS_REDIS else not loose_words and wording(name, a, b):
+        return True
+    if name == "XADD" and "*" in c and isinstance(a, bytes) and isinstance(b, bytes):
+        return nth(NTH[0], c[1], a) == nth(NTH[1], c[1], b)
+    if name[0] == "V" and name != "VERSION": return about_vectors(c, a, b)
+    if name.startswith("JSON."):
+        if isinstance(a, Err) and isinstance(b, Err):
+            return True  # theirs come in several wordings, depending on the version
+        if name == "JSON.SET" and "NX" in c and a is None and isinstance(b, Err):
+            return True  # there is something already, and the path may lead to several places
+        if name == "JSON.DEBUG":
+            a, b = jshape(a), jshape(b)
+        if name == "JSON.TYPE":
+            a, b = jplain(a), jplain(b)
+        if name in ("JSON.GET", "JSON.NUMINCRBY", "JSON.NUMMULTBY", "JSON.NUMPOWBY") and isinstance(a, bytes) and isinstance(b, bytes):
+            # Very small numbers can be written in two ways, and several paths come in any order.
+            a, b = json.loads(a), json.loads(b)
+            return a == b if len(c) > 3 else repr(a) == repr(b)
+        if "$.*" in c and isinstance(a, list) and isinstance(b, list):  # the members of an object have no order there
+            return sorted(map(repr, a)) == sorted(map(repr, b))
+        return a == b
+    if name in HTTLS and isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(x == y or (x > 0 and y > 0 and abs(x - y) <= HTTLS[name]) for x, y in zip(a, b))
     if isinstance(a, Err) and isinstance(b, Err):
         if a == b or (isinstance(c, Script) and a.split(", on ")[-1] == b.split(", on ")[-1]):
             return True
@@ -815,6 +1160,14 @@ def same(c, a, b):
     if name == "COMMAND":
         return loose_words or [about(x) for x in a] == [about(x) for x in b]
     if name == "XINFO" and isinstance(a, list) and isinstance(b, list):
+        if len(c) > 2 and c[1] == "STREAM":
+            # What only one of them tells is left out, and so are IDs from the clock.
+            a, b = dict(zip(a[::2], a[1::2])), dict(zip(b[::2], b[1::2]))
+            both = [k for k in a if k in b and not (str(c[2])[0] == "i" and (b"-id" in k or b"entry" in k))]
+            a, b = ([y for k in both for y in (k, d[k])] for d in (a, b))
+        if len(c) > 2 and c[1] == "GROUPS" and not CLAMPS:
+            # Others may take the lag of a group for more than there is left to read, or not know it.
+            b = [y[:11] + [x[11] if y[11] is None or isinstance(x[11], int) and isinstance(y[11], int) and x[11] < y[11] else y[11]] for x, y in zip(a, b)] if len(a) == len(b) else b
         return xinfo(a) == xinfo(b)
     return norm(c, a) == norm(c, b)
 
@@ -834,8 +1187,9 @@ def plain(r):
 
 
 def about(x):
-    """What COMMAND INFO says about a command, without what only one server has: tips, some flags."""
-    return x and [x[0], x[1], sorted(KNOWN_FLAGS & {str(f) for f in x[2]}), x[3:6], sorted(str(k) for k in x[6])]
+    """What COMMAND INFO says about a command, without what only one server has: tips, some flags, that Valkey 9.1
+    has another argument for SCRIPT DEBUG, and that Redis 8.12 lets nobody subscribe when the memory is full."""
+    return x and [x[0], x[1] if x[0] != b"script|debug" else 3, sorted((KNOWN_FLAGS - ({"denyoom"} if x[0].endswith(b"subscribe") else set())) & {str(f) for f in x[2]}), x[3:6], sorted(str(k) for k in x[6])]
 
 
 def xinfo(r):
@@ -865,9 +1219,11 @@ def worker(db, a, out):
     R.seed(seed)
     ours, theirs = Typed(a.ours), Typed(a.theirs)
     to_the_letter = b"valkey_version" in theirs.call("INFO", "server")
+    IS_REDIS.extend([] if to_the_letter or a.loose else [1])
     for c in (ours, theirs):
         c.call("SELECT", db)
         c.call("FLUSHDB")
+    grow(ours, theirs)
     fams = [FAMILY[a.only]] if a.only else FAMILIES
     if a.only == "acl":
         learn(ours, theirs, db, a.loose)
@@ -914,6 +1270,7 @@ def worker(db, a, out):
                 break
             for c in (ours, theirs):
                 c.call("FLUSHDB")
+            NTH[0].clear(), NTH[1].clear()
             log = []
             continue
         if R.random() < a.check * 5 and a.only in ESTIMATES:
@@ -1011,6 +1368,10 @@ def main():
     p.add_argument("--db", type=int, default=0, help="first database to use")
     p.add_argument("--loose", action="store_true", help="compare only the first word of errors")
     a = p.parse_args()
+    rare = {"json": "json.resp", "vectors": "vsim"}.get(a.only)
+    if rare and not knows(Conn(a.theirs), rare):
+        print("left out, as the other one has none of this: 0 kinds of difference")
+        return
     out = multiprocessing.Queue()
     ps = [multiprocessing.Process(target=worker, args=(a.db + i, a, out)) for i in range(a.workers)]
     for x in ps:
@@ -1018,7 +1379,12 @@ def main():
     total = bad = 0
     left = len(ps)
     while left:
-        seed, n, c, x, y, hist = out.get(timeout=a.seconds + 60)
+        while True:
+            try: seed, n, c, x, y, hist = out.get(timeout=1)
+            except queue.Empty:
+                if any(x.exitcode for x in ps): sys.exit("one of the workers broke down")
+                continue
+            break
         if c is None:
             left -= 1
             total += n

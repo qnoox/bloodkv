@@ -1,0 +1,204 @@
+/// `XADD` with `IDMP`: what a producer sends a second time, because it never heard back, is not added
+/// again. A stream remembers for a while what each producer called its last messages.
+namespace engine
+
+/// Ends a walk early.
+struct Enough {}
+
+pub struct Sent { id: Sid, h: u64, name: Vec<u8> }
+
+pub struct Once {
+    keep: i64  // for how long, in ms
+    most: u64  // how many of each producer
+    added: u64
+    twice: u64
+    by: std.BTreeMap<Vec<u8>, Vec<Sent>> // the oldest first
+    turn: Vec<u8> // which producer to look at next for what is too old
+    bytes: u64 // what `by` takes, kept up to date
+}
+
+/// What a stream starts out with, unless the settings say otherwise.
+const ONCE_S: u64 = 100
+const ONCE_MOST: u64 = 100
+
+fn Once.new(secs: u64, most: u64) -> Once { Once { keep: secs.to_i64() * 1000, most, added: 0, twice: 0, by: std.BTreeMap.new(), turn: [], bytes: 0 } }
+
+/// Whether these are settings that a stream can have, whatever they came from.
+fn Once.sane(x: Once) -> bool { x.keep >= 1000 && x.keep <= 86_400_000 && x.most >= 1 && x.most <= 10000 && x.added < 0x3fff_ffff_ffff_ffff && x.twice < 0x3fff_ffff_ffff_ffff }
+
+fn Once.mem(x: Once) -> u64 { std.mem.size_of<Once>() + x.bytes }
+
+/// What one producer takes.
+fn toll(who: Vec<u8>, v: Vec<Sent>) -> u64 {
+    let n = 64 + room(who) + block(v.cap() * std.mem.size_of<Sent>())
+    for y in v { n += room(y.name) }
+    n
+}
+
+fn Once.take(mut x: Once, who: [u8]) -> Vec<Sent> {
+    let k = own(who)
+    let .Some(v) = x.by.remove(k) else { return [] }
+    x.bytes -= toll(k, v)
+    v
+}
+
+fn Once.put(mut x: Once, who: [u8], move v: Vec<Sent>) {
+    if v.len() == 0 { return }
+    let _ = x.take(who) // a file may name one twice
+    let k = own(who)
+    x.bytes += toll(k, v)
+    x.by.insert(move k, move v)
+}
+
+/// Whether a message is still remembered at `now`.
+fn Once.fresh(x: Once, id: Sid, now: i64) -> bool { now < x.keep || id.ms > (now - x.keep).to_u64() }
+
+fn which(v: Vec<Sent>, h: u64, name: [u8]) -> Option<u64> {
+    for i in 0..v.len() { if v[i].h == h && v[i].name.view_of().eq(name) { return .Some(i) } }
+    .None
+}
+
+fn Once.find(x: Once, who: [u8], name: [u8], now: i64) -> Option<Sid> {
+    let .Some(v) = x.by.get_view(own(who)) else { return .None }
+    let .Some(i) = which(v, xxh3(name), name) else { return .None }
+    if x.fresh(v[i].id, now) { .Some(v[i].id) } else { .None }
+}
+
+fn Once.note(mut x: Once, who: [u8], name: [u8], id: Sid, now: i64) {
+    let v = x.take(who)
+    let (keep, h) = (x.keep, xxh3(name))
+    if which(v, h, name) is .Some(i) { let _ = v.try_remove(i) }
+    v.retain { y => now < keep || y.id.ms > (now - keep).to_u64() }
+    v.push(Sent { id, h, name: own(name) })
+    if v.len() > x.most { v.drop_front(v.len() - x.most) }
+    x.put(who, move v)
+    x.added += 1
+}
+
+/// Looks through a few producers for what is too old, so that the ones that went away do not stay for ever.
+fn Once.tidy(mut x: Once, now: i64) {
+    for _ in 0..2 {
+        let next: Option<Vec<u8>> = .None
+        try { x.by.for_each_range(.Excluded(x.turn.clone()), .Unbounded) { k, _ => next = .Some(k.clone()); fail Enough {} } } catch { Enough {} => {} }
+        let .Some(k) = next else { x.turn.clear(); return }
+        let v = x.take(k)
+        let keep = x.keep
+        v.retain { y => now < keep || y.id.ms > (now - keep).to_u64() }
+        x.put(k, move v)
+        x.turn = move k
+    }
+}
+
+/// How many producers and messages are remembered at `now`.
+fn Once.count(x: Once, now: i64) -> (u64, u64) {
+    let a: u64 = 0
+    let b: u64 = 0
+    x.by.for_each { _, v => let n: u64 = 0; for y in v { if x.fresh(y.id, now) { n += 1 } }; b += n; if n > 0 { a += 1 } }
+    (a, b)
+}
+
+/// What `IDMPAUTO` calls a message: the same fields and values give the same name, in whatever order.
+/// Redis has to come to the same one, or moving over from it would add things twice.
+@overflow(wrap)
+fn auto_name(a: Args, from: u64) -> Vec<u8> {
+    let sum: (u64, u64) = (0, 0)
+    let mix: (u64, u64) = (0, 0)
+    let i = from
+    while i + 1 < a.n() {
+        let b = std.bytes.Bytes.with_capacity(a.get(i).len() + a.get(i + 1).len() + 8)
+        b.push_bytes(a.get(i))
+        b.push_u64_le(a.get(i).len())
+        b.push_bytes(a.get(i + 1))
+        let h = xxh3_wide(b)
+        sum = (sum.0 + h.0, sum.1 + h.1)
+        mix = (mix.0 ^ h.0, mix.1 ^ h.1)
+        i += 2
+    }
+    let r = std.bytes.Bytes.with_capacity(16)
+    r.push_u64_le(sum.0 ^ mix.1.rotate_left(1))
+    r.push_u64_le(sum.1 ^ mix.0.rotate_left(1))
+    std.bytes.Bytes.into_vec(move r)
+}
+
+/// `XCFGSET key [IDMP-DURATION seconds] [IDMP-MAXSIZE count]`
+fn cmd_xcfgset(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Stream)? else { fail Bad { msg: NO_KEY } }
+    let id = s.hid(c.db, i)
+    let secs: i64 = -1
+    let most: i64 = -1
+    let j: u64 = 2
+    while j < a.n() {
+        if a.is(j, b"idmp-duration") && j + 1 < a.n() {
+            if secs >= 0 { fail Bad { msg: "ERR IDMP-DURATION specified multiple times" } }
+            secs = a.int(j + 1)?
+            if secs < 1 || secs > 86400 { fail Bad { msg: "ERR IDMP-DURATION must be between 1 and 86400 seconds" } }
+        } else if a.is(j, b"idmp-maxsize") && j + 1 < a.n() {
+            if most >= 0 { fail Bad { msg: "ERR IDMP-MAXSIZE specified multiple times" } }
+            most = a.int(j + 1)?
+            if most < 1 || most > 10000 { fail Bad { msg: "ERR IDMP-MAXSIZE must be between 1 and 10000 entries" } }
+        } else { fail Bad { msg: SYNTAX } }
+        j += 2
+    }
+    if secs < 0 && most < 0 { fail Bad { msg: "ERR At least one parameter must be specified" } }
+    o.ok()
+    let was = s.once_of(id, c.replay)
+    let want = (if secs > 0 { secs.to_u64() } else { was.0 }, if most > 0 { most.to_u64() } else { was.1 })
+    if want == was { return }
+    let x = Once.new(want.0, want.1)
+    if s.streams.items[id].once.len() > 0 { x.added = s.streams.items[id].once[0].added; x.twice = s.streams.items[id].once[0].twice }
+    s.streams.items[id].once.clear()
+    s.streams.items[id].once.push(move x)
+    if (secs < 0 || most < 0) && s.odd_once() {
+        // The part that was not given came from the settings, which may be others by the time this is read.
+        c.fx_begin(6)
+        for d in [b"XCFGSET"[..], a.get(1), b"IDMP-DURATION"] { c.fx_arg(d) }
+        c.fx_arg("${want.0}")
+        c.fx_arg(b"IDMP-MAXSIZE")
+        c.fx_arg("${want.1}")
+    }
+    s.changed(mut c, i, 0, "xcfgset")
+}
+
+/// For how many seconds a stream remembers, and how many messages of each producer.
+fn Shard.once_of(s: Shard, id: u64, replay: bool) -> (u64, u64) {
+    if s.streams.items[id].once.len() > 0 { return ((s.streams.items[id].once[0].keep / 1000).to_u64(), s.streams.items[id].once[0].most) }
+    if replay { (ONCE_S, ONCE_MOST) } else { (s.cfg.once_s, s.cfg.once_most) }
+}
+
+/// Whether the settings differ from what a log without a word about them means.
+fn Shard.odd_once(s: Shard) -> bool { s.cfg.once_s != ONCE_S || s.cfg.once_most != ONCE_MOST }
+
+/// Makes a stream remember. `secs` and `most` are 0 when nothing says otherwise.
+fn Shard.remember(mut s: Shard, id: u64, replay: bool, secs: u64, most: u64) {
+    if s.streams.items[id].once.len() > 0 { return }
+    let w = s.once_of(id, replay)
+    s.streams.items[id].once.push(Once.new(if secs > 0 { secs } else { w.0 }, if most > 0 { most } else { w.1 }))
+}
+
+/// `XIDMPRECORD key producer name id`: notes that a message in the stream is one that a producer sent.
+fn cmd_xidmprecord(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = read_sid(a.get(4), 0)?
+    if a.get(2).len() == 0 { fail Bad { msg: "ERR producer ID must be non-empty" } }
+    if a.get(3).len() == 0 { fail Bad { msg: "ERR idempotent ID must be non-empty" } }
+    let .Some(i) = s.edit(mut c, key_at(c.h, a, 1), .Stream)? else { fail Bad { msg: NO_KEY } }
+    let id = s.hid(c.db, i)
+    if s.streams.items[id].has(at).is_none() { fail Bad { msg: "ERR No such message in stream" } }
+    let had = s.streams.items[id].once.len() > 0
+    if had && s.streams.items[id].once[0].find(a.get(2), a.get(3), c.now) is .Some(y) {
+        if y == at { o.ok(); return }
+        if !c.replay && !c.led { fail Bad { msg: "ERR IID already exists for this producer with a different stream ID" } }
+    }
+    // The log also has the settings the stream began with, when they are not the usual ones.
+    let more = c.replay && a.n() == 7
+    s.remember(id, c.replay, if more { parse_uint(a.get(5)) ?? 0 } else { 0 }, if more { parse_uint(a.get(6)) ?? 0 } else { 0 })
+    if !had && s.odd_once() && !c.replay {
+        c.fx_begin(7)
+        for j in 0..5 { c.fx_arg(a.get(j)) }
+        let w = s.once_of(id, false)
+        c.fx_arg("${w.0}")
+        c.fx_arg("${w.1}")
+    }
+    s.streams.items[id].once[0].note(a.get(2), a.get(3), at, c.now)
+    s.changed(mut c, i, 0, "xidmprecord")
+    o.ok()
+}

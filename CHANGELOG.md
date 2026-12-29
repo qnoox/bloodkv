@@ -11,7 +11,7 @@
 - Built with Blood 0.0.26.
 - **Scripts run side by side.** A script that only touches the keys in `KEYS` no longer stops everything else while it runs. Nothing has to be changed for this. [Which scripts](docs/speed.md#scripts-that-run-side-by-side)
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
-- `master_link_status` could say `up` a moment before the last change from before the break was there, if the machine was very busy when the server started.
+- `master_link_status` could say `up` a moment before the last change from before a break was there: right after `REPLICAOF`, when it still spoke of the old connection, or if the machine was very busy when the server started.
 - A replica that is still loading refuses changes with `READONLY`, not `LOADING`, as Redis does.
 - Who logged in with a new account at the very moment another one was changed with `ACL SETUSER` or `ACL LOAD` could be disconnected, and who deleted their own account then could miss the reply.
 - **Backups that make themselves.** `backup s3://bucket/path`, or a folder on another disk, and the server keeps a copy of all data and its history there: everything up to a minute ago, or up to a second if you like. `bloodkv restore` brings back any moment of it and checks every file. It works with Amazon and all others who speak S3, retries when they cannot be reached, never holds up a client, and needs nothing installed. `bloodkv backup` does the same without a server, `INFO backup` and `/metrics` tell how it stands, and `backup-keep` deletes what is too old. [How to use it](docs/backup.md)
@@ -19,6 +19,9 @@
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
 - **Move over from a running Redis or Valkey.** `REPLICAOF` follows them, too: BloodKV takes over all the data, then every change, and when you switch, writing pauses for a few milliseconds. What does not exist here is counted and named. The Sentinels of the old server cannot make BloodKV a replica again after the switch, which would cost everything written since. Tested with Redis 7.0 and 8.12, Valkey 8.0 and 9.1. [How to do it](docs/moving.md)
 - **Bloom filters and other small estimates.** `BF.*` and `CF.*` answer "have I seen this before?", `CMS.*` counts, `TOPK.*` knows what comes up most, `TDIGEST.*` what the slowest 1% are, all in very little memory. Commands, replies and errors are those of the RedisBloom module of Redis 8.12, false positives included. `--import`, `bloodkv export`, `DUMP`, `RESTORE` and following a running Redis take such values along. [How to use them](docs/building-blocks.md#have-i-seen-this-before)
+- While following a Redis with the Bloom module, `BF.ADD` to a filter that is full there, too, no longer counts as left out.
+- JSON commands answer in RESP3 as in Redis: `JSON.NUMINCRBY` and `JSON.NUMMULTBY` with a list for paths of the old style, too. `JSON.SET`, `JSON.MSET` and `JSON.MERGE` say so when a path cannot lead anywhere, such as past the end of an array, and `JSON.MSET` changes nothing then.
+- `VSIM ... FILTER` follows Redis when an element lacks an attribute the filter asks for: it does not match, whatever else the filter says. What is not a number counts as 0 there. `VRANGE` refuses a range from `+` or up to `-`, `FILTER-EF 0` is an error, and `VINFO` has a `vset-uid`.
 - `SCAN ... TYPE ReJSON-RL` finds JSON documents. Before, it found nothing.
 - `RESTORE ... REPLACE` with a payload that turns out to be broken leaves the old value alone. Before, it was gone from memory, though it came back after a restart.
 - `bloodkv --import` reads the files of Redis 8.12 and Valkey 9, bitmaps and sets with times included, and says what it had to leave out. It reads them bit by bit instead of all at once, so it needs less memory. A file that ends just before its checksum is refused; before, it was taken for a whole one.
@@ -56,6 +59,7 @@
 - `EXISTS`, `TYPE` and others no longer show a hash whose fields have all expired.
 - How often a stream entry was delivered survives a restart exactly.
 - A forged payload for `RESTORE` can no longer bring the server down.
+- An `.rdb` file whose version is damaged is refused. Before, it could pass for one from before there were checksums, and was read without looking at its own.
 - `LMOVE`, `RPOPLPUSH` and `SMOVE` no longer bring the server down when the key they move to has just expired.
 - A full disk: the server no longer stops while acknowledged writes are in memory only, and says so. `SHUTDOWN FORCE` and `shutdown-on-sigterm force` stop it anyway, with exit code 1. Once there is room, the log goes on where it stopped; before, that took a whole new snapshot, and every try in vain left an empty file behind.
 - A snapshot that does not fit on the disk no longer stops writes while the log is fine.
@@ -81,6 +85,15 @@
 - `PFCOUNT` is no longer off by one now and then.
 - `SORT` takes an empty text for 0, as Redis does, and skips blanks in front of a number.
 - `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.
+- **What Redis 8 and Valkey 9 added.** `SET` with `IFNE`, `IFDEQ` and `IFDNE`, `DELEX` and `DIGEST`: change or delete a value only if it is, or is not, what you think it is. `MSETEX` sets several keys with one expiry, `INCREX` counts up to a limit, which makes a rate limiter of one command. `LMOVEM`, `ZMOVE` and `ZMOVEMEMBER` move several entries at once, and the ones with a `B` in front wait for them. Also `SDIFFCARD`, `SUNIONCARD`, `BITRANGEINTARRAY`, `BITOP` with `DIFF`, `DIFF1`, `ANDOR` and `ONE`, `AGGREGATE COUNT` for sorted sets, `GEOSEARCH ... BYPOLYGON`, `JSON.NUMPOWBY`, `JSON.RESP` and `JSON.DEBUG`. [The whole list, and what is missing](docs/compatibility.md#what-redis-8-and-valkey-9-added)
+- **Streams.** `XADD ... IDMP` takes a message only once, however often a client sends it, also after a restart or on a replica that took over. `XDELEX`, `XACKDEL` and `ACKED` delete a message only when all groups are done with it. `XREADGROUP ... CLAIM` reads new messages and those that others left lying about in one go, and `XNACK` gives one back at once.
+- `COMMANDLOG` shows large requests and large replies besides slow commands, with the settings of Valkey 9. `CLIENT LIST` and `CLIENT KILL` pick connections by name, address, idle time, flags, database and library, or by what they are not.
+- `HSETEX`, `HGETEX` and `HGETDEL` take their options in any order and give the errors of Redis. `HSETEX` knows `NX` and `XX` of Valkey, too. A time of 0, which means at once, is no longer refused.
+- `XADD` and `XTRIM` say what is wrong with `MAXLEN` and `LIMIT` in the words of Redis. `SET` and `GETEX` refuse the same option twice.
+- `XINFO GROUPS` no longer shows a negative or exaggerated `lag` after `ENTRIESREAD` with a number that is too large, or for an empty stream.
+- `JSON.NUMINCRBY` and `JSON.NUMMULTBY` change all the numbers a path finds or none. Before, a number that got too large stopped them halfway, and **what they had changed until then was not in the log**: after a restart it was gone, and replicas never saw it.
+- `JSON.OBJKEYS` and `JSON.OBJLEN` answer nothing instead of an error when an old-style path leads nowhere.
+- Access rules by key: `XREADGROUP` only has to be allowed to read its keys, and `LMOVE`, `RPOPLPUSH` and `SMOVE` only to write where they move something to, as with Redis. Before, they needed both.
 
 ## 0.1.0
 

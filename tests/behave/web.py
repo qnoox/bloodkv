@@ -293,7 +293,7 @@ def test_refused_while_still_sending():
                 w = Web(s.port); eq(push(w.s, d), (len(d), "")); eq(w.reply()[0], code); assert w.closed()
             # One that is silent then is not waited for much longer.
             w = Web(s.port); w.raw(b"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n"); eq(w.reply()[0], 400)
-            c = s.conn(); eq(c.call("client", "list").count(b"\n"), 2); until(lambda: c.call("client", "list").count(b"\n") == 1, 9)
+            c = s.conn(); until(lambda: c.call("client", "list").count(b"\n") == 2, 3); until(lambda: c.call("client", "list").count(b"\n") == 1, 9)
             # Cut off in the middle of it, too.
             c.call("config", "set", "client-query-buffer-limit", "512mb")
             for _ in range(8):

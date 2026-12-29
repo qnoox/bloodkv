@@ -53,7 +53,7 @@ def test_numbers_and_text_survive(r):
         eq(json.loads(r.call("JSON.GET", "d")), x)
     r.call("JSON.SET", "d", "$", "3.0")
     eq(r.call("JSON.GET", "d"), b"3.0")
-    eq(r.call("JSON.TYPE", "d"), "number")
+    eq(r.call("JSON.TYPE", "d"), b"number")
 
 
 STORE = {"store": {"book": [
@@ -128,8 +128,8 @@ def test_change_in_place(r):
     eq(r.call("JSON.TOGGLE", "d", ".b"), b"true")
     eq(r.call("JSON.OBJKEYS", "d", "$.in"), [[b"n", b"a"]])
     eq(r.call("JSON.OBJLEN", "d", "."), 7)
-    eq(r.call("JSON.TYPE", "d", "$.*"), ["integer", "number", "string", "array", "boolean", "object", "null"])
-    eq(r.call("JSON.TYPE", "d", ".n"), "integer")
+    eq(r.call("JSON.TYPE", "d", "$.*"), [b"integer", b"number", b"string", b"array", b"boolean", b"object", b"null"])
+    eq(r.call("JSON.TYPE", "d", ".n"), b"integer")
     eq(r.call("JSON.TYPE", "d", ".q"), None)
     eq(r.call("JSON.CLEAR", "d", "$.*"), 4)
     eq(r.call("JSON.GET", "d"), b'{"n":0,"f":0,"s":"abcd","a":[],"b":true,"in":{},"z":null}')
@@ -173,7 +173,36 @@ def test_resp3(r):
     r.call("HELLO", 3)
     r.call("JSON.SET", "d", "$", '{"a":1,"b":"x"}')
     eq(r.call("JSON.NUMINCRBY", "d", "$.*", 1), [2, None])
-    eq(r.call("JSON.TYPE", "d", "$.a"), [["integer"]])
+    eq(r.call("JSON.TYPE", "d", "$.a"), [[b"integer"]])
+    # A path of the old style is answered with a list as well, and may lead to other things than numbers.
+    eq(r.call("JSON.NUMINCRBY", "d", ".a", 1), [3])
+    eq(r.call("JSON.NUMINCRBY", "d", ".b", 1), [None])
+    eq(r.call("JSON.NUMINCRBY", "d", ".nope", 1), [])
+    eq(r.call("JSON.NUMMULTBY", "d", ".nope", 1), [])
+
+
+def test_what_resp3_allows_is_in_the_log():
+    with Server("--appendonly", "yes") as s:
+        c = s.conn()
+        c.call("HELLO", 3)
+        docs = ('{"a":1,"b":"x","c":[2,"y",3]}', ".*", b'{"a":6,"b":"x","c":[2,"y",3]}'), ('[1,"x",2]', "[*]", b'[6,"x",7]'), ('{"q":{"a":1},"a":"x"}', "..a", b'{"q":{"a":6},"a":"x"}')
+        for i, (doc, path, want) in enumerate(docs):
+            c.call("JSON.SET", "d%d" % i, "$", doc)
+            c.call("JSON.NUMINCRBY", "d%d" % i, path, 5)
+            eq(c.call("JSON.GET", "d%d" % i), want)
+        s.stop(); s.start()
+        for i, (doc, path, want) in enumerate(docs): eq(s.conn().call("JSON.GET", "d%d" % i), want)
+
+
+def test_paths_that_lead_nowhere(r):
+    r.call("JSON.SET", "d", "$", '{"a":1,"b":[1]}')
+    for p in "$.b[1]", ".b[7]", "$.nope[0]": fails(r.call("JSON.SET", "d", p, 2), "ERR array index out of range")
+    for p in "$..nope", "$.nope.*", "$.b[3:9]", "$.b[5,6]", "$.b[?(@>7)]": fails(r.call("JSON.SET", "d", p, 2), "ERR wrong static path")
+    for p in "$.x.y", "$.a.b", "$.b[7].y": eq(r.call("JSON.SET", "d", p, 2), None)
+    for p in "$.b[1]", "$..nope", "$.x.y": eq(r.call("JSON.SET", "d", p, 2, "XX"), None)
+    fails(r.call("JSON.MERGE", "d", "$..nope", 2), "ERR wrong static path")
+    fails(r.call("JSON.MSET", "d", "$.a", 2, "d", "$.b[1]", 2), "ERR array index out of range")
+    eq(r.call("JSON.GET", "d"), b'{"a":1,"b":[1]}')
 
 
 def test_copy_dump_expire(r):

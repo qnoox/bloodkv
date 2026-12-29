@@ -56,53 +56,69 @@ fn cmd_set(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     o.ok()
 }
 
-fn set_with(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let k = key_at(c.h, a, 1)
-    let nx = false
-    let xx = false
-    let get = false
-    let keep = false
-    let eq: u64 = 0
-    let exp: i64 = 0
-    let when: u64 = 0
-    let i: u64 = 3
+/// What `SET`, `MSETEX` and `GETEX` take besides keys and values.
+struct SetOpts { nx: bool, xx: bool, get: bool, keep: bool, persist: bool, cond: u8, val: u64, when: u64, exp: i64 }
+
+/// Which of the commands is asking: not everyone may use every word.
+@derive(Copy, Eq) enum Words { Set, Many, Get }
+
+fn set_opts(c: Call, a: Args, from: u64, who: Words, name: str) -> SetOpts fails { Bad } {
+    let r = SetOpts { nx: false, xx: false, get: false, keep: false, persist: false, cond: 0, val: 0, when: 0, exp: 0 }
+    let i = from
     while i < a.n() {
         let w = a.get(i)
-        if ieq(w, b"nx") && !xx && eq == 0 { nx = true }
-        else if ieq(w, b"xx") && !nx && eq == 0 { xx = true }
-        else if ieq(w, b"get") { get = true }
-        else if ieq(w, b"keepttl") && when == 0 { keep = true }
-        else if ieq(w, b"ifeq") && !nx && !xx && eq == 0 && i + 1 < a.n() { eq = i + 1; i += 1 }
-        else if is_ttl_word(w) && !keep && when == 0 && i + 1 < a.n() {
-            when = i
-            i += 1
-        } else { fail Bad { msg: SYNTAX } }
+        let more = i + 1 < a.n()
+        if who != .Get && ieq(w, b"nx") && !r.xx && r.cond == 0 { r.nx = true }
+        else if who != .Get && ieq(w, b"xx") && !r.nx && r.cond == 0 { r.xx = true }
+        else if who == .Set && ieq(w, b"get") { r.get = true }
+        else if who != .Get && ieq(w, b"keepttl") && r.when == 0 { r.keep = true }
+        else if who == .Get && ieq(w, b"persist") && r.when == 0 { r.persist = true }
+        else if is_ttl_word(w) && more && !r.keep && !r.persist && (r.when == 0 || ieq(w, lower(a.get(r.when)))) { r.when = i; i += 1 }
+        else if who == .Set && more && cond_of(w) > 0 && !r.nx && !r.xx && r.cond == 0 { r.cond = cond_of(w); r.val = i + 1; i += 1 }
+        else { fail Bad { msg: SYNTAX } }
         i += 1
     }
-    if when > 0 { exp = deadline(c, a.get(when), a.get(when + 1), "set")? }
+    // GETEX first sees whether there is a key at all.
+    if r.when > 0 && who != .Get { r.exp = deadline(c, a.get(r.when), a.get(r.when + 1), name)? }
+    r
+}
+
+/// The conditions a value can be held against: odd ones ask for the same, those from 3 on by digest.
+fn cond_of(w: [u8]) -> u8 { if ieq(w, b"ifeq") { 1 } else if ieq(w, b"ifne") { 2 } else if ieq(w, b"ifdeq") { 3 } else if ieq(w, b"ifdne") { 4 } else { 0 } }
+
+fn meets(v: [u8], cond: u8, x: [u8]) -> bool fails { Bad } {
+    if cond < 3 { return v.eq(x) == (cond == 1) }
+    if x.len() != 16 { fail Bad { msg: "ERR must be exactly 16 hexadecimal characters" } }
+    let d = digest(v)
+    ieq(x, d[0..16]) == (cond == 3)
+}
+
+fn set_with(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let q = set_opts(c, a, 3, .Set, "set")?
     let old = s.find(mut c, k)
     if old is .Some(j) {
-        if (get || eq > 0) && s.ks[c.db].ents[j].kind != .Str { fail Bad { msg: WRONGTYPE } }
-        if get { o.bulk(s.ks[c.db].ents[j].val()) }
-    } else if get { o.nil() }
-    let pass = if nx { old.is_none() } else if xx { old.is_some() } else if eq > 0 {
-        if old is .Some(j) { s.ks[c.db].ents[j].val().eq(a.get(eq)) } else { false }
+        if (q.get || q.cond > 0) && s.ks[c.db].ents[j].kind != .Str { fail Bad { msg: WRONGTYPE } }
+        if q.get { o.bulk(s.ks[c.db].ents[j].val()) }
+    } else if q.get { o.nil() }
+    let pass = if q.nx { old.is_none() } else if q.xx { old.is_some() } else if q.cond > 0 {
+        if old is .Some(j) { meets(s.ks[c.db].ents[j].val(), q.cond, a.get(q.val))? } else { q.cond % 2 == 0 }
     } else { true }
     if !pass {
-        if !get { o.nil() }
+        if !q.get { o.nil() }
         return
     }
-    if exp != 0 && exp <= c.now && !c.replay {
+    if q.exp != 0 && q.exp <= c.now && !c.replay {
         // A time already past: the key is as good as deleted.
         if old is .Some(j) { s.drop_at(mut c, j, N_GENERIC, "del") }
-        if !get { o.ok() }
+        if !q.get { o.ok() }
         return
     }
     let j = s.put_str(mut c, k, a.get(2))
-    if !keep { s.set_exp(c.db, j, exp) }
+    if !q.keep { s.set_exp(c.db, j, q.exp) }
     s.changed(mut c, j, N_STRING, "set")
-    if exp != 0 { s.also(c, k.k, N_GENERIC, "expire") }
-    if !get { o.ok() }
+    if q.exp != 0 { s.also(c, k.k, N_GENERIC, "expire") }
+    if !q.get { o.ok() }
 }
 
 fn cmd_setnx(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -142,25 +158,21 @@ fn cmd_getdel(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
 }
 
 fn cmd_getex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
-    let exp: i64 = -1
-    let timed = a.n() == 4 && is_ttl_word(a.get(2))
-    if a.is(2, b"persist") && a.n() == 3 { exp = 0 } else if !timed && a.n() != 2 { fail Bad { msg: SYNTAX } }
     let k = key_at(c.h, a, 1)
+    let q = set_opts(c, a, 2, .Get, "getex")?
     let .Some(i) = s.look(mut c, k, .Str)? else { o.nil(); return }
-    if timed { exp = deadline(c, a.get(2), a.get(3), "getex")? }
+    if q.when > 0 { q.exp = deadline(c, a.get(q.when), a.get(q.when + 1), "getex")? }
     o.bulk(s.ks[c.db].ents[i].val())
-    if exp < 0 { return }
     let was = s.ks[c.db].ents[i].exp
-    if exp == 0 {
+    if q.persist {
         if was == 0 { return }
         s.before(c.db, i)
         s.set_exp(c.db, i, 0)
         s.changed(mut c, i, N_GENERIC, "persist")
-    } else if exp <= c.now {
-        s.drop_at(mut c, i, N_GENERIC, "del")
-    } else {
+    } else if q.when > 0 {
+        if q.exp <= c.now { s.drop_at(mut c, i, N_GENERIC, "del"); return }
         s.before(c.db, i)
-        s.set_exp(c.db, i, exp)
+        s.set_exp(c.db, i, q.exp)
         s.changed(mut c, i, N_GENERIC, "expire")
     }
 }
@@ -171,6 +183,26 @@ fn cmd_delifeq(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     if !s.ks[c.db].ents[i].val().eq(a.get(2)) { o.int(0); return }
     s.drop_at(mut c, i, N_GENERIC, "del")
     o.int(1)
+}
+
+/// `DELEX key [IFEQ value | IFNE value | IFDEQ digest | IFDNE digest]`
+fn cmd_delex(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() != 2 && a.n() != 4 { fail Bad { msg: "ERR wrong number of arguments for 'delex' command" } }
+    let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.int(0); return }
+    if a.n() == 4 {
+        if s.ks[c.db].ents[i].kind != .Str { fail Bad { msg: "ERR Key should be of string type if conditions are specified" } }
+        let cond = cond_of(a.get(2))
+        if cond == 0 { fail Bad { msg: "ERR Invalid condition. Use IFEQ, IFNE, IFDEQ, or IFDNE" } }
+        if !meets(s.ks[c.db].ents[i].val(), cond, a.get(3))? { o.int(0); return }
+    }
+    s.drop_at(mut c, i, N_GENERIC, "del")
+    o.int(1)
+}
+
+fn cmd_digest(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let .Some(i) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.nil(); return }
+    let d = digest(s.ks[c.db].ents[i].val())
+    o.bulk(d[0..16])
 }
 
 fn cmd_mget(mut w: World, mut c: Call, a: Args, mut o: Out) {
@@ -205,6 +237,31 @@ fn cmd_mset(mut w: World, mut c: Call, a: Args, mut o: Out, nx: bool) fails { Ba
         w.held[j][0].changed(mut c, e, N_STRING, "set")
     }
     if nx { o.int(1) } else { o.ok() }
+}
+
+/// `MSETEX numkeys key value [key value ...] [NX | XX] [EX seconds | PX ms | EXAT unix-seconds | PXAT unix-ms | KEEPTTL]`
+fn cmd_msetex(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let n = parse_int(a.get(1)) ?? 0
+    if n < 1 || n > std.i32.MAX.to_i64() { fail Bad { msg: "ERR invalid numkeys value" } }
+    let end = 2 + n.to_u64() * 2
+    if end > a.n() { fail Bad { msg: "ERR wrong number of key-value pairs" } }
+    let q = set_opts(c, a, end, .Many, "msetex")?
+    if q.nx || q.xx {
+        for i in 1..(end / 2) {
+            let k = hashed(w.sk, a.get(i * 2))
+            let j = w.pick(k.h)
+            if w.held[j][0].find(mut c, k).is_some() == q.nx { o.int(0); return }
+        }
+    }
+    for i in 1..(end / 2) {
+        let k = hashed(w.sk, a.get(i * 2))
+        let j = w.pick(k.h)
+        let e = w.held[j][0].put_str(mut c, k, a.get(i * 2 + 1))
+        if !q.keep { w.held[j][0].set_exp(c.db, e, q.exp) }
+        w.held[j][0].changed(mut c, e, N_STRING, "set")
+        if q.exp != 0 { w.held[j][0].also(c, k.k, N_GENERIC, "expire") }
+    }
+    o.int(1)
 }
 
 fn cmd_strlen(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
@@ -291,6 +348,125 @@ fn cmd_incrbyfloat(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad }
             o.bulk(v)
         }
     }
+}
+
+/// `INCREX key [BYINT n | BYFLOAT x] [LBOUND x] [UBOUND x] [SATURATE] [EX seconds | PX ms | EXAT unix-seconds | PXAT unix-ms | PERSIST] [ENX]`
+fn cmd_increx(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let by: u64 = 0 // where these are
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let when: u64 = 0
+    let float = false
+    let sat = false
+    let once = false
+    let persist = false
+    let i: u64 = 2
+    while i < a.n() {
+        let more = i + 1 < a.n()
+        if a.is(i, b"byint") && more && by == 0 {
+            if parse_int(a.get(i + 1)).is_none() { fail Bad { msg: "ERR Increment is not an integer or out of range" } }
+            by = i + 1
+            i += 1
+        } else if a.is(i, b"byfloat") && more && by == 0 {
+            let .Some(x) = parse_float(a.get(i + 1)) else { fail Bad { msg: "ERR Increment is not a valid float" } }
+            if x.is_infinite() { fail Bad { msg: "ERR BYFLOAT increment cannot be Infinity" } }
+            by = i + 1
+            float = true
+            i += 1
+        } else if a.is(i, b"lbound") && more && lo == 0 { lo = i + 1; i += 1 }
+        else if a.is(i, b"ubound") && more && hi == 0 { hi = i + 1; i += 1 }
+        else if a.is(i, b"saturate") && !sat { sat = true }
+        else if a.is(i, b"enx") && !once && !persist { once = true }
+        else if a.is(i, b"persist") && !persist && !once && when == 0 { persist = true }
+        else if is_ttl_word(a.get(i)) && more && !persist && when == 0 { when = i; i += 1 }
+        else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let low: str = if float { "ERR LBOUND is not a valid float" } else { "ERR LBOUND is not an integer or out of range" }
+    let high: str = if float { "ERR UBOUND is not a valid float" } else { "ERR UBOUND is not an integer or out of range" }
+    let crossed: str = "ERR LBOUND can't be greater than UBOUND"
+    let il: i64 = std.i64.MIN
+    let ih: i64 = std.i64.MAX
+    let fl: f64 = -1.0 / 0.0
+    let fh: f64 = 1.0 / 0.0
+    if float {
+        if lo > 0 { let .Some(x) = parse_float(a.get(lo)) else { fail Bad { msg: move low } }; fl = x }
+        if hi > 0 { let .Some(x) = parse_float(a.get(hi)) else { fail Bad { msg: move high } }; fh = x }
+        if fl > fh { fail Bad { msg: move crossed } }
+    } else {
+        if lo > 0 { let .Some(x) = parse_int(a.get(lo)) else { fail Bad { msg: move low } }; il = x }
+        if hi > 0 { let .Some(x) = parse_int(a.get(hi)) else { fail Bad { msg: move high } }; ih = x }
+        if il > ih { fail Bad { msg: move crossed } }
+    }
+    if once && when == 0 { fail Bad { msg: "ERR ENX flag requires an expiration" } }
+    let exp = if when > 0 { deadline(c, a.get(when), a.get(when + 1), "increx")? } else { 0 }
+    let k = key_at(c.h, a, 1)
+    let found = s.edit(mut c, k, .Str)?
+    let v: Vec<u8> = []
+    if float {
+        let old = if found is .Some(e) { own(s.ks[c.db].ents[e].val()) } else { own(b"0") }
+        let .Some(x) = parse_float(old) else { fail Bad { msg: NOT_FLOAT } }
+        if x.is_infinite() { fail Bad { msg: "ERR value cannot be Infinity" } }
+        let y = parse_float(a.get(by)) ?? 0.0
+        let sum = x + y
+        let up = y >= 0.0
+        if !sum.is_infinite() {
+            v = add_float(old, a.get(by), "")?
+            sum = parse_float(v) ?? sum // so that 0.1 and 0.2 is not more than 0.3
+            up = sum > fh
+        }
+        if sum.is_infinite() || sum < fl || sum > fh {
+            if !sat {
+                o.arr(2)
+                o.decimal(add_float(old, b"0", "")?)
+                o.decimal(b"0")
+                return
+            }
+            let at = if up { hi } else { lo }
+            if at == 0 || (if up { fh } else { fl }).is_infinite() { fail Bad { msg: "ERR applied increment would be Infinity" } }
+            v = add_float(a.get(at), b"0", "")?
+        }
+        o.arr(2)
+        o.decimal(v)
+        o.decimal(add_float(v, minus(old), "")?)
+    } else {
+        let old = if found is .Some(e) { int_arg(s.ks[c.db].ents[e].val())? } else { 0 }
+        let y = if by > 0 { a.int(by)? } else { 1 }
+        let new = old.wrapping_add(y)
+        let over = if y >= 0 { new < old } else { new > old }
+        if over || new < il || new > ih {
+            if !sat { o.arr(2); o.int(old); o.int(0); return }
+            new = if over { if y >= 0 { ih } else { il } } else if new > ih { ih } else { il }
+        }
+        let d = new.wrapping_sub(old)
+        if (new >= old) != (d >= 0) { fail Bad { msg: "ERR applied increment would overflow" } }
+        o.arr(2)
+        o.int(new)
+        o.int(d)
+        let buf: [u8; 24] = [0; 24]
+        let at = put_int(mut buf, new)
+        v = own(buf[at..24])
+    }
+    let timed = if found is .Some(e) { s.ks[c.db].ents[e].exp != 0 } else { false }
+    let renew = exp != 0 && !(once && timed)
+    if renew && exp <= c.now && !c.replay {
+        if found is .Some(e) { s.drop_at(mut c, e, N_GENERIC, "del") }
+        return
+    }
+    let e = found ?? s.make(mut c, k, .Str, b"", 0)
+    s.set_val(c.db, e, v)
+    if persist { s.set_exp(c.db, e, 0) } else if renew { s.set_exp(c.db, e, exp) }
+    s.changed(mut c, e, N_STRING, if float { "incrbyfloat" } else { "incrby" })
+    if persist && timed { s.also(c, k.k, N_GENERIC, "persist") }
+    if renew { s.also(c, k.k, N_GENERIC, "expire") }
+}
+
+/// The same number with the other sign.
+fn minus(d: [u8]) -> Vec<u8> {
+    if d.len() > 0 && d[0] == '-' { return own(d[1..d.len()]) }
+    let v = own(b"-")
+    v.push_bytes(if d.len() > 0 && d[0] == '+' { d[1..d.len()] } else { d })
+    v
 }
 
 /// Turns Redis style bounds (negative counts from the end) into `from..to`. Empty is `(0, 0)`.
@@ -526,14 +702,78 @@ fn cmd_bitpos(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     if want == 0 && a.n() < 5 { o.len(v.len() * 8) } else { o.int(-1) }
 }
 
+/// The most offsets `BITRANGEINTARRAY` answers with: a reply is ten times the size of the value and
+/// more.
+const OFFSETS_MOST: u64 = 1 << 26
+
+/// `BITRANGEINTARRAY key start end [BYTE|BIT] [LIMIT n] [ZEROS]`: the places of the bits that are set.
+fn cmd_bitrange(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let from = a.int(2)?
+    let to = a.int(3)?
+    let bits = false
+    let want: u8 = 1
+    let limit = std.i64.MAX
+    let i: u64 = 4
+    while i < a.n() {
+        if a.is(i, b"bit") { bits = true } else if a.is(i, b"byte") { bits = false } else if a.is(i, b"zeros") { want = 0 }
+        else if a.is(i, b"limit") && i + 1 < a.n() {
+            i += 1
+            limit = a.int(i)?
+            if limit < 0 { fail Bad { msg: "ERR LIMIT can't be negative" } }
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    let .Some(e) = s.look(mut c, key_at(c.h, a, 1), .Str)? else { o.arr(0); return }
+    let v = s.ks[c.db].ents[e].val()
+    if v.len() == 0 || limit == 0 || (from < 0 && to < 0 && from > to) { o.arr(0); return }
+    let unit: u64 = if bits { 1 } else { 8 }
+    let (p, q) = clip_bits(from, to, v.len() * 8 / unit)
+    let x = p * unit
+    let y = q * unit
+    let n = count_bits(v, x, y)
+    if want == 0 { n = y - x - n }
+    let skip: u8 = if want == 1 { 0 } else { 255 }
+    if n > limit.to_u64() {
+        n = 0
+        let i = x
+        while i < y {
+            if i % 8 == 0 && i + 8 <= y && v[i / 8] == skip { i += 8; continue }
+            if bit_at(v, i) == want {
+                n += 1
+                // Whole bytes are finished, so that the next call can go on at the byte after.
+                if n == limit.to_u64() { y = if bits { i + 1 } else { (i | 7) + 1 } }
+            }
+            i += 1
+        }
+    }
+    if n > OFFSETS_MOST { fail Bad { msg: "ERR too many offsets for one reply, use LIMIT" } }
+    o.arr(n)
+    let i = x
+    while i < y {
+        if i % 8 == 0 && i + 8 <= y && v[i / 8] == skip { i += 8; continue }
+        if bit_at(v, i) == want { o.len(i) }
+        i += 1
+    }
+}
+
+const B_NOT: u8 = 1
+const B_AND: u8 = 2
+const B_OR: u8 = 3
+const B_XOR: u8 = 4
+const B_DIFF: u8 = 5 // in the first, in none of the others
+const B_DIFF1: u8 = 6 // in one of the others, not in the first
+const B_ANDOR: u8 = 7 // in the first and in one of the others
+const B_ONE: u8 = 8 // in exactly one
+
 fn cmd_bitop(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let op = a.get(1)
-    let not = ieq(op, b"not")
-    let and = ieq(op, b"and")
-    let or = ieq(op, b"or")
-    let xor = ieq(op, b"xor")
-    if !not && !and && !or && !xor { fail Bad { msg: SYNTAX } }
-    if not && a.n() != 4 { fail Bad { msg: "ERR BITOP NOT must be called with a single source key." } }
+    let how: u8 = match lower(op) {
+        "not" => B_NOT, "and" => B_AND, "or" => B_OR, "xor" => B_XOR
+        "diff" => B_DIFF, "diff1" => B_DIFF1, "andor" => B_ANDOR, "one" => B_ONE
+        _ => fail Bad { msg: SYNTAX }
+    }
+    if how == B_NOT && a.n() != 4 { fail Bad { msg: "ERR BITOP NOT must be called with a single source key." } }
+    if how >= B_DIFF && how <= B_ANDOR && a.n() < 5 { fail Bad { msg: "ERR BITOP ${if how == B_DIFF { "DIFF" } else if how == B_DIFF1 { "DIFF1" } else { "ANDOR" }} must be called with at least two source keys." } }
     let r: Vec<u8> = []
     let src: Vec<Vec<u8>> = []
     let n: u64 = 0
@@ -545,11 +785,18 @@ fn cmd_bitop(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     r.resize_u8(n, 0)
     for i in 0..n {
         let x = if i < src[0].len() { src[0][i] } else { 0 }
+        let rest: u8 = 0 // set in any of the others, or for ONE in more than one
         for j in 1..src.len() {
             let y = if i < src[j].len() { src[j][i] } else { 0 }
-            x = if and { x & y } else if or { x | y } else { x ^ y }
+            match how {
+                B_AND => x = x & y
+                B_OR => x = x | y
+                B_XOR => x = x ^ y
+                B_ONE => { rest = rest | (x & y); x = x | y }
+                _ => rest = rest | y
+            }
         }
-        r[i] = if not { ~x } else { x }
+        r[i] = match how { B_NOT => ~x, B_DIFF | B_ONE => x & ~rest, B_DIFF1 => ~x & rest, B_ANDOR => x & rest, _ => x }
     }
     let k = hashed(w.sk, a.get(2))
     let j = w.pick(k.h)

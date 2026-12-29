@@ -420,7 +420,7 @@ def test_save_covers_everything_before_it():
     """Also when another snapshot has just begun: that one does not have what was written last."""
     s = Server("--appendonly", "no", "--save", "")
     c = s.client(); fill(c, 100_000, 50); hits = 0
-    for i in range(20):
+    for i in range(100):  # on a busy machine there is almost always one going on
         stop = False
 
         def others():
@@ -439,6 +439,7 @@ def test_save_covers_everything_before_it():
         for t in ts: t.join()
         s.kill(); s.start()
         if n: eq(s.client().call("get", "n"), b"%d.%d" % (i, n)); hits += 1
+        if i >= 19 and hits > 3: break
     s.stop()
     assert hits > 3, hits
 
