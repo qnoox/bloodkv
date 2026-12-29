@@ -204,11 +204,14 @@ function histogram(g, rows, p, W, H) {
 const DRAW = { bar: (g, r, p, W, H) => bars(g, r, p, W, H, false), stack: (g, r, p, W, H) => bars(g, r, p, W, H, true), line: (g, r, p, W, H) => line_plot(g, r, p, W, H, false), area: (g, r, p, W, H) => line_plot(g, r, p, W, H, true), dots, pie: parts_plot, heat, histogram };
 
 /** The picture on its own: what the style sheet says goes into it. */
-function save_plot(box) {
-  const s = box.querySelector("svg.chart"); if (!s) return;
+function picture(s) {
   const c = s.cloneNode(true), from = [s, ...s.querySelectorAll("*")], to = [c, ...c.querySelectorAll("*")];
   from.forEach((e, i) => { const y = getComputedStyle(e); for (const k of ["fill", "stroke", "stroke-width", "font-size", "font-family", "fill-opacity"]) to[i].setAttribute(k, y.getPropertyValue(k)); to[i].removeAttribute("style"); to[i].removeAttribute("class"); });
-  c.setAttribute("xmlns", "http://www.w3.org/2000/svg"); const back = svg("rect", { width: "100%", height: "100%", fill: getComputedStyle(document.documentElement).getPropertyValue("--card").trim() }); c.prepend(back);
+  c.setAttribute("xmlns", "http://www.w3.org/2000/svg"); return c;
+}
+function save_plot(box) {
+  const s = box.querySelector("svg.chart"); if (!s) return;
+  const c = picture(s), back = svg("rect", { width: "100%", height: "100%", fill: getComputedStyle(document.documentElement).getPropertyValue("--card").trim() }); c.prepend(back);
   save_as(tab().name.replace(/[^\w-]+/g, "-") + ".svg", new Blob([new XMLSerializer().serializeToString(c)], { type: "image/svg+xml" }));
 }
 

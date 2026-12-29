@@ -83,7 +83,7 @@ if (!db("DBSIZE")) for (const cmd of [
 
 // Nobody answers questions in SQL about keys here: only files, and tables made of them.
 self.BLOODKV_ALONE = true;
-for (const name of ["app", "plot", "board", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s);
+for (const name of ["app", "plot", "board", "note", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s);
   // The page has long been read by now, so the dashboard has to be told when all of it is there.
   if (name === "bench") s.onload = () => window.dispatchEvent(new Event("DOMContentLoaded"));
 }

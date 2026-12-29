@@ -61,7 +61,7 @@ function dyed(t) {
 // ---- the editor ----
 
 const tab = () => bench.tabs[bench.at];
-const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board }) => ({ name, text, ...(board ? { board } : {}) })) });
+const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board, flat }) => ({ name, text, ...(board ? { board } : {}), ...(flat ? { flat } : {}) })) });
 function add_tab(text = "", name) {
   const now = tab();
   // An empty one is used up first.
@@ -73,11 +73,14 @@ function show_tab() {
   fill($("b-tabs"), bench.tabs.map((t, i) => el("span", { class: "tab", "aria-current": i === bench.at ? "true" : null },
     el("button", { class: "pick", title: "Double click to rename", onclick: () => { bench.at = i; save_tabs(); show_tab(); }, ondblclick: () => { const n = prompt("Name", t.name); if (n) { t.name = n; save_tabs(); show_tab(); } } }, t.name),
     el("button", { class: "shut", "aria-label": "Close " + t.name, onclick: () => shut_tab(i) }, "×"))),
-    el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"));
-  const b = !!tab().board;
-  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b;
-  $("b-board").hidden = !b; board_turn++; clearTimeout(board_wait);
+    el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"),
+    el("button", { class: "quiet", title: "SQL, words and charts, one below the other", onclick: () => new_note() }, "+ Notebook"));
+  const b = !!tab().board, n = is_note(tab());
+  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b || n;
+  $("b-board").hidden = !b; $("b-note").hidden = !n; board_turn++; clearTimeout(board_wait);
   if (b) return show_board();
+  if (n) return show_note();
+  $("b-cells").hidden = !MARK.test(tab().text);
   $("b-text").value = tab().text; paint(); show_got(); pin_list();
 }
 function shut_tab(i) {
@@ -414,6 +417,7 @@ async function refresh_keys() {
 const KNOWN = /\.(csv|tsv|txt|json|ndjson|jsonl|parquet|xlsx|xls|ods|duckdb|db)(\.(gz|zst))?$/i;
 async function take_files(list) {
   const board = list.find(([n]) => n.endsWith(".board.json")); if (board) return open_board(await board[1].text());
+  const text = list.filter(([n]) => /\.sql$/i.test(n)); for (const [n, f] of text) new_note(await f.text(), n.split("/").at(-1).slice(0, -4).slice(0, 40)); if (text.length && text.length === list.length) return;
   const add = list.filter(([n]) => KNOWN.test(n) && !n.split("/").some((p) => p.startsWith(".")));
   if (!add.length) throw new Error(list.length ? "None of these files is one that can be read here: " + list.slice(0, 3).map((x) => x[0]).join(", ") : "Nothing was dropped.");
   await call("files", { add }); for (const [n, f] of add) { bench.files.set(n, f); bench.cols.delete(n); }
@@ -448,7 +452,8 @@ async function open_bench() {
 }
 function begin_bench() {
   const a = $("b-text"), menu = (id, list, f) => fill($(id), el("option", { value: "" }, $(id).dataset.title), list.map(([v, t]) => el("option", { value: v }, t))).addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; safe(f)(v); });
-  a.addEventListener("input", () => { tab().text = a.value; save_tabs(); paint(); suggest(); peek(); });
+  a.addEventListener("input", () => { tab().text = a.value; if (MARK.test(a.value)) tab().flat = true; $("b-cells").hidden = !tab().flat || !MARK.test(a.value); save_tabs(); paint(); suggest(); peek(); });
+  $("b-cells").addEventListener("click", () => { delete tab().flat; tab().cells = null; save_tabs(); show_tab(); });
   a.addEventListener("scroll", () => { follow(); hide_picks(); });
   a.addEventListener("blur", hide_picks);
   a.addEventListener("keydown", (e) => {
@@ -487,7 +492,7 @@ function begin_bench() {
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }
