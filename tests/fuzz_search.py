@@ -569,7 +569,7 @@ def rows(c, r):
     total, r = (r["total_results"], [[x.get("extra_attributes"), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
     r = [dict(zip(x[::2], x[1::2])) if isinstance(x, list) and not isinstance(x[:1], dict) and x and isinstance(x[0], bytes) else x for x in r]
     if "GROUPBY" in c:
-        r = [in_any_order(x) if isinstance(x, dict) else [in_any_order(x[0]), *x[1:]] if isinstance(x, list) else x for x in r]
+        r = [in_any_order(x) if isinstance(x, dict) or not x else [in_any_order(x[0]), *x[1:]] if isinstance(x, list) else x for x in r]
         if "SORTBY" not in c[len(c) - c[::-1].index("GROUPBY"):]:
             r.sort(key=lambda x: repr(rounded(x)))
     # Without a step that has to see all rows, it says how many it has looked at so far.
@@ -612,6 +612,10 @@ def same_rows(c, a, b):
         return str(a).split(" ")[0] == str(b).split(" ")[0]
     if isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes)):
         return False
+    # What MIN and MAX of something that is not a number are depends on the order of groups there.
+    odd = [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] in ("MIN", "MAX") and any(c[j - 1] == "AS" and "@" + str(c[j]) == c[i + 2] and "REDUCE" in c[max(0, j - 6):j] for j in range(1, i))]
+    if odd:
+        a, b = ([{k: v for k, v in x.items() if k not in odd} if isinstance(x, dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in odd] if isinstance(x, list) else x for x in r] if isinstance(r, list) else r for r in (a, b))
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
     # Where no document has words there is no average length, and it answers that `*` is worth no number.
     for i in range(min(len(x), len(y))):
@@ -761,12 +765,20 @@ def a_draw(c, asked):
     m = re.search(r"\[KNN (\S+) @([vw]) \$q[vw]", asked[2])
     k = int(m[1]) if m[1] != "$k" else asked[asked.index("k") + 1]
     more = [asked[1], asked[2][:m.start()] + "[KNN 1000 @%s $q%s AS draw]" % (m[2], m[2])]
-    for x, n in (("FILTER", 4), ("PARAMS", 14)):
+    for x, n in (("FILTER", 4), ("PARAMS", 14), ("INKEYS", 2 + asked[asked.index("INKEYS") + 1] if "INKEYS" in asked else 0)):
         if x in asked:
             more += asked[asked.index(x):][:n]
     r = c.call("FT.SEARCH", *more, "SORTBY", "draw", "RETURN", 1, "draw", "LIMIT", 0, 1000, "DIALECT", 2)
-    far = [float(x[1]) for x in r[2::2]] if isinstance(r, list) else []
+    r = flat(r)
+    far = [float(x[1]) for x in r[2::2]] if isinstance(r, list) else [float(x["extra_attributes"][b"draw"]) for x in r["results"]] if isinstance(r, dict) else []
     return 0 < k < len(far) and near(far[k - 1], far[k])
+
+
+def close(a, b):
+    """The same, apart from half a percent."""
+    if isinstance(a, (list, dict)) and type(a) is type(b) and len(a) == len(b):
+        return all(close(x, y) for x, y in zip(a, b)) if isinstance(a, list) else a.keys() == b.keys() and all(close(a[k], b[k]) for k in a)
+    return a == b or isinstance(a, float) and isinstance(b, float) and abs(a - b) <= 0.005 * max(abs(a), 1)
 
 
 def vectors(ours, theirs, name, made, json, seen, out):
@@ -781,9 +793,13 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue
         if isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
             continue  # backslashes and capitals in tags: only sometimes there
+        if '""' in c[2] and "`INDEXEMPTY`" in str(a) + str(b) or isinstance(a, Err) and not isinstance(b, (Err, bytes)) and (b["total_results"] if isinstance(b, dict) else b[0]) == 0:
+            continue  # what is wrong with options and sizes is only said there when there is something to look at
         a, b = roughly(a), roughly(b)
         if a == b or near(a, b):
             continue
+        if "COSINE" in made and ("FLOAT16" in made and close(a, b) or "[VECTOR_RANGE 0 " in c[2]):
+            continue  # it keeps vectors with the length 1 in 16 bits; and whether 0.00000006 is 0
         if "KNN" in c[2] and a_draw(theirs, c):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
@@ -887,7 +903,7 @@ def run(ours, theirs, seed, seconds, most, out):
             n += aggregates(ours, theirs, name, first[-1], json, seen, lambda c, a, b, x, y: out(seed, n, c, *(where(a, b) if x == y else (x, y)), [first[-1]] + about(theirs, json, log, [], [b"d:%d" % i for i in range(3)])))
             if len(seen) >= most:
                 return n
-            n += vectors(ours, theirs, "iv", near_by, json, seen, lambda c, a, b: out(seed, n, c, *where(a, b), [near_by] + about(theirs, json, log, a, b)))
+            n += vectors(ours, theirs, "iv", near_by, json, seen, lambda c, a, b: out(seed, n, c, *((a, b) if len(repr(a)) < 400 else where(a, b)), [near_by] + about(theirs, json, log, a, b)))
             if len(seen) >= most:
                 return n
             for c in (ours, theirs):

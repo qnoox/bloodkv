@@ -126,6 +126,15 @@ func main() {
 			info := must(r.FTInfo(ctx, "shop").Result())
 			eq([]any{info.IndexName, info.NumDocs, len(info.Attributes)}, []any{"shop", 2, 3})
 			eq(len(must(r.FTTagVals(ctx, "shop", "tags").Result())), 2)
+			sums := must(r.FTAggregateWithArgs(ctx, "shop", "*", &redis.FTAggregateOptions{GroupBy: []redis.FTAggregateGroupBy{{Fields: []any{}, Reduce: []redis.FTAggregateReducer{{Reducer: redis.SearchCount, As: "n"}, {Reducer: redis.SearchSum, Args: []any{"@price"}, As: "all"}}}}}).Result())
+			eq([]any{len(sums.Rows), sums.Rows[0].Fields["n"], sums.Rows[0].Fields["all"]}, []any{1, "2", "120"})
+			eq(must(r.FTCreate(ctx, "near", &redis.FTCreateOptions{OnHash: true, Prefix: []any{"v:"}}, &redis.FieldSchema{FieldName: "v", FieldType: redis.SearchFieldTypeVector, VectorArgs: &redis.FTVectorArgs{HNSWOptions: &redis.FTHNSWOptions{Type: "FLOAT32", Dim: 2, DistanceMetric: "L2"}}}).Result()), "OK")
+			for i := 0; i < 5; i++ {
+				r.HSet(ctx, fmt.Sprint("v:", i), "v", []byte{0, 0, byte([]int{0, 0x80, 0, 0x40, 0x80}[i]), byte([]int{0, 0x3f, 0x40, 0x40, 0x40}[i]), 0, 0, 0, 0}) // i, 0
+			}
+			near := must(r.FTSearchWithArgs(ctx, "near", "*=>[KNN 2 @v $v AS far]", &redis.FTSearchOptions{Return: []redis.FTSearchReturn{{FieldName: "far"}}, SortBy: []redis.FTSearchSortBy{{FieldName: "far", Asc: true}}, Params: map[string]any{"v": []byte{0, 0, 0x50, 0x40, 0, 0, 0, 0}}, DialectVersion: 2}).Result())
+			eq([]any{near.Docs[0].ID, near.Docs[0].Fields["far"], near.Docs[1].ID}, []any{"v:3", "0.0625", "v:4"})
+			eq(must(r.FTDropIndex(ctx, "near").Result()), "OK")
 		}
 		eq(must(r.FTDropIndex(ctx, "shop").Result()), "OK")
 		eq(strings.HasPrefix(r.LPush(ctx, "k", 1).Err().Error(), "WRONGTYPE"), true)

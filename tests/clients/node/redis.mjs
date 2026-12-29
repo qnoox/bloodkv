@@ -25,6 +25,11 @@ for (const RESP of [2, 3]) {
     const found = await r.ft.search("shop", "lamps @tags:{light}", { SORTBY: { BY: "price", DIRECTION: "DESC" }, LIMIT: { from: 0, size: 5 }, RETURN: ["name"], DIALECT: 2 });
     eq(found.total, 2); eq(found.documents.map((d) => [d.id, d.value.name]), [["p:2", "floor lamp"], ["p:1", "desk lamp"]]);
     eq((await r.ft.search("shop", "@price:[$a 50]", { PARAMS: { a: 10 }, DIALECT: 2 })).documents.map((d) => d.id), ["p:1"]); eq((await r.ft.info("shop")).num_docs, 2);
+    const sums = await r.ft.aggregate("shop", "*", { STEPS: [{ type: "GROUPBY", REDUCE: [{ type: "COUNT", AS: "n" }, { type: "SUM", property: "@price", AS: "all" }] }] }); eq(sums.results.map((x) => ({ ...x })), [{ n: "2", all: "120" }]);
+    const some = await r.ft.aggregateWithCursor("shop", "*", { COUNT: 1, STEPS: [{ type: "SORTBY", BY: "@price", MAX: 9 }] }); eq({ ...some.results[0] }, { price: "30" }); eq({ ...(await r.ft.cursorRead("shop", some.cursor)).results[0] }, { price: "90" });
+    await r.ft.create("near", { v: { type: "VECTOR", ALGORITHM: "FLAT", TYPE: "FLOAT32", DIM: 2, DISTANCE_METRIC: "L2" } }, { PREFIX: "v:" }); const vec = (...x) => Buffer.from(new Float32Array(x).buffer);
+    for (let i = 0; i < 5; i++) await r.hSet(`v:${i}`, { v: vec(i, 0) });
+    eq((await r.ft.search("near", "*=>[KNN 2 @v $v AS far]", { PARAMS: { v: vec(3.25, 0) }, SORTBY: "far", RETURN: "far", DIALECT: 2 })).documents.map((d) => [d.id, d.value.far]), [["v:3", "0.0625"], ["v:4", "0.5625"]]); eq(await r.ft.dropIndex("near"), "OK");
   }
   eq([...(await r.ft.tagVals("shop", "tags"))].sort(), ["light", "small"]); eq(await r.ft.dropIndex("shop"), "OK"); await fails(r.ft.tagVals("shop", "tags"), "not found");
   await fails(r.lPush("k", "1"), "WRONGTYPE");

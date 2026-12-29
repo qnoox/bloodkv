@@ -1,7 +1,9 @@
-import asyncio, os, threading, time
+import asyncio, os, struct, threading, time
 import redis, redis.asyncio
 from redis.cache import CacheConfig
-from redis.commands.search.field import NumericField, TagField, TextField
+from redis.commands.search import reducers
+from redis.commands.search.aggregation import AggregateRequest, Desc
+from redis.commands.search.field import NumericField, TagField, TextField, VectorField
 from redis.commands.search.index_definition import IndexDefinition, IndexType
 from redis.commands.search.query import NumericFilter, Query
 
@@ -56,6 +58,14 @@ for protocol in (2, 3):
     eq(ids(Query("*").add_filter(NumericFilter("price", 50, NumericFilter.INF)).sort_by("price").paging(1, 1).no_content()), (2, ["p:3"]))
     got = shop.search(Query("wood | floor").return_fields("price").with_scores()); eq(got.docs[0].price if protocol == 2 else got["results"][0]["extra_attributes"], "90" if protocol == 2 else {"price": "90"})
     info = shop.info(); eq((int(info["num_docs"]), info["index_name"], len(info["attributes"])), (3, "shop", 3)); eq(set(shop.tagvals("tags")), {"light", "small", "wood"})
+    rows = lambda a: [x["extra_attributes"] for x in a["results"]] if protocol == 3 else [dict(zip(x[::2], x[1::2])) for x in a.rows]
+    eq(rows(shop.aggregate(AggregateRequest("*").load("tags").apply(tag="split(@tags)").group_by("@tag", reducers.count().alias("n"), reducers.avg("@price").alias("p")).sort_by(Desc("@n"), max=1))), [{"tag": "light", "n": "2", "p": "60"}])
+    got = shop.aggregate(AggregateRequest("*").sort_by("@price").cursor(count=2)); eq(rows(got if protocol == 2 else got[0]), [{"price": "30"}, {"price": "90"}])
+    if protocol == 2: rest = shop.aggregate(got.cursor); eq((rows(rest), rest.cursor.cid), ([{"price": "250"}], 0))
+    near = r.ft("near"); near.create_index([VectorField("v", "HNSW", {"TYPE": "FLOAT32", "DIM": 2, "DISTANCE_METRIC": "L2"})], definition=IndexDefinition(prefix=["v:"]))
+    for i in range(5): r.hset("v:%d" % i, "v", struct.pack("<2f", i, 0))
+    got = near.search(Query("*=>[KNN 2 @v $v AS far]").sort_by("far").return_fields("far").dialect(2), {"v": struct.pack("<2f", 3.25, 0)})
+    eq([(d.id, d.far) for d in got.docs] if protocol == 2 else [(d["id"], d["extra_attributes"]["far"]) for d in got["results"]], [("v:3", "0.0625"), ("v:4", "0.5625")]); eq(near.dropindex(), "OK")
     r.json().set("j:1", "$", {"name": "chair", "of": ["oak", "steel"]}); eq(r.ft("j").create_index([TextField("$.name", as_name="name"), TagField("$.of[*]", as_name="of")], definition=IndexDefinition(prefix=["j:"], index_type=IndexType.JSON)), "OK")
     got = r.ft("j").search("@of:{oak} chair"); eq(got.docs[0].id if protocol == 2 else got["results"][0]["id"], "j:1"); eq(shop.aliasadd("other"), "OK"); eq(r.ft("other").dropindex(), "OK"); eq(r.execute_command("FT._LIST") in (["j"], {"j"}), True)
     # What only this server has.
