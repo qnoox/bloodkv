@@ -1,0 +1,396 @@
+/// Tables that are keys of a server. To read one is like reading any other table that lives elsewhere. A statement that
+/// changes one gives it a place among our own tables until it is done: with all its columns and rules, and with chunks
+/// that stay empty until somebody needs the rows in them.
+///
+/// What a key says of its table, its head, is a line with a name for each column that never changes, and then statements:
+///
+///     1 4 0,2,3
+///     CREATE TABLE t(day DATE NOT NULL, land VARCHAR, amount DOUBLE);
+///
+/// The first number is that of this form, the second the next name to be given away. The parts with the rows know their
+/// columns by these names. So a column that is renamed, dropped or added without a value leaves the parts as they are.
+namespace sql
+
+pub struct Lodger {
+    id: u64                 // what `Data` knows it by
+    key: str
+    ids: Vec<str>           // the names that never change
+    next: u64
+    first: Vec<u64>         // the first chunk of each part, and behind the last where new rows begin
+    had: Vec<tables.Type>   // the types of the columns that the parts are asked for
+    here: Vec<u64> = []     // the parts that are loaded
+    stay: bool = false      // they are until the end, as somebody comes back to them
+    draft: bool = false     // `Data` knows that it is going to change
+}
+
+/// How a table that is a key is about to change.
+@derive(Copy, Eq) pub enum Draft {
+    New         // it must not be there
+    Anew        // it takes the place of one that may be there
+    Change      // its parts may change, and its head
+    Whole       // the same, and nobody may have added anything in the meantime
+}
+
+fn Own.key(t: Own) -> Option<Lodger> { for k in t.keyed { return .Some(k.clone()) }; .None }
+fn text_said(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+const SAME_NAME: str = "t"
+
+/// A head in its pieces: the names of the columns, the next one, and what follows.
+fn cut_head(head: str) -> (Vec<str>, u64, str) fails { tables.Trouble } {
+    let end = head.find("\n") ?? fail bad_head()
+    let line = std.text.from_utf8_lossy(std.bytes.of_str(head)[0..end])
+    let w = line.split(" ")
+    if w.len() != 3 || w[0] != "1" { fail bad_head() }
+    let ids: Vec<str> = []
+    for x in w[2].split(",") { if x.is_empty() || ids.contains(x) { fail bad_head() }; ids.push(x.clone()) }
+    (move ids, (count_in(w[1]) ?? fail bad_head()).to_u64(), std.text.from_utf8_lossy(std.bytes.of_str(head)[end + 1..]))
+}
+fn bad_head() -> tables.Trouble { no("Invalid Input Error: what the table says of its columns cannot be read") }
+
+/// The columns of a table by its head, with the names that its parts have for them.
+pub fn head_fields(head: str) -> (Vec<tables.Field>, Vec<str>) fails { tables.Trouble } {
+    let (ids, _, text) = cut_head(head)?
+    let b = Base.new()
+    let v: Vec<tables.Field> = []
+    for s in parse(text)? { if s.s is .MakeTable { at, cols, .. } { for c in cols { v.push(tables.Field { name: c.name.clone(), type: if c.type is .Some(t) { b.type_of(t, at)? } else { fail bad_head() } }) } } }
+    if v.len() != ids.len() { fail bad_head() }
+    (move v, move ids)
+}
+
+/// A table as its head says, without any rows.
+fn Base.from_head(mut b: Base, head: str, name: str) -> (Own, Vec<str>, u64) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (ids, next, text) = cut_head(head)?
+    let t = Own { no: b.job.store.next_no, db: "memory", schema: "main", name: name.clone(), cols: [] }
+    b.job.store.next_no += 1
+    let w = std.mem.replace(mut b.w, Weave { next: b.w.next })
+    let r = try { for s in parse(text)? { match s.s {
+        .MakeTable { at, cols, rules, .. } => b.shape(mut t, cols, rules, at)?
+        .Comment { what, name: n, text: said } => if what == "table" { t.comment = said.clone() } else if t.col(n[n.len() - 1]) is .Some(c) { t.cols[c].comment = said.clone() }
+        _ => fail bad_head()
+    } } }
+    let next_id = b.w.next
+    b.w = move w
+    b.w.next = next_id
+    r?
+    if t.cols.len() != ids.len() { fail bad_head() }
+    (move t, move ids, next)
+}
+fn Own.head(t: Own, ids: [str], next: u64) -> str {
+    let c = Own { no: 0, db: "memory", schema: "main", name: SAME_NAME, cols: t.cols.clone(), checks: t.checks.clone() }
+    let o = "1 $next ${join_with(ids, ",")}\n${c.create_text()}"
+    if t.comment is .Some(s) { o = "$o\nCOMMENT ON TABLE $SAME_NAME IS ${text_said(s)};" }
+    for x in t.cols { if x.comment is .Some(s) { o = "$o\nCOMMENT ON COLUMN $SAME_NAME.${tables.quoted(x.name)} IS ${text_said(s)};" } }
+    o
+}
+/// The head of a table, if somebody who knows nothing but it can make the same table of it.
+fn Base.sound_head(mut b: Base, t: Own, ids: [str], next: u64) -> str needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if t.unique.len() > 0 { fail no("Not implemented Error: a table of the server cannot have a PRIMARY KEY or UNIQUE. Look for rows that are there twice with GROUP BY ... HAVING count(*) > 1") }
+    if t.ties.len() > 0 { fail no("Not implemented Error: a table of the server cannot have a FOREIGN KEY") }
+    let h = t.head(ids, next)
+    let other = Base.new()
+    let r = try { other.from_head(h, t.name)? }
+    if r is .Err(e) { fail no("Binder Error: a table of the server has to be understood without anything else, and this one is not: ${e.msg}") }
+    h
+}
+
+/// The key that a new table is to be, if it is to be one.
+fn Base.key_for(b: Base, name: [str], temp: bool) -> Option<str> {
+    let own = name[name.len() - 1].clone()
+    if temp || (name.len() > 1 && same_name(name[0], "temp")) { return .None }
+    if name.len() > 1 && same_name(name[0], "server") && !b.has_schema("server") { return .Some(own) }
+    if !b.home { return .None }
+    let place = try { b.place_for(name, false)? }
+    if place is .Ok(p) { if same_name(p.0, "memory") && same_name(p.1, "main") { return .Some(own) } }
+    .None
+}
+
+/// Changes of several tables cannot be done at one moment, and not taken back.
+fn Base.alone(b: Base, name: str) fails { tables.Trouble } {
+    if b.before.len() > 0 { fail no("Not implemented Error: \"$name\" is a table of the server, which cannot be changed between BEGIN and COMMIT: there, each statement is a change of its own. Temporary tables can") }
+}
+
+/// One of our own tables, or one that is a key and gets a place among them.
+fn Base.near_table(mut b: Base, name: [str]) -> Option<u64> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if b.own_table(name) is .Some(i) { return .Some(i) }
+    if b.view_named(name).is_some() { return .None }
+    let t = Data.find(name)? ?? return .None
+    if t.head.is_none() { return .None }
+    let (db, schema) = (if name.len() > 1 && same_name(name[0], "server") { "server" } else { b.db.clone() }, b.schema.clone())
+    .Some(b.lodge(t, name[name.len() - 1], db, schema)?)
+}
+/// The same for a statement that wants to change it.
+fn Base.changing(mut b: Base, name: [str]) -> Option<u64> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let i = b.near_table(name)? ?? return .None
+    if b.job.store.tables[i].keyed.len() > 0 { b.alone(name[name.len() - 1])? }
+    .Some(i)
+}
+fn Base.lodge(mut b: Base, t: Table, key: str, db: str, schema: str) -> u64 needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (o, ids, next) = b.from_head(t.head ?? "", key)?
+    let first: Vec<u64> = []
+    let n: u64 = 0
+    for s in t.sizes { first.push(n); n += (s + tables.ROWS - 1) / tables.ROWS; o.live += s }
+    first.push(n)
+    for _ in 0..n { o.chunks.push(Chunk { cols: [] }) }
+    o.n = n * tables.ROWS
+    o.db = db.clone()
+    o.schema = if db == "server" { "main" } else { schema.clone() }
+    let had: Vec<tables.Type> = []
+    for c in o.cols { had.push(c.type.clone()) }
+    o.keyed = [Lodger { id: t.id, key: key.clone(), ids: move ids, next, first: move first, had: move had }]
+    o.text = o.create_text()
+    b.job.store.tables.push(move o)
+    b.job.store.tables.len() - 1
+}
+/// They leave again when the statement is done.
+fn Base.leave(mut b: Base) { if b.job.store.tables.any({ t => t.keyed.len() > 0 }) { b.job.store.tables = b.job.store.tables.filter({ t => t.keyed.is_empty() }) } }
+
+fn Base.is_keyed(b: Base, i: u64) -> bool { b.job.store.tables[i].keyed.len() > 0 }
+
+/// Says what is going to change, once.
+fn Base.begin_draft(mut b: Base, i: u64, how: Draft) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if b.job.store.tables[i].key() is .Some(k) { if !k.draft { let h = b.sound_head(b.job.store.tables[i].clone_shape(), k.ids, k.next)?; Data.draft(k.key, h, how)? } }
+    for k in mut b.job.store.tables[i].keyed { k.draft = true }
+}
+fn Own.clone_shape(t: Own) -> Own { Own { no: t.no, db: t.db.clone(), schema: t.schema.clone(), name: t.name.clone(), cols: t.cols.clone(), checks: t.checks.clone(), comment: t.comment.clone(), unique: t.unique.clone(), ties: t.ties.clone() } }
+
+/// Gets the rows of a part.
+fn Base.load_part(mut b: Base, i: u64, p: u64) needs { Data } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return
+    if k.here.contains(p) { return }
+    alive()?
+    let want: Vec<u64> = []
+    let o = blank_own()
+    for t in k.had { o.cols.push(Pillar { name: "${want.len()}", type: t.clone() }); want.push(want.len()) }
+    let c = Data.open(k.id, p, want, [])?
+    let r = try {
+        loop {
+            let v = tables.Batch.new(o.fields())
+            if !Data.next(c, mut v)? { break }
+            o.fill([move v])
+        }
+    }
+    Data.close(c)
+    r?
+    b.job.hold(o.bytes)?
+    if o.chunks.len() != k.first[p + 1] - k.first[p] { fail no("Invalid Input Error: a part of the table \"${k.key}\" has other rows than it should") }
+    let at = k.first[p]
+    for x in move o.chunks { b.job.store.tables[i].chunks[at] = move x; at += 1 }
+    for q in mut b.job.store.tables[i].keyed { q.here.push(p) }
+}
+/// Puts what has become of a part in its place, and forgets its rows. Nothing is left of one without any.
+fn Base.save_part(mut b: Base, i: u64, p: u64) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    b.begin_draft(i, .Change)?
+    let k = b.job.store.tables[i].key() ?? return
+    let bytes: u64 = 0
+    for c in k.first[p]..k.first[p + 1] { bytes += b.job.store.tables[i].chunks[c].bytes() }
+    b.pour_chunks(i, .Some(p), k.first[p], k.first[p + 1])?
+    b.job.let_go(bytes)
+    for q in mut b.job.store.tables[i].keyed { q.here.retain { x => x != p } }
+}
+fn Base.pour_chunks(mut b: Base, i: u64, part: Option<u64>, from: u64, to: u64) needs { Data } fails { tables.Trouble } {
+    let sink = Data.put(part)?
+    let r = try {
+        for c in from..to {
+            let x = std.mem.replace(mut b.job.store.tables[i].chunks[c], Chunk { cols: [] })
+            let o = tables.Batch { n: x.n, cols: move x.cols }
+            if x.gone.len() > 0 { let rows: Vec<u32> = []; for r in 0..x.n { if (x.gone[r >> 6] >> (r & 63)) & 1 == 0 { rows.push(r.to_u32()) } }; keep_batch(mut o, rows) }
+            if o.n > 0 { Data.add(sink, o)? }
+        }
+    }
+    let done = try { Data.finish(sink, r.is_ok())? }
+    r?
+    done?
+}
+fn Lodger.part_of(k: Lodger, chunk: u64) -> u64 { let lo: u64 = 0; let hi = k.first.len() - 1; while hi - lo > 1 { let m = (lo + hi) / 2; if k.first[m] <= chunk { lo = m } else { hi = m } }; lo }
+
+/// Loads what has these rows, which go up. Parts before them are done with, unless somebody comes back to them.
+fn Base.ready_rows(mut b: Base, i: u64, rows: [u64]) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if rows.is_empty() { return }
+    let k = b.job.store.tables[i].key() ?? return
+    let low = k.part_of(rows[0] / tables.ROWS)
+    if !k.stay { for p in k.here { if p < low { b.save_part(i, p)? } } }
+    let last = std.u64.MAX
+    for r in rows { let p = k.part_of(r / tables.ROWS); if p != last { b.load_part(i, p)?; last = p } }
+}
+/// Does something with rows, which go up, part by part.
+fn Base.by_part(mut b: Base, i: u64, rows: [u64], f: (mut Base, [u64]) -> Result<u64, tables.Trouble>) -> u64 needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return f(mut b, rows)?
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < rows.len() {
+        let p = k.part_of(rows[at] / tables.ROWS)
+        let end = at
+        while end < rows.len() && rows[end] / tables.ROWS < k.first[p + 1] { end += 1 }
+        b.ready_rows(i, rows[at..end])?
+        n += f(mut b, rows[at..end])?
+        at = end
+    }
+    n
+}
+
+/// All that has changed becomes one change of the key.
+fn Base.settle(mut b: Base, i: u64) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return
+    for p in k.here { b.save_part(i, p)? }
+    let tail = k.first[k.first.len() - 1]
+    let end = b.job.store.tables[i].chunks.len()
+    if end > tail { b.begin_draft(i, .Change)?; b.pour_chunks(i, .None, tail, end)? }
+    if b.job.store.tables[i].key() is .Some(q) { if q.draft { Data.settle()? } }
+}
+
+/// Rows of a query go into a table that is a key as they come, if they keep to its rules.
+fn Base.pour_keyed(mut b: Base, i: u64, move p: Plan, how: Draft) -> u64 needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let title = b.job.store.tables[i].name.clone()
+    let g = Goal { must: b.checks_of(i, title)? }
+    for c in 0..b.job.store.tables[i].cols.len() { if b.job.store.tables[i].cols[c].not_null { g.never.push((c, "Constraint Error: NOT NULL constraint failed: $title.${b.job.store.tables[i].cols[c].name}")) } }
+    let r = b.better(move p)?
+    b.begin_draft(i, how)?
+    let sink = Data.put(.None)?
+    let n = b.pour_goal(move r, sink, move g)?
+    Data.settle()?
+    n
+}
+
+/// CREATE TABLE for one that is to be a key.
+fn Base.make_keyed(mut b: Base, name: [str], key: str, clash: Clash, move t: Own, from: Option<Plan>) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    b.alone(key)?
+    for x in b.views { if same_name(x.name, key) && x.db == "memory" && x.schema == "main" { fail there_is("View", key) } }
+    if clash != .Replace { if Data.find(name)?.is_some() { if clash == .Leave { return Answer.done(.None)? }; fail there_is("Table", key) } }
+    // The type of NULL alone is no type for a column.
+    for c in mut t.cols { if c.type.kind == .Nothing { c.type = tables.of(.I32) } }
+    let ids: Vec<str> = []
+    for i in 0..t.cols.len() { ids.push("$i") }
+    let next = t.cols.len()
+    t.keyed = [Lodger { id: 0, key: key.clone(), ids: move ids, next, first: [0], had: [] }]
+    t.name = key.clone()
+    let how: Draft = if clash == .Replace { .Anew } else { .New }
+    let types: Vec<tables.Type> = []
+    for c in t.cols { types.push(c.type.clone()) }
+    b.job.store.tables.push(move t)
+    let i = b.job.store.tables.len() - 1
+    if from is .Some(p) { let n = b.pour_keyed(i, b.as_types(p.clone(), types), how)?; return Answer.done(.Some(n))? }
+    b.begin_draft(i, how)?
+    Data.settle()?
+    Answer.done(.None)?
+}
+
+/// All rows go, and nobody has to look at them.
+fn Base.empty_keyed(mut b: Base, i: u64) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return
+    let n = b.job.store.tables[i].live
+    if n > 0 { b.begin_draft(i, .Change)?; for p in 0..k.first.len() - 1 { let s = Data.put(.Some(p))?; Data.finish(s, true)? }; Data.settle()? }
+    Answer.done(.Some(n))?
+}
+
+// ---- ALTER ----
+
+/// Parts from the first to the last with all their rows: `f` gets the places of a part's chunks.
+fn Base.every_part(mut b: Base, i: u64, f: (mut Base, u64, u64) -> Result<(), tables.Trouble>) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return
+    for p in 0..k.first.len() - 1 { b.load_part(i, p)?; f(mut b, k.first[p], k.first[p + 1])?; b.save_part(i, p)? }
+}
+
+fn Base.alter_keyed(mut b: Base, i: u64, name: [str], how: Change, at: u32) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let title = b.job.store.tables[i].name.clone()
+    let find = "Table \"$title\" does not have a column with name"
+    let k = b.job.store.tables[i].key() ?? return
+    match how {
+        .RenameAll { to } => {
+            let n = name.to_vec()
+            n[n.len() - 1] = to.clone()
+            if b.own_table(n).is_some() || Data.find(n)?.is_some() { fail no("Catalog Error: Could not rename \"$title\" to \"$to\": another entry with this name already exists!") }
+            Data.rename(k.key, to)?
+            return
+        }
+        .Rename { col, to } => {
+            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            let c = b.job.store.tables[i].col(col[0]) ?? fail no("Binder Error: $find \"${col[0]}\"")
+            if b.job.store.tables[i].col(to).is_some() { fail no("Catalog Error: Column with name $to already exists!") }
+            for x in b.job.store.tables[i].checks { if tree_names(x.0, col[0]) { fail no("Catalog Error: Cannot rename column \"${col[0]}\" because there are check constraints that depend on it") } }
+            b.job.store.tables[i].cols[c].name = to.clone()
+        }
+        .Default { col, x } => { let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\""); b.job.store.tables[i].cols[c].default = x.clone() }
+        .NotNull { col, yes } => {
+            let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\"")
+            if yes && b.has_holes(i, c)? { fail no("Constraint Error: NOT NULL constraint failed: $title.$col") }
+            b.job.store.tables[i].cols[c].not_null = yes
+            if yes { b.begin_draft(i, .Whole)? }
+        }
+        .Primary { .. } => fail no("Not implemented Error: a table of the server cannot have a PRIMARY KEY or UNIQUE")
+        .Add { col, maybe: soft } => {
+            if b.job.store.tables[i].col(col.name).is_some() { if soft { return }; fail no("Catalog Error: Column with name ${col.name} already exists!") }
+            if col.primary || col.unique || col.check.len() > 0 || col.refers.is_some() { fail no("Parser Error: Adding columns with constraints not yet supported") }
+            let type = if col.type is .Some(t) { b.type_of(t, at)? } else { fail no("Binder Error: the new column needs a type") }
+            if col.made.is_some() { fail no("Parser Error: Adding generated columns after table creation is not supported yet") }
+            b.w.scopes = [Scope {}]
+            let x: Option<X> = if col.default is .Some(e) { let y = b.expr(e)?; .Some(b.fold(y.to(type))) } else { .None }
+            if x.is_none() && col.not_null && b.job.store.tables[i].live > 0 { fail no("Constraint Error: NOT NULL constraint failed: $title.${col.name}") }
+            b.job.store.tables[i].cols.push(Pillar { name: col.name.clone(), type: type.clone(), default: col.default.clone(), not_null: col.not_null })
+            b.name_column(i, .None)
+            // Without a value the parts need not know of it.
+            if x is .Some(y) {
+                b.begin_draft(i, .Whole)?
+                let m = b.job.moment.clone()
+                b.every_part(i) { mut b, from, to => try { for c in from..to { let n = b.job.store.tables[i].chunks[c].n; let one = tables.Batch { n }; let v = eval(y, mut one, b.job, mut m)?; b.job.store.tables[i].chunks[c].cols.push(spread(move v, n)) } } }?
+                if col.not_null && y.type.kind == .Nothing { fail no("Constraint Error: NOT NULL constraint failed: $title.${col.name}") }
+            }
+        }
+        .Drop { col, maybe: soft } => {
+            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            let c = b.job.store.tables[i].col(col[0]) ?? { if soft { return }; fail no("Binder Error: $find \"${col[0]}\"") }
+            let t = b.job.store.tables[i]
+            if t.cols.len() == 1 { fail no("Catalog Error: Cannot drop column: table only has one column remaining!") }
+            if t.checks.any({ x => tree_names(x.0, col[0]) }) { fail no("Catalog Error: Cannot drop column \"${col[0]}\" because there is a CHECK constraint that depends on it") }
+            for y in t.cols { if y.made is .Some(e) { if tree_names(e, col[0]) { fail no("Catalog Error: Cannot drop column \"${col[0]}\" because there is a generated column that depends on it") } } }
+            let _ = try b.job.store.tables[i].cols.remove(c)
+            for q in mut b.job.store.tables[i].keyed { let _ = try q.ids.remove(c) }
+        }
+        .Type { col, to, using } => {
+            let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\"")
+            let type = b.type_of(to, at)?
+            // The new values come from a query over the table itself.
+            let e = if using is .Some(u) { u.clone() } else { Expr.Name { at: 0, parts: [col.clone()] } }
+            b.w.scopes = []
+            b.push_scope(Scope {})
+            let p = b.table(name, Alias {}, at)?
+            let x = b.expr(e)?.to(type)
+            let _ = b.pop_scope()
+            let row = p.out[p.out.len() - 1].clone()
+            let v = b.rows_of(Plan.project(move p, [X.col(row), move x], [row.clone(), b.slot("", type)]))?
+            b.job.store.tables[i].cols[c].type = type.clone()
+            // Under its old name the parts have the old values.
+            b.name_column(i, .Some(c))
+            b.begin_draft(i, .Whole)?
+            b.every_part(i) { mut b, from, to =>
+                for q in from..to { let n = b.job.store.tables[i].chunks[q].n; b.job.store.tables[i].chunks[q].cols[c] = no_values(type.clone(), n) }
+                for o in v {
+                    let rows: Vec<u64> = []
+                    let some: Vec<u32> = []
+                    for r in 0..o.n { let y = o.cols[0].ints[r].to_u64(); if y >= from * tables.ROWS && y < to * tables.ROWS { rows.push(y); some.push(r.to_u32()) } }
+                    if rows.len() > 0 { let z = some_batch(o, some); b.job.store.change(i, [c], rows, z.cols[1..2]) }
+                }
+                .Ok(())
+            }?
+        }
+    }
+    b.begin_draft(i, .Change)?
+    b.settle(i)?
+}
+/// Gives a column a name that no part knows: a new one at the end, or one whose values are others now.
+fn Base.name_column(mut b: Base, i: u64, c: Option<u64>) {
+    for k in mut b.job.store.tables[i].keyed { let n = "${k.next}"; if c is .Some(x) { k.ids[x] = move n } else { k.ids.push(move n) }; k.next += 1 }
+}
+/// Whether a row has no value in this column.
+fn Base.has_holes(b: Base, i: u64, c: u64) -> bool needs { Data } fails { tables.Trouble } {
+    let k = b.job.store.tables[i].key() ?? return false
+    let hit = false
+    for p in 0..k.first.len() - 1 {
+        let q = Data.open(k.id, p, [c], [])?
+        let r = try { loop { let v = tables.Batch.new([tables.Field { name: "", type: k.had[c].clone() }]); if !Data.next(q, mut v)? { break }; if v.n > 0 && v.cols[0].any_null() { hit = true } } }
+        Data.close(q)
+        r?
+        if hit { break }
+    }
+    hit
+}

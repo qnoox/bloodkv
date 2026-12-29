@@ -8,6 +8,7 @@ pub struct Gate {
     write: bool = true
     keys: bool = true           // rows can become keys
     spare: str = "."            // where a file is written that goes to a bucket when it is complete
+    home: bool = false          // this is the server itself: its tables need no name in front
     page: bool = false          // what is not on the disk is a file that somebody has dropped into the page
 }
 
@@ -24,6 +25,11 @@ struct Things {
     ready: Vec<(str, u64)> = []     // tables that were laid ready, by the call that asks for them
     wishes: Vec<Wish> = []          // such calls that found nothing
     live: bool = false              // somebody makes such wishes come true
+    keeps: Vec<Kept> = []           // tables that are keys, and names that somebody has looked at in vain
+    all_kept: bool = false          // the names of all of them are here
+    sketch: Vec<Sketch> = []        // what is to become of one, while a statement works on it
+    molds: Vec<Vec<Mold>> = []
+    changed: Option<str> = .None    // the key that the statement has changed
     until: i64 = 0                  // when to give up, in µs; 0 for never
     halt: bool = false
     gone: Vec<u64> = []             // cursors that are done with, whose places are free
@@ -33,13 +39,13 @@ struct Things {
 struct Book { name: str, path: str, file: u64, format: tables.Format, sheets: Vec<tables.Sheet>, ids: Vec<Option<u64>> }
 
 /// A table: one file, or several that look the same.
-struct Tab { fields: Vec<tables.Field>, leaves: Vec<Leaf> = [], parts: u64 = 0, rows: Option<u64> = .None, own: Vec<tables.Batch> = [], one_each: bool = false, alike: bool = false }
+struct Tab { fields: Vec<tables.Field>, leaves: Vec<Leaf> = [], parts: u64 = 0, rows: Option<u64> = .None, own: Vec<tables.Batch> = [], one_each: bool = false, alike: bool = false, ids: Vec<str> = [] }
 
 /// One of its files. With many of them, each is a single part, and it is looked at only when its turn comes.
-struct Leaf { path: str, format: tables.Format, o: tables.Options, first: u64 = 0, parts: u64 = 1, file: Option<u64> = .None, sheet: Option<tables.Sheet> = .None, more: Vec<(str, tables.Value)> = [], idle: Vec<tables.Reader> = [] }
+struct Leaf { path: str, format: tables.Format, o: tables.Options, first: u64 = 0, parts: u64 = 1, file: Option<u64> = .None, sheet: Option<tables.Sheet> = .None, more: Vec<(str, tables.Value)> = [], idle: Vec<tables.Reader> = [], base: u64 = 0, rows: u64 = 0 }
 
 /// Where a column comes from: the one with this number in the file, the same value in every row, or nowhere.
-enum From { Col { i: u64, cast: bool }, Same { v: tables.Value }, Nowhere }
+enum From { Col { i: u64, cast: bool }, Same { v: tables.Value }, Nowhere, Place { i: u64, base: u64, rows: u64 } }
 
 struct Cursor {
     tab: u64
@@ -65,7 +71,7 @@ pub fn Room.new(move g: Gate, live: bool) -> Room { Room { s: std.sync.Shared.ne
 pub fn Room.close(move r: Room) { let Room { s, d } = move r; std.sync.Shared.release_mutex(move s); d.close() }
 
 /// A handle of its own, for a layer to keep.
-pub fn Room.share(r: Room) -> Room { Room { s: r.s.share(), d: Drawer { v: r.d.v.share() } } }
+pub fn Room.share(r: Room) -> Room { Room { s: r.s.share(), d: r.d.share() } }
 
 /// How long whatever comes next may take, up to a moment in µs since 1970.
 pub fn Room.limit(r: Room, until: i64) { std.sync.Shared.with_mutex(r.s) { mut x => x.until = until; x.halt = false } }
@@ -132,7 +138,7 @@ fn is_text(f: tables.Format) -> bool { f == .Csv || f == .Tsv || f == .Json || f
 const FEW: u64 = 16
 
 /// The same without its readers.
-fn Leaf.bare(l: Leaf) -> Leaf { Leaf { path: l.path.clone(), format: l.format, o: l.o.clone(), first: l.first, parts: l.parts, file: l.file, sheet: l.sheet.clone(), more: l.more.clone() } }
+fn Leaf.bare(l: Leaf) -> Leaf { Leaf { path: l.path.clone(), format: l.format, o: l.o.clone(), first: l.first, parts: l.parts, file: l.file, sheet: l.sheet.clone(), more: l.more.clone(), base: l.base, rows: l.rows } }
 
 /// Makes a table of files.
 fn Room.over(r: Room, paths: [str], format: Option<tables.Format>, with: tables.Options) -> u64 needs { tables.Files, std.sys.Fs, Far } fails { tables.Trouble } {
@@ -243,9 +249,16 @@ fn Room.begin(r: Room, table: u64, part: u64, want: [u64], limits: [tables.Limit
     let own = false
     let one_each = false
     let alike = false
+    let kept = false
     std.sync.Shared.with_mutex(r.s) { mut x =>
         if table < x.tabs.len() && part < x.tabs[table].parts {
-            for j in want { types.push(x.tabs[table].fields[j].type.clone()); names.push(x.tabs[table].fields[j].name.clone()) }
+            kept = x.tabs[table].ids.len() > 0
+            for j in want {
+                // The place of a row in a table that is a key.
+                if j == x.tabs[table].fields.len() { types.push(tables.of(.I64)); names.push(PLACE.clone()); continue }
+                types.push(x.tabs[table].fields[j].type.clone())
+                names.push(if kept { x.tabs[table].ids[j].clone() } else { x.tabs[table].fields[j].name.clone() })
+            }
             own = x.tabs[table].own.len() > 0
             one_each = x.tabs[table].one_each
             alike = x.tabs[table].alike
@@ -265,7 +278,7 @@ fn Room.begin(r: Room, table: u64, part: u64, want: [u64], limits: [tables.Limit
     if leaf.len() == 0 { fail oops("there is no part $part of table $table") }
     let l = leaf.pop() ?? fail oops("no file")
     let new = l.file.is_none()
-    let reader = l.idle.pop() ?? r.look_into(mut l, .None)?
+    let reader = l.idle.pop() ?? (if kept { l.look_kept()? } else { r.look_into(mut l, .None)? })
     if new { std.sync.Shared.with_mutex(r.s) { mut x => x.tabs[table].leaves[no].file = l.file; x.tabs[table].leaves[no].sheet = l.sheet.clone() } }
     let have = reader.fields()
     c.plain = true
@@ -279,6 +292,7 @@ fn Room.begin(r: Room, table: u64, part: u64, want: [u64], limits: [tables.Limit
             c.plain = false
             continue
         }
+        if kept && names[j] == PLACE { c.from.push(.Place { i: c.want.len(), base: l.base, rows: l.rows }); c.want.push(k); c.plain = false; continue }
         let cast = have[k].type != c.types[j]
         if cast { c.plain = false }
         c.from.push(.Col { i: c.want.len(), cast })
@@ -335,6 +349,10 @@ fn Cursor.step(mut c: Cursor, mut b: tables.Batch) -> bool needs { tables.Files 
                     match c.from[j] {
                         .Col { i, cast } => if cast { b.cols[j] = sql.cast(c.b.cols[i], c.types[j], false)? } else { std.mem.swap(mut b.cols[j], mut c.b.cols[i]) }
                         .Same { v } => for _ in 0..b.n { b.cols[j].put(v) }
+                        .Place { i, base, rows } => {
+                            for y in mut c.b.cols[i].ints { if y >= rows.to_i64() { fail oops("Invalid Input Error: a part of the table has more rows than it says") }; y += base.to_i64() }
+                            std.mem.swap(mut b.cols[j], mut c.b.cols[i])
+                        }
                         .Nowhere => for _ in 0..b.n { b.cols[j].push_null() }
                     }
                 }
@@ -370,7 +388,13 @@ pub fn Room.tidy(r: Room) needs { std.sys.Fs } {
         for s in x.sinks { for y in s { v.push(y.file) } }
         x.sinks.clear()
         for k in mut x.bases { for i in mut k.ids { i = .None } }
+        x.keeps.clear()
+        x.all_kept = false
+        x.sketch.clear()
+        x.molds.clear()
+        x.changed = .None
     }
+    r.d.clear()
     for f in v { r.d.drop(f) }
 }
 
@@ -470,20 +494,17 @@ fn Room.by_name(r: Room, name: [str]) -> Option<sql.Table> needs { tables.Files,
         std.sync.Shared.with_mutex(r.s) { mut x => x.bases[at.0].ids[at.1] = .Some(id) }
         return .Some(r.table(id))
     } }
-    if name.len() != 1 { return .None }
     let p = name[0].clone()
-    if !is_pattern(p) && !p.contains("/") && tables.format_of(p).is_none() { return .None }
+    if name.len() != 1 || (!is_pattern(p) && !p.contains("/") && tables.format_of(p).is_none()) { return r.kept(name)? }
     .Some(r.table(r.over([p], .None, tables.Options {})?))
 }
 
 pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std.sys.Clock, Far } {
     fn find(name: [str]) -> Option<sql.Table> fails { tables.Trouble } { r.by_name(name)? }
-    fn all() -> Vec<(str, str, str, bool)> fails { tables.Trouble } {
-        std.sync.Shared.with_mutex(r.s) { mut x =>
-            let v: Vec<(str, str, str, bool)> = []
-            for b in x.bases { for s in b.sheets { v.push((b.name.clone(), if s.schema.is_empty() { "main".clone() } else { s.schema.clone() }, s.name.clone(), s.sql.len() > 0)) } }
-            v
-        }
+    fn all() -> Vec<sql.Seen5> fails { tables.Trouble } {
+        let v = r.all_kept()?
+        std.sync.Shared.with_mutex(r.s) { mut x => for b in x.bases { for s in b.sheets { v.push(sql.Seen5 { db: b.name.clone(), schema: if s.schema.is_empty() { "main" } else { s.schema.clone() }, name: s.name.clone(), view: s.sql.len() > 0 }) } } }
+        v
     }
     fn call(name: str, args: [tables.Value], with: tables.Options) -> Option<sql.Table> fails { tables.Trouble } {
         if reads(name) is .Some(f) { return .Some(r.table(r.over(paths_of(name, args)?, f, with)?)) }
@@ -541,7 +562,44 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         .Some(PENS + std.sync.Shared.with_mutex(r.s) { mut x => x.pens.push([move p]); x.pens.len() - 1 })
     }
     fn insert(table: u64, cols: [u64]) -> u64 fails { tables.Trouble } { fail oops("Not implemented Error: a file that is attached is only read. CREATE TABLE ... AS SELECT and COPY ... TO write new ones") }
+    fn draft(key: str, head: str, how: sql.Draft) fails { tables.Trouble } {
+        r.may_change(key, how == .New || how == .Anew)?
+        std.sync.Shared.with_mutex(r.s) { mut x => x.sketch = [Sketch { key: key.clone(), how, head: head.clone() }] }
+    }
+    fn put(part: Option<u64>) -> u64 fails { tables.Trouble } {
+        let head: Option<str> = std.sync.Shared.with_mutex(r.s) { mut x => for s in x.sketch { return .Some(s.head.clone()) }; .None }
+        let (fields, ids) = sql.head_fields(head ?? fail oops("INTERNAL Error: no table is being changed"))?
+        let m = Mold.new(if part is .Some(p) { .Some((p, 1)) } else { .None }, fields, ids)
+        MOLDS + std.sync.Shared.with_mutex(r.s) { mut x => x.molds.push([move m]); x.molds.len() - 1 }
+    }
+    fn settle() fails { tables.Trouble } {
+        let s = std.sync.Shared.with_mutex(r.s) { mut x => (try x.sketch.pop()).ok() } ?? return
+        s.cuts.sort_by { a, b => a.0.cmp(b.0) }
+        let o = r.said(s)?
+        r.d.clear_files(s)
+        if o.len() > 0 { Far.tell(o, 1)? } else { std.sync.Shared.with_mutex(r.s) { mut x => x.changed = .None } }
+    }
+    fn remove(key: str) fails { tables.Trouble } {
+        r.may_change(key, false)?
+        let o = std.bytes.Bytes.new()
+        o.push_bytes(b"*2\r\n")
+        for w in ["DEL", key.clone()] { word(mut o, w) }
+        Far.tell(o, 1)?
+    }
+    fn rename(key: str, to: str) fails { tables.Trouble } {
+        r.may_change(key, false)?
+        let o = std.bytes.Bytes.new()
+        o.push_bytes(b"*3\r\n")
+        for w in ["RENAMENX", key.clone(), to.clone()] { word(mut o, w) }
+        Far.tell(o, 1)?
+    }
     fn add(sink: u64, b: tables.Batch) fails { tables.Trouble } {
+        if sink >= MOLDS {
+            let m = std.sync.Shared.with_mutex(r.s) { mut x => (try x.molds[sink - MOLDS].pop()).ok() } ?? fail oops("nothing is written with the number $sink")
+            let done = try { m.add(r.d, b)? }
+            std.sync.Shared.with_mutex(r.s) { mut x => x.molds[sink - MOLDS].push(move m) }
+            return done?
+        }
         if sink >= PENS {
             let p = std.sync.Shared.with_mutex(r.s) { mut x => (try x.pens[sink - PENS].pop()).ok() } ?? fail oops("nothing is written with the number $sink")
             let done = try { p.add(b)? }
@@ -556,6 +614,13 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         done?
     }
     fn finish(sink: u64, ok: bool) fails { tables.Trouble } {
+        if sink >= MOLDS {
+            let m = std.sync.Shared.with_mutex(r.s) { mut x => (try x.molds[sink - MOLDS].pop()).ok() } ?? return
+            if !ok { return }
+            m.close(r.d)?
+            std.sync.Shared.with_mutex(r.s) { mut x => for s in mut x.sketch { if m.place is .Some(p) { s.cuts.push((p.0, p.1, m.done.clone())) } else { for y in m.done { s.more.push(y) } } } }
+            return
+        }
         if sink >= PENS {
             let p = std.sync.Shared.with_mutex(r.s) { mut x => (try x.pens[sink - PENS].pop()).ok() } ?? return
             if ok { p.send()? }

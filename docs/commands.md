@@ -448,7 +448,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | Command | What it does |
 |---|---|
 | **TABLE._MAKE** key &lt;NX \| ANY&gt; head [rows part ...] 🩸 | A table with the parts that SQL has packed. Internal: this is what CREATE TABLE becomes in the log. |
-| **TABLE._CHANGE** key mark [HEAD head] [CUT from count mark n [rows part ...] ...] [ADD n [rows part ...]] 🩸 | Puts parts of a table in the place of others or behind them, unless somebody has changed those in the meantime. Internal: this is what INSERT, UPDATE and DELETE become in the log. |
+| **TABLE._CHANGE** key mark [OF count mark] [HEAD head] [CUT from count mark n [rows part ...] ...] [ADD n [rows part ...]] 🩸 | Puts parts of a table in the place of others or behind them, unless somebody has changed those in the meantime. Internal: this is what INSERT, UPDATE and DELETE become in the log. |
 | **SQL** query [value ...] 🩸 | Answers a question in SQL about keys, like SELECT * FROM hashes('user:*') WHERE age &gt; $1, and about files that the owner of the server allows. |
 
 ## Keys
