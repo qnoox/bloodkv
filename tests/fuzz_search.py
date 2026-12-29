@@ -691,6 +691,10 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
         if odd_order(theirs, c):
             continue
+        if re.search(r"'LIMIT'.*'LOAD', '\*'.*@", str(c)):
+            continue  # a step after those takes what the index keeps for sorting, but shows what is in the hash
+        if "GROUPBY" in c and " % " in str(c):
+            continue  # 0 and -0 are two groups there
         if str(a).endswith("not loaded nor in schema") and isinstance(b, list) and len(b) == 1:
             continue  # it says so only when there are rows
         if "Error converting string" in (str(a), str(b)) or "Invalid geo string" in str(b):
@@ -827,6 +831,15 @@ def a_draw(c, asked):
     return 0 < k < len(far) and close(far[k - 1], far[k])
 
 
+def forgets(c, asked):
+    """Whether it finds other documents for a query near something than for the same query alone."""
+    i = asked[2].index("=>[KNN")
+    more = sum((asked[asked.index(x):][:n] for x, n in (("FILTER", 4), ("PARAMS", 14), ("INKEYS", 2 + asked[asked.index("INKEYS") + 1] if "INKEYS" in asked else 0)) if x in asked), [])
+    f = re.search(r"\[KNN \S+ (@[vw] \$q[vw])", asked[2])[1]
+    found = [set(re.findall(rb"\b[de]:\d+\b", repr(c.call("FT.SEARCH", asked[1], q, *more, "NOCONTENT", "LIMIT", 0, 1000, "DIALECT", 2)).encode())) for q in (asked[2][:i], "*=>[KNN 1000 %s]" % f, asked[2][:i] + "=>[KNN 1000 %s]" % f)]
+    return found[0] & found[1] != found[2]
+
+
 def close(a, b):
     """The same, apart from half a percent."""
     if isinstance(a, (list, dict)) and type(a) is type(b) and len(a) == len(b):
@@ -878,6 +891,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
         if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
             continue  # documents that had an empty text count on
+        if "KNN" in c[2] and forgets(theirs, c) and not forgets(ours, c):
+            continue
         if "KNN" in c[2] and a_draw(theirs, c):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.

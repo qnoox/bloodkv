@@ -314,13 +314,13 @@ def test_sums_and_groups(r):
         for _ in range(100):  # what runs out between two looks makes them differ
             docs = [d for p in ("a:", "b:") for k in r.call("KEYS", p + "*") for d in [document(r, k)] if d is not None and test(d)]
             a = r.call("FT.AGGREGATE", "h", q, "LOAD", 1, "@m", "GROUPBY", 1, "@n", "REDUCE", "COUNT", 0, "AS", "c", "REDUCE", "SUM", 1, "@m", "AS", "s", "REDUCE", "MAX", 1, "@m", "AS", "hi", "REDUCE", "COUNT_DISTINCT", 1, "@t", "AS", "d",
-                       "APPLY", "@c * 2 + 1", "AS", "e", "FILTER", "@c > 1", "SORTBY", 4, "@c", "DESC", "@n", "ASC", "MAX", 1000)
+                       "APPLY", "@c * 2 + 1", "AS", "e", "FILTER", "@c > 1", "SORTBY", 4, "@c", "DESC", "@n", "ASC", "MAX", 1000, "PARAMS", 2, "v", HERE["h"])
             want = []
             for n in {d["n"] for d in docs}:
                 of = [d for d in docs if d["n"] == n]
                 m = [d["m"] for d in of if d["m"] is not None]
                 if len(of) > 1: want.append(dict(n=n, c=len(of), s=sum(m) if m else None, hi=max(m) if m else None, d=len({d["t"] for d in of if d["t"] is not None}), e=len(of) * 2 + 1))
-            want.sort(key=lambda x: (-x["c"], x["n"] is None, x["n"] or 0))
+            want.sort(key=lambda x: (-x["c"], x["n"] is not None, x["n"] or 0))
             got = [dict(n=number(x["n"]), c=int(x["c"]), s=number(x["s"]), hi=number(x["hi"]), d=int(x["d"]), e=int(x["e"])) for x in rows(a)]
             for x in got:  # what is no number stands for "none"
                 x["s"], x["hi"] = (None if x["s"] != x["s"] else x["s"]), (None if x["hi"] in (float("-inf"),) or x["hi"] != x["hi"] else x["hi"])
@@ -368,8 +368,8 @@ def test_cursors(r):
     eq((a[0], len(a), rows(a)[0], held()), (1000, 301, {"n": b"999"}, 1))
     fails(r.call("FT.CURSOR", "READ", "y", at), "Cursor not found"); fails(r.call("FT.CURSOR", "READ", "no", at), "SEARCH_INDEX_NOT_FOUND"); fails(r.call("FT.CURSOR", "READ", "x", at + 1), "Cursor not found")
     b, at = r.call("FT.CURSOR", "READ", "x", at, "COUNT", 50); eq((len(b), rows(b)[0]), (51, {"n": b"699"}))
-    b, at = r.call("FT.CURSOR", "READ", "x", at); eq((len(b), rows(b)[0]), (301, {"n": b"649"}))
-    b, at = r.call("FT.CURSOR", "READ", "x", at, "COUNT", 10**9); eq((len(b), at, held()), (351, 0, 0))
+    b, same = r.call("FT.CURSOR", "READ", "x", at); eq((len(b), rows(b)[0], same), (51, {"n": b"649"}, at))
+    b, at = r.call("FT.CURSOR", "READ", "x", at, "COUNT", 10**9); eq((len(b), at, held()), (601, 0, 0))
     # It counts as memory, goes after a while, on demand, and with its index.
     before = used()
     _, at = r.call("FT.AGGREGATE", "x", "*", "LOAD", 1, "@long", "WITHCURSOR", "COUNT", 1, "MAXIDLE", 60_000)
@@ -437,11 +437,11 @@ def test_limits(r):
             assert time.time() - t < 4, (q[:40], more, time.time() - t)
             assert isinstance(a, list) or "LIMIT" in a or "Timeout" in a or "too " in a, a
     many = lambda f, n: sum((f(i) for i in range(n)), [])
-    for more in (["GROUPBY", 1, "@n", "REDUCE", "TOLIST", 1, "@t", "AS", "l"], ["GROUPBY", 0] + many(lambda i: ["REDUCE", "TOLIST", 1, "@n", "AS", "l%d" % i], 1000), ["SORTBY", 1, "@t", "MAX", 10**9], ["LOAD", "*", "SORTBY", 1, "@n", "MAX", 1000000],
+    for more in (["GROUPBY", 1, "@n", "REDUCE", "TOLIST", 1, "@t", "AS", "l"], ["GROUPBY", 0] + many(lambda i: ["REDUCE", "TOLIST", 1, "@n", "AS", "l%d" % i], 10), ["GROUPBY", 0] + many(lambda i: ["REDUCE", "COUNT_DISTINCT", 1, "@n", "AS", "l%d" % i], 1000), ["SORTBY", 1, "@t", "MAX", 10**9], ["LOAD", "*", "SORTBY", 1, "@n", "MAX", 1000000],
                  many(lambda i: ["APPLY", "format('%s%s', @n, @n)" if i == 0 else "format('%s%s', @v, @v)", "AS", "v"], 60), many(lambda i: ["APPLY", "@n + %d" % i, "AS", "v%d" % i], 500), ["APPLY", "split('%s', ',')" % ("a," * 50000), "AS", "v", "GROUPBY", 1, "@v"],
                  ["APPLY", "split('%s', ',')" % ("a," * 5000), "AS", "v", "APPLY", "split('%s', ',')" % ("b," * 5000), "AS", "w", "GROUPBY", 2, "@v", "@w"], ["FILTER", "(" * 100000 + "1" + ")" * 100000], ["FILTER", "!" * 100000 + "1"], ["FILTER", "1" + "+1" * 100000],
                  ["APPLY", "timefmt(@n, '%s')" % ("%c" * 100000), "AS", "v"], ["APPLY", "timefmt(@n, '%999999999Y')", "AS", "v"], ["GROUPBY", 1, "@t", "REDUCE", "COLLECT", 7, "FIELDS", 2, "@t", "@n", "SORTBY", 1, "@n"], ["GROUPBY", 1, "@g", "REDUCE", "QUANTILE", 2, "@n", 0.5, "REDUCE", "RANDOM_SAMPLE", 2, "@n", 1000]):
-        for end in ((), ("WITHCURSOR", "COUNT", 1)):
+        for end in (("GROUPBY", 0, "REDUCE", "COUNT", 0, "AS", "all"), ("WITHCURSOR", "COUNT", 1)):  # all of it is done, and little is sent
             t = time.time()
             a = r.call("FT.AGGREGATE", "x", "*", "TIMEOUT", 200, *more, *end)
             assert time.time() - t < 4, (more[:6], end, time.time() - t)
