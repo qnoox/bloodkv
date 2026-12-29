@@ -1,0 +1,398 @@
+/// `FT.AGGREGATE`: every document that a query finds goes through the steps of a plan.
+///
+/// First each shard says which documents it has; their numbers, brought into the order in which they were
+/// indexed, are the list to go through. Then their values are fetched a few thousand at a time, shard by
+/// shard, and fed to the steps with no lock held. In between others may write: a document that is not as
+/// it was when it was found is put aside, and once the list is done its shard is asked again whether it is
+/// still found. So all that was there from beginning to end is counted once, as it was at some moment.
+///
+/// With a cursor the tour stops as soon as there are enough rows, and waits in the index, in shard 0.
+namespace engine
+
+@derive(Copy) struct Mark { seq: u64, score: f64, at: u32, row: u32, shard: u32, near: u32 }
+
+@derive(Copy, Eq) enum Leg { Count, Near, Match, Read, Again, Over }
+
+struct Tour {
+    h: Hunt             // the query and what it needs
+    plan: Plan
+    flow: Flow
+    paths: Vec<Option<Path>> // of the values in documents of JSON
+    names: std.Set<Vec<u8>>  // those that `LOAD *` leaves to the plan
+    leg: Leg
+    at: u64
+    list: Vec<Mark>
+    dists: Vec<f32>     // the distances of these to vectors, `Mark.near` says where
+    from: u64           // the part of the list that is being read: `from..to`
+    to: u64
+    top: f64            // the best score, when all are divided by it
+    fed: u64            // how many of those are through
+    slots: Vec<Option<Line>>
+    cursor: u64         // by which number it was found last time, 0 when it is new
+    seen: Vec<bool>     // those of the part that were looked at
+    held: u64           // bytes in `slots`
+    many: u64           // how many to read at a time
+    todo: Vec<u64>
+    lost: Vec<(u32, u32)> // shard and key
+    late: Vec<Line>
+    want: u64           // rows wanted now
+    ms: i64
+    odd: str            // why it cannot go on
+}
+
+const PART_LEAST: u64 = 64
+const PART_MOST: u64 = 4096
+const PART_BYTES: u64 = 16_777_216
+/// Steps of a tour are paid for as those of a search are, though they are fewer: see `Meter`.
+const LOAD_COST: u64 = 400
+
+fn Tour.new(f: Def, a: Args, c: Call, shards: u64, sk: std.crypto.SipKey) -> Tour fails { Bad } {
+    let (ask, q, plan) = read_plan(f, a, c.v3)?
+    let ms = ask.ms
+    let keys = ask.keys
+    let shown = ask.scores
+    ask.sorts = true // so there are no scores unless they are asked for
+    ask.scores = shown || plan.score
+    let h = Hunt.new(move ask, move q, f.name, f.id, c.v3, shards)
+    h.ask.scores = shown
+    let paths: Vec<Option<Path>> = []
+    let names: std.Set<Vec<u8>> = Set.new()
+    for x in plan.sights[0].cols {
+        let _ = names.insert(x.name.clone())
+        let p: Option<Path> = .None
+        if f.json {
+            match x.from {
+                .Field(i) => p = try_path(f.fields[i].name)
+                .Raw(t) => if t.view_of().starts_with(b"$") { p = try_path(t) }
+                _ => {}
+            }
+        }
+        paths.push(move p)
+    }
+    let flow = Flow.new(plan, sk, c.us.to_u64(), h.work, keys)
+    let want = if plan.cursor { plan.chunk } else { NUM_ALL }
+    Tour {
+        leg: if h.counts { .Count } else if h.q.knn.is_some() { .Near } else { .Match }, dists: [], h: move h, plan: move plan, flow: move flow, paths: move paths, names: move names, at: 0, list: [], from: 0, to: 0, top: 0.0, fed: 0, cursor: 0, slots: [], seen: [], held: 0,
+        many: PART_LEAST, todo: [], lost: [], late: [], want, ms, odd: ""
+    }
+}
+
+fn try_path(t: [u8]) -> Option<Path> { try { .Some(parse_path(t)?) } catch { Bad { .. } => .None } }
+
+/// Bytes that it keeps while it waits.
+fn Tour.mem(t: Tour) -> u64 {
+    std.mem.size_of<Tour>() + t.list.cap() * std.mem.size_of<Mark>() + t.dists.cap() * 4 + t.flow.bytes + t.held + t.slots.cap() * std.mem.size_of<Option<Line>>() + t.lost.cap() * 8 + 1024
+}
+
+/// Whether nothing more is wanted of the documents.
+fn Tour.full(t: Tour) -> bool { t.flow.stop > 0 && t.plan.count != .Some(true) }
+
+fn Tour.next(mut t: Tour) -> Option<u64> {
+    if t.h.gone || t.odd != "" { return .None }
+    let more = try { t.go()? } catch { Bad { msg } => { t.odd = msg.clone(); .None } }
+    more
+}
+
+fn Tour.go(mut t: Tour) -> Option<u64> fails { Bad } {
+    loop {
+        if t.flow.m.late && t.leg != .Over { t.h.late = true; t.end()? }
+        match t.leg {
+            .Count => {
+                if t.at < t.h.shards { t.at += 1; return .Some(t.at - 1) }
+                t.h.avg = if t.h.tally.docs == 0 || t.h.tally.words == 0 { 1.0 } else { t.h.tally.words.to_f64() / t.h.tally.docs.to_f64() }
+                t.leg = if t.h.q.knn.is_some() { .Near } else { .Match }
+                t.at = 0
+            }
+            .Near => {
+                if t.h.q.root != NO_NODE && t.at < t.h.shards { t.at += 1; return .Some(t.at - 1) }
+                t.h.choose()
+                t.leg = .Match
+                t.at = 0
+            }
+            .Match => {
+                if t.h.q.root != NO_NODE && t.at < t.h.shards { t.at += 1; return .Some(t.at - 1) }
+                t.flow.m.pay(t.list.len() * 30)
+                t.list.sort_by { a, b => if a.seq != b.seq { if a.seq < b.seq { .Less } else { .Greater } } else if a.shard < b.shard { .Less } else if a.shard > b.shard { .Greater } else { .Equal } }
+                // With `KNN` the nearest first; its distance is the first of a row.
+                if t.h.q.knn.is_some() {
+                    let w = t.h.q.fars.len()
+                    let v: Vec<(f32, Mark)> = []
+                    for m in t.list { v.push((t.dists[m.near.to_u64() * w], m)) }
+                    v.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+                    let l: Vec<Mark> = []
+                    for (_, m) in v { l.push(m) }
+                    t.list = move l
+                }
+                t.leg = .Read
+                if t.h.ask.scorer == .Norm { for x in t.h.tops { t.top = std.num.max(t.top, x) }; if t.top > 0.0 { for i in 0..t.list.len() { t.list[i].score /= t.top } } }
+                // Only counted.
+                if t.plan.acts.len() > 0 && t.plan.acts[0] is .Order(k) && !t.plan.orders[k].sorts && t.plan.orders[k].num == 0 { t.flow.total = t.list.len(); t.leg = .Over; return .None }
+            }
+            .Read => {
+                if t.todo.try_pop() is .Some(j) { return .Some(j) }
+                while t.from + t.fed < t.to {
+                    if t.flow.out.len() >= t.want { return .None }
+                    if t.full() || t.flow.m.late { break }
+                    let i = t.fed
+                    t.fed += 1
+                    if std.mem.take(mut t.slots[i]) is .Some(l) { t.held -= std.num.min(t.held, l.size()); t.flow.total += 1; t.flow.feed(t.plan, move l, 0)? }
+                }
+                if t.flow.m.late { continue }
+                if t.full() { t.end()?; continue }
+                if t.to == t.list.len() {
+                    t.leg = .Again
+                    t.at = 0
+                    for (j, _) in t.lost { if !t.todo.contains(j.to_u64()) { t.todo.push(j.to_u64()) } }
+                    continue
+                }
+                // More at a time, as long as they are small.
+                if t.to > 0 { t.many = if t.flow.bytes > PART_BYTES { t.many } else { std.num.min(t.many * 2, PART_MOST) } }
+                t.part()
+            }
+            .Again => {
+                if t.todo.try_pop() is .Some(j) { return .Some(j) }
+                t.late.reverse()
+                while t.late.try_pop() is .Some(l) { t.held -= std.num.min(t.held, l.size()); t.flow.total += 1; t.flow.feed(t.plan, move l, 0)?; if t.flow.m.late { break } }
+                t.end()?
+            }
+            .Over => return .None
+        }
+    }
+}
+
+/// Marks the next part of the list, and the shards to ask for it.
+fn Tour.part(mut t: Tour) {
+    t.from = t.to
+    t.to = std.num.min(t.from + t.many, t.list.len())
+    t.fed = 0
+    t.slots = []
+    t.seen = Vec.filled(t.to - t.from, false)
+    let has: Vec<bool> = Vec.filled(t.h.shards, false)
+    for i in t.from..t.to {
+        t.slots.push(.None)
+        let j = t.list[i].shard.to_u64()
+        if !has[j] { has[j] = true; t.todo.push(j) }
+    }
+}
+
+/// No more documents: the steps finish what they have. When the time is up they get some more, as there
+/// would be no answer at all otherwise.
+fn Tour.end(mut t: Tour) fails { Bad } {
+    t.leg = .Over
+    t.slots = []
+    t.list = []
+    t.dists = []
+    t.held = 0
+    if t.flow.m.late { t.flow.m = Meter { work: t.h.work, late: false } }
+    t.flow.finish(t.plan)?
+    if t.flow.m.late { t.h.late = true }
+}
+
+/// Does what is to be done in shard `j`.
+fn Tour.visit(mut t: Tour, mut s: Shard, mut c: Call, j: u64) {
+    s.meet(mut c)
+    t.h.ask.now = c.now
+    if s.finder.asleep { s.reindex() }
+    let k = s.finder.find(t.h.name) ?? s.finder.list.len()
+    if k == s.finder.list.len() || s.finder.list[k].def.id != t.h.id { t.h.gone = true; return }
+    let _ = s.follow_time(mut c, k, std.u64.MAX)
+    if t.leg == .Read { t.read(s, k, j); return }
+    let can = std.num.min(t.flow.m.work, WORK_HELD)
+    if can <= 0 { t.flow.m.late = true; return }
+    let v = s.finder.list[k].view_of(s.sk.key, t.h.q, can)
+    match t.leg {
+        .Count => s.finder.list[k].tally(v, mut t.h.tally)
+        .Near => t.h.approach(mut s, k, j, mut v)
+        .Match => { t.h.named_rows(s, mut v); t.h.ring_in(mut s, k, j, mut v); t.match_in(s, k, j, mut v) }
+        _ => { t.h.named_rows(s, mut v); t.h.ring_in(mut s, k, j, mut v); t.find_lost(s, k, j, mut v) }
+    }
+    t.flow.m.work -= can - v.work
+    if v.late { t.h.late = true }
+}
+
+/// The documents of a shard that the query finds.
+fn Tour.sieve(mut t: Tour, s: Shard, k: u64, mut v: View) -> Vec<u64> {
+    let set = s.finder.list[k].sift(t.h.q, t.h.q.root.to_u64(), t.h, mut v)
+    s.finder.list[k].all_rings(t.h.q, mut v)
+    set
+}
+
+fn Tour.scores(mut t: Tour, x: Index, set: Vec<u64>, mut v: View) -> Vec<f64> {
+    if !t.h.counts { return [] }
+    let score: Vec<f64> = Vec.filled(x.rows.len(), 0.0)
+    x.rate(t.h.tally, mut v)
+    x.add_score(t.h.q, t.h.q.root.to_u64(), 1.0, t.h.q.nodes[t.h.q.root.to_u64()].weight, t.h, set, mut v, mut score)
+    score
+}
+
+fn Tour.score_of(t: Tour, x: Index, score: Vec<f64>, r: u64) -> f64 {
+    let own = x.rows[r].score.to_f64()
+    if score.len() == 0 { return own }
+    if t.h.ask.scorer == .Tanh { return (own * score[r] / t.h.ask.factor).tanh() }
+    if t.leg == .Again && t.top > 0.0 { return own * score[r] / t.top }
+    own * score[r]
+}
+
+fn Tour.match_in(mut t: Tour, s: Shard, k: u64, j: u64, mut v: View) {
+    let set = t.sieve(s, k, mut v)
+    let n = bits_len(set)
+    if n == 0 { return }
+    let x = s.finder.list[k]
+    let score = t.scores(x, set, mut v)
+    v.pay(n * 2)
+    if (t.list.len() + n) * (std.mem.size_of<Mark>() + t.h.q.fars.len() * 4) > ANSWER_MAX { t.odd = "ERR the query finds too many documents"; return }
+    for w in 0..set.len() {
+        let bits = set[w]
+        while bits != 0 {
+            let r = w * 64 + bits.trailing_zeros()
+            bits = bits & (bits - 1)
+            t.list.push(Mark { seq: x.rows[r].seq, score: t.score_of(x, score, r), at: x.rows[r].at, row: r.to_u32(), shard: j.to_u32(), near: (t.dists.len() / std.num.max(t.h.q.fars.len(), 1)).to_u32() })
+            if t.h.q.fars.len() > 0 { for d in t.h.q.fars_of(v, r.to_u32()) { t.dists.push(d) } }
+            let y = t.list[t.list.len() - 1].score
+            if y > t.h.tops[j] { t.h.tops[j] = y }
+        }
+    }
+}
+
+/// Reads documents of the part that are in this shard, but not too many at once.
+fn Tour.read(mut t: Tour, s: Shard, k: u64, j: u64) {
+    let (n, much): (u64, u64) = (0, 0)
+    for i in t.from..t.to {
+        if t.list[i].shard.to_u64() != j || t.seen[i - t.from] { continue }
+        if n == READ_DOCS || much > READ_BYTES { t.todo.push(j); return }
+        t.seen[i - t.from] = true
+        n += 1
+        let r = t.list[i].row.to_u64()
+        let x = s.finder.list[k]
+        if r >= x.rows.len() || x.rows[r].seq != t.list[i].seq { t.lost.push((j.to_u32(), t.list[i].at)); continue }
+        let w = t.h.q.fars.len()
+        let from = t.list[i].near.to_u64() * w
+        let l = t.line(s, k, r, t.list[i].seq, t.list[i].score, t.dists[from..from + w])
+        much += l.size()
+        if !t.took_in(l.size()) { return }
+        t.slots[i - t.from] = .Some(move l)
+    }
+}
+
+fn Tour.took_in(mut t: Tour, n: u64) -> bool {
+    t.held += n
+    t.flow.m.pay(LOAD_COST + n / 4)
+    if t.held + t.flow.bytes <= ANSWER_MAX { return true }
+    t.odd = "ERR the rows take too much memory: ask for fewer of them, or for fewer fields"
+    false
+}
+
+/// Documents that have changed since they were found: those that are still found are read at once.
+fn Tour.find_lost(mut t: Tour, s: Shard, k: u64, j: u64, mut v: View) {
+    let set = t.sieve(s, k, mut v)
+    let score = t.scores(s.finder.list[k], set, mut v)
+    let (i, n, much): (u64, u64, u64) = (0, 0, 0)
+    while i < t.lost.len() {
+        let (shard, at) = t.lost[i]
+        if shard.to_u64() != j { i += 1; continue }
+        if n == READ_DOCS || much > READ_BYTES { t.todo.push(j); return }
+        n += 1
+        let _ = t.lost.swap_remove(i) catch { _ => return }
+        if s.finder.row_of(at.to_u64(), t.h.id) is .Some(row) && bit_in(set, row.to_u64()) {
+            let r = row.to_u64()
+            let l = t.line(s, k, r, s.finder.list[k].rows[r].seq, t.score_of(s.finder.list[k], score, r), t.h.q.fars_of(v, row))
+            much += l.size()
+            if !t.took_in(l.size()) { return }
+            t.late.push(move l)
+        }
+    }
+}
+
+/// The values of a document that the plan wants.
+fn Tour.line(t: Tour, s: Shard, k: u64, r: u64, seq: u64, score: f64, dist: [f32]) -> Line {
+    let v: Vec<Val> = Vec.with_capacity(t.plan.sights[0].cols.len())
+    for c in 0..t.plan.sights[0].cols.len() {
+        if t.plan.sights[0].cols[c].from is .Far(n) { v.push(if dist[n].is_nan() { .Gone } else { .Num(dist[n].to_f64()) }); continue }
+        v.push(s.val_of(k, r, t.plan.sights[0].cols[c].from, t.paths[c], score, t.h.ask.now))
+    }
+    let l = Line { seq, score, key: [], v: move v, more: [] }
+    if t.plan.sights[0].all {
+        let x = s.finder.list[k]
+        s.each_field(0, x.rows[r].at.to_u64()) { name, y, e => if (e == 0 || e > t.h.ask.now) && !x.def.hidden(name) && !t.names.contains(own(name)) { l.more.push((own(name), .Str(own(y)))) } }
+    }
+    l
+}
+
+fn Shard.val_of(s: Shard, k: u64, r: u64, from: From, path: Option<Path>, score: f64, now: i64) -> Val {
+    let x = s.finder.list[k]
+    let i = x.rows[r].at.to_u64()
+    match from {
+        .Made | .Sum | .Far(_) | .Guess => .Gone
+        .Score => .Num(score)
+        .Key => .Str(own(Keyed.key(s.ks[0].ents[i])))
+        .Sorted(n) => {
+            let f = x.def.fields[n]
+            if f.kind == .Num && x.cols[f.no].len() > r { let y = x.cols[f.no][r]; if !y.is_nan() { return .Num(y) } }
+            let t = (if x.def.json { s.first_in(i, f.name) } else { s.word_in(x.def, i, f.name, now) }) ?? return .Gone
+            if f.kind == .Num { return match parse_float(t) { .Some(y) => .Num(y), .None => .Gone } }
+            .Str(if x.def.json || f.exact { move t } else { folded(t) })
+        }
+        .Field(n) => {
+            if x.def.json { return s.json_val(i, path) }
+            let y = s.field_at(i, x.def.fields[n].name, now) ?? return .Gone
+            let t = s.value(0, i, y)
+            if x.def.fields[n].kind == .Num { .Num(parse_float(t) ?? 0.0) } else { .Str(own(t)) }
+        }
+        .Raw(name) => {
+            if x.def.json { return s.json_val(i, path) }
+            match s.field_at(i, name, now) { .Some(y) => .Str(own(s.value(0, i, y))), .None => .Gone }
+        }
+    }
+}
+
+fn Shard.json_val(s: Shard, i: u64, path: Option<Path>) -> Val {
+    let p = path ?? return .Gone
+    let doc = s.docs.items[s.hid(0, i)]
+    let v = try { doc.find(p)? } catch { Bad { .. } => { return .Gone } }
+    if v.len() == 0 { return .Gone }
+    let c = doc.cells[v[0].at.to_u64()]
+    match c.tag {
+        .Int | .Big | .Num => .Num(num_of(c))
+        .Yes => .Num(1.0)
+        .No => .Num(0.0)
+        _ => match doc.plain(v[0].at) { .Some(t) => .Str(move t), .None => .Null }
+    }
+}
+
+/// The rows that are ready, as many as were wanted, and `count` starts anew.
+fn Tour.answer(mut t: Tour, mut o: Out) fails { Bad } {
+    if t.h.gone { fail Bad { msg: "$FT_NO_INDEX: ${shown(t.h.name)}" } }
+    if t.odd != "" { fail Bad { msg: "${t.odd}" } }
+    let n = std.num.min(t.flow.out.len(), t.want)
+    if t.plan.cursor { o.arr(2) }
+    let total = if t.plan.count == .Some(false) { n } else { t.flow.total }
+    if o.v3 {
+        o.map(5)
+        o.simple("attributes")
+        o.arr(0)
+        o.simple("format")
+        o.simple("STRING")
+        o.simple("results")
+        o.arr(n)
+    } else {
+        let each: u64 = 0
+        for x in [t.h.ask.scores, t.h.ask.payloads, t.h.ask.keys, !t.h.ask.nocontent] { if x { each += 1 } }
+        o.arr(1 + n * each)
+        o.int(total.to_i64())
+    }
+    let cols = t.plan.places(t.plan.acts.len())
+    for l in t.flow.out[0..n] { l.show(cols, t.h.ask, mut o); t.flow.bytes -= std.num.min(t.flow.bytes, l.size()) }
+    if n == t.flow.out.len() { t.flow.out = [] } else {
+        t.flow.out.reverse()
+        t.flow.out.truncate(t.flow.out.len() - n)
+        t.flow.out.reverse()
+    }
+    t.flow.total = 0
+    if o.v3 {
+        o.simple("total_results")
+        o.int(total.to_i64())
+        o.simple("warning")
+        if t.h.late { o.arr(1); o.simple("Timeout limit was reached") } else { o.arr(0) }
+    }
+    t.at = n
+}

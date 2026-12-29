@@ -1,0 +1,262 @@
+/// Reads the arguments of `FT.SEARCH`.
+namespace engine
+
+fn Quarry.new(lang: [u8]) -> Quarry {
+    Quarry {
+        params: [], nocontent: false, scores: false, keys: false, payloads: false, verbatim: false, slop: -1, order: false, english: twin_bytes(lang, "english"),
+        limited: false, wanted: [], sorts: false, sort: [], sort_field: .None, sort_far: .None, fars: [], down: false, offset: 0, num: 10, fields: .None, names: .None, ranges: [], range_names: [],
+        scorer: .Std, factor: 4.0, ms: 500, now: 0
+    }
+}
+
+fn bad_arg(msg: str) -> Bad { Bad { msg: "SEARCH_PARSE_ARGS $msg" } }
+
+fn ArgWalk.texts(mut r: ArgWalk, a: Args, what: str) -> Vec<Vec<u8>> fails { Bad } {
+    let (from, n) = r.list(a, what)?
+    let v: Vec<Vec<u8>> = []
+    for i in from..from + n { v.push(own(a.get(i))) }
+    v
+}
+
+/// One end of `FILTER field min max`.
+fn range_end(d: [u8], low: bool, mut open: bool) -> f64 fails { Bad } {
+    let t = d
+    if t.len() > 0 && t[0] == '(' { open = true; t = t[1..t.len()] }
+    if low { if ieq(t, b"-inf") { return 0.0 - std.f64.INFINITY } } else if ieq(t, b"inf") || ieq(t, b"+inf") { return std.f64.INFINITY }
+    let x = if t.len() == 0 { 0.0 } else { parse_float(t) ?? std.f64.NAN }
+    if !x.is_finite() { fail bad_arg("Bad ${if low { "lower" } else { "upper" }} range: ${shown(t)}") }
+    x
+}
+
+/// `PARAMS n name value ...`
+fn ArgWalk.params(mut r: ArgWalk, a: Args, mut v: Vec<Param>) fails { Bad } {
+    if v.len() > 0 { fail Bad { msg: "SEARCH_ADD_ARGS Multiple PARAMS are not allowed. Parameters can be defined only once" } }
+    let (from, n) = r.list(a, "PARAMS")?
+    if n == 0 || n % 2 != 0 { fail Bad { msg: "SEARCH_ADD_ARGS Parameters must be specified in PARAM VALUE pairs" } }
+    let i = from
+    while i < from + n {
+        for x in v { if twin_bytes(x.name, a.get(i)) { fail Bad { msg: "SEARCH_ADD_ARGS Duplicate parameter `${shown(a.get(i))}`" } } }
+        v.push(Param { name: own(a.get(i)), value: own(a.get(i + 1)) })
+        i += 2
+    }
+}
+
+fn ArgWalk.limit(mut r: ArgWalk, a: Args) -> (u64, u64) fails { Bad } {
+    if r.left(a) < 2 { fail bad_arg("LIMIT requires two arguments") }
+    let from = int_like(a.get(r.at)) ?? -1
+    let n = int_like(a.get(r.at + 1)) ?? -1
+    r.at += 2
+    if from < 0 || n < 0 { fail bad_arg("LIMIT needs two numeric arguments") }
+    if n == 0 && from != 0 { fail Bad { msg: "SEARCH_LIMIT_OVER The `offset` of the LIMIT must be 0 when `num` is 0" } }
+    (from.to_u64(), n.to_u64())
+}
+
+/// `RETURN n path [AS name] ...`
+fn ArgWalk.wanted(mut r: ArgWalk, a: Args, f: Def, mut out: Vec<Wanted>) fails { Bad } {
+    let (from, n) = r.list(a, "RETURN")?
+    let i = from
+    while i < from + n {
+        let name = own(a.get(i))
+        let field = f.find(a.get(i))
+        let path = if field is .Some(k) { f.fields[k].name.clone() } else { name.clone() }
+        i += 1
+        if i < from + n && a.is(i, b"as") {
+            if i + 1 >= from + n { fail bad_arg("RETURN path AS name - must be accompanied with NAME") }
+            if a.is(i + 1, b"as") { fail bad_arg("Alias for RETURN cannot be `AS`") }
+            name = own(a.get(i + 1))
+            i += 2
+        }
+        out.push(Wanted { path: move path, name: move name, field })
+    }
+}
+
+/// Whether RediSearch has a way to score that is missing here.
+fn other_scorer(t: str) -> bool { for x in ["TFIDF", "TFIDF.DOCNORM", "BM25", "DISMAX", "HAMMING"] { if x == t { return true } }; false }
+
+fn scorer_named(d: [u8]) -> Scorer fails { Bad } {
+    let t = shown(d)
+    match t {
+        "BM25STD" => .Std
+        "BM25STD.TANH" => .Tanh
+        "BM25STD.NORM" => .Norm
+        "DOCSCORE" => .DocScore
+        _ => fail Bad { msg: "SEARCH_QUERY_BAD ${if other_scorer(t) { "Scorer $t is not supported" } else { "No such scorer $t" }}" }
+    }
+}
+
+fn read_dialect(mut r: ArgWalk, a: Args) fails { Bad } {
+    if r.left(a) == 0 { fail bad_arg("Need an argument for DIALECT") }
+    let n = int_like(a.get(r.at)) ?? 0
+    r.at += 1
+    if n < 1 || n > 4 { fail bad_arg("DIALECT requires a non negative integer >=1 and <= 4") }
+}
+
+/// What was wished for as it is read, one word after another: those words that searches and aggregates share.
+struct Wishes { ask: Quarry, explain: bool, stops: bool, scorer: Option<Vec<u8>>, unknown: bool, format: Vec<u8> }
+
+fn Wishes.new(f: Def) -> Wishes { Wishes { ask: Quarry.new(f.lang), explain: false, stops: true, scorer: .None, unknown: false, format: own("string") } }
+
+/// Takes a word about the query and its scores, if one is next.
+fn Wishes.about(mut w: Wishes, mut r: ArgWalk, a: Args) -> bool fails { Bad } {
+    if r.took(a, b"nocontent") { w.ask.nocontent = true }
+    else if r.took(a, b"withscores") { w.ask.scores = true }
+    else if r.took(a, b"withsortkeys") { w.ask.keys = true }
+    else if r.took(a, b"withpayloads") { w.ask.payloads = true }
+    else if r.took(a, b"verbatim") { w.ask.verbatim = true }
+    else if r.took(a, b"inorder") { w.ask.order = true }
+    else if r.took(a, b"nostopwords") { w.stops = false }
+    else if r.took(a, b"explainscore") { w.explain = true }
+    else if r.took(a, b"withrawids") || r.took(a, b"_num_sstring") {}
+    else if r.took(a, b"infields") { w.ask.fields = .Some(r.texts(a, "INFIELDS")?) }
+    else if r.took(a, b"inkeys") { w.ask.names = .Some(r.texts(a, "INKEYS")?) }
+    else if r.took(a, b"slop") {
+        if r.left(a) == 0 { fail bad_arg("Bad arguments for SLOP: $AC_NONE") }
+        w.ask.slop = std.num.clamp(int_like(a.get(r.at)) ?? fail bad_arg("Bad arguments for SLOP: $AC_ODD"), -1, 1_000_000_000)
+        r.at += 1
+    }
+    else if r.took(a, b"language") {
+        let t = r.text(a, "LANGUAGE")?
+        if language(t) is .Some(l) { w.ask.english = twin_bytes(l, "english"); w.unknown = false } else { w.unknown = true }
+    }
+    else if r.took(a, b"expander") { let t = r.text(a, "EXPANDER")?; if !ieq(t, b"sbstem") && !ieq(t, b"default") { w.ask.verbatim = true } }
+    else if r.took(a, b"scorer") { w.scorer = .Some(r.text(a, "SCORER")?) }
+    else if r.took(a, b"payload") { let _ = r.text(a, "PAYLOAD")? }
+    else if r.took(a, b"bm25std_tanh_factor") {
+        if r.left(a) == 0 { fail bad_arg("Need an argument for BM25STD_TANH_FACTOR") }
+        let n = int_like(a.get(r.at)) ?? 0
+        if n < 1 { fail bad_arg("BM25STD_TANH_FACTOR must be between 1 and 10000 inclusive") }
+        w.ask.factor = n.to_f64()
+        r.at += 1
+    }
+    else { return false }
+    true
+}
+
+/// Takes one of the words that may stand anywhere.
+fn Wishes.common(mut w: Wishes, mut r: ArgWalk, a: Args) -> bool fails { Bad } {
+    if r.took(a, b"timeout") {
+        if r.left(a) == 0 { fail bad_arg("Need argument for TIMEOUT") }
+        w.ask.ms = int_like(a.get(r.at)) ?? -1
+        if w.ask.ms < 0 { fail bad_arg("TIMEOUT requires a non negative integer") }
+        r.at += 1
+    }
+    else if r.took(a, b"params") { r.params(a, mut w.ask.params)? }
+    else if r.took(a, b"dialect") { read_dialect(mut r, a)? }
+    else if r.took(a, b"format") {
+        if r.left(a) == 0 { fail Bad { msg: "SEARCH_VALUE_BAD Need an argument for FORMAT" } }
+        w.format = own(a.get(r.at))
+        if !ieq(w.format, b"string") && !ieq(w.format, b"expand") { fail bad_arg("FORMAT ${shown(w.format)} is not supported") }
+        r.at += 1
+    }
+    else { return false }
+    true
+}
+
+/// Checks the words read and makes the query ready.
+fn Wishes.query(move w: Wishes, f: Def, a: Args, v3: bool, narrow: bool) -> (Quarry, Query) fails { Bad } {
+    let Wishes { ask, explain, stops, scorer, unknown, format } = move w
+    let k = move ask
+    if explain && !k.scores { fail bad_arg("EXPLAINSCORE must be accompanied with WITHSCORES") }
+    if explain { fail bad_arg("EXPLAINSCORE is not supported") }
+    if unknown { fail Bad { msg: "SEARCH_QUERY_BAD No such language" } }
+    if scorer is .Some(t) { k.scorer = scorer_named(t)? }
+    if ieq(format, b"expand") { fail Bad { msg: if !v3 { "SEARCH_VALUE_BAD EXPAND format is only supported with RESP3" } else if !f.json { "SEARCH_VALUE_BAD EXPAND format is only supported with JSON" } else { "SEARCH_VALUE_BAD EXPAND format is not supported" } } }
+    if k.limited && k.wanted.len() == 0 { k.nocontent = true }
+    let q = read_query(f, a.get(2), k.params, stops)?
+    k.ranges.reverse()
+    k.range_names.reverse()
+    while k.ranges.try_pop() is .Some(n) {
+        let name = k.range_names.try_pop() ?? []
+        let i = f.find(name)
+        let want: FieldKind = if n.kind == .Num { .Num } else { .Geo }
+        if i is .Some(x) && f.fields[x].kind == want { n.field = x; if n.kind == .Num && n.lo > n.hi { fail bad_range(f, n) } }
+        else if n.kind == .Num { fail Bad { msg: if i.is_some() { "SEARCH_QUERY_BAD Field is not a numeric field, field: ${shown(name)}" } else { "SEARCH_QUERY_BAD Unknown Field '${shown(name)}'" } } }
+        else { fail Bad { msg: "SEARCH_QUERY_BAD ${if i.is_some() { "Field is not a geo field" } else { "Unknown Field" }}, field: ${shown(name)}" } }
+        q.first(move n)
+    }
+    if k.names.is_some() { q.first(QNode.new(.Ids)) }
+    q.check(f)?
+    if !k.verbatim && k.english { q.grow(f)? }
+    if narrow && k.fields is .Some(v) && v.len() > 0 {
+        let mask: u64 = 0
+        for x in v { if f.find(x) is .Some(i) && f.fields[i].kind == .Text { mask = mask | (1 << f.fields[i].no) } }
+        q.narrow(q.root, mask)
+    }
+    for i in q.fars { k.fars.push(q.aims[i].name.clone()) }
+    (move k, move q)
+}
+
+/// Reads all that comes after the query and makes ready what is to be found: the wishes and the query.
+fn read_quarry(f: Def, a: Args, v3: bool, narrow: bool) -> (Quarry, Query) fails { Bad } {
+    let w = Wishes.new(f)
+    let r = ArgWalk { at: 3 }
+    let marks = false
+    while r.left(a) > 0 {
+        if w.about(mut r, a)? || w.common(mut r, a)? {}
+        else if r.took(a, b"withcount") || r.took(a, b"withoutcount") {}
+        else if r.took(a, b"addscores") { fail bad_arg("ADDSCORES is not supported on FT.SEARCH") }
+        else if r.took(a, b"return") { w.ask.wanted = []; r.wanted(a, f, mut w.ask.wanted)?; w.ask.limited = true }
+        else if r.took(a, b"summarize") || r.took(a, b"highlight") { marks = true; break }
+        else if r.took(a, b"filter") {
+            if r.left(a) < 3 { fail bad_arg("FILTER requires 3 arguments") }
+            let n = QNode.new(.Num)
+            let (lo, hi) = (false, false)
+            n.lo = range_end(a.get(r.at + 1), true, mut lo)?
+            n.hi = range_end(a.get(r.at + 2), false, mut hi)?
+            n.lo_in = !lo
+            n.hi_in = !hi
+            if a.get(r.at + 1).len() == 0 || a.get(r.at + 2).len() == 0 { fail bad_arg("Numeric/Geo filter value/s cannot be empty") }
+            w.ask.range_names.push(own(a.get(r.at)))
+            w.ask.ranges.push(move n)
+            r.at += 3
+        }
+        else if r.took(a, b"geofilter") {
+            if r.left(a) < 5 { fail bad_arg("GEOFILTER requires 5 arguments") }
+            let n = QNode.new(.Geo)
+            n.lo = parse_float(a.get(r.at + 1)) ?? fail bad_arg("Bad arguments for <lon>: $AC_ODD")
+            n.hi = parse_float(a.get(r.at + 2)) ?? fail bad_arg("Bad arguments for <lat>: $AC_ODD")
+            n.far = parse_float(a.get(r.at + 3)) ?? fail bad_arg("Bad arguments for <radius>: $AC_ODD")
+            n.unit = unit_of(a.get(r.at + 4))
+            if n.unit == 0 { fail bad_arg("Unknown distance unit ${shown(a.get(r.at + 4))}") }
+            w.ask.range_names.push(own(a.get(r.at)))
+            w.ask.ranges.push(move n)
+            r.at += 5
+        }
+        else if r.took(a, b"limit") {
+            let (from, n) = r.limit(a)?
+            if n > FOUND_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER LIMIT exceeds maximum of $FOUND_MAX" } }
+            if from > FOUND_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER OFFSET exceeds maximum of $FOUND_MAX" } }
+            w.ask.offset = from
+            w.ask.num = n
+        }
+        else if r.took(a, b"sortby") {
+            if w.ask.sorts { fail bad_arg("Multiple SORTBY steps are not allowed") }
+            if r.left(a) == 0 { fail bad_arg("Bad SORTBY arguments") }
+            w.ask.sorts = true
+            w.ask.sort = own(a.get(r.at))
+            r.at += 1
+            if r.took(a, b"desc") { w.ask.down = true } else { let _ = r.took(a, b"asc") }
+            if r.is(a, b"max") { fail bad_arg("SORTBY MAX is not supported by FT.SEARCH") }
+        }
+        else if r.took(a, b"withcursor") { fail bad_arg("WITHCURSOR is not supported by FT.SEARCH") }
+        else { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(a.get(r.at))}` at position ${r.at} for <main>" } }
+    }
+    if marks { fail bad_arg("HIGHLIGHT and SUMMARIZE are not supported") }
+    let (k, q) = Wishes.query(move w, f, a, v3, narrow)?
+    if k.num == 0 { k.sorts = false } // only counted, so the field may be unknown
+    if k.sorts { k.sort_far = k.far_no(k.sort) }
+    if k.sorts && k.sort_far.is_none() { k.sort_field = .Some(f.find(k.sort) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(k.sort)}` not loaded nor in schema" }) }
+    // The field sorted by comes first when it is returned.
+    if k.sort_field is .Some(i) {
+        for j in 0..k.wanted.len() { if k.wanted[j].field == k.sort_field && twin_bytes(k.wanted[j].name, f.fields[i].label) { let x = k.wanted[j].clone(); vec_out(mut k.wanted, j); vec_in(mut k.wanted, 0, move x); break } }
+    }
+    (move k, move q)
+}
+
+fn read_query(f: Def, q: [u8], params: [Param], stops: bool) -> Query fails { Bad } {
+    if stops { return parse_query(f, q, params)? }
+    let g = f.clone()
+    g.own_stops = true
+    g.stops = []
+    parse_query(g, q, params)?
+}

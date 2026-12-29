@@ -1,0 +1,548 @@
+/// Vectors in documents: what a VECTOR field is, and how the nearest ones are found.
+///
+/// Every shard keeps the vectors of its documents for each such field in a `VecSet`, member `row + 1` for
+/// each row. A FLAT field has no graph there and all are looked at. With HNSW the graph is used where there
+/// are many; up to `SCAN_ALL` in a shard they are still looked at one by one, as that is as fast and misses
+/// nothing. All types are kept as floats of 32 bits.
+namespace engine
+
+@derive(Copy, Eq) enum Atom { F32, F64, F16, B16, I8, U8 }
+@derive(Copy, Eq) enum Metric { L2, Ip, Cosine }
+
+/// What the definition says about the vectors of a field.
+@derive(Copy) struct Shape { graph: bool, atom: Atom, dim: u64, metric: Metric, m: u64, efc: u64, efr: u64, squeezed: bool }
+
+fn Shape.none() -> Shape { Shape { graph: false, atom: .F32, dim: 0, metric: .L2, m: 16, efc: 200, efr: 10, squeezed: false } }
+
+const ATOMS: [(str, Atom, u64); 6] = [("FLOAT32", .F32, 4), ("FLOAT64", .F64, 8), ("FLOAT16", .F16, 2), ("BFLOAT16", .B16, 2), ("INT8", .I8, 1), ("UINT8", .U8, 1)]
+const METRICS: [(str, Metric); 3] = [("L2", .L2), ("IP", .Ip), ("COSINE", .Cosine)]
+
+fn Atom.name(k: Atom) -> str { for (n, x, _) in ATOMS { if x == k { return n.clone() } }; "" }
+fn Atom.size(k: Atom) -> u64 { for (_, x, n) in ATOMS { if x == k { return n } }; 4 }
+fn Metric.name(m: Metric) -> str { for (n, x) in METRICS { if x == m { return n.clone() } }; "" }
+
+fn Shape.form(p: Shape) -> Form { match p.metric { .L2 => .Gap, .Ip => .Raw, .Cosine => .F32 } }
+
+/// Reads what comes after the word VECTOR.
+fn read_vector_opts(mut x: Field, mut r: ArgWalk, a: Args) fails { Bad } {
+    let bad = "SEARCH_PARSE_ARGS Bad arguments for vector similarity"
+    x.kind = .Vec
+    x.exact = true
+    let p = Shape.none()
+    if r.left(a) == 0 { fail Bad { msg: "$bad algorithm: $AC_NONE" } }
+    if r.took(a, b"hnsw") { p.graph = true }
+    else if r.took(a, b"svs-vamana") { fail bad_arg("SVS-VAMANA is not supported, use HNSW or FLAT") }
+    else if !r.took(a, b"flat") { fail Bad { msg: "$bad algorithm: Unknown argument" } }
+    let kind = if p.graph { "HNSW" } else { "FLAT" }
+    if r.left(a) == 0 { fail Bad { msg: "$bad number of parameters: $AC_NONE" } }
+    let n = int_like(a.get(r.at)) ?? fail Bad { msg: "$bad number of parameters: $AC_ODD" }
+    if n < 0 { fail Bad { msg: "$bad number of parameters: $AC_OUT" } }
+    r.at += 1
+    if n % 2 != 0 && !p.graph { fail bad_arg("Bad number of arguments for vector similarity index: got $n but expected even number as algorithm parameters (should be submitted as named arguments)") }
+    if p.graph && n.to_u64() > r.left(a) { fail Bad { msg: "$bad: not enough arguments" } }
+    let end = std.num.min(r.at.saturating_add(n.to_u64()), a.n())
+    let (typed, sized, measured) = (false, false, false)
+    let from = r.at
+    let big = false
+    while r.at < end {
+        let name = a.get(r.at)
+        let up = shown(plain_case(name, true))
+        let wrong = "$bad $kind index `$up`"
+        r.at += 1
+        let known = false
+        for w in ["TYPE", "DIM", "DISTANCE_METRIC", "BLOCK_SIZE", "INITIAL_CAP"] { if up == w { known = true } }
+        for w in ["M", "EF_CONSTRUCTION", "EF_RUNTIME", "EPSILON", "COMPRESSION", "TRAINING_THRESHOLD"] { if up == w && p.graph { known = true } }
+        if !known { fail bad_arg("Bad arguments for algorithm $kind: ${shown(name)}") }
+        if r.at >= end { fail Bad { msg: "$wrong: $AC_NONE" } }
+        let v = a.get(r.at)
+        r.at += 1
+        if up == "TYPE" {
+            let found = false
+            for (w, k, _) in ATOMS { if shown(plain_case(v, true)) == w { p.atom = k; found = true } }
+            if !found { fail Bad { msg: "$wrong: Unknown argument" } }
+            typed = true
+            continue
+        }
+        if up == "DISTANCE_METRIC" {
+            let found = false
+            for (w, k) in METRICS { if shown(plain_case(v, true)) == w { p.metric = k; found = true } }
+            if !found { fail Bad { msg: "$wrong: Unknown argument" } }
+            measured = true
+            continue
+        }
+        if up == "COMPRESSION" { if !ieq(v, b"sq8") && !ieq(v, b"none") { fail Bad { msg: "$wrong: Unknown argument" } }; p.squeezed = ieq(v, b"sq8"); continue }
+        if up == "EPSILON" { let e = parse_float(v) ?? fail Bad { msg: "$wrong: $AC_ODD" }; if !(e >= 0.0) { fail Bad { msg: "$wrong: $AC_OUT" } }; continue }
+        let k = int_like(v) ?? fail Bad { msg: "$wrong: $AC_ODD" }
+        if k < (if up == "INITIAL_CAP" || up == "TRAINING_THRESHOLD" { 0 } else { 1 }) { fail Bad { msg: "$wrong: $AC_OUT" } }
+        let k = k.to_u64()
+        match up { "DIM" => { p.dim = k; sized = true }, "M" => p.m = k, "EF_CONSTRUCTION" => p.efc = k, "EF_RUNTIME" => p.efr = k, _ => {} }
+    }
+    if (r.at - from).to_i64() < n { fail bad_arg("Expected $n parameters but got ${r.at - from}") }
+    for (there, w) in [(typed, "TYPE"), (sized, "DIM"), (measured, "DISTANCE_METRIC")] { if !there { fail bad_arg("Missing mandatory parameter: cannot create $kind index without specifying $w argument") } }
+    if p.squeezed && p.atom != .F32 && p.atom != .F16 { fail Bad { msg: "SEARCH_QUERY_BAD COMPRESSION is only supported for FLOAT32 and FLOAT16 vector types" } }
+    if p.dim > MOST_DIMS { fail Bad { msg: "SEARCH_LIMIT_OVER Vector index element size ${p.dim.saturating_mul(p.atom.size())} exceeded maximum size allowed by server limit which is ${MOST_DIMS * p.atom.size()}" } }
+    // More than this costs without use.
+    p.m = std.num.clamp(p.m, 2, 512)
+    p.efc = std.num.min(p.efc, 4096)
+    p.efr = std.num.min(p.efr, 65_536)
+    if r.took(a, b"indexmissing") { x.missing = true }
+    x.shape = p
+}
+
+/// What `FT.INFO` says of the field.
+fn Shape.tell(p: Shape, mut o: Out) {
+    o.word("algorithm", if p.graph { "HNSW" } else { "FLAT" })
+    o.word("data_type", p.atom.name())
+    o.much("dim", p.dim)
+    o.word("distance_metric", p.metric.name())
+    if p.graph { o.much("M", p.m); o.much("ef_construction", p.efc); o.much("ef_runtime", p.efr) }
+}
+
+/// A float of 16 bits.
+fn half(b: u32) -> f32 {
+    let sign: f64 = if (b & 0x8000) != 0 { -1.0 } else { 1.0 }
+    let e = (b >> 10) & 31
+    let m = (b & 1023).to_f64()
+    if e == 31 { return if m == 0.0 { (sign * std.f64.INFINITY).to_f32() } else { std.f32.NAN } }
+    if e == 0 { return (sign * m / 16_777_216.0).to_f32() }
+    let up: f64 = 1.0
+    if e >= 15 { up = (1u64 << (e - 15).to_u64()).to_f64() } else { up = 1.0 / (1u64 << (15 - e).to_u64()).to_f64() }
+    (sign * (1.0 + m / 1024.0) * up).to_f32()
+}
+
+/// The numbers in a blob, whose size is right.
+fn Shape.numbers(p: Shape, d: [u8]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(p.dim)
+    for i in 0..p.dim {
+        v.push(match p.atom {
+            .F32 => f32_at(d, i)
+            .F64 => std.f64.from_bits(std.bytes.load_u64_le(d, i * 8)).to_f32()
+            .F16 => half(d[i * 2].to_u32() | (d[i * 2 + 1].to_u32() << 8))
+            .B16 => std.f32.from_bits((d[i * 2].to_u32() << 16) | (d[i * 2 + 1].to_u32() << 24))
+            .I8 => (if d[i] >= 128 { d[i].to_i64() - 256 } else { d[i].to_i64() }).to_f32()
+            .U8 => d[i].to_f32()
+        })
+    }
+    v
+}
+
+fn Draft.put_vec(mut d: Draft, x: Field, field: u64, t: [u8]) fails { Unfit } {
+    let want = x.shape.dim * x.shape.atom.size()
+    if t.len() != want { fail Unfit { field, why: "SEARCH_VECTOR_BLOB_SIZE Could not add vector with blob size ${t.len()} (expected size $want)" } }
+    d.vecs.push((x.no, pack(x.shape.form(), x.shape.numbers(t)).raw))
+}
+
+/// A vector in a document of JSON, a list of numbers. False when there is nothing.
+fn Draft.put_vec_json(mut d: Draft, x: Field, field: u64, doc: Doc) -> bool fails { Unfit } {
+    let v = try { doc.find(x.path)? } catch { Bad { .. } => { return false } }
+    if v.len() == 0 { return false }
+    if v.len() > 1 { fail Unfit { field, why: "SEARCH_GENERIC More than one vector in a field is not supported" } }
+    let at = v[0].at
+    match doc.cells[at.to_u64()].tag {
+        .Null | .Dead => return true
+        .Arr => {}
+        .Str => fail Unfit { field, why: NO_STR }
+        .Int | .Big | .Num => fail Unfit { field, why: NO_NUM }
+        .Yes | .No => fail Unfit { field, why: NO_BOOL }
+        .Obj => fail Unfit { field, why: NO_OBJ }
+    }
+    let n = doc.count(at)
+    if n > 0 && doc.cells[doc.item(at, 0).to_u64()].tag == .Arr { fail Unfit { field, why: "SEARCH_GENERIC More than one vector in a field is not supported" } }
+    if n != x.shape.dim { fail Unfit { field, why: "SEARCH_VECTOR_LEN_BAD Invalid vector length. Expected ${x.shape.dim}, got $n" } }
+    let whole = x.shape.atom == .I8 || x.shape.atom == .U8
+    let l: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let c = doc.cells[doc.item(at, i).to_u64()]
+        match c.tag {
+            .Int => {
+                // What does not fit goes round, as in C.
+                let y = num_of(c)
+                if whole { let b = (c.v & 255).to_i64(); y = (if x.shape.atom == .I8 && b >= 128 { b - 256 } else { b }).to_f64() }
+                l.push(y.to_f32())
+            }
+            .Big | .Num if !whole => l.push(num_of(c).to_f32())
+            _ => fail Unfit { field, why: "SEARCH_GENERIC Invalid vector element at index $i" }
+        }
+    }
+    d.vecs.push((x.no, pack(x.shape.form(), l).raw))
+    true
+}
+
+// ---- in the index ----
+
+fn Shape.cloud(p: Shape) -> VecSet { VecSet.of(p.form(), p.dim, 0, p.m) }
+
+/// Whether the vectors of a document are other than those the row has.
+fn Index.other_vecs(x: Index, d: Draft, row: u32) -> bool {
+    let had: u64 = 0
+    for c in x.clouds { if row.to_u64() + 1 < c.nodes.len() && c.nodes[row.to_u64() + 1].live { had += 1 } }
+    if had != d.vecs.len() { return true }
+    let id = row.to_u64() + 1
+    for (no, raw) in d.vecs { if id >= x.clouds[no].nodes.len() || !x.clouds[no].nodes[id].live || !twin_bytes(x.clouds[no].nodes[id].raw, raw) { return true } }
+    false
+}
+
+/// Takes the vectors of a row out and puts in others.
+fn Index.set_vecs(mut x: Index, row: u32, vecs: [(u64, Vec<u8>)]) {
+    let id = row + 1
+    for no in 0..x.clouds.len() {
+        let new: Option<u64> = .None
+        for i in 0..vecs.len() { if vecs[i].0 == no { new = .Some(i) } }
+        let live = id.to_u64() < x.clouds[no].nodes.len() && x.clouds[no].nodes[id.to_u64()].live
+        if new is .Some(i) && live && twin_bytes(x.clouds[no].nodes[id.to_u64()].raw, vecs[i].1) { continue }
+        if live { x.clouds[no].leave(id); x.clouds[no].count -= 1 }
+        let .Some(i) = new else { continue }
+        while x.clouds[no].nodes.len() <= id.to_u64() { x.clouds[no].nodes.push(blank_node()); x.clouds[no].marks.push(0) }
+        let n = blank_node()
+        n.raw = vecs[i].1.clone()
+        x.clouds[no].count += 1
+        let p = x.shapes[no]
+        // The height depends only on the row.
+        if p.graph { x.clouds[no].enter(id, move n, layers_of("$row", p.m), p.efc) } else { x.clouds[no].lay(id, move n) }
+    }
+}
+
+/// Puts a node in without a graph.
+fn VecSet.lay(mut v: VecSet, id: u32, move n: Node) {
+    n.live = true
+    v.bytes += n.mem()
+    v.nodes[id.to_u64()] = move n
+}
+
+/// What it costs to put the vectors of a document in, in bytes of text that take as long.
+fn Def.vec_cost(d: Def) -> u64 {
+    let n: u64 = 0
+    for f in d.fields { if f.kind == .Vec { n += (f.shape.dim / 16 + 10) * (if f.shape.graph { f.shape.efc } else { 1 }) } }
+    n
+}
+
+// ---- in a query ----
+
+/// A vector that a query asks for: the `k` nearest, or all within `far`.
+struct Target {
+    node: u32
+    field: u64
+    k: Option<u64>
+    far: f64
+    raw: Vec<u8>          // as the field keeps them
+    blob: Vec<u8>         // as it was given, and the parameter it came with
+    param: Vec<u8>
+    name: Vec<u8>         // of the distance; empty when nobody wants it
+    own: bool             // whether that was given
+    ef: u64
+    unseen: bool          // what is asked for is that it is not there
+    opts: Vec<(Vec<u8>, Vec<u8>, bool)>
+}
+
+const AIMS_MAX: u64 = 256
+
+fn Target.new(node: u32, field: u64) -> Target { Target { node, field, k: .None, far: 0.0, raw: [], blob: [], param: [], name: [], own: false, ef: 0, unseen: false, opts: [] } }
+
+/// The rows of a shard that an aim takes, and how far each is.
+struct Disc { aim: u64, bits: Vec<u64>, dist: Vec<(u32, f32)> }
+
+/// One of the nearest documents.
+@derive(Copy) struct Close { d: f32, seq: u64, shard: u32, row: u32 }
+
+@inline
+fn away(form: Form, s: f32) -> f32 { if form == .Gap { 0.0 - s } else { 1.0 - s } }
+
+/// What looking at one vector takes, in the steps of `View.pay`.
+fn VecSet.toll(v: VecSet) -> u64 { v.dim / 8 + 50 }
+
+fn View.ring(v: View, aim: u64) -> Option<u64> { for i in 0..v.rings.len() { if v.rings[i].aim == aim { return .Some(i) } }; .None }
+
+/// How far a row is, or NAN.
+fn View.far_of(v: View, aim: u64, row: u32) -> f32 {
+    let .Some(i) = v.ring(aim) else { return std.f32.NAN }
+    let (lo, hi): (u64, u64) = (0, v.rings[i].dist.len())
+    while lo < hi { let mid = (lo + hi) / 2; if v.rings[i].dist[mid].0 < row { lo = mid + 1 } else { hi = mid } }
+    if lo < v.rings[i].dist.len() && v.rings[i].dist[lo].0 == row { v.rings[i].dist[lo].1 } else { std.f32.NAN }
+}
+
+/// The distances of a row that the query gives names to, in that order.
+fn Query.fars_of(q: Query, v: View, row: u32) -> Vec<f32> { let o: Vec<f32> = []; for i in q.fars { o.push(if q.aims[i].unseen { std.f32.NAN } else { v.far_of(i, row) }) }; o }
+
+/// All rows within the radius of an aim.
+fn Index.around(x: Index, q: Query, aim: u64, mut v: View) -> Vec<u64> {
+    if v.ring(aim) is .Some(i) { return v.rings[i].bits.clone() }
+    let bits = x.empty()
+    let dist: Vec<(u32, f32)> = []
+    let a = q.aims[aim]
+    let no = x.def.fields[a.field].no
+    if a.k.is_none() {
+        let c = x.clouds[no]
+        for i in 1..c.nodes.len() {
+            if i % 256 == 0 && !v.pay(c.toll() * 256) { break }
+            if !c.nodes[i].live { continue }
+            let d = away(c.form, likeness(c.form, a.raw, c.nodes[i].raw))
+            if d.to_f64() <= a.far { bit_add(mut bits, i - 1); dist.push(((i - 1).to_u32(), d)) }
+        }
+        v.pay((c.nodes.len() % 256) * c.toll())
+    }
+    let out = bits.clone()
+    v.rings.push(Disc { aim, bits: move bits, dist: move dist })
+    out
+}
+
+/// The `most` rows nearest to an aim, out of `among` or of all, the nearest first.
+fn Index.closest(mut x: Index, a: Target, among: Option<Vec<u64>>, most: u64, mut v: View) -> Vec<Near> {
+    let no = x.def.fields[a.field].no
+    let (n, form, toll) = (x.clouds[no].count, x.clouds[no].form, x.clouds[no].toll())
+    if n == 0 || most == 0 { return [] }
+    let fits = if among is .Some(b) { bits_len(b) } else { n }
+    if fits == 0 { return [] }
+    let ef = std.num.max(if a.ef > 0 { a.ef } else { x.shapes[no].efr }, most)
+    // The way through the graph leads over about `ef * n / fits` vectors and their neighbours.
+    let m = x.shapes[no].m
+    let walk = ef.saturating_mul(m).saturating_mul(n) / fits
+    if x.shapes[no].graph && n > SCAN_ALL && walk < fits && x.clouds[no].top != 0 {
+        v.pay(walk * toll)
+        x.clouds[no].nodes[0].raw = a.raw.clone()
+        let at = x.clouds[no].descend(0)
+        let want: Pass = match among { .Some(b) => .Rows(b.clone()), .None => .All }
+        let got = x.clouds[no].seek(at, ef, 0, want, 0xffff_ffff)
+        got.truncate(most)
+        if got.len() == std.num.min(most, fits) { for g in mut got { g.id -= 1 }; return got }
+    }
+    let best: Vec<Near> = []
+    let c = x.clouds[no]
+    for i in 1..c.nodes.len() {
+        if i % 256 == 0 && v.late { break }
+        if !c.nodes[i].live { continue }
+        if among is .Some(b) { if !bit_in(b, i - 1) { continue } }
+        v.pay(toll)
+        let s = likeness(form, a.raw, c.nodes[i].raw)
+        if best.len() >= most && s <= best[0].s { continue }
+        heap_push(mut best, Near { s, id: (i - 1).to_u32() }, false)
+        if best.len() > most { let _ = heap_pop(mut best, false) }
+    }
+    best.sort_by { p, q => if p.s > q.s { .Less } else if p.s < q.s { .Greater } else { p.id.cmp(q.id) } }
+    best
+}
+
+/// The nearest of shard `j` to what the query asks for, up to `most`.
+fn Hunt.near_in(h: Hunt, mut s: Shard, k: u64, j: u64, aim: u64, most: u64, mut v: View) -> Vec<Close> {
+    let kids = h.q.nodes[h.q.aims[aim].node.to_u64()].kids.clone()
+    let among: Option<Vec<u64>> = if kids.len() > 0 { .Some(s.finder.list[k].sift(h.q, kids[0].to_u64(), h, mut v)) } else { .None }
+    let form = s.finder.list[k].clouds[s.finder.list[k].def.fields[h.q.aims[aim].field].no].form
+    let out: Vec<Close> = []
+    for g in s.finder.list[k].closest(h.q.aims[aim], among, most, mut v) { out.push(Close { d: away(form, g.s), seq: s.finder.list[k].rows[g.id.to_u64()].seq, shard: j.to_u32(), row: g.id }) }
+    out
+}
+
+/// Of the nearest of each shard takes the nearest of all.
+fn Hunt.choose(mut h: Hunt) {
+    h.close.sort_by { a, b => if a.d != b.d { if a.d < b.d { .Less } else { .Greater } } else if a.seq != b.seq { if a.seq < b.seq { .Less } else { .Greater } } else { a.shard.cmp(b.shard) } }
+    if h.q.knn is .Some(i) { h.close.truncate(h.q.aims[i].k ?? 0) }
+}
+
+/// Notes in `v` which of the nearest are in shard `j`. When one of them has changed since they were found the
+/// shard is asked again, for as many as it had.
+fn Hunt.ring_in(h: Hunt, mut s: Shard, k: u64, j: u64, mut v: View) {
+    let .Some(aim) = h.q.knn else { return }
+    let mine: Vec<Close> = []
+    let same = true
+    for c in h.close {
+        if c.shard.to_u64() != j { continue }
+        if c.row.to_u64() >= s.finder.list[k].rows.len() || s.finder.list[k].rows[c.row.to_u64()].seq != c.seq { same = false }
+        mine.push(c)
+    }
+    if !same { mine = h.near_in(mut s, k, j, aim, mine.len(), mut v) }
+    let ring = Disc { aim, bits: s.finder.list[k].empty(), dist: [] }
+    for c in mine { bit_add(mut ring.bits, c.row.to_u64()); ring.dist.push((c.row, c.d)) }
+    ring.dist.sort_by { a, b => a.0.cmp(b.0) }
+    v.rings.push(move ring)
+}
+
+/// The rows that `INKEYS` names.
+fn Hunt.named_rows(h: Hunt, s: Shard, mut v: View) {
+    v.here = []
+    let .Some(names) = h.ask.names else { return }
+    for n in names { let y = hashed(s.sk, n); if s.ks[0].find_h(y.k, y.h) is .Some(i) { if s.finder.row_of(i, h.id) is .Some(r) { v.here.push(r) } } }
+}
+
+/// Adds the nearest of shard `j` to those found so far.
+fn Hunt.approach(mut h: Hunt, mut s: Shard, k: u64, j: u64, mut v: View) {
+    let .Some(aim) = h.q.knn else { return }
+    h.named_rows(s, mut v)
+    let most = h.q.aims[aim].k ?? 0
+    for c in h.near_in(mut s, k, j, aim, most, mut v) { h.close.push(c) }
+    if h.close.len() > most * 2 + 64 { h.choose() }
+}
+
+/// Measures the distances that have names and were not needed to find the rows.
+fn Index.all_rings(x: Index, q: Query, mut v: View) { for i in q.fars { if !q.aims[i].unseen && v.ring(i).is_none() { let _ = x.around(q, i, mut v) } } }
+
+// ---- reading ----
+
+/// `[VECTOR_RANGE radius $vector]`, from the second word on.
+fn Parser.nearby(mut p: Parser, f: Def, field: u64, q: [u8], t: Tok) -> u32 fails { Bad } {
+    let w = p.next()
+    let r = p.tok()
+    match r.kind { .Number | .Size | .Attr => {}, .Minus => {}, _ => fail p.wrong(q) }
+    r = p.number(q)?
+    let b = p.want(q, .Attr)?
+    p.want(q, .Rsq)?
+    if !ieq(text_of(q, w), b"vector_range") { fail misfit(q, w, "Syntax error: expecting vector similarity range command") }
+    must_be(f, field, .Vec, q, t)?
+    let n = QNode.new(.Near)
+    n.field = field
+    n.far = r.num
+    let i = p.add(move n)?
+    if p.q.aims.len() == AIMS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER The query has more than $AIMS_MAX vectors" } }
+    let a = Target.new(i, field)
+    a.far = r.num
+    a.param = own(text_of(q, b))
+    if r.param { a.opts.push((own(if r.minus { "-" } else { "+" }), own(text_of(q, r)), true)) }
+    p.q.aims.push(move a)
+    i
+}
+
+/// `[KNN k @field $vector EF_RUNTIME 10 AS name]` and what follows, which is the end of the query. Without `base` among all.
+fn Parser.nearest(mut p: Parser, f: Def, q: [u8], params: [Param], base: u32) fails { Bad } {
+    p.skip()
+    let w = p.want(q, .Term)?
+    let k = p.tok()
+    match k.kind { .Size | .Attr => {}, _ => fail p.wrong(q) }
+    p.skip()
+    let (field, t) = p.field(f, q)?
+    let b = p.want(q, .Attr)?
+    let a = Target.new(NO_NODE, field)
+    a.param = own(text_of(q, b))
+    let as_name: Option<Tok> = .None
+    while p.kind() != .Rsq {
+        let x = p.tok()
+        match x.kind { .Term | .As => p.skip(), _ => fail p.wrong(q) }
+        let y = p.tok()
+        match y.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size | .Attr => p.skip(), _ => fail p.wrong(q) }
+        if x.kind == .As { as_name = .Some(y); if p.kind() != .Rsq { fail p.wrong(q) } } else { a.opts.push((own(text_of(q, x)), own(text_of(q, y)), y.param)) }
+        if a.opts.len() > 100 { fail Bad { msg: "SEARCH_LIMIT_OVER The query has too many options" } }
+    }
+    p.skip()
+    if !ieq(text_of(q, w), b"knn") { fail misfit(q, w, "Syntax error: Expecting Vector Similarity command") }
+    must_be(f, field, .Vec, q, t)?
+    if k.param { a.opts.push((own("k"), own(text_of(q, k)), true)); a.k = .Some(0) }
+    else { if !(k.num <= FOUND_MAX.to_f64()) || text_of(q, k).len() > 40 { fail far_too_many() }; a.k = .Some(k.num.to_u64()) }
+    if as_name is .Some(y) { a.name = if y.param { param(params, text_of(q, y))? } else { own(text_of(q, y)) } }
+    let n = QNode.new(.Knn)
+    n.field = field
+    if base != NO_NODE { n.kids.push(base) }
+    let i = p.add(move n)?
+    a.node = i
+    if p.q.aims.len() == AIMS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER The query has more than $AIMS_MAX vectors" } }
+    p.q.knn = .Some(p.q.aims.len())
+    p.q.aims.push(move a)
+    if p.kind() == .Arrow {
+        p.skip()
+        p.st = [Stacked { what: .Expr, node: i, mask: 0, tok: 0 }]
+        p.attributes(q, params)?
+    }
+    p.want(q, .End)?
+    p.q.root = i
+    let last = p.q.aims.len() - 1
+    if p.q.aims[last].name.len() == 0 { p.q.aims[last].name = own("__${shown(f.fields[field].label)}_score") } else { p.q.aims[last].own = true }
+    p.q.fill(params)?
+    p.q.take_aim(f, params)?
+}
+
+fn far_too_many() -> Bad { Bad { msg: "SEARCH_LIMIT_OVER KNN exceeds maximum of $FOUND_MAX" } }
+
+/// Puts in what the parameters bring, and gives the distances their names.
+fn Query.take_aim(mut q: Query, f: Def, params: [Param]) fails { Bad } {
+    if q.knn is .Some(i) { q.fars.push(i) }
+    for i in 0..q.aims.len() {
+        q.aims[i].blob = param(params, q.aims[i].param)?
+        for j in 0..q.aims[i].opts.len() {
+            if !q.aims[i].opts[j].2 { continue }
+            let v = param(params, q.aims[i].opts[j].1)?
+            let what = own(q.aims[i].opts[j].0)
+            let odd = "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value (${shown(v)}) for parameter `${shown(q.aims[i].opts[j].1)}`"
+            if what.eq(b"k") {
+                let n = parse_int(v) ?? fail Bad { msg: odd }
+                if n < 0 { fail Bad { msg: odd } }
+                if n.to_u64() > FOUND_MAX { fail far_too_many() }
+                q.aims[i].k = .Some(n.to_u64())
+            }
+            else if what.eq(b"+") || what.eq(b"-") { let n = number_param(v) ?? fail Bad { msg: odd }; q.aims[i].far = if what.eq(b"-") { 0.0 - n } else { n } }
+            q.aims[i].opts[j].1 = move v
+        }
+        if q.knn != .Some(i) && q.aims[i].name.len() > 0 { q.fars.push(i) }
+    }
+    for i in 0..q.fars.len() {
+        let name = q.aims[q.fars[i]].name
+        if f.find(name).is_some() { fail Bad { msg: "SEARCH_INDEX_EXISTS Property `${shown(name)}` already exists in schema" } }
+        for j in 0..i { if twin_bytes(q.aims[q.fars[j]].name, name) { fail named_twice(name) } }
+    }
+}
+
+/// Whether the vectors fit the fields, and the options make sense.
+/// Of what stands behind a minus nobody learns how far away it is.
+fn Query.hide_aims(mut q: Query) {
+    let todo: Vec<u32> = []
+    for n in q.nodes { if n.kind == .Not { for k in n.kids { todo.push(k) } } }
+    let been: Vec<bool> = Vec.filled(q.nodes.len(), false)
+    while todo.try_pop() is .Some(k) {
+        if k == NO_NODE || been[k.to_u64()] { continue }
+        been[k.to_u64()] = true
+        for x in q.nodes[k.to_u64()].kids { todo.push(x) }
+    }
+    for i in 0..q.aims.len() { if been[q.aims[i].node.to_u64()] { q.aims[i].unseen = true } }
+}
+
+fn Query.check_aims(mut q: Query, f: Def) fails { Bad } {
+    if q.aims.len() > 0 { q.hide_aims() }
+    for i in 0..q.aims.len() {
+        let p = f.fields[q.aims[i].field].shape
+        let want = p.dim * p.atom.size()
+        let bad = "SEARCH_QUERY_BAD Error parsing vector similarity query:"
+        if q.aims[i].blob.len() != want { fail Bad { msg: "$bad query vector blob size (${q.aims[i].blob.len()}) does not match index's expected size ($want)." } }
+        let knn = q.aims[i].k.is_some()
+        if !knn && !(q.aims[i].far >= 0.0) { let o: Vec<u8> = []; push_g(mut o, q.aims[i].far); fail Bad { msg: "$bad negative radius (${shown(o)}) given in a range query" } }
+        q.aims[i].raw = pack(p.form(), p.numbers(q.aims[i].blob)).raw
+        q.aims[i].blob = []
+        let mixed = knn && q.nodes[q.aims[i].node.to_u64()].kids.len() > 0
+        let had: Vec<str> = []
+        for (k, v, _) in q.aims[i].opts.clone() {
+            if k.eq(b"k") || k.eq(b"+") || k.eq(b"-") { continue }
+            let up = shown(plain_case(k, true))
+            let odd = "SEARCH_OPTION_INVALID Invalid option"
+            if had.contains(up) { fail Bad { msg: "SEARCH_PARAM_DUP Parameter was specified twice ($up was specified more than once)" } }
+            had.push(up.clone())
+            match up {
+                "EF_RUNTIME" => {
+                    if !p.graph { fail Bad { msg: "$odd (EF_RUNTIME is only valid for HNSW indexes)" } }
+                    let n = parse_int(v) ?? 0
+                    if n <= 0 { fail Bad { msg: "SEARCH_VALUE_BAD Invalid value was given (EF_RUNTIME must be a positive integer)" } }
+                    q.aims[i].ef = std.num.min(n.to_u64(), FOUND_MAX)
+                }
+                "EPSILON" => {
+                    if !p.graph { fail Bad { msg: "$odd (EPSILON is only valid for HNSW or SVS indexes)" } }
+                    if knn { fail Bad { msg: "SEARCH_RANGE_ATTR_NON_RANGE range query attributes were sent for a non-range query (EPSILON is only valid for range queries)" } }
+                    if !((parse_float(v) ?? 0.0) > 0.0) { fail Bad { msg: "SEARCH_VALUE_BAD Invalid value was given (EPSILON must be a positive number)" } }
+                }
+                "HYBRID_POLICY" | "BATCH_SIZE" => {
+                    if !mixed { fail Bad { msg: "SEARCH_HYBRID_ATTR_NON_HYBRID hybrid query attributes were sent for a non-hybrid query ($up is only valid for hybrid queries)" } }
+                    if up == "BATCH_SIZE" { if (parse_int(v) ?? 0) <= 0 { fail Bad { msg: "SEARCH_VALUE_BAD Invalid value was given (BATCH_SIZE must be a positive integer)" } } }
+                    else if !ieq(v, b"batches") && !ieq(v, b"adhoc_bf") { fail Bad { msg: "SEARCH_QUERY_BAD invalid hybrid policy was given" } }
+                }
+                _ => fail Bad { msg: "$odd (Unknown query parameter: '${shown(k)}')" }
+            }
+        }
+    }
+}
+
+fn Query.tell_aim(q: Query, f: Def, i: u64, deep: u64, mut o: Vec<u8>) {
+    for a in q.aims {
+        if a.node.to_u64() != i { continue }
+        let about = "`$$${shown(a.param)}` in vector index associated with field @${shown(f.fields[a.field].label)}"
+        let named = if a.name.len() > 0 { ", yields distance as `${shown(a.name)}`" } else { "" }
+        for (k, v, _) in a.opts { if !k.eq(b"k") && !k.eq(b"+") && !k.eq(b"-") { about = "$about, ${shown(k)} = ${shown(v)}" } }
+        let kids = q.nodes[i].kids.len() > 0
+        o.push_bytes("VECTOR {")
+        if kids { o.push('\n'); q.tell_node(f, q.nodes[i].kids[0].to_u64(), deep + 1, mut o); pad(mut o, deep); o.push_bytes("} => {") }
+        if a.k is .Some(n) { o.push_bytes("K=$n nearest vectors to $about$named") }
+        else { o.push_bytes("Vectors that are within "); push_g(mut o, a.far); o.push_bytes(" distance radius from $about$named") }
+        o.push('}')
+    }
+}

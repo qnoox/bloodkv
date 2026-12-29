@@ -1,0 +1,402 @@
+/// Rows on their way through the steps of a plan.
+///
+/// A row is fed to the first step and handed on from one to the next: `APPLY` and `FILTER` do it at once,
+/// `GROUPBY` and `SORTBY` keep what they need of it until `finish` says that no more will come. What gets
+/// to the end is put into `out`. All that is kept is counted in `bytes`.
+namespace engine
+
+/// A row. `more` are the fields of `LOAD *` that no step names.
+struct Line { seq: u64, score: f64, key: Vec<u8>, v: Vec<Val>, more: Vec<(Vec<u8>, Val)> }
+
+fn Line.size(l: Line) -> u64 {
+    let n: u64 = 96 + l.key.len()
+    for x in l.v { n += x.size() }
+    for (k, x) in l.more { n += 40 + k.len() + x.size() }
+    n
+}
+
+/// What one `REDUCE` knows of one group: a few numbers, and `big - 1` names what does not fit into them.
+@derive(Copy) struct Tot { n: u64, a: f64, b: f64, big: u32 }
+
+struct Big { seen: std.Set<u64>, v: Vec<Val>, nums: Vec<f64>, by: Val, lines: Vec<Line> }
+
+/// What a step keeps: groups, each with its values and as many `Tot` as there are reducers, or rows.
+struct Lot { map: std.Map<Vec<u8>, u64>, groups: Vec<Vec<Val>>, tots: Vec<Tot>, bigs: Vec<Big>, rows: Vec<Line>, passed: u64 }
+
+/// `stop` is the number of steps that need nothing more, because a `LIMIT` after them is full.
+struct Flow { lots: Vec<Lot>, out: Vec<Line>, total: u64, stop: u64, bytes: u64, m: Meter, sk: std.crypto.SipKey, rng: std.rand.Rng, keys: bool }
+
+fn Flow.new(p: Plan, sk: std.crypto.SipKey, seed: u64, work: i64, keys: bool) -> Flow {
+    let lots: Vec<Lot> = []
+    for _ in p.acts { lots.push(Lot { map: Map.new(), groups: [], tots: [], bigs: [], rows: [], passed: 0 }) }
+    Flow { lots: move lots, out: [], total: 0, stop: 0, bytes: 0, m: Meter { work, late: false }, sk, rng: std.rand.seeded(seed), keys }
+}
+
+/// The value as bytes that only its equals have.
+fn Val.code(v: Val, mut o: Vec<u8>) {
+    match v {
+        .Num(x) => { o.push(1); let b = (if x == 0.0 { 0.0 } else { x }).to_bits(); for i in 0..8 { o.push(((b >> (i * 8)) & 255).to_u8()) } }
+        .Str(t) => { o.push(2); vec_varint(mut o, t.len()); o.push_bytes(t) }
+        .List(l) => { o.push(3); vec_varint(mut o, l.len()); for x in l { x.code(mut o) } }
+        .Pairs(l) => { o.push(4); vec_varint(mut o, l.len()); for (k, x) in l { vec_varint(mut o, k.len()); o.push_bytes(k); x.code(mut o) } }
+        _ => o.push(0)
+    }
+}
+
+fn Flow.hold(mut w: Flow, n: u64) fails { Bad } {
+    w.bytes += n
+    if w.bytes > ANSWER_MAX { fail Bad { msg: "ERR the rows take too much memory: ask for fewer of them, or for fewer fields" } }
+}
+
+/// Feeds a row to step `from` and to those after it. When the time is up the row is dropped, not changed.
+fn Flow.feed(mut w: Flow, p: Plan, move l: Line, from: u64) fails { Bad } {
+    for i in from..p.acts.len() {
+        w.m.pay(20)
+        match p.acts[i] {
+            .Apply { f, to } => { let v = f.work(f.root, l.v, p.places(i), mut w.m)?; if w.m.late { return }; l.v[to] = move v }
+            .Filter(f) => { let yes = f.work(f.root, l.v, p.places(i), mut w.m)?.yes(); if w.m.late { return }; if !yes { if w.total > 0 { w.total -= 1 }; return } }
+            .Take { from, to } => l.v[to] = l.v[from].clone()
+            .Group { by, sums, .. } => { w.gather(i, by, sums, l)?; return }
+            .Order(k) => {
+                let y = p.orders[k]
+                if y.sorts {
+                    if y.num == 0 { return }
+                    w.hold(l.size())?
+                    let most = y.off + y.num
+                    w.m.pay(100)
+                    w.lots[i].rows.push(move l)
+                    // The best are enough.
+                    if w.lots[i].rows.len() >= most * 2 + 64 {
+                        let n = w.lots[i].rows.len()
+                        w.sort(i, y)?
+                        for r in w.lots[i].rows[most..n] { w.bytes -= std.num.min(w.bytes, r.size()) }
+                        w.lots[i].rows.truncate(most)
+                    }
+                    return
+                }
+                let n = w.lots[i].passed
+                w.lots[i].passed = n + 1
+                if y.num > 0 && n + 1 >= y.off + y.num && i + 1 > w.stop { w.stop = i + 1 }
+                if n < y.off || n >= y.off + y.num { return }
+            }
+        }
+    }
+    w.hold(l.size())?
+    w.out.push(move l)
+}
+
+/// Which of two rows comes first. Values that are not there come last either way.
+fn rank_lines(a: Line, b: Line, by: [(u64, bool)], mut odd: bool) -> std.Ordering {
+    let last = false
+    for (c, down) in by {
+        last = down
+        let (x, y) = (a.v[c] is .Gone, b.v[c] is .Gone)
+        if x != y { return if x { .Greater } else { .Less } }
+        if x { continue }
+        let k = cmp_vals(a.v[c], b.v[c], mut odd)
+        if k != 0 { return if (k < 0) != down { .Less } else { .Greater } }
+    }
+    if a.seq == b.seq { .Equal } else if (a.seq < b.seq) != last { .Less } else { .Greater }
+}
+
+fn Flow.sort(mut w: Flow, i: u64, y: Arrange) fails { Bad } {
+    let n = w.lots[i].rows.len()
+    w.m.pay(n * 100)
+    let odd = false
+    sort_lines(mut w.lots[i].rows, y.by, mut odd)
+    if odd { fail Bad { msg: "Error converting string" } }
+}
+
+/// Sorts by merging: numbers by number, as an order that makes no sense must not do any harm.
+fn sort_lines(mut v: Vec<Line>, by: [(u64, bool)], mut odd: bool) {
+    let a: Vec<u32> = Vec.with_capacity(v.len())
+    for i in 0..v.len() { a.push(i.to_u32()) }
+    let b: Vec<u32> = Vec.filled(v.len(), 0)
+    let wide: u64 = 1
+    while wide < v.len() {
+        let at: u64 = 0
+        while at < v.len() {
+            let (mid, end) = (std.num.min(at + wide, v.len()), std.num.min(at + wide * 2, v.len()))
+            let (i, j) = (at, mid)
+            for k in at..end {
+                let left = if i == mid { false } else if j == end { true } else { !(rank_lines(v[a[j].to_u64()], v[a[i].to_u64()], by, mut odd) is .Less) }
+                if left { b[k] = a[i]; i += 1 } else { b[k] = a[j]; j += 1 }
+            }
+            at = end
+        }
+        std.mem.swap(mut a, mut b)
+        wide *= 2
+    }
+    let old: Vec<Option<Line>> = Vec.with_capacity(v.len())
+    v.reverse()
+    while v.try_pop() is .Some(l) { old.push(.Some(move l)) }
+    for i in a { if std.mem.take(mut old[i.to_u64()]) is .Some(l) { v.push(move l) } }
+}
+
+/// Puts a row into its group, or its groups: a list stands for each of its values.
+fn Flow.gather(mut w: Flow, i: u64, by: [u64], sums: [Reduce], l: Line) fails { Bad } {
+    let at: Vec<u64> = Vec.filled(by.len(), 0)
+    loop {
+        let code: Vec<u8> = []
+        for k in 0..by.len() { match l.v[by[k]] { .List(t) => if t.len() == 0 { code.push(0) } else { t[at[k]].code(mut code) }, x => x.code(mut code) } }
+        w.m.pay(100 + code.len())
+        if w.m.late { return }
+        let g = w.lots[i].groups.len()
+        if w.lots[i].map.lookup(code) is .Some(x) { g = x } else {
+            let v: Vec<Val> = Vec.with_capacity(by.len())
+            let n: u64 = 200 + code.len() + sums.len() * 40
+            for k in 0..by.len() {
+                let x: Val = match l.v[by[k]] { .List(t) => if t.len() == 0 { .Null } else { t[at[k]].clone() }, .Gone => .Null, x => x.clone() }
+                n += x.size()
+                v.push(move x)
+            }
+            w.hold(n)?
+            w.lots[i].map.insert(move code, g)
+            w.lots[i].groups.push(move v)
+            for x in sums { let a: f64 = if x.how == .Least { std.f64.INFINITY } else if x.how == .Most { 0.0 - std.f64.INFINITY } else { 0.0 }; w.lots[i].tots.push(Tot { n: 0, a, b: 0.0, big: 0 }) }
+        }
+        for r in 0..sums.len() { w.reduce(i, g * sums.len() + r, sums[r], l)? }
+        // The next of the groups, as the wheels of a counter turn.
+        let k = by.len()
+        while k > 0 {
+            k -= 1
+            at[k] += 1
+            let many = match l.v[by[k]] { .List(t) => t.len(), _ => 1 }
+            if at[k] < many { break }
+            at[k] = 0
+            if k == 0 { return }
+        }
+        if by.len() == 0 { return }
+    }
+}
+
+fn Flow.big(mut w: Flow, i: u64, t: u64) -> u64 fails { Bad } {
+    if w.lots[i].tots[t].big == 0 {
+        w.hold(200)?
+        w.lots[i].bigs.push(Big { seen: Set.new(), v: [], nums: [], by: .Null, lines: [] })
+        w.lots[i].tots[t].big = w.lots[i].bigs.len().to_u32()
+    }
+    w.lots[i].tots[t].big.to_u64() - 1
+}
+
+/// One more number, for the deviation.
+fn Tot.spread(mut y: Tot, v: f64) {
+    y.n += 1
+    let d = v - y.a
+    y.a += d / y.n.to_f64()
+    y.b += d * (v - y.a)
+}
+
+fn Flow.reduce(mut w: Flow, i: u64, t: u64, x: Reduce, l: Line) fails { Bad } {
+    let y = w.lots[i].tots[t]
+    w.m.pay(20)
+    match x.how {
+        .Count => y.n += 1
+        .Total | .Mean => { let v = l.v[x.a].number() ?? return; y.n += 1; y.a += v }
+        .Least => { let v = l.v[x.a].number() ?? return; if y.n == 0 && v.is_nan() || y.a.is_nan() || v < y.a { y.a = v }; y.n = 1 }
+        .Most => { let v = l.v[x.a].number() ?? return; if y.n == 0 && v.is_nan() || y.a.is_nan() || v > y.a { y.a = v }; y.n = 1 }
+        .Spread => {
+            // Of a list from an earlier `GROUPBY` each one counts.
+            if x.flat && l.v[x.a] is .List(v) { for e in v { w.m.pay(10); if e.number() is .Some(n) { y.spread(n) } } }
+            else { y.spread(l.v[x.a].number() ?? return) }
+        }
+        .Rank => {
+            if x.flat && l.v[x.a] is .List(v) { for e in v { w.m.pay(10); if e.number() is .Some(n) { w.rank_one(i, t, n)? } }; return }
+            if l.v[x.a].number() is .Some(n) { w.rank_one(i, t, n)? }
+            return
+        }
+        .Unlike | .List => {
+            if l.v[x.a] is .Gone || (x.how == .Unlike && l.v[x.a] is .Null) { return }
+            // A list from an earlier `GROUPBY` goes in one by one, any other one as it is.
+            if x.flat && x.how == .List && l.v[x.a] is .List(v) {
+                for e in v { w.keep_one(i, t, e)? }
+                return
+            }
+            if x.how == .List { w.keep_one(i, t, l.v[x.a])?; return }
+            let code: Vec<u8> = []
+            l.v[x.a].code(mut code)
+            w.m.pay(code.len())
+            let k = w.big(i, t)?
+            if !w.lots[i].bigs[k].seen.insert(w.sk.hash13(code)) { return }
+            w.hold(24)?
+            return
+        }
+        .First => {
+            let k = w.big(i, t)?
+            y.big = k.to_u32() + 1
+            let better = y.n == 0
+            if x.b is .Some(b) {
+                if !better && !l.v[b].none() { let odd = false; let c = cmp_vals(l.v[b], w.lots[i].bigs[k].by, mut odd); better = w.lots[i].bigs[k].by.none() || (if x.down { c > 0 } else { c < 0 }) }
+                if better { w.lots[i].bigs[k].by = l.v[b].clone() }
+            }
+            if better { w.hold(l.v[x.a].size())?; w.lots[i].bigs[k].v = [l.v[x.a].clone()] }
+            y.n = 1
+        }
+        .Sample => {
+            if l.v[x.a] is .Gone || (x.how == .Unlike && l.v[x.a] is .Null) { return }
+            let k = w.big(i, t)?
+            y.big = k.to_u32() + 1
+            y.n += 1
+            if w.lots[i].bigs[k].v.len() < x.n { w.hold(l.v[x.a].size())?; w.lots[i].bigs[k].v.push(l.v[x.a].clone()) }
+            else if x.n > 0 { let j = w.rng.below(y.n); if j < x.n { w.lots[i].bigs[k].v[j] = l.v[x.a].clone() } }
+        }
+        .Collect => {
+            let k = w.big(i, t)?
+            if x.unlike { let code: Vec<u8> = []; for c in x.fields { if l.v[c] is .Gone { code.push(5) } else { l.v[c].code(mut code) } }; w.m.pay(code.len()); w.hold(24)?; if !w.lots[i].bigs[k].seen.insert(w.sk.hash13(code)) { return } }
+            let most = x.off.saturating_add(x.most)
+            if x.by.len() == 0 && w.lots[i].bigs[k].lines.len() >= most { return }
+            // Those shown, and after them those sorted by.
+            let v: Vec<Val> = Vec.with_capacity(x.fields.len() + x.by.len())
+            for c in x.fields { v.push(l.v[c].clone()) }
+            for (c, _) in x.by { v.push(l.v[c].clone()) }
+            let o = Line { seq: l.seq, score: 0.0, key: [], v: move v, more: [] }
+            w.hold(o.size())?
+            w.lots[i].bigs[k].lines.push(move o)
+            if w.lots[i].bigs[k].lines.len() >= most.saturating_mul(2).saturating_add(64) { w.best_of(i, k, x)?; w.lots[i].bigs[k].lines.truncate(most) }
+            return
+        }
+    }
+    w.lots[i].tots[t] = y
+}
+
+fn Flow.best_of(mut w: Flow, i: u64, k: u64, x: Reduce) fails { Bad } {
+    let by: Vec<(u64, bool)> = []
+    for j in 0..x.by.len() { let (_, down) = x.by[j]; by.push((x.fields.len() + j, down)) }
+    w.m.pay(w.lots[i].bigs[k].lines.len() * 100)
+    let odd = false
+    sort_lines(mut w.lots[i].bigs[k].lines, by, mut odd)
+    if odd { fail Bad { msg: "Error converting string" } }
+}
+
+fn Flow.rank_one(mut w: Flow, i: u64, t: u64, x: f64) fails { Bad } { let k = w.big(i, t)?; w.hold(8)?; w.lots[i].bigs[k].nums.push(x) }
+
+/// Puts a value into the list of a `TOLIST` that does not have it.
+fn Flow.keep_one(mut w: Flow, i: u64, t: u64, v: Val) fails { Bad } {
+    let code: Vec<u8> = []
+    v.code(mut code)
+    w.m.pay(code.len())
+    let k = w.big(i, t)?
+    if !w.lots[i].bigs[k].seen.insert(w.sk.hash13(code)) { return }
+    w.hold(24 + v.size())?
+    w.lots[i].bigs[k].v.push(v.clone())
+}
+
+fn Flow.result(mut w: Flow, i: u64, t: u64, x: Reduce, from: [Place]) -> Val fails { Bad } {
+    let y = w.lots[i].tots[t]
+    match x.how {
+        .Count => return .Num(y.n.to_f64())
+        .Total => return .Num(if y.n == 0 { NAN } else { y.a })
+        .Mean => return .Num(if y.n == 0 { NAN } else { y.a / y.n.to_f64() })
+        .Least | .Most => return .Num(y.a)
+        .Spread => return .Num(if y.n < 2 { 0.0 } else { (y.b / (y.n - 1).to_f64()).sqrt() })
+        _ => {}
+    }
+    if y.big == 0 { return match x.how { .Unlike => .Num(0.0), .Rank => .Num(NAN), .First => .Null, _ => .List([]) } }
+    let k = y.big.to_u64() - 1
+    match x.how {
+        .Unlike => .Num(w.lots[i].bigs[k].seen.len().to_f64())
+        .Rank => {
+            w.lots[i].bigs[k].nums.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let n = w.lots[i].bigs[k].nums.len()
+            let at = std.num.clamp((x.x * n.to_f64()).ceil().to_u64(), 1, n)
+            .Num(w.lots[i].bigs[k].nums[at - 1])
+        }
+        .First => match w.lots[i].bigs[k].v.try_pop() { .Some(.Gone) | .None => .Null, .Some(v) => v }
+        .Collect => {
+            w.best_of(i, k, x)?
+            let o: Vec<Val> = []
+            let lines = std.mem.take(mut w.lots[i].bigs[k].lines)
+            for j in 0..lines.len() {
+                if j < x.off || o.len() >= x.most { continue }
+                let v: Vec<(Vec<u8>, Val)> = []
+                for c in 0..x.fields.len() { if !(lines[j].v[c] is .Gone) { v.push((from[x.fields[c]].name.clone(), lines[j].v[c].clone())) } }
+                o.push(.Pairs(move v))
+            }
+            .List(move o)
+        }
+        _ => .List(std.mem.take(mut w.lots[i].bigs[k].v))
+    }
+}
+
+/// No more rows will come: what steps have kept goes on its way.
+fn Flow.finish(mut w: Flow, p: Plan) fails { Bad } {
+    for i in 0..p.acts.len() {
+        match p.acts[i] {
+            .Group { sums, next, .. } => {
+                let groups = std.mem.take(mut w.lots[i].groups)
+                w.lots[i].map = Map.new()
+                w.total = groups.len()
+                let from = p.places(i)
+                let n: u64 = 0
+                groups.reverse()
+                while groups.try_pop() is .Some(v) {
+                    if w.m.late || (w.stop > i && p.count != .Some(true)) { break }
+                    for r in 0..sums.len() { v.push(w.result(i, n * sums.len() + r, sums[r], from)?) }
+                    while v.len() < p.sights[next].cols.len() { v.push(.Gone) }
+                    n += 1
+                    w.feed(p, Line { seq: n, score: 0.0, key: [], v: move v, more: [] }, i + 1)?
+                }
+                w.lots[i].tots = []
+                w.lots[i].bigs = []
+            }
+            .Order(k) => {
+                if !p.orders[k].sorts { continue }
+                w.sort(i, p.orders[k])?
+                let (off, num) = (p.orders[k].off, p.orders[k].num)
+                let rows = std.mem.take(mut w.lots[i].rows)
+                let n: u64 = 0
+                rows.reverse()
+                while rows.try_pop() is .Some(l) {
+                    n += 1
+                    if n <= off || n > off + num { continue }
+                    if w.m.late || (w.stop > i && p.count != .Some(true)) { break }
+                    if w.keys && p.orders[k].by.len() > 0 { let (c, _) = p.orders[k].by[0]; l.key = l.v[c].sort_key() }
+                    w.bytes -= std.num.min(w.bytes, l.size())
+                    w.feed(p, move l, i + 1)?
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `#1.5` or `$text`, as `WITHSORTKEYS` shows them.
+fn Val.sort_key(v: Val) -> Vec<u8> {
+    match v {
+        .Num(x) => own("#${float_text(x)}")
+        .Str(t) => { let o: Vec<u8> = [36]; o.push_bytes(t); o }
+        _ => []
+    }
+}
+
+fn Val.show(v: Val, mut o: Out) {
+    match v {
+        .Num(x) => { let t: Vec<u8> = []; put_number(mut t, x); o.bulk(t) }
+        .Str(t) => o.bulk(t)
+        .List(l) => { o.arr(l.len()); for x in l { x.show(mut o) } }
+        .Pairs(l) => { if o.v3 { o.map(l.len()) } else { o.arr(l.len() * 2) }; for (k, x) in l { o.bulk(k); x.show(mut o) } }
+        _ => o.nil()
+    }
+}
+
+/// A row as it goes into the answer.
+fn Line.show(l: Line, cols: [Place], a: Quarry, mut o: Out) {
+    if o.v3 {
+        let n: u64 = 1
+        for x in [a.scores, a.payloads, a.keys, !a.nocontent] { if x { n += 1 } }
+        o.map(n)
+    }
+    if a.scores { if o.v3 { o.simple("score"); o.float(l.score) } else { o.bulk(float_text(l.score)) } }
+    if a.payloads { if o.v3 { o.simple("payload") }; o.nil() }
+    if a.keys { if o.v3 { o.simple("sortkey") }; if l.key.len() == 0 { o.nil() } else { o.bulk(l.key) } }
+    if !a.nocontent {
+        if o.v3 { o.simple("extra_attributes") }
+        let n = l.more.len()
+        for i in 0..cols.len() { if cols[i].name.len() > 0 && !cols[i].veil && !(l.v[i] is .Gone) { n += 1 } }
+        if o.v3 { o.map(n) } else { o.arr(n * 2) }
+        // Distances first.
+        for far in [true, false] { for i in 0..cols.len() { if cols[i].name.len() > 0 && !cols[i].veil && !(l.v[i] is .Gone) && cols[i].from is .Far(_) == far { o.bulk(cols[i].name); l.v[i].show(mut o) } } }
+        for (k, x) in l.more { o.bulk(k); x.show(mut o) }
+    }
+    if o.v3 { o.simple("values"); o.arr(0) }
+}

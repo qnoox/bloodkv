@@ -152,7 +152,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [402 commands](docs/commands.md), no modules to install for JSON, vectors, Bloom filters or time series.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [423 commands](docs/commands.md), no modules to install for JSON, search, vectors, Bloom filters or time series.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -165,6 +165,7 @@ curl localhost:6379/json.get/user:1/name
 | `THROTTLE` | Rate limits without bursts at the full minute |
 | `FETCH` `FILL` | A cache in which one caller computes and the rest wait, instead of a stampede |
 | `JSON.SET` `JSON.GET` … | Documents, with JSONPath |
+| `FT.CREATE` `FT.SEARCH` … | [Search](docs/search.md) over hashes and documents: words, tags, numbers, places, vectors; sums and groups of what is found |
 | `VADD` `VSIM` … | Vector search, with filters on attributes |
 | `BF.ADD` `TOPK.ADD` `TDIGEST.ADD` … | "Have I seen this before?", the most frequent, the slowest 1%: of millions, in very little memory |
 
@@ -216,6 +217,8 @@ Files that you drop there are read by an engine within the page: they stay on yo
 
 ![The first server is killed while somebody writes. After three seconds writing goes on with another one, and nothing that was confirmed is lost.](docs/images/failover.svg)
 
+**[Data on several servers.](docs/cluster.md)** `--cluster-enabled yes`, and up to a thousand of them share the data. Parts of it move from one to another while you use it, and when one dies, a replica takes over. It is the cluster protocol of Redis and Valkey, for your client library, for `valkey-cli --cluster`, and for a real Valkey in the same cluster.
+
 **[Moving in without a standstill.](docs/moving.md)** BloodKV follows your running Redis or Valkey like one of its replicas, for as long as you want to look at it. Then you switch, and writing pauses for a few milliseconds.
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
@@ -224,7 +227,7 @@ Files that you drop there are read by an engine within the page: they stay on yo
 
 **[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.8 MB, 980 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
 import { open } from "./bloodkv.mjs";
@@ -283,7 +286,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
-**What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+**What is missing,** and what is different from Redis and Valkey, [is written down](docs/compatibility.md#what-is-different).
 
 ## Help wanted
 
@@ -307,12 +310,14 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Time travel](docs/time-travel.md)
 - [Backups](docs/backup.md)
 - [Queues, locks, limits, caches](docs/building-blocks.md)
+- [Search](docs/search.md)
 - [Time series](docs/time-series.md)
 - [SQL and the workbench](docs/sql.md), [files as tables](docs/formats.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
+- [Data on several servers](docs/cluster.md)
 - [Encrypted connections](docs/tls.md), [encrypted files](docs/encryption.md)
 - [Which build runs where](docs/install.md), containers and health checks
 - [Settings](docs/configuration.md)

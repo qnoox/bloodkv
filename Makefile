@@ -2,7 +2,7 @@
 BLOOD ?= $(or $(shell command -v blood 2> /dev/null),$(HOME)/.blood/bin/blood)
 PREFIX ?= /usr/local
 SO := $(if $(filter Darwin,$(shell uname)),dylib,so)
-SRC := $(filter-out server/page.blood,$(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood tables/*.blood sql/*.blood desk/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood)) workspace.blood
+SRC := $(filter-out server/page.blood,$(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood cluster/*.blood tables/*.blood sql/*.blood desk/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood)) workspace.blood
 
 # What comes out runs on every 64-bit x86 and ARM processor. `make CPU=native` is for this machine only and
 # makes the most of it; any name Clang knows will do. A Mac has just one kind.

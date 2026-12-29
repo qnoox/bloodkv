@@ -151,9 +151,12 @@ def test_it_says_what_a_replica_of_redis_says():
         eq(c.call("ROLE"), [b"slave", b"127.0.0.1", old.port, b"connected", old.end])
         fails(c.call("SET", "a", 3), "READONLY")
         # It asks how far things are, and wants to know at once.
-        old.acks.clear()
-        old.say(["REPLCONF", "GETACK", "*"])
-        until(lambda: old.end in old.acks, 1)
+        took = []
+        for _ in range(5):
+            old.acks.clear(); at = time.time()
+            old.say(["REPLCONF", "GETACK", "*"])
+            until(lambda: old.end in old.acks, 10); took.append(time.time() - at)
+        assert min(took) < 0.5, took
         eq((info(s, "master_software"), info(s, "master_replid_followed"), info(s, "master_commands_left_out"), info(s, "slave_priority")), ("Redis 7.2.0", "a" * 40, "0", "0"))
         eq(c.call("CONFIG", "SET", "replica-priority", 50), "OK")
         until(lambda: info(s, "slave_priority") == "50")

@@ -1,0 +1,221 @@
+namespace engine
+
+test "the slot of a key" {
+    assert slot_of("123456789") == 0x31c3
+    assert slot_of("foo") == 12_182
+    assert slot_of("{user1000}.following") == slot_of("{user1000}.followers")
+    assert slot_of("foo{}{bar}") == crc16("foo{}{bar}") & 16_383
+    assert slot_of("foo{{bar}}zap") == slot_of("{bar")
+    assert slot_of("foo{bar}{zap}") == slot_of("bar")
+    assert slot_of("foo{bar") == crc16("foo{bar") & 16_383
+    assert slot_of("") == 0
+}
+
+fn cluster_rig() -> Rig {
+    let r = Rig.new(16)
+    r.db.use_slots()
+    for i in 0..r.db.shards() { r.db.on(i) { mut s => for g in mut s.gates { g = G_MINE } } }
+    r
+}
+
+/// Compares what is noted of every slot with what is there.
+fn astray(db: Db) -> str {
+    let why = ""
+    let counts: Vec<u32> = Vec.filled(SLOTS, 0)
+    for i in 0..db.shards() {
+        db.on(i) { mut s =>
+            for d in 0..s.ks.len() {
+                if s.rosters[d].at.len() != s.ks[d].len() { why = "shard $i has ${s.ks[d].len()} keys and has noted ${s.rosters[d].at.len()}"; continue }
+                for k in 0..s.ks[d].len() {
+                    let slot = slot_of(Keyed.key(s.ks[d].ents[k]))
+                    counts[slot] += 1
+                    if (slot & db.mask) != i { why = "a key of slot $slot is in shard $i" }
+                    if s.rosters[d].lists[s.rosters[d].of[k]][s.rosters[d].at[k]] != k.to_u32() || s.rosters[d].of[k].to_u64() != s.place(slot) { why = "slot $slot does not know its key" }
+                }
+            }
+        }
+    }
+    if why.len() == 0 && counts != db.slot_counts() { why = "the counts are wrong" }
+    why
+}
+
+test "the keys of a slot are known, whatever happens to them" (seed: u64) {
+    let r = cluster_rig()
+    let g = std.rand.seeded(seed)
+    for _ in 0..600 {
+        let (a, b) = (g.below(40), g.below(40))
+        let line = match g.below(14) {
+            0 | 1 | 2 | 3 => "SET {t${a % 7}}$a x"
+            4 => "DEL {t${a % 7}}$a"
+            5 => "RENAME {t${a % 7}}$a {t${a % 7}}$b"
+            6 => "COPY {t${a % 7}}$a {t${a % 7}}$b REPLACE"
+            7 => "MOVE {t${a % 7}}$a 1"
+            8 => "RPUSH {l${a % 7}}$a x y"
+            9 => "LMOVE {l${a % 7}}$a {l${a % 7}}$b LEFT RIGHT"
+            10 => "PEXPIRE {t${a % 7}}$a 1"
+            11 => if a == 0 { "FLUSHDB" } else if a < 5 { "SWAPDB 0 1" } else { "SADD {s$a}$b 1 2 3" }
+            12 => "RESTORE {t${a % 7}}$a 0 nonsense REPLACE"
+            _ => "SPOP {s$a}$b 3"
+        }
+        let _ = r.run(line)
+        r.c.now += 1
+        r.c.us += 1000
+        let wrong = astray(r.db)
+        assert wrong == ""
+    }
+    let slot = slot_of("t1")
+    while (r.left(slot)) > 0 {}
+    let (n, wrong) = (r.db.keys_of_slot(slot), astray(r.db))
+    Db.close(move r.db)
+    assert n == 0
+    assert wrong == ""
+}
+
+fn Rig.left(mut r: Rig, slot: u64) -> u64 {
+    let n: u64 = 0
+    let c = std.mem.replace(mut r.c, Call.new(0))
+    r.db.on(slot & r.db.mask) { mut s => n = s.empty_slot(mut c, slot, 3) }
+    r.c = move c
+    n
+}
+
+fn needs(write: bool, many: bool) -> Need { Need { none: false, write, many } }
+
+test "who is served, and where others are sent" {
+    let (w, r) = (needs(true, false), needs(false, false))
+    let (ww, rr) = (needs(true, true), needs(false, true))
+    let odd = Need { none: false, write: true, odd: true }
+    let chan = Need { none: false, chan: true }
+    // Everybody, when the slot is ours.
+    assert judge(w, G_MINE, ASKS, false, 0, 1) == .Serve
+    assert judge(w, G_NOBODY, ASKS, false, 0, 1) == .Nobody
+    assert judge(w, 0, ASKS, false, 0, 0) == .Moved
+    // A slot on its way out: what is still here is served, what is not is asked for elsewhere.
+    let out = G_MINE | G_LEAVING
+    assert judge(w, out, ASKS, false, 1, 0) == .Serve
+    assert judge(w, out, ASKS, false, 0, 2) == .Ask
+    assert judge(ww, out, ASKS, false, 1, 1) == .Again
+    assert judge(odd, out, ASKS, false, 1, 0) == .Again
+    assert judge(w, out, ASKS | WAITS, false, 0, 1) == .Serve
+    // On its way in: only for those who were sent here.
+    assert judge(w, G_COMING, ASKS, false, 1, 0) == .Moved
+    assert judge(w, G_COMING, ASKS | ASKING, false, 0, 1) == .Serve
+    assert judge(ww, G_COMING, ASKS | ASKING, false, 1, 1) == .Again
+    assert judge(w, G_COMING, ASKS | ASKING, false, 0, 2) == .Serve
+    // A replica only serves those who can do with old data, and only reads.
+    assert judge(r, G_LEAD, ASKS, true, 1, 0) == .Moved
+    assert judge(r, G_LEAD, ASKS | READS, true, 1, 0) == .Serve
+    assert judge(w, G_LEAD, ASKS | READS, true, 1, 0) == .Moved
+    assert judge(rr, G_LEAD | G_LEAVING, ASKS | READS, true, 0, 2) == .Ask
+    assert judge(r, 0, ASKS | READS, true, 1, 0) == .Moved
+    assert judge(chan, G_LEAD, ASKS, true, 0, 0) == .Serve
+    // When the cluster is down.
+    assert judge(r, G_MINE | G_DOWN, ASKS, false, 1, 0) == .Down
+    assert judge(r, G_MINE | G_READS, ASKS, false, 1, 0) == .Serve
+    assert judge(w, G_MINE | G_READS, ASKS, false, 1, 0) == .OnlyReads
+    assert judge(chan, G_MINE | G_DOWN, ASKS, false, 0, 0) == .Down
+    assert judge(chan, G_MINE | G_DOWN, ASKS | HEARS, false, 0, 0) == .Serve
+    assert judge(w, G_MINE | G_FROZEN, ASKS, false, 1, 0) == .Wait
+    assert judge(r, G_MINE | G_FROZEN, ASKS, false, 1, 0) == .Serve
+}
+
+test "commands stop at the gate of a slot" {
+    let r = cluster_rig()
+    assert r.run("SET foo 1") == "+OK"
+    r.c.gate = ASKS
+    assert r.run("GET foo") == "$$1|1"
+    assert r.run("MSET a 1 b 2") == "" && r.c.fate == .Cross
+    assert r.run("MSET {a}1 1 {a}2 2") == "+OK"
+    let gates: Vec<u8> = Vec.filled(SLOTS, G_MINE)
+    gates[slot_of("foo")] = 0
+    gates[slot_of("a")] = G_MINE | G_LEAVING
+    let lost: Vec<u64> = []
+    let c = Call.new(0)
+    for i in 0..r.db.shards() { r.db.on(i) { mut s => for x in s.regate(mut c, gates, false) { lost.push(x) } } }
+    assert lost == [slot_of("foo")]
+    assert r.run("GET foo") == "" && r.c.fate == .Moved && r.c.slot == slot_of("foo")
+    assert r.run("MGET {a}1 {a}2") == "*2|$$1|1|$$1|2"
+    assert r.run("MGET {a}1 {a}3") == "" && r.c.fate == .Again
+    assert r.run("MGET {a}3 {a}4") == "" && r.c.fate == .Ask
+    assert r.run("SET {a}3 1") == "" && r.c.fate == .Ask
+    // What the server does itself is not stopped.
+    r.c.gate = 0
+    assert r.run("GET foo") == "$$1|1"
+    Db.close(move r.db)
+}
+
+/// Whether the key goes, when the other server has got `d`.
+fn Rig.part(mut r: Rig, k: str, d: [u8]) -> bool {
+    let gone = false
+    let c = std.mem.replace(mut r.c, Call.new(0))
+    r.db.on(slot_of(k) & r.db.mask) { mut s => gone = s.part_with(mut c, k, d) }
+    r.c = move c
+    gone
+}
+
+fn Rig.pack(mut r: Rig, k: str) -> Option<(Vec<u8>, i64)> {
+    let p: Option<(Vec<u8>, i64)> = .None
+    let c = std.mem.replace(mut r.c, Call.new(0))
+    r.db.on(slot_of(k) & r.db.mask) { mut s => p = s.parcel(mut c, k) }
+    r.c = move c
+    p
+}
+
+test "a key only goes when what was sent is still what it is" {
+    let r = cluster_rig()
+    let _ = r.run("RPUSH l 1 2 3")
+    let _ = r.run("SET s x PX 5000")
+    assert r.pack("nothing").is_none()
+    let (l, never) = r.pack("l") ?? ([], -1)
+    let (_, until) = r.pack("s") ?? ([], -1)
+    let _ = r.run("RPUSH l 4")
+    let early = r.part("l", l)
+    let still = r.run("LLEN l")
+    let (l2, _) = r.pack("l") ?? ([], -1)
+    let gone = r.part("l", l2)
+    let after = r.run("EXISTS l")
+    let twice = r.part("l", l2)
+    let wrong = astray(r.db)
+    let now = r.c.now
+    Db.close(move r.db)
+    assert never == 0 && until == now + 5000
+    assert !early && still == ":4"
+    assert gone && after == ":0" && twice
+    assert wrong == ""
+}
+
+/// The positions of what lies in slots.
+fn spots(line: str) -> str {
+    let r = Rig.new(1)
+    let d = std.bytes.Bytes.new()
+    let v: Vec<Span> = []
+    for w in line.split(" ") { if w == "_" { let e: [u8] = ""; note_arg(mut d, mut v, e) } else { note_arg(mut d, mut v, w) } }
+    let a = Args { d, v }
+    let out: Vec<u64> = []
+    let bad = false
+    let i = r.db.lookup(a.get(0))
+    Db.close(move r.db)
+    try { slotted(spec(i ?? 0), a, mut out)? } catch { Bad { .. } => bad = true }
+    if bad { "refused" } else { "$out" }
+}
+
+test "where a command names what lies in a slot" {
+    assert spots("SET a 1") == "[1]"
+    assert spots("SPUBLISH a hello") == "[1]"
+    assert spots("SSUBSCRIBE a b") == "[1, 2]"
+    assert spots("SUNSUBSCRIBE") == "[]"
+    assert spots("PUBLISH a hello") == "[]"
+    assert spots("MIGRATE h 1 k 0 9") == "[3]"
+    assert spots("MIGRATE h 1 k 0 9 COPY AUTH keys") == "[3]"
+    assert spots("MIGRATE h 1 _ 0 9 AUTH2 keys keys KEYS a b") == "[10, 11]"
+    assert spots("MIGRATE h 1 k 0 9 KEYS a b") == "[]"
+}
+
+test "SORT stays in its slot" {
+    let slot = slot_of("a")
+    assert !strays("w_{a}_x", slot)
+    assert !strays("a", slot)
+    assert strays("w_*", slot)
+    assert strays("{b}_*", slot)
+    assert !strays("w_{a}_*", slot)
+}

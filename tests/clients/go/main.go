@@ -59,7 +59,60 @@ func watched() {
 	fmt.Printf("go-redis with Sentinels: %d checks\n", checks)
 }
 
+// Keys on several servers: slots move while we count, and then one of the servers is killed.
+func clustered() {
+	ctx, group := context.Background(), os.Getenv("GROUP")
+	var at []string
+	for _, p := range strings.Split(os.Getenv("NODES"), ",") {
+		at = append(at, "127.0.0.1:"+p)
+	}
+	r := redis.NewClusterClient(&redis.ClusterOptions{Addrs: at})
+	count := int64(0)
+	for from := time.Now(); time.Since(from) < 4*time.Second; {
+		count++
+		for i := 0; i < 20; i++ {
+			if n := must(r.Incr(ctx, fmt.Sprintf("c%d", i)).Result()); n != count {
+				eq(n, count)
+			}
+		}
+	}
+	p := r.Pipeline()
+	for i := 0; i < 500; i++ {
+		p.Set(ctx, fmt.Sprintf("k%d", i), i, 0)
+	}
+	eq(len(must(p.Exec(ctx))), 500)
+	eq(must(r.Eval(ctx, "return redis.call('INCRBY', KEYS[1], ARGV[1])", []string{"{t}n"}, 5).Int()), 5)
+	must(r.TxPipelined(ctx, func(p redis.Pipeliner) error { p.Set(ctx, "{t}a", 1, 0); p.Incr(ctx, "{t}a"); return nil }))
+	eq(must(r.Get(ctx, "{t}a").Result()), "2")
+	eq(os.WriteFile(group+"/still", nil, 0o644), nil)
+	for {
+		if _, err := os.Stat(group + "/stopped"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(500 * time.Millisecond)
+	old := must(r.MasterForKey(ctx, "c0")).Options().Addr
+	pid := must(strconv.Atoi(string(must(os.ReadFile(group + "/" + strings.Split(old, ":")[1] + ".pid")))))
+	eq(must(os.FindProcess(pid)).Kill(), nil)
+	fine := 0
+	for from := time.Now(); fine < 50 && time.Since(from) < 30*time.Second; {
+		if r.Incr(ctx, "c0").Err() == nil {
+			fine++
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	eq(fine, 50)
+	eq(must(r.Get(ctx, "c0").Int64()) >= count+50, true)
+	fmt.Printf("go-redis with a cluster: %d checks\n", checks)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "clustered" {
+		clustered()
+		return
+	}
 	if len(os.Args) > 1 {
 		watched()
 		return
@@ -116,6 +169,27 @@ func main() {
 		eq(must(r.XAck(ctx, "st", "g", id).Result()), int64(1))
 		eq(must(r.JSONSet(ctx, "doc", "$", `{"a":[1,2]}`).Result()), "OK")
 		eq(must(r.JSONGet(ctx, "doc", "$.a[1]").Result()), "[2]")
+		eq(must(r.FTCreate(ctx, "shop", &redis.FTCreateOptions{OnHash: true, Prefix: []any{"p:"}}, &redis.FieldSchema{FieldName: "name", FieldType: redis.SearchFieldTypeText},
+			&redis.FieldSchema{FieldName: "price", FieldType: redis.SearchFieldTypeNumeric, Sortable: true}, &redis.FieldSchema{FieldName: "tags", FieldType: redis.SearchFieldTypeTag}).Result()), "OK")
+		r.HSet(ctx, "p:1", "name", "desk lamp", "price", 30, "tags", "light,small")
+		r.HSet(ctx, "p:2", "name", "floor lamp", "price", 90, "tags", "light")
+		if protocol == 2 { // this library only hands on what a server says in RESP 3
+			found := must(r.FTSearchWithArgs(ctx, "shop", "lamps @price:[$a 100]", &redis.FTSearchOptions{SortBy: []redis.FTSearchSortBy{{FieldName: "price", Desc: true}}, LimitOffset: 0, Limit: 5, Params: map[string]any{"a": 5}, DialectVersion: 2}).Result())
+			eq([]any{found.Total, found.Docs[0].ID, found.Docs[1].Fields["name"]}, []any{2, "p:2", "desk lamp"})
+			info := must(r.FTInfo(ctx, "shop").Result())
+			eq([]any{info.IndexName, info.NumDocs, len(info.Attributes)}, []any{"shop", 2, 3})
+			eq(len(must(r.FTTagVals(ctx, "shop", "tags").Result())), 2)
+			sums := must(r.FTAggregateWithArgs(ctx, "shop", "*", &redis.FTAggregateOptions{GroupBy: []redis.FTAggregateGroupBy{{Fields: []any{}, Reduce: []redis.FTAggregateReducer{{Reducer: redis.SearchCount, As: "n"}, {Reducer: redis.SearchSum, Args: []any{"@price"}, As: "all"}}}}}).Result())
+			eq([]any{len(sums.Rows), sums.Rows[0].Fields["n"], sums.Rows[0].Fields["all"]}, []any{1, "2", "120"})
+			eq(must(r.FTCreate(ctx, "near", &redis.FTCreateOptions{OnHash: true, Prefix: []any{"v:"}}, &redis.FieldSchema{FieldName: "v", FieldType: redis.SearchFieldTypeVector, VectorArgs: &redis.FTVectorArgs{HNSWOptions: &redis.FTHNSWOptions{Type: "FLOAT32", Dim: 2, DistanceMetric: "L2"}}}).Result()), "OK")
+			for i := 0; i < 5; i++ {
+				r.HSet(ctx, fmt.Sprint("v:", i), "v", []byte{0, 0, byte([]int{0, 0x80, 0, 0x40, 0x80}[i]), byte([]int{0, 0x3f, 0x40, 0x40, 0x40}[i]), 0, 0, 0, 0}) // i, 0
+			}
+			near := must(r.FTSearchWithArgs(ctx, "near", "*=>[KNN 2 @v $v AS far]", &redis.FTSearchOptions{Return: []redis.FTSearchReturn{{FieldName: "far"}}, SortBy: []redis.FTSearchSortBy{{FieldName: "far", Asc: true}}, Params: map[string]any{"v": []byte{0, 0, 0x50, 0x40, 0, 0, 0, 0}}, DialectVersion: 2}).Result())
+			eq([]any{near.Docs[0].ID, near.Docs[0].Fields["far"], near.Docs[1].ID}, []any{"v:3", "0.0625", "v:4"})
+			eq(must(r.FTDropIndex(ctx, "near").Result()), "OK")
+		}
+		eq(must(r.FTDropIndex(ctx, "shop").Result()), "OK")
 		eq(strings.HasPrefix(r.LPush(ctx, "k", 1).Err().Error(), "WRONGTYPE"), true)
 		keys := 0
 		for it := r.Scan(ctx, 0, "?", 0).Iterator(); it.Next(ctx); {

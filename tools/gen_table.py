@@ -6,7 +6,7 @@ acl users:2:an deluser:-3:an setuser:-3:an save:2:an load:2:an getuser:3:an whoa
 client tracking:-3:n kill:-3:an pause:-3:an unpause:2:an reply:3:n setinfo:4:n unblock:-3:an trackinginfo:2:n id:2:n caching:3:n setname:3:n no-touch:3:n info:2:n no-evict:3:an getname:2:n help:2 capa:-3:n list:-2:an getredir:2:n
 module load:-3:an unload:3:an help:2 list:2:an loadex:-3:an
 script flush:-2:n load:3:n debug:3:n exists:-3:n show:3:n kill:2:n help:2
-cluster nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2:an myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2
+cluster addslots:-3:a addslotsrange:-4:a bumpepoch:2:a count-failure-reports:3:a countkeysinslot:3 delslots:-3:a delslotsrange:-4:a failover:-2:a flushslot:-3:w flushslots:2:a forget:3:a getkeysinslot:4 help:2 info:2 keyslot:3 links:2 meet:-4:a myid:2 myshardid:2 nodes:2 replicas:3:a replicate:-3:a reset:-2:an saveconfig:2:a set-config-epoch:3:a setslot:-4:a shards:2 slaves:3:a slot-stats:-4 slots:2
 function restore:-3:wdn stats:2:n flush:-2:wn load:-3:wdn dump:2:n delete:3:wn help:2 kill:2:n list:-2:n
 slowlog len:2:a reset:2:a help:2 get:-2:a
 commandlog len:3:a reset:3:a help:2 get:4:a
@@ -86,6 +86,8 @@ dbsize 1 rF 0 0 0 server a
 object -2 r 2 2 1 generic o
 dump 2 r 1 1 1 generic o
 restore -4 wd 1 1 1 generic o
+restore-asking -4 wd 1 1 1 generic o
+migrate -6 wM 0 0 0 generic s
 sort -2 wdM 1 1 1 generic a
 sort_ro -2 rM 1 1 1 generic a
 flushdb -1 w 0 0 0 server a
@@ -340,6 +342,27 @@ tdigest.byrevrank -3 r 1 1 1 tdigest o
 tdigest.trimmed_mean 4 r 1 1 1 tdigest o
 tdigest.info 2 r 1 1 1 tdigest o
 tdigest._read_add -3 wd 1 1 1 tdigest o
+ft.create -5 wd 0 0 0 search a
+ft._createifnx -5 wd 0 0 0 search a
+ft.alter -6 wd 0 0 0 search a
+ft._alterifnx -6 wd 0 0 0 search a
+ft.dropindex -2 w 0 0 0 search a
+ft._dropindexifx -2 w 0 0 0 search a
+ft.aliasadd 3 wd 0 0 0 search a
+ft._aliasaddifnx 3 wd 0 0 0 search a
+ft.aliasupdate 3 wd 0 0 0 search a
+ft.aliasdel 2 w 0 0 0 search a
+ft._aliasdelifx 2 w 0 0 0 search a
+ft.search -3 r 0 0 0 search s
+ft.tagvals 3 r 0 0 0 search s
+ft.aliaslist 2 r 0 0 0 search s
+ft.explain -3 r 0 0 0 search s
+ft.explaincli -3 r 0 0 0 search s
+ft.info 2 r 0 0 0 search s
+ft._list -1 r 0 0 0 search s
+ft.config -2 r 0 0 0 search s
+ft.aggregate -3 r 0 0 0 search s
+ft.cursor -2 r 0 0 0 search s
 ts.create -2 wdF 1 1 1 timeseries o
 ts.alter -2 wd 1 1 1 timeseries o
 ts.add -4 wd 1 1 1 timeseries o
@@ -425,6 +448,7 @@ sql -2 rn 0 0 0 sql s
 cluster -2 0 0 0 0 server s
 readonly 1 F 0 0 0 connection s
 readwrite 1 F 0 0 0 connection s
+asking 1 F 0 0 0 connection s
 module -2 an 0 0 0 server s
 """
 flag={'w':'W','r':'R','d':'OOM','a':'ADM','p':'PUB','n':'NOS','b':'BLK','F':'FAST','M':'MOV','x':'NOAUTH','v':'SCR'}
@@ -433,7 +457,7 @@ rows=[]
 for l in T.strip().splitlines():
     p=l.split()
     n,ar,fl,a,b,c,g,s=p
-    v=''.join(x.capitalize() for x in n.replace('.','_').split('_'))
+    v=''.join(x.capitalize() for x in n.replace('.','_').replace('-','_').split('_'))
     fs=' | '.join(flag[x] for x in fl if x!='0') or '0'
     rows.append((n,v,ar,fs,a,b,c,g,s))
 out=['/// Every command: its name, how many arguments it takes, where its keys are, and how much of the',

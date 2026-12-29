@@ -1,0 +1,622 @@
+/// A small world for a cluster: servers with made-up keys, a made-up network and made-up time. Everything
+/// in it can break at any moment, and in the end all have to agree on who has which slot, and no key that
+/// was safe may be missing.
+namespace cluster
+
+const STEP: i64 = 25
+
+/// What a server has besides its rules.
+struct Box {
+    alive: bool = false
+    side: u64 = 0
+    file: str = ""
+    keys: Map<u64, u64>             // each key has a number, and belongs to a slot
+    offset: u64 = 1
+    from: u64 = NONE                // whom it copies from
+    heard: i64 = 0
+    linked: bool = false
+    due: i64 = 0
+}
+
+/// A connection, and what is on its way in both directions.
+struct Wire { a: u64, la: u64, va: u64, b: u64, lb: u64, vb: u64, there: Vec<(i64, Vec<u8>)>, back: Vec<(i64, Vec<u8>)> }
+
+struct World {
+    now: i64
+    r: std.rand.Rng
+    t: Terms
+    box: Vec<Box>
+    m: Vec<Mesh>
+    wires: Vec<Wire>
+    slow: u64
+    all: std.bytes.Bytes            // what they have logged
+    wrong: str
+    won: Vec<(u64, str)>            // epochs in which somebody was elected
+    owned: Map<u64, u64>            // slot and epoch: who has had it then
+    taken: Map<u64, bool>           // epochs that somebody has taken without a vote
+    safe: Map<u64, u64>             // keys that every member of a shard has had
+    next: u64
+}
+
+fn World.new(seed: u64, n: u64, timeout: i64) -> World {
+    let w = World { now: 1_000_000, r: std.rand.seeded(seed), t: Terms { timeout }, box: [], m: [], wires: [], slow: 30, all: std.bytes.Bytes.new(), wrong: "", won: [], owned: Map.new(), taken: Map.new(), safe: Map.new(), next: 0 }
+    for i in 0..n {
+        w.box.push(Box { keys: Map.new() })
+        let seed = w.r.next()
+        let m = Mesh.new("", "", w.now, seed, w.terms(i))
+        let (name, shard) = (m.new_name(), m.new_name())
+        w.m.push(Mesh.new(name, shard, w.now, seed + 1, w.terms(i)))
+        w.box[i].file = w.m[i].file()
+        w.start(i)
+    }
+    w
+}
+
+fn World.terms(w: World, i: u64) -> Terms { let t = w.t.clone(); t.port = 7000 + i; t.bus = 17_000 + i; t.ip = "10.0.0.${i + 1}"; t }
+
+fn World.start(mut w: World, i: u64) {
+    let seed = w.r.next()
+    let t = w.terms(i)
+    let m = try { Mesh.load(w.box[i].file, w.now, seed, t)? } catch { Torn { why } => { w.wrong = "a file cannot be read: $why"; return } }
+    w.box[i].alive = true
+    w.box[i].from = NONE
+    w.box[i].linked = false
+    w.box[i].due = w.now
+    w.m[i] = move m
+    w.adopt(i)
+    w.after(i)
+}
+
+fn World.stop(mut w: World, i: u64) {
+    w.box[i].alive = false
+    for k in 0..w.wires.len() { let x = w.wires[k]; if x.a == i { w.m[x.b].lost(x.lb, x.vb) } else if x.b == i { w.m[x.a].lost(x.la, x.va) } }
+    w.wires.retain { x => x.a != i && x.b != i }
+}
+
+fn slot_of(key: u64) -> u64 { key * 7919 % SLOTS }
+
+fn World.held(w: World, i: u64, j: u64) -> u64 { let n: u64 = 0; w.box[i].keys.for_each { _, s => if s == j { n += 1 } }; n }
+
+/// Keys that a server finds when it starts, or when it becomes a primary.
+fn World.adopt(mut w: World, i: u64) {
+    if w.m[i].is(ME, REPLICA) { return }
+    let count: Vec<u32> = Vec.filled(SLOTS, 0)
+    w.box[i].keys.for_each { _, s => count[s] += 1 }
+    w.m[i].adopt(count)
+    w.gates(i)
+}
+
+/// A primary forgets the keys of slots that others have.
+fn World.gates(mut w: World, i: u64) {
+    w.m[i].redraw = false
+    if w.m[i].is(ME, REPLICA) { return }
+    let n = w.box[i].keys.len()
+    let gone: Vec<u64> = []
+    w.box[i].keys.for_each { k, s => { let o = w.m[i].owner[s]; if o != ME && o != NONE && !w.m[i].coming.contains(s) { gone.push(k) } } }
+    for k in gone { let _ = w.box[i].keys.remove(k) }
+    if w.box[i].keys.len() != n { w.box[i].offset += 1 }
+}
+
+/// Does what a server has to do after everything it has heard.
+fn World.after(mut w: World, i: u64) {
+    w.m[i].settle()
+    let more = true
+    while more {
+        more = false
+        let deeds = std.mem.take(mut w.m[i].deeds)
+        for d in deeds {
+            match d {
+                .Follow { port, .. } => { w.box[i].from = if port >= 7000 && port < 7000 + w.m.len() { port - 7000 } else { NONE }; w.box[i].linked = false }
+                .Lead => { w.box[i].from = NONE }
+                .Flush => { w.box[i].keys.clear(); w.box[i].offset = 1 }
+                .Hold { .. } => { w.m[i].held(); more = true }
+                .Check => { w.adopt(i); more = true }
+                _ => {}
+            }
+        }
+        if w.m[i].redraw { w.gates(i) }
+        w.m[i].settle()
+    }
+    if w.m[i].dirty { w.m[i].dirty = false; w.m[i].sync = false; w.box[i].file = w.m[i].file() }
+    let news = std.mem.take(mut w.m[i].news)
+    for n in news {
+        if n.level > 0 { w.all.push_str("${w.now} $i ${n.text}\n") }
+        // Without a vote, two may take the same one before they hear of each other.
+        if n.text.starts_with("New configEpoch") || n.text.starts_with("configEpoch collision") { w.taken.insert(w.m[i].nodes[ME].epoch, true) }
+        if !n.text.starts_with("Failover election won") { continue }
+        let (e, name) = (w.m[i].nodes[ME].epoch, w.m[i].nodes[ME].name.clone())
+        for x in w.won { if x.0 == e && x.1 != name { w.wrong = "two were elected in epoch $e" } }
+        w.won.push((e, name))
+    }
+    // No slot is ever given to two by the same vote.
+    if w.m[i].is(ME, PRIMARY) && w.m[i].nodes[ME].count > 0 {
+        let e = w.m[i].nodes[ME].epoch
+        for j in [0u64, 5000, 9999, SLOTS - 1] {
+            if w.m[i].owner[j] != ME { continue }
+            let key = e * SLOTS + j
+            if (w.owned.lookup(key) ?? i) != i && !w.taken.contains(e) { w.wrong = "slot $j belongs to two servers in epoch $e: ${w.owned.lookup(key) ?? 0} and $i" }
+            w.owned.insert(key, i)
+        }
+    }
+}
+
+fn World.near(w: World, a: u64, b: u64) -> bool { w.box[a].alive && w.box[b].alive && w.box[a].side == w.box[b].side }
+
+/// Lets some time go by.
+fn World.step(mut w: World) {
+    w.now += STEP
+    let n = w.m.len()
+    // Replicas copy.
+    for i in 0..n {
+        if !w.box[i].alive { continue }
+        w.m[i].now = w.now
+        let b = w.box[i].from
+        if b != NONE && b != i && w.near(i, b) && (w.box[b].from == NONE || w.box[b].linked) {
+            if !w.box[i].linked || w.box[i].offset != w.box[b].offset { w.box[i].keys = w.box[b].keys.clone(); w.box[i].offset = w.box[b].offset }
+            w.box[i].linked = true
+            w.box[i].heard = w.now
+        } else { w.box[i].linked = false }
+        w.m[i].have(w.box[i].offset, if b == NONE { 0 } else if w.box[i].heard == 0 { std.i64.MAX / 4 } else { w.now - w.box[i].heard }, w.box[i].linked)
+    }
+    for i in 0..n {
+        if !w.box[i].alive { continue }
+        if w.box[i].due <= w.now { w.box[i].due = w.now + PACE; w.m[i].tick(w.now); w.after(i) }
+        w.connect(i)
+    }
+    for k in 0..w.wires.len() { w.carry(k) }
+    w.wires.retain { x => x.a != NONE }
+}
+
+fn World.connect(mut w: World, i: u64) {
+    for l in 0..w.m[i].links.len() {
+        let x = w.m[i].links[l]
+        if !x.live || x.open { continue }
+        let (ver, node) = (x.ver, x.node)
+        let to = w.m[i].nodes[node].bus.wrapping_sub(17_000)
+        if to >= w.m.len() || !w.box[to].alive { w.m[i].lost(l, ver); continue }
+        if !w.near(i, to) { continue }
+        let lb = w.m[to].come("10.0.0.${i + 1}", "10.0.0.${to + 1}")
+        w.wires.push(Wire { a: i, la: l, va: ver, b: to, lb, vb: w.m[to].links[lb].ver, there: [], back: [] })
+        w.m[i].reached(l, ver, "10.0.0.${to + 1}", "10.0.0.${i + 1}")
+        w.after(i)
+    }
+}
+
+/// Moves what there is on one connection.
+fn World.carry(mut w: World, k: u64) {
+    let (a, la, va, b, lb, vb) = (w.wires[k].a, w.wires[k].la, w.wires[k].va, w.wires[k].b, w.wires[k].lb, w.wires[k].vb)
+    if !w.near(a, b) { return }
+    if !w.m[a].links[la].live || w.m[a].links[la].ver != va || !w.m[b].links[lb].live || w.m[b].links[lb].ver != vb {
+        w.m[a].lost(la, va)
+        w.m[b].lost(lb, vb)
+        w.wires[k].a = NONE
+        return
+    }
+    for back in [false, true] {
+        let (from, lf, to, lt, vt) = if back { (b, lb, a, la, va) } else { (a, la, b, lb, vb) }
+        let d = std.mem.take(mut w.m[from].links[lf].tx)
+        let at = w.now + w.r.below(w.slow).to_i64()
+        if d.len() > 0 { if back { w.wires[k].back.push((at, d.into_vec())) } else { w.wires[k].there.push((at, d.into_vec())) } }
+        while true {
+            let q = if back { std.mem.take(mut w.wires[k].back) } else { std.mem.take(mut w.wires[k].there) }
+            let ready = q.len() > 0 && q[0].0 <= w.now
+            let d: Vec<u8> = if ready { (q.try_remove(0) ?? (0, [])).1 } else { [] }
+            if back { w.wires[k].back = move q } else { w.wires[k].there = move q }
+            if !ready { break }
+            w.m[to].hear(lt, vt, d)
+            w.after(to)
+        }
+    }
+}
+
+fn World.run(mut w: World, ms: i64) { for _ in 0..ms / STEP { if w.wrong.len() == 0 { w.step() } } }
+
+/// Which keys are with everybody who might lead their shard one day.
+fn World.count_safe(mut w: World) {
+    for i in 0..w.m.len() {
+        if !w.box[i].alive || !w.m[i].is(ME, PRIMARY) || !w.whole(i) { continue }
+        w.box[i].keys.for_each { k, s => if w.m[i].owner[s] == ME { w.safe.insert(k, s) } }
+    }
+}
+
+/// Whether all that belong to a primary are there and have everything.
+fn World.whole(w: World, i: u64) -> bool {
+    let name = w.m[i].nodes[ME].name.clone()
+    for k in 0..w.m.len() {
+        let b = w.m[k].nodes[ME].boss
+        if k == i || b == NONE || w.m[k].nodes[b].name != name { continue }
+        if !w.near(i, k) || !w.box[k].linked || w.box[k].from != i || w.box[k].offset != w.box[i].offset { return false }
+    }
+    // Somebody who is away may still believe that it leads this shard.
+    for k in 0..w.m.len() { if k != i && w.m[k].is(ME, PRIMARY) && w.m[k].nodes[ME].shard == w.m[i].nodes[ME].shard { return false } }
+    true
+}
+
+/// A client writes a key wherever that is taken.
+fn World.write(mut w: World) {
+    let k = w.next
+    w.next += 1
+    let i = w.r.below(w.m.len())
+    let s = slot_of(k)
+    if !w.box[i].alive || !w.m[i].up || !w.m[i].is(ME, PRIMARY) || w.m[i].owner[s] != ME || w.m[i].leaving.contains(s) { return }
+    w.box[i].keys.insert(k, s)
+    w.box[i].offset += 1
+}
+
+fn World.ask(mut w: World, i: u64, line: str) -> str { w.say(i, line, false) }
+
+fn World.say(mut w: World, i: u64, line: str, boss: bool) -> str {
+    let d = std.bytes.Bytes.new()
+    let s: Vec<engine.Span> = []
+    engine.note_arg(mut d, mut s, "CLUSTER")
+    let q = line.split(" ")
+    for x in q { engine.note_arg(mut d, mut s, x) }
+    let o = engine.Out.new(false)
+    w.m[i].now = w.now
+    let f = Facts { keys: w.box[i].keys.len(), caller: "a test", boss }
+    if q[0] == "SETSLOT" { f.held = w.held(i, engine.parse_uint(q[1]) ?? 0) }
+    try { if !w.m[i].ask(engine.Args { d, v: s }, f, mut o)? { o.err("ERR no such thing") } } catch { engine.Bad { msg } => o.err(msg) }
+    if q[0] == "SETSLOT" && !boss && o.b.byte(0) == '+' {
+        // Replicas hear of it before anything else.
+        for k in 0..w.m.len() { if w.box[k].from == i && w.box[k].linked && w.near(i, k) { let _ = w.say(k, line, true) } }
+    }
+    w.after(i)
+    std.bytes.Bytes.into_str_lossy(move o.b)
+}
+
+/// Makes a cluster the way valkey-cli does.
+fn World.create(mut w: World, leads: u64) -> str {
+    let v: Vec<u64> = []
+    for i in 0..leads { v.push(SLOTS * i / leads) }
+    w.share(v)
+}
+
+/// The same with slots given out from certain ones on.
+fn World.share(mut w: World, v: Vec<u64>) -> str {
+    let (n, leads) = (w.m.len(), v.len())
+    for i in 0..leads {
+        let x = w.ask(i, "ADDSLOTSRANGE ${v[i]} ${if i + 1 < leads { v[i + 1] - 1 } else { SLOTS - 1 }}")
+        if x != "+OK\r\n" { return x }
+    }
+    for i in 0..n { let _ = w.ask(i, "SET-CONFIG-EPOCH ${i + 1}") }
+    for i in 1..n { let _ = w.ask(i, "MEET 10.0.0.1 7000") }
+    for _ in 0..200 {
+        w.run(100)
+        let all = true
+        for m in w.m { if m.known != n || m.nodes[ME].boss != NONE { all = false }; for x in m.nodes { if (x.flags & GREETING) != 0 { all = false } } }
+        if all { break }
+    }
+    for i in leads..n {
+        let x = w.ask(i, "REPLICATE ${w.m[i % leads].nodes[ME].name}")
+        if x != "+OK\r\n" { return x }
+    }
+    w.settled(60_000)
+}
+
+/// Runs until all is well, and says what is not when that takes too long.
+fn World.settled(mut w: World, ms: i64) -> str {
+    let why = ""
+    for _ in 0..ms / 500 {
+        w.run(500)
+        why = w.trouble()
+        if w.wrong.len() > 0 { return "${w.wrong}\n${last_words(w.all)}" }
+        if why.len() == 0 { return "" }
+    }
+    "$why\n${last_words(w.all)}"
+}
+
+fn last_words(d: [u8]) -> str { std.text.from_utf8_lossy(d[d.len().saturating_sub(4000)..d.len()]) }
+
+/// What is not as it should be: everybody knows everybody, all slots are served, and all agree by whom.
+fn World.trouble(w: World) -> str {
+    let n = w.m.len()
+    let first: Vec<str> = []
+    for i in 0..n {
+        let m = w.m[i]
+        if !w.box[i].alive { continue }
+        if !m.up { return "$i does not serve" }
+        if m.known != n { return "$i knows ${m.known} members" }
+        for k in 0..m.nodes.len() {
+            let x = m.nodes[k]
+            if !x.live { continue }
+            if (x.flags & (DOUBT | FAILED | GREETING | NOADDR)) != 0 && w.box[x.bus - 17_000].alive { return "$i finds ${x.bus - 17_000} ${flag_names(x.flags)}" }
+        }
+        if m.is(ME, REPLICA) && !w.box[i].linked { return "$i does not copy" }
+        if m.is(ME, REPLICA) && m.nodes[ME].count > 0 { return "$i is a replica with slots" }
+        let own: Vec<str> = []
+        for j in 0..SLOTS { let o = m.owner[j]; if o == NONE { return "$i knows nobody for slot $j" }; if j % 64 == 0 || o != m.owner[j - 1] { own.push("$j ${m.nodes[o].name}") } }
+        if first.len() == 0 { first = own } else if first != own { return "$i sees other owners" }
+        for x in m.nodes { if x.live && x.boss != NONE && m.nodes[x.boss].boss != NONE { return "$i sees a replica of a replica" } }
+    }
+    ""
+}
+
+fn World.said(w: World, what: str) -> bool { std.text.from_utf8_lossy(w.all).contains(what) }
+fn World.leads(w: World, i: u64) -> bool { w.m[i].is(ME, PRIMARY) }
+fn World.name(w: World, i: u64) -> str { w.m[i].nodes[ME].name.clone() }
+
+/// Moves a slot, step by step, as valkey-cli does. Stops anywhere when `stop` says so.
+fn World.move_slot(mut w: World, j: u64, a: u64, b: u64, stop: u64) {
+    let step: u64 = 0
+    let old = w.name(a)
+    let new = w.name(b)
+    if !w.leads(a) || !w.leads(b) || w.m[a].owner[j] != ME || a == b { return }
+    if w.box[b].alive { if w.ask(b, "SETSLOT $j IMPORTING $old") != "+OK\r\n" { return } } else { return }
+    if stop == 1 { return }
+    if !w.box[a].alive || w.ask(a, "SETSLOT $j MIGRATING $new") != "+OK\r\n" || stop == 2 { return }
+    let v: Vec<u64> = []
+    w.box[a].keys.for_each { k, s => if s == j { v.push(k) } }
+    for k in v {
+        w.run(STEP * 2)
+        if (stop == 3 && step > 0) || !w.near(a, b) || w.wrong.len() > 0 { return }
+        // Both have to be the ones they were.
+        if !w.leads(a) || !w.leads(b) || w.m[a].owner[j] != ME || !w.m[b].coming.contains(j) || !w.whole(b) { return }
+        w.box[b].keys.insert(k, j)
+        w.box[b].offset += 1
+        w.step()
+        if !w.whole(b) { return }
+        let _ = w.box[a].keys.remove(k)
+        w.box[a].offset += 1
+        step += 1
+    }
+    if !w.box[b].alive || !w.leads(b) || w.ask(b, "SETSLOT $j NODE $new") != "+OK\r\n" || stop == 4 { return }
+    if !w.box[a].alive || !w.leads(a) { return }
+    let _ = w.ask(a, "SETSLOT $j NODE $new")
+}
+
+/// Ends all moves that were broken off, as `valkey-cli --cluster fix` does.
+fn World.fix(mut w: World) -> str {
+    for j in 0..SLOTS {
+        let open = false
+        let lead = NONE
+        let have: Vec<u64> = []
+        for i in 0..w.m.len() {
+            if !w.leads(i) { continue }
+            if w.m[i].leaving.contains(j) || w.m[i].coming.contains(j) { open = true }
+            if w.m[i].owner[j] == ME { if lead != NONE { return "slot $j has two owners" }; lead = i }
+        }
+        if lead == NONE { return "slot $j has no owner" }
+        if j % 1024 != 0 && !open && w.now % 2 == 3 { continue }
+        for i in 0..w.m.len() { if w.leads(i) && i != lead && w.box[i].keys.len() > 0 && w.held(i, j) > 0 { have.push(i) } }
+        if !open && have.len() == 0 { continue }
+        let new = w.name(lead)
+        for i in have {
+            let v: Vec<u64> = []
+            w.box[i].keys.for_each { k, s => if s == j { v.push(k) } }
+            for k in v { w.box[lead].keys.insert(k, j); w.box[lead].offset += 1; let _ = w.box[i].keys.remove(k); w.box[i].offset += 1 }
+        }
+        for i in 0..w.m.len() { if w.leads(i) { let _ = w.ask(i, "SETSLOT $j STABLE"); let _ = w.ask(i, "SETSLOT $j NODE $new") } }
+    }
+    ""
+}
+
+/// Whether every key that was safe is still with the owner of its slot.
+fn World.missing(w: World) -> str {
+    let why = ""
+    w.safe.for_each { k, s =>
+        for i in 0..w.m.len() { if w.leads(i) && w.box[i].alive && w.m[i].owner[s] == ME && !w.box[i].keys.contains(k) { why = "key $k of slot $s is gone from $i" } }
+    }
+    if why.len() > 0 { "$why\n${last_words(w.all)}" } else { "" }
+}
+
+test "servers that meet find each other, and share the slots" {
+    let w = World.new(1, 6, 2000)
+    assert w.create(3) == ""
+    w.run(20_000)
+    assert w.trouble() == ""
+    assert !w.said("possibly failing")
+    assert w.ask(0, "FORGET ${w.name(0)}") == "-ERR I tried hard but I can't forget myself...\r\n"
+    assert w.ask(4, "FORGET ${w.name(1)}") == "-ERR Can't forget my master!\r\n"
+    assert w.ask(0, "ADDSLOTS 0") == "-ERR Slot 0 is already busy\r\n"
+    assert w.ask(0, "FAILOVER") == "-ERR You should send CLUSTER FAILOVER to a replica\r\n"
+}
+
+test "a replica takes over from a primary that is gone, and that follows it when it is back" (seed: u64) {
+    let w = World.new(seed, 6, 2000)
+    assert w.create(3) == ""
+    w.stop(0)
+    w.run(10_000)
+    assert w.leads(3)
+    assert w.m[3].nodes[ME].count == SLOTS / 3
+    w.start(0)
+    assert w.settled(60_000) == ""
+    assert !w.leads(0)
+}
+
+test "less than half of all primaries do nothing, and serve nothing" (seed: u64) {
+    let w = World.new(seed, 6, 2000)
+    assert w.create(3) == ""
+    w.box[0].side = 1
+    w.box[4].side = 1
+    w.run(20_000)
+    assert !w.m[0].up
+    assert w.leads(3) && !w.leads(4)
+    w.box[0].side = 0
+    w.box[4].side = 0
+    assert w.settled(60_000) == ""
+    assert !w.leads(0) && w.leads(3)
+}
+
+test "a failover that somebody wants loses nothing, and needs no majority with TAKEOVER" (seed: u64) {
+    let w = World.new(seed, 6, 2000)
+    assert w.create(3) == ""
+    assert w.ask(3, "FAILOVER") == "+OK\r\n"
+    assert w.settled(10_000) == ""
+    assert w.leads(3) && !w.leads(0)
+    assert w.ask(0, "FAILOVER FORCE") == "+OK\r\n"
+    assert w.settled(10_000) == ""
+    assert w.leads(0) && !w.leads(3)
+    w.stop(0)
+    w.stop(1)
+    w.run(5000)
+    assert w.ask(3, "FAILOVER TAKEOVER") == "+OK\r\n"
+    assert w.ask(4, "FAILOVER TAKEOVER") == "+OK\r\n"
+    w.run(10_000)
+    assert w.leads(3) && w.leads(4)
+    w.start(0)
+    w.start(1)
+    assert w.settled(60_000) == ""
+}
+
+test "a primary without replicas gets one from a primary that has two" (seed: u64) {
+    let w = World.new(seed, 7, 2000)
+    assert w.create(3) == ""
+    // 0 has 3 and 6. The replica of 1 goes for good.
+    w.stop(4)
+    w.run(30_000)
+    let of: u64 = 0
+    for i in [3u64, 6] { if w.m[i].nodes[w.m[i].nodes[ME].boss].name == w.name(1) { of += 1 } }
+    assert of == 1
+}
+
+test "a slot moves, and all hear of it" (seed: u64) {
+    let w = World.new(seed, 6, 2000)
+    assert w.share([0, 40, 8000]) == ""
+    for _ in 0..60_000 { w.write() }
+    w.run(1000)
+    w.count_safe()
+    let n = w.safe.len()
+    assert n > 0
+    for j in 0..5 { w.move_slot(j * 7, 0, 1, 0) }
+    assert w.settled(20_000) == ""
+    for j in 0..5 { assert w.m[5].nodes[w.m[5].owner[j * 7]].name == w.name(1) }
+    assert w.missing() == ""
+    // After the last one, the old owner has nothing left to do but help.
+    for j in 0..40 { w.move_slot(j, 0, 1, 0) }
+    assert !w.leads(0)
+    assert w.settled(20_000) == ""
+    assert !w.leads(3)
+    assert w.missing() == ""
+}
+
+test "whatever breaks, no slot has two owners, all agree in the end, and nothing that was safe is lost" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let leads = 3 + r.below(2)
+    let n = leads * 2 + r.below(3)
+    let w = World.new(seed, n, 2000)
+    w.slow = 1 + r.below(200)
+    let first = w.create(leads)
+    assert first == ""
+    for _ in 0..16 {
+        for _ in 0..200 { w.write() }
+        w.run(500)
+        w.count_safe()
+        // At least one member of every shard stays, and most primaries.
+        let i = r.below(n)
+        let dead: u64 = 0
+        for b in w.box { if !b.alive { dead += 1 } }
+        match r.below(14) {
+            0 | 1 | 2 => if w.box[i].alive { if dead == 0 { w.stop(i) } } else { w.start(i) }
+            3 => if w.box[i].alive { w.stop(i); w.start(i) }
+            4 | 5 => for b in mut w.box { b.side = if r.below(4) == 0 { 1 } else { 0 } }
+            6 => { let _ = w.ask(i, "FAILOVER") }
+            7 => { let _ = w.ask(i, "FAILOVER FORCE") }
+            8 | 9 | 10 | 11 | 12 => {
+                let j = slot_of(r.below(w.next))
+                let (a, b) = (NONE, NONE)
+                for k in 0..n { let x = (k + i) % n; if w.box[x].alive && w.leads(x) && w.m[x].up { if w.m[x].owner[j] == ME { a = x } else { b = x } } }
+                if a != NONE && b != NONE { w.move_slot(j, a, b, r.below(8)) }
+            }
+            _ => for b in mut w.box { b.side = 0 }
+        }
+        w.run(r.below(15_000).to_i64())
+        assert w.wrong == ""
+    }
+    for b in mut w.box { b.side = 0 }
+    for i in 0..n { if !w.box[i].alive { w.start(i) } }
+    let left = w.settled(120_000)
+    assert left == ""
+    let fixed = w.fix()
+    assert fixed == ""
+    let left = w.settled(60_000)
+    assert left == ""
+    let gone = w.missing()
+    assert gone == ""
+}
+
+test "nonsense on the bus does no harm" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let w = World.new(seed, 4, 2000)
+    assert w.create(3) == ""
+    // What they really say to each other, and then with some bytes changed.
+    let real: Vec<Vec<u8>> = []
+    let kinds: Vec<std.bytes.Bytes> = [w.m[0].head(K_FAIL), w.m[0].head(K_UPDATE), w.m[0].head(K_PUBLISH), w.m[0].head(K_ASK_VOTE), w.m[0].head(K_VOTE), w.m[0].head(K_HANDOVER), w.m[0].head(K_MODULE), short_head(K_SPUBLISH), w.m[3].head(K_ASK_VOTE)]
+    kinds[0].push_bytes(w.m[0].nodes[2].name)
+    kinds[1].push_u64_be(99)
+    kinds[1].push_bytes(w.m[0].nodes[2].name)
+    for _ in 0..BITS { kinds[1].push_byte(170) }
+    for k in [2u64, 7] { kinds[k].push_u32_be(3); kinds[k].push_u32_be(2); kinds[k].push_bytes("abcde") }
+    for _ in 0..13 { kinds[6].push_byte(0) }
+    for b in mut kinds { b.put_u32_be(H_LEN, b.len().to_u32()); real.push(engine.own(b)) }
+    let l = w.m[0].nodes[1].out
+    for k in [K_PING, K_PONG, K_MEET] {
+        w.m[0].links[l].tx.clear()
+        w.m[0].ping(l, k)
+        real.push(engine.own(w.m[0].links[l].tx))
+    }
+    for _ in 0..300 {
+        let d = real[r.below(real.len())].clone()
+        for _ in 0..r.below(6) {
+            // The places that say how much there is are the most interesting.
+            let at = match r.below(4) { 0 => r.below(d.len()), 1 => r.below(16), 2 => std.num.min(H_EXTRAS + r.below(48), d.len() - 1), _ => std.num.min(HEAD + r.below(200), d.len() - 1) }
+            d[at] = r.below(256).to_u8()
+        }
+        if r.below(3) == 0 { let n = d.len(); d[4] = 0; d[5] = (n >> 16).to_u8(); d[6] = ((n >> 8) & 255).to_u8(); d[7] = (n & 255).to_u8() }
+        let i = 1 + r.below(3)
+        let l = if r.below(2) == 0 { w.m[i].come("10.0.0.9", "10.0.0.${i + 1}") } else { let l = w.m[i].nodes[w.m[i].find(w.name(0)) ?? 0].inn; if l == NONE { w.m[i].come("10.0.0.1", "") } else { l } }
+        let ver = w.m[i].links[l].ver
+        w.m[i].hear(l, ver, d)
+        w.after(i)
+        if r.below(10) == 0 { w.run(100) }
+        let text = w.m[i].file()
+        let again = try { let _ = Mesh.load(text, w.now, 1, w.terms(i))?; "" } catch { Torn { why } => why.clone() }
+        assert again == ""
+    }
+}
+
+test "a message is as long as it says" {
+    let w = World.new(5, 2, 2000)
+    let b = w.m[0].head(K_PING)
+    assert b.len() == HEAD
+    let g = std.bytes.Bytes.new()
+    w.m[0].rumor(mut g, 0)
+    assert g.len() == RUMOR
+    let x = std.bytes.Bytes.new()
+    assert w.m[0].extras(mut x) == 1
+    assert x.len() == 48
+    assert !sound(b, K_FAIL, false)
+    assert next_len("RCmb", MOST) == 0
+    assert next_len("RCmx", MOST) == NONE
+    assert next_len("GET / HTTP/1.1\r\n", MOST) == NONE
+}
+
+test "what the file says is what was known, and a file with nonsense in it is not taken" {
+    let w = World.new(2, 6, 2000)
+    assert w.create(3) == ""
+    let _ = w.ask(0, "SETSLOT 5 MIGRATING ${w.name(1)}")
+    let _ = w.ask(0, "SETSLOT 16000 IMPORTING ${w.name(2)}")
+    let text = w.m[0].file()
+    let m = try { Mesh.load(text, w.now, 1, w.terms(0))? } catch { Torn { .. } => { assert false; return } }
+    assert m.leaving.lookup(5) == m.find(w.name(1))
+    assert m.coming.lookup(16_000) == m.find(w.name(2))
+    let again = m.file().split("\n")
+    for line in text.split("\n") {
+        if line.len() == 0 || line.starts_with("vars") { continue }
+        let same = false
+        for x in again { let (p, q) = (x.split(" "), line.split(" ")); if p[0] == q[0] && p.len() > 7 && p.len() == q.len() && p[1] == q[1] && p[3] == q[3] && p[6] == q[6] && (p.len() < 9 || p[8] == q[8]) { same = true } }
+        assert same
+    }
+    for x in ["", "abc", text.replace("myself", "nobody"), text.replace("0-5460", "0-99999"), text.replace("master", "magic"), "$text${text.split("\n")[0]}\n"] {
+        let ok = try { let _ = Mesh.load(x, w.now, 1, w.terms(0))?; true } catch { Torn { .. } => false }
+        assert !ok
+    }
+    // The way Valkey 7 and older wrote it.
+    let old = "07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30004@31004 slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 4 connected\ne7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,host1 myself,master - 0 0 1 connected 0-5460 [77->-07c37dfeb235213a872192d90877d0cd55635b91]\nvars currentEpoch 6 lastVoteEpoch 0\n"
+    let m = try { Mesh.load(old, w.now, 1, w.terms(0))? } catch { Torn { .. } => { assert false; return } }
+    assert m.nodes[ME].count == 5461 && m.epoch == 6 && m.known == 2
+}
+
+test "addresses" {
+    for x in ["1.2.3.4", "::1", "fe80::1", "1:2:3:4:5:6:7:8", "::ffff:1.2.3.4", "::"] { assert plain_ip(x) == x }
+    for x in ["", "1.2.3", "1.2.3.256", "1.2.3.04", "a.b.c.d", "1:2", ":::", "1::2::3", "1:2:3:4:5:6:7:8:9", "12345::", "host"] { assert plain_ip(x) == "" }
+}

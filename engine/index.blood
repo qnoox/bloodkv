@@ -1,0 +1,806 @@
+/// A search index over the keys of one shard, and how it follows them.
+///
+/// Every document has a row, a small number, and everything else is about rows: which words, tags and
+/// numbers lead to them (`terms.blood`), and in the row itself what has to be taken out again when the
+/// document changes. Whatever happens to a key goes through `changed` and `drop_at`, and both call
+/// `follow` here while there is an index at all; no command knows about indexes.
+///
+/// An index is never written down, only the commands that made it are. It is made again from the data,
+/// in the background and a slice at a time.
+namespace engine
+
+/// `b` in_sorted the numbers of the document, its tags, then from `text` on its words with their positions.
+struct Row { at: u32, text: u32, b: Vec<u8>, print: u64, seq: u64, due: i64, score: f32, most: u32 }
+
+/// When a document, or a field of it, runs out.
+@derive(Copy) struct Lapse { t: i64, row: u32 }
+
+struct Trouble { n: u64, why: str, key: Vec<u8> }
+
+pub struct Index {
+    def: Def
+    rows: Vec<Row>
+    free: Vec<u32>
+    lens: Vec<u32>          // words in the texts of each row
+    live: Vec<u64>          // rows in use
+    n: u64
+    total: u64              // sum of `lens`
+    terms: Terms
+    ranks: Vec<Ranks>       // for each NUMERIC or GEO field
+    cols: Vec<Vec<f64>>     // for those NUMERIC fields that are SORTABLE: the number of each row, NAN for none
+    clouds: Vec<VecSet>     // for each VECTOR field
+    shapes: Vec<Shape>
+    todo: u64               // entries of the table below this one are still to be looked at
+    again: bool             // also those that are in it: the definition has changed
+    due: Vec<Lapse>           // a heap, the earliest first; may name times that no longer hold
+    bytes: u64              // the blocks of the rows
+    fixed: u64              // what the definition takes
+    trouble: Trouble
+    each: Vec<Trouble>      // for each field
+    waiting: Vec<Waiting>   // cursors, in shard 0
+}
+
+/// An aggregate whose rows were not all fetched, until `due`.
+struct Waiting { id: u64, tour: Tour, mem: u64, due: i64 }
+
+const WAITING_MAX: u64 = 128
+
+/// Drops the cursors that nobody came back to.
+fn Index.tidy(mut x: Index, now: i64) {
+    let i: u64 = 0
+    while i < x.waiting.len() { if x.waiting[i].due <= now { let _ = x.waiting.swap_remove(i) catch { _ => return } } else { i += 1 } }
+}
+
+fn Index.none() -> Index {
+    Index {
+        def: Def.none(), rows: [], free: [], lens: [], live: [], n: 0, total: 0, terms: Terms.new(), ranks: [], cols: [], clouds: [], shapes: [], todo: 0, again: false, due: [], bytes: 0, fixed: 0,
+        trouble: Trouble { n: 0, why: "", key: [] }, each: [], waiting: []
+    }
+}
+
+pub fn Index.new(move def: Def) -> Index {
+    let x = Index.none()
+    x.widen(move def)
+    x
+}
+
+/// Takes a definition with the same fields as before, and maybe more after them.
+fn Index.widen(mut x: Index, move def: Def) {
+    while x.ranks.len() < def.count(.Num) + def.count(.Geo) { x.ranks.push(Ranks.new()); x.cols.push([]) }
+    while x.each.len() < def.fields.len() { x.each.push(Trouble { n: 0, why: "", key: [] }) }
+    for f in def.fields { if f.kind == .Num && f.sorts && x.cols[f.no].len() < x.rows.len() { x.cols[f.no] = Vec.filled(x.rows.len(), std.f64.NAN) } }
+    for f in def.fields { if f.kind == .Vec && f.no == x.clouds.len() { x.clouds.push(f.shape.cloud()); x.shapes.push(f.shape) } }
+    x.fixed = def.mem()
+    x.def = move def
+}
+
+pub fn Index.mem(x: Index) -> u64 {
+    let n = x.bytes + x.fixed + x.terms.mem() + block(x.rows.cap() * std.mem.size_of<Row>()) + block(x.free.cap() * 4) + block(x.lens.cap() * 4)
+        + block(x.live.cap() * 8) + block(x.due.cap() * std.mem.size_of<Lapse>())
+    for r in x.ranks { n += r.mem() }
+    for c in x.cols { n += block(c.cap() * 8) }
+    for c in x.clouds { n += c.mem() }
+    for y in x.waiting { n += y.mem }
+    n
+}
+
+/// What a document is to an index, read but not yet noted.
+struct Draft {
+    b: Vec<u8>                 // numbers, as in `Row.b`
+    nums: Vec<(u64, f64)>      // which list, which number
+    tags: Vec<Vec<u8>>         // with what is in front, see `Term`
+    vecs: Vec<(u64, Vec<u8>)>  // which VECTOR field
+    text: Vec<u8>
+    cuts: Vec<(u32, u32, u32)> // field, from, to
+    english: bool
+    score: f32
+}
+
+/// Why a document is not in the index.
+struct Unfit { field: u64, why: str }
+
+fn tag_name_of(kind: u8, field: u64, t: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(3 + t.len())
+    v.push(kind)
+    v.push((field >> 8).to_u8())
+    v.push((field & 255).to_u8())
+    v.push_bytes(t)
+    v
+}
+
+const TAG_MAX: u64 = 4096
+
+/// The tags in a text: cut at the separator, without blanks around them. Without one, as in JSON, the text is
+/// a tag as it is.
+fn Draft.put_tags(mut d: Draft, x: Field, field: u64, t: [u8]) {
+    if x.sep == 0 { let w = t[0..std.num.min(t.len(), TAG_MAX)]; d.tags.push(if x.cased { tag_name_of(T_TAG, field, w) } else { tag_name_of(T_TAG, field, folded(w)) }); return }
+    if t.len() == 0 { if x.empty { d.tags.push(tag_name_of(T_TAG, field, t)) }; return }
+    let from: u64 = 0
+    loop {
+        let to = from
+        while to < t.len() && t[to] != x.sep { to += 1 }
+        d.put_tag(x, field, t[from..to])
+        if to >= t.len() { return }
+        from = to + 1
+    }
+}
+
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+fn trimmed(t: [u8]) -> [u8] from { t } {
+    let a: u64 = 0
+    let b = t.len()
+    while a < b && blank(t[a]) { a += 1 }
+    while b > a && blank(t[b - 1]) { b -= 1 }
+    t[a..b]
+}
+
+fn Draft.put_tag(mut d: Draft, x: Field, field: u64, t: [u8]) {
+    let w = trimmed(t)
+    if w.len() == 0 && !x.empty { return }
+    let w = w[0..std.num.min(w.len(), TAG_MAX)]
+    d.tags.push(if x.cased { tag_name_of(T_TAG, field, w) } else { tag_name_of(T_TAG, field, folded(w)) })
+}
+
+fn Draft.put_text(mut d: Draft, field: u64, t: [u8]) {
+    let from = d.text.len().to_u32()
+    d.text.push_bytes(t)
+    d.cuts.push((field.to_u32(), from, d.text.len().to_u32()))
+}
+
+/// `lon,lat` or `lon lat`, as a number that keeps near places near each other.
+fn place_num(t: [u8]) -> f64 fails { Unfit } {
+    let i: u64 = 0
+    while i < t.len() && t[i] != ',' && t[i] != ' ' { i += 1 }
+    if i == t.len() { fail Unfit { field: 0, why: "SEARCH_GEO_FORMAT_BAD Invalid lon/lat format. Use \"lon lat\" or \"lon,lat\"" } }
+    let lon = parse_float(t[0..i]) ?? std.f64.NAN
+    let lat = parse_float(trimmed(t[i + 1..t.len()])) ?? std.f64.NAN
+    if lon.is_nan() || lat.is_nan() { fail Unfit { field: 0, why: "SEARCH_GEO_FORMAT_BAD Invalid lon/lat format. Use \"lon lat\" or \"lon,lat\"" } }
+    if !(lon >= -180.0 && lon <= 180.0 && lat >= 0.0 - GEO_LAT && lat <= GEO_LAT) { fail Unfit { field: 0, why: "SEARCH_GENERIC Invalid geo coordinates: ${std.text.fmt_f64_fixed(lon, 6)}, ${std.text.fmt_f64_fixed(lat, 6)}" } }
+    geo_encode(lon, lat, GEO_LAT, 26).to_f64()
+}
+
+/// Notes one value of a field that is a text.
+fn Draft.put_value(mut d: Draft, x: Field, field: u64, t: [u8]) fails { Unfit } {
+    match x.kind {
+        .Text => d.put_text(field, t)
+        .Tag => d.put_tags(x, field, t)
+        .Num => {
+            let v = parse_float(t) ?? fail Unfit { field, why: "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value: '${shown(t)}'" }
+            d.nums.push((x.no, v))
+        }
+        .Geo => { let v = try { place_num(t)? } catch { Unfit { why, .. } => fail Unfit { field, why } }; d.nums.push((x.no, v)) }
+        .Vec => d.put_vec(x, field, t)?
+    }
+}
+
+const NO_STR: str = "SEARCH_GENERIC Invalid JSON type: String type can represent only TEXT, TAG, GEO or GEOMETRY field"
+const NO_NUM: str = "SEARCH_GENERIC Invalid JSON type: Numeric type can represent only NUMERIC field"
+const NO_BOOL: str = "SEARCH_GENERIC Invalid JSON type: Boolean type can be represent only TAG field"
+const NO_OBJ: str = "SEARCH_GENERIC Invalid JSON type: Object type can represent only GEOMETRY fields"
+
+/// Notes what a path of a document leads to. False when there is nothing.
+fn Draft.put_json(mut d: Draft, x: Field, field: u64, doc: Doc) -> bool fails { Unfit } {
+    if x.kind == .Vec { return d.put_vec_json(x, field, doc)? }
+    let v = try { doc.find(x.path)? } catch { Bad { .. } => { return false } }
+    if v.len() == 0 { return false }
+    if v.len() == 1 {
+        let at = v[0].at
+        match doc.cells[at.to_u64()].tag {
+            .Str => { if x.kind == .Num { fail Unfit { field, why: NO_STR } }; let t = doc.words(at); d.put_value(x, field, t)? }
+            .Int | .Big | .Num => { if x.kind != .Num { fail Unfit { field, why: NO_NUM } }; d.nums.push((x.no, num_of(doc.cells[at.to_u64()]))) }
+            .Yes | .No => { if x.kind != .Tag { fail Unfit { field, why: NO_BOOL } }; d.put_tags(x, field, if doc.cells[at.to_u64()].tag == .Yes { "true" } else { "false" }) }
+            .Obj => fail Unfit { field, why: NO_OBJ }
+            .Arr => { let l: Vec<u32> = []; for i in 0..doc.count(at) { l.push(doc.item(at, i)) }; d.put_many(x, field, doc, l)? }
+            .Null | .Dead => {}
+        }
+        return true
+    }
+    let l: Vec<u32> = []
+    for s in v { l.push(s.at) }
+    d.put_many(x, field, doc, l)?
+    true
+}
+
+fn Draft.put_many(mut d: Draft, x: Field, field: u64, doc: Doc, l: [u32]) fails { Unfit } {
+    for at in l {
+        match doc.cells[at.to_u64()].tag {
+            .Null | .Dead => {}
+            .Str => {
+                if x.kind == .Num { fail Unfit { field, why: "SEARCH_GENERIC NUMERIC fields can only contain numeric or nulls" } }
+                let t = doc.words(at)
+                d.put_value(x, field, t)?
+            }
+            .Int | .Big | .Num => {
+                if x.kind != .Num { fail Unfit { field, why: "SEARCH_GENERIC TEXT/TAG fields can only contain strings or nulls" } }
+                d.nums.push((x.no, num_of(doc.cells[at.to_u64()])))
+            }
+            _ => fail Unfit { field, why: if x.kind == .Num { "SEARCH_GENERIC NUMERIC fields can only contain numeric or nulls" } else { "SEARCH_GENERIC TEXT/TAG fields can only contain strings or nulls" } }
+        }
+    }
+}
+
+/// Reads the document at entry `i` of database 0 as an index wants it.
+fn Shard.draft(s: Shard, f: Def, i: u64, now: i64) -> Draft fails { Unfit } {
+    let d = Draft { b: [], nums: [], tags: [], vecs: [], text: [], cuts: [], english: f.english(), score: f.score.to_f32() }
+    for k in 0..f.fields.len() {
+        if f.fields[k].noindex { // it still has to be of the right kind
+            let e = Draft { b: [], nums: [], tags: [], vecs: [], text: [], cuts: [], english: false, score: 0.0 }
+            if f.json { e.put_json(f.fields[k], k, s.docs.items[s.hid(0, i)])? } else if s.field_at(i, f.fields[k].name, now) is .Some(x) { e.put_value(f.fields[k], k, s.value(0, i, x))? }
+            continue
+        }
+        let there = if f.json { d.put_json(f.fields[k], k, s.docs.items[s.hid(0, i)])? }
+            else if s.field_at(i, f.fields[k].name, now) is .Some(x) { d.put_value(f.fields[k], k, s.value(0, i, x))?; true }
+            else { false }
+        if !there && f.fields[k].missing { d.tags.push(tag_name_of(T_NONE, k, "")) }
+    }
+    if f.lang_field.len() > 0 && s.word_in(f, i, f.lang_field, now) is .Some(t) { if language(t) is .Some(l) { d.english = twin_bytes(l, "english") } }
+    if f.score_field.len() > 0 && s.score_in(f, i, now) is .Some(v) { if v.to_f32().is_finite() { d.score = v.to_f32() } }
+    vec_varint(mut d.b, d.nums.len())
+    for (k, v) in d.nums { vec_varint(mut d.b, k); d.b.push_u64_le(v.to_bits()) }
+    d
+}
+
+/// A field of the hash at `i` of database 0 whose time is not up.
+fn Shard.field_at(s: Shard, i: u64, name: [u8], now: i64) -> Option<Slot> {
+    if s.field(0, i, name) is .Some(x) {
+        if (s.ks[0].ents[i].flags & F_TTL) != 0 && s.hashes.items[s.hid(0, i)].d.find(s.sk, name) is .Some(j) {
+            let e = s.hashes.items[s.hid(0, i)].d.ents[j].exp
+            if e != 0 && e <= now { return .None }
+        }
+        return .Some(x)
+    }
+    .None
+}
+
+/// The score that a document gives itself.
+fn Shard.score_in(s: Shard, f: Def, i: u64, now: i64) -> Option<f64> {
+    if !f.json { return parse_float(s.word_in(f, i, f.score_field, now)?) }
+    let p = try { parse_path(f.score_field)? } catch { Bad { .. } => { return .None } }
+    let doc = s.docs.items[s.hid(0, i)]
+    let v = try { doc.find(p)? } catch { Bad { .. } => { return .None } }
+    if v.len() == 0 { return .None }
+    let c = doc.cells[v[0].at.to_u64()]
+    if is_num(c.tag) { .Some(num_of(c)) } else { .None }
+}
+
+/// One value of a document as text.
+fn Shard.word_in(s: Shard, f: Def, i: u64, name: [u8], now: i64) -> Option<Vec<u8>> {
+    if !f.json { return match s.field_at(i, name, now) { .Some(x) => .Some(own(s.value(0, i, x))), .None => .None } }
+    let p = try { parse_path(name)? } catch { Bad { .. } => { return .None } }
+    let doc = s.docs.items[s.hid(0, i)]
+    let v = try { doc.find(p)? } catch { Bad { .. } => { return .None } }
+    if v.len() == 0 { .None } else { doc.plain(v[0].at) }
+}
+
+/// A value of a document as it is shown when it stands alone. Nothing for null.
+fn Doc.plain(d: Doc, at: u32) -> Option<Vec<u8>> {
+    match d.cells[at.to_u64()].tag {
+        .Null | .Dead => .None
+        .Str => .Some(own(d.words(at)))
+        .Yes => .Some(own(b"1"))
+        .No => .Some(own(b"0"))
+        _ => { let b = std.bytes.Bytes.new(); d.write(at, mut b, plain_style(), 0); .Some(own(b)) }
+    }
+}
+
+/// What a document is sorted by in a SORTABLE field: of an array its first value.
+fn Shard.first_in(s: Shard, i: u64, name: [u8]) -> Option<Vec<u8>> {
+    let p = try { parse_path(name)? } catch { Bad { .. } => { return .None } }
+    let doc = s.docs.items[s.hid(0, i)]
+    let v = try { doc.find(p)? } catch { Bad { .. } => { return .None } }
+    if v.len() == 0 { return .None }
+    let at = v[0].at
+    if doc.cells[at.to_u64()].tag == .Arr { if doc.count(at) == 0 { return .None }; at = doc.item(at, 0) }
+    match doc.cells[at.to_u64()].tag {
+        .Str => .Some(own(doc.words(at)))
+        .Yes => .Some(own(b"true"))
+        .No => .Some(own(b"false"))
+        .Int | .Big | .Num => doc.plain(at)
+        _ => .None
+    }
+}
+
+// ---- into the index and out ----
+
+/// One word at one place.
+@derive(Copy) struct Seen { term: u32, pos: u32, freq: u32, field: u32 }
+
+/// How often a word counts that is there once.
+fn counts(w: f64) -> u32 { if w >= 1.0 { w.to_u32() } else { 1 } }
+
+/// Cuts the texts of a draft into words. Each has a place, counted over all fields.
+fn Index.words(mut x: Index, sk: std.crypto.SipKey, d: Draft, mut len: u64) -> Vec<Seen> {
+    let v: Vec<Seen> = []
+    let w: Vec<u8> = []
+    let name: Vec<u8> = []
+    let stem: Vec<u8> = []
+    let pos: u32 = 0
+    let last: u32 = 0xffff_ffff
+    for (k, from, to) in d.cuts {
+        let t = d.text.view_range(from.to_u64(), to.to_u64())
+        let no = x.def.fields[k.to_u64()].no.to_u32()
+        let once = counts(x.def.fields[k.to_u64()].weight)
+        let less = counts(x.def.fields[k.to_u64()].weight * 0.2)
+        let stems = d.english && x.def.fields[k.to_u64()].stems
+        if k == last { pos += 99 } // another value of the same field: no phrase reaches over
+        last = k
+        if t.len() == 0 {
+            pos += 1 // a gap for phrases, indexed or not
+            if !x.def.fields[k.to_u64()].empty { continue }
+            len += once.to_u64()
+            v.push(Seen { term: x.terms.enter(sk, [T_TEXT]), pos, freq: once, field: no })
+            continue
+        }
+        let at: u64 = 0
+        while next_word(t, mut at, mut w) {
+            if x.def.stop(w) { continue }
+            pos += 1
+            len += once.to_u64()
+            name.clear()
+            name.push(T_TEXT)
+            name.push_bytes(w)
+            v.push(Seen { term: x.terms.enter(sk, name), pos, freq: once, field: no })
+            if stems && w.len() >= 4 {
+                stem_english(w, mut stem)
+                name.clear()
+                name.push(T_TEXT)
+                name.push('+')
+                name.push_bytes(stem)
+                if !twin_bytes(stem, w) { v.push(Seen { term: x.terms.enter(sk, name), pos, freq: less, field: no }) }
+            }
+        }
+    }
+    v.sort_by { a, b => if a.term != b.term { if a.term < b.term { .Less } else { .Greater } } else if a.pos != b.pos { if a.pos < b.pos { .Less } else { .Greater } } else { .Equal } }
+    v
+}
+
+/// One word of a document, as its row has it.
+struct Told { term: u32, freq: u32, mask: u64, pos: Vec<u32> }
+
+/// The next word in the second part of a row.
+fn next_told(b: [u8], mut at: u64) -> Told {
+    let term = post_varint(b, mut at).to_u32()
+    let x = post_varint(b, mut at)
+    let n = x >> 1
+    let freq = if (x & 1) != 0 { post_varint(b, mut at) } else { n }
+    let mask = if (x & 1) != 0 { post_varint(b, mut at) } else { 1 }
+    let pos: Vec<u32> = Vec.with_capacity(n)
+    let p: u32 = 0
+    for _ in 0..n { p += post_varint(b, mut at).to_u32(); pos.push(p) }
+    Told { term, freq: freq.to_u32(), mask, pos: move pos }
+}
+
+fn put_told(mut b: Vec<u8>, t: Told) {
+    vec_varint(mut b, t.term.to_u64())
+    let odd = t.freq.to_u64() != t.pos.len() || t.mask != 1
+    vec_varint(mut b, (t.pos.len() << 1) | (if odd { 1 } else { 0 }))
+    if odd { vec_varint(mut b, t.freq.to_u64()); vec_varint(mut b, t.mask) }
+    let last: u32 = 0
+    for p in t.pos { vec_varint(mut b, (p - last).to_u64()); last = p }
+}
+
+/// Puts the places of each word together.
+fn Index.gather(x: Index, seen: [Seen]) -> Vec<Told> {
+    let v: Vec<Told> = []
+    for s in seen {
+        if v.len() == 0 || v[v.len() - 1].term != s.term { v.push(Told { term: s.term, freq: 0, mask: 0, pos: [] }) }
+        let k = v.len() - 1
+        v[k].freq = v[k].freq.saturating_add(s.freq)
+        v[k].mask = if x.def.marks { v[k].mask | (1 << s.field.to_u64()) } else { 1 }
+        if x.def.places { v[k].pos.push(s.pos) }
+        if !x.def.freqs { v[k].freq = 1 }
+    }
+    v
+}
+
+/// Changes the words of a row from `old` to `new`, both in the order of their numbers.
+fn Index.retell(mut x: Index, sk: std.crypto.SipKey, row: u32, old: [Told], new: [Told]) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() || j < new.len() {
+        if j == new.len() || (i < old.len() && old[i].term < new[j].term) { x.terms.cut(sk, old[i].term, row); i += 1; continue }
+        let p = Post { row, freq: new[j].freq, mask: new[j].mask }
+        if i == old.len() || new[j].term < old[i].term { x.terms.put(new[j].term, p); j += 1; continue }
+        if old[i].freq != p.freq || old[i].mask != p.mask { x.terms.change(new[j].term, p) }
+        i += 1
+        j += 1
+    }
+}
+
+/// Whether an ordered list has `x`.
+fn in_sorted(v: [u32], x: u32) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo < v.len() && v[lo] == x
+}
+
+/// The words that a row has now.
+fn Index.told(x: Index, row: u32) -> Vec<Told> {
+    let v: Vec<Told> = []
+    let r = row.to_u64()
+    let at = x.rows[r].text.to_u64()
+    while at < x.rows[r].b.len() { v.push(next_told(x.rows[r].b, mut at)) }
+    v
+}
+
+/// The numbers and tags that a row has now.
+fn Index.front(x: Index, row: u32, mut nums: Vec<(u64, f64)>, mut ids: Vec<u32>) {
+    let r = row.to_u64()
+    if x.rows[r].b.len() == 0 { return }
+    let at: u64 = 0
+    for _ in 0..post_varint(x.rows[r].b, mut at) {
+        let k = post_varint(x.rows[r].b, mut at)
+        nums.push((k, std.f64.from_bits(std.bytes.load_u64_le(x.rows[r].b, at))))
+        at += 8
+    }
+    for _ in 0..post_varint(x.rows[r].b, mut at) { ids.push(post_varint(x.rows[r].b, mut at).to_u32()) }
+}
+
+/// Changes the numbers and tags of a row.
+fn Index.refront(mut x: Index, sk: std.crypto.SipKey, row: u32, nums: [(u64, f64)], ids: [u32]) {
+    let r = row.to_u64()
+    let had_nums: Vec<(u64, f64)> = []
+    let had: Vec<u32> = []
+    x.front(row, mut had_nums, mut had)
+    for (k, v) in had_nums {
+        x.ranks[k].cut(v, row)
+        if x.cols[k].len() > r { x.cols[k][r] = std.f64.NAN }
+    }
+    for (k, v) in nums {
+        x.ranks[k].put(v, row)
+        if x.cols[k].len() > r && x.cols[k][r].is_nan() { x.cols[k][r] = v }
+    }
+    for id in had { if !in_sorted(ids, id) { x.terms.cut(sk, id, row) } }
+    for id in ids { if !in_sorted(had, id) { x.terms.put(id, Post { row, freq: 1, mask: 1 }) } }
+}
+
+fn Index.new_row(mut x: Index, at: u64) -> u32 {
+    x.n += 1
+    let r = Row { at: at.to_u32(), text: 0, b: [], print: 0, seq: 0, due: 0, score: 1.0, most: 0 }
+    let row: u32 = 0
+    if x.free.try_pop() is .Some(i) { row = i; x.rows[i.to_u64()] = move r }
+    else {
+        row = x.rows.len().to_u32()
+        x.rows.push(move r)
+        x.lens.push(0)
+        if x.live.len() * 64 < x.rows.len() { x.live.push(0) }
+        for f in x.def.fields { if f.kind == .Num && f.sorts { x.cols[f.no].push(std.f64.NAN) } }
+    }
+    bit_add(mut x.live, row.to_u64())
+    row
+}
+
+/// Notes a document in a row, a new one or one that had something else.
+fn Index.put(mut x: Index, sk: std.crypto.SipKey, d: Draft, had: Option<u32>, at: u64, seq: u64) -> u32 {
+    let row = had ?? x.new_row(at)
+    let r = row.to_u64()
+    let old = room(x.rows[r].b)
+    let sums: Vec<u8> = Vec.with_capacity(d.text.len() + d.cuts.len() * 8 + 1)
+    sums.push(if d.english { 1 } else { 0 })
+    for (k, from, _) in d.cuts { sums.push_u32_le(k); sums.push_u32_le(from) }
+    sums.push_bytes(d.text)
+    let print = sk.hash13(sums)
+    let same_text = had.is_some() && print == x.rows[r].print
+    let b: Vec<u8> = Vec.with_capacity(d.b.len() + 8)
+    b.push_bytes(d.b)
+    let ids: Vec<u32> = []
+    for t in d.tags { ids.push(x.terms.enter(sk, t)) }
+    ids.sort()
+    ids.dedup()
+    vec_varint(mut b, ids.len())
+    for id in ids { vec_varint(mut b, id.to_u64()) }
+    let text = b.len()
+    let same_front = had.is_some() && text == x.rows[r].text.to_u64() && twin_bytes(x.rows[r].b.view_range(0, text), b)
+    x.rows[r].score = d.score
+    let same_vecs = x.clouds.len() == 0 || !x.other_vecs(d, row)
+    if same_front && same_text && same_vecs { return row }
+    x.rows[r].seq = seq
+    if !same_vecs { x.set_vecs(row, d.vecs) }
+    if !same_front { x.refront(sk, row, d.nums, ids) }
+    if same_text { b.push_bytes(x.rows[r].b.view_range(x.rows[r].text.to_u64(), x.rows[r].b.len())) }
+    else {
+        let len: u64 = 0
+        let new = x.gather(x.words(sk, d, mut len))
+        let old = x.told(row)
+        x.retell(sk, row, old, new)
+        x.rows[r].print = print
+        x.rows[r].most = 0
+        for t in new { put_told(mut b, t); if t.freq > x.rows[r].most { x.rows[r].most = t.freq } }
+        x.total -= x.lens[r].to_u64()
+        x.lens[r] = std.num.min(len, 0xffff_ffff).to_u32()
+        x.total += x.lens[r].to_u64()
+    }
+    x.rows[r].text = text.to_u32()
+    x.rows[r].b = snug(b)
+    x.bytes = x.bytes + room(x.rows[r].b) - old
+    row
+}
+
+/// Takes a document out.
+fn Index.drop(mut x: Index, sk: std.crypto.SipKey, row: u32) {
+    let r = row.to_u64()
+    x.refront(sk, row, [], [])
+    if x.clouds.len() > 0 { x.set_vecs(row, []) }
+    let old = x.told(row)
+    x.retell(sk, row, old, [])
+    x.bytes -= room(x.rows[r].b)
+    x.total -= x.lens[r].to_u64()
+    x.lens[r] = 0
+    x.rows[r] = Row { at: 0, text: 0, b: [], print: 0, seq: 0, due: 0, score: 1.0, most: 0 }
+    bit_cut(mut x.live, r)
+    x.free.push(row)
+    x.n -= 1
+    if x.n == 0 { x.rows = []; x.free = []; x.lens = []; x.live = []; x.due = []; for c in mut x.cols { c = [] }; for i in 0..x.clouds.len() { x.clouds[i] = x.shapes[i].cloud() } }
+}
+
+fn Index.fail_doc(mut x: Index, field: u64, why: str, key: [u8]) {
+    x.trouble = Trouble { n: x.trouble.n + 1, why: why.clone(), key: own(key) }
+    x.each[field] = Trouble { n: x.each[field].n + 1, why: why.clone(), key: own(key) }
+}
+
+// ---- what runs out ----
+
+fn Index.due_at(mut x: Index, row: u32, t: i64) {
+    let r = row.to_u64()
+    if x.rows[r].due == t { return }
+    x.rows[r].due = t
+    if t == 0 { return }
+    // Times that no longer hold stay until they come up, unless there are too many of them.
+    if x.due.len() > 64 && x.due.len() > x.n * 2 {
+        let v: Vec<Lapse> = []
+        for i in 0..x.rows.len() { if x.rows[i].due != 0 { v.push(Lapse { t: x.rows[i].due, row: i.to_u32() }) } }
+        v.sort_by { a, b => if a.t < b.t { .Less } else if a.t > b.t { .Greater } else { .Equal } }
+        x.due = move v
+        return
+    }
+    x.due.push(Lapse { t, row })
+    let i = x.due.len() - 1
+    while i > 0 && x.due[(i - 1) / 2].t > x.due[i].t { x.due.swap(i, (i - 1) / 2); i = (i - 1) / 2 }
+}
+
+/// A row whose time is up at `now`, taken off the heap.
+fn Index.next_due(mut x: Index, now: i64) -> Option<u32> {
+    while x.due.len() > 0 && x.due[0].t <= now {
+        let d = x.due[0]
+        let last = x.due.pop() ?? d
+        if x.due.len() > 0 {
+            x.due[0] = last
+            let i: u64 = 0
+            loop {
+                let k = i * 2 + 1
+                if k >= x.due.len() { break }
+                if k + 1 < x.due.len() && x.due[k + 1].t < x.due[k].t { k += 1 }
+                if x.due[i].t <= x.due[k].t { break }
+                x.due.swap(i, k)
+                i = k
+            }
+        }
+        if d.row.to_u64() < x.rows.len() && x.rows[d.row.to_u64()].due == d.t { x.rows[d.row.to_u64()].due = 0; return .Some(d.row) }
+    }
+    .None
+}
+
+// ---- all indexes of a shard ----
+
+/// Which rows an entry has. They hang together, from the one in `heads`.
+@derive(Copy) struct Link { id: u32, row: u32, next: u32 }
+
+pub struct Finder {
+    list: Vec<Index>
+    heads: Vec<u32>  // next to the entries of database 0: the first link and one, 0 for none. May be shorter.
+    links: Vec<Link>
+    loose: Vec<u32>
+    asleep: bool     // while a log is replayed nothing is noted: `wake` begins from the data
+    next_id: u32
+    seq: u64
+    mem: u64         // as counted in `Shard.mem`
+}
+
+pub fn Finder.new() -> Finder { Finder { list: [], heads: [], links: [], loose: [], asleep: false, next_id: 1, seq: 0, mem: 0 } }
+
+/// Whether any index has to hear of changes.
+@inline
+fn Finder.on(f: Finder) -> bool { f.list.len() > 0 && !f.asleep }
+
+fn Finder.count(f: Finder) -> u64 {
+    let n = block(f.heads.cap() * 4) + block(f.links.cap() * std.mem.size_of<Link>()) + block(f.loose.cap() * 4) + block(f.list.cap() * std.mem.size_of<Index>())
+    for x in f.list { n += x.mem() }
+    n
+}
+
+pub fn Finder.find(f: Finder, name: [u8]) -> Option<u64> {
+    for i in 0..f.list.len() { if twin_bytes(f.list[i].def.name, name) { return .Some(i) } }
+    for i in 0..f.list.len() { for a in f.list[i].def.other { if twin_bytes(a, name) { return .Some(i) } } }
+    .None
+}
+
+fn Finder.has(f: Finder, id: u32) -> bool { for x in f.list { if x.def.id == id { return true } }; false }
+
+fn Finder.row_of(f: Finder, at: u64, id: u32) -> Option<u32> {
+    if at >= f.heads.len() { return .None }
+    let l = f.heads[at]
+    while l != 0 { let x = f.links[l.to_u64() - 1]; if x.id == id { return .Some(x.row) }; l = x.next }
+    .None
+}
+
+fn Finder.link(mut f: Finder, at: u64, id: u32, row: u32) {
+    while f.heads.len() <= at { f.heads.push(0) }
+    if f.heads[at] != 0 { f.unlink(at, 0) }
+    let x = Link { id, row, next: f.heads[at] }
+    if f.loose.try_pop() is .Some(i) { f.links[i.to_u64()] = x; f.heads[at] = i + 1 } else { f.links.push(x); f.heads[at] = f.links.len().to_u32() }
+}
+
+/// Takes a link out, and those to indexes that are gone.
+fn Finder.unlink(mut f: Finder, at: u64, id: u32) {
+    let l = std.mem.replace(mut f.heads[at], 0)
+    while l != 0 {
+        let x = f.links[l.to_u64() - 1]
+        if x.id != id && f.has(x.id) { f.links[l.to_u64() - 1].next = f.heads[at]; f.heads[at] = l } else { f.loose.push(l - 1) }
+        l = x.next
+    }
+}
+
+/// Entry `at` goes, and the last of the table, `last`, takes its place.
+fn Finder.moved(mut f: Finder, sk: std.crypto.SipKey, at: u64, last: u64) {
+    let l = if at < f.heads.len() { f.heads[at] } else { 0 }
+    while l != 0 {
+        let x = f.links[l.to_u64() - 1]
+        for k in 0..f.list.len() { if f.list[k].def.id == x.id { f.list[k].drop(sk, x.row) } }
+        f.loose.push(l - 1)
+        l = x.next
+    }
+    let head: u32 = 0
+    if last < f.heads.len() { head = f.heads[last]; f.heads.truncate(last) }
+    if at == last { return }
+    if at < f.heads.len() { f.heads[at] = head } else if head != 0 { while f.heads.len() < at { f.heads.push(0) }; f.heads.push(head) }
+    l = head
+    while l != 0 {
+        let x = f.links[l.to_u64() - 1]
+        for k in 0..f.list.len() { if f.list[k].def.id == x.id { f.list[k].rows[x.row.to_u64()].at = at.to_u32() } }
+        l = x.next
+    }
+}
+
+/// Counts the memory of the indexes again.
+fn Shard.weigh_finder(mut s: Shard) {
+    let n = s.finder.count()
+    s.mem = s.mem + n - s.finder.mem
+    s.finder.mem = n
+}
+
+/// A number for a change to an index: later ones have higher ones, and those of other shards compare.
+fn Shard.next_seq(mut s: Shard, mut c: Call) -> u64 {
+    let t = if c.replay || s.follow { std.num.max(c.us, 0).to_u64() } else { s.tick(mut c) }
+    s.finder.seq = std.num.max(s.finder.seq + 1, t)
+    s.finder.seq
+}
+
+/// Entry `i` of database 0 has changed. Notes it in every index that it belongs into.
+@cold
+fn Shard.follow_doc(mut s: Shard, mut c: Call, i: u64) {
+    let kind = s.ks[0].ents[i].kind
+    if kind != .Hash && kind != .Json && (i >= s.finder.heads.len() || s.finder.heads[i] == 0) { return }
+    for k in 0..s.finder.list.len() { s.follow_in(mut c, k, i) }
+    s.weigh_finder()
+}
+
+fn Shard.follow_in(mut s: Shard, mut c: Call, k: u64, i: u64) {
+    let id = s.finder.list[k].def.id
+    let had = s.finder.row_of(i, id)
+    let fits = s.ks[0].ents[i].kind == (if s.finder.list[k].def.json { .Json } else { .Hash }) && s.finder.list[k].def.wants(Keyed.key(s.ks[0].ents[i]))
+    let due = if fits { s.due_of(i, c.now) } else { 0 }
+    if due < 0 { fits = false }
+    if !fits && had.is_none() { return }
+    let sk = s.sk.key
+    let row: Option<u32> = .None
+    if fits {
+        try {
+            let d = s.draft(s.finder.list[k].def, i, c.now)?
+            let seq = s.next_seq(mut c)
+            row = .Some(s.finder.list[k].put(sk, d, had, i, seq))
+        } catch { Unfit { field, why } => { let key = own(Keyed.key(s.ks[0].ents[i])); s.finder.list[k].fail_doc(field, why, key) } }
+    }
+    match row {
+        .Some(r) => { if had.is_none() { s.finder.link(i, id, r) }; s.finder.list[k].due_at(r, due) }
+        .None => if had is .Some(r) { s.finder.list[k].drop(sk, r); s.finder.unlink(i, id) }
+    }
+}
+
+/// When a document or the next field of it runs out. 0: never, less: it has already.
+fn Shard.due_of(s: Shard, i: u64, now: i64) -> i64 {
+    let t = s.ks[0].ents[i].exp
+    if t != 0 && t <= now { return -1 }
+    if (s.ks[0].ents[i].flags & F_TTL) != 0 {
+        let live = false
+        for e in s.hashes.items[s.hid(0, i)].d.ents {
+            if e.exp != 0 && e.exp <= now { continue }
+            live = true
+            if e.exp != 0 && (t == 0 || e.exp < t) { t = e.exp }
+        }
+        if !live { return -1 }
+    }
+    t
+}
+
+/// Brings an index up to the time, for at most `most` documents. What has run out goes, or where it may
+/// not go yet (see `guarded`) it is at least no longer found. False when there is more to do.
+fn Shard.follow_time(mut s: Shard, mut c: Call, k: u64, most: u64) -> bool {
+    if s.finder.list[k].due.len() == 0 || s.finder.list[k].due[0].t > c.now { return true }
+    let was = c.db
+    c.db = 0
+    let left = most
+    while left > 0 && s.finder.list[k].next_due(c.now) is .Some(row) {
+        left -= 1
+        let i = s.finder.list[k].rows[row.to_u64()].at.to_u64()
+        if s.guarded(c) { s.follow_in(mut c, k, i) }
+        else if s.ks[0].ents[i].exp != 0 && s.ks[0].ents[i].exp <= c.now { s.expire_at(mut c, i) }
+        else { let _ = s.expire_fields(mut c, i) }
+    }
+    s.weigh_finder()
+    c.db = was
+    left > 0
+}
+
+pub fn Shard.has_index(s: Shard) -> bool { s.finder.list.len() > 0 }
+
+/// Begins all indexes anew from the data that is there.
+pub fn Shard.reindex(mut s: Shard) {
+    s.finder.asleep = false
+    s.finder.heads = []
+    s.finder.links = []
+    s.finder.loose = []
+    for k in 0..s.finder.list.len() {
+        let x = Index.new(s.finder.list[k].def.clone())
+        x.todo = s.ks[0].len()
+        s.trash.n += 1
+        s.trash.finds.push(std.mem.replace(mut s.finder.list[k], move x))
+    }
+    s.weigh_finder()
+    s.rehook()
+}
+
+/// Puts up to `most` documents into the indexes that are still being built, or fewer when they are long.
+/// False when there is nothing left to do.
+pub fn Shard.index_some(mut s: Shard, mut c: Call, most: u64) -> bool {
+    if s.finder.list.len() == 0 { return false }
+    if s.finder.asleep { s.reindex() }
+    s.meet(mut c)
+    let was = c.db
+    c.db = 0
+    let left = most * 512
+    let busy = false
+    for k in 0..s.finder.list.len() {
+        if s.finder.list[k].waiting.len() > 0 { s.finder.list[k].tidy(c.now) }
+        s.finder.list[k].todo = std.num.min(s.finder.list[k].todo, s.ks[0].len())
+        let id = s.finder.list[k].def.id
+        while s.finder.list[k].todo > 0 && left > 0 {
+            s.finder.list[k].todo -= 1
+            left = left.saturating_sub(8)
+            let i = s.finder.list[k].todo
+            let kind = s.ks[0].ents[i].kind
+            if (kind != .Hash && kind != .Json) || (!s.finder.list[k].again && s.finder.row_of(i, id).is_some()) { continue }
+            s.follow_in(mut c, k, i)
+            left = left.saturating_sub(256 + s.ks[0].ents[i].size + s.finder.list[k].def.vec_cost())
+        }
+        if s.finder.list[k].todo > 0 { busy = true; break }
+        s.finder.list[k].again = false
+    }
+    s.weigh_finder()
+    c.db = was
+    busy
+}
+
+/// Forgets every index, as emptying the database does.
+fn Shard.drop_finder(mut s: Shard) {
+    if s.finder.list.len() == 0 { return }
+    while s.finder.list.try_pop() is .Some(x) { s.trash.n += 1; s.trash.finds.push(move x) }
+    let f = Finder.new()
+    f.next_id = s.finder.next_id
+    f.seq = s.finder.seq
+    f.mem = s.finder.mem
+    s.finder = move f
+    s.weigh_finder()
+    s.rehook()
+}

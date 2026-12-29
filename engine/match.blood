@@ -1,0 +1,461 @@
+/// Which documents of a shard fit a query, and how well.
+///
+/// Every part of the query becomes a set of documents, one bit for each, and `and`, `or` and `not` work
+/// on whole words of bits. Words count how good a document is; that is added up in a second pass, for
+/// the documents that fit. How rare a word is comes from all shards, see `Hunt`.
+namespace engine
+
+const GROWN_MAX: u64 = 200 // words that one `prefix*` stands for, in each shard
+const NEAR_K: f64 = 1.2000000476837158 // 1.2 with the precision of 32 bits, as the module has it
+const NEAR_B: f64 = 0.75
+
+/// What is known of all shards together.
+struct Corpus { docs: u64, words: u64, df: std.Map<Vec<u8>, u64> }
+
+/// A query as one shard sees it. `ids` has the words that each part stands for there.
+struct View { ids: Vec<Vec<u32>>, idf: Vec<Vec<f64>>, here: Vec<u32>, rings: Vec<Disc>, work: i64, late: bool }
+
+@inline
+fn View.pay(mut v: View, n: u64) -> bool { v.work -= n.to_i64(); if v.work < 0 { v.late = true }; !v.late }
+
+/// Finds the words that a query is about.
+fn Index.view_of(x: Index, sk: std.crypto.SipKey, q: Query, work: i64) -> View {
+    let v = View { ids: Vec.with_capacity(q.nodes.len()), idf: [], here: [], rings: [], work, late: false }
+    let tag: Vec<u32> = Vec.filled(q.nodes.len(), NO_NODE)
+    for i in 0..q.nodes.len() { if q.nodes[i].kind == .Tag { for k in q.nodes[i].kids { tag[k.to_u64()] = i.to_u32() } } }
+    for i in 0..q.nodes.len() {
+        let n = q.nodes[i]
+        let ids: Vec<u32> = []
+        // In front of a word stands what it is, and for a tag in which field.
+        let name: Vec<u8> = [T_TEXT]
+        let cased = false
+        if tag[i] != NO_NODE {
+            let f = q.nodes[tag[i].to_u64()].field
+            name = tag_name_of(T_TAG, f, "")
+            cased = x.def.fields[f].cased
+        }
+        let lead = name.len()
+        match n.kind {
+            .Word => {
+                if tag[i] != NO_NODE && !cased { name.push_bytes(folded(n.text)) } else { name.push_bytes(n.text) }
+                { let id = x.terms.find(sk, name); if id != NO_TERM { ids.push(id) } }
+            }
+            .And if tag[i] != NO_NODE => {
+                let first = true
+                for k in n.kids { if !first { name.push(' ') }; first = false; let t = q.nodes[k.to_u64()].text; if cased { name.push_bytes(t) } else { name.push_bytes(folded(t)) } }
+                { let id = x.terms.find(sk, name); if id != NO_TERM { ids.push(id) } }
+            }
+            .Missing => { name = tag_name_of(T_NONE, n.field, ""); { let id = x.terms.find(sk, name); if id != NO_TERM { ids.push(id) } } }
+            .Prefix | .Suffix | .Infix | .Wild | .Fuzzy => {
+                let t = if cased || n.kind == .Wild { n.text.clone() } else { folded(n.text) }
+                if n.kind == .Wild && !cased { t = folded(t) }
+                x.grow_into(name[0..lead], t, n.kind, n.unit.to_u64(), mut v, mut ids)
+            }
+            _ => {}
+        }
+        v.ids.push(move ids)
+    }
+    v
+}
+
+/// Finds the words that begin with, end with, have in them or are like `t`.
+fn Index.grow_into(x: Index, lead: [u8], t: [u8], kind: QKind, far: u64, mut v: View, mut ids: Vec<u32>) {
+    if (kind == .Prefix || kind == .Suffix || kind == .Infix) && t.len() < 2 { return }
+    let from = own(lead)
+    let still: u64 = 0 // of a pattern, what has to be there as it is
+    if kind == .Prefix { from.push_bytes(t) }
+    if kind == .Wild { while still < t.len() && t[still] != '*' && t[still] != '?' && t[still] != '\\' { still += 1 }; from.push_bytes(t[0..still]) }
+    let like = Alike.new(if kind == .Fuzzy { t } else { "" })
+    let at = x.terms.seek(from)
+    while ids.len() < GROWN_MAX {
+        let .Some(id) = x.terms.step(mut at) else { return }
+        let w = x.terms.name(id)
+        if !v.pay(2 + w.len() / 16) || !(w.len() >= from.len() && w[0..from.len()].eq(from)) { return }
+        let w = w[lead.len()..w.len()]
+        let good = match kind {
+            .Prefix => true
+            .Suffix => w.len() >= t.len() && w[w.len() - t.len()..w.len()].eq(t)
+            .Infix => { v.pay(w.len() * t.len() / 16); has_inside(w, t) }
+            .Wild => { v.pay(w.len() * t.len() / 4); wild_match(t, w) }
+            _ => like.near(w, far.to_u32(), mut v)
+        }
+        if good { ids.push(id) }
+    }
+}
+
+fn has_inside(w: [u8], t: [u8]) -> bool {
+    if t.len() > w.len() { return false }
+    for i in 0..w.len() - t.len() + 1 { if w[i] == t[0] && w[i..i + t.len()].eq(t) { return true } }
+    false
+}
+
+/// `*` is anything, `?` one byte, and a backslash takes the next one as it is.
+fn wild_match(p: [u8], w: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: u64 = std.u64.MAX
+    let back: u64 = 0
+    while j < w.len() {
+        if i < p.len() && p[i] == '*' { star = i; back = j; i += 1; continue }
+        let lit = i < p.len() && p[i] == '\\' && i + 1 < p.len()
+        if i < p.len() && ((!lit && p[i] == '?') || (if lit { p[i + 1] } else { p[i] }) == w[j]) { i += if lit { 2 } else { 1 }; j += 1; continue }
+        if star == std.u64.MAX { return false }
+        i = star + 1
+        back += 1
+        j = back
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+/// The character at `i`, which moves on. What is not UTF-8 counts byte by byte.
+@inline
+fn rune(t: [u8], mut i: u64) -> u32 {
+    let c = t[i]
+    let x = c.to_u32()
+    i += 1
+    if c < 0xc0 { return x }
+    let more: u64 = if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+    if i + more > t.len() { return x }
+    for _ in 0..more { x = (x << 8) | t[i].to_u32(); i += 1 }
+    x
+}
+
+/// Compares many words with one: how many characters have to be put in, taken out or changed. The words come in
+/// their order, so what is known about the beginning that a word has in common with the last one is kept.
+struct Alike {
+    a: Vec<u32>
+    b: Vec<u32>
+    rows: Vec<u32> // for each beginning of `b`, a row with how far it is from each beginning of `a`
+    good: u64      // how many of the characters of `b` have a row
+    dead: bool     // the last of these is too far from all of `a`, whatever follows
+}
+
+fn Alike.new(t: [u8]) -> Alike {
+    let a: Vec<u32> = []
+    let i: u64 = 0
+    while i < t.len() { a.push(rune(t, mut i)) }
+    let rows: Vec<u32> = []
+    for j in 0..a.len() + 1 { rows.push(j.to_u32()) }
+    Alike { a: move a, b: [], rows: move rows, good: 0, dead: false }
+}
+
+/// Whether at most `far` characters are different in `w`.
+fn Alike.near(mut l: Alike, w: [u8], far: u32, mut v: View) -> bool {
+    let i: u64 = 0
+    let n: u64 = 0
+    let same: u64 = 0
+    while i < w.len() {
+        let x = rune(w, mut i)
+        if n < l.b.len() { if same == n && l.b[n] == x { same += 1 } else { l.b[n] = x } } else { l.b.push(x) }
+        n += 1
+    }
+    l.b.truncate(n)
+    if same < l.good { l.good = same; l.dead = false }
+    v.pay(30 + n)
+    let wide = l.a.len() + 1
+    if l.dead || n + 1 > wide + far.to_u64() || n + far.to_u64() + 1 < wide { return false }
+    while l.rows.len() < (n + 1) * wide { l.rows.push(0) }
+    while l.good < n {
+        let (from, to) = (l.good * wide, (l.good + 1) * wide)
+        let c = l.b[l.good]
+        let x = l.good.to_u32() + 1
+        l.rows[to] = x
+        let least = x
+        for j in 1..wide {
+            let y = l.rows[from + j - 1] + (if l.a[j - 1] == c { 0 } else { 1 })
+            x = std.num.min(y, std.num.min(l.rows[from + j], x) + 1)
+            l.rows[to + j] = x
+            if x < least { least = x }
+        }
+        l.good += 1
+        v.pay(wide * 2)
+        if least > far { l.dead = true; return false }
+    }
+    l.rows[n * wide + l.a.len()] <= far
+}
+
+/// Adds how many documents have each word to the count of all shards.
+fn Index.tally(x: Index, v: View, mut t: Corpus) {
+    t.docs += x.n
+    t.words += x.total
+    // A word may be in the query more than once.
+    let all: Vec<u32> = []
+    for ids in v.ids { for id in ids { all.push(id) } }
+    all.sort()
+    all.dedup()
+    for id in all {
+        let name = own(x.terms.name(id))
+        let had = t.df.lookup(name) ?? 0
+        t.df.insert(move name, had + x.terms.docs(id))
+    }
+}
+
+/// How much each word tells: the rarer, the more.
+fn Index.rate(x: Index, t: Corpus, mut v: View) {
+    v.idf = Vec.with_capacity(v.ids.len())
+    let all = t.docs.to_f64()
+    for ids in v.ids {
+        let w: Vec<f64> = Vec.with_capacity(ids.len())
+        for id in ids {
+            let n = std.num.max(t.df.lookup(own(x.terms.name(id))) ?? 0, x.terms.docs(id)).to_f64()
+            w.push((1.0 + (std.num.max(all, n) - n + 0.5) / (n + 0.5)).ln())
+        }
+        v.idf.push(move w)
+    }
+}
+
+// ---- sets ----
+
+fn Index.empty(x: Index) -> Vec<u64> { Vec.filled(x.live.len(), 0) }
+
+/// Marks the documents of a word that have it in one of the fields.
+fn Index.mark_term(x: Index, id: u32, mask: u64, mut v: View, mut out: Vec<u64>) {
+    if !v.pay(x.terms.docs(id)) { return }
+    if mask == EVERY { x.terms.each(id) { p => bit_add(mut out, p.row.to_u64()) } }
+    else { x.terms.each(id) { p => if (p.mask & mask) != 0 { bit_add(mut out, p.row.to_u64()) } } }
+}
+
+/// The documents that fit part `i` of the query.
+fn Index.sift(x: Index, q: Query, i: u64, h: Hunt, mut v: View) -> Vec<u64> {
+    let out = x.empty()
+    // To get ready for a part takes longer than to look at a few documents.
+    if !v.pay(200 + out.len() / 4) { return out }
+    let n = q.nodes[i]
+    match n.kind {
+        .Nothing => {}
+        .All => out = x.live.clone()
+        .Word | .Prefix | .Suffix | .Infix | .Wild | .Fuzzy => for id in v.ids[i].clone() { x.mark_term(id, n.mask, mut v, mut out) }
+        .Missing => for id in v.ids[i].clone() { x.mark_term(id, EVERY, mut v, mut out) }
+        .Tag => for k in n.kids { for id in v.ids[k.to_u64()].clone() { x.mark_term(id, EVERY, mut v, mut out) } }
+        .Or => for k in n.kids { let b = x.sift(q, k.to_u64(), h, mut v); for j in 0..out.len() { out[j] = out[j] | b[j] } }
+        // Without all of `b` it is not known what is left. So a search that ends early finds less, never what is wrong.
+        .Not => { let b = x.sift(q, n.kids[0].to_u64(), h, mut v); if !v.late { for j in 0..out.len() { out[j] = x.live[j] & ~b[j] } } }
+        .Maybe => out = x.live.clone()
+        .Near | .Knn => for a in 0..q.aims.len() { if q.aims[a].node.to_u64() == i { out = x.around(q, a, mut v) } }
+        .And => {
+            if n.kids.len() == 0 { return out } // a phrase without words is nowhere
+            out = x.live.clone()
+            for k in n.kids {
+                let b = x.sift(q, k.to_u64(), h, mut v)
+                let any: u64 = 0
+                for j in 0..out.len() { out[j] = out[j] & b[j]; any = any | out[j] }
+                if any == 0 { return out }
+            }
+            let (slop, order) = h.closeness(n)
+            if n.kids.len() > 1 && (slop >= 0 || order) { x.keep_near(q, i, slop, order, h, mut v, mut out) }
+        }
+        .Num | .Geo => {
+            let k = x.def.fields[n.field].no
+            if x.def.fields[n.field].noindex || n.lo.is_nan() || n.hi.is_nan() { return out }
+            if n.kind == .Num { x.mark_range(k, n.lo, n.lo_in, n.hi, n.hi_in, mut v, mut out) } else { x.mark_place(k, n, mut v, mut out) }
+        }
+        .Ids => for r in v.here { bit_add(mut out, r.to_u64()) }
+    }
+    out
+}
+
+fn Index.mark_range(x: Index, k: u64, lo: f64, lo_in: bool, hi: f64, hi_in: bool, mut v: View, mut out: Vec<u64>) {
+    let (i, j) = x.ranks[k].seek(lo, if lo_in { 0 } else { 0xffff_ffff })
+    while i < x.ranks[k].v.len() {
+        let n = x.ranks[k].v[i].x.len()
+        if !v.pay(n) { return }
+        while j < n {
+            let y = x.ranks[k].v[i].x[j]
+            if y > hi || (!hi_in && y == hi) { return }
+            if lo_in || y != lo { bit_add(mut out, x.ranks[k].v[i].row[j].to_u64()) }
+            j += 1
+        }
+        i += 1
+        j = 0
+    }
+}
+
+fn Index.mark_place(x: Index, k: u64, n: QNode, mut v: View, mut out: Vec<u64>) {
+    let far = n.far * unit_size(n.unit)
+    for r in x.ranks[k].v {
+        if !v.pay(r.x.len() * 8) { return }
+        for j in 0..r.x.len() {
+            let (lon, lat) = geo_decode(r.x[j])
+            if geo_dist(n.lo, n.hi, lon, lat) <= far { bit_add(mut out, r.row[j].to_u64()) }
+        }
+    }
+}
+
+// ---- words next to each other ----
+
+/// Leaves the documents in which the parts of `i` are close enough together.
+fn Index.keep_near(x: Index, q: Query, i: u64, slop: i64, order: bool, h: Hunt, mut v: View, mut out: Vec<u64>) {
+    let want: Vec<u32> = []
+    let todo: Vec<u32> = [i.to_u32()]
+    let size: u64 = 0
+    // Groups that belong together and the documents that have all of them: elsewhere their words do not count.
+    let groups: Vec<u32> = []
+    let sets: Vec<Vec<u64>> = []
+    while todo.try_pop() is .Some(k) {
+        size += 1 + v.ids[k.to_u64()].len()
+        if k.to_u64() != i && q.nodes[k.to_u64()].kind == .And { groups.push(k); sets.push(x.sift(q, k.to_u64(), h, mut v)) }
+        for id in v.ids[k.to_u64()] { want.push(id) }
+        for y in q.nodes[k.to_u64()].kids { todo.push(y) }
+    }
+    want.sort()
+    want.dedup()
+    for j in 0..out.len() {
+        let w = out[j]
+        while w != 0 {
+            let r = j * 64 + w.trailing_zeros()
+            w = w & (w - 1)
+            if !v.pay(100 + size * 20 + (x.rows[r].b.len() - x.rows[r].text.to_u64()) / 8) { return bits_end(mut out, r) }
+            let told = x.told_of(r, want)
+            let parts: Vec<Vec<u32>> = []
+            let most: u64 = 0
+            for k in q.nodes[i].kids { let p = places_of(q, k.to_u64(), v.ids, told, groups, sets, r); most += p.len(); if !v.pay(p.len() / 2) { return bits_end(mut out, r) }; if p.len() > 0 { parts.push(move p) } }
+            // In the worst case all parts are looked at for each place.
+            if !v.pay((if order && parts.len() > 0 { parts[0].len() } else { most }) * parts.len() / 2) { return bits_end(mut out, r) }
+            if !(if order { near_in_order(parts, slop) } else { near_each_other(parts, slop) }) { bit_cut(mut out, r) }
+        }
+    }
+}
+
+/// Where the words `want` are in a document.
+fn Index.told_of(x: Index, r: u64, want: [u32]) -> Vec<Told> {
+    let v: Vec<Told> = []
+    let at = x.rows[r].text.to_u64()
+    let end = x.rows[r].b.len()
+    let last = if want.len() > 0 { want[want.len() - 1] } else { return v }
+    while at < end {
+        let from = at
+        let term = post_varint(x.rows[r].b, mut at).to_u32()
+        if term > last { break }
+        if in_sorted(want, term) { at = from; v.push(next_told(x.rows[r].b, mut at)); continue }
+        let y = post_varint(x.rows[r].b, mut at)
+        let left = (y >> 1) + (if (y & 1) != 0 { 2 } else { 0 })
+        while left > 0 { if x.rows[r].b[at] < 128 { left -= 1 }; at += 1 }
+    }
+    v
+}
+
+fn places_of(q: Query, i: u64, ids: [Vec<u32>], told: [Told], groups: [u32], sets: [Vec<u64>], r: u64) -> Vec<u32> {
+    let n = q.nodes[i]
+    match n.kind {
+        .Word | .Prefix | .Suffix | .Infix | .Wild | .Fuzzy => {
+            for id in ids[i] { for t in told { if t.term == id && (t.mask & n.mask) != 0 { return t.pos.clone() } } }
+            []
+        }
+        .And | .Or | .Maybe => {
+            let all: Vec<u32> = []
+            if n.kind == .And { for j in 0..groups.len() { if groups[j].to_u64() == i && !bit_in(sets[j], r) { return all } } }
+            for k in n.kids { for x in places_of(q, k.to_u64(), ids, told, groups, sets, r) { all.push(x) } }
+            all.sort()
+            all
+        }
+        _ => []
+    }
+}
+
+/// Whether one place of each part can be chosen so that they follow each other with at most `slop`
+/// words between them. Less than 0 is any number. The same word twice can be in the same place, as in RediSearch.
+fn near_in_order(parts: [Vec<u32>], slop: i64) -> bool {
+    if parts.len() < 2 { return true }
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    while at[0] < parts[0].len() {
+        let last = parts[0][at[0]].to_i64()
+        let gap: i64 = 0
+        let good = true
+        for i in 1..parts.len() {
+            while at[i] < parts[i].len() && parts[i][at[i]].to_i64() < last { at[i] += 1 }
+            if at[i] == parts[i].len() { return false }
+            let p = parts[i][at[i]].to_i64()
+            gap += p - last - 1
+            if slop >= 0 && gap > slop { good = false; break }
+            last = p
+        }
+        if good { return true }
+        at[0] += 1
+    }
+    false
+}
+
+/// The same without an order.
+fn near_each_other(parts: [Vec<u32>], slop: i64) -> bool {
+    if parts.len() < 2 || slop < 0 { return true }
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    loop {
+        let low: u64 = 0
+        let max = parts[0][at[0]]
+        for i in 1..parts.len() { let p = parts[i][at[i]]; if p < parts[low][at[low]] { low = i }; if p > max { max = p } }
+        let span = (max - parts[low][at[low]]).to_i64() - (parts.len().to_i64() - 1)
+        if span <= slop && max != parts[low][at[low]] { return true }
+        at[low] += 1
+        if at[low] == parts[low].len() { return false }
+    }
+}
+
+// ---- how good ----
+
+@derive(Copy, Eq) enum Scorer { Std, Tanh, Norm, DocScore }
+
+/// Adds what a word is worth in every document of `mask`. With `once`, those that got something from it
+/// are taken out of the mask.
+fn Index.add_term(x: Index, id: u32, idf: f64, fields: u64, w: f64, h: Hunt, mut mask: Vec<u64>, once: bool, mut v: View, mut out: Vec<f64>) {
+    if !v.pay(x.terms.docs(id) * 2) { return }
+    let avg = h.avg
+    x.terms.each(id) { p =>
+        let r = p.row.to_u64()
+        if (p.mask & fields) != 0 && bit_in(mask, r) {
+            let f = p.freq.to_f64()
+            out[r] += w * idf * (f * (NEAR_K + 1.0)) / (f + NEAR_K * (1.0 - NEAR_B + NEAR_B * x.lens[r].to_f64() / avg))
+            if once { bit_cut(mut mask, r) }
+        }
+    }
+}
+
+/// Adds what part `i` is worth in every document of `mask`: `up` is the weight of what it is a part of, `own` its own.
+fn Index.add_score(x: Index, q: Query, i: u64, up: f64, own: f64, h: Hunt, mask: Vec<u64>, mut v: View, mut out: Vec<f64>) {
+    let n = q.nodes[i]
+    let w = up * own
+    if v.late { return }
+    let mask = mask.clone()
+    match n.kind {
+        .Word => for j in 0..v.ids[i].len() { let (id, idf) = (v.ids[i][j], v.idf[i][j]); x.add_term(id, idf, n.mask, w, h, mut mask, false, mut v, mut out) }
+        .Prefix | .Suffix | .Infix | .Wild | .Fuzzy => for j in 0..v.ids[i].len() { let (id, idf) = (v.ids[i][j], v.idf[i][j]); x.add_term(id, idf, n.mask, w, h, mut mask, true, mut v, mut out) }
+        .And => {
+            if n.kids.len() == 1 { w = up }
+            // Next to anything else `*` says nothing.
+            for k in n.kids { if n.kids.len() == 1 || q.nodes[k.to_u64()].kind != .All { x.add_score(q, k.to_u64(), w, q.nodes[k.to_u64()].weight, h, mask, mut v, mut out) } }
+        }
+        .Or => for k in n.kids {
+            // Only where this one fits: a part of `and` may be worth something where the whole does not fit.
+            let m = if q.nodes[k.to_u64()].kind == .And { let b = x.sift(q, k.to_u64(), h, mut v); for j in 0..b.len() { b[j] = b[j] & mask[j] }; b } else { mask.clone() }
+            x.add_score(q, k.to_u64(), w, q.nodes[k.to_u64()].weight, h, m, mut v, mut out)
+        }
+        .Tag => {
+            let each = if n.kids.len() > 1 { w * own } else { w }
+            for k in n.kids { let mask = mask.clone(); for j in 0..v.ids[k.to_u64()].len() { let (id, idf) = (v.ids[k.to_u64()][j], v.idf[k.to_u64()][j]); x.add_term(id, idf, EVERY, each, h, mut mask, q.nodes[k.to_u64()].kind != .Word && q.nodes[k.to_u64()].kind != .And, mut v, mut out) } }
+        }
+        .Maybe => {
+            // Its weight takes the place of that of the part itself.
+            let k = n.kids[0].to_u64()
+            let b = x.sift(q, k, h, mut v)
+            for j in 0..b.len() { b[j] = b[j] & mask[j] }
+            // RediSearch takes `~~a` where there is no `a` for a `*`, and `~ismissing(@a)` where it is missing.
+            if q.nodes[k].kind == .Missing { x.add_star(w, h.avg, b, mut out); return }
+            if q.nodes[k].kind == .Maybe {
+                let c = x.sift(q, q.nodes[k].kids[0].to_u64(), h, mut v)
+                for j in 0..b.len() { b[j] = b[j] & (c[j] ^ EVERY) }
+                x.add_star(w, h.avg, b, mut out)
+                b = move mask
+            }
+            x.add_score(q, k, up, own, h, b, mut v, mut out)
+        }
+        .All => x.add_star(w, h.avg, mask, mut out)
+        .Knn => for k in n.kids { x.add_score(q, k.to_u64(), up, q.nodes[k.to_u64()].weight, h, mask, mut v, mut out) }
+        _ => {}
+    }
+}
+
+/// What `*` is worth: the shorter a document, the more.
+fn Index.add_star(x: Index, w: f64, avg: f64, mask: Vec<u64>, mut out: Vec<f64>) {
+    let f: f64 = 1.0
+    for r in 0..out.len() { if bit_in(mask, r) { out[r] += w * f * (NEAR_K + 1.0) / (f + NEAR_K * (1.0 - NEAR_B + NEAR_B * x.lens[r].to_f64() / avg)) } }
+}

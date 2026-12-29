@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-405 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+429 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -383,6 +383,32 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TS.QUERYLABELS** &lt;LABELS \| VALUES label&gt; [FILTER condition [condition ...]] | Returns the labels that time series have, or the values of one. |
 | **TS._WITH** settings numkeys key [key ...] command [argument ...] 🩸 | A command on time series together with all keys that it looked at. Only the log says it this way. |
 
+## Search
+
+| Command | What it does |
+|---|---|
+| **FT.CREATE** index [ON &lt;HASH \| JSON&gt;] [PREFIX count prefix [prefix ...]] [LANGUAGE language] [LANGUAGE_FIELD field] [SCORE score] [SCORE_FIELD field] [PAYLOAD_FIELD field] [STOPWORDS count [word ...]] [NOOFFSETS] [NOHL] [NOFIELDS] [NOFREQS] [SKIPINITIALSCAN] SCHEMA field [AS name] &lt;TEXT \| TAG \| NUMERIC \| GEO&gt; [WEIGHT weight] [NOSTEM] [SEPARATOR char] [CASESENSITIVE] [WITHSUFFIXTRIE] [INDEXEMPTY] [INDEXMISSING] [SORTABLE [UNF]] [NOINDEX] [field ...] | Makes a search index over hashes or JSON documents. What is there already is taken in in the background. |
+| **FT._CREATEIFNX** index ... | The same, and nothing at all when there is an index of that name. |
+| **FT.ALTER** index [SKIPINITIALSCAN] SCHEMA ADD field options [field options ...] | Adds fields to a search index. |
+| **FT._ALTERIFNX** index [SKIPINITIALSCAN] SCHEMA ADD field options [field options ...] | The same, and nothing at all when the field is there. |
+| **FT.DROPINDEX** index [DD] | Removes a search index, and with DD the documents in it. |
+| **FT._DROPINDEXIFX** index [DD] | The same, if there is such an index. |
+| **FT.ALIASADD** alias index | Gives a search index another name. |
+| **FT._ALIASADDIFNX** alias index | The same, and nothing at all when it has that name. |
+| **FT.ALIASUPDATE** alias index | Gives a search index another name, and takes that name from the one that had it. |
+| **FT.ALIASDEL** alias | Removes another name of a search index. |
+| **FT._ALIASDELIFX** alias | The same, if there is such a name. |
+| **FT.SEARCH** index query [NOCONTENT] [VERBATIM] [NOSTOPWORDS] [WITHSCORES] [WITHPAYLOADS] [WITHSORTKEYS] [FILTER field min max [FILTER field min max ...]] [GEOFILTER field lon lat radius &lt;m \| km \| mi \| ft&gt;] [INKEYS count key [key ...]] [INFIELDS count field [field ...]] [RETURN count field [AS name] [field ...]] [SLOP slop] [INORDER] [TIMEOUT ms] [LANGUAGE language] [SCORER scorer] [SORTBY field [ASC \| DESC]] [LIMIT offset num] [PARAMS count name value [name value ...]] [DIALECT dialect] | Finds the documents that fit a query, the best ones first. |
+| **FT.TAGVALS** index field | Returns all tags in a TAG field. |
+| **FT.ALIASLIST** index | Returns the other names of a search index. |
+| **FT.EXPLAIN** index query [DIALECT dialect] | Shows how a query is understood. |
+| **FT.EXPLAINCLI** index query [DIALECT dialect] | The same, a line at a time. |
+| **FT.INFO** index | Returns how a search index is made and how far it is. |
+| **FT._LIST** | Returns the names of all search indexes. |
+| **FT.CONFIG** &lt;GET &lt;option \| &#42;&gt; \| SET option value&gt; | Returns settings of the search, which are fixed. |
+| **FT.AGGREGATE** index query [VERBATIM] [ADDSCORES] [LOAD &lt;count field [AS name] [field ...] \| &#42;&gt;] [GROUPBY count @name [@name ...] [REDUCE function count [arg ...] [AS name] ...]] [SORTBY count @name [ASC \| DESC] ... [MAX num]] [APPLY expression [AS name]] [FILTER expression] [LIMIT offset num] [WITHCURSOR [COUNT count] [MAXIDLE ms]] [TIMEOUT ms] [PARAMS count name value [name value ...]] [DIALECT dialect] | Takes the documents that fit a query through steps: groups, sums, sorts and computes. |
+| **FT.CURSOR** &lt;READ index cursor [COUNT count] \| DEL index cursor&gt; | Returns more rows of an aggregate, or gives up the rest. |
+
 ## Job queues
 
 | Command | What it does |
@@ -453,6 +479,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **OBJECT** | A container for object introspection commands. |
 | **DUMP** key | Returns a serialized representation of the value stored at a key. |
 | **RESTORE** key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] | Creates a key from the serialized representation of a value. |
+| **RESTORE-ASKING** key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] | The same for a key whose hash slot is moving here. Servers send it to each other. |
+| **MIGRATE** host port &lt;key \| ""&gt; destination-db timeout [COPY] [REPLACE] [AUTH password \| AUTH2 username password] [KEYS key [key ...]] | Moves keys to another server. |
 | **SORT** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] [STORE destination] | Sorts the elements in a list, a set, or a sorted set, optionally storing the result. |
 | **SORT_RO** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] | Returns the sorted elements of a list, a set, or a sorted set. |
 | **WAIT** numreplicas timeout | Blocks until the asynchronous replication of all preceding write commands sent by the connection is completed. |
@@ -509,6 +537,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **CLIENT** | A container for client connection commands. |
 | **READONLY** | Enables read-only queries for a connection to a Valkey replica node. |
 | **READWRITE** | Enables read-write queries for a connection to a Valkey replica node. |
+| **ASKING** | Says that the next command is about a hash slot that is moving here. |
 
 ## The server
 
@@ -528,7 +557,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **BGREWRITEAOF** | Asynchronously rewrites the append-only file to disk. |
 | **REKEY** | Ends a change of the main key: from then on only the one that the settings name opens the encrypted files. |
 | **LASTSAVE** | Returns the Unix timestamp of the last successful save to disk. |
-| **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
+| **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] [SAFE] [FAILOVER] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
 | **DEBUG** | A container for debugging commands. |
 | **SLOWLOG** | A container for slow log commands. |
 | **COMMANDLOG** | The logs of commands that took long, asked for much or answered with much. |

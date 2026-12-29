@@ -25,6 +25,7 @@ flowchart TB
 | [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
 | [`home/`](../home) | `pocket` with files, for `embed` and `wasm` | files |
 | [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
+| [`cluster/`](../cluster) | Who has which slot, who is gone, who takes over, and what the servers of a cluster tell each other | nothing |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 
@@ -60,6 +61,16 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
 
+## In a cluster
+
+As with Sentinel, the rules are a package that has neither network nor clock (`cluster/`): what a message says, who may vote for whom, when somebody counts as gone. `cluster/world_tests.blood` puts many of them into a simulated world, where messages get lost, networks fall apart, and servers crash and forget what they had not written down. At every step, no two primaries may have the same slot with the same epoch, and what clients were told is safe must be there in the end.
+
+`server/bus.blood` is the other half: one thread, the **weaver**, that has the connections to the other servers, hands what arrives to the rules, and does what they decide in this order: first `nodes.conf` is on the disk, then the slots open or close, then answers and messages go out. So nobody hears of a decision that a crash could take back.
+
+**A key's slot decides its shard** when the cluster is on. All keys of a slot are in one shard, commands with several keys need one lock, and each shard keeps a list of the keys of every slot (`engine/slots.blood`). Counting, listing or deleting a slot looks at nothing else. Each shard also has one byte per slot that says whether it is served here. The command reads it while it holds the lock anyway, so a slot can be closed without stopping everything: once each shard has been locked for a moment, nobody is in it any more. Without a cluster all this costs one comparison.
+
+**`MIGRATE`** has a thread of its own (`server/ferry.blood`), so a slow target keeps nobody waiting but the one who asked. Keys are read, sent, and deleted when the other side has confirmed them, if they are still the same; otherwise it starts over. While a key is on its way, whoever wants to write to it waits. In a cluster the target's replica gets it as well before it is deleted here, and our replicas learn that it is gone before the client hears `OK`; neither is waited for longer than half a second. So whichever of the four servers dies, the key is somewhere, and not in two places.
+
 ## Memory
 
 A key with a string takes a slot of a flat array and one block of memory that holds both. A small hash, set, sorted set or list does, too: its items follow the key in the same block, each with its length in front (`engine/pack.blood`). With more than 8 items there is an index behind them, 3 bytes for each: one that depends on the name, and two for where it begins. So a search looks at a row of bytes and then goes straight to the item. In a sorted set the items are in order, and a rank is found by halving.
@@ -82,6 +93,24 @@ The log then names all these keys: `TS._WITH settings numkeys key ... command` s
 
 Both ends of a rule know each other by name. `RENAME` tells the other side; when a key is deleted, expires or is evicted, the other side finds out when it next looks for it, sees that nobody there knows of the rule, and drops its end.
 
+## Search
+
+**Every shard has an index of its own** for each `FT.CREATE`, over the documents that live in it (`engine/index.blood`). A write changes only what is behind the lock it holds anyway. A search visits one shard after the other, each for a short time, and puts the answers together (`engine/hunt.blood`).
+
+That raises two questions. *Is what it finds still true when it is handed over?* Each document has a number that every change to it renews. Before the contents of a document go into the answer, its number must be the one it had when it matched; if not, that shard is searched once more, and this time the contents are read under the same lock. So a document that is returned matches, and one that matched all the time is never missing. What is not promised is that all shards are seen at one moment: of two documents that change together in a transaction, a search can see one before and one after. *Are scores the same as with one large index?* Yes: the shards first add up how many documents have each word and how long they are, and only then does any of them count points.
+
+**One place knows of every change.** Whatever happens to a value ends in the same few functions of a shard, those that keep the memory count and wake those who wait. There, and where keys come and go, one branch asks whether there is an index at all. No command knows of it, whether it comes from a client, a script, the log or another server. Without an index nothing measurable changes; `HSET` of a field that no index has costs about a tenth more with one.
+
+**A definition is data, an index is not.** `FT.CREATE` is in the log and in snapshots, so replicas and `REVERT` have it as well. The index itself is made from the documents: after a start, and when it is new, a few documents at a time and each shard by itself, while others write (`Shard.index_some`). A document that is changed meanwhile goes in right then. All of this happens in database 0, the only one that is indexed, as in RediSearch.
+
+**In memory,** each word has the numbers of its documents as distances, one to three bytes each, with how often and in which fields. What a query finds in a shard is a row of bits, one per document, so `AND`, `OR` and `NOT` go 64 documents at a time. A document with eight words, a tag and a sortable number takes 277 bytes in the index, about half of what RediSearch reports for the same.
+
+**No search is endless.** Whatever takes time is paid for from an account that `TIMEOUT` fills, in steps rather than by a clock, as the engine has none. An empty account ends the search with what it has: less than there is, but nothing that does not match. No shard is held for more than about 30 ms, however long the time limit is; a common search holds one for far less than a millisecond. Queries can be nested 200 levels deep and have 65,536 parts.
+
+**Sums and groups** use the same way through the shards (`engine/tour.blood`). First each shard says which documents it has, which makes one list in the order in which they were indexed. Then the values are fetched a few thousand documents at a time and go through the steps, `GROUPBY` as well, with no lock held. Others may write in between: a document that is not as it was when it was found is put aside, and its shard is asked again at the end whether it is still found. Rows for `WITHCURSOR` wait in the first shard, 128 cursors at most, and count towards the memory.
+
+**Vectors** are in a graph for each shard, the same as for vector sets, with the row number of a document as the name of its vector (`engine/nearby.blood`). A search among few documents, by a filter or because the shard is small, compares with each of them; the graph is only walked when that takes less. The nearest are found in two rounds: every shard names its best, the best of those are the answer, and a shard where one of them has changed since is asked again.
+
 ## Tests
 
 `tests/run.sh build/bloodkv` runs all of it; name parts to run only those.
@@ -92,8 +121,9 @@ Both ends of a rule know each other by name. `RENAME` tells the other side; when
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed. Then both once more with encrypted files |
-| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack. `SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so"` compares `FT.*` with Redis 8 |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
+| `cluster` | Clients count while slots move and servers are killed, also with real Valkeys in the same cluster; not one count may be missing. Random commands to a cluster of ours and one of theirs, every reply compared. The tests Valkey has for its cluster |
 | `clients` | Client libraries in eight languages, and a shell |
 | `packages` | npm, pip, `.deb`, `.rpm`, Homebrew and the install script: made, installed and tried, the services with a real systemd |

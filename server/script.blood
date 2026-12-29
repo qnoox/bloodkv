@@ -102,7 +102,7 @@ fn script_limits() -> lua.Limits { lua.Limits { max_steps: std.u64.MAX / 4, max_
 
 fn Machine.new(srv: Server, fns: bool) -> Machine fails { engine.Bad } {
     try {
-        let vm = lua.Vm.with_hash_key(srv.db.sk, script_limits())?
+        let vm = lua.Vm.with_hash_key(srv.db.sk.key, script_limits())?
         for n in HOSTED { if n != "__null" { vm.register_fn(n)? } }
         vm.set_global("__null", .Null)?
         vm.run(lua.compile(PRELUDE)?)?
@@ -161,6 +161,8 @@ struct Job {
     function: bool
     bare: bool     // `said` stands on its own, without a line number
     stays: bool    // holds the shards of its keys only, next to others that run
+    slot: u64 = cluster.NONE // in a cluster, the slot its keys are in
+    cross: bool = false // they may be in several
 }
 
 priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Vec<Job>>): lua.Host needs { std.sys.Clock, Relief } {
@@ -387,6 +389,9 @@ fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.
             if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
             if j.stays && !holds(srv, j.w, sp, a) { return turn_down(srv, mut j, row, "ERR This script was not expected to touch that key") }
             j.o.b.truncate(0)
+            let gate = j.cn.pass(j.cx, sp.id)
+            if gate != 0 && (sp.flags & engine.W) != 0 && stand(srv) != ALONE { return turn_down(srv, mut j, row, engine.READONLY) }
+            if gate != 0 { let why = strays(srv, mut j, sp, a, gate); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
             j.cx.in_script = true
             run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
             j.cx.in_script = false
@@ -394,6 +399,24 @@ fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.
             from_reply(j.o.b, mut at)
         }
     }
+}
+
+/// Why a script may not touch the keys of this command, if this server is in a cluster and they are elsewhere.
+@cold
+fn strays(srv: Server, mut j: Job, sp: engine.Spec, a: engine.Args, gate: u8) -> str {
+    let at: Vec<u64> = []
+    if (try engine.keys_of(sp, a, mut at)).is_err() || at.len() == 0 { return "" }
+    let n = engine.Need {}
+    n.add(j.cn.db, sp, a, at)
+    j.cx.c.db = j.cn.db
+    j.cx.c.gate = gate
+    j.cx.c.fate = .Serve
+    let away = srv.db.turns_away(j.w, mut j.cx.c, n)
+    j.cx.c.gate = 0
+    if away { return astray_script(j.cx.c, a.get(0)) }
+    if j.slot == cluster.NONE { j.slot = n.slot }
+    if j.slot != n.slot && !j.cross { return "ERR Script attempted to access keys that do not hash to the same slot" }
+    ""
 }
 
 fn plain_name(d: [u8]) -> bool {
@@ -591,8 +614,29 @@ fn key_count(a: engine.Args, wrong: str) -> u64 fails { engine.Bad } {
 /// How to start a script: the global to call, its name in errors, and its rules.
 struct Launch { call: str, who: str, fname: str, nk: u64, flags: u64, ro: bool, stays: bool = false }
 
+/// Whether the keys that a script has named have gone elsewhere since that was looked up.
+@cold
+fn keys_gone(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, nk: u64, w: engine.World, mut o: engine.Out) -> bool {
+    let gate = cn.pass(cx, .Eval)
+    if gate == 0 || nk == 0 { return false }
+    let at: Vec<u64> = []
+    for i in 3..3 + nk { at.push(i) }
+    let n = engine.Need {}
+    n.add(cn.db, engine.spec(srv.db.lookup(a.get(0)) ?? 0), a, at)
+    cx.c.db = cn.db
+    cx.c.gate = gate
+    cx.c.fate = .Serve
+    let away = srv.db.turns_away(w, mut cx.c, n)
+    cx.c.gate = 0
+    if !away { return false }
+    let why = way_to(srv, cx.c, cn.facts())
+    if why.len() == 0 { cn.now.held = true } else { o.err(why) }
+    true
+}
+
 fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let plain = (l.flags & F_PLAIN) != 0
+    if !plain && cx.conf.cluster && (l.flags & F_NO_CLUSTER) != 0 { fail engine.Bad { msg: "ERR Can not run script on cluster, 'no-cluster' flag is set." } }
     if !plain && (l.flags & F_NO_WRITES) == 0 && l.ro { fail engine.Bad { msg: "ERR Can not execute a script with write flag using *_ro command." } }
     let inside = w.held.len() > 0
     let tight = cx.conf.maxmemory > 0 && over(srv, cx) && (inside || !make_room(srv, mut cx))
@@ -607,6 +651,7 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
         ids.sort()
         srv.db.hold(ids) { mut v =>
             v.begin(mut cx.c)
+            if cx.conf.cluster && keys_gone(srv, mut cx, mut cn, a, l.nk, v, mut o) { return }
             v.batch_begin()
             perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
             v.batch_end(mut cx.c)
@@ -615,6 +660,7 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
         // Everybody else has stopped, so no shard can be ahead of this moment.
         cx.tick()
         srv.db.loosely { mut v =>
+            if cx.conf.cluster && keys_gone(srv, mut cx, mut cn, a, l.nk, v, mut o) { return }
             v.batch_begin()
             perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
             srv.db.batch_end(mut v, mut cx.c)
@@ -630,6 +676,7 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
 /// Runs a script whose shards are held and writes its reply.
 fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out, tight: bool) needs { std.sys.Clock, Relief } {
     let db = cn.db
+    let cx_cluster = cx.conf.cluster
     let keys = text_list(a, 3, 3 + l.nk)
     let argv = text_list(a, 3 + l.nk, a.n())
     let began = cx.clock.us()
@@ -655,6 +702,8 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     t[0].function = function
     t[0].bare = false
     t[0].stays = l.stays
+    t[0].cross = (l.flags & (F_CROSS | F_PLAIN)) != 0
+    t[0].slot = if cx_cluster && l.nk > 0 { engine.slot_of(a.get(3)) } else { cluster.NONE }
     t[0].o.v3 = false
     t[0].o.b.clear()
     let job = std.sync.Mutex.new(move t)

@@ -18,6 +18,8 @@ eq(db.atomic([["INCR", "n"], ["INCR", "n"]]), [1, 2]);
 throws(() => db.atomic([["INCR", "n"], ["NOPE"]]), /EXECABORT/);
 db("JSON.SET", "doc", "$", '{"a":[1,{"b":2}]}'); eq(db("JSON.GET", "doc", "$.a[1].b"), "[2]");
 db("VADD", "v", "VALUES", 3, 1, 0, 0, "x"); db("VADD", "v", "VALUES", 3, 0, 1, 0, "y"); eq(db("VSIM", "v", "VALUES", 3, 0.9, 0.1, 0, "COUNT", 1), ["x"]);
+db("HSET", "shoe:1", "t", "red shoes", "n", 5); db("FT.CREATE", "shop", "PREFIX", 1, "shoe:", "SCHEMA", "t", "TEXT", "n", "NUMERIC"); db("HSET", "shoe:2", "t", "a shoe", "n", 7);
+eq(db("FT.SEARCH", "shop", "shoe @n:[6 9]", "RETURN", 1, "t"), [1, "shoe:2", ["t", "a shoe"]]); eq(db("FT.AGGREGATE", "shop", "*", "GROUPBY", 0, "REDUCE", "COUNT", 0, "AS", "c"), [1, ["c", "2"]]); db("DEL", "shoe:1", "shoe:2"); eq(db("FT.SEARCH", "shop", "*"), [0]);
 db("XADD", "s", "1-1", "k", "v"); eq(db("XRANGE", "s", "-", "+"), [["1-1", ["k", "v"]]]);
 eq(db("HELLO", 3).get("server"), "bloodkv"); eq(db("SMEMBERS", "none"), new Set()); eq(db("ZSCORE", "z", "a"), 1.5); db("HELLO", 2);
 throws(() => db("HISTORY", "hello"), /keeps no history/);

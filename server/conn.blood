@@ -74,6 +74,7 @@ pub struct Conn {
     cold: bool = false // something came after the end that nobody has read
     sends: bool = false // CLIENT CAPA REDIRECT: wants to hear which server to go to
     reads: bool = false // READONLY: and is content with what a replica has
+    asks: u8 = 0    // ASKING: for this and the next command, or for this one
 }
 
 pub fn Conn.new(slot: u64, gen: u32) -> Conn {
@@ -489,7 +490,7 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
         if cx.c.frozen && held_back(srv, cx, cn, engine.Args { d: rx, v }) { at = from; cn.now.held = true; break }
         if v.len() > 8 && feed_row(srv, mut cx, mut cn, rx, mut at, mut v) { continue }
         handle(srv, mut cx, mut cn, engine.Args { d: rx, v })
-        if cn.parked { at = from; break }
+        if cn.parked || cn.now.held { at = from; break }
         if cn.blocked || cn.quit { break }
     }
     rx.consume(at)
@@ -666,7 +667,8 @@ pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std
     if cn.mute == 2 { cn.mute = 3 }
     cn.now.ran += 1
     handle_one(srv, mut cx, mut cn, a, mark)
-    if cn.parked || cn.blocked { cn.now.ran -= 1; if cn.parked { return } }
+    if cn.parked || cn.blocked || cn.now.held { cn.now.ran -= 1; if cn.parked || cn.now.held { return } }
+    if cn.asks > 0 && !cn.multi { cn.asks -= 1 }
     if cn.o.b.len() > mark && cn.o.b.view_of()[mark] == '-' { count_error(srv, mut cx, a, cn.o.b.view_of()[mark..cn.o.b.len()]) }
     if cn.mute != 0 { cn.quiet(mark) }
 }
@@ -693,6 +695,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     let script = ((sp.flags & engine.SCR) != 0 && !cn.multi) || (sp.id == .Exec && cn.heavy)
     let quiet = script && sp.id != .Exec && stays(mut cx, sp, a)
     if quiet { script = false }
+    if script && cx.conf.cluster && too_early(srv, mut cx, mut cn, sp, a) { return }
     if script && !cx.at_large && std.sync.Atomic.load(srv.busy, .Relaxed) == 0 { cn.parked = true; return }
     let full = row
     let each = M_EACH + row * 4
@@ -721,6 +724,11 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 && sp.id != .Auth && sp.id != .Hello && sp.id != .Exec {
         if !cn.multi || runs_in_multi(sp.id) { show_monitors(srv, started, cn.db, cn.now.addr, a) }
     }
+    // Whether its keys are here at all comes first. Most commands find that out when they have them.
+    if cx.conf.cluster && !(cn.multi && never_in_multi(sp.id)) && (sp.scope == .Server || cn.multi || stand(srv) != ALONE || cx.conf.min_copies > 0 || cx.conf.maxmemory > 0 || no_room(srv, cx)) {
+        cx.c.epoch = 0
+        if astray(srv, mut cx, mut cn, sp, a) { if !cn.now.held { cn.owe(srv, cx.c.epoch, mark); bump(m[cx.id], each + 2, 1) }; return }
+    }
     // PING says it, too, so that whoever looks after this server hears of it.
     if no_room(srv, cx) && !cn.led && (sp.id == .Ping || alters_any(srv, cn, sp, full, a)) { call_off(srv, mut cn, sp, room_text(srv)); bump(m[cx.id], each + 2, 1); return }
     if cx.conf.min_copies > 0 && too_few(srv, cx) && alters_any(srv, cn, sp, full, a) { call_off(srv, mut cn, sp, TOO_FEW); bump(m[cx.id], each + 2, 1); return }
@@ -738,7 +746,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
         bump(m[cx.id], each + 2, 1); return }
     if cn.multi && !runs_in_multi(sp.id) {
-        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Sql | .Failover | .Follow | .Rekey => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
+        if never_in_multi(sp.id) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
         if (sp.id == .Replicaof || sp.id == .Slaveof) && shuns(srv, cn, a) { refuse(mut cn, SHUNNED); return }
         cn.queue(a)
@@ -762,13 +770,20 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     cx.c.v3 = cn.o.v3
     cx.c.client = cn.to
     cx.c.still = cn.now.no_touch && sp.id != .Touch
+    if sp.topic == .Search { cx.gate(cn, row, a) }
     cx.c.track = cn.notes_copies()
     if cn.caching != 0 && sp.id != .Client { cn.caching = 0 }
+    let away = false
     if sp.scope != .Server {
         note_reads(mut cx, cn, sp)
+        if cx.conf.cluster { cx.c.gate = cn.pass(cx, sp.id); cx.c.fate = .Serve }
         if (sp.flags & engine.BLK) != 0 {
-            if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true }
+            if run_waiting(srv, mut cx.c, row, cn.now, cluster.Facts { v3: cn.o.v3, tls: cn.veil.len() > 0, v6: cn.now.addr.starts_with("[") }, a, mut cn.o) { cn.blocked = true }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
+        if cx.c.gate != 0 {
+            cx.c.gate = 0
+            if cx.c.fate != .Serve { point_away(srv, cx, mut cn); if cn.now.held { return }; away = true }
+        }
         wrote(srv, mut cx)
         if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv); if sp.id == .Flushall { save_now(srv, cx) } }
         if cx.c.ready.len() > 0 { serve(srv, mut cx) }
@@ -784,12 +799,14 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         o.v3 = cn.o.v3
         cn.o = move o
         if script { release(srv, cx.id) }
+        if cn.now.held { return }
         if sp.id == .Exec && std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 { show_monitors(srv, started, cn.db, cn.now.addr, a) }
         if cx.libs_new { cx.libs_new = false; note_libs(srv, mut cx) }
     }
     cn.owe(srv, cx.c.epoch, mark)
     let failed = cn.o.b.len() > start && cn.o.b.view_of()[start] == '-'
     cx.tick()
+    if away { bump(m[cx.id], each + 2, 1); return }
     ran(srv, cx, cn, full, sp, cx.c.us - started - cx.skew, failed, a, cn.o.b.len() - std.num.min(start, cn.o.b.len()))
 }
 
@@ -865,6 +882,12 @@ fn allowed(srv: Server, cx: Cx, mut cn: Conn, row: u64, sp: engine.Spec, a: engi
     false
 }
 
+/// Tells the engine which keys a search may show.
+fn Cx.gate(mut cx: Cx, cn: Conn, row: u64, a: engine.Args) {
+    cx.c.gates = .None
+    if !cn.free { if cx.user(cn.user) is .Some(i) { cx.c.gates = cx.users[i].gates(row, a) } }
+}
+
 fn sub_named(id: engine.Cmd) -> bool {
     match id { .Client | .Config | .Acl | .Script | .Function | .Debug | .Object | .Memory | .Xgroup | .Xinfo | .Command | .Slowlog | .Commandlog | .Latency | .Pubsub | .Cluster | .Module | .Sentinel => true, _ => false }
 }
@@ -904,7 +927,7 @@ pub fn Conn.spoil(mut cn: Conn) {
 }
 
 fn cmd_watch(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut o: engine.Out) {
-    if cn.multi { o.err("ERR WATCH inside MULTI is not allowed"); return }
+    if cn.multi { o.err("ERR Command not allowed inside a transaction"); return }
     cx.c.db = cn.db
     for i in 1..a.n() {
         let name = engine.scoped(cn.db, a.get(i))
@@ -933,6 +956,10 @@ fn wants_all(sp: engine.Spec) -> bool {
 fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { std.sys.Clock, Relief } {
     if !cn.multi { o.err("ERR EXEC without MULTI"); return }
     if cn.bad { cn.unqueue(); cn.unwatch(srv); o.err("EXECABORT Transaction discarded because of previous errors."); return }
+    let need = engine.Need {}
+    let gate = cn.pass(cx, .Exec)
+    if gate != 0 { cn.needs(srv, mut need) }
+    let heavy = cn.heavy
     let qd = std.mem.take(mut cn.qd)
     let qv = std.mem.take(mut cn.qv)
     let qn = std.mem.take(mut cn.qn)
@@ -964,6 +991,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     let eyes = std.mem.take(mut cn.eyes)
     let total = qn.len()
     let done = false
+    let lost = false
     while !done {
         if all { ids.clear(); for i in 0..srv.db.shards() { ids.push(i) } }
         if ids.len() == 0 { ids.push(0) }
@@ -980,6 +1008,14 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
                 }
             }
             done = true
+            if gate != 0 {
+                cx.c.db = cn.db
+                cx.c.gate = gate
+                cx.c.fate = .Serve
+                lost = srv.db.turns_away(w, mut cx.c, need)
+                cx.c.gate = 0
+                if lost { return }
+            }
             let same = true
             for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); if !w.held[j][0].same(mut cx.c, e.name, e.ver) { same = false } }
             for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); w.held[j][0].unwatch(e.name) }
@@ -994,6 +1030,16 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
             }
             w.batch_end(mut cx.c)
         }
+    }
+    if lost {
+        // Somebody else has its keys by now. Or we are about to: then everything stays as it was.
+        cx.c.nested = false
+        cn.eyes = move eyes
+        let why = way_to(srv, cx.c, cn.facts())
+        if why.len() == 0 { cn.now.held = true; cn.multi = true; cn.heavy = heavy; cn.qd = move qd; cn.qv = move qv; cn.qn = move qn; return }
+        cn.unwatch(srv)
+        o.err(why)
+        return
     }
     for x in std.mem.take(mut cx.frees) { if set_free(srv, x.id, x.error, cx.c.now) { o.b.set(x.at + 1, '1') } }
     wrote(srv, mut cx)
@@ -1024,6 +1070,7 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
     cx.c.track = cn.notes_copies()
     cx.c.still = cn.now.no_touch && sp.id != .Touch
     if !cn.free && !allowed_held(srv, cx, cn, row, a, mut o) { return }
+    if sp.topic == .Search { cx.gate(cn, row, a) }
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 { show_monitors(srv, from, cn.db, if cx.in_script { "lua" } else { cn.now.addr }, a) }
     if sp.scope != .Server {
         note_reads(mut cx, cn, sp)
@@ -1078,6 +1125,8 @@ fn Hub.part_pattern(mut h: Hub, name: [u8], to: u64) {
     }
 }
 
+fn never_in_multi(id: engine.Cmd) -> bool { match id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Sql | .Failover | .Follow | .Rekey => true, _ => false } }
+
 fn has_name(v: Vec<Vec<u8>>, n: [u8]) -> bool { for x in v { if x.view_of().eq(n) { return true } }; false }
 
 pub fn Conn.form(cn: Conn) -> Form { if cn.talk == .Stream { .Sse } else if cn.o.v3 { .V3 } else { .V2 } }
@@ -1103,6 +1152,19 @@ fn cmd_subscribe(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out, k
             o.len(if kind == 1 { cn.ssubs.len() } else { cn.subs.len() + cn.psubs.len() })
         }
     }
+    // It may have gone elsewhere just now, before anybody knew that this client listens.
+    if kind == 1 && srv.circle.on { for i in 1..a.n() { if (srv.db.gate(engine.slot_of(a.get(i))) & (engine.G_MINE | engine.G_LEAD)) == 0 { post(srv, .Hush, cn.to, engine.own(a.get(i))) } } }
+}
+
+/// A channel of a shard is not here any more, and with it goes the subscription.
+fn Conn.hush(mut cn: Conn, srv: Server, name: [u8]) {
+    if !has_name(cn.ssubs, name) { return }
+    std.sync.Mutex.with(srv.hub) { mut h => part(mut h.shards, srv.db.sk, name, cn.to) }
+    cn.ssubs.retain { x => !x.view_of().eq(name) }
+    cn.o.push(3)
+    cn.o.bulk(b"sunsubscribe")
+    cn.o.bulk(name)
+    cn.o.len(cn.ssubs.len())
 }
 
 fn cmd_unsubscribe(srv: Server, mut cn: Conn, a: engine.Args, mut o: engine.Out, kind: u8) {

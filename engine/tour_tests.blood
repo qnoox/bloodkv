@@ -1,0 +1,93 @@
+/// `FT.AGGREGATE` and its cursors.
+namespace engine
+
+/// Runs words, with `~` for a space in them, and gives the reply in one line.
+fn Rig.tell(mut r: Rig, line: str) -> str {
+    let v: Vec<Vec<u8>> = []
+    for w in line.split(" ") { v.push(own(w.replace("~", " "))) }
+    let t = shown(r.give(v))
+    if t.starts_with("-") { return t.trim().clone() }
+    let l: Vec<str> = []
+    for x in t.lines() { if x.starts_with(":") { l.push(x[1..x.len()].clone()) } else if x.starts_with("*") { l.push("[") } else if !x.starts_with("$$") { l.push(x.clone()) } }
+    std.text.join(l, " ")
+}
+
+test "sums of a shop" {
+    let r = Rig.new(4)
+    r.is("FT.CREATE i ON HASH PREFIX 1 p: SCHEMA name TEXT price NUMERIC SORTABLE kind TAG SORTABLE n NUMERIC", "+OK")
+    for (k, name, price, kind, n) in [("1", "lamp", "30", "light", "2"), ("2", "tall~lamp", "90", "light", "1"), ("3", "desk", "250", "wood", "4"), ("4", "candle", "5", "light", ""), ("5", "shelf", "80", "wood", "7")] {
+        let _ = r.tell("HSET p:$k name $name price $price kind $kind${if n == "" { "" } else { " n $n" }}")
+    }
+    let cases = [
+        ("* GROUPBY 1 @kind REDUCE COUNT 0 AS c REDUCE SUM 1 @price AS s SORTBY 2 @kind ASC", "[ 2 [ kind light c 3 s 125 [ kind wood c 2 s 330"),
+        ("* GROUPBY 1 @kind REDUCE MIN 1 @price AS a REDUCE MAX 1 @price AS b REDUCE AVG 1 @price AS m SORTBY 2 @a DESC", "[ 2 [ kind wood a 80 b 250 m 165 [ kind light a 5 b 90 m 41.6666666667"),
+        ("lamp GROUPBY 0 REDUCE COUNT 0 AS c", "[ 1 [ c 2"),
+        ("nothing GROUPBY 1 @kind REDUCE COUNT 0 AS c", "[ 0"),
+        ("* SORTBY 2 @price DESC LIMIT 1 2", "[ 5 [ price 90 [ price 80"),
+        ("* APPLY @price~*~2~+~1 AS x SORTBY 1 @x LIMIT 0 2", "[ 5 [ price 5 x 11 [ price 30 x 61"),
+        ("* LOAD 1 @name FILTER contains(@name,'lamp')~&&~@price>50", "[ 1 [ name tall lamp price 90"),
+        ("* LOAD 1 @n APPLY exists(@n) AS e GROUPBY 1 @e REDUCE COUNT 0 AS c SORTBY 1 @e", "[ 2 [ e 0 c 1 [ e 1 c 4"),
+        ("* APPLY upper(@kind) AS u GROUPBY 1 @u REDUCE COUNT_DISTINCT 1 @price AS d REDUCE QUANTILE 2 @price 0.5 AS q SORTBY 1 @u", "[ 2 [ u LIGHT d 3 q 30 [ u WOOD d 2 q 80"),
+        ("* LOAD 1 @n SORTBY 1 @n LIMIT 0 1", "[ 5 [ n 1"),
+        ("* APPLY nosuch(1) AS x", "-SEARCH_"), ("* GROUPBY 1 kind", "-SEARCH_"), ("* APPLY @price+ AS x", "-SEARCH_"), ("* GROUPBY 1 @nobody", "-SEARCH_PROP_NOT_FOUND"), ("(a", "-SEARCH_SYNTAX")
+    ]
+    for (q, want) in cases {
+        let got = r.tell("FT.AGGREGATE i $q")
+        if want.starts_with("-") { assert got.starts_with(want) } else { assert "$q: $got" == "$q: $want" }
+    }
+    Db.close(move r.db)
+}
+
+/// The numbers `n` of the rows and the number of the cursor.
+fn rows_and_cursor(t: str) -> (Vec<u64>, u64) {
+    let v: Vec<u64> = []
+    let l = t.split(" ")
+    for i in 1..l.len() { if l[i - 1] == "n" { v.push(parse_int(l[i]).unwrap_or(0).to_u64()) } }
+    (move v, parse_int(l[l.len() - 1]).unwrap_or(0).to_u64())
+}
+
+test "a cursor gives every row once, and its memory comes back" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let r = Rig.new(3)
+    r.is("FT.CREATE i ON HASH SCHEMA n NUMERIC SORTABLE g TAG", "+OK")
+    let all = 200 + rng.below(3000)
+    for i in 0..all { let _ = r.run("HSET d$i n $i g ${i % 3}") }
+    for how in ["", "SORTBY 1 @n MAX 100000 ", "FILTER @n>=50 ", "GROUPBY 1 @n REDUCE COUNT 0 AS c "] {
+        let (seen, id) = rows_and_cursor(r.tell("FT.AGGREGATE i * LOAD 2 @n @g ${how}WITHCURSOR COUNT ${rng.below(400) + 1}"))
+        let reads: u64 = 0
+        while id != 0 {
+            r.db.on(0) { mut s => assert s.finder.list[0].waiting.len() == 1 && s.audit() == "" }
+            // Meanwhile documents that were there all the time are changed, and others come and go.
+            let k = rng.below(all)
+            let _ = r.run("HSET d$k n $k g x")
+            let _ = r.run(if reads % 2 == 0 { "HSET new n 100000" } else { "DEL new" })
+            let (more, next) = rows_and_cursor(r.tell("FT.CURSOR READ i $id"))
+            for x in more { seen.push(x) }
+            id = next
+            reads += 1
+        }
+        seen.sort()
+        let want: u64 = if how.starts_with("FILTER") { 50 } else { 0 }
+        for x in seen { if x == 100000 { continue }; assert "$how$x" == "$how$want"; want += 1 }
+        assert want == all
+        r.db.on(0) { mut s => assert s.finder.list[0].waiting.len() == 0 && s.audit() == "" }
+        let _ = r.run("DEL new")
+    }
+    // Those nobody asks for any more go after a while, those of an index with it.
+    for _ in 0..200 { let t = r.tell("FT.AGGREGATE i * WITHCURSOR COUNT 1 MAXIDLE 5000"); if t.starts_with("-") { assert t.contains("INDEX_CURSOR_LIMIT"); break } }
+    r.db.on(0) { mut s => assert s.finder.list[0].waiting.len() == WAITING_MAX && s.finder.mem > WAITING_MAX * 200 && s.audit() == "" }
+    r.later(6000)
+    let (_, id) = rows_and_cursor(r.tell("FT.AGGREGATE i * LOAD 1 @n WITHCURSOR COUNT 1"))
+    assert id > 0
+    // The cursor keeps its number, and the number of rows of the last read.
+    let (six, same) = rows_and_cursor(r.tell("FT.CURSOR READ i $id COUNT 6"))
+    let (more, again) = rows_and_cursor(r.tell("FT.CURSOR READ i $id"))
+    assert six.len() == 6 && more.len() == 6 && same == id && again == id
+    r.is("FT.CURSOR DEL i $id", "+OK")
+    assert r.run("FT.CURSOR READ i $id").starts_with("-")
+    r.db.on(0) { mut s => assert s.finder.list[0].waiting.len() == 0 && s.audit() == "" }
+    let _ = r.tell("FT.AGGREGATE i * WITHCURSOR COUNT 1")
+    r.is("FT.DROPINDEX i", "+OK")
+    for i in 0..3 { r.db.on(i) { mut s => assert s.finder.mem == 0 && s.audit() == "" } }
+    Db.close(move r.db)
+}

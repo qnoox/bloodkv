@@ -36,8 +36,7 @@ one() { # number, unit
   [ -z "${TLS:-}" ] || { mkdir -p "$d/tests/tls"; cp "$work"/certs/tests/tls/* "$d/tests/tls/"; }
   # The second way Valkey has to send a copy, and a line in its log. Ours is on the other output.
   sed -i '/dual-channel-replication-enabled/d; /Unable to AUTH to PRIMARY/d' "$d"/tests/unit/auth.tcl
-  # No MIGRATE, and no step by step debugger for scripts: leave out just those lines and blocks.
-  sed -i '/ACL DRYRUN command-test MIGRATE/d' "$d"/tests/unit/acl-v2.tcl
+  # No step by step debugger for scripts: leave out just those lines and blocks.
   sed -i '/script_compatibility_api == "redis"} {/{n;s/scripting external:skip/scripting debugger external:skip/}; s/scripting needs:debug external:skip/scripting debugger external:skip/' "$d"/tests/unit/scripting.tcl
   # WAITAOF does not wait for the files here, it has them written: let it wait for a replica that never comes as well.
   sed -i '/WAITAOF local wait and then stop aof/,/^        }/s/waitaof 1 0 0/waitaof 1 1 0/' "$d"/tests/unit/wait.tcl

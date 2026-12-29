@@ -15,6 +15,7 @@ import struct
 import sys
 import time
 
+import fuzz_search
 from resp import Conn, Err
 
 R = random.Random()
@@ -1580,6 +1581,11 @@ def worker(db, a, out):
     loose_words, HISTORY = a.loose, a.history
     seed = a.seed * 1000 + db
     R.seed(seed)
+    ours, theirs = Conn(a.ours), Conn(a.theirs)
+    if a.only == "search":  # which has all of the server for itself: an index is only in database 0, and FLUSHALL is what ends it
+        n = fuzz_search.run(ours, theirs, seed, a.seconds, a.most, lambda *x: out.put(x))
+        out.put((seed, n, None, None, None, None))
+        return
     ours, theirs = Typed(a.ours), Typed(a.theirs)
     to_the_letter = b"valkey_version" in theirs.call("INFO", "server")
     IS_REDIS.extend([] if to_the_letter or a.loose else [1])
@@ -1841,7 +1847,7 @@ def main():
             bad += 1
             print("--- seed %d after %d commands" % (seed, n))
             for h in hist:
-                print("    ", *h)
+                print("    ", *(repr(y) if "\n" in str(y) else y for y in h))
             print("  command:", *c)
             print("  ours:  ", repr(x)[:600])
             print("  theirs:", repr(y)[:600])

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [tables] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients] [packages]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [tables] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [cluster] [clients] [packages]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
@@ -15,14 +15,18 @@
 #            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
 #            MODULES="path/to/redis-server path/to/redisbloom.so path/to/redistimeseries.so path/to/rejson.so", all of
 #            Redis 8, compares filters, estimates, time series, JSON and vectors, too
+#            SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so", all of Redis 8, compares search
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
+#   cluster  slots that move and servers that die while clients write, also with real Valkeys in the same cluster, random
+#            commands sent to a cluster of ours and one of theirs (both need REFERENCE to be a Valkey 8 or newer), and the
+#            tests that Valkey has for its cluster
 #   clients  client libraries in eight languages, and a shell
 #   packages npm, pip, .deb, .rpm, Homebrew and the install script: made, installed and tried
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave tables embed crash fuzz valkey valkey-tls sentinel clients packages)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave tables embed crash fuzz valkey valkey-tls sentinel cluster clients packages)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -38,7 +42,7 @@ unit() {
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
   # what SQL in the dashboard is made of: not in the repository, and the server does not compile without it
   [ -f server/page.blood ] || python3 tools/gen_web.py --without
-  local r=0; for p in engine store lua sentinel tables sql desk server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel cluster tables sql desk server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 tables() {
@@ -101,6 +105,16 @@ fuzz() {
     kill $others; wait $others 2> /dev/null
     file moving-modules python3 tests/moving.py "$bin" "${mods[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${more[@]}" || r=1
   else echo "filters, sketches, digests, vectors, JSON and series left out: MODULES does not say where a Redis 8 with these modules is"; fi
+  if [ -n "${SEARCH:-}" ]; then
+    # With a server of its own on both sides: an index is only in database 0.
+    local search d e; read -r -a search <<< "$SEARCH"; d=$(port); e=$(port)
+    "$bin" --port "$e" --dir "$(mktemp -d)" --enable-debug-command yes --appendonly no > "$out/fuzz-search-ours.txt" 2>&1 & local mine=$!
+    "${search[0]}" --port "$d" --save '' --enable-debug-command local --loadmodule "${search[2]}" --loadmodule "${search[1]}" > "$out/fuzz-search-theirs.txt" 2>&1 & local searched=$!
+    sleep 2
+    printf '%-8s ' search; file fuzz-search python3 tests/fuzz.py "$e" "$d" --seconds "$(( ${SECONDS_EACH:-10} * 3 ))" --workers 1 --db 0 --only search || r=1
+    grep -q " 0 kinds" "$out/fuzz-search.txt" || r=1
+    kill $searched $mine; wait $searched $mine 2> /dev/null
+  else echo "search left out: SEARCH does not say where a Redis 8 with that module is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
   file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" ${SEED:-} || r=1
@@ -110,6 +124,16 @@ valkey() { tests/valkey/run.sh "$bin"; }
 valkey-tls() {
   echo "package require tls" | tclsh > /dev/null 2>&1 || { echo "left out: no tcl-tls"; return; }
   TLS=1 tests/valkey/run.sh "$bin"
+}
+cluster() {
+  local ref=${REFERENCE:-$(command -v valkey-server)} s=${SEED:-$RANDOM} r=0
+  file cluster python3 tests/cluster.py "$bin" "${CLUSTER_SECONDS:-40}" "$s" || r=1
+  if [ -n "$ref" ] && "$ref" --version | grep -q '^Valkey'; then
+    printf 'together with theirs: '; file cluster-mixed python3 tests/cluster.py "$bin" "${CLUSTER_SECONDS:-40}" "$s" "$ref" || r=1
+    file slots python3 tests/slots.py "$bin" "$ref" "${CLUSTER_SECONDS:-40}" "$s" || r=1
+  else echo "a mixed cluster, and one of theirs to compare with: left out, there is no valkey-server"; fi
+  if command -v tclsh > /dev/null; then tests/valkey/cluster.sh "$bin" || r=1; else echo "the tests of Valkey: left out, no tclsh"; fi
+  return $r
 }
 sentinel() {
   command -v tclsh > /dev/null || { echo "left out: no tclsh"; return; }
