@@ -17,7 +17,7 @@
 - Redis asks a replica how far it is with `REPLCONF GETACK`. The answer could be one second late.
 - **Search.** `FT.CREATE` makes an index over hashes or JSON documents, `FT.SEARCH` finds them by words, tags, numbers, places and vectors, `FT.AGGREGATE` counts and groups what is found. The commands are those of RediSearch, answers and scores included, and its client libraries work. An index follows every change at once, is on replicas and there again after a restart. [How](docs/search.md)
 - **Clusters.** With `cluster-enabled yes`, data spreads over several servers. BloodKV speaks the cluster protocol of Valkey, with the same settings and commands, so client libraries and `valkey-cli --cluster` work as they are, and a BloodKV can be in one cluster with real Valkeys, to move in server by server. Slots move while clients read and write, and replicas take over by themselves. [How](docs/cluster.md)
-- **Moves and failures at the same time.** Three rare cases in which a cluster could lose confirmed changes are closed, two of them known from Valkey: [what is different](docs/cluster.md#what-is-different).
+- **Moves and failures at the same time.** Three rare cases in which a cluster could lose confirmed changes are closed: [what is different](docs/cluster.md#what-is-different).
 - `WAITAOF` no longer counts a replica that has no log of its own.
 - `MIGRATE` moves keys to another server, also without a cluster. `RESTORE-ASKING`, `ASKING`, `READONLY` and `READWRITE` are there.
 - `SHUTDOWN FAILOVER` hands over to a replica before the server stops, and `SHUTDOWN SAFE` refuses while slots depend on it. Both work in a cluster, and with `shutdown-on-sigterm`, too.
