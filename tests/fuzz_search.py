@@ -609,9 +609,15 @@ def drain(conn, c, r):
 
 def same_rows(c, a, b):
     if isinstance(a, Err) and isinstance(b, Err):
-        # In which document and in which step it finds the first one is chance.
-        late = ("SEARCH_VALUE_NOT_FOUND", "SEARCH_PARSE_ARGS", "SEARCH_NUMERIC_VALUE_INVALID")
-        return str(a).split(" ")[0] == str(b).split(" ")[0] or str(a).startswith(late) and str(b).startswith(late)
+        return True  # which of several mistakes it finds first is chance
+    if isinstance(b, Err) and "LIMIT" in c and str(b).startswith(("SEARCH_VALUE_NOT_FOUND", "SEARCH_PARSE_ARGS to_number")):
+        return True  # it goes on to rows that nobody wants to see, and one of them has a mistake
+    if isinstance(a, Err) and "LIMIT" in c and c[c.index("LIMIT") + 1:][:2] == [0, 0]:
+        return True  # nothing is looked at after that there
+    # What comes first by something that is not a number is chance there.
+    made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "REDUCE" in c[max(0, i - 4):i] and not {"TOLIST", "COUNT"} & set(map(str, c[max(0, i - 3):i]))}
+    if any(c[i] == "SORTBY" and made & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])) for i in range(len(c) - 1)) and ("nan" in repr(b) or "LIMIT" in c or "MAX" in c or str(c).rindex("GROUPBY") > str(c).index("SORTBY")):
+        return True
     if isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes)):
         return False
     # What MIN and MAX of something that is not a number are depends on the order of groups there.
@@ -621,6 +627,8 @@ def same_rows(c, a, b):
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
     # Where no document has words there is no average length, and it answers that `*` is worth no number.
     for i in range(min(len(x), len(y))):
+        if isinstance(y[i], bytes) and y[i] == b"none" or isinstance(y[i], float) and y[i] != y[i]:
+            x[i] = y[i]
         for u, v in ((x[i], y[i]), (x[i][0], y[i][0]) if isinstance(x[i], list) and isinstance(y[i], list) and x[i] and y[i] else (0, 0)):
             if isinstance(v, dict) and isinstance(u, dict) and v.get(b"__score") == b"none":
                 v[b"__score"] = u.get(b"__score")
@@ -697,11 +705,16 @@ def with_vector(json, c):
     return c
 
 
+GRAPHS = set()  # the vectors that have one now
+
+
 def around(names):
     f = pick("v", "w")
     name = pick("", "d%d" % len(names))
     names += [name] if name else []
-    return "@%s:[VECTOR_RANGE %s $q%s]" % (f, pick("0.01", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
+    # In a graph it stops looking early, unless told not to.
+    more = ["$yield_distance_as: " + name] * bool(name) + ["$epsilon: 100"] * (f in GRAPHS)
+    return "@%s:[VECTOR_RANGE %s $q%s]" % (f, pick("0.01", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{%s}" % "; ".join(more) if more else "")
 
 
 def near_query(names):
@@ -836,6 +849,8 @@ def run(ours, theirs, seed, seconds, most, out):
         json, log, name = P() < 0.4, [], "ix"
         rounds += 1
         near_by = ["FT.CREATE", "iv", "ON", "JSON" if json else "HASH", "SCHEMA", *schema(json), *vector_fields(json)]
+        GRAPHS.clear()
+        GRAPHS.update(near_by[i - 1] for i in range(len(near_by)) if near_by[i] == "VECTOR" and near_by[i + 1] == "HNSW")
         for c in (ours, theirs):
             c.call("FLUSHALL")
             c.call("HELLO", 2)

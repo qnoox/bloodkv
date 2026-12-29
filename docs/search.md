@@ -57,6 +57,7 @@ A `VECTOR` field holds what a model made of a text or a picture: a row of number
 
 ```python
 import redis, struct
+from redis.commands.search.query import Query
 db = redis.Redis()
 numbers = lambda *x: struct.pack("<%df" % len(x), *x)
 
@@ -65,8 +66,9 @@ db.hset("sunset", mapping={"look": numbers(9, 3, 1), "price": 20})
 db.hset("forest", mapping={"look": numbers(1, 8, 2), "price": 30})
 db.hset("ocean",  mapping={"look": numbers(1, 3, 9), "price": 60})
 
-found = db.ft("pictures").search("(@price:[0 50])=>[KNN 2 @look $like AS far]", {"like": numbers(1, 4, 8)})
-print([(d.id, round(float(d.far), 2)) for d in found.docs])  # [('forest', 0.29), ('sunset', 0.66)]
+near = Query("(@price:[0 50])=>[KNN 2 @look $like AS far]").sort_by("far")
+found = db.ft("pictures").search(near, {"like": numbers(1, 4, 8)})
+print([(d.id, round(float(d.far), 2)) for d in found.docs])  # [('forest', 0.34), ('sunset', 0.66)]
 ```
 
 Whatever stands before `=>` filters first, so there are always as many as asked for if there are as many that match. `@look:[VECTOR_RANGE 0.3 $like]` finds all within a distance and can be a part of any query. `FLAT` compares with every vector, `HNSW` has a graph for when there are many. In a JSON document, a vector is a list of numbers.
