@@ -14,7 +14,7 @@ def run(*args, data=None, code=0, env=None):
 def test_help_and_version():
     assert run("--version").startswith(b"bloodkv ")
     for a in (["--help"], ["help"], ["check", "--help"]): assert b"usage:" in run(*a)
-    assert b"-x " in run("cli", "--help") and b"-P " in run("bench", "--help")
+    for tool in ("cli", "sql", "open", "bench"): assert run(tool, "--help").startswith(b"bloodkv " + tool.encode()), tool
 
 
 def test_where_what_it_says_goes():

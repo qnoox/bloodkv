@@ -218,6 +218,66 @@ def notebook():
     await p.screenshot({ path: `${a[1]}/notebook-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, os.path.join(ROOT, "examples/coffee.sql"))
 
 
+def cafe(d):
+    """A year of a small chain of cafes, in all the files that people keep such things in."""
+    dice = random.Random(7); drinks = (("espresso", 2.4), ("flat white", 3.9), ("cold brew", 4.4), ("tea", 2.9)); cities = ("Rome", "Osaka", "Oslo", "Lima")
+    with open(d + "/sales.csv", "w") as f:
+        f.write("id,sold,city,drink,cups,paid\n")
+        for i in range(60000):
+            day = min(363, int(364 * dice.random() ** .8)); warm = .5 - .5 * math.cos((day - 20) / 364 * 2 * math.pi)
+            what, price = dice.choices(drinks, (5, 4, 1 + 5 * warm, 4 - 2 * warm))[0]; cups = dice.choice((1, 1, 1, 2, 2, 3))
+            at = 1767225600 + day * 86400 + int(3600 * min(20, max(6, dice.gauss(10.5, 3))))
+            f.write(f"{i + 1},{time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(at))},{dice.choices(cities, (17, 13, 10, 8))[0]},{what},{cups},{'' if dice.random() < .02 else f'{cups * price:.2f}'}\n")
+    ask = lambda q: subprocess.run([os.path.abspath("build/bloodkv"), "sql", q], cwd=d, check=True, stdout=subprocess.DEVNULL)
+    os.makedirs(d + "/logs")
+    ask("COPY (SELECT sold, city, 'till-' || id % 4 AS till, id % 97 = 0 AS slow FROM 'sales.csv' LIMIT 9000) TO 'logs/january.json'")
+    ask("COPY (SELECT sold, city, 'till-' || id % 4 AS till, id % 89 = 0 AS slow FROM 'sales.csv' LIMIT 9000 OFFSET 9000) TO 'logs/february.json'")
+    ask("COPY (SELECT * FROM 'sales.csv') TO 'sales.parquet'")
+    ask("COPY (SELECT * FROM (VALUES ('espresso', 0.31, 'Kenya'), ('flat white', 0.74, 'Kenya'), ('cold brew', 0.92, 'Brazil'), ('tea', 0.18, 'India')) t(drink, cost, origin)) TO 'costs.xlsx'")
+    ask("COPY (SELECT city, count(*) * 3 AS seats FROM 'sales.csv' GROUP BY ALL) TO 'cafes.ods'")
+    return [d + "/" + f for f in ("sales.csv", "sales.parquet", "costs.xlsx", "cafes.ods", "logs/january.json")]
+
+
+def workbench():
+    """Files as tables, what is in their columns, and a board."""
+    board = {"bloodkv": "board", "name": "Cafes", "every": 10, "tiles": [
+        {"title": "Cups this year", "look": "rows", "query": "SELECT sum(cups) AS cups FROM 'sales.csv'"},
+        {"title": "Earned", "look": "rows", "query": "SELECT round(sum(paid)) AS paid FROM 'sales.csv'"},
+        {"title": "Cups a month", "look": "plot", "wide": True, "query": "SELECT date_trunc('month', sold) AS month, drink, sum(cups)::INTEGER AS cups FROM 'sales.csv' GROUP BY ALL ORDER BY month"},
+        {"title": "By city", "look": "plot", "query": "SELECT city, round(sum(paid)) AS paid FROM 'sales.csv' GROUP BY ALL ORDER BY paid DESC"},
+        {"title": "Best guests, live", "look": "rows", "query": "SELECT member AS guest, score AS points FROM zset('points') ORDER BY points DESC LIMIT 6"}]}
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        c = s.client(); files = cafe(d)
+        for who, points in (("ada", 412), ("bo", 377), ("cy", 341), ("dee", 298), ("eli", 251), ("fay", 220), ("gus", 180)): c.call("ZADD", "points", points, who)
+        for i in range(120): c.call("HSET", f"user:{i}", "name", f"guest {i}", "plan", ("free", "pro")[i % 3 == 0])
+        with open(d + "/cafes.board.json", "w") as f: json.dump(board, f)
+        browser("""const [url, out, board, ...files] = a;
+  const ask = async (p, q, says) => { await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); await p.locator("#b-state", { hasText: says }).waitFor(); };
+  await Promise.all(["light", "dark"].map(async (scheme) => {
+    const p = await see(url + "/#sql", 1280, 760, scheme), shot = async (name) => { await p.mouse.move(5, 750); await rest(700); await p.screenshot({ path: `${out}/${name}-${scheme}.png` }); };
+    await p.setInputFiles("#b-file", files); await p.locator("#b-state", { hasText: "rows" }).waitFor(); await rest(800);
+    await ask(p, `-- A CSV file and an Excel sheet
+SELECT s.sold, s.city, s.drink, c.origin, s.cups, s.paid,
+       round(s.paid - s.cups * c.cost, 2) AS earned
+FROM 'sales.csv' s
+JOIN 'costs.xlsx' c USING (drink)
+ORDER BY earned DESC, sold;`, "60,000 rows"); await shot("files");
+    await ask(p, `FROM 'sales.csv';`, "60,000 rows"); await p.click('#b-looks button[value="overview"]'); await rest(1500); await shot("overview");
+    await p.setInputFiles("#b-file", board); await p.locator("#b-board svg.chart").nth(1).waitFor(); await p.locator("#b-board td", { hasText: "ada" }).waitFor(); await shot("figures"); }));""",
+                f"http://127.0.0.1:{s.port}", OUT, d + "/cafes.board.json", *files)
+
+
+def ask():
+    """Questions about files and keys, without opening anything."""
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        cafe(d); c = s.client(); rows = []
+        for i in range(120): c.call("HSET", f"user:{i}", "plan", ("free", "pro", "free", "team")[i % 4])
+        for q in ("SELECT origin, sum(cups) AS cups FROM 'sales.csv' JOIN 'costs.xlsx' USING (drink) GROUP BY ALL", "COPY (FROM 'logs/*.json' WHERE slow) TO 'slow.parquet'", "SELECT plan, count(*) AS users FROM hashes('user:*') GROUP BY ALL ORDER BY users"):
+            rows += record(f'bloodkv sql "{q}"', ["sh", "-c", 'cd "$0" && exec "$@"', d, os.path.abspath("build/bloodkv"), "sql", "-p", str(s.port), q], longest=.12)
+            rows.append((1.2, None, ""))
+    terminal("ask", "bloodkv sql", "Three questions on the command line: a CSV file joined with an Excel sheet, a folder of JSON files turned into Parquet, and the keys of a running server.", rows[:-1], [("[\u2500-\u257f]+", "#5b484c"), (r"\b(?:varchar|hugeint|bigint)\b", DIM), (r"^\d+ rows?", CYAN)], 112)
+
+
 def seats():
     with Server() as s:
         port = free_port(); p = subprocess.Popen(["php", "-S", f"127.0.0.1:{port}", "examples/seats.php"], env={**os.environ, **at(s)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -391,6 +451,6 @@ p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;backgrou
 
 
 if __name__ == "__main__":
-    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, notebook, seats, chat, board, features, social)}
+    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, notebook, workbench, ask, seats, chat, board, features, social)}
     for name in wanted or all_of_them:
         t = time.time(); all_of_them[name](); print(f"{name:12} {time.time() - t:5.1f}s", flush=True)

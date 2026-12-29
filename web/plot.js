@@ -186,12 +186,14 @@ function heat(g, rows, p, W, H) {
   return { svg: s, note: `Pale is ${figure(lo)}, full is ${figure(hi)}.` + (xs.size > 60 || ys.size > 40 ? " The first 60 across and 40 down." : "") };
 }
 /** How often which numbers occur. */
-function spread(v, most = 30) {
+/** How many there are in each range. With `many`, each value stands for that many. */
+function spread(v, most = 30, many) {
+  const of = (i) => (many ? many[i] : 1), all = many ? many.reduce((a, b) => a + b, 0) : v.length;
   let lo = Infinity, hi = -Infinity, int = true; for (const x of v) { if (x < lo) lo = x; if (x > hi) hi = x; if (int && x % 1) int = false; }
   // Few whole numbers: one bar for each.
-  if (int && hi - lo < most) { const b = Array(hi - lo + 1).fill(0); for (const x of v) b[x - lo]++; return b.map((n, i) => ({ from: lo + i, to: lo + i, n })); }
-  const t = ticks(lo, hi, Math.min(most, Math.max(5, Math.ceil(Math.sqrt(v.length))))), s = t[1] - t[0], b = Array(t.length - 1).fill(0);
-  for (const x of v) b[Math.min(b.length - 1, Math.floor((x - t[0]) / s + 1e-9))]++;
+  if (int && hi - lo < most) { const b = Array(hi - lo + 1).fill(0); v.forEach((x, i) => (b[x - lo] += of(i))); return b.map((n, i) => ({ from: lo + i, to: lo + i, n })); }
+  const t = ticks(lo, hi, Math.min(most, Math.max(5, Math.ceil(Math.sqrt(all))))), s = t[1] - t[0], b = Array(t.length - 1).fill(0);
+  v.forEach((x, i) => (b[Math.min(b.length - 1, Math.floor((x - t[0]) / s + 1e-9))] += of(i)));
   return b.map((n, i) => ({ from: t[i], to: t[i + 1], n }));
 }
 function histogram(g, rows, p, W, H) {
@@ -220,22 +222,60 @@ function tiny(b, name, text) {
   const hi = Math.max(...b.map((x) => x.n)), w = 240 / b.length;
   return svg("svg", { class: "tiny", viewBox: "0 0 240 52", preserveAspectRatio: "none", role: "img", "aria-label": "Distribution of " + name }, ...b.map((x, j) => { const h = Math.max(x.n ? 2 : 0, (x.n / hi) * 50); return hint_on(svg("rect", { x: j * w + 0.75, width: Math.max(0.5, w - 1.5), y: 52 - h, height: h }), x.n.toLocaleString("en-US"), text(x)); }));
 }
+/** What is in a column, as far as these values tell: `n` of them, and `v` those that are not empty. */
+function look_at(v, n, type) {
+  const count = new Map(); for (const x of v) { const k = shown(x); count.set(k, (count.get(k) || 0) + 1); }
+  const k = { empty: (n - v.length) / n, different: count.size, bars: null, top: [...count].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([x, m]) => [x, m / n]) };
+  if (is_number(type)) {
+    const f = v.map(Number).filter(Number.isFinite).sort((a, b) => a - b); if (!f.length) return k;
+    return { ...k, from: f[0], to: f.at(-1), median: f[Math.min(f.length - 1, Math.floor(f.length / 2))], average: f.reduce((a, b) => a + b, 0) / f.length, bars: spread(f, 24) };
+  }
+  if (is_time(type) && v.length) { const s = v.map(String).sort(), f = v.map(time_of).filter((x) => !Number.isNaN(x)); return { ...k, from: s[0], to: s.at(-1), bars: count.size > 8 && f.length ? spread(f, 24) : null }; }
+  return k;
+}
+/** The same for an answer of which only the beginning is in the page. The engine goes over all of it, twice. */
+async function look_at_all(g, first) {
+  const from = `FROM ${await local(g)} AS t(${g.columns.map((_, i) => "c" + i).join(", ")})`, then = g.then ? { as_of: g.then } : {}, FEW = 1000;
+  const all = (await sql(`SUMMARIZE SELECT * ${from}`, then)).rows.map(([, , lo, hi, different, average, , , median, , n, empty], i) => {
+    const t = g.types[i], k = { ...first[i], n, empty: empty / 100, different, about: different > FEW }, v = is_number(t) ? Number : is_time(t) ? time_of : null, x = `c${i}`;
+    if (n && v && lo !== null) { Object.assign(k, is_number(t) ? { from: Number(lo), to: Number(hi), median: Number(median), average: Number(average) } : { from: lo, to: hi }); k.ends = [v(lo), v(hi)]; }
+    if (/[[(]|^(MAP|STRUCT|UNION|JSON|BLOB)/.test(t.replace(/^DECIMAL.*/, ""))) return k;
+    if (different <= FEW) k.ask = `histogram(${x}::VARCHAR)`;
+    else if (k.ends?.every(Number.isFinite)) { k.marks = ticks(...k.ends, 24); k.ask = `histogram(${is_time(t) ? `epoch_ms(${x})` : x}, [${k.marks.slice(1).join(", ")}])`; }
+    return k;
+  });
+  const asked = all.filter((k) => k.ask); if (!asked.length) return all;
+  const got = (await sql(`SELECT ${asked.map((k) => `map_entries(${k.ask})`).join(", ")} ${from}`, then)).rows[0];
+  asked.forEach((k, j) => {
+    const h = new Map((got[j] || []).map((x) => [String(x.key), Number(x.value)]));
+    if (k.marks) { k.bars = k.marks.slice(1).map((to, i) => ({ from: k.marks[i], to, n: h.get(String(to)) ?? [...h].find(([x]) => Number(x) === to)?.[1] ?? 0 })); return; }
+    const v = [...h].sort((a, b) => b[1] - a[1]), i = all.indexOf(k), t = g.types[i], read = is_number(t) ? num : is_time(t) ? time_of : null;
+    Object.assign(k, { different: h.size, top: v.slice(0, 5).map(([x, m]) => [x, m / k.n]), bars: null });
+    if (read && (is_number(t) || h.size > 8)) { const f = v.map(([x, m]) => [read(x), m]).filter(([x]) => x !== null && !Number.isNaN(x)); if (f.length) k.bars = spread(f.map(([x]) => x), 24, f.map(([, m]) => m)); }
+  });
+  return all;
+}
 /** For each column: what is in it. */
 async function overview(g, box) {
-  const rows = await plot_rows(g), n = rows.length;
+  const rows = await plot_rows(g), n = rows.length, part = n < g.count;
   if (!n) return fill(box, el("p", { class: "empty" }, "No rows."));
-  fill(box, el("div", { class: "cards" }, g.columns.map((c, i) => {
-    const v = rows.map((r) => r[i]).filter((x) => x !== null), t = g.types[i], count = new Map(); for (const x of v) { const k = shown(x); count.set(k, (count.get(k) || 0) + 1); }
-    const facts = [["empty", n - v.length ? (((n - v.length) / n) * 100).toFixed(1).replace(/\.0$/, "") + " %" : "none"], ["different", count.size.toLocaleString("en-US")]]; let more;
-    if (is_number(t) && v.length) {
-      const s = v.map(Number).sort((a, b) => a - b), f = s.filter(Number.isFinite), at = (q) => f[Math.min(f.length - 1, Math.floor(q * f.length))];
-      if (f.length) { facts.push(["from", figure(f[0])], ["median", figure(at(0.5))], ["average", figure(f.reduce((a, b) => a + b, 0) / f.length)], ["to", figure(f.at(-1))]); more = tiny(spread(f, 24), c, range_text); }
-    } else if (v.length) {
-      if (is_time(t)) { const s = v.map(String).sort(); facts.push(["from", s[0]], ["to", s.at(-1)]); const t = v.map(time_of).filter((x) => !Number.isNaN(x)); if (count.size > 8 && t.length) more = tiny(spread(t, 24), c, (x) => range_text(x, (z) => day(z, 4 * 864e5).padStart(10, new Date(z).toISOString().slice(0, 5)))); }
-      const top = [...count].sort((a, b) => b[1] - a[1]).slice(0, 5); more ||= count.size === v.length && v.length > 5 ? el("p", { class: "note" }, "Every value is different, such as ", el("code", {}, cut(top[0][0], 40))) : el("ol", { class: "top" }, top.map(([k, m]) => { const b = el("i"); b.style.width = (m / top[0][1]) * 100 + "%"; return el("li", {}, b, el("span", {}, cut(k, 40) || "(empty text)"), el("em", {}, ((m / n) * 100).toFixed(m / n < 0.1 ? 1 : 0) + " %")); }));
-    }
-    return el("article", {}, el("h2", {}, c, " ", el("small", {}, t.toLowerCase())), more, el("dl", {}, facts.map(([k, x]) => el("div", {}, el("dt", {}, k), el("dd", {}, x)))));
-  })), n < g.count && el("p", { class: "note" }, `Of the first ${n.toLocaleString("en-US")} of ${g.count.toLocaleString("en-US")} rows. SUMMARIZE looks at all of them.`));
+  const card = (k, i) => {
+    const t = g.types[i], c = g.columns[i], facts = [["empty", k.empty ? (k.empty * 100).toFixed(1).replace(/^0\.0$/, "< 0.1").replace(/\.0$/, "") + " %" : "none"], ["different", (k.about ? "about " : "") + k.different.toLocaleString("en-US")]]; let more;
+    if (is_number(t) && k.from !== undefined) facts.push(["from", figure(k.from)], ["median", figure(k.median)], ["average", figure(k.average)], ["to", figure(k.to)]);
+    else if (k.from !== undefined) facts.push(["from", k.from], ["to", k.to]);
+    if (k.bars) more = tiny(k.bars, c, is_time(t) ? (x) => range_text(x, (z) => day(z, 4 * 864e5).padStart(10, new Date(z).toISOString().slice(0, 5))) : range_text);
+    else if (k.top.length) more = k.empty === 0 && k.top[0][1] * (k.n ?? n) <= 1 && (k.n ?? n) > 5 ? el("p", { class: "note" }, "Every value is different, such as ", el("code", {}, cut(k.top[0][0], 40)))
+      : el("ol", { class: "top" }, k.top.map(([x, m]) => { const b = el("i"); b.style.width = (m / k.top[0][1]) * 100 + "%"; return el("li", {}, b, el("span", {}, cut(x, 40) || "(empty text)"), el("em", {}, (m * 100).toFixed(m < 0.1 ? 1 : 0) + " %")); }));
+    return el("article", {}, el("h2", {}, c, " ", el("small", {}, t.toLowerCase())), more, el("dl", {}, facts.map(([x, y]) => el("div", {}, el("dt", {}, x), el("dd", {}, y)))));
+  };
+  const show = (looks, note) => fill(box, note && el("p", { class: "note so-far", role: "status" }, note), el("div", { class: "cards" }, looks.map(card)));
+  const some = `the first ${n.toLocaleString("en-US")} of ${g.count.toLocaleString("en-US")} rows`;
+  if (g.looks) return show(g.looks);
+  const first = g.types.map((t, i) => look_at(rows.map((r) => r[i]).filter((x) => x !== null), n, t));
+  if (!part || !READS.test(g.query)) return show(first, part && `Of ${some}.`);
+  show(first, `Of ${some} so far. Looking at the rest…`);
+  try { g.looks = await look_at_all(g, first); } catch (x) { if (tab().got === g && g.look === "overview") show(first, `Of ${some}. The rest could not be looked at: ${x.message}`); return; }
+  if (tab().got === g && g.look === "overview") show(g.looks);
 }
 
 // ---- where the time goes ----

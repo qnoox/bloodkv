@@ -58,6 +58,11 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 0; });
   await p.waitForFunction(() => document.querySelector(".sheet .line")?.innerText.includes("299999")); checks.push("a long answer can be sorted");
   await p.fill('.sheet input >> nth=1', "=3"); await p.press('.sheet input >> nth=1', "Enter"); await state("42,857 of 300,000"); checks.push("and filtered");
+  await run("SELECT i::INTEGER AS i, i % 7 AS seven, CASE WHEN i < 100000 THEN 'early' ELSE 'late' END AS part, CASE WHEN i % 4 > 0 THEN i / 8 END AS gaps, DATE '2026-01-01' + (i // 1000)::INTEGER AS day FROM range(300000) t(i)", "300,000 rows");
+  await p.click('#b-looks button[value="overview"]'); await p.locator(".cards").waitFor(); await p.locator(".so-far").waitFor({ state: "detached" });
+  const seen = await p.locator(".cards article").evaluateAll((v) => v.map((x) => x.innerText.replace(/\s+/g, " ")));
+  for (const [i, says] of [[0, "to 299,999"], [0, "average 149,999.5"], [1, "different 7"], [2, "late 67 %"], [2, "early 33 %"], [3, "empty 25 %"], [4, "to 2026-10-27"]]) if (!seen[i].includes(says)) throw new Error(`an overview of all rows: ${says} is not in ${seen[i]}`);
+  checks.push("an overview is of all rows, not only of the first"); await p.click('#b-looks button[value="rows"]');
 
   const sold = "SELECT substr(day::VARCHAR, 1, 7) AS month, land, sum(amount) AS sold FROM 'sales.csv' GROUP BY ALL ORDER BY month";
   await run(sold, "12 rows");
