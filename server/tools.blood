@@ -4,34 +4,40 @@ namespace server
 const TOOL_HELP: str = "  bloodkv check [--dir DIR]                       read all files and verify every checksum
   bloodkv rewind --to TIME [--dir DIR]            put everything back to what it was at a time
   bloodkv export [--at TIME] FILE.rdb [--dir DIR] write a file Redis and Valkey can load
+                 --modules                        with JSON and filters, for a Redis that has RedisJSON and RedisBloom
 
-DIR is ./bloodkv-data by default, as for the server. A TIME is -5m, -2h, -1d, 2026-01-31T12:00:00Z or Unix seconds."
+DIR is ./bloodkv-data by default, as for the server. A TIME is -5m, -2h, -1d, 2026-01-31T12:00:00Z or Unix seconds.
+Encrypted data takes the main key: --encryption-key-file FILE as for the server, or --config with its config file."
 
 /// What a tool was told: the time, the folder, and the file if it takes one.
-struct Told { time: str, dir: str, file: str }
+struct Told { time: str, dir: str, file: str, modules: bool, keys: KeyConf = KeyConf {} }
 
-/// Reads `[TIME-OPTION TIME] [FILE] [--dir DIR | DIR]`.
-fn told(a: Vec<str>, time: str, with_file: bool) -> Told fails { engine.Bad } {
-    let t = Told { time: "", dir: "", file: "" }
+/// Reads `[TIME-OPTION TIME] [FILE] [--dir DIR | DIR]`, and what the settings say about encryption.
+fn told(a: Vec<str>, time: str, with_file: bool) -> Told needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let t = Told { time: "", dir: "", file: "", modules: false }
+    let v = params()
+    let set: Vec<(str, str)> = []
     let rest: Vec<str> = []
     let i: u64 = 0
     while i < a.len() {
-        let timely = time.len() > 0 && a[i] == time
-        if timely || a[i] == "--dir" {
-            if i + 1 == a.len() { fail engine.Bad { msg: "${a[i]} needs a value" } }
-            if timely { t.time = a[i + 1].clone() } else { t.dir = a[i + 1].clone() }
-            i += 2
-            continue
-        }
-        if a[i].starts_with("--") { fail engine.Bad { msg: "there is no option ${a[i]} here" } }
-        rest.push(a[i].clone())
+        let w = a[i].clone()
         i += 1
+        if !w.starts_with("--") { rest.push(w); continue }
+        if with_file && w == "--modules" { t.modules = true; continue }
+        let name = w[2..std.bytes.find_byte(w, 0, w.len(), '=')].clone()
+        let ours = about_keys(name) && find(v, name).is_some()
+        if !ours && name != "dir" && name != "config" && (time.len() == 0 || "--$name" != time) { fail engine.Bad { msg: "there is no option --$name here" } }
+        let val = value_of(mut w, a, mut i)?
+        if ours { set.push((name, val)) } else if name == "dir" { t.dir = val } else if name == "config" { from_config(mut v, val)? } else { t.time = val }
     }
+    on_top(mut v, set)?
+    let conf = load(v)
+    t.keys = conf.keys.clone()
     let n: u64 = 0
     if with_file && rest.len() > 0 { t.file = rest[0].clone(); n = 1 }
     if rest.len() > n && t.dir.len() == 0 { t.dir = rest[n].clone(); n += 1 }
     if rest.len() > n { fail engine.Bad { msg: "what is ${rest[n]} for? The folder is ${t.dir} already" } }
-    if t.dir.len() == 0 { t.dir = "bloodkv-data" }
+    if t.dir.len() == 0 { t.dir = conf.dir.clone() }
     t
 }
 
@@ -64,8 +70,10 @@ fn need_dir(dir: str) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError }
 }
 
 /// Reads every file and says what is in it. Changes nothing, and works next to a running server.
-pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
-    let dir = told(a, "", false)?.dir
+pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    let t = told(a, "", false)?
+    let dir = t.dir.clone()
+    t.keys.unlock(dir, false)?
     need_dir(dir)?
     let all = store.files_in(dir)?
     let whole = true
@@ -84,10 +92,12 @@ pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, s
             frames += 1
         }
         let at = store.place_of(r)
+        let kept = if store.Safe.facts().locks == 0 || frames == 0 { "" } else if r.sealed() { ", encrypted" } else { ", in the clear" }
+        let hurt = if x == .Broken { "  <- unreadable from byte $at" } else if x == .Locked { "  <- byte $at ${r.why}" } else { "" }
         r.close()
         let when = if f.snap || first == last { clock_text(last) } else { "${clock_text(first)} to ${clock_text(last)}" }
-        say("${f.name()}  ${size_text(f.len)}, $frames frames, $when${if x == .Broken { "  <- unreadable from byte $at" } else { "" }}")
-        if x == .Broken { whole = false }
+        say("${f.name()}  ${size_text(f.len)}, $frames frames, $when$kept$hurt")
+        if x != .End { whole = false }
     }
     let db = blank_db()?
     let why = ""
@@ -95,12 +105,14 @@ pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, s
     let last: i64 = 0
     let lost: u64 = 0
     let hole = false
-    try { let f = store.recover(dir, db, .None, false)?; last = f.us; lost = f.lost; hole = f.hole; n = count_keys(db) } catch {
+    let gap = ""
+    try { let f = store.recover(dir, db, .None, false)?; last = f.us; lost = f.lost; hole = f.hole; gap = f.gap.clone(); n = count_keys(db) } catch {
         store.Damaged { msg } => why = msg.clone()
         std.sys.IoError { kind, path } => why = "$path: $kind"
     }
     db.close()
     if why.len() > 0 { say("\nnot good: $why"); return 1 }
+    if gap.len() > 0 { say("\nnot good: $gap. $n keys can be read, last change ${clock_text(last)}"); return 1 }
     if whole { say("\nall good: $n keys, last change ${clock_text(last)}"); return 0 }
     if hole { say("\nnot good: after the damage come more changes that look whole. $n keys can be read, last change ${clock_text(last)}; the next start drops the last $lost bytes and keeps a copy of them."); return 1 }
     say("\n$n keys can be read, last change ${clock_text(last)}. ${if lost > 0 { "The last $lost bytes were cut short, as happens when the power fails; the next start drops them." } else { "Damaged parts are not needed to start." }}")
@@ -108,11 +120,12 @@ pub fn run_check(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, s
 }
 
 /// Puts the whole data set back to a moment. What came after stays in the history.
-pub fn run_rewind(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
+pub fn run_rewind(a: Vec<str>) -> u8 needs { std.sys.Host, store.Safe } fails { engine.Bad, std.sys.IoError } {
     let x = told(a, "--to", false)?
     if x.time.len() == 0 { fail engine.Bad { msg: "say when: bloodkv rewind --to -10m [--dir DIR]" } }
     let dir = x.dir.clone()
     let t = moment_of(x.time)?
+    x.keys.unlock(dir, false)?
     need_dir(dir)?
     let db = blank_db()?
     let why = ""
@@ -131,19 +144,20 @@ pub fn run_rewind(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, 
 }
 
 /// Writes the data, as it is or as it was, in the format of Redis 7 and Valkey.
-pub fn run_export(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, std.sys.IoError } {
+pub fn run_export(a: Vec<str>) -> u8 needs { std.sys.Host, store.Safe } fails { engine.Bad, std.sys.IoError } {
     let x = told(a, "--at", true)?
     if x.file.len() == 0 { fail engine.Bad { msg: "say where to: bloodkv export dump.rdb [--dir DIR]" } }
     let dir = x.dir.clone()
     let until: Option<i64> = if x.time.len() > 0 { .Some(moment_of(x.time)?) } else { .None }
+    x.keys.unlock(dir, false)?
     need_dir(dir)?
     if until is .Some(t) { if store.earliest(dir)? > t { fail engine.Bad { msg: "history does not go back that far" } } }
     let db = blank_db()?
     let why = ""
     let b = std.bytes.Bytes.new()
-    let left: u64 = 0
+    let left = engine.Left { modules: 0, own: 0 }
     let n: u64 = 0
-    try { let _ = store.recover(dir, db, until, false)?; n = db.export_rdb(Watch.start().us() / 1000, mut b, mut left) } catch {
+    try { let _ = store.recover(dir, db, until, false)?; n = db.export_rdb(Watch.start().us() / 1000, true, x.modules, mut b, mut left) } catch {
         store.Damaged { msg } => why = msg.clone()
         std.sys.IoError { kind, path } => why = "$path: $kind"
     }
@@ -152,6 +166,7 @@ pub fn run_export(a: Vec<str>) -> u8 needs { std.sys.Host } fails { engine.Bad, 
     let size = size_text(b.len())
     std.sys.Fs.write(x.file, std.bytes.Bytes.into_vec(move b))?
     say("wrote $n keys to ${x.file}, $size")
-    if left > 0 { say("left out $left keys of kinds Redis does not have: JSON, vectors, queues, locks, fields with a time to live") }
+    if left.modules > 0 { say("left out ${left.modules} keys with JSON, filters or estimates: with --modules they go along, for a Redis that has RedisJSON and RedisBloom") }
+    if left.own > 0 { say("left out ${left.own} keys that cannot go along: vectors, queues, locks, hashes with fields that run out") }
     0
 }

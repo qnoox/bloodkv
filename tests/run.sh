@@ -10,7 +10,9 @@
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
 #            replica that has to end up with the same data, and moving over from that server while it is written to.
-#            BLOOM="path/to/redis-server path/to/redisbloom.so", both of Redis 8, compares filters and estimates, too
+#            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
+#            MODULES="path/to/redis-server path/to/redisbloom.so path/to/redistimeseries.so path/to/rejson.so", all of
+#            Redis 8, compares filters, estimates, time series, JSON and vectors, too
 #            SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so", all of Redis 8, compares search
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
@@ -33,7 +35,7 @@ export -f file; export out
 unit() {
   export PATH="$HOME/.blood/bin:$PATH"
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
-  local r=0; for p in engine store lua sentinel; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 embed() { tests/embed/run.sh "$bin"; }
@@ -41,6 +43,14 @@ crash() {
   local r=0
   file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)" || r=1
   file failover python3 tests/failover.py "$bin" "${FAILOVER_SECONDS:-30}" || r=1
+  export BLOODKV_ENCRYPTION_KEY; BLOODKV_ENCRYPTION_KEY=$(python3 -c 'import os; print(os.urandom(32).hex())')
+  if "$bin" check "$(mktemp -d)" 2>&1 | grep -q "the static one"; then echo "encrypted: left out, the static build cannot"
+  else
+    echo "encrypted, server b of the second one not:"
+    file crash-encrypted python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)" || r=1
+    file failover-encrypted env MORE_b="--encryption no" python3 tests/failover.py "$bin" "${FAILOVER_SECONDS:-30}" || r=1
+  fi
+  unset BLOODKV_ENCRYPTION_KEY
   return $r
 }
 fuzz() {
@@ -53,24 +63,34 @@ fuzz() {
   sleep 1
   "$ref" --version | cut -c1-60
   local loose=(); "$ref" --version | grep -q 'v=7' && loose=(--loose) # older ones differ in a few known replies
-  echo strings bits lists hashes sets zsets generic streams geo hll small scripts acl | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
-    'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
+  echo strings bits lists hashes sets zsets generic streams geo hll small scripts acl lua | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
+    'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-} ${SEED:+--seed $SEED}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
-  if [ -n "${BLOOM:-}" ]; then
-    local bloom d; read -r -a bloom <<< "$BLOOM"; d=$(port)
-    local module=(--enable-debug-command local --loadmodule "${bloom[1]}")
-    "${bloom[0]}" --port "$d" --save '' "${module[@]}" > "$out/fuzz-bloom.txt" 2>&1 & local bloomed=$!
-    sleep 1
-    for f in filters sketches digests; do
-      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f || r=1
-      grep -q " 0 kinds" "$out/fuzz-$f.txt" || r=1
+  # The same families once more, one at a time, with somebody who listens to every change.
+  if [ ${#loose[@]} -eq 0 ]; then
+    for f in strings bits lists hashes sets zsets generic streams geo hll small; do
+      printf '%-8s told: ' $f; file "told-$f" python3 tests/fuzz.py "$a" "$b" --seconds "$((${SECONDS_EACH:-10} / 2))" --told --db 11 --only $f ${SEED:+--seed $SEED} || r=1
+      grep -q " 0 kinds" "$out/told-$f.txt" || r=1
     done
-    kill $bloomed; wait $bloomed 2> /dev/null
-    file moving-bloom python3 tests/moving.py "$bin" "${bloom[0]}" "${MOVING_SECONDS:-20}" "$RANDOM" -- "${module[@]}" || r=1
-  else echo "filters, sketches and digests left out: BLOOM does not say where a Redis 8 with that module is"; fi
+    file crowd python3 tests/crowd.py "$bin" "$ref" "${CROWD_SECONDS:-20}" ${SEED:-} || r=1
+  else echo "events and crowds left out: they need Valkey 8 or Redis 8"; fi
+  if [ -n "${MODULES:-}" ]; then
+    local mods d x; read -r -a mods <<< "$MODULES"; d=$(port)
+    local more=(--enable-debug-command local); for x in "${mods[@]:1}"; do more+=(--loadmodule "$x"); done
+    "${mods[0]}" --port "$d" --save '' "${more[@]}" > "$out/fuzz-modules.txt" 2>&1 & local others=$!
+    sleep 1
+    for f in filters sketches digests vectors json patterns series; do
+      # The module for time series knows its keys by their names only, and works in the first database.
+      local how=(--workers 2 --db 12); [ $f = series ] && how=(--workers 1)
+      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" "${how[@]}" --only $f ${SEED:+--seed $SEED} || r=1
+      grep -q " 0 kinds\|^left out" "$out/fuzz-$f.txt" || r=1
+    done
+    kill $others; wait $others 2> /dev/null
+    file moving-modules python3 tests/moving.py "$bin" "${mods[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${more[@]}" || r=1
+  else echo "filters, sketches, digests, vectors, JSON and series left out: MODULES does not say where a Redis 8 with these modules is"; fi
   if [ -n "${SEARCH:-}" ]; then
     # With a server of its own on both sides: an index is only in database 0.
-    local search e; read -r -a search <<< "$SEARCH"; d=$(port); e=$(port)
+    local search d e; read -r -a search <<< "$SEARCH"; d=$(port); e=$(port)
     "$bin" --port "$e" --dir "$(mktemp -d)" --enable-debug-command yes --appendonly no > "$out/fuzz-search-ours.txt" 2>&1 & local mine=$!
     "${search[0]}" --port "$d" --save '' --enable-debug-command local --loadmodule "${search[2]}" --loadmodule "${search[1]}" > "$out/fuzz-search-theirs.txt" 2>&1 & local searched=$!
     sleep 2
@@ -80,7 +100,7 @@ fuzz() {
   else echo "search left out: SEARCH does not say where a Redis 8 with that module is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
-  file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" || r=1
+  file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" ${SEED:-} || r=1
   return $r
 }
 valkey() { tests/valkey/run.sh "$bin"; }

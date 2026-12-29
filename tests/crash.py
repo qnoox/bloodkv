@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kills the server with SIGKILL while clients write, starts it again, and checks that nothing is lost that was
-acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]"""
+acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]
+MORE="--encryption no" has more arguments for the server; with BLOODKV_ENCRYPTION_KEY its files are encrypted."""
 import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn
@@ -8,6 +9,7 @@ from resp import Conn
 BIN = os.path.abspath(sys.argv[1])
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 6
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 7391
+MORE = os.environ.get("MORE", "").split()
 
 
 def slowly():
@@ -21,7 +23,7 @@ SLOWLY = slowly()
 
 
 def start(d, fsync, within=()):
-    p = subprocess.Popen([*within, BIN, "--port", str(PORT), "--dir", d, "--threads", "4", "--appendfsync", fsync], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([*within, BIN, "--port", str(PORT), "--dir", d, "--threads", "4", "--appendfsync", fsync, *MORE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for _ in range(400):
         try:
             socket.create_connection(("127.0.0.1", PORT), 1).close()
@@ -47,6 +49,8 @@ def client(i, base, acked, stop):
             else:
                 assert c.call("INCR", f"n{i}") == n
                 c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n)
+            # A sample goes to a second key, too, which is in another shard most of the time.
+            assert c.call("TS.ADD", f"s{i}", n, 1) == n
             acked[i] = n
     except (OSError, EOFError, ConnectionError):
         pass
@@ -74,6 +78,8 @@ def main():
         for r in range(ROUNDS):
             p = start(d, mode, SLOWLY if r % 2 else [])
             c = Conn(PORT)
+            if r == 0:
+                for i in range(8): c.call("TS.CREATE", f"s{i}"); c.call("TS.CREATE", f"s{i}:sum"); c.call("TS.CREATERULE", f"s{i}", f"s{i}:sum", "AGGREGATION", "sum", 3)
             for i in range(8):
                 n = int(c.call("GET", f"n{i}") or 0)
                 a, b = int(c.call("GET", f"a{i}") or 0), int(c.call("GET", f"b{i}") or 0)
@@ -88,7 +94,11 @@ def main():
                     print(f"{mode} round {r}: somebody has seen {most} of client {i}, found {n}"); bad += 1
                 if a != b or l != list(range(1, len(l) + 1)) or not (len(l) in (n, n - 1)) or not a in (n, n - 1):
                     print(f"{mode} round {r}: torn state {n} {a} {b} {l[-3:]}"); bad += 1
+                t, sums = [x[0] for x in c.call("TS.RANGE", f"s{i}", "-", "+")], c.call("TS.RANGE", f"s{i}:sum", "-", "+", "LATEST")
+                if t != list(range(1, len(t) + 1)) or not len(t) in (n, n - 1) or sums != c.call("TS.RANGE", f"s{i}", "-", "+", "AGGREGATION", "sum", 3):
+                    print(f"{mode} round {r}: torn series {n} {t[-3:]} {sums[-3:]}"); bad += 1
                 for _ in range(n - len(l)): c.call("RPUSH", f"l{i}", len(l) + 1)
+                for _ in range(n - len(t)): c.call("TS.ADD", f"s{i}", len(t) + 1, 1)
                 acked[i] = n
                 for s in seen: s[i] = n
             if r % 2: c.call("BGSAVE")

@@ -189,6 +189,19 @@ def test_readers_that_do_not_read():
 
 
 @both
+def test_the_list_says_why_somebody_goes():
+    """What a client is owed can be seen until it is cut off for it, and is not wiped a moment before."""
+    with Server("--client-output-buffer-limit", "pubsub 1mb 0 0") as s:
+        c, tops = s.client(), []
+        for _ in range(8):
+            sub = s.client(); sub.call("subscribe", "ch"); last = top = 0
+            while m := re.search(rb"omem=(\d+)[^\n]* cmd=subscribe", c.call("client", "list")): last = int(m[1]); top = max(top, last); c.call("publish", "ch", "x" * 10_000)
+            assert top < 500_000 or last > top - 100_000, (last, top) # on a busy machine many may come at once, and nothing is seen at all
+            tops.append(top)
+        assert max(tops) > 500_000, tops
+
+
+@both
 def test_memory_of_all_clients():
     with Server("--maxmemory-clients", "3mb") as s:
         c = s.client()
@@ -407,7 +420,7 @@ def test_save_covers_everything_before_it():
     """Also when another snapshot has just begun: that one does not have what was written last."""
     s = Server("--appendonly", "no", "--save", "")
     c = s.client(); fill(c, 100_000, 50); hits = 0
-    for i in range(20):
+    for i in range(100):  # on a busy machine there is almost always one going on
         stop = False
 
         def others():
@@ -426,6 +439,7 @@ def test_save_covers_everything_before_it():
         for t in ts: t.join()
         s.kill(); s.start()
         if n: eq(s.client().call("get", "n"), b"%d.%d" % (i, n)); hits += 1
+        if i >= 19 and hits > 3: break
     s.stop()
     assert hits > 3, hits
 
@@ -585,6 +599,38 @@ def test_scripts_free_what_they_no_longer_use():
         # What a script does hold still has a limit, and the next one starts afresh.
         fails(c.call("eval", "local t = {} for i = 1, 10000000 do t[i] = {i} end return 1", 0), "ERR")
         eq(c.call("eval", "local t = {} for i = 1, 100000 do t[i] = {i} end return #t", 0), 100000)
+
+
+def test_coroutines_in_scripts():
+    with Server("--threads", "2", "--save", "", "--busy-reply-threshold", "100") as s:
+        c, d = s.client(), s.client()
+        # Commands inside them, and what they give out.
+        eq(c.call("eval", """
+            local pages = coroutine.wrap(function() for i = 1, 3 do redis.call('rpush', KEYS[1], i) coroutine.yield(redis.call('lrange', KEYS[1], 0, -1)) end end)
+            local n = 0 for p in pages do n = n * 10 + #p end return n""", 1, "l"), 123)
+        eq(c.call("eval", "local ok, e = coroutine.resume(coroutine.create(function() redis.call('incr', KEYS[1]) end)) return {type(e), string.sub(e.err, 1, 9)}", 1, "l"), [b"table", b"WRONGTYPE"])
+        fails(c.call("eval", "coroutine.wrap(function() redis.call('incr', KEYS[1]) end)()", 1, "l"), "WRONGTYPE")
+        fails(c.call("eval", "return coroutine.yield(1)", 0), "ERR attempt to yield across metamethod/C-call boundary")
+        eq(c.call("eval", "return {1, coroutine.create(function() end), 3}", 0), [1, None, 3])
+        fails(c.call("eval", "return cjson.encode({coroutine.create(function() end)})", 0), "ERR user_script:1: Cannot serialise thread")
+        for x in ("coroutine.wrap = 1", "coroutine = 1", "coroutine.wrap(function() coroutine.x = 1 end)()", "loadstring('string.sub = 1')()", "loadstring('x = 1')()"):
+            fails(c.call("eval", x, 0), "ERR"); assert "readonly table" in str(c.call("eval", x, 0)), x
+        fails(c.call("eval", "return loadstring('return x', 'mine')()", 0), "ERR [string \"mine\"]:1: Script attempted to access")
+        eq(c.call("eval", "return loadstring('return redis.call(...)')('llen', KEYS[1])", 1, "l"), 3)
+        c.call("function", "load", "#!lua name=co\nlocal f = coroutine.wrap(function(k) while true do k = coroutine.yield(redis.call('llen', k[1])) end end) redis.register_function('len', function(k) return f(k) end)")
+        eq([c.call("fcall", "len", 1, "l") for _ in range(3)], [3, 3, 3])
+        # They can be stopped like anything else, and leave nothing behind.
+        for x in ("local f = coroutine.wrap(function() while true do coroutine.yield() end end) while true do f() end", "coroutine.wrap(function() pcall(function() while true do end end) end)()", "load(function() return ' ' end)", "while true do loadstring('return 1')() end"):
+            for _ in range(2):
+                c.send("eval", x, 0)
+                until(lambda: isinstance(d.call("get", "x"), Err)); fails(d.call("get", "x"), "BUSY")
+                eq(d.call("script", "kill"), "OK"); fails(c.read(), "ERR")
+                eq(c.call("eval", "return coroutine.wrap(function() return coroutine.running() == nil and 0 or 1 end)()", 0), 1)
+        # What nobody can resume any more does not count, however much there was; what somebody can has a limit.
+        eq(c.call("eval", "local n = 0 for i = 1, 300000 do local f = coroutine.wrap(function() local t = {i, i, i} coroutine.yield(#t) return t end) n = n + f() end return n", 0), 900000)
+        fails(c.call("eval", "local t = {} for i = 1, 10000000 do t[i] = coroutine.create(function() end) end", 0), "ERR")
+        eq(c.call("eval", "local n = 0 local function f() n = n + 1 return select(2, coroutine.resume(coroutine.create(f))) end f() return n", 0), 200)
+        fails(c.call("eval", "local function f() return 1 + f() end coroutine.wrap(f)()", 0), "ERR")
 
 
 if __name__ == "__main__": main(globals())

@@ -10,7 +10,7 @@ const NEAR_K: f64 = 1.2000000476837158 // 1.2 with the precision of 32 bits, as 
 const NEAR_B: f64 = 0.75
 
 /// What is known of all shards together.
-struct Tally { docs: u64, words: u64, df: std.Map<Vec<u8>, u64> }
+struct Corpus { docs: u64, words: u64, df: std.Map<Vec<u8>, u64> }
 
 /// A query as one shard sees it. `ids` has the words that each part stands for there.
 struct View { ids: Vec<Vec<u32>>, idf: Vec<Vec<f64>>, here: Vec<u32>, work: i64, late: bool }
@@ -75,8 +75,8 @@ fn Index.grow_into(x: Index, lead: [u8], t: [u8], kind: QKind, far: u64, mut v: 
         let good = match kind {
             .Prefix => true
             .Suffix => w.len() >= t.len() && w[w.len() - t.len()..w.len()].eq(t)
-            .Infix => has_inside(w, t)
-            .Wild => wild_match(t, w)
+            .Infix => { v.pay(w.len() * t.len() / 16); has_inside(w, t) }
+            .Wild => { v.pay(w.len() * t.len() / 4); wild_match(t, w) }
             _ => { v.pay(w.len() / 2); near_word(want, w, far) }
         }
         if good { ids.push(id) }
@@ -149,7 +149,7 @@ fn near_word(a: [u32], w: [u8], far: u64) -> bool {
 }
 
 /// Adds how many documents have each word to the count of all shards.
-fn Index.tally(x: Index, v: View, mut t: Tally) {
+fn Index.tally(x: Index, v: View, mut t: Corpus) {
     t.docs += x.n
     t.words += x.total
     // A word may be in the query more than once.
@@ -165,7 +165,7 @@ fn Index.tally(x: Index, v: View, mut t: Tally) {
 }
 
 /// How much each word tells: the rarer, the more.
-fn Index.rate(x: Index, t: Tally, mut v: View) {
+fn Index.rate(x: Index, t: Corpus, mut v: View) {
     v.idf = Vec.with_capacity(v.ids.len())
     let all = t.docs.to_f64()
     for ids in v.ids {
@@ -192,7 +192,8 @@ fn Index.mark_term(x: Index, id: u32, mask: u64, mut v: View, mut out: Vec<u64>)
 /// The documents that fit part `i` of the query.
 fn Index.sift(x: Index, q: Query, i: u64, h: Hunt, mut v: View) -> Vec<u64> {
     let out = x.empty()
-    if !v.pay(16 + out.len() / 4) { return out }
+    // To get ready for a part takes longer than to look at a few documents.
+    if !v.pay(700 + out.len() / 4) { return out }
     let n = q.nodes[i]
     match n.kind {
         .Nothing => {}
@@ -201,7 +202,8 @@ fn Index.sift(x: Index, q: Query, i: u64, h: Hunt, mut v: View) -> Vec<u64> {
         .Missing => for id in v.ids[i].clone() { x.mark_term(id, EVERY, mut v, mut out) }
         .Tag => for k in n.kids { for id in v.ids[k.to_u64()].clone() { x.mark_term(id, EVERY, mut v, mut out) } }
         .Or => for k in n.kids { let b = x.sift(q, k.to_u64(), h, mut v); for j in 0..out.len() { out[j] = out[j] | b[j] } }
-        .Not => { let b = x.sift(q, n.kids[0].to_u64(), h, mut v); for j in 0..out.len() { out[j] = x.live[j] & ~b[j] } }
+        // Without all of `b` it is not known what is left. So a search that ends early finds less, never what is wrong.
+        .Not => { let b = x.sift(q, n.kids[0].to_u64(), h, mut v); if !v.late { for j in 0..out.len() { out[j] = x.live[j] & ~b[j] } } }
         .Maybe => out = x.live.clone()
         .And => {
             if n.kids.len() == 0 { return out } // a phrase without words is nowhere
@@ -258,10 +260,12 @@ fn Index.mark_place(x: Index, k: u64, n: QNode, mut v: View, mut out: Vec<u64>) 
 fn Index.keep_near(x: Index, q: Query, i: u64, slop: i64, order: bool, h: Hunt, mut v: View, mut out: Vec<u64>) {
     let want: Vec<u32> = []
     let todo: Vec<u32> = [i.to_u32()]
+    let size: u64 = 0
     // Groups that belong together and the documents that have all of them: elsewhere their words do not count.
     let groups: Vec<u32> = []
     let sets: Vec<Vec<u64>> = []
     while todo.try_pop() is .Some(k) {
+        size += 1 + v.ids[k.to_u64()].len()
         if k.to_u64() != i && q.nodes[k.to_u64()].kind == .And { groups.push(k); sets.push(x.sift(q, k.to_u64(), h, mut v)) }
         for id in v.ids[k.to_u64()] { want.push(id) }
         for y in q.nodes[k.to_u64()].kids { todo.push(y) }
@@ -273,10 +277,13 @@ fn Index.keep_near(x: Index, q: Query, i: u64, slop: i64, order: bool, h: Hunt, 
         while w != 0 {
             let r = j * 64 + w.trailing_zeros()
             w = w & (w - 1)
-            if !v.pay(8 + (x.rows[r].b.len() - x.rows[r].text.to_u64()) / 8) { return }
+            if !v.pay(100 + size * 20 + (x.rows[r].b.len() - x.rows[r].text.to_u64()) / 8) { return bits_end(mut out, r) }
             let told = x.told_of(r, want)
             let parts: Vec<Vec<u32>> = []
-            for k in q.nodes[i].kids { let p = places_of(q, k.to_u64(), v.ids, told, groups, sets, r); if p.len() > 0 { parts.push(move p) } }
+            let most: u64 = 0
+            for k in q.nodes[i].kids { let p = places_of(q, k.to_u64(), v.ids, told, groups, sets, r); most += p.len(); if !v.pay(p.len() / 2) { return bits_end(mut out, r) }; if p.len() > 0 { parts.push(move p) } }
+            // In the worst case all parts are looked at for each place.
+            if !v.pay((if order && parts.len() > 0 { parts[0].len() } else { most }) * parts.len() / 2) { return bits_end(mut out, r) }
             if !(if order { near_in_order(parts, slop) } else { near_each_other(parts, slop) }) { bit_cut(mut out, r) }
         }
     }
@@ -292,7 +299,7 @@ fn Index.told_of(x: Index, r: u64, want: [u32]) -> Vec<Told> {
         let from = at
         let term = post_varint(x.rows[r].b, mut at).to_u32()
         if term > last { break }
-        if holds(want, term) { at = from; v.push(next_told(x.rows[r].b, mut at)); continue }
+        if in_sorted(want, term) { at = from; v.push(next_told(x.rows[r].b, mut at)); continue }
         let y = post_varint(x.rows[r].b, mut at)
         let left = (y >> 1) + (if (y & 1) != 0 { 2 } else { 0 })
         while left > 0 { if x.rows[r].b[at] < 128 { left -= 1 }; at += 1 }

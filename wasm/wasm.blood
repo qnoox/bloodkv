@@ -1,61 +1,184 @@
-/// The WebAssembly interface: the engine in memory, one caller at a time. The host tells the time and
-/// brings the randomness, because the module has neither.
+/// The WebAssembly interface: one caller at a time. The host tells the time and brings the randomness,
+/// because the module has neither. Files are in memory. The host may keep them somewhere, too: it is told
+/// what is new in them, and gives them back another day.
 namespace wasm
+
+linear struct Den {
+    h: home.Home
+    disk: std.sys.MemoryVolume
+    out: std.bytes.Bytes   // for `bkv_reply`
+    told: Map<str, Told>   // what the host knows of each file
+}
+
+@derive(Copy) struct Told { id: u64, len: u64 }
+
+const DIR: str = "/db"
+/// Whoever keeps the files does so in pieces of this size.
+const PIECE: u64 = 65_536
 
 /// Opens an empty database. `seed` is 16 random bytes.
 @export("bkv_open")
 pub fn open(seed: [u8]) -> u64 {
     let s: [u8; 16] = [0; 16]
     let _ = std.slice.copy_bytes(mut s, seed)
-    match std.hot.try_box_new<pocket.Pocket>(pocket.Pocket.new(s, 16)) { .Ok(raw) => raw, .Err(p) => { p.close(); 0 } }
+    let h = home.Home.new(s)
+    h.none = "ERR this database keeps no history: open it with { history: true }"
+    match std.hot.try_box_new<Den>(Den { h: move h, disk: std.sys.MemoryVolume.new(), out: std.bytes.Bytes.new(), told: Map.new() }) { .Ok(raw) => raw, .Err(d) => { d.end(0); 0 } }
+}
+
+fn Den.end(move d: Den, us: i64) {
+    let Den { h, disk, .. } = move d
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut disk)
+        h.shut(us)
+        std.sys.VolumeSwap.swap(mut disk)
+    }
+    disk.close()
+}
+
+fn us_of(ms: f64) -> i64 { (ms * 1000.0).to_i64() }
+
+/// Gives back the end of a file that was kept, piece by piece. Only before `bkv_start`.
+@export("bkv_file")
+pub fn file(db: u64, name: [u8], bytes: [u8]) -> bool {
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return false }
+    let good = true
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        try {
+            std.sys.Fs.make_dir_all(DIR)?
+            let fd = std.sys.Fs.open("$DIR/${std.text.from_utf8_lossy(name)}", .Append)?
+            let done = try std.sys.Fs.write_all(fd, bytes)
+            std.sys.Fs.close(move fd)?
+            done?
+        } catch { std.sys.IoError { .. } => good = false }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    std.hot.box_put<Den>(db, move d)
+    good
+}
+
+/// Reads the files there are, and writes everything into files from now on. The past goes back `keep` ms
+/// at most and takes `room` bytes at most. Answers how long the complaint is, for `bkv_reply`: 0 is good.
+@export("bkv_start")
+pub fn start(db: u64, ms: f64, keep: f64, room: f64) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return 0 }
+    d.out.clear()
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        d.h.keep = us_of(keep)
+        d.h.keep_bytes = room.to_u64()
+        // What was brought back is known already.
+        try { std.sys.Fs.make_dir_all(DIR)?; let _ = changes(mut d.told, false)? } catch { std.sys.IoError { path, .. } => d.out.push_bytes("cannot read $path") }
+        try { d.h.settle(DIR, us_of(ms))? } catch { engine.Bad { msg } => d.out.push_bytes(msg) }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Den>(db, move d)
+    n.to_u32()
 }
 
 /// Runs the commands in `cmds`. `ms` is the time since 1970. Answers how long the replies are, for
 /// `bkv_reply`.
 @export("bkv_run")
 pub fn run(db: u64, ms: f64, cmds: [u8]) -> u32 {
-    let .Some(p) = std.hot.try_box_take<pocket.Pocket>(db) else { return 0 }
-    let us = (ms * 1000.0).to_i64()
-    p.out.b.clear()
-    let at: u64 = 0
-    loop {
-        match p.next(us, cmds, mut at) {
-            .End => break
-            .Ran => {}
-            .Past | .Save => p.out.err("ERR this database has no files: use bkv_save and bkv_load")
-        }
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return 0 }
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        d.h.run(us_of(ms), cmds)
+        std.sys.VolumeSwap.swap(mut d.disk)
     }
-    let n = p.out.b.len()
-    std.hot.box_put<pocket.Pocket>(db, move p)
+    std.mem.swap(mut d.out, mut d.h.p.out.b)
+    let n = d.out.len()
+    std.hot.box_put<Den>(db, move d)
     n.to_u32()
 }
 
-/// Copies the replies to the last request.
+/// Copies what the last call left.
 @export("bkv_reply")
 pub fn reply(db: u64, mut out: [u8]) {
-    let .Some(p) = std.hot.try_box_take<pocket.Pocket>(db) else { return }
-    let _ = std.slice.copy_bytes(mut out, p.out.b)
-    std.hot.box_put<pocket.Pocket>(db, move p)
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return }
+    let _ = std.slice.copy_bytes(mut out, d.out)
+    if d.out.cap() > 1_048_576 { d.out = std.bytes.Bytes.new() }
+    std.hot.box_put<Den>(db, move d)
+}
+
+/// Tells what is new in the files since the last time, or with `all`, everything that is in them. Answers how
+/// long that is, for `bkv_reply`. It is a row of: the length of a file's name (1 byte), the name, where in the
+/// file (8), how many bytes (8), those bytes. What was there from that place on is replaced. Without any bytes,
+/// at 0, the file is gone.
+@export("bkv_news")
+pub fn news(db: u64, all: bool) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return 0 }
+    d.out.clear()
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        if (try changes(mut d.told, all)) is .Ok(b) { d.out = move b }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Den>(db, move d)
+    n.to_u32()
+}
+
+/// Logs only grow at the end, and a snapshot is whole once it has its name.
+fn changes(mut told: Map<str, Told>, all: bool) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    if all { told = Map.new() }
+    let here: Map<str, Told> = Map.new()
+    for e in std.sys.Fs.list(DIR)? {
+        if e.name == "lock" || e.name.ends_with(".tmp") { continue }
+        let at = "$DIR/${e.name}"
+        let s = std.sys.Fs.stat(at)?
+        here.insert(e.name.clone(), Told { id: s.inode, len: s.len })
+        let from: u64 = 0
+        if (try told.get(e.name)).ok() is .Some(t) {
+            if t.id == s.inode && t.len == s.len { continue }
+            if t.id == s.inode && t.len < s.len { from = t.len / PIECE * PIECE } else { entry(mut out, e.name, 0, 0) }
+        }
+        if s.len == from { continue }
+        entry(mut out, e.name, from, s.len - from)
+        let fd = std.sys.Fs.open(at, .Read)?
+        let done = try std.sys.Fs.read_at(fd, from, s.len - from, mut out)
+        std.sys.Fs.close(move fd)?
+        let _ = done?
+    }
+    for name in told.keys() { if !here.contains(name) { entry(mut out, name, 0, 0) } }
+    told = move here
+    out
+}
+
+fn entry(mut out: std.bytes.Bytes, name: str, at: u64, n: u64) {
+    out.push_byte(name.len().to_u8())
+    out.push_bytes(name)
+    out.push_u64_le(at)
+    out.push_u64_le(n)
 }
 
 /// Makes everything there is into bytes to keep somewhere. Answers how many, for `bkv_reply`.
 @export("bkv_save")
 pub fn save(db: u64) -> u32 {
-    let .Some(p) = std.hot.try_box_take<pocket.Pocket>(db) else { return 0 }
-    p.out.b = p.save()
-    let n = p.out.b.len()
-    std.hot.box_put<pocket.Pocket>(db, move p)
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return 0 }
+    d.out = d.h.p.save()
+    let n = d.out.len()
+    std.hot.box_put<Den>(db, move d)
     n.to_u32()
 }
 
 /// Brings back what `bkv_save` gave. False when those bytes are damaged.
 @export("bkv_load")
-pub fn load(db: u64, ms: f64, d: [u8]) -> bool {
-    let .Some(p) = std.hot.try_box_take<pocket.Pocket>(db) else { return false }
-    let n = p.load((ms * 1000.0).to_i64(), d)
-    std.hot.box_put<pocket.Pocket>(db, move p)
+pub fn load(db: u64, ms: f64, bytes: [u8]) -> bool {
+    let .Some(d) = std.hot.try_box_take<Den>(db) else { return false }
+    let n = d.h.p.load(us_of(ms), bytes)
+    // That went past the log.
+    provide { std.sys.MemFs, store.Safe.None } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        d.h.settle_down(us_of(ms))
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    std.hot.box_put<Den>(db, move d)
     n.is_some()
 }
 
 @export("bkv_close")
-pub fn close(db: u64) { if std.hot.try_box_into_inner<pocket.Pocket>(db) is .Some(p) { p.close() } }
+pub fn close(db: u64, ms: f64) { if std.hot.try_box_into_inner<Den>(db) is .Some(d) { d.end(us_of(ms)) } }

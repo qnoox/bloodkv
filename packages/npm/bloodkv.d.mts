@@ -18,19 +18,49 @@ export interface BloodKV {
   atomic(commands: readonly (readonly Word[])[]): Reply[];
   /** Bytes of the Redis protocol in, bytes of the Redis protocol out. */
   raw(request: string | Uint8Array): Uint8Array;
-  /** Everything there is, to keep in a file, IndexedDB, or wherever you like. */
+  /** Resolves when everything so far is kept, and throws if that does not work. */
+  sync(): Promise<void>;
+  /** Everything there is, to put wherever you like. */
   save(): Uint8Array;
   /** Adds what `save` gave. */
   load(bytes: Uint8Array): BloodKV;
-  /** Gives the memory back. */
-  close(): void;
+  /** Gives the memory back. Resolves when everything is kept and somebody else may open it. */
+  close(): Promise<void>;
 }
 
-/**
- * Opens an empty database in memory. `source` is where the WebAssembly module comes from if it is not next to
- * this file: an address, bytes, or a `WebAssembly.Module`, which is what bundlers for the edge give you.
- */
-export function open(source?: string | URL | BufferSource | WebAssembly.Module): Promise<BloodKV>;
+/** Where the WebAssembly comes from: an address, bytes, or a module, which is what bundlers for the edge give you. */
+export type Source = string | URL | BufferSource | WebAssembly.Module;
+
+/** A part of a file. Without the offset and the bytes: the file is gone. */
+export type Piece = [file: string, offset: number, bytes: Uint8Array] | [file: string];
+
+/** Keeps the files of a database somewhere. */
+export interface Keeper {
+  /** All the pieces, those of one file in order. */
+  read(): Iterable<Piece> | Promise<Iterable<Piece>>;
+  /**
+   * Puts each piece under its file and offset, in place of what is there. With `all`, whatever is not among them goes.
+   * All of it happens or nothing.
+   */
+  write(pieces: Piece[], all: boolean): void | Promise<void>;
+  close?(): void | Promise<void>;
+}
+
+export interface Options {
+  /** Keep it in this browser under this name, in IndexedDB. Without one it is in memory only. */
+  name?: string;
+  /** How much of the past to keep, for HISTORY, ASOF and REVERT. On with a name; `true` is 24 hours and 16 MB. */
+  history?: boolean | { hours?: number; bytes?: number };
+  /** Something else that keeps the files. */
+  keeper?: Keeper;
+  /** Called when something could not be kept. It is tried again with the next change. */
+  onerror?: (e: unknown) => void;
+  /** The WebAssembly, if it is not next to this file. */
+  module?: Source;
+}
+
+/** Opens a database. */
+export function open(options?: Options | Source): Promise<BloodKV>;
 
 /** Commands as the bytes a Redis client would send. */
 export function write(commands: readonly (readonly Word[])[]): Uint8Array;

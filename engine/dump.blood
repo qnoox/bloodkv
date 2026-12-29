@@ -2,6 +2,8 @@
 namespace engine
 
 const DUMP_VERSION: u16 = 0xB101
+// Instead of the number of its kind: a stream with something in it that older versions do not know.
+const ODD_STREAM: u8 = 69
 
 fn put_bytes(mut b: std.bytes.Bytes, d: [u8]) {
     push_varint(mut b, d.len())
@@ -25,7 +27,7 @@ fn take_u64(d: [u8], mut at: u64) -> u64 {
 }
 
 fn kind_tag(k: Kind) -> u8 {
-    match k { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Json => 6, .Vectors => 7, .Jobs => 8, .Lock => 9, .Bloom => 10, .Cuckoo => 11, .Grid => 12, .Top => 13, .Digest => 14 }
+    match k { .Str => 0, .List => 1, .Hash => 2, .Set => 3, .ZSet => 4, .Stream => 5, .Json => 6, .Vectors => 7, .Jobs => 8, .Lock => 9, .Bloom => 10, .Cuckoo => 11, .Grid => 12, .Top => 13, .Digest => 14, .Series => 15 }
 }
 
 fn tag_kind(t: u8) -> Option<Kind> {
@@ -35,7 +37,7 @@ fn tag_kind(t: u8) -> Option<Kind> {
         2 => .Some(.Hash)
         3 => .Some(.Set)
         4 => .Some(.ZSet)
-        5 => .Some(.Stream)
+        5 | 69 => .Some(.Stream) // see ODD_STREAM
         6 => .Some(.Json)
         7 => .Some(.Vectors)
         8 => .Some(.Jobs)
@@ -45,6 +47,7 @@ fn tag_kind(t: u8) -> Option<Kind> {
         12 => .Some(.Grid)
         13 => .Some(.Top)
         14 => .Some(.Digest)
+        15 => .Some(.Series)
         _ => .None
     }
 }
@@ -56,7 +59,7 @@ fn take_sid(d: [u8], mut at: u64) -> Sid { let ms = take_u64(d, mut at); let seq
 pub fn Shard.dump_value(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
     let kind = s.ks[db].ents[i].kind
     let id = s.ks[db].ents[i].id.to_u64()
-    b.push_byte(kind_tag(kind))
+    b.push_byte(if kind == .Stream && s.streams.items[id].odd() { ODD_STREAM } else { kind_tag(kind) })
     b.push_byte(s.ks[db].ents[i].flags)
     match kind {
         .Str | .Lock => put_bytes(mut b, s.ks[db].ents[i].val())
@@ -85,6 +88,7 @@ pub fn Shard.dump_value(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
         .Vectors => s.vecs.items[id].dump(mut b)
         .Jobs => s.jobs.items[id].dump(mut b)
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.dump(kind, id, mut b)
+        .Series => s.series.items[id].dump(mut b)
     }
 }
 
@@ -162,7 +166,8 @@ fn Shard.load_plain(mut s: Shard, mut c: Call, k: K, kind: Kind, n: u64, text: b
 /// Creates `k`, which must be absent, from bytes `dump_value` wrote. Nothing when they are damaged.
 pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -> Option<u64> {
     if at + 2 > d.len() { return .None }
-    let .Some(kind) = tag_kind(d[at]) else { return .None }
+    let tag = d[at]
+    let .Some(kind) = tag_kind(tag) else { return .None }
     // What comes with RESTORE may claim anything. Only a hash has fields that expire.
     let flags = if kind == .Hash { d[at + 1] } else { d[at + 1] & ~F_TTL }
     at += 2
@@ -238,11 +243,12 @@ pub fn Shard.load_value(mut s: Shard, mut c: Call, k: K, d: [u8], mut at: u64) -
             }
             id = s.zsets.put(move z)
         }
-        .Stream => { let .Some(x) = load_stream(d, mut at) else { return .None }; id = s.streams.put(move x) }
+        .Stream => { let .Some(x) = load_stream(d, mut at, tag == ODD_STREAM) else { return .None }; id = s.streams.put(move x) }
         .Json => { let .Some(x) = load_doc(d, mut at) else { return .None }; id = s.docs.put(move x) }
         .Vectors => { let .Some(x) = load_vecs(sk, d, mut at) else { return .None }; id = s.vecs.put(move x) }
         .Jobs => { let .Some(x) = load_jobs(sk, d, mut at) else { return .None }; id = s.jobs.put(move x) }
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => { let .Some(x) = s.sketches.load(kind, d, mut at) else { return .None }; id = x }
+        .Series => { let .Some(x) = load_series(d, mut at) else { return .None }; id = s.series.put(move x) }
     }
     let i = s.make(mut c, k, kind, b"", id)
     s.ks[c.db].ents[i].flags = flags
@@ -262,6 +268,8 @@ pub fn Shard.dump_entry(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
 }
 
 /// `all` includes when each consumer last asked for something, which is not logged: nothing changes by it.
+/// Without it, for a checksum, consumers have the numbers of the order they are in and not those they were
+/// once given, and what was given back the numbers of its order.
 fn Stream.dump(s: Stream, mut b: std.bytes.Bytes, all: bool) {
     put_sid(mut b, s.last)
     put_sid(mut b, s.maxdel)
@@ -276,12 +284,77 @@ fn Stream.dump(s: Stream, mut b: std.bytes.Bytes, all: bool) {
         put_bytes(mut b, g.name)
         put_sid(mut b, g.last)
         b.push_u64_le(g.read.to_u64())
-        push_varint(mut b, g.next.to_u64())
+        let at: std.BTreeMap<u32, u64> = std.BTreeMap.new()
+        let back: std.BTreeMap<i64, i64> = std.BTreeMap.new()
+        if !all {
+            for j in 0..g.who.len() { at.insert(g.who[j].id, j + 1) }
+            let v: Vec<i64> = []
+            if g.homeless() > 0 { g.pel.for_each { _, x => if x.who == 0 { v.push(x.at) } } }
+            v.sort()
+            for j in 0..v.len() { back.insert(v[j], j.to_i64()) }
+        }
+        push_varint(mut b, if all { g.next.to_u64() } else { 0 })
         push_varint(mut b, g.who.len())
-        for w in g.who { put_bytes(mut b, w.name); push_varint(mut b, w.id.to_u64()); b.push_u64_le(if all { w.seen.to_u64() } else { 0 }); b.push_u64_le(w.active.to_u64()) }
+        for w in g.who { put_bytes(mut b, w.name); push_varint(mut b, if all { w.id.to_u64() } else { at.get_cloned(w.id) ?? 0 }); b.push_u64_le(if all { w.seen.to_u64() } else { 0 }); b.push_u64_le(w.active.to_u64()) }
         push_varint(mut b, g.pel.len())
-        g.pel.for_each { k, v => put_sid(mut b, k); push_varint(mut b, v.who.to_u64()); b.push_u64_le(v.at.to_u64()); push_varint(mut b, v.n) }
+        g.pel.for_each { k, v => put_sid(mut b, k); push_varint(mut b, if all { v.who.to_u64() } else { at.get_cloned(v.who) ?? 0 }); b.push_u64_le((if all { v.at } else { back.get_cloned(v.at) ?? v.at }).to_u64()); push_varint(mut b, v.n) }
     }
+    if s.odd() { push_varint(mut b, s.once.len()); for x in s.once { x.dump(s.last, mut b) } }
+}
+
+/// Whether there is something in it that streams did not always have.
+fn Stream.odd(s: Stream) -> bool {
+    if s.once.len() > 0 { return true }
+    for g in s.groups { if g.homeless() > 0 { return true } }
+    false
+}
+
+/// What is too old to matter by the clock of the stream is left out, as nobody can tell whether it is still there.
+fn Once.dump(x: Once, last: Sid, mut b: std.bytes.Bytes) {
+    let now = std.num.min(last.ms, std.i64.MAX.to_u64()).to_i64()
+    b.push_u64_le(x.keep.to_u64())
+    for y in [x.most, x.added, x.twice] { push_varint(mut b, y) }
+    let (n, _) = x.count(now)
+    push_varint(mut b, n)
+    x.by.for_each { k, v =>
+        let m: u64 = 0
+        for y in v { if x.fresh(y.id, now) { m += 1 } }
+        if m > 0 {
+            put_bytes(mut b, k)
+            push_varint(mut b, m)
+            for y in v { if x.fresh(y.id, now) { put_sid(mut b, y.id); put_bytes(mut b, y.name) } }
+        }
+    }
+}
+
+fn load_once(d: [u8], mut at: u64) -> Option<Once> {
+    let x = Once.new(0, 0)
+    x.keep = take_u64(d, mut at).to_i64()
+    if at == std.u64.MAX { return .None }
+    x.most = read_varint(d, mut at)
+    if at == std.u64.MAX { return .None }
+    x.added = read_varint(d, mut at)
+    if at == std.u64.MAX { return .None }
+    x.twice = read_varint(d, mut at)
+    if at == std.u64.MAX || !x.sane() { return .None }
+    let n = read_varint(d, mut at)
+    if at == std.u64.MAX || n > d.len() { return .None }
+    for _ in 0..n {
+        let k = own(take_bytes(d, mut at))
+        if at == std.u64.MAX { return .None }
+        let m = read_varint(d, mut at)
+        if at == std.u64.MAX || m > d.len() { return .None }
+        let v: Vec<Sent> = []
+        for _ in 0..m {
+            let id = take_sid(d, mut at)
+            if at == std.u64.MAX { return .None }
+            let name = own(take_bytes(d, mut at))
+            if at == std.u64.MAX { return .None }
+            v.push(Sent { id, h: xxh3(name), name: move name })
+        }
+        x.put(k, move v)
+    }
+    .Some(move x)
 }
 
 /// Checks that a field block is whole, so that replies can trust it.
@@ -293,7 +366,7 @@ fn good_fields(v: [u8]) -> bool {
     at == v.len()
 }
 
-fn load_stream(d: [u8], mut at: u64) -> Option<Stream> {
+fn load_stream(d: [u8], mut at: u64, odd: bool) -> Option<Stream> {
     let s = Stream.new()
     s.last = take_sid(d, mut at)
     s.maxdel = take_sid(d, mut at)
@@ -324,7 +397,7 @@ fn load_stream(d: [u8], mut at: u64) -> Option<Stream> {
     for _ in 0..ng {
         let name = take_bytes(d, mut at)
         if at == std.u64.MAX { return .None }
-        let g = Group { name: own(name), last: take_sid(d, mut at), read: 0, pel: std.BTreeMap.new(), who: [], next: 1 }
+        let g = Group.new(name, take_sid(d, mut at), 0)
         g.read = take_u64(d, mut at).to_i64()
         if at == std.u64.MAX { return .None }
         g.next = read_varint(d, mut at).to_u32()
@@ -351,10 +424,15 @@ fn load_stream(d: [u8], mut at: u64) -> Option<Stream> {
             let t = take_u64(d, mut at).to_i64()
             if at == std.u64.MAX { return .None }
             let n = read_varint(d, mut at)
-            if at == std.u64.MAX || g.who.len() == 0 { return .None }
+            if at == std.u64.MAX || (g.who.len() == 0 && !odd) { return .None }
             g.pel.insert(k, Pend { who, at: t, n })
         }
         s.groups.push(move g)
+    }
+    if odd {
+        let n = read_varint(d, mut at)
+        if at == std.u64.MAX || n > 1 { return .None }
+        for _ in 0..n { let .Some(x) = load_once(d, mut at) else { return .None }; s.once.push(move x) }
     }
     if !s.tame() { return .None }
     .Some(move s)

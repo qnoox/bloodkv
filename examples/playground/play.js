@@ -2,56 +2,13 @@
 // between them. `make playground` puts it together.
 import { open, reader, write, BloodError } from "./bloodkv.mjs";
 
-const wasm = await WebAssembly.compile(await (await fetch("./bloodkv.wasm")).arrayBuffer());
-const db = await open(wasm);
+// What you do here is still there tomorrow. A second tab, or a browser that keeps nothing, gets a database of its own.
+const db = await open({ name: "playground" }).catch(() => open({ history: true }));
 const born = Date.now();
-let ran = 0, used = 0, sent = 0, latest = "";
+let ran = 0, sent = 0, latest = "";
 const calls = new Map();
 
-// ---- the past: the server reads it from its log; here, each key's versions are kept in a list ----
-
-const versions = new Map(); // "0 key" -> [{ at, cmd, dump, until }], newest last
 const bytes_of = (x) => (x instanceof Uint8Array ? x : new TextEncoder().encode(String(x)));
-const same = (a, b) => (a && b ? a.length === b.length && a.every((x, i) => x === b[i]) : a === b);
-
-function keys_in(cmd) {
-  try { return db("COMMAND", "GETKEYS", ...cmd); } catch { return []; }
-}
-function note(no, key, cmd) {
-  const name = `${no} ${key}`, list = versions.get(name) || [], was = list.at(-1);
-  const dump = db.bytes("DUMP", key), until = Number(db("PEXPIRETIME", key));
-  if (was ? same(was.dump, dump) && was.until === until : dump === null) return;
-  list.push({ at: Math.max(Date.now(), (was?.at ?? 0) + 1), cmd, dump, until });
-  if (list.length > 200) list.shift();
-  versions.set(name, list);
-}
-const back_then = (no, key, at) => (versions.get(`${no} ${key}`) || []).findLast((v) => v.at <= at);
-function moment(s) {
-  const m = /^-(\d+)(ms|s|m|h|d)?$/.exec(s);
-  if (m) return Date.now() - m[1] * { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000 }[m[2] || "s"];
-  const n = /^\d+$/.test(s) ? Number(s) * (s.length > 11 ? 1 : 1000) : Date.parse(s);
-  if (Number.isNaN(n)) throw new BloodError("ERR not a time: use -5m, -2h, 2026-01-31T12:00:00Z or Unix seconds");
-  return n;
-}
-const time = {
-  HISTORY: (no, [, key, ...more]) => {
-    const n = Number(more[more.findIndex((x) => /^count$/i.test(x)) + 1] || 10);
-    return (versions.get(`${no} ${key}`) || []).slice(-n).reverse().map((v) => [v.at, v.cmd]);
-  },
-  ASOF: async (no, [, when, ...cmd]) => {
-    const at = moment(when), then = await open(wasm);
-    try {
-      for (const k of keys_in(cmd)) { const v = back_then(no, k, at); if (v?.dump) then("RESTORE", k, 0, v.dump); }
-      return then.bytes(...cmd);
-    } finally { then.close(); }
-  },
-  REVERT: (no, [, key, when]) => {
-    const v = back_then(no, key, moment(when));
-    if (v?.dump) db("RESTORE", key, Math.max(v.until, 0), v.dump, "REPLACE", "ABSTTL"); else db("DEL", key);
-    note(no, key, ["REVERT", key, when]);
-    return "OK";
-  },
-};
 
 // ---- what a server knows about itself ----
 
@@ -82,20 +39,19 @@ function shape(x) {
 
 async function serve(no, cmd) {
   cmd = cmd.map(String);
-  const name = (cmd[0] || "").toUpperCase(), mine = time[name] || about[name];
+  const name = (cmd[0] || "").toUpperCase(), mine = about[name];
   try {
     if (!mine) { ran++; latest = name.toLowerCase(); }
     db("SELECT", no);
     const from = performance.now();
     let r;
-    if (mine) r = await mine(no, cmd);
+    if (mine) r = mine(no, cmd);
     else {
       const d = db.raw(write([cmd]));
       sent += d.length;
       r = reader(d, false)();
       const c = calls.get(name) || { n: 0, us: 0, bad: 0 };
       c.n++; c.us += (performance.now() - from) * 1000; c.bad += r instanceof BloodError; calls.set(name, c);
-      if (/^FLUSH/.test(name)) { for (const [k] of versions) { const i = k.indexOf(" "); if (name === "FLUSHALL" || k.slice(0, i) === String(no)) { db("SELECT", k.slice(0, i)); note(k.slice(0, i), k.slice(i + 1), cmd); } } } else for (const k of keys_in(cmd)) note(no, k, cmd);
     }
     return r instanceof BloodError ? { error: r.message } : { result: shape(r) };
   } catch (e) { return { error: e.message }; }
@@ -113,7 +69,7 @@ window.fetch = async (path, o) => {
 // ---- something to look at ----
 
 const pause = (ms) => new Promise((f) => setTimeout(f, ms));
-for (const cmd of [
+if (!db("DBSIZE")) for (const cmd of [
   ["SET", "greeting", "Hello! This database runs in your browser tab."],
   ["JSON.SET", "user:1001", "$", '{"name":"Ada","plan":"free","visits":3}'], ["JSON.SET", "user:1001", "$.plan", '"pro"'], ["JSON.NUMINCRBY", "user:1001", "$.visits", 1],
   ["JSON.SET", "user:1001", "$", '{"name":"oops"}'],

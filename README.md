@@ -152,7 +152,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [358 commands](docs/commands.md), no modules to install for JSON, vectors or Bloom filters.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [402 commands](docs/commands.md), no modules to install for JSON, vectors, Bloom filters or time series.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -204,11 +204,15 @@ curl localhost:6379/json.get/user:1/name
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+**[Backups that make themselves.](docs/backup.md)** `--backup s3://bucket/path`, or a folder on another disk, and everything is there a minute later, history included. `bloodkv restore` brings back any moment of it.
+
+**[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
+
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
 import { open } from "./bloodkv.mjs";
-const db = await open();
+const db = await open({ name: "app" });   // still there after a reload
 db("ZADD", "scores", 10, "ann");
 ```
 
@@ -261,7 +265,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
 | **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
 
-By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) are one setting away and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
+By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
 **What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
@@ -274,8 +278,8 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | **Ten minutes** | Run it with a program of yours, and [say how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml). Give the [issues](https://github.com/qnoox/bloodkv/issues) you care about a thumbs-up |
 | **A machine I do not have** | [Windows](https://github.com/qnoox/bloodkv/issues/3), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
-| **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22): [a few commands](https://github.com/qnoox/bloodkv/issues/9), [Bloom filters](https://github.com/qnoox/bloodkv/issues/6), [npm and PyPI](https://github.com/qnoox/bloodkv/issues/18). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [time series](https://github.com/qnoox/bloodkv/issues/4), [backups](https://github.com/qnoox/bloodkv/issues/12), [Homebrew and apt](https://github.com/qnoox/bloodkv/issues/19), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [Windows](https://github.com/qnoox/bloodkv/issues/3), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).
@@ -285,12 +289,14 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Commands](docs/commands.md)
 - [Examples](examples) in nine languages
 - [Time travel](docs/time-travel.md)
+- [Backups](docs/backup.md)
 - [Queues, locks, limits, caches](docs/building-blocks.md)
+- [Time series](docs/time-series.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
-- [Encrypted connections](docs/tls.md)
+- [Encrypted connections](docs/tls.md), [encrypted files](docs/encryption.md)
 - [Which build runs where](docs/install.md), containers and health checks
 - [Settings](docs/configuration.md)
 - [Compatibility](docs/compatibility.md)

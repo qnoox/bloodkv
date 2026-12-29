@@ -9,6 +9,7 @@ script flush:-2:n load:3:n debug:3:n exists:-3:n show:3:n kill:2:n help:2
 cluster nodes:2 shards:2 getkeysinslot:4 slots:2 reset:-2:an myshardid:2 countkeysinslot:3 keyslot:3 myid:2 help:2 links:2 info:2
 function restore:-3:wdn stats:2:n flush:-2:wn load:-3:wdn dump:2:n delete:3:wn help:2 kill:2:n list:-2:n
 slowlog len:2:a reset:2:a help:2 get:-2:a
+commandlog len:3:a reset:3:a help:2 get:4:a
 object freq:3:r@ encoding:3:r@ help:2 idletime:3:r@ refcount:3:r@
 xinfo help:2 consumers:4:r@ stream:-3:r@ groups:3:r@
 config rewrite:2:an set:-4:an resetstat:2:an get:-3:an help:2
@@ -29,9 +30,12 @@ getset 3 wdF 1 1 1 string o
 getdel 2 wF 1 1 1 string o
 getex -2 wF 1 1 1 string o
 delifeq 3 wF 1 1 1 string o
+delex -2 wF 1 1 1 string o
+digest 2 rF 1 1 1 string o
 mget -2 rF 1 -1 1 string m
 mset -3 wd 1 -1 2 string m
 msetnx -3 wd 1 -1 2 string m
+msetex -4 wdM 0 0 0 string k
 append 3 wdF 1 1 1 string o
 strlen 2 rF 1 1 1 string o
 incr 2 wdF 1 1 1 string o
@@ -39,6 +43,7 @@ decr 2 wdF 1 1 1 string o
 incrby 3 wdF 1 1 1 string o
 decrby 3 wdF 1 1 1 string o
 incrbyfloat 3 wdF 1 1 1 string o
+increx -2 wdF 1 1 1 string o
 getrange 4 r 1 1 1 string o
 substr 4 r 1 1 1 string o
 setrange 4 wd 1 1 1 string o
@@ -47,6 +52,7 @@ setbit 4 wd 1 1 1 bitmap o
 getbit 3 rF 1 1 1 bitmap o
 bitcount -2 r 1 1 1 bitmap o
 bitpos -3 r 1 1 1 bitmap o
+bitrangeintarray -4 r 1 1 1 bitmap o
 bitop -4 wd 2 -1 1 bitmap m
 bitfield -2 wd 1 1 1 bitmap o
 bitfield_ro -2 rF 1 1 1 bitmap o
@@ -106,6 +112,8 @@ lmpop -4 wM 0 0 0 list k
 blpop -3 wb 1 -2 1 list m
 brpop -3 wb 1 -2 1 list m
 blmove 6 wdb 1 2 1 list m
+lmovem -5 wd 1 2 1 list m
+blmovem -6 wdb 1 2 1 list m
 brpoplpush 4 wdb 1 2 1 list m
 blmpop -5 wbM 0 0 0 list k
 hset -4 wdF 1 1 1 hash o
@@ -153,6 +161,8 @@ sinterstore -3 wd 1 -1 1 set m
 sunionstore -3 wd 1 -1 1 set m
 sdiffstore -3 wd 1 -1 1 set m
 sintercard -3 rM 0 0 0 set k
+sdiffcard -3 rM 0 0 0 set k
+sunioncard -3 rM 0 0 0 set k
 zadd -4 wdF 1 1 1 sorted-set o
 zincrby 4 wdF 1 1 1 sorted-set o
 zrem -3 wF 1 1 1 sorted-set o
@@ -188,6 +198,9 @@ zunionstore -4 wdM 1 1 1 sorted-set k
 zinterstore -4 wdM 1 1 1 sorted-set k
 zdiffstore -4 wdM 1 1 1 sorted-set k
 zintercard -3 rM 0 0 0 sorted-set k
+zmove -4 wd 1 2 1 sorted-set m
+bzmove -5 wdb 1 2 1 sorted-set m
+zmovemember -6 wd 1 2 1 sorted-set m
 geoadd -5 wd 1 1 1 geo o
 geopos -2 r 1 1 1 geo o
 geodist -4 r 1 1 1 geo o
@@ -211,6 +224,11 @@ xclaim -6 wF 1 1 1 stream o
 xautoclaim -6 wF 1 1 1 stream o
 xinfo -2 r 2 2 1 stream o
 xdel -3 wF 1 1 1 stream o
+xdelex -5 wF 1 1 1 stream o
+xackdel -6 wF 1 1 1 stream o
+xnack -7 wF 1 1 1 stream o
+xcfgset -2 wF 1 1 1 stream o
+xidmprecord 5 wdF 1 1 1 stream o
 xtrim -4 w 1 1 1 stream o
 xsetid -3 wdF 1 1 1 stream o
 qpush -3 wdF 1 1 1 queue o
@@ -233,15 +251,16 @@ json.set -4 wd 1 1 1 json o
 json.get -2 r 1 1 1 json o
 json.mget -3 r 1 -2 1 json m
 json.mset -4 wd 1 -1 3 json m
-json.merge 4 wd 1 1 1 json o
+json.merge -4 wd 1 1 1 json o
 json.del -2 w 1 1 1 json o
 json.forget -2 w 1 1 1 json o
 json.type -2 r 1 1 1 json o
 json.numincrby 4 wd 1 1 1 json o
 json.nummultby 4 wd 1 1 1 json o
+json.numpowby 4 wd 1 1 1 json o
 json.strappend -3 wd 1 1 1 json o
 json.strlen -2 r 1 1 1 json o
-json.arrappend -4 wd 1 1 1 json o
+json.arrappend -3 wd 1 1 1 json o
 json.arrindex -4 r 1 1 1 json o
 json.arrinsert -5 wd 1 1 1 json o
 json.arrlen -2 r 1 1 1 json o
@@ -251,6 +270,8 @@ json.objkeys -2 r 1 1 1 json o
 json.objlen -2 r 1 1 1 json o
 json.toggle 3 w 1 1 1 json o
 json.clear -2 w 1 1 1 json o
+json.resp -2 r 1 1 1 json o
+json.debug -2 rM 0 0 0 json k
 vadd -5 wd 1 1 1 vector o
 vsim -4 r 1 1 1 vector o
 vrem 3 w 1 1 1 vector o
@@ -338,6 +359,28 @@ ft.explaincli -3 r 0 0 0 search s
 ft.info 2 r 0 0 0 search s
 ft._list -1 r 0 0 0 search s
 ft.config -2 r 0 0 0 search s
+ts.create -2 wdF 1 1 1 timeseries o
+ts.alter -2 wd 1 1 1 timeseries o
+ts.add -4 wd 1 1 1 timeseries o
+ts.madd -4 wd 1 -1 3 timeseries m
+ts.incrby -3 wd 1 1 1 timeseries o
+ts.decrby -3 wd 1 1 1 timeseries o
+ts.del 4 w 1 1 1 timeseries o
+ts.createrule -6 wF 1 2 1 timeseries m
+ts.deleterule 3 wF 1 2 1 timeseries m
+ts.get -2 rF 1 1 1 timeseries o
+ts.range -4 r 1 1 1 timeseries o
+ts.revrange -4 r 1 1 1 timeseries o
+ts.nrange -5 rM 0 0 0 timeseries k
+ts.nrevrange -5 rM 0 0 0 timeseries k
+ts.read -3 rb 1 1 1 timeseries o
+ts.info -2 rF 1 1 1 timeseries o
+ts.mget -3 r 0 0 0 timeseries a
+ts.mrange -4 r 0 0 0 timeseries a
+ts.mrevrange -4 r 0 0 0 timeseries a
+ts.queryindex -2 r 0 0 0 timeseries a
+ts.querylabels -2 r 0 0 0 timeseries a
+ts._with -5 wM 0 0 0 timeseries k
 ping -1 F 0 0 0 connection s
 echo 2 F 0 0 0 connection s
 hello -1 Fnx 0 0 0 connection s
@@ -353,10 +396,12 @@ time 1 F 0 0 0 server s
 save 1 an 0 0 0 server s
 bgsave -1 an 0 0 0 server s
 bgrewriteaof 1 an 0 0 0 server s
+rekey 1 an 0 0 0 server s
 lastsave 1 F 0 0 0 server s
 shutdown -1 an 0 0 0 server s
 debug -2 an 0 0 0 server s
 slowlog -2 a 0 0 0 server s
+commandlog -2 a 0 0 0 server s
 latency -2 an 0 0 0 server s
 monitor 1 an 0 0 0 server s
 role 1 Fn 0 0 0 server s

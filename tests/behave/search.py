@@ -63,7 +63,8 @@ def ask():
         (w, lambda d: has(d, w)),
         ("%s %s" % (w, v), lambda d: has(d, w) and has(d, v)),
         ("%s | %s" % (w, v), lambda d: has(d, w) or has(d, v)),
-        ('"%s %s"' % (w, v), lambda d: d["t"] is not None and " %s %s " % (w, v) in " %s " % " ".join(re.split(r"\W+", d["t"].lower()))),
+        # The same word twice may be in one place, as in RediSearch.
+        ('"%s %s"' % (w, v), lambda d: has(d, w) if w == v else d["t"] is not None and " %s %s " % (w, v) in " %s " % " ".join(re.split(r"\W+", d["t"].lower()))),
         ("%s -%s" % (w, v), lambda d: has(d, w) and not has(d, v)),
         ("-%s" % w, lambda d: not has(d, w)),
         ("%s*" % w[:2], lambda d: d["t"] is not None and any(x.startswith(w[:2]) for x in re.split(r"\W+", d["t"].lower()))),
@@ -109,6 +110,7 @@ def write(r):
         ("JSON.SET", j, "$", doc), ("JSON.SET", k, "$", doc), ("JSON.SET", j, "$.t", '"%s"' % text()), ("JSON.SET", j, "$.n", n), ("JSON.NUMINCRBY", j, "$.n", 1), ("JSON.DEL", j, "$." + rnd.choice("tgn")),
         ("JSON.ARRAPPEND", j, "$.g", '"%s"' % rnd.choice(WORDS)), ("JSON.ARRPOP", j, "$.g"), ("JSON.MERGE", j, "$", '{"n":%d,"t":null}' % n), ("JSON.STRAPPEND", j, "$.t", '" oak"'), ("JSON.MSET", j, "$", doc, k, "$", doc),
         ("EVAL", "redis.call('HSET', KEYS[1], 't', ARGV[1]); redis.call('HDEL', KEYS[2], 'n'); return redis.call('RENAME', KEYS[1], KEYS[2])", 2, a, b, text()),
+        ("JSON.NUMPOWBY", j, "$.n", 1), ("MSETEX", 1, a, "a text", "PX", ms), ("HSETEX", a, "NX", "FIELDS", 1, "t", text()),
         ("restore", a, b), ("restore", j, k), ("multi", a, b), ("DEL", a, b, j, k)])
     if c[0] == "restore":
         d = r.call("DUMP", c[1])

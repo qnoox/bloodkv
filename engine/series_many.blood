@@ -1,0 +1,388 @@
+/// The `TS.*` commands that look at many series at once: those whose labels fit, in all shards, or
+/// those that `TS.NRANGE` names.
+namespace engine
+
+/// A series that fits, with as much of it as the answer needs.
+struct Found {
+    s: Series
+    now: Option<Sample> // the bucket that a rule is still filling
+    j: u64              // where it is
+    id: u64
+}
+
+/// How much a command may copy, in bytes. When it is more, the shards are kept until the answer is
+/// there, and the series are lent to it.
+const MOST_COPIED: u64 = 64 << 20
+
+/// How many samples a command may have in hand to put series together.
+const MOST_JOINED: u64 = 32 << 20
+
+/// The part of a series that a query needs.
+fn Series.part(s: Series, q: Ask, mut left: u64) -> Option<Series> {
+    let p = s.outline()
+    let low = std.num.max(q.from, s.oldest())
+    let high = q.to
+    if q.empty || q.sums.contains(SUM_TWA) {
+        // Up to two samples on either side say how things go on there.
+        let old = s.near(q, q.from, true)
+        if old.n > 0 { low = std.num.min(low, if old.n > 1 { old.b.ts } else { old.a.ts }) }
+        let new = s.near(q, q.to, false)
+        if new.n > 0 { high = if new.n > 1 { new.b.ts } else { new.a.ts } }
+    }
+    let i = s.seek(low)
+    for k in i..std.num.max(s.seek(high), i) + 1 {
+        let n = s.chunks[k].mem()
+        if n > left { left = 0; return .None }
+        left -= n
+        p.chunks.push(s.chunks[k].clone())
+    }
+    .Some(move p)
+}
+
+/// All about a series but its samples and rules.
+fn Series.outline(s: Series) -> Series {
+    Series { name: s.name.clone(), ways: s.ways, chunks: [], n: s.n, last: s.last, labels: s.labels.clone(), src: .None, rules: [], bytes: 0 }
+}
+
+/// Whether the user may read a key. Only commands that do not name it have to ask.
+fn Call.may_read(c: Call, k: [u8]) -> bool { if c.reads is .Some(v) { v.any({ p => glob(p, k, false) }) } else { true } }
+
+fn read_around(id: Cmd, a: Args) -> Many fails { Bad } {
+    match id {
+        .TsMget => read_mget(a)?
+        .TsQueryindex => Many { ask: Ask {}, who: read_matches(a, 1, a.n())?, labels: false, some: [], lean: false, by: .None, how: 0 }
+        _ => read_mrange(a)?
+    }
+}
+
+/// Finds the series that fit, in the order of their names. `lent` is set if they were too large to
+/// copy: then they have to go back, see `World.give_back`.
+fn World.gather(mut w: World, mut c: Call, id: Cmd, q: Many, mut lent: bool) -> Vec<Found> fails { Bad } {
+    let v: Vec<Found> = []
+    for j in 0..w.held.len() {
+        for x in w.held[j][0].fitting(c.db, q.who, c.now) {
+            if id != .TsQueryindex && !c.may_read(w.held[j][0].series.items[x].name) { fail Bad { msg: "NOPERM TSDB: current user doesn't have read permission to one or more keys that match the specified filter" } }
+            v.push(Found { s: w.held[j][0].series.items[x].outline(), now: .None, j, id: x.to_u64() })
+        }
+    }
+    v.sort_by { x, y => std.bytes.cmp(x.s.name, y.s.name) }
+    if q.ask.latest { for f in mut v { if w.held[f.j][0].series.items[f.id].src.is_some() { f.now = w.fresh(mut c, f.s.name) } } }
+    if id == .TsQueryindex || id == .TsMget { return move v }
+    let left = MOST_COPIED
+    for f in mut v { if w.held[f.j][0].series.items[f.id].part(q.ask, mut left) is .Some(p) { f.s = p.clone() } else { lent = true; break } }
+    if lent { for f in mut v { f.s = std.mem.replace(mut w.held[f.j][0].series.items[f.id], Series.new()) } }
+    move v
+}
+
+fn World.give_back(mut w: World, mut v: Vec<Found>) { for f in mut v { w.held[f.j][0].series.items[f.id] = std.mem.replace(mut f.s, Series.new()) } }
+
+/// `TS.MRANGE`, `TS.MREVRANGE`, `TS.MGET` and `TS.QUERYINDEX` for who holds all shards anyway.
+fn World.look_around(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    let q = read_around(id, a)?
+    let lent = false
+    let v = w.gather(mut c, id, q, mut lent)?
+    let done = try { tell_around(id, q, v, mut o)? }
+    if lent { w.give_back(mut v) }
+    done?
+}
+
+/// The same for everybody else. The shards are free again before the answer is put together.
+fn Db.look_around(db: Db, mut c: Call, id: Cmd, a: Args, mut o: Out) {
+    let mark = o.b.len()
+    try {
+        let q = read_around(id, a)?
+        let v: Vec<Found> = []
+        let lent = false
+        let done: Result<(), Bad> = .Ok(())
+        let ids: Vec<u64> = []
+        for i in 0..db.shards() { ids.push(i) }
+        db.hold_as(ids, false) { mut w =>
+            w.begin(mut c)
+            done = try {
+                v = w.gather(mut c, id, q, mut lent)?
+                if lent { let ok = try { tell_around(id, q, v, mut o)? }; w.give_back(mut v); ok? }
+            }
+            w.hand_over(mut c)
+        }
+        done?
+        if !lent { tell_around(id, q, v, mut o)? }
+    } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+fn tell_around(id: Cmd, q: Many, v: Vec<Found>, mut o: Out) fails { Bad } {
+    let mark = o.b.len()
+    let n: u64 = 0
+    let left = MOST_EMPTY
+    if q.by is .Some(label) { tell_groups(q, label, v, id == .TsMrevrange, mut o)?; return }
+    for f in v {
+        if o.full() { break }
+        let head = o.b.len()
+        n += 1
+        if id == .TsQueryindex { o.bulk(f.s.name); continue }
+        if !o.v3 { o.arr(3) }
+        o.bulk(f.s.name)
+        if o.v3 { o.arr(if id == .TsMget { 2 } else { 3 }) }
+        o.wanted_labels(q, f.s.labels, f.s.labels)
+        if id == .TsMget { if f.now is .Some(x) { o.sample(x) } else { f.s.show_last(mut o) }; continue }
+        if o.v3 {
+            o.map(1)
+            o.bulk("aggregators")
+            o.arr(q.ask.sums.len())
+            for h in q.ask.sums { o.bulk(SUMS[h]) }
+        }
+        if f.s.show(q.ask, id == .TsMrevrange, f.now, mut left, mut o)? == 0 && q.lean { o.b.truncate(head); n -= 1 }
+    }
+    o.wrap(mark, if !o.v3 { '*' } else if id == .TsQueryindex { '~' } else { '%' }, n)
+}
+
+/// The labels that were asked for: `all` of them, or those that the command selects from `labels`.
+fn Out.wanted_labels(mut o: Out, q: Many, labels: [u8], all: [u8]) {
+    if q.labels { o.labels(all); return }
+    o.pairs(q.some.len())
+    for x in q.some {
+        let at: u64 = 0
+        let hit = false
+        while at < labels.len() && !hit {
+            let l = label_at(labels, mut at)
+            if std.text.ascii_lower_str(std.text.from_utf8_lossy(l.k)) == std.text.ascii_lower_str(std.text.from_utf8_lossy(x)) { hit = true; o.pair(l.k); o.bulk(l.v) }
+        }
+        if !hit { o.pair(x); o.nil() }
+    }
+}
+
+// ---- GROUPBY ----
+
+fn tell_groups(q: Many, label: [u8], v: Vec<Found>, back: bool, mut o: Out) fails { Bad } {
+    let who: Vec<u64> = []
+    for i in 0..v.len() { if label_of(v[i].s.labels, label).is_some() { who.push(i) } }
+    // Those of one group stay in the order of their names.
+    who.sort_by { x, y => std.bytes.cmp(label_of(v[x].s.labels, label) ?? b"", label_of(v[y].s.labels, label) ?? b"") }
+    let mark = o.b.len()
+    let n: u64 = 0
+    let at: u64 = 0
+    let left = MOST_EMPTY
+    while at < who.len() && !o.full() {
+        let value = label_of(v[who[at]].s.labels, label) ?? b""
+        let end = at + 1
+        while end < who.len() && (label_of(v[who[end]].s.labels, label) ?? b"") == value { end += 1 }
+        let rows = reduce(q, v, who.view_of()[at..end], mut left)?
+        let name = own(label)
+        name.push('=')
+        name.push_bytes(value)
+        if !o.v3 { o.arr(3) }
+        o.bulk(name)
+        if o.v3 { o.arr(4) }
+        let one = pack_label(label, value)
+        let all = one.clone()
+        all.push_bytes(pack_label(b"__reducer__", SUMS[q.how]))
+        let sources: Vec<u8> = []
+        for i in at..end { if i > at { sources.push(',') }; sources.push_bytes(v[who[i]].s.name) }
+        all.push_bytes(pack_label(b"__source__", sources))
+        o.wanted_labels(q, all, if o.v3 { one.view_of() } else { all.view_of() })
+        if o.v3 {
+            o.map(1)
+            o.bulk("reducers")
+            o.arr(1)
+            o.bulk(SUMS[q.how])
+            o.map(1)
+            o.bulk("sources")
+            o.arr(end - at)
+            for i in at..end { o.bulk(v[who[i]].s.name) }
+        }
+        let k = std.num.min(rows.len(), q.ask.count)
+        o.arr(k)
+        for i in 0..k { o.sample(rows[if back { rows.len() - 1 - i } else { i }]) }
+        n += 1
+        at = end
+    }
+    o.wrap(mark, if o.v3 { '%' } else { '*' }, n)
+}
+
+/// A sample that is next in line, and the series that it is of.
+@derive(Copy) struct Next { ts: u64, i: u64 }
+
+/// Puts it in line. The same as the module does it, as sums depend on the order of what has the same time.
+fn line_up(mut h: Vec<Next>, x: Next) {
+    h.push(x)
+    let i = h.len() - 1
+    while i > 0 && h[i].ts < h[(i - 1) / 2].ts { h.swap(i, (i - 1) / 2); i = (i - 1) / 2 }
+}
+
+fn take_first(mut h: Vec<Next>) -> Option<Next> {
+    let .Some(last) = h.try_pop() else { return .None }
+    if h.len() == 0 { return .Some(last) }
+    let x = h[0]
+    h[0] = last
+    let i: u64 = 0
+    while 2 * i + 1 < h.len() {
+        let k = 2 * i + 1
+        if k + 1 < h.len() && h[k].ts >= h[k + 1].ts { k += 1 }
+        if h[i].ts < h[k].ts { break }
+        h.swap(i, k)
+        i = k
+    }
+    .Some(x)
+}
+
+/// Sums up what several series have at the same time.
+fn reduce(q: Many, v: Vec<Found>, who: [u64], mut left: u64) -> Vec<Sample> fails { Bad } {
+    let all: Vec<Vec<Sample>> = []
+    let line: Vec<Next> = []
+    let room = MOST_JOINED
+    for i in 0..who.len() {
+        let rows: Vec<Sample> = []
+        if !v[who[i]].s.rows(q.ask, false, v[who[i]].now, mut left, { ts, x => rows.push(Sample { ts, v: x[0] }); rows.len() < room }) { fail ts_bad(TOO_EMPTY) }
+        if rows.len() >= room { fail ts_bad("too many samples to put together") }
+        room -= rows.len()
+        if rows.len() > 0 { line_up(mut line, Next { ts: rows[0].ts, i }) }
+        all.push(move rows)
+    }
+    let at: Vec<u64> = Vec.filled(who.len(), 0)
+    let out: Vec<Sample> = []
+    let sum = Tally.new(q.how, false)
+    let counts = q.how == SUM_COUNT || q.how == SUM_COUNT_NAN || q.how == SUM_COUNT_ALL
+    let any = false
+    while take_first(mut line) is .Some(x) {
+        let s = all[x.i][at[x.i]]
+        if sum.takes(s.v) { sum.add(s.ts, s.v); any = true }
+        at[x.i] += 1
+        if at[x.i] < all[x.i].len() { line_up(mut line, Next { ts: all[x.i][at[x.i]].ts, i: x.i }) }
+        if line.len() == 0 || line[0].ts != s.ts {
+            out.push(Sample { ts: s.ts, v: if any { sum.value() } else if counts { 0.0 } else { std.f64.NAN } })
+            sum.clear()
+            any = false
+        }
+    }
+    move out
+}
+
+// ---- TS.NRANGE ----
+
+/// What `TS.NRANGE` has read of one key.
+struct Column { ts: Vec<u64>, v: Vec<f64>, wide: u64, at: u64 }
+
+/// `TS.NRANGE numkeys key [key ...] from to [options]`: a row for each time, with the values of all keys.
+fn cmd_ts_nrange(mut w: World, mut c: Call, a: Args, mut o: Out, back: bool) fails { Bad } {
+    let k = whole_at(a, 1) ?? 0
+    if k <= 0 { fail ts_bad("numkeys must be a positive integer") }
+    let n = k.to_u64()
+    if n > a.n() - 4 { fail few(a) }
+    let sums: Vec<Vec<u8>> = []
+    let q = read_nrange(a, n, mut sums)?
+    if q.latest {
+        let names: Vec<Vec<u8>> = []
+        for i in 0..n { names.append_move(w.others(mut c, a.get(2 + i))) }
+        if !w.reaches(mut c, names) { return }
+    }
+    let cols: Vec<Column> = []
+    let left = MOST_EMPTY
+    let room = MOST_JOINED
+    for i in 0..n { let _ = w.need_site(mut c, a.get(2 + i))? }
+    for i in 0..n {
+        let t = w.need_site(mut c, a.get(2 + i))?
+        let now: Option<Sample> = if q.latest && w.held[t.j][0].series.items[t.id].src.is_some() && q.to > w.held[t.j][0].series.items[t.id].last.ts { w.fresh(mut c, a.get(2 + i)) } else { .None }
+        q.sums = sums[i].clone()
+        let col = Column { ts: [], v: [], wide: std.num.max(q.sums.len(), 1), at: 0 }
+        if !w.held[t.j][0].series.items[t.id].rows(q, back, now, mut left, { ts, x => col.ts.push(ts); for y in x { col.v.push(y) }; col.ts.len() < q.count && col.v.len() < room }) { fail ts_bad(TOO_EMPTY) }
+        if col.v.len() >= room { fail ts_bad("too many samples to put together") }
+        room -= col.v.len()
+        cols.push(move col)
+    }
+    let wide: u64 = 0
+    for x in cols { wide += x.wide }
+    let mark = o.b.len()
+    let rows: u64 = 0
+    while rows < q.count && !o.full() {
+        let next: Option<u64> = .None
+        for x in cols {
+            if x.at == x.ts.len() { continue }
+            let ts = x.ts[x.at]
+            if next is .Some(y) { if (if back { y >= ts } else { y <= ts }) { continue } }
+            next = .Some(ts)
+        }
+        let .Some(ts) = next else { break }
+        rows += 1
+        o.arr(2)
+        o.time(ts)
+        o.arr(wide)
+        for x in mut cols {
+            let here = x.at < x.ts.len() && x.ts[x.at] == ts
+            for i in 0..x.wide { o.value(if here { x.v[x.at * x.wide + i] } else { NOTHING }) }
+            if here { x.at += 1 }
+        }
+    }
+    o.wrap(mark, '*', rows)
+}
+
+/// Each key has a list of its own of how to sum up; the rest is the same for all.
+fn read_nrange(a: Args, n: u64, mut sums: Vec<Vec<u8>>) -> Ask fails { Bad } {
+    let from = 2 + n
+    let agg = spot(a, from, b"aggregation")
+    if n == 1 || agg == 0 {
+        let q = read_ask(a, from)?
+        for _ in 0..n { sums.push(q.sums.clone()) }
+        return move q
+    }
+    let rest: Vec<Span> = []
+    for i in 0..a.n() { if i <= agg + 1 || i > agg + n { rest.push(a.v[i]) } }
+    for i in agg + 1..agg + 1 + n {
+        if i >= a.n() || parse_int(a.get(i)).is_some() { fail ts_bad("the number of AGGREGATION arguments must be equal to numkeys") }
+        if a.get(i).len() == 0 { fail ts_bad("Unknown aggregation type") }
+        sums.push(read_sums(a.get(i))?)
+    }
+    if agg + 1 + n < a.n() && sum_named(a.get(agg + 1 + n)).is_some() { fail ts_bad("the number of AGGREGATION arguments must be equal to numkeys") }
+    read_ask(Args { d: a.d, v: rest }, from)?
+}
+
+// ---- TS.QUERYLABELS ----
+
+/// What stands for a series that says the same label several times: the value that comes first by its bytes.
+fn least_value(d: [u8], name: [u8]) -> Option<[u8]> from { d } {
+    let at: u64 = 0
+    let v: Option<[u8]> = .None
+    while at < d.len() { let l = label_at(d, mut at); if l.k == name && cmp_bytes(l.v, v ?? l.v) <= 0 { v = .Some(l.v) } }
+    v
+}
+
+/// `TS.QUERYLABELS LABELS | VALUES label [FILTER condition ...]`: which labels there are, or which values.
+fn cmd_ts_querylabels(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let values = a.is(1, b"values")
+    if !values && !a.is(1, b"labels") { fail ts_bad("unknown subtype, must be one of LABELS|VALUES") }
+    if values && a.n() < 3 { fail few(a) }
+    let at: u64 = if values { 3 } else { 2 }
+    let seen: Set<Vec<u8>> = Set.new()
+    if at < a.n() {
+        if !a.is(at, b"filter") { fail ts_bad("unknown argument, expected FILTER") }
+        if at + 1 == a.n() { fail ts_bad("FILTER given with no filter expressions") }
+        let who = read_matches(a, at + 1, a.n())?
+        for v in w.held {
+            for id in v[0].fitting(c.db, who, c.now) {
+                if !c.may_read(v[0].series.items[id].name) { continue }
+                let d = v[0].series.items[id].labels.view_of()
+                if values { if least_value(d, a.get(2)) is .Some(x) { seen.insert(own(x)) }; continue }
+                let i: u64 = 0
+                while i < d.len() { seen.insert(own(label_at(d, mut i).k)) }
+            }
+        }
+    } else {
+        for v in w.held {
+            for t in v[0].tags[c.db].d.ents {
+                let i: u64 = 0
+                let l = label_at(t.k, mut i)
+                if values && l.k != a.get(2) { continue }
+                let x = own(if values { l.v } else { l.k })
+                if seen.contains(x) { continue }
+                for id in t.ids {
+                    if !v[0].awake(c.db, id, c.now) || !c.may_read(v[0].series.items[id].name) || (values && (least_value(v[0].series.items[id].labels, l.k) ?? b"") != l.v) { continue }
+                    seen.insert(move x)
+                    break
+                }
+            }
+        }
+    }
+    let list: Vec<Vec<u8>> = []
+    for x in seen.items_view() { list.push(x.clone()) }
+    list.sort_by { x, y => std.bytes.cmp(x, y) }
+    if o.v3 { o.set(list.len()) } else { o.arr(list.len()) }
+    for x in list { o.bulk(x) }
+}

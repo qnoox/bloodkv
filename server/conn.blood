@@ -68,6 +68,10 @@ pub struct Conn {
     fault: str = ""
     heir: str = ""  // a server that hands over: whose data it is, see `cmd_take_over`
     turning: bool = false // the server changes its role once this transaction is over
+    wary: bool = false // the other side may still be sending: see `linger`
+    until: i64 = 0 // for how long that is put up with, and how long it may be silent
+    quiet: i64 = 0
+    cold: bool = false // something came after the end that nobody has read
     sends: bool = false // CLIENT CAPA REDIRECT: wants to hear which server to go to
     reads: bool = false // READONLY: and is content with what a replica has
 }
@@ -180,6 +184,9 @@ pub fn Conn.take_from(mut cn: Conn, srv: Server, s: Conn) {
     cn.o.b.push_bytes(s.o.b.view_of())
 }
 
+/// A client to let go. `at`: where the answer stands that says whether there was one.
+pub struct Free { id: i64, error: bool, at: u64 }
+
 /// What one reactor thread carries from command to command.
 pub struct Cx {
     id: u64
@@ -190,10 +197,11 @@ pub struct Cx {
     ver: u64
     argv: Vec<engine.Span>
     limits: engine.Limits
-    scripts: Option<Machine>
-    functions: Option<Machine>
+    scripts: Vec<Machine>   // at most one, as with the next: a machine is large, and a row is quick to hand around
+    functions: Vec<Machine>
     told: Vec<u8>   // the last error counted inside a script or transaction
     libs_new: bool  // functions changed: write them down once no shard is held
+    frees: Vec<Free> // CLIENT UNBLOCK in a transaction: to be done once no shard is held
     in_script: bool
     at_large: bool  // nothing of the reactor is locked: scripts may run
     sha: str = ""   // the name of the script about to run, if it has been worked out already
@@ -203,11 +211,11 @@ pub struct Cx {
 
 /// Stands in while the real one is lent out.
 pub fn Cx.blank() -> Cx {
-    Cx { id: 0, c: engine.Call.new(0), clock: Watch { base: 0 }, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, told: [], libs_new: false, at_large: false, in_script: false }
+    Cx { id: 0, c: engine.Call.new(0), clock: Watch { base: 0 }, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: [], functions: [], told: [], libs_new: false, frees: [], at_large: false, in_script: false }
 }
 
 pub fn Cx.new(srv: Server, id: u64) -> Cx needs { std.sys.Clock } {
-    let cx = Cx { id, c: engine.Call.new(0), clock: srv.clock, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: .None, functions: .None, told: [], libs_new: false, at_large: false, in_script: false }
+    let cx = Cx { id, c: engine.Call.new(0), clock: srv.clock, conf: Conf {}, users: [], ver: std.u64.MAX, argv: [], limits: engine.Limits.new(), scripts: [], functions: [], told: [], libs_new: false, frees: [], at_large: false, in_script: false }
     cx.refresh(srv)
     cx
 }
@@ -314,6 +322,7 @@ pub fn Conn.publish_info(mut cn: Conn, srv: Server, cx: Cx) {
     cn.now.v3 = cn.o.v3
     cn.now.blocked = cn.blocked
     cn.now.track = cn.track
+    cn.now.wide = cn.track && cn.mode == 3
     cn.now.redir = if cn.track { cn.redirect.to_i64() } else { -1 }
     std.sync.Mutex.with(rs[cx.id].value) { mut v =>
         while v.len() <= cn.slot { v.push(Info.new()) }
@@ -335,6 +344,7 @@ pub fn Conn.publish_info(mut cn: Conn, srv: Server, cx: Cx) {
             v[cn.slot].blocked = cn.now.blocked
             v[cn.slot].held = cn.now.held
             v[cn.slot].track = cn.now.track
+            v[cn.slot].wide = cn.now.wide
         }
     }
 }
@@ -351,7 +361,7 @@ pub fn Conn.show_owed(mut cn: Conn, srv: Server, id: u64, n: u64) {
 /// Nobody is to send it anything any more. Before the answer to QUIT, so that whoever has seen that can count on it.
 fn Conn.fall_silent(mut cn: Conn, srv: Server) {
     cn.unsubscribe_all(srv)
-    if cn.track { cn.untrack(srv) }
+    if cn.track { let none = engine.World.none(srv.db); cn.untrack(srv, mut none) }
     if cn.now.monitor { cn.stop_monitor(srv) }
     retune(srv, cn.to, cn.form(), true)
 }
@@ -389,21 +399,31 @@ fn Conn.unsubscribe_all(mut cn: Conn, srv: Server) {
     cn.ssubs.clear()
 }
 
-fn Conn.untrack(mut cn: Conn, srv: Server) {
+fn Conn.untrack(mut cn: Conn, srv: Server, mut w: engine.World) {
     cn.track = false
     cn.mode = 0
     cn.caching = 0
     cn.redirect = 0
-    let any = false
     std.sync.Mutex.with(srv.hub) { mut h =>
         let _ = h.trackers.remove(cn.to)
-        for t in h.trackers.values() { if t.bcast { any = true } }
+        h.count_wide(srv)
     }
-    set_broadcast(srv, any)
+    set_broadcast(srv, mut w)
 }
 
-fn set_broadcast(srv: Server, on: bool) {
-    for i in 0..srv.db.shards() { srv.db.on(i) { mut s => if s.bcast != on { s.bcast = on; s.rehook() } } }
+pub fn Hub.count_wide(h: Hub, srv: Server) {
+    let n: u64 = 0
+    for t in h.trackers.values() { if t.bcast { n += 1 } }
+    std.sync.Atomic.store(srv.wide, n, .Release)
+}
+
+/// Tells every shard whether anybody tracks by prefix. Looks again at each one, so that two clients who
+/// come and go at the same time leave it right.
+fn set_broadcast(srv: Server, mut w: engine.World) {
+    each_shard(srv, mut w) { mut s =>
+        let on = std.sync.Atomic.load(srv.wide, .Acquire) > 0
+        if s.bcast != on { s.bcast = on; s.rehook() }
+    }
 }
 
 fn Conn.stop_monitor(mut cn: Conn, srv: Server) {
@@ -547,12 +567,14 @@ fn call_off(srv: Server, mut cn: Conn, sp: engine.Spec, why: str) {
 
 fn refuse(mut cn: Conn, msg: str) {
     cn.o.err(msg)
-    if cn.multi { cn.bad = true }
+    if cn.multi { cn.spoil() }
 }
 
 /// Runs one command: finds it, checks that it may run, queues it or does it.
 pub fn handle(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) needs { std.sys.Clock, Relief } {
     let mark = cn.o.b.len()
+    // From a script that did not get to run.
+    if cx.sha.len() > 0 { cx.sha = "" }
     if cn.now.follower { hear_follower(srv, cx, cn.to, a); return }
     if cn.mute == 2 { cn.mute = 3 }
     cn.now.ran += 1
@@ -573,7 +595,12 @@ fn count_error(srv: Server, mut cx: Cx, a: engine.Args, d: [u8]) {
 fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) needs { std.sys.Clock, Relief } {
     let m = srv.meters.view_linear()
     let started = cx.c.us
-    let .Some(row) = srv.db.lookup(a.get(0)) else { refuse(mut cn, unknown(a)); return }
+    let .Some(row) = srv.db.lookup(a.get(0)) else {
+        // A web page that found this server and has to pretend that it sends HTTP: what comes next may be real commands.
+        if engine.ieq(a.get(0), b"host:") || engine.ieq(a.get(0), b"post") { cn.o.err("ERR this is a part of an HTTP request, and none that can be understood"); cn.quit = true; return }
+        refuse(mut cn, unknown(a))
+        return
+    }
     let sp = engine.spec(row)
     if cn.stray && std.sync.Atomic.load(srv.running, .Relaxed) == 0 { cn.stray = false; cn.unwatch(srv) }
     let script = ((sp.flags & engine.SCR) != 0 && !cn.multi) || (sp.id == .Exec && cn.heavy)
@@ -599,7 +626,9 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     }
     if !cn.free && !allowed(srv, cx, mut cn, row, sp, a) { bump(m[cx.id], each + 2, 1); return }
     if cn.subs.len() + cn.psubs.len() + cn.ssubs.len() > 0 && !cn.o.v3 && !fits_subscriber(sp.id) {
-        cn.o.err("ERR Can't execute '${engine.lower(a.get(0))}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+        let name = "${engine.lower(a.get(0))}${if a.n() > 1 && sub_named(sp.id) { "|${engine.lower(a.get(1))}" } else { "" }}"
+        let why = "Can't execute '$name': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+        if sp.id == .Exec { cn.unqueue(); cn.unwatch(srv); cn.o.err("EXECABORT Transaction discarded because of: $why") } else { refuse(mut cn, "ERR $why") }
         return
     }
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 && sp.id != .Auth && sp.id != .Hello && sp.id != .Exec {
@@ -622,7 +651,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
         bump(m[cx.id], each + 2, 1); return }
     if cn.multi && !runs_in_multi(sp.id) {
-        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Failover | .Follow => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
+        if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Failover | .Follow | .Rekey => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
         if (sp.id == .Replicaof || sp.id == .Slaveof) && shuns(srv, cn, a) { refuse(mut cn, SHUNNED); return }
         cn.queue(a)
@@ -647,16 +676,19 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     cx.c.client = cn.to
     cx.c.still = cn.now.no_touch && sp.id != .Touch
     if sp.topic == .Search { cx.gate(cn, row, a) }
-    cx.c.track = cn.track && cn.mode < 3 && (if cn.mode == 1 { cn.caching == 1 } else if cn.mode == 2 { cn.caching != 2 } else { true })
+    cx.c.track = cn.notes_copies()
     if cn.caching != 0 && sp.id != .Client { cn.caching = 0 }
     if sp.scope != .Server {
+        note_reads(mut cx, cn, sp)
         if (sp.flags & engine.BLK) != 0 {
-            if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true; cx.tick(); return }
+            if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
         wrote(srv, mut cx)
         if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv); if sp.id == .Flushall { save_now(srv, cx) } }
         if cx.c.ready.len() > 0 { serve(srv, mut cx) }
         if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+        // Even one that waits may have done something: found a key expired, or made a consumer.
+        if cn.blocked { cx.tick(); return }
     } else {
         let w = engine.World.none(srv.db)
         let o = std.mem.replace(mut cn.o, engine.Out.new(cn.o.v3))
@@ -672,7 +704,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     cn.owe(srv, cx.c.epoch, mark)
     let failed = cn.o.b.len() > start && cn.o.b.view_of()[start] == '-'
     cx.tick()
-    ran(srv, cx, cn, full, sp, cx.c.us - started - cx.skew, failed, a)
+    ran(srv, cx, cn, full, sp, cx.c.us - started - cx.skew, failed, a, cn.o.b.len() - std.num.min(start, cn.o.b.len()))
 }
 
 /// Honors CLIENT REPLY OFF and SKIP.
@@ -707,6 +739,14 @@ fn unknown(a: engine.Args) -> str {
 
 fn push_text(mut t: std.bytes.Bytes, d: [u8], max: u64) {
     for c in d[0..std.num.min(d.len(), max)] { t.push_byte(if c == '\r' || c == '\n' { ' ' } else { c }) }
+}
+
+/// Some commands find time series by their labels. Which keys these are is only known once they run.
+fn note_reads(mut cx: Cx, cn: Conn, sp: engine.Spec) {
+    if sp.topic != .Timeseries || sp.scope != .All { return }
+    cx.c.reads = .None
+    if cn.free { return }
+    if cx.user(cn.user) is .Some(i) { cx.c.reads = cx.users[i].reads() }
 }
 
 /// Whether this user may run this command; says why not.
@@ -746,7 +786,7 @@ fn Cx.gate(mut cx: Cx, cn: Conn, row: u64, a: engine.Args) {
 }
 
 fn sub_named(id: engine.Cmd) -> bool {
-    match id { .Client | .Config | .Acl | .Script | .Function | .Debug | .Object | .Memory | .Xgroup | .Xinfo | .Command | .Slowlog | .Latency | .Pubsub | .Cluster | .Module | .Sentinel => true, _ => false }
+    match id { .Client | .Config | .Acl | .Script | .Function | .Debug | .Object | .Memory | .Xgroup | .Xinfo | .Command | .Slowlog | .Commandlog | .Latency | .Pubsub | .Cluster | .Module | .Sentinel => true, _ => false }
 }
 
 /// Bookkeeping after a change.
@@ -761,14 +801,22 @@ pub fn wrote(srv: Server, mut cx: Cx) {
 
 // ---- transactions ----
 
+/// Keeps a command for EXEC, unless it is clear already that EXEC will refuse.
 fn Conn.queue(mut cn: Conn, a: engine.Args) {
+    if cn.bad { return }
     for i in 0..a.n() { engine.note_arg(mut cn.qd, mut cn.qv, a.get(i)) }
     cn.qn.push(a.n())
 }
 
 fn Conn.unqueue(mut cn: Conn) {
+    cn.spoil()
     cn.multi = false
     cn.bad = false
+}
+
+/// EXEC will refuse this transaction, so there is nothing more to keep.
+pub fn Conn.spoil(mut cn: Conn) {
+    cn.bad = true
     cn.heavy = false
     cn.qd = std.bytes.Bytes.new()
     cn.qv = []
@@ -797,7 +845,7 @@ fn wants_all(sp: engine.Spec) -> bool {
     if sp.scope != .Server { return false }
     match sp.id {
         .Ping | .Echo | .Select | .Time | .Publish | .Spublish | .Multi | .Discard | .Unwatch | .Wait | .Waitaof | .Lastsave | .Command | .Quit | .Subscribe | .Unsubscribe
-            | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Pubsub | .Slowlog | .Acl | .Client => false
+            | .Psubscribe | .Punsubscribe | .Ssubscribe | .Sunsubscribe | .Pubsub | .Slowlog | .Commandlog | .Acl | .Client => false
         _ => true
     }
 }
@@ -819,29 +867,43 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     // Which shards to hold.
     let ids: Vec<u64> = []
     let all = false
+    let tied = false
     let at: u64 = 0
     let keys: Vec<u64> = []
     for n in qn {
         let a = engine.Args { d: qd, v: qv[at..at + n] }
         at += n
         let sp = engine.spec(srv.db.lookup(a.get(0)) ?? 0)
-        if wants_all(sp) { all = true; break }
+        if wants_all(sp) || (sp.id == .Client && a.is(1, b"tracking")) { all = true; break }
         if sp.scope == .Server { continue }
+        if engine.may_need_more(sp) { tied = true }
         let _ = try engine.keys_of(sp, a, mut keys)
         for i in keys { engine.note_shard(mut ids, srv.db.shard_of(a.get(i))) }
     }
     for e in cn.eyes { engine.note_shard(mut ids, shard_of(srv, e.name)) }
-    if all { ids.clear(); for i in 0..srv.db.shards() { ids.push(i) } }
-    if ids.len() == 0 { ids.push(0) }
-    ids.sort()
     let eyes = std.mem.take(mut cn.eyes)
     let total = qn.len()
-    srv.db.hold(ids) { mut w =>
-        w.begin(mut cx.c)
-        let same = true
-        for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); if !w.held[j][0].same(mut cx.c, e.name, e.ver) { same = false } }
-        for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); w.held[j][0].unwatch(e.name) }
-        if !same { o.nil_arr() } else {
+    let done = false
+    while !done {
+        if all { ids.clear(); for i in 0..srv.db.shards() { ids.push(i) } }
+        if ids.len() == 0 { ids.push(0) }
+        ids.sort()
+        srv.db.hold(ids) { mut w =>
+            w.begin(mut cx.c)
+            // Rules between time series can lead to keys that nobody has named. Then it takes all shards.
+            if tied && !all {
+                let from: u64 = 0
+                for n in qn {
+                    let a = engine.Args { d: qd, v: qv[from..from + n] }
+                    from += n
+                    if !w.enough(engine.spec(srv.db.lookup(a.get(0)) ?? 0), a) { all = true; return }
+                }
+            }
+            done = true
+            let same = true
+            for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); if !w.held[j][0].same(mut cx.c, e.name, e.ver) { same = false } }
+            for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); w.held[j][0].unwatch(e.name) }
+            if !same { o.nil_arr(); return }
             o.arr(total)
             w.batch_begin()
             let from: u64 = 0
@@ -853,6 +915,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
             w.batch_end(mut cx.c)
         }
     }
+    for x in std.mem.take(mut cx.frees) { if set_free(srv, x.id, x.error, cx.c.now) { o.b.set(x.at + 1, '1') } }
     wrote(srv, mut cx)
     cx.c.nested = false
     cx.tick()
@@ -860,6 +923,9 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     spread(srv, mut cx.c, cx.conf.engine.notify)
     if cn.turning { cn.turning = false; cn.blocked = true }
 }
+
+/// Whether what it reads now is to be noted, so that it hears when its copy is stale.
+fn Conn.notes_copies(cn: Conn) -> bool { cn.track && cn.mode < 3 && (if cn.mode == 1 { cn.caching == 1 } else if cn.mode == 2 { cn.caching != 2 } else { true }) }
 
 /// Runs a command while its shards are already held: inside a transaction or a script.
 pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } {
@@ -875,11 +941,13 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
     cx.c.v3 = o.v3
     cx.c.client = cn.to
     cx.c.nested = true
+    cx.c.track = cn.notes_copies()
     cx.c.still = cn.now.no_touch && sp.id != .Touch
     if !cn.free && !allowed_held(srv, cx, cn, row, a, mut o) { return }
     if sp.topic == .Search { cx.gate(cn, row, a) }
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 { show_monitors(srv, from, cn.db, if cx.in_script { "lua" } else { cn.now.addr }, a) }
     if sp.scope != .Server {
+        note_reads(mut cx, cn, sp)
         srv.db.run_in(mut w, mut cx.c, sp, a, mut o)
         if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv) }
     } else if w.loose && wants_all(sp) { srv.db.lend_all(mut w) { mut w => special(srv, mut cx, mut cn, sp, a, mut w, mut o) } }
@@ -894,7 +962,7 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
         cx.told.push_bytes(d[0..d.len() - 2])
         if cn.led && !cx.in_script { cn.faults += 1; cn.fault = "${engine.lower(a.get(0))}: ${std.text.from_utf8_lossy(d[1..d.len() - 2])}" }
     }
-    ran(srv, cx, cn, full, sp, cx.clock.us() - from, failed, a)
+    ran(srv, cx, cn, full, sp, cx.clock.us() - from, failed, a, o.b.len() - std.num.min(mark, o.b.len()))
 }
 
 fn allowed_held(srv: Server, cx: Cx, cn: Conn, row: u64, a: engine.Args, mut o: engine.Out) -> bool {

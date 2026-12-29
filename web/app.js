@@ -77,7 +77,7 @@ const clock = (ms) => { const d = new Date(ms), t = d.toLocaleTimeString([], { h
 
 // ---- keys ----
 
-const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors", jobs: "job queue", lock: "lock", "MBbloom--": "Bloom filter", MBbloomCF: "cuckoo filter", "CMSk-TYPE": "counts", "TopK-TYPE": "top list", "TDIS-TYPE": "t-digest" };
+const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors", jobs: "job queue", lock: "lock", "MBbloom--": "Bloom filter", MBbloomCF: "cuckoo filter", "CMSk-TYPE": "counts", "TopK-TYPE": "top list", "TDIS-TYPE": "t-digest", "TSDB-TYPE": "time series" };
 
 async function load_keys(more) {
   if (!more) { state.cursor = "0"; state.names = 0; }
@@ -131,6 +131,7 @@ const READ = {
   "CMSk-TYPE": { ask: (k) => ["CMS.INFO", k] },
   "TopK-TYPE": { ask: (k) => ["TOPK.LIST", k, "WITHCOUNT"] },
   "TDIS-TYPE": { ask: (k) => ["TDIGEST.INFO", k] },
+  "TSDB-TYPE": { count: "TS.INFO", ask: (k, from = "+") => ["TS.REVRANGE", k, "-", from, "COUNT", String(PAGE)], take: (l) => [l, l.length < PAGE || l.at(-1)[0] === 0 ? null : String(l.at(-1)[0] - 1)] },
 };
 
 /** Reads one page more of what `got` holds so far. */
@@ -149,7 +150,7 @@ const STATES = ["ready", "delayed", "active", "dead"];
 async function read(key, type, at, pages) {
   const how = READ[type], got = { key, type, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", String(at), ...c) : run(...c)) };
   if (!how) return got;
-  if (how.count) got.total = await got.run(how.count, key);
+  if (how.count) { const n = await got.run(how.count, key); got.total = Array.isArray(n) ? facts(n).totalSamples : n; }
   if (how.take) { do got.rows.push(...await next_page(got)); while (got.next !== null && got.pages < pages); return got; }
   got.value = await got.run(...how.ask(key));
   if (type === "jobs") {
@@ -209,6 +210,7 @@ function body(got, now) {
   if (type === "zset") return [form(["score", "member"], (s, m) => run("ZADD", key, s, m)), pages(got, ["Score", "Member"], ([m, s]) => [String(s), String(m), gone(m, "ZREM", key, String(m))], [0])];
   if (type === "list") return [form(["item"], (x) => run("RPUSH", key, x)), pages(got, ["", "Item"], ([x], i) => [String(i), String(x)], [0])];
   if (type === "stream") return pages(got, ["ID", "Fields"], ([id, f]) => [String(id), twos(f).map((p) => p.join("=")).join("  ")]);
+  if (type === "TSDB-TYPE") return pages(got, ["Time", "Value"], ([t, v]) => [clock(t), String(v)], [1]);
   if (type === "jobs") return [
     form(["job"], (x) => run("QPUSH", key, x)),
     el("p", { class: "facts" }, [...STATES, "done"].map((s) => el("span", {}, `${value[s].toLocaleString("en-US")} ${s}`)), now && value.dead ? el("button", { onclick: act("QRETRY", key, "ALL") }, "Retry the dead") : null),

@@ -51,6 +51,10 @@ one() { # number, unit
   # so nobody has to come back, and the line about it goes to the other output.
   sed -i 's/acl setuser default \([-+]\)psync/acl setuser default \1follow/; /Failover target rejected psync request/d
     /failover aborts if target rejects sync request/,$s/- $initial_psyncs\] 2/- $initial_psyncs] 0/' "$d"/tests/integration/failover.tcl
+  # XINFO STREAM tells more since Redis 8.6, and as in Redis 8 the lag of a group is not more than what is left to read
+  # after a stream lost its beginning.
+  sed -i '/XINFO FULL output/,/^    }/s/llength $reply\] 18/llength $reply] 30/
+    /r XTRIM x MINID = 7-0/,/groups\] 1\]/s/lag\] 2/lag] 1/; /r XADD x MINID = 7-0 8-0/,/groups\] 1\]/s/lag\] 3/lag] 2/' "$d"/tests/unit/type/stream-cgroups.tcl
   # The score of Linux's OOM killer is no business of ours. The rest of this test is.
   sed -i '/CONFIG SET rollback on apply error/,/^    }/s/set oom_adj_avail .*/set oom_adj_avail 0/' "$d"/tests/unit/introspection.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"

@@ -190,12 +190,14 @@ def test_check_and_export_and_import():
     s = Server(); c = s.client()
     filled(c)
     want = told(c)
-    c.call("json.set", "doc", "$", "[1]")
+    c.call("select", 0); c.call("json.set", "doc", "$", "[1]")
     assert b"all good: " in run("check", s.dir)  # while it runs
     eq(s.stop(), 0)
     assert b"all good: " in run("check", s.dir)
     out = tempfile.mkdtemp(prefix="bloodkv-test-") + "/dump.rdb"
-    assert b"left out 1 keys" in run("export", out, s.dir)
+    assert b"left out" not in run("export", "--modules", out, s.dir)
+    with Server("--import", out) as b: eq(b.client().call("json.get", "doc"), b"[1]")
+    assert b"left out 1 keys with JSON" in run("export", out, s.dir)
     # The folder with or without --dir, before or after the rest, but only one, and nothing passes in silence.
     for a in (["check", "--dir", s.dir], ["export", "--dir", s.dir, out], ["export", out, "--dir", s.dir]): run(*a)
     for a in (["check", "--dir"], ["check", s.dir, "more"], ["check", "--dir", s.dir, s.dir], ["check", "--to", "-1m", s.dir], ["export", "--dir", s.dir], ["export", out, s.dir, "more"]): run(*a, code=1)

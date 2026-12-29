@@ -74,6 +74,21 @@ def test_server_and_library_share_files():
     eq(s.stop(), 0)
 
 
+def test_encrypted_files_are_left_to_the_server():
+    d = folder()
+    os.environ["BLOODKV_ENCRYPTION_KEY"] = "ab" * 32
+    try: s = Server(dir=d)
+    except RuntimeError as e:
+        assert "the static one" in str(e), e; print("     left out: the static build cannot encrypt"); return
+    finally: del os.environ["BLOODKV_ENCRYPTION_KEY"]
+    s.client().call("set", "a", 1); eq(s.stop(), 0)
+    had = {f: open(os.path.join(d, f), "rb").read() for f in os.listdir(d)}
+    try: BloodKV(d)
+    except Error as e: assert "is encrypted, and only the server and its tools can read that" in str(e), e
+    else: raise AssertionError("it opens encrypted files")
+    eq({f: open(os.path.join(d, f), "rb").read() for f in os.listdir(d)}, had)
+
+
 def test_kill():
     """A program that dies loses nothing that was answered."""
     code = "import sys; from bloodkv import BloodKV\ndb = BloodKV(sys.argv[1])\nfor i in range(10**9): db.all([['INCR', 'n'], ['RPUSH', 'l', i]]); sys.stdout.write('%d\\n' % (i + 1)); sys.stdout.flush()"

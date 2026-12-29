@@ -10,11 +10,11 @@ flowchart TB
   C["C, Python, ..."] --> E1["embed"]
   W["browsers, edge"] --> W1["wasm"]
   T --> E
-  E1 --> P["pocket"] --> E
-  W1 --> P
+  E1 --> O["home"] --> P["pocket"] --> E
+  W1 --> O
   E["engine: 64 shards, each behind its own lock<br/>no files, no sockets, no clock"]
   E --> S["store: log, snapshots, recovery, history"]
-  E1 --> S
+  O --> S
 ```
 
 | Package | | May touch |
@@ -23,9 +23,10 @@ flowchart TB
 | [`lua/`](../lua) | The Lua interpreter for scripts | nothing |
 | [`pocket/`](../pocket) | The engine behind one call | nothing |
 | [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
+| [`home/`](../home) | `pocket` with files, for `embed` and `wasm` | files |
 | [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
-| [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; nothing |
+| [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 
 These limits are not a convention. The compiler refuses code in `engine` that would open a file.
 
@@ -51,6 +52,10 @@ The log holds commands together with the time they ran at. Nothing in the engine
 
 After a crash, an incomplete frame at the end of the log is cut off. Damage anywhere else, which a crash cannot cause but a bad disk can, stops the server from starting: it says which file and where, rather than going on without what follows. `bloodkv check` reads all files and verifies every checksum.
 
+**[Backups](backup.md)** are made of the same files. The log is cut into pieces at frame boundaries, and the name of each piece holds its first and last frame, their times, and two checksums: that of its last frame, and that of the frame before its first. So a list of names is enough to know how far a backup goes, which pieces follow each other, how to get to any moment, and what no moment needs any more; nothing has to be written down in a second place that could contradict it. Data that does not go on from what is there, as after a new start with an empty folder, is noticed the same way and gets a folder of its own. The thread that copies tells the writer up to which frame it has got, and files after that are not cleaned up.
+
+**[Encryption](encryption.md)** sits where a frame goes to the disk and where it comes back (`store/files.blood`), not in a layer around the file system, though Blood would let us wrap `std.sys.Fs` in one. The frame is the unit that everything here relies on: it is there or it is not, it has a number, it is found again from the middle of a file, it is what a backup is cut at and what a torn end is measured in. A layer that knows only bytes and offsets would need blocks of its own, with a tag for each. A power cut in the middle of a write to such a block would look like tampering, appending would mean writing the last one again, with a new nonce to be kept somewhere, and it could not say which frame belongs behind which, which is just what makes a missing one noticeable. So an encrypted file has frames as well, a little longer, with the sum over what is on the disk: `check`, backups and the search behind a damaged spot work on them without any key. All that is above, replay, `ASOF`, feeding replicas, gets the frame in the clear and does not know the difference. The keys are with the service `Safe` (`store/safe.blood`). It does not know where the main key is from (`server/keys.blood`), nor whose cipher it is: the service `Cipher` is OpenSSL in the server (`server/cipher.blood`), Blood's own in the tests, which has not been audited, and none in the libraries. Files in the clear are written and read by the same code as before.
+
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
 
 ## Memory
@@ -63,17 +68,29 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 
 `used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey.
 
+## Time series
+
+Samples lie in chunks, each time as the change of its distance to the last one, and each value as the bits in which it differs from the one before, after the published paper on Gorilla (`engine/series.blood`). What an open bucket of a rule has come to is kept with the source.
+
+Queries by label name no keys. So **every shard has an index of its own** for each database, from a label with its value to the places of the series that have it (`engine/series_tags.blood`). Whatever puts a value into a shard or takes one out goes through the same few functions, and those keep the index: `DEL`, `RENAME`, expiry, eviction, loading a file. `FLUSHDB` and `SWAPDB` deal with it as with the keys. A query holds all shards while it asks each index and copies the chunks that it needs, still compressed. Once they are free again it puts the answer together, in the order of names.
+
+**A rule makes a write to one key change another one,** in another shard most of the time. A sample inside a bucket needs only its own shard, and that is what nearly all of them are. When one ends a bucket or changes an old one, the command notices before it has done anything, says which keys it needs, and runs again with their shards locked. Which keys these are can have changed meanwhile, so it looks once more. A transaction with such a series takes all shards, and so does a script.
+
+The log then names all these keys: `TS._WITH settings numkeys key ... command` stands for the command itself. So a replay holds the same shards and comes after everything that either of them did before. The settings are in there because a replica may have others. `RETENTION` counts from the newest sample and not from the clock, so replay is exact there, too.
+
+Both ends of a rule know each other by name. `RENAME` tells the other side; when a key is deleted, expires or is evicted, the other side finds out when it next looks for it, sees that nobody there knows of the rule, and drops its end.
+
 ## Tests
 
 `tests/run.sh build/bloodkv` runs all of it; name parts to run only those.
 
 | Part | |
 |---|---|
-| `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write |
-| `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command |
+| `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write, in the clear and encrypted |
+| `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
-| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed |
-| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end |
+| `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed. Then both once more with encrypted files |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
 | `clients` | Client libraries in eight languages, and a shell |

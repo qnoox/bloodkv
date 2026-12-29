@@ -1,0 +1,124 @@
+/// Names for messages: which variable or field a value that caused an error came from. Lua 5.1 finds that
+/// out from the code when it happens, and so does this.
+namespace lua
+
+/// "attempt to index a nil value" says little: `attempt to index field 'x' (a nil value)` says more.
+fn VmState.with_name(mut vm: VmState, msg: str) -> str {
+    let n = vm.frames.len()
+    if n == 0 || vm.frames[n - 1].pc == 0 { return msg.clone() }
+    let at = vm.frames[n - 1].pc - 1
+    let pi = vm.frames[n - 1].proto.to_u64()
+    if at >= vm.protos[pi].code.len() { return msg.clone() }
+    // This looks at everything before that place.
+    vm.budget.steps = std.u64.saturating_add(vm.budget.steps, at / 8)
+    let below = vm.blame.to_u64() - 1
+    let from: Option<u64> = match vm.protos[pi].code[at] {
+        .GetTable => if msg.starts_with("attempt to index") { origin(vm.protos[pi], at, 1) } else { .None }
+        .GetField(_) | .SelfCall(_) => if msg.starts_with("attempt to index") { origin(vm.protos[pi], at, 0) } else { .None }
+        .SetTableSlots { tbl, .. } => if msg.starts_with("attempt to index") { origin_of_slot(vm.protos[pi], at, tbl) } else { .None }
+        .Arith(_) | .Unm => if msg.starts_with("attempt to perform") { origin(vm.protos[pi], at, below) } else { .None }
+        .Concat => if msg.starts_with("attempt to conc") { origin(vm.protos[pi], at, below) } else { .None }
+        .Len => if msg.starts_with("attempt to get") { origin(vm.protos[pi], at, 0) } else { .None }
+        .Call { argc, .. } | .TailCall(argc) => if msg.starts_with("attempt to call") { origin(vm.protos[pi], at, argc.to_u64()) } else { .None }
+        .CallOpen { fixed, .. } | .TailCallOpen(fixed) => if msg.starts_with("attempt to call") { origin(vm.protos[pi], at, fixed.to_u64()) } else { .None }
+        _ => .None
+    }
+    let .Some(i) = from else { return msg.clone() }
+    let (what, name): (str, [u8]) = match vm.protos[pi].code[i] {
+        .GetLocal(slot) => match local_name(vm.protos[pi], slot, i) { .Some(k) => ("local", vm.protos[pi].vars[k].name), .None => return msg.clone() }
+        .GetUpval(u) => if u.to_u64() < vm.protos[pi].upval_names.len() { ("upvalue", vm.protos[pi].upval_names[u.to_u64()]) } else { return msg.clone() }
+        .GetGlobal(c) => ("global", vm.text_of(pi, c))
+        .GetField(c) => ("field", vm.text_of(pi, c))
+        .SelfCall(c) => ("method", vm.text_of(pi, c))
+        .GetTable => ("field", if i > 0 && vm.protos[pi].code[i - 1] is .PushConst(c) { vm.text_of(pi, c) } else { b"?" })
+        _ => return msg.clone()
+    }
+    let .Ok(cut) = (try msg.rfind(" a ")) else { return msg.clone() }
+    "${msg[0..cut]} $what '${decode_utf8_bounded(name, MAX_FIELD_ERR_BYTES)}' (${msg[cut + 1..msg.len()]})"
+}
+
+/// A constant that is the name of something.
+priv fn VmState.text_of(vm: VmState, proto: u64, c: u32) -> [u8] {
+    if vm.protos[proto].consts[c.to_u64()] is .Str(id) { vm.strings[id.to_u64()] } else { b"?" }
+}
+
+/// Which of the variables was in `slot` at instruction `at`.
+priv fn local_name(p: LoadedProto, slot: u16, at: u64) -> Option<u64> {
+    for k in 0..p.vars.len() {
+        if p.vars[k].slot == slot && p.vars[k].from.to_u64() <= at && at < p.vars[k].to.to_u64() { return .Some(k) }
+    }
+    .None
+}
+
+/// The instruction that made the value `below` values under the last one that the one at `at` finds.
+priv fn origin(p: LoadedProto, at: u64, below: u64) -> Option<u64> {
+    let (made, _) = trace(p, at, 0)
+    if below >= made.len() { return .None }
+    let i = made[made.len() - 1 - below]
+    if i == NOBODY { .None } else { .Some(i) }
+}
+
+/// The instruction that made what `slot` holds when the one at `at` runs.
+priv fn origin_of_slot(p: LoadedProto, at: u64, slot: u16) -> Option<u64> {
+    let (_, i) = trace(p, at, slot)
+    if i == NOBODY { .None } else { .Some(i) }
+}
+
+priv const NOBODY: u64 = std.u64.MAX
+
+/// Goes through the code up to the instruction at `at`, and says for all values on the stack above the
+/// variables which instruction made them, and which one made what was last put into `slot`. Of two ways to
+/// the same place it takes the one that jumps, as Lua does. How many values a call with an open end leaves
+/// nobody knows here, but they are always taken all at once: they do not count.
+priv fn trace(p: LoadedProto, at: u64, slot: u16) -> (Vec<u64>, u64) {
+    let made: Vec<u64> = []
+    let put = NOBODY
+    let i: u64 = 0
+    while i < at {
+        let next = i + 1
+        let (takes, gives): (u64, u64) = match p.code[i] {
+            .PushNil | .PushTrue | .PushFalse | .PushConst(_) | .GetLocal(_) | .GetUpval(_) | .GetGlobal(_) | .NewTable | .Closure(_) => (0, 1)
+            .Pop | .SetUpval(_) | .SetGlobal(_) | .SetTableSlots | .SetInitInt(_) => (1, 0)
+            .SetLocal(s) => { if s == slot { put = if made.len() > 0 { made[made.len() - 1] } else { NOBODY } }; (1, 0) }
+            .GetTable | .Arith(_) | .Concat | .Eq | .Lt | .Le | .Gt | .Ge => (2, 1)
+            .GetField(_) | .Unm | .Not | .Len => (1, 1)
+            .SelfCall(_) => {
+                let own = if made.len() > 0 { made[made.len() - 1] } else { NOBODY }
+                made.truncate(made.len().saturating_sub(1))
+                made.push(i)
+                made.push(own)
+                (0, 0)
+            }
+            .SetInit => (2, 0)
+            .Jump(off) => { let to = (next.to_i64() + off.to_i64()).to_u64(); if to > next && to <= at { next = to }; (0, 0) }
+            .JumpIfFalse(off) => { let to = (next.to_i64() + off.to_i64()).to_u64(); if to > next && to <= at { next = to }; (1, 0) }
+            .JumpIfFalseKeep(off) | .JumpIfTrueKeep(off) => {
+                let to = (next.to_i64() + off.to_i64()).to_u64()
+                // What comes out of `a or b` has no name, unless `a` is a constant that decides it.
+                if to > next && to <= at && !passes(p, made, i) { next = to }
+                (1, 0)
+            }
+            .Call { argc, retc } => (argc.to_u64() + 1, retc.to_u64().saturating_sub(1))
+            .CallOpen { fixed, retc } => (fixed.to_u64() + 1, retc.to_u64().saturating_sub(1))
+            .TailCall(n) | .TailCallOpen(n) => (n.to_u64() + 1, 0)
+            .Return(n) | .ReturnOpen(n) => (n.to_u64(), 0)
+            .Vararg(retc) => (0, retc.to_u64().saturating_sub(1))
+            .SetInitOpen(_) | .CloseUpvals(_) | .ForPrep | .ForLoop | .TForCall | .TForLoop | .CoEnd => (0, 0)
+        }
+        made.truncate(made.len().saturating_sub(takes))
+        for _ in 0..gives { made.push(i) }
+        if next > i + 1 && (p.code[i] is .JumpIfFalseKeep(_) || p.code[i] is .JumpIfTrueKeep(_)) { made.push(NOBODY) }
+        i = next
+    }
+    (move made, put)
+}
+
+/// Whether the jump at `i` depends on a constant with which it never happens.
+priv fn passes(p: LoadedProto, made: [u64], i: u64) -> bool {
+    if made.len() == 0 || made[made.len() - 1] == NOBODY { return false }
+    match p.code[made[made.len() - 1]] {
+        .PushConst(_) | .PushTrue => p.code[i] is .JumpIfFalseKeep(_)
+        .PushNil | .PushFalse => p.code[i] is .JumpIfTrueKeep(_)
+        _ => false
+    }
+}

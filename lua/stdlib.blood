@@ -84,14 +84,7 @@ priv fn table_sort(mut vm: VmState, tid: u32, comp: Option<Val>) needs { Host } 
                     budget_charge_steps(mut vm.budget, 1)?
                     // Stable: pick `items[j]` only when `items[j] < items[i]`.
                     let rhs_less: bool = match comp {
-                        .Some(cf) => {
-                            let cargs: Vec<Val> = []
-                            cargs.push(items[j])
-                            cargs.push(items[i])
-                            let cv: ChargedVals = call_sync(mut vm, cf, move cargs)?
-                            let rv: Val = vals_first(mut vm.budget, move cv)
-                            is_truthy(rv)
-                        },
+                        .Some(cf) => is_truthy(call_for_one(mut vm, cf, [items[j], items[i]])?),
                         .None => lua_lt(mut vm, items[j], items[i])?,
                     }
                     if rhs_less {
@@ -335,7 +328,15 @@ priv fn call_pcall(
     budget_release_mem(mut vm.budget, carg_bytes)
     match outcome_res? {
         .Ok(cv) => prepend_ok(mut vm.budget, move cv)?,
-        .Err(ev) => vals_plain([.Bool(false), ev]),
+        .Err(e) => {
+            let ev = e
+            if ev is .Table(_) && vm.err_text != "" {
+                let field = intern_text(mut vm, vm.err_text.clone())?
+                let text = get_table(mut vm, ev, field)?
+                if text is .Str(_) { ev = text }
+            }
+            vals_plain([.Bool(false), ev])
+        },
     }
 }
 
@@ -650,7 +651,9 @@ priv fn call_base(
             }
             if !is_truthy(args[0]) {
                 if args.len() >= 2 && !(args[1] is .Nil) {
-                    vm.error_val = .Some(args[1])
+                    if !(args[1] is .Str(_) || args[1] is .Num(_)) { fail runtime_err("bad argument #2 to 'assert' (string expected, got ${value_type_name(args[1])})") }
+                    vm.mark_place(1)
+                    vm.error_val = .Some(prefixed(mut vm, place(vm, 1), args[1])?)
                     fail LuaErr { kind: .Runtime, msg: "" }
                 }
                 vm.error_val = .None
@@ -662,14 +665,12 @@ priv fn call_base(
             let ev: Val = if args.len() == 0 { .Nil } else { args[0] }
             if !vm.chunk_name.is_empty() {
                 let level: u64 = 1
-                if args.len() > 1 { if args[1] is .Num(x) { level = if x >= 0.0 && x < 100.0 { x.to_u64() } else { 1 } } }
-                vm.placed = true
-                vm.err_line = line_of(vm, level)
-                if ev is .Str(sid) && level > 0 {
-                    let t = std.bytes.of_str("${vm.chunk_name}:${vm.err_line}: ")
-                    t.push_bytes(vm.strings[sid.to_u64()])
-                    ev = .Str(intern_bytes(mut vm, t)?)
+                if args.len() > 1 && !(args[1] is .Nil) {
+                    let .Some(x) = value_to_num(mut vm, args[1])? else { fail runtime_err("bad argument #2 to 'error' (number expected, got ${value_type_name(args[1])})") }
+                    level = if x < 1.0 || x != x { 0 } else if x < 100000.0 { x.to_u64() } else { 100000 }
                 }
+                vm.mark_place(level)
+                if level > 0 { ev = prefixed(mut vm, place(vm, level), ev)? }
             }
             vm.error_val = .Some(ev)
             fail LuaErr { kind: .Runtime, msg: if ev is .Nil { "error" } else { "" } }
@@ -723,6 +724,19 @@ priv fn call_base(
             []
         },
         .CollectGarbage => [.Num(0.0)],
+        .LoadString => {
+            let text: u32 = need_str(mut vm, args, 0, "loadstring")?
+            let name: u32 = if arg_at(args, 1) is .Nil { text } else { need_str(mut vm, args, 1, "loadstring")? }
+            load_text(mut vm, vm.strings[text.to_u64()].clone(), name)?
+        },
+        .Load => {
+            let reader = arg_at(args, 0)
+            if !(reader is .Closure(_) || reader is .Native(_)) {
+                fail runtime_err("bad argument #1 to 'load' (function expected, got ${if args.len() == 0 { "no value" } else { value_type_name(reader) }})")
+            }
+            let name: u32 = if arg_at(args, 1) is .Nil { intern_bytes(mut vm, b"=(load)")? } else { need_str(mut vm, args, 1, "load")? }
+            load_pieces(mut vm, reader, name)?
+        },
         .Null => fail runtime_err("attempt to call a userdata value"),
         .Pcall | .Xpcall | .Select | .Unpack | .HostCall => [],
     }
@@ -1266,6 +1280,7 @@ priv fn call_native(
         .String(f) => vals_plain(call_string(mut vm, f, closure_id, move args)?),
         .Math(f) => vals_plain(call_math(mut vm, f, move args)?),
         .Bit(f) => vals_plain(call_bit(mut vm, f, move args)?),
+        .Co(_) => fail runtime_err("internal VM error: coroutine call"), // `call_native_at` has them
     }
 }
 
@@ -1283,6 +1298,7 @@ priv fn init_globals(mut vm: VmState) fails { LuaErr } {
     let str_mod: u32 = new_table(mut vm)?
     let math_mod: u32 = new_table(mut vm)?
     let bit_mod: u32 = new_table(mut vm)?
+    let co_mod: u32 = new_table(mut vm)?
 
     for native in registered_builtins() {
         let (module, leaf) = native_info(native)
@@ -1292,6 +1308,7 @@ priv fn init_globals(mut vm: VmState) fails { LuaErr } {
             .String => str_mod,
             .Math => math_mod,
             .Bit => bit_mod,
+            .Coroutine => co_mod,
             .Internal => continue,
         }
         table_rawset_str(mut vm, target, leaf, .Native(native))?
@@ -1308,6 +1325,9 @@ priv fn init_globals(mut vm: VmState) fails { LuaErr } {
     table_rawset_str(mut vm, math_mod, "huge", .Num(std.f64.INFINITY))?
     table_rawset_str(mut vm, g, "math", .Table(math_mod))?
     table_rawset_str(mut vm, g, "bit", .Table(bit_mod))?
+    table_rawset_str(mut vm, g, "coroutine", .Table(co_mod))?
+    vm.co_proto = vm.protos.len().to_u32()
+    vm.protos.push(first_proto())
 
     vm.budget.steps = 0
 }

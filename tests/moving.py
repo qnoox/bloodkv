@@ -3,7 +3,7 @@
 breaks again and again, and BloodKV gets killed. In the end both must hold the same, and so must a replica of ours. Then
 it goes on alone, and has to come back the same after a restart.
 Usage: moving.py path/to/bloodkv path/to/redis-server [seconds] [seed] [--their-arg ...]"""
-import atexit, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, json, os, random, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fuzz
 from resp import Conn
@@ -91,6 +91,15 @@ def fields():
         ["HGETEX", h, "PX", ms, "FIELDS", 1, f], ["HSET", h, f, R.randint(0, 9)], ["HINCRBY", h, f, 1], ["HDEL", h, f], ["HGETDEL", h, "FIELDS", 1, f], ["HSETEX", h, "KEEPTTL", "FIELDS", 1, f, "w"]])
 
 
+def newest():
+    """Only for servers of the latest kind."""
+    ms, x, id = R.choice([1, 5, 40, 150]), "x%d" % R.randint(0, 4), "%d-0" % R.randint(1, 30)
+    return R.choice([
+        ["INCREX", "s1", "BYINT", 2, "UBOUND", 50, "PX", ms], ["INCREX", "s2", "PX", ms, "ENX"], ["INCREX", "s3", "BYFLOAT", "0.5", "SATURATE", "UBOUND", 9], ["MSETEX", 2, "s1", 1, "s4", 2, "PX", ms],
+        ["XADD", x, "IDMP", "p1", "m%d" % R.randint(0, 9), "*", "f", 1], ["XADD", x, "IDMPAUTO", "p2", "*", "f", R.randint(0, 9)], ["XADD", x, "ACKED", "MAXLEN", "~", 20, "*", "f", 1],
+        ["XREADGROUP", "GROUP", "g0", "c1", "COUNT", 2, "CLAIM", 0, "STREAMS", x, ">"], ["XNACK", x, "g0", "FAIL", "IDS", 2, id, "7-0", "FORCE"], ["XACKDEL", x, "g0", "DELREF", "IDS", 1, id]])
+
+
 SCRIPTS = [
     ["redis.call('incr', KEYS[1]); return redis.call('rpush', KEYS[2], ARGV[1])", 2, "s0", "l2", "x"],
     ["for i = 1, 20 do redis.call('hset', KEYS[1], 'f' .. i % 7, i) end; redis.call('pexpire', KEYS[1], 30)", 1, "h2"],
@@ -121,13 +130,23 @@ def command():
     # When this fails, Redis 7 creates the key all the same, and does not tell its replicas.
     if c[0] == "BITFIELD": c = [x for x in c if x not in ("OVERFLOW", "WRAP", "SAT", "FAIL", "X")]
     # Ours are in other places, and a server that is being written to all the time should not wait.
-    return ["PING"] if str(c[0]).upper() in ("BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "BRPOPLPUSH", "XREAD", "SELECT", "FLUSHALL", "DEBUG") else c
+    return ["PING"] if str(c[0]).upper() in ("BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "BRPOPLPUSH", "XREAD", "SELECT", "FLUSHALL", "DEBUG", "CONFIG") else c
+
+
+def only_first(batch, db):
+    """Rules between time series work in the first database only, there."""
+    out = []
+    for x in batch:
+        if x[0] == "SELECT": db = int(x[1])
+        if db == 0 or not str(x[0]).startswith("TS."): out.append(x)
+    return out
 
 
 def writer(a, stop, count):
     c = a.conn()
     db = 0
     while not stop.is_set():
+        was = db
         batch = [command() for _ in range(R.randint(1, 30))]
         x = R.random()
         if x < 0.2: batch = [["MULTI"]] + batch[:9] + [["SELECT", (db + 1) % DBS]] + batch[9:12] + [["EXEC"]]; db = (db + 1) % DBS
@@ -135,9 +154,10 @@ def writer(a, stop, count):
         elif x < 0.4: batch.append(["FUNCTION", "LOAD", "REPLACE", "#!lua name=lib%d\nredis.register_function('f%d', function(keys) return redis.call('incr', keys[1]) end)" % ((R.randint(0, 3),) * 2)])
         elif x < 0.45: batch.append(["FCALL", "f%d" % R.randint(0, 3), 1, "s4"])
         elif x < 0.55: db = R.randrange(DBS); batch.append(["SELECT", db])
-        elif x < 0.57: batch.append(R.choice([["FLUSHDB"], ["SWAPDB", 0, 1], ["FLUSHALL"], ["SELECT", db]]))
+        elif x < 0.57: batch.append(R.choice([["FLUSHDB"], ["PING"] if fuzz.SERIES in FAMILIES else ["SWAPDB", 0, 1], ["FLUSHALL"], ["SELECT", db]]))
         elif x < 0.6: batch.append(["SET", "big%d" % R.randint(0, 3), "z" * R.randint(1, 300000)])
         elif x < 0.65: batch.append(["PUBLISH", "news", count[0]])
+        batch = only_first(batch, was)
         c.many(batch)
         count[0] += len(batch)
         if R.random() < 0.3: time.sleep(R.random() * 0.01)
@@ -149,6 +169,7 @@ ITEMS = ["i%d" % i for i in range(400)]
 ESTIMATES = {
     "MBbloom--": [["BF.DEBUG"], ["BF.MEXISTS", *ITEMS]], "MBbloomCF": [["CF.INFO"], ["CF.MEXISTS", *ITEMS]], "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY", *ITEMS]],
     "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT", *ITEMS]], "TDIS-TYPE": [["TDIGEST.MIN"], ["TDIGEST.MAX"], ["TDIGEST.RANK", 1e308]],
+    "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"]],
 }
 
 
@@ -161,12 +182,17 @@ def look(c, k, kinds):
         body = {n: f[n] for n in (b"length", b"last-generated-id", b"max-deleted-entry-id", b"entries-added", b"entries")}
         # Their own replicas do not always learn how many entries a group has read, how often one was looked at again,
         # or of a consumer that got none. Times may be off by a moment.
+        body.update({n: f[n] for n in (b"idmp-duration", b"idmp-maxsize", b"iids-added", b"iids-duplicates") if n in f and "xnack" in kinds})
         body["groups"] = [(g[b"name"], g[b"last-delivered-id"], [(p[0], p[1]) for p in g.get(b"pel", g.get(b"pending"))], [x[1] for x in sorted(g[b"consumers"]) if dict(zip(x[::2], x[1::2]))[b"pel-count"]]) for g in gs]
     elif t == "hash":
         r = c.call("HGETALL", k)
         names = sorted(r[::2])
         body = sorted(zip(r[::2], r[1::2]))
         if "hpexpiretime" in kinds: body = [body, c.call("HPEXPIRETIME", k, "FIELDS", len(names), *names)]
+    elif t == "ReJSON-RL": body = json.loads(c.call("JSON.GET", k))
+    elif t == "vectorset":
+        # Theirs does not pass on what VADD does to an element that is there already, not even to its own replicas.
+        body = sorted(c.call("VRANDMEMBER", k, 1000))
     elif t in ESTIMATES:
         body = [fuzz.norm(q, c.call(q[0], k, *q[1:])) for q in ESTIMATES[t]]
     else:
@@ -191,6 +217,7 @@ def same(a, b, kinds):
                 # It may just have run out.
                 time.sleep(0.02)
                 x, y = look(a, k, kinds), look(b, k, kinds)
+            if x != y and x[0] == "TSDB-TYPE" and fuzz.spoilt(a, k): continue
             if x != y: bad.append("db %d %r:\n  theirs %.900r\n  ours   %.900r" % (db, k, x, y))
     x, y = sorted(str(l[1]) for l in a.call("FUNCTION", "LIST")), sorted(str(l[1]) for l in b.call("FUNCTION", "LIST"))
     if x != y: bad.append("functions: %s, %s" % (x, y))
@@ -218,9 +245,14 @@ a = Node("theirs", THEIRS, "--save", "", "--repl-diskless-sync-delay", "0", "--r
 b = Node("ours", BIN, "--threads", "2", "--replicaof", "127.0.0.1", a.port)
 c = Node("replica", BIN, "--threads", "2", "--replicaof", "127.0.0.1", b.port)
 ca = a.start()
-kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL") if x}
+kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL", "XNACK") if x}
+fuzz.grow(ca, ca)
+for x in "json", "vectors":
+    if x in fuzz.FAMILY: FAMILIES.append(fuzz.FAMILY[x])
+if "xnack" in kinds: FAMILIES.append([newest] * 3)
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
 if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
+if [x for x in ca.call("COMMAND", "INFO", "TS.ADD") if x]: FAMILIES += [fuzz.SERIES]
 stop, count = threading.Event(), [0]
 ws = [threading.Thread(target=writer, args=(a, stop, count), daemon=True) for _ in range(3)]
 for w in ws: w.start()

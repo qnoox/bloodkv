@@ -1,6 +1,6 @@
 // The WebAssembly module: node wasm.mjs path/to/bloodkv.wasm
 import { readFileSync } from "node:fs";
-import { deepStrictEqual as eq, throws, rejects } from "node:assert";
+import { deepStrictEqual as eq, ok as assert, throws, rejects } from "node:assert";
 import { open, BloodError } from "../../wasm/bloodkv.mjs";
 
 const bytes = readFileSync(process.argv[2]), module = await WebAssembly.compile(bytes);
@@ -20,7 +20,7 @@ db("JSON.SET", "doc", "$", '{"a":[1,{"b":2}]}'); eq(db("JSON.GET", "doc", "$.a[1
 db("VADD", "v", "VALUES", 3, 1, 0, 0, "x"); db("VADD", "v", "VALUES", 3, 0, 1, 0, "y"); eq(db("VSIM", "v", "VALUES", 3, 0.9, 0.1, 0, "COUNT", 1), ["x"]);
 db("XADD", "s", "1-1", "k", "v"); eq(db("XRANGE", "s", "-", "+"), [["1-1", ["k", "v"]]]);
 eq(db("HELLO", 3).get("server"), "bloodkv"); eq(db("SMEMBERS", "none"), new Set()); eq(db("ZSCORE", "z", "a"), 1.5); db("HELLO", 2);
-throws(() => db("HISTORY", "hello"), /no files/);
+throws(() => db("HISTORY", "hello"), /keeps no history/);
 
 const kept = db.save(), twin = await open(module);
 twin.load(kept);
@@ -33,4 +33,64 @@ eq(db.raw(many).length, 500000); eq(db("STRLEN", "key:299"), 300); eq(db("DBSIZE
 const big = new Uint8Array(20_000_000).fill(120); db("SET", "big", big); eq(db.bytes("GET", "big").length, big.length);
 for (let i = 0; i < 50; i++) (await open(module)).close();
 await rejects(open(new Uint8Array(3)));
+
+// ---- the past ----
+{
+  const db = await open({ module, history: true }), pause = (ms) => new Promise((f) => setTimeout(f, ms));
+  db("SET", "price", 10); await pause(20); const then = Date.now(); await pause(20);
+  db("SET", "price", 99); db.atomic([["DEL", "price"], ["SET", "other", 1]]);
+  eq(db("HISTORY", "price").map(([, c]) => c.join(" ")), ["DEL price", "SET price 99", "SET price 10"]);
+  eq(db("ASOF", then, "GET", "price"), "10"); eq(db("GET", "price"), null);
+  db("REVERT", "price", then); eq(db("GET", "price"), "10");
+  db.load(kept); eq(db("GET", "n"), "2"); eq(db("SAVE"), "OK"); await db.sync();
+  db.close();
+
+  // It takes no more room than it may: 4 MB at most for the past, and the snapshot and the log since then.
+  const small = await open({ module, history: { hours: 1, bytes: 1 << 20 }, keeper: { read: () => [], write() { } } });
+  const page = "x".repeat(4000); let size = 0;
+  for (let i = 0; i < 20000; i++) small("SET", "k" + i % 20, page + i);
+  eq(small("GET", "k7"), page + 19987); eq(small("HISTORY", "k7", "COUNT", 3).length, 3);
+  small.close();
+}
+
+// ---- kept somewhere: a keeper that fails now and then, and a new start at any moment ----
+{
+  let there = new Map(), broken = false, writes = 0, heard = 0;
+  const keeper = {
+    read: () => [...there.values()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1])),
+    async write(pieces, all) {
+      await new Promise((f) => setTimeout(f, Math.random() * 3));
+      if (broken) throw new Error("full");
+      if (all) there = new Map();
+      for (const p of pieces) if (p[2]) { eq(p[1] % 65536, 0); there.set(p[0] + " " + p[1], p); } else for (const k of [...there.keys()]) if (k.startsWith(p[0] + " ")) there.delete(k);
+      writes++;
+    },
+  };
+  const begin = () => open({ module, keeper, history: { hours: 1, bytes: 300000 }, onerror: () => heard++ });
+  let db = await begin(), want = new Map();
+  for (let round = 0; round < 60; round++) {
+    broken = round % 7 === 5;
+    for (let i = 0; i < 40; i++) {
+      const k = "k" + Math.floor(Math.random() * 50), v = "v".repeat(Math.random() * 2000) + round + "." + i;
+      if (Math.random() < 0.1) { db("DEL", k); want.delete(k); } else { db("SET", k, v); want.set(k, v); }
+      if (Math.random() < 0.05) await new Promise((f) => setTimeout(f, 1));
+    }
+    if (round % 11 === 10) db("SAVE");
+    if (broken) { await rejects(db.sync(), /full/); await rejects(db.sync(), /full/); broken = false; }
+    await db.sync();
+    if (round % 3 === 0) {
+      // The page is gone without a word, or closed.
+      if (round % 2) await db.close();
+      db = await begin();
+      eq(db("DBSIZE"), want.size);
+      for (const [k, v] of want) eq(db("GET", k), v);
+    }
+  }
+  eq(heard, 8); db("SET", "k1", "a"); db("SET", "k1", "b"); eq(db("HISTORY", "k1", "COUNT", 2).map((x) => x[1][2]), ["b", "a"]);
+  assert([...there.values()].reduce((n, p) => n + p[2].length, 0) < 3_000_000);
+  await db.close(); throws(() => db("PING"), /closed/);
+  // Damage is noticed.
+  for (const p of there.values()) if (p[0].startsWith("snap-") && !p[1]) { p[2] = p[2].slice(); p[2][40] ^= 1; }
+  await rejects(begin(), /no snapshot .* can be read/);
+}
 console.log("ok");

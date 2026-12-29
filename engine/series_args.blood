@@ -1,0 +1,376 @@
+/// What the arguments of the time series commands say. An option may stand anywhere, and the first
+/// place where its word turns up counts, even where that is the name of a key: so does the module.
+namespace engine
+
+fn ts_bad(why: str) -> Bad { Bad { msg: "ERR TSDB: $why" } }
+
+/// A few of its errors come without the word in front that tells what kind they are.
+fn ts_bare(why: str) -> Bad { Bad { msg: "TSDB: $why" } }
+
+/// Only TS.READ says it like every other command.
+fn ts_wrong() -> Bad { Bad { msg: "ERR $WRONGTYPE" } }
+
+/// The place of a word from argument `from` on, or 0.
+fn spot(a: Args, from: u64, w: [u8]) -> u64 {
+    for i in from..a.n() { if ieq(a.get(i), w) { return i } }
+    0
+}
+
+/// The whole number at a place, if there is one.
+fn whole_at(a: Args, i: u64) -> Option<i64> { if i < a.n() { parse_int(a.get(i)) } else { .None } }
+
+/// A time, which is never negative.
+fn time_at(a: Args, i: u64) -> Option<u64> {
+    let .Some(x) = whole_at(a, i) else { return .None }
+    if x < 0 { .None } else { .Some(x.to_u64()) }
+}
+
+/// A value to add. `nan` is one here, but there is no infinity, nor `.5` or `+1`.
+fn sample_value(d: [u8]) -> Option<f64> {
+    if ieq(d, b"nan") || ieq(d, b"-nan") || ieq(d, b"+nan") { return .Some(NOTHING) }
+    let from: u64 = if d.len() > 0 && d[0] == '-' { 1 } else { 0 }
+    let i = from
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    if i == from || (d[from] == '0' && i > from + 1) { return .None }
+    if i < d.len() && d[i] == '.' && (i + 1 == d.len() || d[i + 1] < '0' || d[i + 1] > '9') { return .None }
+    let .Some(v) = parse_float(d) else { return .None }
+    if v.is_infinite() { .None } else { .Some(v) }
+}
+
+/// How a new series is to be kept, and its labels.
+struct Making { ways: Habits, labels: Vec<u8> }
+
+/// Reads what `TS.CREATE` and its like say; `ways` holds for everything they do not mention.
+fn read_making(a: Args, ways: Habits) -> Making fails { Bad } {
+    let labels = std.bytes.Bytes.new()
+    if arg_at(a, b"labels") is .Some(i) {
+        for j in 0..(a.n() - i - 1) / 2 {
+            let k = a.get(i + 1 + j * 2)
+            let v = a.get(i + 2 + j * 2)
+            if k.len() == 0 || v.len() == 0 { fail ts_bad("Couldn't parse LABELS") }
+            for x in v { if x == '(' || x == ')' || x == ',' { fail ts_bad("Couldn't parse LABELS") } }
+            put_bytes(mut labels, k)
+            put_bytes(mut labels, v)
+        }
+    }
+    let w = ways
+    if arg_at(a, b"retention") is .Some(i) {
+        let .Some(x) = whole_at(a, i + 1) else { fail ts_bad("Couldn't parse RETENTION") }
+        if x < 0 { fail ts_bare("Couldn't parse RETENTION") }
+        w.keep = x.to_u64()
+    }
+    if arg_at(a, b"chunk_size") is .Some(i) {
+        let .Some(x) = whole_at(a, i + 1) else { fail ts_bad("Couldn't parse CHUNK_SIZE") }
+        if x < 48 || x > 1_048_576 || x % 8 != 0 { fail ts_bad("CHUNK_SIZE value must be a multiple of 8 in the range [48 .. 1048576]") }
+        w.size = x.to_u64()
+    }
+    if arg_at(a, b"encoding") is .Some(i) {
+        if i + 1 == a.n() { fail few(a) }
+        w.raw = a.is(i + 1, b"uncompressed")
+        if !w.raw && !a.is(i + 1, b"compressed") { fail ts_bad("unknown ENCODING parameter") }
+    } else {
+        if arg_at(a, b"uncompressed").is_some() { w.raw = true }
+        if arg_at(a, b"compressed").is_some() { w.raw = false }
+    }
+    w.twice = read_twice(a, b"duplicate_policy", w.twice)?
+    if arg_at(a, b"ignore") is .Some(i) {
+        let .Some(x) = whole_at(a, i + 1) else { fail ts_bad("Couldn't parse IGNORE") }
+        if i + 2 >= a.n() { fail ts_bad("Couldn't parse IGNORE") }
+        let .Some(y) = parse_float(a.get(i + 2)) else { fail ts_bad("Couldn't parse IGNORE") }
+        if x < 0 || y < 0.0 { fail ts_bad("IGNORE arguments cannot be negative") }
+        w.near_ts = x.to_u64()
+        w.near_v = y
+    }
+    Making { ways: w, labels: own(labels) }
+}
+
+/// What a second sample of one time does, where the arguments say so.
+fn read_twice(a: Args, name: [u8], other: u8) -> u8 fails { Bad } {
+    let .Some(i) = arg_at(a, name) else { return other }
+    if i + 1 >= a.n() { fail ts_bad("Couldn't parse DUPLICATE_POLICY") }
+    policy_named(a.get(i + 1)) ?? fail ts_bad("Unknown DUPLICATE_POLICY")
+}
+
+/// `avg,max`: how to sum up, one or more of them.
+fn read_sums(d: [u8]) -> Vec<u8> fails { Bad } {
+    let v: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        let from = i
+        while i < d.len() && d[i] != ',' { i += 1 }
+        if i == from { fail ts_bad("Empty aggregation type in list") }
+        if v.len() == 16 { fail ts_bad("Too many aggregation types") }
+        v.push(sum_named(d[from..i]) ?? fail ts_bad("Unknown aggregation type"))
+        if i == d.len() { return move v }
+        i += 1
+    }
+}
+
+/// `AGGREGATION how span`, at the place where that word is.
+fn read_span(a: Args, at: u64, mut q: Ask) fails { Bad } {
+    let x = whole_at(a, at + 2) ?? fail ts_bad("Couldn't parse AGGREGATION")
+    q.sums = read_sums(a.get(at + 1))?
+    if x <= 0 { fail ts_bad("bucketDuration must be greater than zero") }
+    q.span = x.to_u64()
+}
+
+/// What a range command asks for, from the argument `at` on that says where the range begins.
+fn read_ask(a: Args, at: u64) -> Ask fails { Bad } {
+    let q = Ask {}
+    let all = a.get(at).eq(b"-")
+    if !all { q.from = time_at(a, at) ?? fail ts_bad("wrong fromTimestamp") }
+    let end = a.get(at + 1).eq(b"+")
+    q.to = if end { MOST_TIME } else { time_at(a, at + 1) ?? fail ts_bad("wrong toTimestamp") }
+    q.latest = spot(a, at, b"latest") > 0
+    let agg = spot(a, at, b"aggregation")
+    // `count` is also a way to sum up. That one does not say how many rows there may be.
+    let i = spot(a, at, b"count")
+    if i > 0 && agg > 0 && i == agg + 1 { i = spot(a, agg + 2, b"count") }
+    let red = spot(a, at, b"reduce")
+    if i > 0 && red > 0 && i == red + 1 { i = spot(a, red + 2, b"count") }
+    if i > 0 {
+        if i + 1 == a.n() { fail ts_bad("COUNT argument is missing") }
+        let x = whole_at(a, i + 1) ?? fail ts_bad("Couldn't parse COUNT")
+        if x < 1 { fail ts_bad("Invalid COUNT value") }
+        q.count = x.to_u64()
+    }
+    if agg > 0 {
+        read_span(a, agg, mut q)?
+        i = spot(a, at, b"empty")
+        if i > 0 && i != agg + 3 && i != agg + 5 { fail ts_bad("EMPTY flag should be the 3rd or 5th flag after AGGREGATION flag") }
+        q.empty = i > 0
+        i = spot(a, at, b"buckettimestamp")
+        if i > 0 {
+            if i != agg + 3 && i != agg + 4 { fail ts_bad("BUCKETTIMESTAMP flag should be the 3rd or 4th flag after AGGREGATION flag") }
+            i += 1
+            if i == a.n() { fail few(a) }
+            q.stamp = if a.is(i, b"start") || a.is(i, b"-") { 0 } else if a.is(i, b"end") || a.is(i, b"+") { q.span } else if a.is(i, b"mid") || a.is(i, b"~") { q.span / 2 } else { fail ts_bad("unknown BUCKETTIMESTAMP parameter") }
+        }
+    }
+    i = spot(a, at, b"align")
+    if i > 0 {
+        i += 1
+        if i == a.n() { fail few(a) }
+        let start = a.is(i, b"start") || a.is(i, b"-")
+        let last = a.is(i, b"end") || a.is(i, b"+")
+        q.align = if start { q.from } else if last { q.to } else { time_at(a, i) ?? fail ts_bad("unknown ALIGN parameter") }
+        if agg == 0 { fail ts_bad("ALIGN parameter can only be used with AGGREGATION") }
+        if start && all { fail ts_bad("start alignment can only be used with explicit start timestamp") }
+        if last && end { fail ts_bad("end alignment can only be used with explicit end timestamp") }
+    }
+    i = spot(a, at, b"filter_by_value")
+    if i > 0 {
+        if i + 2 >= a.n() { fail ts_bad("FILTER_BY_VALUE one or more arguments are missing") }
+        q.low = parse_float(a.get(i + 1)) ?? fail ts_bad("Couldn't parse MIN")
+        q.high = parse_float(a.get(i + 2)) ?? fail ts_bad("Couldn't parse MAX")
+        q.picky = true
+    }
+    i = spot(a, at, b"filter_by_ts")
+    if i > 0 {
+        while q.at.len() < 128 { i += 1; let .Some(x) = time_at(a, i) else { break }; q.at.push(x) }
+        if q.at.len() == 0 { fail ts_bad("FILTER_BY_TS one or more arguments are missing") }
+        q.at.sort()
+        q.at.dedup()
+    }
+    move q
+}
+
+/// One condition on the labels of a series.
+struct Match {
+    k: Vec<u8>
+    v: Vec<Vec<u8>> // any of these values will do
+    any: bool       // or just any value
+    not: bool       // the condition is that there is no such label
+}
+
+fn Match.fits(m: Match, labels: [u8]) -> bool {
+    let at: u64 = 0
+    while at < labels.len() {
+        let l = label_at(labels, mut at)
+        if l.k == m.k.view_of() && (m.any || m.has(l.v)) { return !m.not }
+    }
+    m.not
+}
+
+fn Match.has(m: Match, v: [u8]) -> bool { for x in m.v { if x.view_of() == v { return true } }; false }
+
+/// Splits off the next piece between any of these bytes. Several of them in a row count as one.
+fn piece(d: [u8], mut at: u64, seps: [u8]) -> [u8] from { d } {
+    while at < d.len() && std.bytes.count_byte(seps, d[at]) > 0 { at += 1 }
+    let from = at
+    while at < d.len() && std.bytes.count_byte(seps, d[at]) == 0 { at += 1 }
+    let to = at
+    if at < d.len() { at += 1 }
+    d[from..to]
+}
+
+/// `l=v`, `l!=v`, `l=`, `l!=`, `l=(a,b)` or `l!=(a,b)`.
+fn read_match(d: [u8]) -> Option<Match> {
+    let list = true
+    let not = true
+    let seps: [u8] = b"!=("
+    let n = d.len()
+    if std.bytes.find(d, 0, n, b"!=(") == n {
+        list = false
+        seps = b"!="
+        if std.bytes.find(d, 0, n, b"!=") == n {
+            not = false
+            list = std.bytes.find(d, 0, n, b"=(") < n
+            seps = if list { b"=("[..] } else { b"="[..] }
+            if !list && std.bytes.count_byte(d, '=') == 0 { return .None }
+        }
+    }
+    let at: u64 = 0
+    let k = piece(d, mut at, seps)
+    if k.len() == 0 { return .None }
+    let m = Match { k: own(k), v: [], any: false, not }
+    let v = piece(d, mut at, seps)
+    if !list {
+        // Without a value, `l=` says that there is no such label and `l!=` that there is one.
+        if v.len() > 0 { m.v.push(own(v)) } else { m.any = true; m.not = !not }
+        return .Some(move m)
+    }
+    if v.len() == 0 || v[v.len() - 1] != ')' { return .None }
+    v = v[0..v.len() - 1]
+    if v.len() == 0 { return .Some(move m) }
+    let i: u64 = 0
+    for _ in 0..std.bytes.count_byte(v, ',') + 1 {
+        let x = piece(v, mut i, b",")
+        if x.len() == 0 { return .None }
+        m.v.push(own(x))
+    }
+    .Some(move m)
+}
+
+/// The conditions from argument `from` to `to`. One at least has to say which series to look at, not
+/// only which to leave out.
+fn read_matches(a: Args, from: u64, to: u64) -> Vec<Match> fails { Bad } {
+    let v: Vec<Match> = []
+    let ok = false
+    for i in from..to {
+        let .Some(m) = read_match(a.get(i)) else { fail ts_bad("failed parsing labels") }
+        if !m.not && !m.any { ok = true }
+        v.push(move m)
+    }
+    if !ok { fail ts_bad("please provide at least one matcher") }
+    move v
+}
+
+/// What a command asks of all series whose labels fit.
+struct Many {
+    ask: Ask
+    who: Vec<Match>
+    labels: bool         // tell all labels
+    some: Vec<Vec<u8>>   // or these
+    lean: bool           // leave out series that have nothing to tell
+    by: Option<Vec<u8>>  // put those together that share the value of this label
+    how: u8              // and sum up what they have at the same time
+}
+
+const ENDS: [str; 10] = ["withlabels", "aggregation", "limit", "groupby", "reduce", "filter", "filter_by_value", "filter_by_ts", "count", "excludeempty"]
+
+fn read_labels(a: Args, mut m: Many) fails { Bad } {
+    m.labels = arg_at(a, b"withlabels").is_some()
+    let .Some(i) = arg_at(a, b"selected_labels") else { return }
+    if m.labels { fail ts_bad("cannot accept WITHLABELS and SELECT_LABELS together") }
+    for j in i + 1..a.n() {
+        if ENDS.any({ w => a.is(j, w) }) { break }
+        if m.some.len() == 50 { fail ts_bad("reached max size for SELECT_LABELS") }
+        m.some.push(own(a.get(j)))
+    }
+    if m.some.len() == 0 { fail ts_bad("SELECT_LABELS should have at least 1 parameter") }
+}
+
+/// `TS.MGET [LATEST] [WITHLABELS | SELECTED_LABELS label ...] FILTER condition ...`
+fn read_mget(a: Args) -> Many fails { Bad } {
+    let m = Many { ask: Ask {}, who: [], labels: false, some: [], lean: false, by: .None, how: 0 }
+    m.ask.latest = arg_at(a, b"latest").is_some()
+    let .Some(i) = arg_at(a, b"filter") else { fail few(a) }
+    read_labels(a, mut m)?
+    m.who = read_matches(a, i + 1, a.n())?
+    move m
+}
+
+/// `TS.MRANGE from to [options of TS.RANGE] [WITHLABELS | SELECTED_LABELS label ...] [EXCLUDEEMPTY]
+/// FILTER condition ... [GROUPBY label REDUCE how]`
+fn read_mrange(a: Args) -> Many fails { Bad } {
+    let m = Many { ask: read_ask(a, 1)?, who: [], labels: false, some: [], lean: false, by: .None, how: 0 }
+    let i = arg_at(a, b"filter") ?? fail ts_bad("missing FILTER argument")
+    read_labels(a, mut m)?
+    let g = spot(a, 1, b"groupby")
+    if g > 0 && g < i { fail ts_bad("GROUPBY should always come after filter") }
+    let end = if g > 0 { g } else { a.n() }
+    if end == i + 1 { fail ts_bad("missing labels for filter argument") }
+    m.who = read_matches(a, i + 1, end)?
+    let e = spot(a, 1, b"excludeempty")
+    m.lean = e > 0 && (g == 0 || e != g + 1)
+    if m.lean && g > 0 { fail ts_bad("EXCLUDEEMPTY is not allowed with GROUPBY") }
+    if g == 0 { return move m }
+    let r = arg_at(a, b"reduce")
+    if r.is_none() || a.n() != g + 4 { fail few(a) }
+    m.by = .Some(own(a.get(g + 1)))
+    let j = (r ?? 0) + 1
+    m.how = if j < a.n() { sum_named(a.get(j)) ?? 0 } else { 0 }
+    if m.how == 0 || m.how == SUM_FIRST || m.how == SUM_LAST || m.how == SUM_TWA { fail ts_bad("Invalid reducer type") }
+    if m.ask.sums.len() > 1 { fail ts_bad("GROUPBY is not allowed when multiple aggregators are specified") }
+    move m
+}
+
+// ---- rules for every new series ----
+
+/// A rule that each series gets which comes to be by adding to it: how to sum up, the time that a
+/// bucket and the result last, and what buckets are counted from.
+@derive(Copy)
+pub struct Auto { how: u8, span: u64, keep: u64, align: u64 }
+
+/// `avg:1M:30d;max:1h:0`: the setting `ts-compaction-policy`.
+pub fn read_policy(d: [u8]) -> Option<Vec<Auto>> {
+    let v: Vec<Auto> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let p = piece(d, mut at, b";")
+        if p.len() == 0 { break }
+        let i: u64 = 0
+        let x = Auto { how: sum_named(piece(p, mut i, b":")) ?? return .None, span: 0, keep: 0, align: 0 }
+        x.span = time_text(piece(p, mut i, b":")) ?? return .None
+        x.keep = time_text(piece(p, mut i, b":")) ?? return .None
+        let last = piece(p, mut i, b":")
+        if last.len() > 0 { x.align = time_text(last) ?? return .None }
+        if x.span == 0 || piece(p, mut i, b":").len() > 0 { return .None }
+        v.push(x)
+    }
+    .Some(move v)
+}
+
+const DAY: u64 = 86_400_000
+
+/// `90s`, `15M`, `0`: here `m` is a millisecond and `M` a minute.
+fn time_text(d: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' {
+        if n > MOST_TIME / 10 / DAY { return .None }
+        n = n * 10 + (d[i] - '0').to_u64()
+        i += 1
+    }
+    if i == 0 { return .None }
+    if i == d.len() { return if n == 0 { .Some(0) } else { .None } }
+    if i + 1 != d.len() { return .None }
+    match d[i] { 'm' => .Some(n), 's' => .Some(n * 1000), 'M' => .Some(n * 60_000), 'h' => .Some(n * 3_600_000), 'd' => .Some(n * DAY), _ => .None }
+}
+
+fn show_time(n: u64) -> str {
+    if n % DAY == 0 { return "${n / DAY}d" }
+    if n % 3_600_000 == 0 { return "${n / 3_600_000}h" }
+    if n % 60_000 == 0 { return "${n / 60_000}M" }
+    if n % 1000 == 0 { "${n / 1000}s" } else { "${n}m" }
+}
+
+pub fn show_policy(v: Vec<Auto>) -> str {
+    let s = ""
+    for x in v {
+        let last = if x.align > 0 { ":${show_time(x.align)}" } else { "" }
+        s = "$s${if s.len() > 0 { ";" } else { "" }}${SUMS[x.how]}:${show_time(x.span)}:${show_time(x.keep)}$last"
+    }
+    s
+}

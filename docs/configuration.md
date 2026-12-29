@@ -30,13 +30,18 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `shutdown-on-sigterm`, `shutdown-on-sigint` | `default` | `force` stops even if something cannot be written, `nosave` skips the last snapshot, `now` does not wait for replicas. See [below](#when-the-disk-is-full) |
 | `hash-max-listpack-entries`, `hash-max-listpack-value` | `128`, `64` | Hashes with no more fields, and no longer ones, are kept in one piece, which takes much less memory. The same for `set-` and `zset-` |
 | `set-max-intset-entries` | `512` | The limit for sets of whole numbers |
+| `ts-retention-policy`, `ts-chunk-size-bytes`, `ts-duplicate-policy`, `ts-compaction-policy` and others | `0`, `4096`, `block`, none | What new [time series](time-series.md) are like when the command does not say it, as in Redis |
 | `replicaof`, `masterauth`, `min-replicas-to-write` and others | none | See [replicas](replication.md#settings), and [moving](moving.md) if the other one is Redis or Valkey |
 | `history-hours`, `history-bytes` | `24`, `1gb` | How much of the past is kept, and how long a replica may be away before it needs a new copy |
+| `backup`, `backup-interval`, `backup-keep`, `s3-endpoint` and others | none | A copy of everything somewhere else, all the time. See [backups](backup.md#settings) |
+| `encryption-key-file`, `encryption-key-command`, `encryption` | none, none, `auto` | With a main key, everything on the disk is encrypted. See [encrypted files](encryption.md) |
 | `import` | none | An `.rdb` file of Redis or Valkey to start from, if the folder is empty. [Without a standstill](moving.md) |
 | `http` | `yes` | HTTP, the dashboard, `/metrics` and `/mcp` on the same port |
 | `http-origins`, `http-hosts` | none | Web pages that may talk to the server, and names it goes by |
 | `notify-keyspace-events` | none | Publish what happens to keys, as in Redis |
 | `slowlog-log-slower-than` | `10000` | In microseconds |
+| `commandlog-request-larger-than`, `commandlog-reply-larger-than` | `1048576` | Requests and replies with more bytes are noted, and shown by `COMMANDLOG GET 10 LARGE-REPLY`. `-1` for none |
+| `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | For how many seconds, and how many of each sender, a new stream remembers the names messages were sent under with `XADD ... IDMP`. `XCFGSET` changes it for one stream |
 | `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
 | `pidfile` | none | A file with the number of the process, for as long as it runs |
 

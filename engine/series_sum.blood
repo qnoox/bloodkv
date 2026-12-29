@@ -1,0 +1,461 @@
+/// Buckets of time series: what the samples of a stretch of time come to. Used by the range commands,
+/// for `GROUPBY`, and by the rules that keep a series summed up in another one.
+///
+/// The order of the steps, and what comes out where there is no sample, are those of the module, so
+/// that the last bit of a sum is the same.
+namespace engine
+
+// The numbers are those in `.rdb` files.
+const SUM_MIN: u8 = 1
+const SUM_MAX: u8 = 2
+const SUM_SUM: u8 = 3
+const SUM_AVG: u8 = 4
+const SUM_COUNT: u8 = 5
+const SUM_FIRST: u8 = 6
+const SUM_LAST: u8 = 7
+const SUM_RANGE: u8 = 8
+const SUM_STD_P: u8 = 9
+const SUM_STD_S: u8 = 10
+const SUM_VAR_P: u8 = 11
+const SUM_VAR_S: u8 = 12
+const SUM_TWA: u8 = 13
+const SUM_COUNT_NAN: u8 = 14
+const SUM_COUNT_ALL: u8 = 15
+
+const SUMS: [str; 16] = ["", "min", "max", "sum", "avg", "count", "first", "last", "range", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall"]
+
+fn sum_named(d: [u8]) -> Option<u8> {
+    for i in 1..16 { if ieq(d, SUMS[i]) { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// The name as `TS.INFO` and new series have it.
+fn sum_shown(how: u8) -> str { SUMS[how].upper() }
+
+/// What has been gathered of a bucket so far.
+@derive(Copy)
+struct Tally {
+    how: u8
+    back: bool    // samples come from the newest to the oldest
+    a: f64        // the sum, count, highest or chosen value; for `twa` the area under the line so far
+    b: f64        // the lowest value or sum of squares; for `twa` the value before
+    n: u64        // samples
+    odd: bool     // `avg`: a running mean, as the sum became too large. `first`, `last`: nothing yet. `twa`: no sample before the bucket
+    ts: u64       // time of the value that is held, or for `twa` of the one before
+    from: u64     // `twa`: where the bucket begins and ends as seen in its direction, and what the area covers
+    to: u64
+    low: u64
+    high: u64
+}
+
+fn Tally.new(how: u8, back: bool) -> Tally {
+    let t = Tally { how, back, a: 0.0, b: 0.0, n: 0, odd: false, ts: 0, from: 0, to: 0, low: 0, high: 0 }
+    if how == SUM_LAST { t.a = NOTHING }
+    t.clear()
+    t
+}
+
+/// Begins another bucket. `last` keeps its value, in case the next one is empty.
+fn Tally.clear(mut t: Tally) {
+    let last = t.a
+    t = Tally { how: t.how, back: t.back, a: 0.0, b: 0.0, n: 0, odd: false, ts: 0, from: 0, to: 0, low: 0, high: 0 }
+    match t.how {
+        SUM_MIN | SUM_MAX | SUM_RANGE => { t.a = std.f64.MIN; t.b = std.f64.MAX }
+        SUM_LAST => { t.a = last; t.odd = true }
+        SUM_FIRST | SUM_TWA => t.odd = true
+        _ => {}
+    }
+}
+
+/// Whether a value means anything to this one.
+@inline
+fn Tally.takes(t: Tally, v: f64) -> bool { if t.how == SUM_COUNT_ALL { true } else { v.is_nan() == (t.how == SUM_COUNT_NAN) } }
+
+fn Tally.add(mut t: Tally, ts: u64, v: f64) {
+    match t.how {
+        SUM_MIN => if v < t.b { t.b = v }
+        SUM_MAX => if v > t.a { t.a = v }
+        SUM_RANGE => { if v > t.a { t.a = v }; if v < t.b { t.b = v } }
+        SUM_SUM => t.a += v
+        SUM_AVG => {
+            t.n += 1
+            if t.odd || ((t.a < 0.0) == (v < 0.0) && t.a.abs() > std.f64.MAX - v.abs()) {
+                let n = t.n.to_f64()
+                t.a = (if t.odd { t.a / n * (n - 1.0) } else { t.a / n }) + v / n
+                t.odd = true
+            } else { t.a += v }
+        }
+        SUM_COUNT | SUM_COUNT_NAN | SUM_COUNT_ALL => t.a += 1.0
+        SUM_FIRST => if t.odd || ts < t.ts { t.a = v; t.ts = ts; t.odd = false }
+        SUM_LAST => if t.odd || ts >= t.ts { t.a = v; t.ts = ts; t.odd = false }
+        SUM_TWA => t.stretch(ts, v)
+        _ => { t.n += 1; t.a += v; t.b += v * v }
+    }
+}
+
+fn Tally.value(t: Tally) -> f64 {
+    let n = t.n.to_f64()
+    match t.how {
+        SUM_MIN => t.b
+        SUM_RANGE => t.a - t.b
+        SUM_AVG => if t.odd { t.a } else { t.a / n }
+        SUM_TWA => if t.low == t.high { t.b } else { t.a / span_of(t.low, t.high).to_f64() }
+        SUM_STD_P => std.f64.sqrt(t.spread())
+        SUM_VAR_P => t.spread()
+        SUM_STD_S => std.f64.sqrt(if t.n < 2 { 0.0 } else { t.spread() * n / (n - 1.0) })
+        SUM_VAR_S => if t.n < 2 { 0.0 } else { t.spread() * n / (n - 1.0) }
+        _ => t.a
+    }
+}
+
+/// Whether there is nothing that a mean could be made of.
+fn Tally.hollow(t: Tally) -> bool {
+    match t.how { SUM_AVG | SUM_STD_P | SUM_STD_S | SUM_VAR_P | SUM_VAR_S => t.n == 0, _ => false }
+}
+
+/// What a bucket comes to that has nothing in it.
+fn Tally.nothing(t: Tally) -> f64 {
+    match t.how {
+        SUM_SUM | SUM_COUNT | SUM_COUNT_NAN | SUM_COUNT_ALL => 0.0
+        SUM_LAST => t.a
+        _ => NOTHING
+    }
+}
+
+/// The variance, by way of the sum and the sum of squares.
+fn Tally.spread(t: Tally) -> f64 {
+    if t.n == 0 { return 0.0 }
+    let n = t.n.to_f64()
+    let mean = t.a / n
+    (t.b - 2.0 * t.a * t.a / n + mean * mean * n) / n
+}
+
+fn span_of(a: u64, b: u64) -> u64 { if a < b { b - a } else { a - b } }
+
+/// The time that lies between two moments, as a number that knows which came first.
+@inline @overflow(wrap)
+fn apart(from: u64, to: u64) -> f64 { (to - from).to_f64() }
+
+// The mean by time (`twa`) is the area under the line through the samples, divided by the time. The
+// line goes on to the samples in the buckets on either side.
+
+fn Tally.bound(mut t: Tally, from: u64, to: u64) { if t.back { t.from = to; t.to = from } else { t.from = from; t.to = to } }
+
+/// Notes the last sample before the bucket.
+fn Tally.reach(mut t: Tally, s: Sample) { t.b = s.v; t.ts = s.ts; t.odd = false }
+
+fn Tally.stretch(mut t: Tally, ts: u64, v: f64) {
+    let old = Sample { ts: t.ts, v: t.b }
+    let now = Sample { ts, v }
+    let x = if t.back { now } else { old }
+    let y = if t.back { old } else { now }
+    if t.n > 0 { t.a += (x.v + y.v) * apart(x.ts, y.ts) / 2.0; t.high = ts } else {
+        if t.odd { t.low = ts } else {
+            t.low = t.from
+            let edge = x.v + apart(x.ts, t.from) * (y.v - x.v) / apart(x.ts, y.ts)
+            t.a += if t.back { (edge + x.v) * apart(x.ts, t.from) / 2.0 } else { (edge + y.v) * apart(t.from, y.ts) / 2.0 }
+        }
+        t.high = ts
+    }
+    t.ts = ts
+    t.b = v
+    t.n += 1
+}
+
+/// Draws the line on to the first sample behind the bucket.
+fn Tally.leave(mut t: Tally, s: Sample) {
+    let old = Sample { ts: t.ts, v: t.b }
+    let x = if t.back { s } else { old }
+    let y = if t.back { old } else { s }
+    let edge = x.v + apart(x.ts, t.to) * (y.v - x.v) / apart(x.ts, y.ts)
+    t.a += if t.back { (edge + y.v) * apart(t.to, y.ts) / 2.0 } else { (edge + x.v) * apart(x.ts, t.to) / 2.0 }
+    t.high = t.to
+}
+
+// ---- ranges ----
+
+/// What a range command asks for.
+pub struct Ask {
+    from: u64 = 0
+    to: u64 = 0
+    latest: bool = false // with the bucket that a rule is still filling
+    count: u64 = std.u64.MAX
+    at: Vec<u64> = []    // only these times, in order, if there are any
+    picky: bool = false  // only values from `low` to `high`
+    low: f64 = 0.0
+    high: f64 = 0.0
+    sums: Vec<u8> = []   // how to sum up, one value for each in a row
+    span: u64 = 0
+    align: u64 = 0
+    stamp: u64 = 0       // which time a bucket goes by, counted from where it begins
+    empty: bool = false  // tell of empty buckets too
+}
+
+/// The beginning of the bucket that a moment lies in. Buckets are counted from `align`, so the first
+/// one can begin before time does: then this is a very large number, see `whole`.
+@inline @overflow(wrap)
+fn bucket_of(ts: u64, span: u64, align: u64) -> u64 {
+    let n = span.to_i64()
+    ts - (((ts - align).to_i64() % n + n) % n).to_u64()
+}
+
+/// The same for all to see: nothing is before zero.
+@inline
+fn whole(ts: u64) -> u64 { if ts > MOST_TIME { 0 } else { ts } }
+
+/// Whether some of these times lie between two others.
+fn any_within(v: Vec<u64>, from: u64, to: u64) -> bool {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < from { lo = mid + 1 } else { hi = mid } }
+    lo < v.len() && v[lo] <= to
+}
+
+@inline
+fn Ask.wants(q: Ask, s: Sample) -> bool { (q.at.len() == 0 || any_within(q.at, s.ts, s.ts)) && (!q.picky || (s.v >= q.low && s.v <= q.high)) }
+
+/// Goes through the samples from `from` to `to` that a query wants, until `f` has enough.
+fn Series.each(s: Series, q: Ask, from: u64, to: u64, back: bool, f: Sample -> bool) {
+    let low = std.num.max(from, s.oldest())
+    if s.n == 0 || low > to { return }
+    let first = s.seek(low)
+    let last = s.seek(to)
+    let buf: Vec<Sample> = []
+    for i in 0..last + 1 - first {
+        let k = if back { last - i } else { first + i }
+        if q.at.len() > 0 && !any_within(q.at, s.chunks[k].first.ts, s.chunks[k].last.ts) { continue }
+        let r = Samples.new()
+        while r.next(s.chunks[k]) {
+            if r.now.ts < low || !q.wants(r.now) { if r.now.ts > to { break }; continue }
+            if r.now.ts > to { break }
+            if back { buf.push(r.now) } else if !f(r.now) { return }
+        }
+        while buf.try_pop() is .Some(x) { if !f(x) { return } }
+    }
+}
+
+/// Up to two numbers next to a moment, the nearest first: before it, or from it on.
+struct Beside { n: u64, a: Sample, b: Sample }
+
+fn Series.near(s: Series, q: Ask, ts: u64, back: bool) -> Beside {
+    let near = Beside { n: 0, a: Sample { ts: 0, v: 0.0 }, b: Sample { ts: 0, v: 0.0 } }
+    if back && ts == 0 { return near }
+    s.each(q, if back { 0 } else { ts }, if back { ts - 1 } else { std.u64.MAX }, back) { x =>
+        if x.v.is_nan() { return true }
+        if near.n == 0 { near.a = x } else { near.b = x }
+        near.n += 1
+        near.n < 2
+    }
+    near
+}
+
+/// Buckets on their way from samples to rows.
+struct Buckets {
+    sums: Vec<Tally>
+    has: Vec<bool>   // which of them have been given anything in this bucket
+    row: Vec<f64>
+    back: bool
+    twa: bool
+    open: bool       // there has been a sample
+    at: u64          // the bucket that is being filled, and where the next one begins
+    end: u64
+    seen: Option<Sample> // the last number so far
+    left: u64        // how many empty buckets there may still be
+}
+
+/// Empty buckets that one command may tell of. They are made of nothing, so that a few bytes could
+/// ask for any number of them.
+const MOST_EMPTY: u64 = 4_194_304
+
+fn Buckets.new(q: Ask, back: bool, left: u64) -> Buckets {
+    let sums: Vec<Tally> = []
+    for h in q.sums { sums.push(Tally.new(h, back)) }
+    let n = sums.len()
+    Buckets { sums: move sums, has: Vec.filled(n, false), row: Vec.filled(n, 0.0), back, twa: q.sums.contains(SUM_TWA), open: false, at: 0, end: 0, seen: .None, left }
+}
+
+/// Where a bucket begins and ends within what was asked for.
+@inline
+fn part_from(q: Ask, at: u64) -> u64 { std.num.max(at, q.from) }
+@inline @overflow(wrap)
+fn part_to(q: Ask, at: u64) -> u64 { std.num.min(at + q.span, q.to) }
+
+@overflow(wrap)
+fn Buckets.take(mut b: Buckets, s: Series, q: Ask, x: Sample, f: (u64, [f64]) -> bool) -> bool {
+    let now = bucket_of(x.ts, q.span, q.align)
+    if !b.open {
+        // Empty buckets between where the query begins and the first sample.
+        let edge = bucket_of(if b.back { q.to } else { q.from }, q.span, q.align)
+        if q.empty && edge <= MOST_TIME {
+            if !b.back && edge < now { if !b.gap(s, q, edge, now - q.span, true, .None, f) { return false } }
+            if b.back && now + q.span <= edge { if !b.gap(s, q, now + q.span, edge, true, .None, f) { return false } }
+        }
+        b.open = true
+        b.start(q, now)
+        if b.twa {
+            let near = s.near(q, if b.back { x.ts + 1 } else { x.ts }, !b.back)
+            if near.n > 0 { for t in mut b.sums { if t.how == SUM_TWA { t.reach(near.a) } } }
+        }
+    } else if (if b.back { x.ts < b.at } else { x.ts >= b.end }) {
+        let left: Option<Sample> = .None // the last sample in the bucket goes along to the next
+        for i in 0..b.sums.len() {
+            if b.sums[i].how != SUM_TWA { continue }
+            if b.sums[i].takes(x.v) { b.sums[i].leave(x) }
+            if b.has[i] { left = .Some(Sample { ts: b.sums[i].ts, v: b.sums[i].b }) }
+        }
+        if !b.close(s, q, f) { return false }
+        if q.empty {
+            if !b.back && b.end < now { if !b.gap(s, q, b.end, now - q.span, false, .Some(x), f) { return false } }
+            if b.back && b.end >= now + 3 * q.span { if !b.gap(s, q, now + q.span, b.end - 2 * q.span, false, .Some(x), f) { return false } }
+        }
+        b.start(q, now)
+        if left is .Some(y) { for t in mut b.sums { if t.how == SUM_TWA { t.reach(y) } } }
+    }
+    for i in 0..b.sums.len() { if b.sums[i].takes(x.v) { b.sums[i].add(x.ts, x.v); b.has[i] = true } }
+    if !x.v.is_nan() { b.seen = .Some(x) }
+    true
+}
+
+@overflow(wrap)
+fn Buckets.start(mut b: Buckets, q: Ask, at: u64) {
+    b.at = whole(at)
+    b.end = at + q.span
+    for t in mut b.sums { if t.how == SUM_TWA { t.bound(part_from(q, b.at), std.num.min(b.end, q.to)) } }
+}
+
+/// Ends the bucket that is open, and tells of it if there is anything to tell.
+@overflow(wrap)
+fn Buckets.close(mut b: Buckets, s: Series, q: Ask, f: (u64, [f64]) -> bool) -> bool {
+    let any = b.has.contains(true)
+    if any || q.empty {
+        let twa: Option<f64> = .None
+        for i in 0..b.sums.len() {
+            b.row[i] = if b.has[i] { b.sums[i].value() } else if b.sums[i].how != SUM_TWA { b.sums[i].nothing() } else {
+                if twa.is_none() {
+                    let from = part_from(q, b.at)
+                    let to = part_to(q, b.at)
+                    twa = .Some(bridge(from, to, s.near(q, from, true), s.near(q, to, false)))
+                }
+                twa ?? 0.0
+            }
+        }
+        if !any { if b.left < 64 { b.left = 0; return false }; b.left -= 64 }
+        if !f(b.at + q.stamp, b.row) { return false }
+    }
+    for i in 0..b.sums.len() { b.sums[i].clear(); b.has[i] = false }
+    true
+}
+
+/// Tells of the empty buckets from `low` to `high`. At the `edge` of what was asked for there are only
+/// any if there is a sample on their other side as well. `next` is the sample behind the gap.
+@overflow(wrap)
+fn Buckets.gap(mut b: Buckets, s: Series, q: Ask, low: u64, high: u64, edge: bool, next: Option<Sample>, f: (u64, [f64]) -> bool) -> bool {
+    let at = if b.back { high } else { low }
+    let old = Beside { n: 0, a: Sample { ts: 0, v: 0.0 }, b: Sample { ts: 0, v: 0.0 } }
+    let new = Beside { n: 0, a: old.a, b: old.b }
+    let known = false
+    // The bucket that a rule is still filling is not among the samples of the series, so it is no neighbour.
+    let newest = s.chunks[s.chunks.len() - 1].last.ts
+    if next is .Some(x) { if b.seen is .Some(y) { if !x.v.is_nan() && x.ts <= newest && y.ts <= newest {
+        known = true
+        old.n = 1
+        new.n = 1
+        old.a = if b.back { x } else { y }
+        new.a = if b.back { y } else { x }
+    } } }
+    if !known && (edge || b.twa) {
+        old = s.near(q, part_from(q, at), true)
+        new = s.near(q, part_from(q, at), false)
+        if edge && (old.n == 0 || new.n == 0) { return true }
+        if b.left < 64 { b.left = 0; return false }
+        b.left -= 64
+    }
+    for t in mut b.sums {
+        if t.how != SUM_LAST || (!b.back && !t.a.is_nan()) { continue }
+        // Nothing older has been seen when going back in time.
+        let x = if known { old } else { s.near(q, low, true) }
+        t.a = if x.n > 0 { x.a.v } else { NOTHING }
+        t.ts = if x.n > 0 { x.a.ts } else { 0 }
+    }
+    for i in 0..b.sums.len() { b.row[i] = b.sums[i].nothing() }
+    let n = (high - low) / q.span + 1
+    if n > b.left && q.count > b.left { b.left = 0; return false }
+    for i in 0..n {
+        if b.left == 0 { return false }
+        b.left -= 1
+        let now = if b.back { at - i * q.span } else { at + i * q.span }
+        if b.twa { let x = bridge(part_from(q, now), part_to(q, now), old, new); for j in 0..b.sums.len() { if b.sums[j].how == SUM_TWA { b.row[j] = x } } }
+        if !f(now + q.stamp, b.row) { return false }
+    }
+    true
+}
+
+@overflow(wrap)
+fn Buckets.finish(mut b: Buckets, s: Series, q: Ask, f: (u64, [f64]) -> bool) {
+    let edge = bucket_of(if b.back { q.from } else { q.to }, q.span, q.align)
+    if !b.open {
+        let low = if b.back { edge } else { bucket_of(q.from, q.span, q.align) }
+        let high = if b.back { bucket_of(q.to, q.span, q.align) } else { edge }
+        if q.empty && low <= high && high <= MOST_TIME { let _ = b.gap(s, q, low, high, true, .None, f) }
+        return
+    }
+    if b.twa {
+        for i in 0..b.sums.len() {
+            if b.sums[i].how != SUM_TWA || !b.has[i] { continue }
+            let near = s.near(q, if b.back { b.sums[i].ts } else { b.sums[i].ts + 1 }, b.back)
+            if near.n > 0 { b.sums[i].leave(near.a) }
+        }
+    }
+    let at = bucket_of(b.at, q.span, q.align)
+    if !b.close(s, q, f) || !q.empty || at > MOST_TIME || edge > MOST_TIME { return }
+    if !b.back && at < edge { let _ = b.gap(s, q, at + q.span, edge, true, .None, f) }
+    if b.back && at > edge { let _ = b.gap(s, q, edge, at - q.span, true, .None, f) }
+}
+
+/// The mean by time where there is no sample, from those around: `old` before and `new` after.
+@overflow(wrap)
+fn bridge(from: u64, to: u64, old: Beside, new: Beside) -> f64 {
+    if old.n > 0 && new.n > 0 {
+        let rise = new.a.v - old.a.v
+        let time = apart(old.a.ts, new.a.ts)
+        let x = old.a.v + apart(old.a.ts, from) * rise / time
+        let y = old.a.v + apart(old.a.ts, to) * rise / time
+        return (x + y) / 2.0
+    }
+    // With samples on one side only, the line goes on level for half the distance of the last two.
+    if new.n > 1 {
+        let step = new.b.ts - new.a.ts
+        return if to + step / 2 <= new.a.ts { NOTHING } else { new.a.v }
+    }
+    if old.n > 1 {
+        let step = old.a.ts - old.b.ts
+        return if old.a.ts + step / 2 <= from { NOTHING } else { old.a.v }
+    }
+    NOTHING
+}
+
+/// Goes through the rows of a query for this series, until `f` has enough. `now` is the bucket that
+/// a rule is still filling, if that was asked for. False if there are too many empty buckets.
+fn Series.rows(s: Series, q: Ask, back: bool, now: Option<Sample>, mut left: u64, f: (u64, [f64]) -> bool) -> bool {
+    let b = Buckets.new(q, back, left)
+    let row: [f64; 1] = [0.0]
+    let more = true
+    let extra = now
+    if extra is .Some(x) { if x.ts < std.num.max(q.from, s.oldest()) || x.ts > q.to || !q.wants(x) { extra = .None } }
+    s.all_of(q, back, extra) { x =>
+        if q.sums.len() == 0 { row[0] = x.v; more = f(x.ts, row) } else { more = b.take(s, q, x, f) }
+        more
+    }
+    if more && q.sums.len() > 0 { b.finish(s, q, f) }
+    let ok = b.left > 0
+    left = b.left
+    ok
+}
+
+/// What a query wants of a series, and one sample that is newer than all of it.
+fn Series.all_of(s: Series, q: Ask, back: bool, extra: Option<Sample>, f: Sample -> bool) {
+    if back { if extra is .Some(x) { if !f(x) { return } } }
+    let more = true
+    s.each(q, q.from, q.to, back) { x => more = f(x); more }
+    if more && !back { if extra is .Some(x) { let _ = f(x) } }
+}

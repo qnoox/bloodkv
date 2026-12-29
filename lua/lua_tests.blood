@@ -655,6 +655,7 @@ priv fn push_value_digest(mut out: std.bytes.Bytes, v: Value) {
             }
         },
         .Function => out.push_byte(0x07),
+        .Thread => out.push_byte(0x08),
     }
 }
 
@@ -1248,7 +1249,7 @@ test "VMs are isolated, recover after errors, omit unsafe globals, and skip disc
     assert Value.is_nil(b.eval("return math.custom")?)
     assert_err_kind(try a.eval("error('oops')"), .Runtime, "oops")
     assert a.eval("return shared")? == .Num(123.0)
-    assert eval("return io == nil and os == nil and debug == nil and package == nil and dofile == nil and loadfile == nil and load == nil and loadstring == nil")? == .Bool(true)
+    assert eval("return io == nil and os == nil and debug == nil and package == nil and dofile == nil and loadfile == nil and string.dump == nil")? == .Bool(true)
     let chunk = compile("local t = {}; t.self = t; return 42, t")?
     assert a.run(chunk)? == .Num(42.0)
     assert_err_kind(try a.run_all(chunk), .Runtime, "cyclic table")
@@ -1587,6 +1588,7 @@ test "GC compacts dead arenas and prototypes while interned strings stay dedupli
     assert_limit("local t = {}; for i = 1, 500 do t[i] = 'unique_' .. i .. '_' .. string.rep('x', 20) end", box_limits(200_000, 4_096), MSG_MAX_MEM)
 
     let vm_p = Vm.new()?
+    let p_own = vm_p.state.protos.len()
     let chunk = compile("local x = 1; return x + 2")?
     let _ = vm_p.run(chunk)?
     let p_after = vm_p.state.protos.len()
@@ -1596,10 +1598,10 @@ test "GC compacts dead arenas and prototypes while interned strings stay dedupli
     assert vm_p.state.budget.mem_bytes <= m_after + 20 * 32
     for i in 0..10 { let _ = vm_p.eval("local function f() return $i end; return f()")? }
     vm_p.collect()
-    assert vm_p.state.protos.len() == 0
+    assert vm_p.state.protos.len() == p_own
     let _ = vm_p.eval("function outer(a) return function(b) return a + b end end")?
     vm_p.collect()
-    assert vm_p.state.protos.len() == 2
+    assert vm_p.state.protos.len() == p_own + 2
     assert vm_p.eval("return outer(40)(2)")? == .Num(42.0)
 }
 
@@ -2475,13 +2477,13 @@ test "chained calls after multiline strings use the closing token line" {
     assert_err_kind(
         try eval("${prefix}f [[\na\nb]]\n(1)"),
         .Syntax,
-        "expected assignment or function call",
+        "syntax error near '<eof>'",
         "long string followed by newline and (1)",
     )
     assert_err_kind(
         try eval("${prefix}f \"a\\\nb\"\n(1)"),
         .Syntax,
-        "expected assignment or function call",
+        "syntax error near '<eof>'",
         "escaped-newline string followed by newline and (1)",
     )
     let separate = "local n = 0\nlocal function f(s) n = 1; return function() n = 99 end end\nf [[\na\nb]]\n(function() n = n + 10 end)()\nreturn n"
@@ -2656,9 +2658,9 @@ test "tostring returns the raw first result of __tostring while print and format
     }
 }
 
-test "missing field call hint clears when the stack shrinks or unwinds" {
+test "a call of nil is about what was called, not about a field read before" {
     assert_runtime("local t = {}; t.missing()", "attempt to call field 'missing' (a nil value)")
-    assert_runtime("local t = {}; t:missing()", "attempt to call field 'missing' (a nil value)")
+    assert_runtime("local t = {}; t:missing()", "attempt to call method 'missing' (a nil value)")
     let cleared_cases = [
         "local t = {}; local x = t.missing; (nil)()",
         "local t = {}; local x = t.missing; x = nil; x()",
@@ -2672,7 +2674,7 @@ test "missing field call hint clears when the stack shrinks or unwinds" {
         match try eval(source) {
             .Err(Error { kind, message }) => {
                 assert kind == .Runtime
-                assert message.contains("attempt to call a nil value")
+                assert message.contains("attempt to call a nil value") || message.contains("attempt to call local 'x' (a nil value)")
                 assert !message.contains("missing")
             },
             .Ok => std.r#test.fail_msg("expected runtime error for: ${source}"),
@@ -2712,14 +2714,14 @@ test "__call chains resolve iteratively with proper tail calls and no leaked mem
         "local t = setmetatable({}, { __call = type }); local function forward() return t() end; return forward()",
         "table",
     )
-    assert_runtime("local t = setmetatable({}, { __call = 42 }); return t()", "attempt to call a number value")
+    assert_runtime("local t = setmetatable({}, { __call = 42 }); return t()", "attempt to call local 't' (a table value)")
 
     let cycle_vm = Vm.new()?
     let _ = cycle_vm.eval("cycle = {}; setmetatable(cycle, { __call = cycle }); bad = setmetatable({}, { __call = 42 })")?
     let baseline_memory = cycle_vm.state.budget.mem_bytes
     assert_err_kind(try cycle_vm.call("cycle", []), .Runtime, "loop in call")
     assert cycle_vm.state.budget.mem_bytes == baseline_memory
-    assert_err_kind(try cycle_vm.call("bad", []), .Runtime, "attempt to call a number value")
+    assert_err_kind(try cycle_vm.call("bad", []), .Runtime, "attempt to call a table value")
     assert cycle_vm.state.budget.mem_bytes == baseline_memory
 
     let call_vm = Vm.new()?
@@ -2807,7 +2809,7 @@ test "load_chunk preflights string bucket growth and refunds unfinished prototyp
     let proto_bytes = 0
     let payload_bytes = 0
     for proto in chunk.protos {
-        proto_bytes += proto_storage_bytes(proto.code.len(), proto.consts.len(), proto.upvals.len())
+        proto_bytes += proto_storage_bytes(proto.code.len(), proto.consts.len(), proto.upvals.len(), names_bytes(proto.vars, proto.upval_names))
         for constant in proto.consts {
             if constant is .Str(bytes) {
                 if find_string(mut state, bytes)? is .None {
@@ -3523,6 +3525,10 @@ test "what cannot be known about a program is not claimed" {
         "redis['call']('get', 'x')",
         "_G.redis.call('get', 'x')",
         "return pcall(redis.call, 'get', 'x')",
+        "return loadstring(ARGV[1])()",
+        "return load(ARGV[1])",
+        "return coroutine.wrap(redis.call)('get', 'x')",
+        "coroutine.yield()",
         "local f = redis.call or 1 return f('get', 'x')",
         "return ({ redis.call })[1]('get', 'x')",
         "return setmetatable({}, { __index = redis.call }).x",

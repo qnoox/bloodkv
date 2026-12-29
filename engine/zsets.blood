@@ -163,7 +163,7 @@ fn Shard.zset_grew(mut s: Shard, db: u64, i: u64, longest: u64) {
 
 fn Shard.zset_done(mut s: Shard, mut c: Call, i: u64, name: str) {
     if s.z_len(c.db, i) == 0 {
-        if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(c, k, N_ZSET, name) }
+        if s.hooks { let k = own(Keyed.key(s.ks[c.db].ents[i])); s.also(mut c, k, N_ZSET, name) }
         s.drop_at(mut c, i, N_GENERIC, "del")
     } else { s.changed(mut c, i, N_ZSET, name) }
 }
@@ -242,8 +242,10 @@ fn cmd_zincrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let m = a.get(3)
     let i = s.zset_for(mut c, key_at(c.h, a, 1), member_size(m))?
     let found = s.z_find(c.db, i, m)
-    let y = (if found is .Some(at) { s.z_score(c.db, i, at) } else { 0.0 }) + x
+    let was = if found is .Some(at) { s.z_score(c.db, i, at) } else { 0.0 }
+    let y = was + x
     if y.is_nan() { fail Bad { msg: NAN_SCORE } }
+    if found.is_some() && y == was { o.float(y); return }
     if found is .Some(at) { s.z_move(c.db, i, at, m, y) } else { s.z_add(c.db, i, m, y) }
     s.zset_grew(c.db, i, m.len())
     s.changed(mut c, i, N_ZSET, "zincr")
@@ -543,6 +545,138 @@ fn cmd_zmpop(mut w: World, mut c: Call, a: Args, mut o: Out, at: u64, wait: Opti
     if wait is .Some(ms) { c.or_wait(mut o, ms) } else { o.nil_arr() }
 }
 
+/// `COUNT n` at the end of `ZMOVE` and `BZMOVE`.
+fn move_count(a: Args, at: u64, none: u64) -> u64 fails { Bad } {
+    if a.n() == at { return none }
+    if a.n() != at + 2 || !a.is(at, b"count") { fail Bad { msg: SYNTAX } }
+    let n = parse_int(a.get(at + 1)) ?? 0
+    if n <= 0 { fail Bad { msg: "ERR count should be greater than 0" } }
+    n.to_u64()
+}
+
+/// `ZMOVE src dst MIN|MAX|BYSCORE lo hi [COUNT n]`, and `BZMOVE src dst MIN|MAX timeout [COUNT n]`.
+fn cmd_zmove(mut w: World, mut c: Call, a: Args, mut o: Out, blocks: bool) fails { Bad } {
+    let max = a.is(3, b"max")
+    let by = !blocks && a.is(3, b"byscore")
+    if !max && !by && !a.is(3, b"min") { fail Bad { msg: SYNTAX } }
+    if by && a.n() < 6 { fail Bad { msg: "ERR wrong number of arguments for '${lower(a.get(0))}' command" } }
+    let lo = if by { score_edge(a.get(4))? } else { score_edge(b"0")? }
+    let hi = if by { score_edge(a.get(5))? } else { score_edge(b"0")? }
+    let ms = if blocks { wait_time(a.get(4))? } else { 0 }
+    let most = move_count(a, if by { 6 } else if blocks { 5 } else { 4 }, if by { std.i64.MAX.to_u64() } else { 1 })?
+    let src = hashed(w.sk, a.get(1))
+    let dst = hashed(w.sk, a.get(2))
+    let j = w.pick(src.h)
+    let q = w.pick(dst.h)
+    w.settle(mut c, a, 1, 3)
+    let same = src.k.eq(dst.k)
+    let .Some(i) = w.held[j][0].edit(mut c, src, .ZSet)? else { if blocks && !same { c.or_wait(mut o, ms) } else { o.nil_arr() }; return }
+    if w.held[q][0].find(mut c, dst) is .Some(e) {
+        if w.held[q][0].ks[c.db].ents[e].kind != .ZSet { fail Bad { msg: WRONGTYPE } }
+    }
+    let from: u64 = 0
+    let have = w.held[j][0].z_len(c.db, i)
+    if by {
+        from = w.held[j][0].z_edge(c.db, i, lo, false, false)
+        let to = w.held[j][0].z_edge(c.db, i, hi, false, true)
+        have = if from < to { to - from } else { 0 }
+    }
+    let n = std.num.min(have, most)
+    if same || n == 0 { o.nil_arr(); return }
+    let v: Vec<(Vec<u8>, f64)> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let p = if max { w.held[j][0].z_len(c.db, i) - 1 } else { from }
+        let (m, x) = w.held[j][0].ranked(c.db, i, p)
+        v.push((own(m), x))
+        w.held[j][0].z_cut(c.db, i, w.held[j][0].z_place(c.db, i, p))
+    }
+    w.held[j][0].zset_done(mut c, i, if by { "zrem" } else if max { "zpopmax" } else { "zpopmin" })
+    w.z_arrive(mut c, dst, v, mut o)?
+}
+
+/// Where the member of rank `p` is kept.
+fn Shard.z_place(s: Shard, db: u64, i: u64, p: u64) -> Slot {
+    if s.is_packed(db, i) { return s.z_slot(db, i, p) }
+    let id = s.hid(db, i)
+    s.z_slot(db, i, s.zsets.items[id].id_at(s.zsets.items[id].at_rank(p)))
+}
+
+/// The member of rank `p` and its score.
+fn Shard.ranked(s: Shard, db: u64, i: u64, p: u64) -> ([u8], f64) from { s } {
+    if s.is_packed(db, i) { return s.z_at(db, i, p) }
+    let id = s.hid(db, i)
+    s.z_at(db, i, s.zsets.items[id].id_at(s.zsets.items[id].at_rank(p)))
+}
+
+/// Puts members that were taken from another sorted set into the one at `k`, and shows them.
+fn World.z_arrive(mut w: World, mut c: Call, k: K, v: Vec<(Vec<u8>, f64)>, mut o: Out) fails { Bad } {
+    let q = w.pick(k.h)
+    let bytes = index_size(v.len())
+    let longest: u64 = 0
+    for x in v { bytes += member_size(x.0); longest = std.num.max(longest, x.0.len()) }
+    let e = w.held[q][0].zset_for(mut c, k, bytes)?
+    let new = false
+    o.arr(v.len())
+    for x in v {
+        o.arr(2)
+        o.bulk(x.0)
+        o.float(x.1)
+        match w.held[q][0].z_find(c.db, e, x.0) {
+            .Some(at) => if w.held[q][0].z_score(c.db, e, at) != x.1 { w.held[q][0].z_move(c.db, e, at, x.0, x.1); new = true }
+            .None => { w.held[q][0].z_add(c.db, e, x.0, x.1); new = true }
+        }
+    }
+    w.held[q][0].zset_grew(c.db, e, longest)
+    if new { w.held[q][0].changed(mut c, e, N_ZSET, "zadd") }
+}
+
+/// `ZMOVEMEMBER src dst [NX|XX] MEMBERS n member ...`: those named, unless what the destination has
+/// already is against it.
+fn cmd_zmovemember(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let nx = false
+    let xx = false
+    let first: u64 = 0
+    let n: u64 = 0
+    let i: u64 = 3
+    while i < a.n() {
+        if a.is(i, b"nx") && !nx { nx = true }
+        else if a.is(i, b"xx") && !xx { xx = true }
+        else if a.is(i, b"members") && first == 0 && i + 1 < a.n() {
+            let x = parse_int(a.get(i + 1)) ?? 0
+            if x <= 0 { fail Bad { msg: "ERR Number of members must be a positive integer" } }
+            first = i + 2
+            if x.to_u64() > a.n() - first { fail Bad { msg: "ERR The `num-members` parameter must match the number of arguments" } }
+            n = x.to_u64()
+            i += n + 1
+        } else { fail Bad { msg: SYNTAX } }
+        i += 1
+    }
+    if first == 0 { fail Bad { msg: "ERR Mandatory argument MEMBERS is missing" } }
+    if nx && xx { fail Bad { msg: "ERR XX and NX options at the same time are not compatible" } }
+    let src = hashed(w.sk, a.get(1))
+    let dst = hashed(w.sk, a.get(2))
+    let j = w.pick(src.h)
+    let q = w.pick(dst.h)
+    w.settle(mut c, a, 1, 3)
+    let .Some(i) = w.held[j][0].edit(mut c, src, .ZSet)? else { o.nil_arr(); return }
+    let there = w.held[q][0].find(mut c, dst)
+    if there is .Some(e) { if w.held[q][0].ks[c.db].ents[e].kind != .ZSet { fail Bad { msg: WRONGTYPE } } }
+    if src.k.eq(dst.k) { o.nil_arr(); return }
+    let v: Vec<(Vec<u8>, f64)> = []
+    for p in first..(first + n) {
+        let m = a.get(p)
+        let .Some(at) = w.held[j][0].z_find(c.db, i, m) else { continue }
+        let has = if there is .Some(e) { w.held[q][0].z_find(c.db, e, m).is_some() } else { false }
+        if (nx && has) || (xx && !has) { continue }
+        v.push((own(m), w.held[j][0].z_score(c.db, i, at)))
+        w.held[j][0].z_cut(c.db, i, at)
+        if w.held[j][0].z_len(c.db, i) == 0 { break }
+    }
+    if v.len() == 0 { o.nil_arr(); return }
+    w.held[j][0].zset_done(mut c, i, "zrem")
+    w.z_arrive(mut c, dst, v, mut o)?
+}
+
 fn cmd_zrandmember(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let with = false
     if a.n() == 4 { if a.is(3, b"withscores") { with = true } else { fail Bad { msg: SYNTAX } } }
@@ -614,7 +748,8 @@ fn merge_score(agg: u8, a: f64, b: f64) -> f64 {
     if x.is_nan() { 0.0 } else { x }
 }
 
-fn weigh_score(x: f64, y: f64) -> f64 { let z = x * y; if z.is_nan() { 0.0 } else { z } }
+/// What a member with score `x` adds in a set with weight `y`. Counting, it is the weight.
+fn weigh_score(agg: u8, x: f64, y: f64) -> f64 { if agg == 3 { return y }; let z = x * y; if z.is_nan() { 0.0 } else { z } }
 
 /// `ZUNION`, `ZINTER`, `ZDIFF` and their STORE forms; `at` is where `numkeys` stands.
 fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, store: bool, mut with: bool, name: str) -> ZSet fails { Bad } {
@@ -634,7 +769,7 @@ fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, stor
             }
             i += n + 1
         } else if op != .Diff && a.is(i, b"aggregate") && i + 1 < a.n() {
-            agg = if a.is(i + 1, b"sum") { 0 } else if a.is(i + 1, b"min") { 1 } else if a.is(i + 1, b"max") { 2 } else { fail Bad { msg: SYNTAX } }
+            agg = if a.is(i + 1, b"sum") { 0 } else if a.is(i + 1, b"min") { 1 } else if a.is(i + 1, b"max") { 2 } else if a.is(i + 1, b"count") { 3 } else { fail Bad { msg: SYNTAX } }
             i += 2
         } else if !store && a.is(i, b"withscores") { with = true; i += 1 }
         else { fail Bad { msg: SYNTAX } }
@@ -665,7 +800,7 @@ fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, stor
             let .Some(f) = v[q] else { continue }
             for e in 0..f.n {
                 let (m, x) = w.zref_at(f, e)
-                let y = weigh_score(x, weights[q])
+                let y = weigh_score(agg, x, weights[q])
                 match r.d.find(w.sk, m) {
                     .Some(at) => { let z = merge_score(agg, r.d.ents[at].score, y); r.set_score(at, z) }
                     .None => r.add(w.sk, own(m), y)
@@ -678,14 +813,14 @@ fn World.zcombine(mut w: World, mut c: Call, a: Args, at: u64, op: Algebra, stor
     let .Some(b) = v[base] else { return r }
     for e in 0..b.n {
         let (m, x) = w.zref_at(b, e)
-        let y = weigh_score(x, weights[base])
+        let y = weigh_score(agg, x, weights[base])
         let keep = true
         for q in order {
             if q == base { continue }
             let hit: Option<f64> = if v[q] is .Some(f) { w.zref_find(f, m) } else { .None }
             if op == .Diff { if hit.is_some() { keep = false; break } } else {
                 let .Some(z) = hit else { keep = false; break }
-                y = merge_score(agg, y, weigh_score(z, weights[q]))
+                y = merge_score(agg, y, weigh_score(agg, z, weights[q]))
             }
         }
         if keep { r.add(w.sk, own(m), y) }

@@ -1,0 +1,955 @@
+/// Regular expressions whose search takes a time that only grows with the text, whatever the pattern is.
+///
+/// A pattern is read into a small tree and written out as steps. A search follows all ways through the steps
+/// at once and remembers where every character led, so most characters cost one look into a table. What is
+/// allowed and what it means is as in Rust's regex, which the JSON module of Redis uses.
+namespace engine
+
+@derive(Copy) pub enum Flaw {
+    Wrong // this is no regular expression
+    Large // it would take too much memory
+    Unknown // it asks for a property of characters that is not known here
+    Tired // the work that was allowed is used up
+}
+
+const PATTERN_MOST: u64 = 16_384 // bytes
+const NEST_MOST: u32 = 250 // the same as Rust's
+const STEPS_MOST: u64 = 30_000
+const FLIPS_MOST: u64 = 300_000 // in all sets of a pattern together
+const READ_MOST: u64 = 4_000_000 // work for reading one pattern
+const TABLE_MOST: u64 = 1_000_000 // bytes that a search may remember
+const CHARS: u32 = 0x11_0000
+
+// ---- sets of characters ----
+//
+// A set is the sorted list of places where it begins or ends: [97, 123] is a to z.
+
+/// Two sets as one: 0 is in either, 1 in both, 2 in the first only, 3 in one but not both.
+fn blend(a: [u32], b: [u32], op: u8) -> Vec<u32> {
+    let v: Vec<u32> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    let on = false
+    while i < a.len() || j < b.len() {
+        let x = if i < a.len() { a[i] } else { std.u32.MAX }
+        let y = if j < b.len() { b[j] } else { std.u32.MAX }
+        let at = std.num.min(x, y)
+        if x == at { i += 1 }
+        if y == at { j += 1 }
+        let p = i % 2 == 1
+        let q = j % 2 == 1
+        let now = match op { 0 => p || q, 1 => p && q, 2 => p && !q, _ => p != q }
+        if now != on { v.push(at); on = now }
+    }
+    v
+}
+
+fn has_char(s: [u32], c: u32) -> bool { below(s, c) % 2 == 1 }
+
+/// How many numbers of a sorted list are not above `x`.
+fn below(s: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = s.len()
+    while lo < hi { let m = (lo + hi) / 2; if s[m] <= x { lo = m + 1 } else { hi = m } }
+    lo
+}
+
+/// A set from stretches in any order, each the first and the last character.
+fn gather(move v: Vec<(u32, u32)>) -> Vec<u32> {
+    v.sort_by { a, b => a.0.cmp(b.0) }
+    let s: Vec<u32> = []
+    for (a, b) in v {
+        let n = s.len()
+        if n > 0 && s[n - 1] >= a { s[n - 1] = std.num.max(s[n - 1], b + 1) } else { s.push(a); s.push(b + 1) }
+    }
+    s
+}
+
+/// The next number of a table in unicode.blood: five bits in each letter, the lowest first. A letter of the
+/// upper half says that more follow.
+fn table_num(t: [u8], mut at: u64) -> u32 {
+    let n: u32 = 0
+    let by: u32 = 1
+    loop {
+        let c = t[at]
+        at += 1
+        let x: u32 = if c >= 'a' { c.to_u32() - 71 } else if c >= 'A' { c.to_u32() - 65 } else if c >= '0' { c.to_u32() + 4 } else if c == '+' { 62 } else { 63 }
+        n += (x % 32) * by
+        if x < 32 { return n }
+        by *= 32
+    }
+}
+
+/// The characters of a table whose number passes.
+fn picked(t: [u8], ok: u32 -> bool) -> Vec<u32> {
+    let s: Vec<u32> = []
+    let at: u64 = 0
+    let c: u32 = 0
+    while at < t.len() {
+        let k = table_num(t, mut at)
+        let n = table_num(t, mut at)
+        if ok(k) { let l = s.len(); if l > 0 && s[l - 1] == c { s[l - 1] = c + n } else { s.push(c); s.push(c + n) } }
+        c += n
+    }
+    s
+}
+
+/// The number of a name in a list like "lu/uppercaseletter ll/lowercaseletter".
+fn name_at(list: str, name: str) -> Option<u32> {
+    let i: u32 = 0
+    for l in list.split(" ") {
+        for n in l.split("/") { if n == name { return .Some(i) } }
+        i += 1
+    }
+    .None
+}
+
+/// All characters of a kind: 0 to 29 are the kinds that Unicode has, the rest stands for several.
+fn of_kind(k: u32) -> Vec<u32> {
+    let (a, b): (u32, u32) = match k { 30 => (26, 29), 31 => (1, 5), 32 => (1, 3), 33 => (6, 8), 34 => (9, 11), 35 => (12, 18), 36 => (19, 22), 37 => (23, 25), _ => (k, k) }
+    let s = picked(std.bytes.of_str(KINDS), { x => x >= a && x <= b })
+    if k == 30 { blend(s, of_kind(0), 0) } else { s }
+}
+
+/// `\d`, `\s` and `\w`; `wide` is for all of Unicode, otherwise for ASCII.
+fn of_letter(c: u32, wide: bool) -> Vec<u32> {
+    if c == 'd' { return if wide { of_kind(9) } else { [48, 58] } }
+    if c == 's' { return if wide { [9, 14, 32, 33, 0x85, 0x86, 0xA0, 0xA1, 0x1680, 0x1681, 0x2000, 0x200B, 0x2028, 0x202A, 0x202F, 0x2030, 0x205F, 0x2060, 0x3000, 0x3001] } else { [9, 14, 32, 33] } }
+    if !wide { return [48, 58, 65, 91, 95, 96, 97, 123] }
+    // Letters, marks, digits, letters that are numbers, what joins words, and letters in circles.
+    let s = picked(std.bytes.of_str(KINDS), { x => x >= 1 && x <= 10 || x == 12 })
+    blend(s, [0x200C, 0x200E, 0x24B6, 0x24EA, 0x1F130, 0x1F14A, 0x1F150, 0x1F16A, 0x1F170, 0x1F18A], 0)
+}
+
+fn of_name(n: str) -> Option<Vec<u32>> {
+    let s: Vec<u32> = match n {
+        "alnum" => [48, 58, 65, 91, 97, 123]
+        "alpha" => [65, 91, 97, 123]
+        "ascii" => [0, 128]
+        "blank" => [9, 10, 32, 33]
+        "cntrl" => [0, 32, 127, 128]
+        "digit" => [48, 58]
+        "graph" => [33, 127]
+        "lower" => [97, 123]
+        "print" => [32, 127]
+        "punct" => [33, 48, 58, 65, 91, 97, 123, 127]
+        "space" => [9, 14, 32, 33]
+        "upper" => [65, 91]
+        "word" => [48, 58, 65, 91, 95, 96, 97, 123]
+        "xdigit" => [48, 58, 65, 71, 97, 103]
+        _ => return .None
+    }
+    .Some(move s)
+}
+
+// ---- reading a pattern ----
+
+@derive(Copy) enum Part {
+    Nil
+    Mode // flags for what follows, such as (?i)
+    One(u32) // a character of a set
+    Look(u8) // a place, see `holds`
+    Many(u32, u32, u32) // a part, how often at least and at most
+    Row(u32, u32) // one after another: a stretch of `links`
+    Any(u32, u32) // one of these
+}
+
+/// A part and how deep it nests.
+@derive(Copy) struct Knot { part: Part, tall: u32 }
+
+@derive(Copy) struct Flags { fold: bool, lines: bool, dots: bool, crlf: bool, spaced: bool, wide: bool }
+
+/// What a backslash stands for. A character that was written as a byte is marked.
+enum Sign { Char(u32, bool), Set(Vec<u32>), Look(u8) }
+
+struct Reader {
+    t: Vec<u32>
+    at: u64
+    f: Flags
+    parts: Vec<Part>
+    links: Vec<u32>
+    sets: Vec<Vec<u32>>
+    seen: Map<Vec<u32>, u32>
+    flips: u64
+    done: u64 // work
+    names: Vec<Vec<u32>>
+    words: Vec<u32> // \w, once it was needed
+    folds: Vec<(u32, u32)> // letters and the one they all stand for, once they were needed
+    backs: Vec<(u32, u32)> // the same the other way round
+}
+
+fn Reader.end(r: Reader) -> bool { r.at >= r.t.len() }
+fn Reader.now(r: Reader) -> u32 { if r.at < r.t.len() { r.t[r.at] } else { CHARS } }
+fn Reader.is(r: Reader, c: u32) -> bool { r.at < r.t.len() && r.t[r.at] == c }
+fn Reader.ahead(r: Reader, s: str) -> bool {
+    let i = r.at
+    for c in s.chars() { if i >= r.t.len() || r.t[i] != c { return false }; i += 1 }
+    true
+}
+fn Reader.skip(mut r: Reader, s: str) -> bool { if !r.ahead(s) { return false }; r.at += s.len(); true }
+
+fn is_blank(c: u32) -> bool { has_char(of_letter('s', true), c) }
+fn add_char(mut s: str, c: u32) { if std.text.Char.check(c) is .Some(x) { std.text.push_char(mut s, x) } }
+fn is_letter(c: u32) -> bool { if std.text.Char.check(c) is .Some(x) { std.text.is_alphabetic(x) } else { false } }
+
+/// Blanks and comments mean nothing after (?x).
+fn Reader.blank(mut r: Reader) {
+    if !r.f.spaced { return }
+    while !r.end() {
+        if r.is('#') { while !r.end() && !r.is('\n') { r.at += 1 } } else if !is_blank(r.now()) { return }
+        r.at += 1
+    }
+}
+
+fn Reader.work(mut r: Reader, n: u64) fails { Flaw } { r.done += n; if r.done > READ_MOST { fail .Large } }
+
+/// `blend` that is counted, and `of_kind` as well.
+fn Reader.blend(mut r: Reader, a: [u32], b: [u32], op: u8) -> Vec<u32> fails { Flaw } { r.work(a.len() + b.len() + 10)?; blend(a, b, op) }
+fn Reader.of_kind(mut r: Reader, k: u32) -> Vec<u32> fails { Flaw } { r.work(3000)?; of_kind(k) }
+
+fn Reader.next(mut r: Reader) -> u32 fails { Flaw } {
+    r.at += 1
+    r.blank()
+    if r.end() { fail .Wrong }
+    r.now()
+}
+
+/// The number of a set. Sets that are the same are kept once.
+fn Reader.keep(mut r: Reader, move s: Vec<u32>) -> Part fails { Flaw } {
+    if r.seen.lookup(s) is .Some(i) { return .One(i) }
+    r.flips += s.len()
+    if r.flips > FLIPS_MOST { fail .Large }
+    let i = r.sets.len().to_u32()
+    r.seen.insert(s.clone(), i)
+    r.sets.push(move s)
+    .One(i)
+}
+
+/// A set with every letter that differs from one in it by case only.
+fn Reader.folded(mut r: Reader, move s: Vec<u32>) -> Vec<u32> fails { Flaw } {
+    let more: Vec<(u32, u32)> = []
+    if !r.f.wide {
+        for c in 65..91u32 { if has_char(s, c) != has_char(s, c + 32) { more.push((c, c)); more.push((c + 32, c + 32)) } }
+        return r.blend(s, gather(move more), 0)?
+    }
+    if r.folds.len() == 0 { r.read_folds() }
+    let hits: Vec<u32> = []
+    for i in 0..s.len() / 2 {
+        let a = s[2 * i]
+        let b = s[2 * i + 1]
+        let j = first_of(r.folds, a)
+        while j < r.folds.len() && r.folds[j].0 < b { hits.push(r.folds[j].1); j += 1 }
+        j = first_of(r.backs, a)
+        while j < r.backs.len() && r.backs[j].0 < b { hits.push(r.backs[j].0); j += 1 }
+    }
+    r.work(s.len() + hits.len() * 10 + 10)?
+    if hits.len() == 0 { return s }
+    hits.sort()
+    let last = CHARS
+    for h in hits {
+        if h == last { continue }
+        last = h
+        more.push((h, h))
+        let j = first_of(r.backs, h)
+        while j < r.backs.len() && r.backs[j].0 == h { more.push((r.backs[j].1, r.backs[j].1)); j += 1 }
+    }
+    r.blend(s, gather(move more), 0)?
+}
+
+fn first_of(v: [(u32, u32)], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi { let m = (lo + hi) / 2; if v[m].0 < x { lo = m + 1 } else { hi = m } }
+    lo
+}
+
+fn Reader.read_folds(mut r: Reader) {
+    let t = std.bytes.of_str(FOLDS)
+    let at: u64 = 0
+    let c: u32 = 0
+    while at < t.len() {
+        c += table_num(t, mut at)
+        let n = table_num(t, mut at)
+        let by = table_num(t, mut at)
+        let down = table_num(t, mut at) == 1
+        let far = table_num(t, mut at)
+        for _ in 0..n { r.folds.push((c, if down { c - far } else { c + far })); c += by }
+    }
+    for (a, b) in r.folds { r.backs.push((b, a)) }
+    r.backs.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// A set as it is meant: with letters of either case after (?i), turned round, and only ASCII after (?-u).
+fn Reader.meant(mut r: Reader, move s: Vec<u32>, not: bool) -> Vec<u32> fails { Flaw } {
+    if r.f.fold { s = r.folded(move s)? }
+    if not { s = r.blend([0, if r.f.wide { CHARS } else { 256 }], s, 2)? }
+    if !r.f.wide && s.len() > 0 && s[s.len() - 1] > 128 { fail .Wrong }
+    s
+}
+
+fn Reader.letter_set(mut r: Reader, c: u32) -> Vec<u32> fails { Flaw } {
+    let low = if c < 97 { c + 32 } else { c }
+    let s = if low == 'w' && r.f.wide {
+        if r.words.len() == 0 { r.work(3000)?; r.words = of_letter(low, true) }
+        r.words.clone()
+    } else { r.work(if low == 'd' { 3000 } else { 100 })?; of_letter(low, r.f.wide) }
+    if low == c { return s }
+    if !r.f.wide { fail .Wrong }
+    blend([0, CHARS], s, 2)
+}
+
+fn Reader.group(mut r: Reader, deep: u32) -> Knot fails { Flaw } {
+    if deep > NEST_MOST { fail .Wrong }
+    let old = r.f
+    let row: Vec<Knot> = []
+    let any: Vec<Knot> = []
+    loop {
+        r.blank()
+        if r.end() { if deep > 0 { fail .Wrong }; break }
+        let c = r.now()
+        if c == ')' { if deep == 0 { fail .Wrong }; r.at += 1; break }
+        if c == '(' { row.push(r.opened(deep)?); continue }
+        if c == '|' { any.push(r.join(row, false)); row.clear(); r.at += 1; continue }
+        if c == '*' || c == '+' || c == '?' || c == '{' {
+            let x = row.pop() catch { NotFound { .. } => fail .Wrong }
+            if x.part is .Mode { fail .Wrong }
+            row.push(r.repeated(x, c)?)
+            continue
+        }
+        if c == '[' { let (s, tall) = r.class(1)?; row.push(Knot { part: r.keep(move s)?, tall }); continue }
+        r.at += 1
+        let p: Part = if c == '.' {
+            if !r.f.wide { fail .Wrong }
+            r.keep(if r.f.dots { [0, CHARS] } else if r.f.crlf { [0, 10, 11, 13, 14, CHARS] } else { [0, 10, 11, CHARS] })?
+        } else if c == '^' { .Look(if !r.f.lines { 0 } else if r.f.crlf { 4 } else { 2 }) }
+        else if c == '$' { .Look(if !r.f.lines { 1 } else if r.f.crlf { 5 } else { 3 }) }
+        else if c == '\\' {
+            match r.sign()? {
+                .Char(x, byte) => r.single(x, byte)?
+                .Set(s) => r.keep(s.clone())?
+                .Look(k) => .Look(k)
+            }
+        } else { r.single(c, false)? }
+        row.push(Knot { part: p, tall: 0 })
+    }
+    r.f = old
+    let last = r.join(row, false)
+    if any.len() == 0 { return last }
+    any.push(last)
+    r.join(any, true)
+}
+
+/// Several parts as one.
+fn Reader.join(mut r: Reader, v: [Knot], any: bool) -> Knot {
+    if v.len() == 0 { return Knot { part: .Nil, tall: 0 } }
+    if v.len() == 1 { return Knot { part: if v[0].part is .Mode { .Nil } else { v[0].part }, tall: v[0].tall } }
+    let from = r.links.len()
+    let tall: u32 = 0
+    for k in v {
+        tall = std.num.max(tall, k.tall)
+        if !any && (k.part is .Nil || k.part is .Mode) { continue }
+        let i = r.put(k.part)
+        r.links.push(i)
+    }
+    let to = r.links.len()
+    let part: Part = if any { .Any(from.to_u32(), to.to_u32()) } else if from == to { .Nil } else if to == from + 1 { r.parts[r.links[from].to_u64()] } else { .Row(from.to_u32(), to.to_u32()) }
+    Knot { part, tall: tall + 1 }
+}
+
+fn Reader.put(mut r: Reader, p: Part) -> u32 { r.parts.push(p); (r.parts.len() - 1).to_u32() }
+
+fn Reader.single(mut r: Reader, c: u32, byte: bool) -> Part fails { Flaw } {
+    if !r.f.wide && byte && c > 127 { fail .Wrong }
+    let s: Vec<u32> = [c, c + 1]
+    if r.f.fold { s = r.folded(move s)? }
+    r.keep(move s)?
+}
+
+/// What an opening bracket begins: a group, or flags for what follows.
+fn Reader.opened(mut r: Reader, deep: u32) -> Knot fails { Flaw } {
+    r.at += 1
+    r.blank()
+    let old = r.f
+    if r.ahead("?=") || r.ahead("?!") || r.ahead("?<=") || r.ahead("?<!") { fail .Wrong }
+    if r.skip("?P<") || r.skip("?<") {
+        let from = r.at
+        while !r.is('>') {
+            let c = r.now()
+            let ok = c == '_' || is_letter(c) || r.at > from && (c == '.' || c == '[' || c == ']' || c >= '0' && c <= '9' || c > 127 && has_char(r.of_kind(34)?, c))
+            if r.end() || !ok { fail .Wrong }
+            r.at += 1
+        }
+        let n: Vec<u32> = []
+        for c in r.t[from..r.at] { n.push(c) }
+        r.work(r.names.len())?
+        if n.len() == 0 || r.names.contains(n) { fail .Wrong }
+        r.names.push(move n)
+        r.at += 1
+    } else if r.skip("?") {
+        let on = true
+        let used: Vec<u32> = []
+        while !r.is(':') && !r.is(')') {
+            let c = r.now()
+            if used.contains(c) { fail .Wrong }
+            match c {
+                'i' => r.f.fold = on
+                'm' => r.f.lines = on
+                's' => r.f.dots = on
+                'R' => r.f.crlf = on
+                'x' => r.f.spaced = on
+                'u' => r.f.wide = on
+                'U' => {} // which match is found first does not matter here
+                '-' => on = false
+                _ => fail .Wrong
+            }
+            used.push(c)
+            r.at += 1
+        }
+        if used.len() > 0 && used[used.len() - 1] == '-' { fail .Wrong }
+        r.at += 1
+        if r.t[r.at - 1] == ')' {
+            if used.len() == 0 { fail .Wrong }
+            return Knot { part: .Mode, tall: 0 }
+        }
+    }
+    let k = r.group(deep + 1)?
+    r.f = old
+    Knot { part: k.part, tall: k.tall + 1 }
+}
+
+fn Reader.repeated(mut r: Reader, k: Knot, c: u32) -> Knot fails { Flaw } {
+    let lo: u32 = if c == '+' { 1 } else { 0 }
+    let hi: u32 = if c == '?' { 1 } else { std.u32.MAX }
+    r.at += 1
+    if c == '{' {
+        r.blank()
+        lo = r.count()?
+        hi = lo
+        if r.is(',') {
+            r.at += 1
+            r.blank()
+            hi = if r.is('}') { std.u32.MAX } else { r.count()? }
+        }
+        if !r.is('}') || lo > hi { fail .Wrong }
+        r.at += 1
+        r.blank()
+    }
+    if r.is('?') { r.at += 1 }
+    let part: Part = if k.part is .Nil || hi == 0 { .Nil } else if lo == 1 && hi == 1 { k.part } else { .Many(r.put(k.part), lo, hi) }
+    Knot { part, tall: k.tall + 1 }
+}
+
+fn Reader.count(mut r: Reader) -> u32 fails { Flaw } {
+    while !r.end() && is_blank(r.now()) { r.at += 1 }
+    let n: u64 = 0
+    let any = false
+    while r.now() >= '0' && r.now() <= '9' {
+        any = true
+        n = n * 10 + (r.now() - 48).to_u64()
+        if n > 0xffff_ffff { fail .Wrong }
+        r.at += 1
+        r.blank()
+    }
+    while !r.end() && is_blank(r.now()) { r.at += 1; r.blank() }
+    if !any { fail .Wrong }
+    n.to_u32()
+}
+
+/// What follows a backslash; `at` is behind it.
+fn Reader.sign(mut r: Reader) -> Sign fails { Flaw } {
+    if r.end() { fail .Wrong }
+    let c = r.now()
+    if c == 'x' || c == 'u' || c == 'U' { return r.hex(c)? }
+    if c == 'p' || c == 'P' { return .Set(r.property(c == 'P')?) }
+    r.at += 1
+    if c > 127 { fail .Wrong }
+    if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '<' || c == '>') { return .Char(c, false) }
+    let ascii: u8 = if r.f.wide { 0 } else { 6 }
+    match c {
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => .Set(r.letter_set(c)?)
+        'a' => .Char(7, false)
+        'f' => .Char(12, false)
+        't' => .Char(9, false)
+        'n' => .Char(10, false)
+        'r' => .Char(13, false)
+        'v' => .Char(11, false)
+        'A' => .Look(0)
+        'z' => .Look(1)
+        'B' => .Look(7 + ascii)
+        '<' => .Look(8 + ascii)
+        '>' => .Look(9 + ascii)
+        'b' => {
+            if !r.is('{') { return .Look(6 + ascii) }
+            let from = r.at
+            let _ = r.next()?
+            let name = ""
+            while r.now() < 128 && (r.is('-') || is_letter(r.now())) { add_char(mut name, r.now()); r.at += 1; r.blank() }
+            if name == "" { r.at = from; return .Look(6 + ascii) }
+            if !r.is('}') { fail .Wrong }
+            r.at += 1
+            .Look(ascii + match name { "start" => 8, "end" => 9, "start-half" => 10, "end-half" => 11, _ => fail .Wrong })
+        }
+        _ => fail .Wrong
+    }
+}
+
+fn Reader.hex(mut r: Reader, c: u32) -> Sign fails { Flaw } {
+    let n: u64 = 0
+    let some = false
+    let most: u64 = if c == 'x' { 2 } else if c == 'u' { 4 } else { 8 }
+    let braced = r.next()? == '{'
+    if braced { let _ = r.next()? }
+    for i in 0..std.u64.MAX {
+        if braced && r.is('}') { if !some { fail .Wrong }; break }
+        if i > 0 && !braced { let _ = r.next()? }
+        let x = r.now()
+        let d: u32 = if x >= '0' && x <= '9' { x - 48 } else if x >= 'a' && x <= 'f' { x - 87 } else if x >= 'A' && x <= 'F' { x - 55 } else { fail .Wrong }
+        n = n * 16 + d.to_u64()
+        some = true
+        if n >= CHARS.to_u64() { fail .Wrong }
+        if braced { let _ = r.next()? } else if i + 1 == most { break }
+    }
+    if n >= 0xD800 && n < 0xE000 { fail .Wrong }
+    r.at += 1
+    r.blank()
+    .Char(n.to_u32(), c == 'x' && !braced)
+}
+
+/// `\pL`, `\p{Greek}`, `\p{sc=Greek}` and so on.
+fn Reader.property(mut r: Reader, big: bool) -> Vec<u32> fails { Flaw } {
+    let not = big
+    let v: Vec<u32> = [r.next()?]
+    if v[0] == '{' {
+        v.clear()
+        while r.next()? != '}' { v.push(r.now()) }
+        r.at += 1
+    } else if v[0] == '\\' { fail .Wrong } else { r.at += 1; r.blank() }
+    if !r.f.wide { fail .Wrong }
+    let cut: Option<u64> = .None
+    let gap: u64 = 1
+    for i in 0..v.len() { if v[i] == '!' && i + 1 < v.len() && v[i + 1] == '=' { cut = .Some(i); gap = 2; not = !not; break } }
+    if cut.is_none() { cut = v.find_index { c => c == ':' } }
+    if cut.is_none() { cut = v.find_index { c => c == '=' } }
+    let what = if cut is .Some(i) { bare_name(v[0..i]) } else { "" }
+    let name = if cut is .Some(i) { bare_name(v[i + gap..v.len()]) } else { bare_name(v) }
+    if !(what == "" || what == "gc" || what == "generalcategory" || what == "sc" || what == "script") || cut.is_some() && what == "" { fail .Unknown }
+    let s: Vec<u32> = []
+    let kind: Option<u32> = if what == "sc" || what == "script" { .None } else { name_at(KIND_NAMES, name) }
+    if kind is .Some(k) { s = r.of_kind(k)? }
+    else if name == "any" && !(what == "sc" || what == "script") { s = [0, CHARS] }
+    else if name == "ascii" && !(what == "sc" || what == "script") { s = [0, 128] }
+    else if name == "assigned" && !(what == "sc" || what == "script") { s = blend([0, CHARS], r.of_kind(0)?, 2) }
+    else {
+        if what == "gc" || what == "generalcategory" { fail .Wrong }
+        let k = name_at(SCRIPT_NAMES, name) ?? fail if what == "" { Flaw.Unknown } else { Flaw.Wrong }
+        r.work(3000)?
+        s = picked(std.bytes.of_str(SCRIPTS), { x => x == k })
+    }
+    r.meant(move s, not)?
+}
+
+/// A name without what does not count in it.
+fn bare_name(v: [u32]) -> str {
+    let s = ""
+    for c in v { if c < 128 && c != ' ' && c != '_' && c != '-' { add_char(mut s, ascii_low(c)) } }
+    if v.len() >= 2 && ascii_low(v[0]) == 'i' && ascii_low(v[1]) == 's' && s != "isc" { s[2..s.len()].clone() } else { s }
+}
+fn ascii_low(c: u32) -> u32 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// A set in square brackets, and how deep it nests.
+fn Reader.class(mut r: Reader, deep: u32) -> (Vec<u32>, u32) fails { Flaw } {
+    if deep > NEST_MOST { fail .Wrong }
+    let not = r.next()? == '^'
+    if not { let _ = r.next()? }
+    let sum: Vec<u32> = []
+    let few: Vec<(u32, u32)> = []
+    let n: u64 = 0
+    let tall: u32 = 0
+    let left: Vec<u32> = [] // what an operator before this has on its left
+    let left_tall: u32 = 0
+    let op: u8 = 9
+    while r.is('-') { few.push(('-', '-')); n += 1; let _ = r.next()? }
+    if n == 0 && r.is(']') { few.push((']', ']')); n = 1; let _ = r.next()? }
+    loop {
+        r.blank()
+        if r.end() { fail .Wrong }
+        let c = r.now()
+        let next = if r.at + 1 < r.t.len() { r.t[r.at + 1] } else { CHARS }
+        if c == '[' {
+            n += 1
+            if r.named()? is .Some(s) { sum = r.blend(sum, s, 0)?; continue }
+            let (s, t) = r.class(deep + 1)?
+            sum = r.blend(sum, s, 0)?
+            tall = std.num.max(tall, t)
+            continue
+        }
+        if c == ']' || c == next && (c == '&' || c == '-' || c == '~') {
+            let s = r.blend(sum, gather(std.mem.take(mut few)), 0)?
+            if n > 1 { tall += 1 }
+            if op < 9 {
+                if r.f.fold { s = r.folded(move s)?; left = r.folded(move left)? }
+                s = r.blend(left, s, op)?
+                tall = std.num.max(tall, left_tall) + 1
+            }
+            r.at += 1
+            if c == ']' { return (r.meant(move s, not)?, tall + 1) }
+            r.at += 1
+            left = move s
+            left_tall = tall
+            op = if c == '&' { 1 } else if c == '-' { 2 } else { 3 }
+            sum = []
+            n = 0
+            tall = 0
+            continue
+        }
+        n += 1
+        match r.class_item()? {
+            .Look(_) => fail .Wrong
+            .Set(s) => {
+                if r.ranges()? { fail .Wrong }
+                sum = r.blend(sum, s, 0)?
+            }
+            .Char(a, x) => {
+                let b = a
+                if r.ranges()? {
+                    let _ = r.next()?
+                    let .Char(e, y) = r.class_item()? else { fail .Wrong }
+                    if e < a || !r.f.wide && e > 127 && !y { fail .Wrong }
+                    b = e
+                }
+                if !r.f.wide && a > 127 && !x { fail .Wrong }
+                few.push((a, b))
+            }
+        }
+    }
+}
+
+fn Reader.class_item(mut r: Reader) -> Sign fails { Flaw } {
+    let c = r.now()
+    r.at += 1
+    if c == '\\' { r.sign()? } else { .Char(c, false) }
+}
+
+/// Is a `-` next that has something on its right? At the end it is only a `-`, and two of them are an operator.
+fn Reader.ranges(mut r: Reader) -> bool fails { Flaw } {
+    r.blank()
+    if r.end() { fail .Wrong }
+    if !r.is('-') { return false }
+    let i = r.at + 1
+    if r.f.spaced {
+        let old = r.at
+        r.at += 1
+        r.blank()
+        i = r.at
+        r.at = old
+    }
+    i >= r.t.len() || r.t[i] != ']' && r.t[i] != '-'
+}
+
+/// `[:alpha:]` and its like; nothing if it is none of them.
+fn Reader.named(mut r: Reader) -> Option<Vec<u32>> fails { Flaw } {
+    let i = r.at + 1
+    if i >= r.t.len() || r.t[i] != ':' { return .None }
+    i += 1
+    let not = i < r.t.len() && r.t[i] == '^'
+    if not { i += 1 }
+    let name = ""
+    while i < r.t.len() && r.t[i] >= 'a' && r.t[i] <= 'z' && name.len() < 8 { add_char(mut name, r.t[i]); i += 1 }
+    if i + 1 >= r.t.len() || r.t[i] != ':' || r.t[i + 1] != ']' { return .None }
+    let .Some(s) = of_name(name) else { return .None }
+    r.at = i + 2
+    .Some(r.meant(move s, not)?)
+}
+
+// ---- from the tree to steps ----
+
+@derive(Copy) enum Step {
+    Take(u32) // a character of a set, then the next step
+    Fork(u32) // the next step, and this one as well
+    Go(u32)
+    Look(u8)
+    Done
+}
+
+pub struct Regex {
+    steps: Vec<Step>
+    // Characters that no set tells apart are one symbol. Then come one for bytes that are no text and one for the end.
+    low: Vec<u32> // the symbols of ASCII
+    cuts: Vec<u32>
+    symbols: Vec<u32> // from each cut on
+    sides: Vec<u8> // what each symbol is to its neighbours, see `holds`
+    has: Vec<u64> // bits: which symbols a set has
+    wide: u64 // words per set in `has`
+    end: u64
+    mask: u8 // which sides matter
+    fixed: bool // matches at the beginning only
+    // Where a search can be: a side, then the steps that wait for a character.
+    places: Vec<Vec<u32>>
+    known: Map<Vec<u32>, u32>
+    table: Vec<u32> // for each place and symbol: 0 not known yet, 1 lost, 2 found, or a place + 3
+    held: u64
+    marks: Vec<u64> // the last turn that came by each step
+    turn: u64
+}
+
+fn spend(mut fuel: u64, n: u64) fails { Flaw } { if n > fuel { fuel = 0; fail .Tired }; fuel -= n }
+
+/// Reads a pattern. `fuel` is how much work may be done; one is about ten nanoseconds.
+pub fn Regex.new(p: [u8], mut fuel: u64) -> Regex fails { Flaw } {
+    if p.len() > PATTERN_MOST { fail .Large }
+    spend(mut fuel, 1000 + p.len() * 10)?
+    let r = Reader {
+        t: [], at: 0, f: Flags { fold: false, lines: false, dots: false, crlf: false, spaced: false, wide: true }, parts: [], links: [], sets: [],
+        seen: Map.new(), flips: 0, done: 0, names: [], words: [], folds: [], backs: []
+    }
+    let i: u64 = 0
+    while i < p.len() { let c = next_char(p, mut i); if c == CHARS { fail .Wrong }; r.t.push(c) }
+    let k = r.group(0)?
+    if k.tall > NEST_MOST { fail .Wrong }
+    spend(mut fuel, r.flips + r.done)?
+    let steps: Vec<Step> = []
+    r.write(k.part, mut steps)?
+    steps.push(.Done)
+    spend(mut fuel, steps.len())?
+    let mask: u8 = 0
+    for s in steps { if s is .Look(l) { mask |= if l < 2 { 1 } else if l < 6 { 7 } else if l < 12 { 8 } else { 16 } } }
+    let sides: Vec<Vec<u32>> = [[], [10, 11], [13, 14], if mask & 8 > 0 { of_letter('w', true) } else { [] }, of_letter('w', false)]
+    let x = Regex {
+        steps: move steps, low: [], cuts: [], symbols: [], sides: [], has: [], wide: 0, end: 0, mask, fixed: false,
+        places: [], known: Map.new(), table: [], held: 0, marks: [], turn: 0
+    }
+    x.sort_chars(r.sets, sides, mut fuel)?
+    x.marks = Vec.filled(x.steps.len(), 0)
+    x.fixed = !leads(x.steps)
+    x.forget()
+    x
+}
+
+/// Writes out a part of the tree.
+fn Reader.write(r: Reader, p: Part, mut out: Vec<Step>) fails { Flaw } {
+    if out.len() > STEPS_MOST { fail .Large }
+    match p {
+        .Nil | .Mode => {}
+        .One(s) => out.push(.Take(s))
+        .Look(l) => out.push(.Look(l))
+        .Row(a, b) => for i in r.links[a.to_u64()..b.to_u64()] { r.write(r.parts[i.to_u64()], mut out)? }
+        .Any(a, b) => {
+            let ends: Vec<u64> = []
+            for i in a..b {
+                let from = out.len()
+                if i + 1 < b { out.push(.Fork(0)) }
+                r.write(r.parts[r.links[i.to_u64()].to_u64()], mut out)?
+                if i + 1 < b { ends.push(out.len()); out.push(.Go(0)); out[from] = .Fork(out.len().to_u32()) }
+            }
+            for i in ends { out[i] = .Go(out.len().to_u32()) }
+        }
+        .Many(i, lo, hi) => {
+            let q = r.parts[i.to_u64()]
+            let from = out.len()
+            for _ in 0..lo { from = out.len(); r.write(q, mut out)? }
+            if hi == std.u32.MAX {
+                if lo > 0 { out.push(.Fork(from.to_u32())); return }
+                out.push(.Fork(0))
+                r.write(q, mut out)?
+                out.push(.Go(from.to_u32()))
+                out[from] = .Fork(out.len().to_u32())
+                return
+            }
+            let ends: Vec<u64> = []
+            for _ in lo..hi { ends.push(out.len()); out.push(.Fork(0)); r.write(q, mut out)? }
+            for i in ends { out[i] = .Fork(out.len().to_u32()) }
+        }
+    }
+}
+
+/// Finds which characters are the same to all sets.
+fn Regex.sort_chars(mut x: Regex, sets: [Vec<u32>], sides: [Vec<u32>], mut fuel: u64) fails { Flaw } {
+    let cuts: Vec<u32> = [0]
+    for s in sets { for c in s { cuts.push(c) } }
+    let all: Vec<u32> = []
+    for i in 1..5u64 { if x.mask.to_u64() >> i & 1 > 0 { for c in sides[i] { cuts.push(c) } } }
+    cuts.sort()
+    for c in cuts { if c < CHARS && (all.len() == 0 || all[all.len() - 1] != c) { all.push(c) } }
+    if sets.len() * all.len() > 8_000_000 { fail .Large }
+    spend(mut fuel, (sets.len() + 5) * all.len() / 4)?
+    // Each set splits the symbols it has a part of.
+    let sym: Vec<u32> = Vec.filled(all.len(), 0)
+    let fresh: Vec<(u32, u32)> = [(0, 0)] // for each symbol: the last set that split it, and into what
+    let turn: u32 = 0
+    for i in 0..sets.len() + 4 {
+        let side = i - std.num.min(i, sets.len()) + 1
+        if i >= sets.len() && x.mask.to_u64() >> side & 1 == 0 { continue }
+        turn += 1
+        let s: [u32] = if i < sets.len() { sets[i] } else { sides[side] }
+        for j in 0..s.len() / 2 {
+            let k = below(all, s[2 * j]) - 1
+            while k < all.len() && all[k] < s[2 * j + 1] {
+                let old = sym[k].to_u64()
+                if fresh[old].0 != turn { fresh[old] = (turn, fresh.len().to_u32()); fresh.push((0, 0)) }
+                sym[k] = fresh[old].1
+                k += 1
+            }
+        }
+    }
+    let to: Vec<u32> = Vec.filled(fresh.len(), std.u32.MAX)
+    let n: u32 = 0
+    for k in 0..all.len() {
+        let old = sym[k].to_u64()
+        if to[old] == std.u32.MAX {
+            to[old] = n
+            n += 1
+            let b: u8 = 0
+            for i in 1..5u64 { if has_char(sides[i], all[k]) { b |= 1u8 << i.to_u8() } }
+            x.sides.push(b & x.mask)
+        }
+        sym[k] = to[old]
+    }
+    x.sides.push(0)
+    x.sides.push(1)
+    x.end = n.to_u64() + 1
+    x.wide = n.to_u64() / 64 + 1
+    x.has = Vec.filled(sets.len() * x.wide, 0)
+    for i in 0..sets.len() {
+        let s = sets[i]
+        for j in 0..s.len() / 2 {
+            let k = below(all, s[2 * j]) - 1
+            while k < all.len() && all[k] < s[2 * j + 1] { let y = sym[k].to_u64(); x.has[i * x.wide + y / 64] |= 1u64 << (y % 64); k += 1 }
+        }
+    }
+    for c in 0..128u32 { x.low.push(sym[below(all, c) - 1]) }
+    x.cuts = move all
+    x.symbols = move sym
+}
+
+// ---- searching ----
+
+/// Is this the place? `a` says what is before it and `b` what is after it: 1 is an end of the text,
+/// 2 a line feed, 4 a carriage return, 8 a letter of a word and 16 one in ASCII.
+fn holds(look: u8, a: u8, b: u8) -> bool {
+    let w: u8 = if look < 12 { 8 } else { 16 }
+    let x = a & w > 0
+    let y = b & w > 0
+    match look {
+        0 => a & 1 > 0
+        1 => b & 1 > 0
+        2 => a & 3 > 0
+        3 => b & 3 > 0
+        4 => a & 3 > 0 || a & 4 > 0 && b & 2 == 0
+        5 => b & 5 > 0 || b & 2 > 0 && a & 4 == 0
+        6 | 12 => x != y
+        7 | 13 => x == y
+        8 | 14 => !x && y
+        9 | 15 => x && !y
+        10 | 16 => !x
+        _ => !y
+    }
+}
+
+/// Does a way lead from the first step to a character or the end when the text has begun before?
+fn leads(steps: [Step]) -> bool {
+    let seen = Vec.filled(steps.len(), false)
+    let ways: Vec<u64> = [0]
+    while (try ways.pop()).ok() is .Some(i) {
+        if seen[i] { continue }
+        seen[i] = true
+        match steps[i] {
+            .Take(_) | .Done => return true
+            .Fork(j) => { ways.push(j.to_u64()); ways.push(i + 1) }
+            .Go(j) => ways.push(j.to_u64())
+            .Look(l) => if l != 0 { ways.push(i + 1) }
+        }
+    }
+    false
+}
+
+/// Is there a part of the text that matches?
+pub fn Regex.finds(mut x: Regex, t: [u8], mut fuel: u64) -> bool fails { Flaw } {
+    spend(mut fuel, t.len() / 8 + 1)?
+    let width = x.end + 1
+    let s: u64 = 0
+    let at: u64 = 0
+    loop {
+        let y = x.end
+        if at < t.len() {
+            if t[at] < 128 { y = x.low[t[at].to_u64()].to_u64(); at += 1 } else {
+                let c = next_char(t, mut at)
+                y = if c == CHARS { x.end - 1 } else { x.symbols[below(x.cuts, c) - 1].to_u64() }
+            }
+        }
+        let to = x.table[s * width + y]
+        if to == 0 { to = x.step(s, y, mut fuel)? }
+        if to < 3 { return to == 2 }
+        s = to.to_u64() - 3
+    }
+}
+
+/// Where a symbol leads from place `s`, as `table` says it. A character begins a new try as well.
+fn Regex.step(mut x: Regex, s: u64, y: u64, mut fuel: u64) -> u32 fails { Flaw } {
+    let ways = x.places[s].clone()
+    let a = ((try ways.pop()).ok() ?? 0).to_u8()
+    let b = x.sides[y]
+    if !x.fixed || a & 1 > 0 { ways.push(0) }
+    let next: Vec<u32> = []
+    let found = false
+    let n: u64 = 4
+    x.turn += 1
+    while (try ways.pop()).ok() is .Some(i) {
+        let k = i.to_u64()
+        if x.marks[k] == x.turn { continue }
+        x.marks[k] = x.turn
+        n += 1
+        match x.steps[k] {
+            .Take(j) => if x.has[j.to_u64() * x.wide + y / 64] >> (y % 64) & 1 > 0 { next.push(i + 1) }
+            .Fork(j) => { ways.push(j); ways.push(i + 1) }
+            .Go(j) => ways.push(j)
+            .Look(l) => if holds(l, a, b) { ways.push(i + 1) }
+            .Done => { found = true; break }
+        }
+    }
+    spend(mut fuel, n + next.len() * 4)?
+    let to: u32 = if found { 2 } else if y == x.end || x.fixed && next.len() == 0 { 1 } else {
+        next.push(SIDE | b.to_u32())
+        next.sort()
+        if x.known.lookup(next) is .Some(i) { i + 3 } else {
+            if x.held > TABLE_MOST { x.forget(); return x.place(move next) + 3 }
+            x.place(move next) + 3
+        }
+    }
+    x.table[s * (x.end + 1) + y] = to
+    to
+}
+
+const SIDE: u32 = 0x8000_0000 // sorts behind all steps
+
+fn Regex.place(mut x: Regex, move v: Vec<u32>) -> u32 {
+    if x.known.lookup(v) is .Some(i) { return i }
+    let i = x.places.len().to_u32()
+    x.held += x.end * 4 + v.len() * 8 + 100
+    for _ in 0..x.end + 1 { x.table.push(0) }
+    x.places.push(v.clone())
+    x.known.insert(move v, i)
+    i
+}
+
+/// Starts over with nothing remembered but where a search begins.
+fn Regex.forget(mut x: Regex) {
+    x.places.clear()
+    x.known = Map.new()
+    x.table.clear()
+    x.held = 0
+    let _ = x.place([SIDE | (x.mask & 1).to_u32()])
+}
+
+/// The next character of a text, or CHARS for a byte that is none.
+fn next_char(t: [u8], mut at: u64) -> u32 {
+    let c = t[at].to_u32()
+    at += 1
+    if c < 0x80 { return c }
+    let n: u64 = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else { 1 }
+    if c < 0xC2 || c > 0xF4 || at + n > t.len() { return CHARS }
+    let x = c & (0x3Fu32 >> n.to_u32())
+    for i in 0..n { let b = t[at + i].to_u32(); if b & 0xC0 != 0x80 { return CHARS }; x = x << 6 | b & 0x3F }
+    if n == 2 && x < 0x800 || n == 3 && x < 0x10000 || x >= CHARS || x >= 0xD800 && x < 0xE000 { return CHARS }
+    at += n
+    x
+}

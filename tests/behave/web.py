@@ -263,6 +263,46 @@ def test_nonsense_is_turned_down():
         eq(Web(s.port).get("/ping")[1], {"result": "PONG"})
 
 
+def test_no_commands_hidden_in_requests():
+    """A web page can have a browser send almost anything to this server. None of it may be read as commands."""
+    with Server() as s:
+        c = s.conn(); hidden = b"SET stolen 1\r\n*3\r\n$3\r\nSET\r\n$6\r\nstolen\r\n$1\r\n1\r\n"
+        for first in (b"POST / HTTP/1.1", b"POST / HTTP/1.12", b"POST / HTTP/3", b"POST /", b"PUT / HTTP/9.9", b"GET / HTTP/", b"BREW / http/1.1", b"POST /" + b"a" * 70000 + b" HTTP/1.1", b"post / x"):
+            for head in (b"Host: x\r\n", b"HOST: x\r\nContent-Length: -1\r\n", b"Content-Length: 5\r\nHost: x\r\n"):
+                w = Web(s.port); w.raw(first + b"\r\n" + head + b"\r\n" + hidden)
+                w.s.settimeout(5); d = b""
+                while x := w.s.recv(65536): d += x
+                eq((first, head, c.call("exists", "stolen")), (first, head, 0))
+                if b"HTTP" in first: assert d.startswith(b"HTTP/1.1 4") or d.startswith(b"HTTP/1.1 5"), d
+
+
+def push(s, d, secs=8):
+    """Sends until it is all gone, or nobody wants it. Answers how much went, and what ended it."""
+    n = 0; s.settimeout(secs)
+    try:
+        while n < len(d): n += s.send(d[n:n + 65536])
+    except OSError as e: return n, type(e).__name__
+    return n, ""
+
+
+def test_refused_while_still_sending():
+    """Whoever sends far too much gets to read why it was refused, and nobody waits for a server that no longer listens."""
+    for ring in ("yes", "no"):
+        with Server("--io-uring", ring, "--client-query-buffer-limit", "1mb") as s:
+            for d, code in ((b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 30000000\r\n\r\n" + b"x" * 30_000_000, 413), (b"GET / HTTP/1.1\r\nHost: " + b"y" * 20_000_000, 431), (b"GET /ping HTTP/1.1\r\nHost: x\r\nX: \x00\r\n\r\n" + b"z" * 9_000_000, 400)):
+                w = Web(s.port); eq(push(w.s, d), (len(d), "")); eq(w.reply()[0], code); assert w.closed()
+            # One that is silent then is not waited for much longer.
+            w = Web(s.port); w.raw(b"GET / HTTP/1.1\r\nContent-Length: x\r\n\r\n"); eq(w.reply()[0], 400)
+            c = s.conn(); until(lambda: c.call("client", "list").count(b"\n") == 2, 3); until(lambda: c.call("client", "list").count(b"\n") == 1, 9)
+            # Cut off in the middle of it, too.
+            c.call("config", "set", "client-query-buffer-limit", "512mb")
+            for _ in range(8):
+                x = socket.create_connection(("127.0.0.1", s.port)); who = []
+                t = threading.Thread(target=lambda: who.append(push(x, b"*2\r\n$4\r\nECHO\r\n$400000000\r\n" + b"x" * 400_000_000))); t.start()
+                until(lambda: c.call("client", "list").count(b"\n") == 2); time.sleep(random.random() / 20)
+                eq(c.call("client", "kill", "type", "normal"), 1); t.join(3); assert not t.is_alive() and who[0][1], who; x.close()
+
+
 def test_passwords():
     with Server("--requirepass", "s3cret") as s:
         w = Web(s.port)

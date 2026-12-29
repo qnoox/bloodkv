@@ -55,14 +55,6 @@ cmsgpack = { pack = cmsgpack_pack, unpack = cmsgpack_unpack, unpack_one = cmsgpa
 struct = { pack = struct_pack, unpack = struct_unpack, size = struct_size }
 os = { clock = __clock }
 
--- Errors of commands are tables; whoever catches one with pcall gets its text.
-local try = pcall
-local function plain(ok, e, ...)
-  if not ok and type(e) == 'table' and type(e.err) == 'string' then return ok, e.err end
-  return ok, e, ...
-end
-function pcall(...) return plain(try(...)) end
-
 local function missing(_, k) error("Script attempted to access nonexistent global variable '" .. tostring(k) .. "'", 2) end
 local fns, reg = {}, __reg
 __fns = fns
@@ -121,6 +113,8 @@ fn Machine.new(srv: Server, fns: bool) -> Machine fails { engine.Bad } {
         vm.alias("server", "__run_api")?
         vm.set_global("print", .Nil)?
         vm.loosen()
+        // Errors of commands are tables; whoever catches one with pcall gets its text.
+        vm.set_err_text("err")
         vm.set_chunk_name(if fns { "user_function" } else { "user_script" })
         // Every machine has its own random numbers, and other ones after every start.
         let k = std.sync.Atomic.fetch_add(srv.salt, 2, .Relaxed)
@@ -543,13 +537,17 @@ pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engin
     let sha = std.mem.take(mut cx.sha)
     if sha.len() == 0 { sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) } }
     let ver = std.sync.Atomic.load(srv.texts_ver, .Acquire)
-    let kept = std.mem.replace(mut cx.scripts, .None)
-    let m: Machine = match kept { .Some(x) if x.ver == ver && x.have.len() < MAX_LOOSE * 4 => x, _ => { let x = Machine.new(srv, false)?; x.ver = ver; x } }
+    let m: Vec<Machine> = std.mem.take(mut cx.scripts)
+    if m.len() == 0 || m[0].ver != ver || m[0].have.len() >= MAX_LOOSE * 4 {
+        m.clear()
+        m.push(Machine.new(srv, false)?)
+        m[0].ver = ver
+    }
     // Whatever happens, the machine goes back where it was.
     let bad: Option<str> = .None
-    let flags: u64 = m.have.get_cloned(sha) ?? 0
+    let flags: u64 = m[0].have.get_cloned(sha) ?? 0
     if flags == 0 {
-        match (try { ready(srv, mut m, sha, if by_sha { .None } else { .Some(a.get(1)) })? }) { .Ok(f) => flags = f, .Err(e) => bad = .Some(e.msg) }
+        match (try { ready(srv, mut m[0], sha, if by_sha { .None } else { .Some(a.get(1)) })? }) { .Ok(f) => flags = f, .Err(e) => bad = .Some(e.msg) }
     }
     if bad.is_none() && std.sync.Atomic.load(srv.texts_full, .Acquire) != 0 && !touch_text(srv, sha) {
         if by_sha { bad = .Some("NOSCRIPT No matching script.") } else { let _ = try keep_text(srv, sha, a.get(1), false) }
@@ -557,9 +555,9 @@ pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engin
     if bad.is_none() {
         let c = Launch { call: "f_$sha", who: sha.clone(), fname: "", nk, flags: flags & 63, ro: sp.id == .EvalRo || sp.id == .EvalshaRo, stays: cx.stays && (flags & STAYS) != 0 }
         // Without the data for itself, a script may only run if it stays with its keys.
-        if cx.stays && !c.stays { bad = .Some("ERR the script has changed") } else { match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) } }
+        if cx.stays && !c.stays { bad = .Some("ERR the script has changed") } else { match (try { launch(srv, mut cx, mut cn, mut m[0], c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) } }
     }
-    cx.scripts = .Some(move m)
+    cx.scripts = move m
     if bad is .Some(msg) { fail engine.Bad { msg } }
 }
 
@@ -695,7 +693,7 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
             let line = m.vm.error_line()
             let src = if function { "user_function" } else { "user_script" }
             let msg = if kind == .Host { move message } else if j[0].bare { "ERR ${j[0].said}" } else if j[0].said.len() > 0 { "ERR $src:$line: ${j[0].said}" } else if kind == .Limit { "ERR $src:$line: $message" } else if message.starts_with("table: 0x") { "ERR unknown error" } else { "ERR $message" }
-            o.err(one_line("$msg script: ${if function { l.fname.clone() } else { l.who.clone() }}, on @$src:$line."))
+            o.err(one_line("$msg script: ${if function { l.fname.clone() } else { l.who.clone() }}, on ${m.vm.error_source() ?? "@$src"}:$line."))
         }
     }
     // Do not sit on the room a huge reply took.
@@ -826,16 +824,16 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
 }
 
 /// This thread's machine for functions, brought up to date with the libraries.
-fn function_machine(srv: Server, mut cx: Cx) -> Machine needs { std.sys.Clock, Relief } fails { engine.Bad } {
+fn function_machine(srv: Server, mut cx: Cx) -> Vec<Machine> needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let ver = std.sync.Atomic.load(srv.libs_ver, .Acquire)
-    let kept = std.mem.replace(mut cx.functions, .None)
-    if kept is .Some(x) { if x.ver == ver { return x } }
+    let kept: Vec<Machine> = std.mem.take(mut cx.functions)
+    if kept.len() > 0 && kept[0].ver == ver { return kept }
     let m = Machine.new(srv, true)?
     let codes: Vec<Vec<u8>> = []
     std.sync.Mutex.with(srv.book) { mut b => for l in b.libs { codes.push(l.code.clone()) } }
     for c in codes { let _ = load_lib(srv, mut m, cx, c)? }
     m.ver = ver
-    m
+    [m]
 }
 
 pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
@@ -848,8 +846,8 @@ pub fn cmd_fcall(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engi
     let m = function_machine(srv, mut cx)?
     let c = Launch { call: "__fcall", who: "", fname: real, nk, flags: fl, ro: sp.id == .FcallRo }
     let bad: Option<str> = .None
-    match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
-    cx.functions = .Some(move m)
+    match (try { launch(srv, mut cx, mut cn, mut m[0], c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
+    cx.functions = move m
     if bad is .Some(msg) { fail engine.Bad { msg } }
 }
 

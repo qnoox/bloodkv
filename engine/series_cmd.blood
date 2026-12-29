@@ -1,0 +1,560 @@
+/// The `TS.*` commands that name their keys, as the RedisTimeSeries module has them.
+///
+/// Those of a single key run in its shard. Where other keys come in, which are only known once the
+/// series has been looked at, they stop and are run again by their second half for `World`.
+namespace engine
+
+// ---- replies ----
+
+/// From 2^52 on the module leaves whole numbers alone only if they do not end in zeros.
+const PLAIN: f64 = 4503599627370496.0
+const HUGE: f64 = 72057594037927936.0
+
+/// A value in RESP2: `21.5`, `5E-1`, `1E17`, `NaN`. Anything below one has an exponent.
+fn push_value(mut b: std.bytes.Bytes, x: f64) {
+    if x.is_nan() { b.push_bytes(b"NaN"); return }
+    if x.is_infinite() { b.push_bytes(if x > 0.0 { b"Infinity"[..] } else { b"-Infinity"[..] }); return }
+    let size = x.abs()
+    if size < PLAIN && x.to_i64().to_f64() == x && !(x == 0.0 && x.to_bits() != 0) { b.push_i64(x.to_i64()); return }
+    if x.to_bits() >> 63 == 1 { b.push_byte('-') }
+    if size == 0.0 { b.push_byte('0'); return }
+    let d: Vec<u8> = Vec.with_capacity(24)
+    let k = digits_of(size, mut d)
+    let n = d.len().to_i64()
+    if size >= 1.0 && size < HUGE && (size < PLAIN || k <= 0) {
+        if k >= 0 { b.push_bytes(d); for _ in 0..k { b.push_byte('0') }; return }
+        b.push_bytes(d.view_range(0, (n + k).to_u64()))
+        b.push_byte('.')
+        b.push_bytes(d.view_range((n + k).to_u64(), d.len()))
+        return
+    }
+    b.push_byte(d[0])
+    if n > 1 { b.push_byte('.'); b.push_bytes(d.view_range(1, d.len())) }
+    b.push_byte('E')
+    b.push_i64(k + n - 1)
+}
+
+fn Out.value(mut o: Out, x: f64) {
+    if o.v3 { o.float(x); return }
+    o.b.push_byte('+')
+    push_value(mut o.b, x)
+    o.b.push_bytes(b"\r\n")
+}
+
+/// The time of a row, or of a bucket. One can lie further back than time goes.
+@inline
+fn Out.time(mut o: Out, ts: u64) { o.int(ts.to_i64()) }
+
+fn Out.sample(mut o: Out, s: Sample) { o.arr(2); o.time(s.ts); o.value(s.v) }
+
+fn Out.row(mut o: Out, ts: u64, v: [f64]) {
+    o.arr(1 + v.len())
+    o.time(ts)
+    for x in v { o.value(x) }
+}
+
+/// A map, which RESP2 gets as an array of pairs.
+fn Out.pairs(mut o: Out, n: u64) { if o.v3 { o.map(n) } else { o.arr(n) } }
+
+fn Out.pair(mut o: Out, k: [u8]) { if !o.v3 { o.arr(2) }; o.bulk(k) }
+
+fn Out.labels(mut o: Out, d: [u8]) {
+    o.pairs(count_labels(d))
+    let at: u64 = 0
+    while at < d.len() { let l = label_at(d, mut at); o.pair(l.k); o.bulk(l.v) }
+}
+
+const TOO_EMPTY: str = "too many empty buckets"
+
+/// Writes the rows that a query comes to.
+fn Series.show(s: Series, q: Ask, back: bool, now: Option<Sample>, mut left: u64, mut o: Out) -> u64 fails { Bad } {
+    let mark = o.b.len()
+    let n: u64 = 0
+    // The open bucket is newer than all others.
+    let extra: Option<Sample> = if q.to > s.last.ts { now } else { .None }
+    if !s.rows(q, back, extra, mut left, { ts, v => n += 1; o.row(ts, v); n < q.count && !o.full() }) { fail ts_bad(TOO_EMPTY) }
+    o.wrap(mark, '*', n)
+    n
+}
+
+// ---- writing ----
+
+/// The sample that `TS.ADD` and `TS.MADD` name from argument `i` on.
+fn read_sample(c: Call, a: Args, i: u64) -> Sample fails { Bad } {
+    let v = sample_value(a.get(i + 1)) ?? fail ts_bad("invalid value")
+    if a.get(i).eq(b"*") { return Sample { ts: c.now.to_u64(), v } }
+    let ts = whole_at(a, i) ?? fail ts_bad("invalid timestamp")
+    if ts < 0 { fail ts_bad("invalid timestamp, must be a nonnegative integer") }
+    Sample { ts: ts.to_u64(), v }
+}
+
+/// By how much `TS.INCRBY` changes the last value, and when that is.
+fn read_step(c: Call, a: Args) -> Sample fails { Bad } {
+    let v = parse_float(a.get(2)) ?? fail ts_bad("invalid increase/decrease value")
+    let i = spot(a, 3, b"timestamp")
+    let l = spot(a, 3, b"labels")
+    if l > 0 && i > l { i = 0 }
+    if i == 0 { return Sample { ts: c.now.to_u64(), v } }
+    if i + 1 == a.n() { fail few(a) }
+    if a.get(i + 1).eq(b"*") { return Sample { ts: c.now.to_u64(), v } }
+    Sample { ts: time_at(a, i + 1) ?? fail ts_bad("invalid timestamp"), v }
+}
+
+/// What the value of a series becomes by a step.
+fn Series.step(s: Series, x: Sample, up: bool) -> Sample fails { Bad } {
+    if x.ts < s.last.ts { fail ts_bare("timestamp must be equal to or higher than the maximum existing timestamp") }
+    if s.last.v.is_nan() { fail ts_bad("cannot increment/decrement NaN value") }
+    Sample { ts: x.ts, v: tidy(if up { s.last.v + x.v } else { s.last.v - x.v }) }
+}
+
+/// Which of the rules for a second sample of one time holds: the command's, the series' or the setting's.
+fn Series.twice(s: Series, here: u8, other: u8) -> u8 { if here > 0 { here } else if s.ways.twice > 0 { s.ways.twice } else { other } }
+
+fn Shard.series_at(mut s: Shard, mut c: Call, k: K) -> u64 fails { Bad } {
+    let i = try { s.look(mut c, k, .Series)? } catch { _ => fail ts_wrong() }
+    i ?? fail ts_bad("the key does not exist")
+}
+
+/// Has a command logged that ran under settings of its own. `id` is the series that it was for.
+fn Shard.note_custom(s: Shard, mut c: Call, name: str, a: Args, id: u64) {
+    let text = s.custom_text(c)
+    if text.len() == 0 { return }
+    let names: Vec<Vec<u8>> = [own(a.get(1))]
+    names.append_move(s.series.items[id].links())
+    note_with(mut c, name, a, names, text)
+}
+
+fn cmd_ts_create(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let m = read_making(a, s.habits(c))?
+    let k = key_at(c.h, a, 1)
+    if s.find(mut c, k).is_some() { fail ts_bad("key already exists") }
+    let i = s.new_series(mut c, k, m)
+    s.changed(mut c, i, N_MODULE, "ts.create")
+    s.note_custom(mut c, "TS.CREATE", a, s.ks[c.db].ents[i].id.to_u64())
+    o.ok()
+}
+
+fn cmd_ts_alter(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let _ = read_making(a, Habits {})?
+    let i = s.series_at(mut c, key_at(c.h, a, 1))?
+    let id = s.ks[c.db].ents[i].id
+    let was = s.series.items[id].ways
+    let m = read_making(a, was)?
+    m.ways.raw = was.raw
+    s.before(c.db, i)
+    s.series.items[id].ways = m.ways
+    if arg_at(a, b"labels").is_some() {
+        s.untag(c.db, id)
+        s.series.items[id].labels = m.labels.clone()
+        s.tag(c.db, id, a.get(1))
+    }
+    s.changed(mut c, i, N_MODULE, "ts.alter")
+    o.ok()
+}
+
+fn cmd_ts_add(mut s: Shard, mut c: Call, a: Args, mut o: Out, step: bool, up: bool) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let id: u64 = 0
+    try { s.add_one(mut c, k, a, mut o, step, up, mut id)? } catch { Bad { msg } => {
+        // The module tells of this whatever came of it.
+        if !step { s.also(mut c, k.k, N_MODULE, "ts.add") }
+        if c.dirty > 0 { s.note_custom(mut c, adding(step, up), a, id) }
+        fail Bad { msg }
+    } }
+    if c.dirty > 0 { s.note_custom(mut c, adding(step, up), a, id) }
+}
+
+fn adding(step: bool, up: bool) -> str { if !step { "TS.ADD" } else if up { "TS.INCRBY" } else { "TS.DECRBY" } }
+
+fn Shard.add_one(mut s: Shard, mut c: Call, k: K, a: Args, mut o: Out, step: bool, up: bool, mut id: u64) fails { Bad } {
+    let x = if step { Sample { ts: 0, v: 0.0 } } else { read_sample(c, a, 2)? }
+    let hit = s.find(mut c, k)
+    let twice = TWICE_LAST
+    if hit is .Some(i) {
+        if s.ks[c.db].ents[i].kind != .Series { if step { fail ts_wrong() }; fail ts_bad("the key is not a TSDB key") }
+        if !step { twice = read_twice(a, b"on_duplicate", 0)? }
+    }
+    if step { x = read_step(c, a)? }
+    if hit.is_none() {
+        let m = read_making(a, s.habits(c))?
+        if s.autos(c).len() > 0 { s.lacks(mut c); return }
+        hit = .Some(s.new_series(mut c, k, m))
+    }
+    let i = hit ?? 0
+    id = s.ks[c.db].ents[i].id.to_u64()
+    if step { x = s.series.items[id].step(x, up)? }
+    if s.series.items[id].rules.len() > 0 && s.series.items[id].spills(x.ts) { s.lacks(mut c); return }
+    if !c.still { s.used(c.db, i) }
+    let none: Vec<Due> = []
+    twice = s.series.items[id].twice(twice, s.habits(c).twice)
+    if s.put_sample(mut c, i, x, twice, mut none)? {
+        s.changed(mut c, i, if step { N_GENERIC } else { N_MODULE }, adding(step, up).lower())
+        o.time(x.ts)
+    } else {
+        s.also(mut c, k.k, if step { N_GENERIC } else { N_MODULE }, adding(step, up).lower())
+        o.time(s.series.items[id].last.ts)
+    }
+}
+
+/// The same where other series are concerned: those that this one is summed up in.
+fn cmd_ts_add_wide(mut w: World, mut c: Call, a: Args, mut o: Out, step: bool, up: bool) fails { Bad } {
+    let k = hashed(w.sk, a.get(1))
+    let j = w.pick(k.h)
+    let x = if step { read_step(c, a)? } else { read_sample(c, a, 2)? }
+    let twice = TWICE_LAST
+    let names: Vec<Vec<u8>> = [own(k.k)]
+    if w.held[j][0].find(mut c, k).is_some() {
+        if !step { twice = read_twice(a, b"on_duplicate", 0)? }
+        names.append_move(w.others(mut c, k.k))
+        if !w.reaches(mut c, names) { return }
+    } else {
+        let m = read_making(a, w.held[j][0].habits(c))?
+        names.append_move(auto_names(k.k, w.held[j][0].autos(c)))
+        if !w.reaches(mut c, names) { return }
+        w.grow(mut c, k, m)
+    }
+    let t = w.need_site(mut c, k.k)?
+    if step { x = w.held[t.j][0].series.items[t.id].step(x, up)? }
+    let class = if step { N_GENERIC } else { N_MODULE }
+    let name = adding(step, up)
+    let event = name.lower()
+    let did = try { w.add_sample(mut c, k.k, x, twice, class, event)? } catch { Bad { msg } => {
+        w.held[j][0].also(mut c, k.k, class, event)
+        if c.dirty > 0 { note_with(mut c, name, a, names, w.held[j][0].custom_text(c)) }
+        fail Bad { msg }
+    } }
+    if !did { w.held[j][0].also(mut c, k.k, class, event) }
+    if c.dirty > 0 { note_with(mut c, name, a, names, w.held[j][0].custom_text(c)) }
+    if did { o.time(x.ts) } else if w.site(mut c, k.k) is .Some(e) { o.time(w.held[e.j][0].series.items[e.id].last.ts) }
+}
+
+/// `TS.MADD key time value [...]`: each on its own, so that one can fail and the others not.
+fn cmd_ts_madd(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() < 4 || (a.n() - 1) % 3 != 0 { fail few(a) }
+    let n = (a.n() - 1) / 3
+    let names: Vec<Vec<u8>> = []
+    let text = w.held[0][0].custom_text(c)
+    for i in 0..n {
+        let k = a.get(1 + i * 3)
+        let .Some(t) = w.site(mut c, k) else { continue }
+        if w.held[t.j][0].series.items[t.id].rules.len() == 0 { continue }
+        let ts = if a.get(2 + i * 3).eq(b"*") { c.now.to_u64() } else { time_at(a, 2 + i * 3) ?? continue }
+        // Several samples of one series can end a bucket between them.
+        let again = names.contains(own(k))
+        if again || !w.held[t.j][0].series.items[t.id].spills(ts) { if !again && n > 1 { names.push(own(k)) }; if !again { continue } }
+        for x in w.others(mut c, k) { if !names.contains(x) { names.push(x.clone()) } }
+        if !again { names.push(own(k)) }
+    }
+    if !w.reaches(mut c, names) { return }
+    o.arr(n)
+    for i in 0..n {
+        let k = a.get(1 + i * 3)
+        try {
+            let x = read_sample(c, a, 2 + i * 3)?
+            if w.site(mut c, k).is_none() { fail ts_bad("the key is not a TSDB key") }
+            if w.add_sample(mut c, k, x, 0, 0, "")? { o.time(x.ts) } else if w.site(mut c, k) is .Some(t) { o.time(w.held[t.j][0].series.items[t.id].last.ts) }
+        } catch { Bad { msg } => o.err(msg) }
+    }
+    for i in 0..n { let k = hashed(w.sk, a.get(1 + i * 3)); let j = w.pick(k.h); w.held[j][0].also(mut c, k.k, N_MODULE, "ts.add") }
+    if c.dirty > 0 && (names.len() > 0 || text.len() > 0) {
+        for i in 0..n { let k = own(a.get(1 + i * 3)); if !names.contains(k) { names.push(move k) } }
+        note_with(mut c, "TS.MADD", a, names, text)
+    }
+}
+
+/// The stretch of time of `TS.DEL`, which it writes like the range commands.
+fn cmd_ts_del(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let q = read_ask(a, 2)?
+    let i = s.series_at(mut c, key_at(c.h, a, 1))?
+    let id = s.ks[c.db].ents[i].id
+    if s.series.items[id].rules.len() > 0 { s.lacks(mut c); return }
+    s.before(c.db, i)
+    let n = s.series.items[id].cut(q.from, q.to)
+    if n > 0 { s.changed(mut c, i, N_MODULE, "ts.del") } else { s.also(mut c, a.get(1), N_MODULE, "ts.del") }
+    o.len(n)
+}
+
+@overflow(wrap)
+fn cmd_ts_del_wide(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let q = read_ask(a, 2)?
+    let name = a.get(1)
+    let names: Vec<Vec<u8>> = [own(name)]
+    let t = w.need_site(mut c, name)?
+    names.append_move(w.others(mut c, name))
+    if !w.reaches(mut c, names) { return }
+    // What the buckets were made of has to be there still, to say what they come to now.
+    let old = w.held[t.j][0].series.items[t.id].oldest()
+    if old > 0 {
+        let bad = q.from < old
+        let any = false
+        for x in w.others(mut c, name) {
+            if w.target(mut c, name, x).is_none() { continue }
+            any = true
+            for r in w.held[t.j][0].series.items[t.id].rules { if r.to == x && whole(bucket_of(q.from, r.span, r.align)) < old { bad = true } }
+        }
+        if any && bad { fail ts_bad("When a series has compactions, deleting samples or compaction buckets beyond the series retention period is not possible") }
+    }
+    let n = w.cut_samples(mut c, name, q.from, q.to)?
+    t = w.need_site(mut c, name)?
+    w.held[t.j][0].changed(mut c, t.i, N_MODULE, "ts.del")
+    note_with(mut c, "TS.DEL", a, names, b"")
+    o.len(n)
+}
+
+/// `TS.CREATERULE key dest AGGREGATION how span [align]`
+fn cmd_ts_createrule(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = arg_at(a, b"aggregation") ?? fail few(a)
+    let q = Ask {}
+    read_span(a, at, mut q)?
+    let align: u64 = 0
+    if at + 3 < a.n() { align = time_at(a, at + 3) ?? fail ts_bad("Couldn't parse alignTimestamp") }
+    if q.sums.len() != 1 { fail ts_bad("CREATERULE requires exactly one aggregation type") }
+    let from = a.get(1)
+    let to = a.get(2)
+    if from == to { fail ts_bad("the source key and destination key should be different") }
+    let names: Vec<Vec<u8>> = [own(from), own(to)]
+    names.append_move(w.others(mut c, from))
+    names.append_move(w.others(mut c, to))
+    if !w.reaches(mut c, names) { return }
+    let _ = w.need_site(mut c, from)?
+    if w.origin(mut c, from).is_some() { fail ts_bad("the source key already has a source rule") }
+    let _ = w.need_site(mut c, to)?
+    for x in w.others(mut c, to) { if w.target(mut c, to, x).is_some() { fail ts_bad("the destination key already has a dst rule") } }
+    if w.origin(mut c, to).is_some() { fail ts_bad("the destination key already has a src rule") }
+    w.prune(mut c, from)
+    w.prune(mut c, to)
+    w.join(mut c, from, to, q.sums[0], q.span, align)
+    w.tell_ends(mut c, from, to, "ts.createrule:src", "ts.createrule:dest")
+    note_with(mut c, "TS.CREATERULE", a, names, b"")
+    o.ok()
+}
+
+fn cmd_ts_deleterule(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let from = a.get(1)
+    let to = a.get(2)
+    let names: Vec<Vec<u8>> = [own(from), own(to)]
+    names.append_move(w.others(mut c, from))
+    names.append_move(w.others(mut c, to))
+    if !w.reaches(mut c, names) { return }
+    let _ = w.need_site(mut c, from)?
+    let t = w.target(mut c, from, to) ?? fail ts_bad("compaction rule does not exist")
+    if w.origin(mut c, to).is_none() { fail ts_bad("compaction rule does not exist") }
+    w.prune(mut c, from)
+    w.held[t.j][0].before(c.db, t.i)
+    w.held[t.j][0].series.items[t.id].src = .None
+    w.held[t.j][0].changed(mut c, t.i, 0, "")
+    // Now it leads nowhere.
+    w.prune(mut c, from)
+    w.prune(mut c, to)
+    w.tell_ends(mut c, from, to, "ts.deleterule:src", "ts.deleterule:dest")
+    note_with(mut c, "TS.DELETERULE", a, names, b"")
+    o.ok()
+}
+
+fn World.tell_ends(mut w: World, mut c: Call, from: [u8], to: [u8], one: str, other: str) {
+    if w.site(mut c, from) is .Some(t) { w.held[t.j][0].changed(mut c, t.i, N_MODULE, one) }
+    if w.site(mut c, to) is .Some(t) { w.held[t.j][0].changed(mut c, t.i, N_MODULE, other) }
+}
+
+/// `TS._WITH settings numkeys key [key ...] command [argument ...]`: how the log has a command that
+/// looked at more keys than it names, or that ran under settings of its own.
+fn cmd_ts_with(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if !c.replay { fail Bad { msg: "ERR this command is only for the log" } }
+    let n = parse_uint(a.get(2)) ?? fail Bad { msg: NOT_INT }
+    if n > a.n() || n + 4 > a.n() { fail Bad { msg: SYNTAX } }
+    c.custom = .Some(read_custom(a.get(1)) ?? fail Bad { msg: SYNTAX })
+    let done = try { w.exec_logged(mut c, unwrapped(a), mut o)? }
+    c.custom = .None
+    done?
+}
+
+/// The command that a client had sent, without what the log has added to it.
+pub fn unwrapped(a: Args) -> Args {
+    let n = if a.n() > 3 && a.is(0, b"ts._with") { parse_uint(a.get(2)) ?? 0 } else { return a }
+    if n < a.n() && n + 3 < a.n() { a.from(3 + n) } else { a }
+}
+
+fn World.exec_logged(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.is(0, b"ts.create") && a.n() > 1 {
+        c.h = w.sk.hash13(a.get(1))
+        let j = w.pick(c.h)
+        cmd_ts_create(mut w.held[j][0], mut c, a, mut o)?
+    } else if a.is(0, b"ts.add") && a.n() > 3 { cmd_ts_add_wide(mut w, mut c, a, mut o, false, false)? }
+    else if a.is(0, b"ts.incrby") && a.n() > 2 { cmd_ts_add_wide(mut w, mut c, a, mut o, true, true)? }
+    else if a.is(0, b"ts.decrby") && a.n() > 2 { cmd_ts_add_wide(mut w, mut c, a, mut o, true, false)? }
+    else if a.is(0, b"ts.madd") { cmd_ts_madd(mut w, mut c, a, mut o)? }
+    else if a.is(0, b"ts.del") && a.n() == 4 { cmd_ts_del_wide(mut w, mut c, a, mut o)? }
+    else if a.is(0, b"ts.createrule") && a.n() > 5 { cmd_ts_createrule(mut w, mut c, a, mut o)? }
+    else if a.is(0, b"ts.deleterule") && a.n() == 3 { cmd_ts_deleterule(mut w, mut c, a, mut o)? }
+    else if a.is(0, b"rename") && a.n() == 3 { cmd_rename(mut w, mut c, a, mut o, false)? }
+    else if a.is(0, b"renamenx") && a.n() == 3 { cmd_rename(mut w, mut c, a, mut o, true)? }
+    else { fail Bad { msg: SYNTAX } }
+}
+
+// ---- reading ----
+
+fn cmd_ts_get(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.series_at(mut c, key_at(c.h, a, 1))?
+    if a.n() == 3 && !a.is(2, b"latest") { fail ts_bad("wrong 3rd argument") }
+    let id = s.ks[c.db].ents[i].id
+    if a.n() == 3 && s.series.items[id].src.is_some() { s.lacks(mut c); return }
+    s.series.items[id].show_last(mut o)
+}
+
+fn Series.show_last(s: Series, mut o: Out) { if s.n == 0 { o.arr(0) } else { o.sample(s.last) } }
+
+fn cmd_ts_get_wide(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let names = w.others(mut c, a.get(1))
+    if !w.reaches(mut c, names) { return }
+    let t = w.need_site(mut c, a.get(1))?
+    if w.fresh(mut c, a.get(1)) is .Some(x) { o.sample(x) } else { w.held[t.j][0].series.items[t.id].show_last(mut o) }
+}
+
+fn cmd_ts_range(mut s: Shard, mut c: Call, a: Args, mut o: Out, back: bool) fails { Bad } {
+    let i = s.series_at(mut c, key_at(c.h, a, 1))?
+    let q = read_ask(a, 2)?
+    let id = s.ks[c.db].ents[i].id
+    if q.latest && s.series.items[id].src.is_some() { s.lacks(mut c); return }
+    let left = MOST_EMPTY
+    let _ = s.series.items[id].show(q, back, .None, mut left, mut o)?
+}
+
+fn cmd_ts_range_wide(mut w: World, mut c: Call, a: Args, mut o: Out, back: bool) fails { Bad } {
+    let names = w.others(mut c, a.get(1))
+    if !w.reaches(mut c, names) { return }
+    let t = w.need_site(mut c, a.get(1))?
+    let q = read_ask(a, 2)?
+    let now = w.fresh(mut c, a.get(1))
+    let left = MOST_EMPTY
+    let _ = w.held[t.j][0].series.items[t.id].show(q, back, now, mut left, mut o)?
+}
+
+/// `TS.READ key from [BLOCK ms count] [MAX_COUNT n]`: what is new since then, waiting for it if need be.
+fn cmd_ts_read(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let b = spot(a, 3, b"block")
+    let m = spot(a, 3, b"max_count")
+    if a.n() != 3 + (if b > 0 { 3 } else { 0 }) + (if m > 0 { 2 } else { 0 }) { fail few(a) }
+    let least: u64 = 1
+    let most = std.u64.MAX
+    let ms: u64 = 0
+    if b > 0 {
+        ms = time_at(a, b + 1) ?? fail ts_bare("BLOCK milliseconds must be a non-negative integer")
+        let x = whole_at(a, b + 2) ?? fail ts_bare("BLOCK milliseconds must be a non-negative integer")
+        if x <= 0 { fail ts_bare("BLOCK min_count must be a positive integer") }
+        least = x.to_u64()
+    }
+    if m > 0 {
+        most = time_at(a, m + 1) ?? 0
+        if most == 0 { fail ts_bare("MAX_COUNT must be a positive integer") }
+        if b > 0 && least > most { fail ts_bare("BLOCK min_count must be <= MAX_COUNT") }
+    }
+    let d = a.get(2)
+    let from = if d.eq(b"-") || d.eq(b"+") || d.eq(b"$") { 0 } else { time_at(a, 2) ?? fail ts_bare("invalid timestamp") }
+    let hit = s.look(mut c, key_at(c.h, a, 1), .Series)?
+    let last: u64 = if hit is .Some(i) { s.series.items[s.ks[c.db].ents[i].id].last.ts } else { 0 }
+    let any = if hit is .Some(i) { s.series.items[s.ks[c.db].ents[i].id].n > 0 } else { false }
+    if d.eq(b"+") { from = last } else if d.eq(b"$") && any { from = last + 1 }
+    let gone = hit.is_none() && c.woken != .No
+    let q = Ask { from, to: std.u64.MAX, count: most }
+    if hit is .Some(i) {
+        let id = s.ks[c.db].ents[i].id
+        if b == 0 && any && last < from { o.arr(0); return }
+        if b == 0 || c.woken == .Late || s.series.items[id].count_from(from) >= least {
+            let left: u64 = 1
+            let _ = s.series.items[id].show(q, false, .None, mut left, mut o)?
+            return
+        }
+    } else if b == 0 || gone { o.arr(0); return }
+    if c.nested || c.replay { fail ts_bare("blocking TS.READ (with BLOCK) is not allowed inside MULTI, EVAL, or a deny-blocking context") }
+    c.block = true
+    c.wait = ms.to_i64()
+    // `$` means now, not whenever the retry happens.
+    c.again.clear()
+    push_varint(mut c.again, a.n())
+    for i in 0..a.n() { if i == 2 { put_bytes(mut c.again, "$from") } else { put_bytes(mut c.again, a.get(i)) } }
+}
+
+/// How many samples there are from a moment on.
+fn Series.count_from(s: Series, from: u64) -> u64 {
+    let low = std.num.max(from, s.oldest())
+    if s.n == 0 || s.last.ts < low { return 0 }
+    let k = s.seek(low)
+    let n: u64 = 0
+    let r = Samples.new()
+    while r.next(s.chunks[k]) { if r.now.ts >= low { n += 1 } }
+    for i in k + 1..s.chunks.len() { n += s.chunks[i].n }
+    n
+}
+
+fn cmd_ts_info(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.series_at(mut c, key_at(c.h, a, 1))?
+    let id = s.ks[c.db].ents[i].id
+    if s.series.items[id].src.is_some() || s.series.items[id].rules.len() > 0 { s.lacks(mut c); return }
+    s.series.items[id].show_info([], a.is(2, b"debug") || a.is(1, b"debug"), mut o)
+}
+
+fn cmd_ts_info_wide(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let name = a.get(1)
+    let names = w.others(mut c, name)
+    if !w.reaches(mut c, names) { return }
+    let _ = w.need_site(mut c, name)?
+    let live: Vec<Vec<u8>> = []
+    if w.origin(mut c, name).is_some() { live.push(own(b"")) }
+    for x in w.others(mut c, name) { if w.target(mut c, name, x).is_some() { live.push(x.clone()) } }
+    let t = w.need_site(mut c, name)?
+    w.held[t.j][0].series.items[t.id].show_info(live, a.is(2, b"debug") || a.is(1, b"debug"), mut o)
+}
+
+/// `live` names the ends of rules that are there, the empty name standing for the source.
+fn Series.show_info(s: Series, live: Vec<Vec<u8>>, more: bool, mut o: Out) {
+    o.map(if more { 16 } else { 14 })
+    let old = s.oldest()
+    let n = s.count_from(0)
+    let first: u64 = 0
+    s.each(Ask {}, 0, std.u64.MAX, false) { x => first = x.ts; false }
+    let w = s.ways
+    for (k, v) in [("totalSamples", n), ("memoryUsage", s.mem() + std.mem.size_of<Series>()), ("firstTimestamp", std.num.max(first, if n > 0 { old } else { 0 })), ("lastTimestamp", s.last.ts), ("retentionTime", w.keep), ("chunkCount", s.chunks.len()), ("chunkSize", w.size)] { o.simple(k); o.len(v) }
+    o.simple("chunkType")
+    o.simple(if w.raw { "uncompressed" } else { "compressed" })
+    o.simple("duplicatePolicy")
+    if w.twice > 0 { o.simple(POLICIES[w.twice]) } else { o.nil() }
+    o.simple("labels")
+    o.labels(s.labels)
+    o.simple("sourceKey")
+    if s.src is .Some(x) && live.contains(own(b"")) { o.bulk(x) } else { o.nil() }
+    o.simple("rules")
+    let count: u64 = 0
+    for r in s.rules { if live.contains(r.to) { count += 1 } }
+    o.pairs(count)
+    for r in s.rules {
+        if !live.contains(r.to) { continue }
+        if !o.v3 { o.arr(4) }
+        o.bulk(r.to)
+        if o.v3 { o.arr(3) }
+        o.len(r.span)
+        o.simple(sum_shown(r.sum.how))
+        o.len(r.align)
+    }
+    o.simple("ignoreMaxTimeDiff")
+    o.len(w.near_ts)
+    o.simple("ignoreMaxValDiff")
+    o.float(w.near_v)
+    if !more { return }
+    o.simple("keySelfName")
+    o.bulk(s.name)
+    o.simple("Chunks")
+    o.arr(s.chunks.len())
+    for c in s.chunks {
+        o.map(5)
+        o.simple("startTimestamp")
+        o.int(if c.n > 0 { c.first.ts.to_i64() } else { -1 })
+        o.simple("endTimestamp")
+        o.int(if c.n > 0 { c.last.ts.to_i64() } else { -1 })
+        o.simple("samples")
+        o.len(c.n)
+        o.simple("size")
+        o.len(c.size)
+        o.simple("bytesPerSample")
+        o.float(if c.n > 0 { (c.size.to_f32() / c.n.to_f32()).to_f64() } else { 0.0 })
+    }
+}

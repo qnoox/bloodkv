@@ -1,0 +1,378 @@
+/// Coroutines, `loadstring` and `load`.
+///
+/// While a coroutine runs, its frames and its part of the stack lie on top of those of whoever resumed
+/// it, and the loop that was running goes on with them: no resume and no yield calls that loop again. A
+/// coroutine that waits keeps both to itself.
+namespace lua
+
+/// How many coroutines may have resumed one another, counting built-in functions that call back; real Lua
+/// stops there too.
+priv const MAX_RESUMES: u64 = 200
+/// Accounted bytes for a coroutine that has nothing yet.
+priv const CORO_BYTES: u64 = 256
+
+@derive(Copy, Eq)
+priv enum CoState {
+    Waiting
+    Active
+    Dead
+}
+
+/// A variable of a waiting coroutine that functions share with it. It holds its value itself until the
+/// coroutine goes on.
+@derive(Copy)
+priv struct Shared {
+    pub upval: u32
+    pub slot: u64
+}
+
+/// All places count from the start of its part of the stack. `frames` and `open` have the last one first.
+struct Coro {
+    pub state: CoState
+    /// Before the first resume, only the function.
+    pub stack: Vec<Val>
+    pub frames: Vec<CallFrame>
+    pub open: Vec<Shared>
+    /// Where the arguments of the next resume go: how the call of `yield` wanted its results.
+    pub retc: u16
+    pub mode: CallMode
+    /// Bytes charged for the three lists.
+    pub held: u64
+}
+
+/// A coroutine that was resumed, and what the resume call looked like.
+@derive(Copy)
+priv struct Active {
+    pub id: u32
+    pub base: u64       // its first stack slot, which is also where the results go
+    pub frame: u64      // its first frame
+    pub host_depth: u64 // it can yield only at this depth: a built-in function in between cannot wait
+    pub retc: u16
+    pub mode: CallMode
+    pub wrap: bool      // resumed by a function of `coroutine.wrap`
+    pub by_lua: bool    // resumed by Lua code, not by a built-in function
+}
+
+priv fn empty_coro() -> Coro {
+    Coro { state: .Dead, stack: [], frames: [], open: [], retc: 0, mode: .Normal, held: 0 }
+}
+
+fn Coro.bytes(c: Coro) -> u64 {
+    let n = CORO_BYTES + c.held
+    for f in c.frames { n += f.vararg_bytes }
+    n
+}
+
+/// The code under the function of every coroutine: calls it and hands its results on.
+priv fn first_proto() -> LoadedProto {
+    let p = empty_proto()
+    p.code = [.CallOpen { fixed: 0, retc: 0 }, .CoEnd]
+    p.lines = [0, 0]
+    p
+}
+
+priv fn bad_arg(name: str, by_lua: bool, what: str) -> LuaErr {
+    runtime_err("bad argument #1 to '${if by_lua { name } else { "?" }}' ($what expected)")
+}
+
+/// The functions of `coroutine`. They are apart from the other built-in ones as they change what runs next.
+fn VmState.call_co(
+    mut vm: VmState,
+    f: CoFn,
+    closure_id: u32,
+    fn_slot: u64,
+    argc: u64,
+    retc: u16,
+    mode: CallMode,
+) fails { LuaErr } {
+    let by_lua = vm.frames.len() > vm.sync_at
+    let (args, bytes) = vm.take_call_args(fn_slot, argc)?
+    let done: Result<(), LuaErr> = try {
+        let a = Active { id: 0, base: fn_slot, frame: vm.frames.len(), host_depth: vm.host_depth, retc, mode, wrap: false, by_lua }
+        match f {
+            .Create | .Wrap => {
+                let .Some(fun) = lua_function(vm, arg_at(args, 0)) else { fail bad_arg(if f is .Wrap { "wrap" } else { "create" }, by_lua, "Lua function") }
+                let co: Val = .Thread(new_coro(mut vm, fun)?)
+                if f is .Wrap {
+                    let u: u32 = new_closed_upval(mut vm, co)?
+                    co = .Closure(push_closure(mut vm, .Native(.Co(.Wrapped)), [u])?)
+                }
+                vm.complete_call(fn_slot, retc, mode, [co])?
+            },
+            .Status => {
+                let .Thread(id) = arg_at(args, 0) else { fail bad_arg("status", by_lua, "coroutine") }
+                let s = intern_text(mut vm, vm.co_status(id))?
+                vm.complete_call(fn_slot, retc, mode, [s])?
+            },
+            .Running => {
+                let n = vm.active.len()
+                vm.complete_call(fn_slot, retc, mode, [if n == 0 { .Nil } else { .Thread(vm.active[n - 1].id) }])?
+            },
+            .Resume => {
+                let .Thread(id) = arg_at(args, 0) else { fail bad_arg("resume", by_lua, "coroutine") }
+                let _ = try args.remove(0)
+                a.id = id
+                match vm.co_refusal(id) {
+                    .None => vm.co_resume(a, move args)?,
+                    .Some(why) => { let s = intern_text(mut vm, why)?; vm.complete_call(fn_slot, retc, mode, [.Bool(false), s])? },
+                }
+            },
+            .Wrapped => {
+                let u = vm.closures[closure_id.to_u64()].upvals[0].to_u64()
+                let .Closed(.Thread(id)) = vm.upvals[u] else { fail runtime_err("internal VM error: no coroutine") }
+                a.id = id
+                a.wrap = true
+                if vm.co_refusal(id) is .Some(why) { fail runtime_err(why) }
+                vm.co_resume(a, move args)?
+            },
+            .Yield => vm.co_yield(a, move args)?,
+        }
+    }
+    budget_release_mem(mut vm.budget, bytes)
+    done?
+}
+
+priv fn lua_function(vm: VmState, v: Val) -> Option<u32> {
+    if v is .Closure(id) { if vm.closures[id.to_u64()].kind is .Lua(_) { return .Some(id) } }
+    .None
+}
+
+priv fn new_coro(mut vm: VmState, fun: u32) -> u32 fails { LuaErr } {
+    if vm.coros.len() >= MAX_ARENA_LEN { fail limit_err("script exceeded maximum coroutine count") }
+    budget_charge_mem(mut vm.budget, CORO_BYTES)?
+    vm.coros.push(Coro { state: .Waiting, stack: [.Closure(fun)], frames: [], open: [], retc: 0, mode: .Normal, held: 0 })
+    (vm.coros.len() - 1).to_u32()
+}
+
+fn VmState.co_status(vm: VmState, id: u32) -> str {
+    match vm.coros[id.to_u64()].state {
+        .Waiting => "suspended",
+        .Active => if vm.active[vm.active.len() - 1].id == id { "running" } else { "normal" },
+        .Dead => "dead",
+    }
+}
+
+/// Why this coroutine cannot be resumed now.
+fn VmState.co_refusal(vm: VmState, id: u32) -> Option<str> {
+    if !(vm.coros[id.to_u64()].state is .Waiting) { return .Some("cannot resume ${vm.co_status(id)} coroutine") }
+    if vm.active.len() + vm.host_depth >= MAX_RESUMES { return .Some("C stack overflow") }
+    .None
+}
+
+fn VmState.co_resume(mut vm: VmState, a: Active, move args: Vec<Val>) fails { LuaErr } {
+    let i = a.id.to_u64()
+    let n = vm.coros[i].stack.len()
+    let k = vm.coros[i].frames.len()
+    let more = std.num.max(k, 1)
+    if vm.frames.len() + more > vm.max_depth { vm.error_val = .None; fail limit_err("stack overflow") }
+    if vm.frames.len() + more > vm.frame_peak {
+        budget_charge_mem(mut vm.budget, (vm.frames.len() + more - vm.frame_peak) * FRAME_BYTES)?
+        vm.frame_peak = vm.frames.len() + more
+    }
+    vm.reserve_stack(a.base, n)?
+    budget_charge_steps(mut vm.budget, more)?
+    vm.coros[i].state = .Active
+    vm.active.push(a)
+    vm.stack.append_copy(vm.coros[i].stack)
+    if k == 0 {
+        let .Closure(fun) = vm.coros[i].stack[0] else { return }
+        vm.coros[i].stack.clear()
+        vm.frames.push(CallFrame { closure: fun, proto: vm.co_proto, pc: 0, base: a.base, fn_slot: a.base, retc: 0, varargs: [], vararg_bytes: 0 })
+        return vm.place_results(a.base + 1, 0, move args)?
+    }
+    vm.coros[i].stack.clear()
+    for _ in 0..k {
+        let f = try { vm.coros[i].frames.pop()? } catch { std.NotFound => return }
+        f.base += a.base
+        f.fn_slot += a.base
+        vm.frames.push(move f)
+    }
+    while vm.coros[i].open.len() > 0 {
+        let o = vm.coros[i].open.pop() ?? Shared { upval: 0, slot: 0 }
+        let u = o.upval.to_u64()
+        if vm.upvals[u] is .Closed(v) { vm.stack[a.base + o.slot] = v }
+        vm.upvals[u] = .Open(a.base + o.slot)
+        vm.open_upvals.push(o.upval)
+    }
+    vm.complete_call(a.base + n, vm.coros[i].retc, vm.coros[i].mode, move args)?
+}
+
+/// `by` describes the call of `yield`.
+fn VmState.co_yield(mut vm: VmState, by: Active, move vals: Vec<Val>) fails { LuaErr } {
+    let top = vm.active.len()
+    if top == 0 || vm.active[top - 1].host_depth != by.host_depth {
+        // As in real Lua, this one does not say where.
+        vm.mark_place(1)
+        fail runtime_err("attempt to yield across metamethod/C-call boundary")
+    }
+    let a = vm.active[top - 1]
+    let i = a.id.to_u64()
+    let n = by.base - a.base
+    let k = vm.frames.len() - a.frame
+    // The last ones: they are in the order of their slots.
+    let shared: u64 = 0
+    while shared < vm.open_upvals.len() {
+        let .Open(s) = vm.upvals[vm.open_upvals[vm.open_upvals.len() - 1 - shared].to_u64()] else { break }
+        if s < a.base { break }
+        shared += 1
+    }
+    budget_charge_steps(mut vm.budget, n + k + shared)?
+    let need = n * 32 + k * FRAME_BYTES + shared * 32
+    if need > vm.coros[i].held {
+        budget_charge_mem(mut vm.budget, need - vm.coros[i].held)?
+        vm.coros[i].held = need
+    }
+    for _ in 0..shared {
+        let id = vm.open_upvals.pop() ?? 0u32
+        let u = id.to_u64()
+        let .Open(s) = vm.upvals[u] else { continue }
+        vm.upvals[u] = .Closed(vm.stack[s])
+        vm.coros[i].open.push(Shared { upval: id, slot: s - a.base })
+    }
+    let part = std.mem.take(mut vm.coros[i].stack)
+    part.reserve(n)
+    for v in vm.stack[a.base..by.base] { part.push(v) }
+    vm.coros[i].stack = move part
+    for _ in 0..k {
+        let f = try { vm.frames.pop()? } catch { std.NotFound => return }
+        f.base -= a.base
+        f.fn_slot -= a.base
+        vm.coros[i].frames.push(move f)
+    }
+    vm.coros[i].retc = by.retc
+    vm.coros[i].mode = by.mode
+    vm.coros[i].state = .Waiting
+    let _ = try vm.active.pop()
+    vm.hand_over(a, move vals)?
+}
+
+/// Gives whoever resumed the coroutine what it yielded or returned.
+fn VmState.hand_over(mut vm: VmState, a: Active, move vals: Vec<Val>) fails { LuaErr } {
+    vm.truncate_stack(a.base)
+    if !a.wrap { let _ = try vals.insert(0, .Bool(true)) }
+    vm.complete_call(a.base, a.retc, a.mode, move vals)?
+}
+
+/// The running coroutine is done for.
+fn VmState.co_over(mut vm: VmState) {
+    let .Some(a) = (try vm.active.pop()).ok() else { return }
+    budget_release_mem(mut vm.budget, vm.coros[a.id.to_u64()].held)
+    vm.coros[a.id.to_u64()] = empty_coro()
+}
+
+/// Its function has returned.
+@inline(never)
+fn VmState.co_end(mut vm: VmState) fails { LuaErr } {
+    let a = vm.active[vm.active.len() - 1]
+    let n = vm.last_ret
+    let bytes = (n + 1) * 16
+    budget_charge_mem(mut vm.budget, bytes)?
+    let vals: Vec<Val> = Vec.with_capacity(n + 1)
+    for v in vm.stack[vm.stack.len() - n..vm.stack.len()] { vals.push(v) }
+    vm.unwind_frames_to(a.frame)
+    vm.co_over()
+    let done: Result<(), LuaErr> = try { vm.hand_over(a, move vals)? }
+    budget_release_mem(mut vm.budget, bytes)
+    done?
+}
+
+/// Whether a coroutine was resumed since there were `depth` frames.
+fn VmState.co_above(vm: VmState, depth: u64) -> bool {
+    vm.active.len() > 0 && vm.active[vm.active.len() - 1].frame >= depth
+}
+
+/// An error has come through the running coroutine, which ends it. Whoever resumed it gets the error as a
+/// value; from a function of `wrap` it goes on as an error there.
+fn VmState.co_fail(mut vm: VmState, e: LuaErr) fails { LuaErr } {
+    let a = vm.active[vm.active.len() - 1]
+    vm.close_upvals(a.base)
+    vm.unwind_frames_to(a.frame)
+    vm.truncate_stack(a.base)
+    vm.host_depth = a.host_depth
+    vm.co_over()
+    let v: Val = caught(mut vm, e)?
+    if !a.wrap { return vm.complete_call(a.base, a.retc, a.mode, [.Bool(false), v])? }
+    vm.mark_place(1)
+    v = prefixed(mut vm, if a.by_lua { place(vm, 1) } else { "" }, v)?
+    vm.error_val = .Some(v)
+    fail LuaErr { kind: e.kind, msg: e.msg.clone() }
+}
+
+/// The value of an error that somebody has caught.
+priv fn caught(mut vm: VmState, e: LuaErr) -> Val fails { LuaErr } {
+    let v = vm.error_val
+    vm.error_val = .None
+    if e.kind is .Limit { fail LuaErr { kind: e.kind, msg: e.msg.clone() } }
+    vm.placed = false
+    match v { .Some(x) => x, .None => intern_text(mut vm, e.msg)? }
+}
+
+/// `v` with `place` in front of it if it is text; a number becomes text.
+priv fn prefixed(mut vm: VmState, place: str, v: Val) -> Val fails { LuaErr } {
+    if !(v is .Num(_) || (v is .Str(_) && !place.is_empty())) || vm.chunk_name.is_empty() { return v }
+    let t = std.bytes.of_str(place)
+    t.push_bytes(value_to_bytes_raw(vm, v))
+    .Str(intern_bytes(mut vm, t)?)
+}
+
+// ---- loadstring and load ----
+
+/// What messages call a text that a script has made, in at most 79 bytes: `=name` and `@file` say it
+/// themselves, everything else is the text.
+priv fn text_name(name: [u8]) -> str {
+    let d = name
+    for i in 0..d.len() { if d[i] == 0 { d = d[0..i]; break } }
+    if d.len() > 0 && d[0] == '=' { return std.text.from_utf8_lossy(d[1..std.num.min(d.len(), 80)]) }
+    if d.len() > 0 && d[0] == '@' {
+        d = d[1..d.len()]
+        return if d.len() > 72 { "...${std.text.from_utf8_lossy(d[d.len() - 72..d.len()])}" } else { std.text.from_utf8_lossy(d) }
+    }
+    let n: u64 = 0
+    while n < d.len() && n < 63 && d[n] != '\n' && d[n] != '\r' { n += 1 }
+    "[string \"${std.text.from_utf8_lossy(d[0..n])}${if n < d.len() { "..." } else { "" }}\"]"
+}
+
+/// Compiles a text into a function; nil and a message if there is something wrong with it. Only text:
+/// code that is compiled already starts with a byte that no text can.
+priv fn load_text(mut vm: VmState, move text: Vec<u8>, name: u32) -> Vec<Val> fails { LuaErr } {
+    let before = vm.budget.mem_bytes
+    budget_charge_mem(mut vm.budget, text.len())?
+    let budget = vm.budget
+    let made: Result<Chunk, LuaErr> = try { compile_in(text, mut budget)? }
+    vm.budget = budget
+    let main: Result<u32, LuaErr> = try { add_protos(mut vm, made?, .Some(name))? }
+    budget_release_mem(mut vm.budget, budget.mem_bytes - before)
+    match main {
+        .Ok(id) => [.Closure(push_closure(mut vm, .Lua(id), [])?)],
+        .Err(e) => {
+            if !(e.kind is .Syntax) { fail e }
+            [.Nil, intern_text(mut vm, "${text_name(vm.strings[name.to_u64()])}${std.text.strip_prefix(e.msg, "[string]") ?? e.msg}")?]
+        },
+    }
+}
+
+/// What a function hands out bit by bit, until it gives nothing more; or the value of its error.
+priv fn read_pieces(mut vm: VmState, reader: Val, mut out: OutBuf) -> Option<Val> needs { Host } fails { LuaErr } {
+    while true {
+        let piece = match pcall_sync(mut vm, reader, [])? {
+            .Ok(cv) => vals_first(mut vm.budget, move cv),
+            .Err(v) => return .Some(v),
+        }
+        if piece is .Nil { return .None }
+        if !(piece is .Str(_) || piece is .Num(_)) { return .Some(intern_text(mut vm, "reader function must return a string")?) }
+        let d = value_to_bytes_raw(vm, piece)
+        if d.is_empty() { return .None }
+        buf_push_bytes(mut vm.budget, mut out, d)?
+    }
+    .None
+}
+
+priv fn load_pieces(mut vm: VmState, reader: Val, name: u32) -> Vec<Val> needs { Host } fails { LuaErr } {
+    let out = buf_new()
+    vm.held += 1
+    let bad: Result<Option<Val>, LuaErr> = try { read_pieces(mut vm, reader, mut out)? }
+    vm.held -= 1
+    budget_release_mem(mut vm.budget, out.charged)
+    if bad? is .Some(v) { return [.Nil, v] }
+    load_text(mut vm, std.bytes.Bytes.into_vec(out.bytes), name)?
+}

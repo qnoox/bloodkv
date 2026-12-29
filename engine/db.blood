@@ -177,8 +177,9 @@ pub fn keys_of(sp: Spec, a: Args, mut out: Vec<u64>) fails { Bad } {
             if k.to_u64() > n - 3 { fail Bad { msg: "ERR Number of keys can't be greater than number of args" } }
             for i in 0..k.to_u64() { out.push(3 + i) }
         }
-        .Lmpop | .Zmpop | .Sintercard | .Zunion | .Zinter | .Zdiff | .Zintercard => counted(a, 1, mut out)
-        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore | .CmsMerge | .TdigestMerge => counted(a, 2, mut out)
+        .JsonDebug => if n > 2 && a.is(1, b"memory") { out.push(2) }
+        .Lmpop | .Zmpop | .Sintercard | .Sdiffcard | .Sunioncard | .Zunion | .Zinter | .Zdiff | .Zintercard | .TsNrange | .TsNrevrange => counted(a, 1, mut out)
+        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore | .CmsMerge | .TdigestMerge | .TsWith => counted(a, 2, mut out)
         .Xread | .Xreadgroup => {
             for i in 1..n {
                 if a.is(i, b"streams") {
@@ -201,6 +202,7 @@ pub fn keys_of(sp: Spec, a: Args, mut out: Vec<u64>) fails { Bad } {
             }
             if to > 0 { out.push(to) }
         }
+        .Msetex => { let k = parse_int(a.get(1)) ?? 0; for i in 1..n { if i.to_i64() <= k && i * 2 < n { out.push(i * 2) } } }
         .Memory => { if !a.is(1, b"usage") { out.clear() } }
         .Asof => {}
         _ => {}
@@ -228,7 +230,7 @@ pub fn Db.run(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
             if (sp.flags & R) == 0 { db.edited(i) }
             v[0].run(mut c, sp, a, mut o)
         }
-        return
+        if c.need.len() == 0 { return }
     }
     db.run_wide(mut c, sp, a, mut o)
 }
@@ -303,6 +305,7 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         c.fx_on = false
         if db.glance(mut c, sp.id, a, mut o) { return }
     }
+    if sp.id == .TsMget || sp.id == .TsMrange || sp.id == .TsMrevrange || sp.id == .TsQueryindex { db.look_around(mut c, sp.id, a, mut o); return }
     let ids: Vec<u64> = []
     if sp.scope != .All {
         let at: Vec<u64> = []
@@ -310,11 +313,23 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         for i in at { note_shard(mut ids, (db.sk.hash13(a.get(i)) >> 48) & db.mask) }
         if ids.len() == 0 { ids.push(0) }
     } else { for i in 0..db.shards() { ids.push(i) } }
-    ids.sort()
-    db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
-        w.begin(mut c)
-        w.run(mut c, sp, a, mut o)
+    loop {
+        db.add_needed(mut c, mut ids)
+        db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
+            w.wider = true
+            w.begin(mut c)
+            w.run(mut c, sp, a, mut o)
+        }
+        if c.need.len() == 0 { return }
     }
+}
+
+/// Adds the shards of keys that a command asked for as it ran. Each time it does so there are more of
+/// them, so it gets to its end.
+fn Db.add_needed(db: Db, mut c: Call, mut ids: Vec<u64>) {
+    for h in c.need { note_shard(mut ids, (h >> 48) & db.mask) }
+    c.need.clear()
+    ids.sort()
 }
 
 /// For a script. The caller has seen to it that no other thread runs commands; the log and snapshots
@@ -343,12 +358,15 @@ fn Db.run_loose(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out
         let at: Vec<u64> = []
         try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
         for i in at { note_shard(mut ids, db.shard_of(a.get(i))) }
-        ids.sort()
     }
     if ids.len() == 0 { ids.push(0) }
-    db.lend(ids, mut w) { mut w =>
-        w.begin(mut c)
-        w.run(mut c, sp, a, mut o)
+    loop {
+        db.add_needed(mut c, mut ids)
+        db.lend(ids, mut w) { mut w =>
+            w.begin(mut c)
+            w.run(mut c, sp, a, mut o)
+        }
+        if c.need.len() == 0 { return }
     }
 }
 
@@ -496,7 +514,6 @@ pub fn Shard.hand_over(mut s: Shard, mut c: Call) {
         for x in mut v { std.mem.swap(mut x.hash, mut s.hashes.items[x.id]) }
         s.rehook()
     }
-    if s.events.len() > 0 { for e in std.mem.take(mut s.events) { c.events.push(Event { db: e.db, name: e.name.clone(), key: e.key.clone() }) } }
     if s.stale.len() > 0 { for e in std.mem.take(mut s.stale) { c.stale.push(Stale { k: e.k.clone(), ids: e.ids.clone(), by: e.by }) } }
 }
 
@@ -506,9 +523,16 @@ fn Shard.enlist(mut s: Shard, c: Call, k: [u8]) {
     if s.wait.find(s.sk, name) is .Some(i) {
         if !s.wait.ents[i].ids.contains(c.client) { s.wait.ents[i].ids.push(c.client) }
     } else {
-        let _ = s.wait.add(s.sk, Waited { k: move name, ids: [c.client] })
+        let _ = s.wait.add(s.sk, Waited { k: name.clone(), ids: [c.client] })
         s.hooks = true
     }
+    if c.retry != 0 { s.wake_at(name, c.retry) }
+}
+
+/// Has the clients in line at a key look again at a certain time.
+pub fn Shard.wake_at(mut s: Shard, name: [u8], at: i64) {
+    let .Some(i) = s.wait.find(s.sk, name) else { return }
+    if s.wait.ents[i].at == 0 || at < s.wait.ents[i].at { s.wait.ents[i].at = at }
 }
 
 /// Takes a client out of line at a key, given as database and name together.
@@ -585,17 +609,28 @@ pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
             c.h = w.sk.hash13(a.get(at))
             let j = w.pick(c.h)
             w.held[j][0].exec(mut c, sp.id, a, mut o)?
+            if c.need.len() > 0 { c.need.clear(); w.exec(mut c, sp.id, a, mut o)? }
         } else { w.exec(mut c, sp.id, a, mut o)? }
     } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
     for v in w.held { c.grew += v[0].mem.to_i64() }
+    if c.need.len() > 0 {
+        o.b.truncate(mark)
+        if w.wider || w.loose { return }
+        c.need.clear()
+        o.err("ERR this needs a key that is not held here")
+        return
+    }
     c.changes += c.dirty
     if c.dirty > 0 { if w.held[0][0].logging { w.record(mut c, a) } else { w.held[0][0].silent = true } }
     if (c.block && c.enlist) || (c.track && (sp.flags & R) != 0) {
         let at: Vec<u64> = []
         if (try { keys_of(sp, a, mut at)?; true } catch { Bad { .. } => false }) {
+            // What moves something waits for the place it comes from, not for the one it goes to.
+            let from = sp.id == .Blmove || sp.id == .Blmovem || sp.id == .Brpoplpush || sp.id == .Bzmove
             for i in at {
                 let j = w.pick(w.sk.hash13(a.get(i)))
-                if c.block { w.held[j][0].enlist(c, a.get(i)) } else { w.held[j][0].note_copy(c, a.get(i)) }
+                if c.block && c.enlist && !(from && i != at[0]) { w.held[j][0].enlist(c, a.get(i)) }
+                if c.track && (sp.flags & R) != 0 { w.held[j][0].note_copy(c, a.get(i)) }
             }
         }
     }
@@ -684,6 +719,9 @@ fn Shard.exec_more(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fail
         .Getdel => cmd_getdel(mut s, mut c, a, mut o)?
         .Getex => cmd_getex(mut s, mut c, a, mut o)?
         .Delifeq => cmd_delifeq(mut s, mut c, a, mut o)?
+        .Delex => cmd_delex(mut s, mut c, a, mut o)?
+        .Digest => cmd_digest(mut s, mut c, a, mut o)?
+        .Increx => cmd_increx(mut s, mut c, a, mut o)?
         .Append => cmd_append(mut s, mut c, a, mut o)?
         .Strlen => cmd_strlen(mut s, mut c, a, mut o)?
         .Decr => incr(mut s, mut c, key_at(c.h, a, 1), -1, mut o)?
@@ -696,6 +734,7 @@ fn Shard.exec_more(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fail
         .Getbit => cmd_getbit(mut s, mut c, a, mut o)?
         .Bitcount => cmd_bitcount(mut s, mut c, a, mut o)?
         .Bitpos => cmd_bitpos(mut s, mut c, a, mut o)?
+        .Bitrangeintarray => cmd_bitrange(mut s, mut c, a, mut o)?
         .Bitfield => cmd_bitfield(mut s, mut c, a, mut o, false)?
         .BitfieldRo => cmd_bitfield(mut s, mut c, a, mut o, true)?
         .Pfadd => cmd_pfadd(mut s, mut c, a, mut o)?
@@ -791,8 +830,10 @@ fn Shard.exec_rest(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fail
         .JsonMerge => cmd_json_merge(mut s, mut c, a, mut o)?
         .JsonDel | .JsonForget => cmd_json_del(mut s, mut c, a, mut o)?
         .JsonType => cmd_json_type(mut s, mut c, a, mut o)?
-        .JsonNumincrby => cmd_json_num(mut s, mut c, a, mut o, false)?
-        .JsonNummultby => cmd_json_num(mut s, mut c, a, mut o, true)?
+        .JsonNumincrby => cmd_json_num(mut s, mut c, a, mut o, .Add)?
+        .JsonNummultby => cmd_json_num(mut s, mut c, a, mut o, .Times)?
+        .JsonNumpowby => cmd_json_num(mut s, mut c, a, mut o, .Power)?
+        .JsonResp => cmd_json_resp(mut s, mut c, a, mut o)?
         .JsonStrappend => cmd_json_strappend(mut s, mut c, a, mut o)?
         .JsonStrlen => cmd_json_len(mut s, mut c, a, mut o, .Str, false)?
         .JsonArrlen => cmd_json_len(mut s, mut c, a, mut o, .Arr, false)?
@@ -834,6 +875,11 @@ fn Shard.exec_rest(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fail
         .Xautoclaim => cmd_xautoclaim(mut s, mut c, a, mut o)?
         .Xinfo => cmd_xinfo(mut s, mut c, a, mut o)?
         .Xdel => cmd_xdel(mut s, mut c, a, mut o)?
+        .Xdelex => cmd_xdelex(mut s, mut c, a, mut o, false)?
+        .Xackdel => cmd_xdelex(mut s, mut c, a, mut o, true)?
+        .Xnack => cmd_xnack(mut s, mut c, a, mut o)?
+        .Xcfgset => cmd_xcfgset(mut s, mut c, a, mut o)?
+        .Xidmprecord => cmd_xidmprecord(mut s, mut c, a, mut o)?
         .Xtrim => cmd_xtrim(mut s, mut c, a, mut o)?
         .Xsetid => cmd_xsetid(mut s, mut c, a, mut o)?
         .Qpush => cmd_qpush(mut s, mut c, a, mut o)?
@@ -912,6 +958,24 @@ fn Shard.exec_sketch(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fa
         .TdigestByrevrank => cmd_td_by_rank(mut s, mut c, a, mut o, true)?
         .TdigestTrimmedMean => cmd_td_mean(mut s, mut c, a, mut o)?
         .TdigestInfo => cmd_td_info(mut s, mut c, a, mut o)?
+        _ => s.exec_series(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_series(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .TsCreate => cmd_ts_create(mut s, mut c, a, mut o)?
+        .TsAlter => cmd_ts_alter(mut s, mut c, a, mut o)?
+        .TsAdd => cmd_ts_add(mut s, mut c, a, mut o, false, false)?
+        .TsIncrby => cmd_ts_add(mut s, mut c, a, mut o, true, true)?
+        .TsDecrby => cmd_ts_add(mut s, mut c, a, mut o, true, false)?
+        .TsDel => cmd_ts_del(mut s, mut c, a, mut o)?
+        .TsGet => cmd_ts_get(mut s, mut c, a, mut o)?
+        .TsRange => cmd_ts_range(mut s, mut c, a, mut o, false)?
+        .TsRevrange => cmd_ts_range(mut s, mut c, a, mut o, true)?
+        .TsRead => cmd_ts_read(mut s, mut c, a, mut o)?
+        .TsInfo => cmd_ts_info(mut s, mut c, a, mut o)?
         _ => fail Bad { msg: "ERR command not available here" }
     }
 }
@@ -919,10 +983,12 @@ fn Shard.exec_sketch(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fa
 fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
     match id {
         .Mget => cmd_mget(mut w, mut c, a, mut o)
+        .JsonDebug => cmd_json_debug(mut w, mut c, a, mut o)?
         .JsonMget => cmd_json_mget(mut w, mut c, a, mut o)?
         .JsonMset => cmd_json_mset(mut w, mut c, a, mut o)?
         .Mset => cmd_mset(mut w, mut c, a, mut o, false)?
         .Msetnx => cmd_mset(mut w, mut c, a, mut o, true)?
+        .Msetex => cmd_msetex(mut w, mut c, a, mut o)?
         .Lcs => cmd_lcs(mut w, mut c, a, mut o)?
         .Bitop => cmd_bitop(mut w, mut c, a, mut o)?
         .Pfcount => cmd_pfcount(mut w, mut c, a, mut o)?
@@ -946,6 +1012,8 @@ fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { B
         .Lmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .None)? }
         .Rpoplpush => cmd_lmove(mut w, mut c, a, mut o, false, true, .None)?
         .Blmove => { let x = side(a.get(3))?; let y = side(a.get(4))?; let t = wait_time(a.get(5))?; cmd_lmove(mut w, mut c, a, mut o, x, y, .Some(t))? }
+        .Lmovem => cmd_lmovem(mut w, mut c, a, mut o, 5, false)?
+        .Blmovem => cmd_lmovem(mut w, mut c, a, mut o, 6, true)?
         .Brpoplpush => { let t = wait_time(a.get(3))?; cmd_lmove(mut w, mut c, a, mut o, false, true, .Some(t))? }
         .Lmpop => cmd_lmpop(mut w, mut c, a, mut o, 1, .None)?
         .Blmpop => { let t = wait_time(a.get(1))?; cmd_lmpop(mut w, mut c, a, mut o, 2, .Some(t))? }
@@ -958,7 +1026,12 @@ fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { B
         .Sinterstore => cmd_setop_store(mut w, mut c, a, mut o, .Inter, "sinterstore")?
         .Sunionstore => cmd_setop_store(mut w, mut c, a, mut o, .Union, "sunionstore")?
         .Sdiffstore => cmd_setop_store(mut w, mut c, a, mut o, .Diff, "sdiffstore")?
-        .Sintercard => cmd_sintercard(mut w, mut c, a, mut o)?
+        .Sintercard => cmd_setop_card(mut w, mut c, a, mut o, .Inter)?
+        .Sdiffcard => cmd_setop_card(mut w, mut c, a, mut o, .Diff)?
+        .Sunioncard => cmd_setop_card(mut w, mut c, a, mut o, .Union)?
+        .Zmove => cmd_zmove(mut w, mut c, a, mut o, false)?
+        .Bzmove => cmd_zmove(mut w, mut c, a, mut o, true)?
+        .Zmovemember => cmd_zmovemember(mut w, mut c, a, mut o)?
         .Zrangestore => cmd_zrangestore(mut w, mut c, a, mut o)?
         .Bzpopmin => cmd_bzpop(mut w, mut c, a, mut o, false)?
         .Bzpopmax => cmd_bzpop(mut w, mut c, a, mut o, true)?
@@ -989,6 +1062,23 @@ fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { B
         .FtAliasupdate => cmd_ft_alias(mut w, mut c, a, mut o, true, false)?
         .FtAliasdel => cmd_ft_aliasdel(mut w, mut c, a, mut o, false)?
         .FtAliasdelifx => cmd_ft_aliasdel(mut w, mut c, a, mut o, true)?
+        // The first of these are done by the shard of their key alone, as long as that is enough.
+        .TsAdd => cmd_ts_add_wide(mut w, mut c, a, mut o, false, false)?
+        .TsIncrby => cmd_ts_add_wide(mut w, mut c, a, mut o, true, true)?
+        .TsDecrby => cmd_ts_add_wide(mut w, mut c, a, mut o, true, false)?
+        .TsDel => cmd_ts_del_wide(mut w, mut c, a, mut o)?
+        .TsGet => cmd_ts_get_wide(mut w, mut c, a, mut o)?
+        .TsRange => cmd_ts_range_wide(mut w, mut c, a, mut o, false)?
+        .TsRevrange => cmd_ts_range_wide(mut w, mut c, a, mut o, true)?
+        .TsInfo => cmd_ts_info_wide(mut w, mut c, a, mut o)?
+        .TsMadd => cmd_ts_madd(mut w, mut c, a, mut o)?
+        .TsCreaterule => cmd_ts_createrule(mut w, mut c, a, mut o)?
+        .TsDeleterule => cmd_ts_deleterule(mut w, mut c, a, mut o)?
+        .TsNrange => cmd_ts_nrange(mut w, mut c, a, mut o, false)?
+        .TsNrevrange => cmd_ts_nrange(mut w, mut c, a, mut o, true)?
+        .TsMget | .TsMrange | .TsMrevrange | .TsQueryindex => w.look_around(mut c, id, a, mut o)?
+        .TsQuerylabels => cmd_ts_querylabels(mut w, mut c, a, mut o)?
+        .TsWith => cmd_ts_with(mut w, mut c, a, mut o)?
         _ => fail Bad { msg: "ERR command not available here" }
     }
 }

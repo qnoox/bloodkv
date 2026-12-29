@@ -2,20 +2,49 @@
 
 ## Next
 
+- **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
+- `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
+- A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.
+- `ASOF` with a time between the last change and the moment when the log was turned off, or when the server began to follow a Redis, answered that the log has a gap. Now it knows until when nothing else happened.
+- `bloodkv restore --at` with a time after the end of one server's backup and before the beginning of the next one's says that nobody knows what happened in between. It brought back the end of the first without a word.
+- After `bloodkv rewind`, `bloodkv check` complained about a missing log until the server had been started once.
+- The dashboard shows Bloom filters, sketches and digests also when it is built anew. That part was only in a generated file.
 - **Builds for every Linux.** `make portable` makes one for everything since Ubuntu 18.04, Debian 10 and RHEL 8, and `make static` a single file that needs nothing at all, for Alpine and empty containers. Before, glibc 2.34 was needed. [Which one to take](docs/install.md)
 - **Packages.** Every release comes with a `.deb`, an `.rpm`, a Homebrew formula and [an install script](docs/install.md#without-building), and with packages for Python and JavaScript that have the engine inside.
+- **In the browser, data stays and has a past.** `open({ name: "app" })` keeps everything in IndexedDB, and `HISTORY`, `ASOF` and `REVERT` work there as on the server, also in memory with `history: true`. [How](docs/embedding.md#data-that-survives-a-reload)
 - `examples/embed/bloodkv.py` takes the library that is next to it, not one from the folder where somebody happens to be.
 - The container image is 25 MB instead of 83, and there is one for ARM.
 - `bloodkv cli --alive` for health checks: 0 as soon as the server answers, whatever it says.
 - Built with Blood 0.0.26.
 - **Scripts run side by side.** A script that only touches the keys in `KEYS` no longer stops everything else while it runs. Nothing has to be changed for this. [Which scripts](docs/speed.md#scripts-that-run-side-by-side)
+- **Three ways in which any client could stop the server** are closed: `CLIENT TRACKING ... BCAST`, `CLIENT UNBLOCK` and `DEBUG DIGEST-VALUE` inside of `MULTI` ... `EXEC`.
+- In a transaction, `EVAL` could run the script of an earlier command, if that one had been refused. This was never in a release.
+- Events are told in the order in which things happened, also within a transaction and together with `PUBLISH`, and right away when a command goes on to wait. `XAUTOCLAIM` tells of a new consumer, `HSETEX` of the time it sets, and `ZINCRBY` nothing when nothing changed.
+- Who read what of a stream no longer makes a client's copy stale, and no `WATCH` fails for it.
+- What a transaction reads after `CLIENT TRACKING ON` in it, and what `XREAD BLOCK` waited for, is kept track of. Subscriptions change with `HELLO` to the other version of the protocol.
+- `BLMOVE` waits for its source only: a change at the destination no longer ends the wait with an error.
+- **Coroutines in scripts**, and `loadstring` and `load`. `coroutine.create`, `resume`, `yield`, `status`, `wrap` and `running` work as in Redis, error messages included. A script made up from text counts like any other: `SCRIPT KILL`, the memory limit and the ban on globals hold in it, too. Compiled code is refused. [Details](docs/compatibility.md)
+- Errors in scripts say what they say in Redis in more cases: `error` and `assert` put the line in front, a call that goes over several lines counts for its first one, and `syntax error near 'x'` names the place. `pcall` of a function that returns nothing gives `true` and no more; before, there was a `nil` after it. They name the variable or field they are about, too: `attempt to index local 'x' (a nil value)`.
+- `pcall` in scripts takes a third less time. Loops over `pairs`, metatables and `table.sort` with a function of your own are quicker, too.
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
-- `master_link_status` could say `up` a moment before the last change from before the break was there, if the machine was very busy when the server started.
+- `master_link_status` could say `up` a moment before the last change from before a break was there: right after `REPLICAOF`, when it still spoke of the old connection, or if the machine was very busy when the server started.
 - A replica that is still loading refuses changes with `READONLY`, not `LOADING`, as Redis does.
 - Who logged in with a new account at the very moment another one was changed with `ACL SETUSER` or `ACL LOAD` could be disconnected, and who deleted their own account then could miss the reply.
+- **Backups that make themselves.** `backup s3://bucket/path`, or a folder on another disk, and the server keeps a copy of all data and its history there: everything up to a minute ago, or up to a second if you like. `bloodkv restore` brings back any moment of it and checks every file. It works with Amazon and all others who speak S3, retries when they cannot be reached, never holds up a client, and needs nothing installed. `bloodkv backup` does the same without a server, `INFO backup` and `/metrics` tell how it stands, and `backup-keep` deletes what is too old. [How to use it](docs/backup.md)
+- Times may have a fraction, `2026-01-31T12:00:00.25Z`, and an offset like `+02:00`, in `ASOF`, `REVERT` and all the tools. Before, both were ignored without a word.
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
 - **Move over from a running Redis or Valkey.** `REPLICAOF` follows them, too: BloodKV takes over all the data, then every change, and when you switch, writing pauses for a few milliseconds. What does not exist here is counted and named. The Sentinels of the old server cannot make BloodKV a replica again after the switch, which would cost everything written since. Tested with Redis 7.0 and 8.12, Valkey 8.0 and 9.1. [How to do it](docs/moving.md)
+- **Regular expressions in JSON paths.** `JSON.GET books '$..[?(@.title =~ "(?i)^the ")]'` finds what matches, in every JSON command that takes a path. They are those of RedisJSON, Unicode included, and no pattern can keep the server busy. [Details](docs/compatibility.md)
+- A comparison in a JSON path looks at all values that a side leads to, as in Redis 8: `$.items[?(@.tags[*] == "new")]` finds every item with that tag. Before, only the first tag counted. `!=` now also finds what has no such value at all, and `<=` and `>=` know `null`, `true` and `false`.
 - **Bloom filters and other small estimates.** `BF.*` and `CF.*` answer "have I seen this before?", `CMS.*` counts, `TOPK.*` knows what comes up most, `TDIGEST.*` what the slowest 1% are, all in very little memory. Commands, replies and errors are those of the RedisBloom module of Redis 8.12, false positives included. `--import`, `bloodkv export`, `DUMP`, `RESTORE` and following a running Redis take such values along. [How to use them](docs/building-blocks.md#have-i-seen-this-before)
+- Parentheses, `!` and filters within filters in a JSON path can go as deep as in Redis, 126 levels, not 7.
+- **Time series.** All of the `TS.*` commands: samples with their times in a byte or two each, averages and the like that are kept up to date by themselves (`TS.CREATERULE`), and queries by label over many series at once. Commands, replies and errors are those of the RedisTimeSeries module of Redis 8.12, and so are the `ts-*` settings. `--import`, `bloodkv export`, `DUMP`, `RESTORE` and following a running Redis take series along. [How to use them](docs/time-series.md)
+- While following a Redis with the Bloom module, `BF.ADD` to a filter that is full there, too, no longer counts as left out.
+- JSON commands answer in RESP3 as in Redis: `JSON.NUMINCRBY` and `JSON.NUMMULTBY` with a list for paths of the old style, too. `JSON.SET`, `JSON.MSET` and `JSON.MERGE` say so when a path cannot lead anywhere, such as past the end of an array, and `JSON.MSET` changes nothing then.
+- JSON documents come along from a Redis 8.12, which keeps them as CBOR, and go back: `DUMP` writes them as RedisJSON does, and `bloodkv export --modules` takes them and Bloom filters into the file. Without it, the file is one that every Redis and Valkey can load.
+- Whole numbers from 2^63 to 2^64 - 1 in JSON keep all their digits. A sum, product or power of whole numbers that gets too large is an error, as in Redis, instead of a rounded number. Floats look as they do there: `0.00053`, not `5.3e-4`.
+- A JSON document could grow deeper than what can be read again, one command at a time, and would have been lost once the log it came from was gone. Now that is an error, as in Redis.
+- `VSIM ... FILTER` follows Redis when an element lacks an attribute the filter asks for: it does not match, whatever else the filter says. What is not a number counts as 0 there. `VRANGE` refuses a range from `+` or up to `-`, `FILTER-EF 0` is an error, and `VINFO` has a `vset-uid`.
 - `SCAN ... TYPE ReJSON-RL` finds JSON documents. Before, it found nothing.
 - `RESTORE ... REPLACE` with a payload that turns out to be broken leaves the old value alone. Before, it was gone from memory, though it came back after a restart.
 - `bloodkv --import` reads the files of Redis 8.12 and Valkey 9, bitmaps and sets with times included, and says what it had to leave out. It reads them bit by bit instead of all at once, so it needs less memory. A file that ends just before its checksum is refused; before, it was taken for a whole one.
@@ -32,6 +61,9 @@
 - After 256 failed snapshots in a row, as on a disk that stays full, the next one could leave out keys without a word.
 - `SPOP`, `LOCK`, `FILL`, `XADD` and `XTRIM` with `~`: what they did while there was no log could turn up in the log later, as part of the next such command. Until then they also used up memory.
 - `CLIENT PAUSE` holds back `FUNCTION LOAD`, `DELETE`, `FLUSH` and `RESTORE`, and nothing expires or is evicted meanwhile.
+- When a log file is missing, or a snapshot is damaged and the log does not lead up to it, the server says which one. Before, it could start with older data without a word. `bloodkv check` finds it, too.
+- An HTTP request that is refused while its sender is still busy sending gets its answer. Before, a client could wait up to a minute without learning that the server no longer listened, over HTTP and over the Redis protocol.
+- A connection that begins with an HTTP request no version of HTTP allows is hung up on, and nothing in it is read as commands. A web page could try that.
 - **Encrypted connections.** `tls-port` and the other settings of Redis and Valkey: certificates for clients, HTTPS for the dashboard and the HTTP interface, encrypted links to replicas, and `rediss://` for `bloodkv cli` and `bloodkv bench`. Renewed certificates are taken without a restart. It uses the system's OpenSSL, which is only loaded when TLS is on. [More](docs/tls.md)
 - `CONFIG SET` changes `port`, `bind` and `tls-port` while the server runs. Whoever is connected stays connected, and when an address is not to be had everything stays as it was. [More](docs/configuration.md#other-ports-and-addresses-while-it-runs)
 - `bind * -::*`, as in the config files of Redis and Valkey, is understood. Before, the server did not start with it.
@@ -50,6 +82,7 @@
 - `EXISTS`, `TYPE` and others no longer show a hash whose fields have all expired.
 - How often a stream entry was delivered survives a restart exactly.
 - A forged payload for `RESTORE` can no longer bring the server down.
+- An `.rdb` file whose version is damaged is refused. Before, it could pass for one from before there were checksums, and was read without looking at its own.
 - `LMOVE`, `RPOPLPUSH` and `SMOVE` no longer bring the server down when the key they move to has just expired.
 - A full disk: the server no longer stops while acknowledged writes are in memory only, and says so. `SHUTDOWN FORCE` and `shutdown-on-sigterm force` stop it anyway, with exit code 1. Once there is room, the log goes on where it stopped; before, that took a whole new snapshot, and every try in vain left an empty file behind.
 - A snapshot that does not fit on the disk no longer stops writes while the log is fine.
@@ -72,9 +105,19 @@
 - The dashboard shows job queues and locks. Before, it said `null`.
 - The dashboard says when a key has more entries than it shows, and a button shows more. Before, it stopped at 500 without a word.
 - `LOCKINFO key` tells who holds a lock, its token, and how much longer.
+- A comparison in a JSON path looks at all values that a side leads to, as in Redis 8: `$.items[?(@.tags[*] == "new")]` finds every item with that tag. Before, only the first tag counted. `!=` now also finds what has no such value at all, and `<=` and `>=` know `null`, `true` and `false`.
 - `PFCOUNT` is no longer off by one now and then.
 - `SORT` takes an empty text for 0, as Redis does, and skips blanks in front of a number.
 - `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.
+- **What Redis 8 and Valkey 9 added.** `SET` with `IFNE`, `IFDEQ` and `IFDNE`, `DELEX` and `DIGEST`: change or delete a value only if it is, or is not, what you think it is. `MSETEX` sets several keys with one expiry, `INCREX` counts up to a limit, which makes a rate limiter of one command. `LMOVEM`, `ZMOVE` and `ZMOVEMEMBER` move several entries at once, and the ones with a `B` in front wait for them. Also `SDIFFCARD`, `SUNIONCARD`, `BITRANGEINTARRAY`, `BITOP` with `DIFF`, `DIFF1`, `ANDOR` and `ONE`, `AGGREGATE COUNT` for sorted sets, `GEOSEARCH ... BYPOLYGON`, `JSON.NUMPOWBY`, `JSON.RESP` and `JSON.DEBUG`. [The whole list, and what is missing](docs/compatibility.md#what-redis-8-and-valkey-9-added)
+- **Streams.** `XADD ... IDMP` takes a message only once, however often a client sends it, also after a restart or on a replica that took over. `XDELEX`, `XACKDEL` and `ACKED` delete a message only when all groups are done with it. `XREADGROUP ... CLAIM` reads new messages and those that others left lying about in one go, and `XNACK` gives one back at once.
+- `COMMANDLOG` shows large requests and large replies besides slow commands, with the settings of Valkey 9. `CLIENT LIST` and `CLIENT KILL` pick connections by name, address, idle time, flags, database and library, or by what they are not.
+- `HSETEX`, `HGETEX` and `HGETDEL` take their options in any order and give the errors of Redis. `HSETEX` knows `NX` and `XX` of Valkey, too. A time of 0, which means at once, is no longer refused.
+- `XADD` and `XTRIM` say what is wrong with `MAXLEN` and `LIMIT` in the words of Redis. `SET` and `GETEX` refuse the same option twice.
+- `XINFO GROUPS` no longer shows a negative or exaggerated `lag` after `ENTRIESREAD` with a number that is too large, or for an empty stream.
+- `JSON.NUMINCRBY` and `JSON.NUMMULTBY` change all the numbers a path finds or none. Before, a number that got too large stopped them halfway, and **what they had changed until then was not in the log**: after a restart it was gone, and replicas never saw it.
+- `JSON.OBJKEYS` and `JSON.OBJLEN` answer nothing instead of an error when an old-style path leads nowhere.
+- Access rules by key: `XREADGROUP` only has to be allowed to read its keys, and `LMOVE`, `RPOPLPUSH` and `SMOVE` only to write where they move something to, as with Redis. Before, they needed both.
 
 ## 0.1.0
 

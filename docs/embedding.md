@@ -6,10 +6,10 @@ The server is one way to use the engine. It also comes without: as a C library t
 |---|---|---|---|
 | Data types, JSON, vectors, queues, locks, limits | ✓ | ✓ | ✓ |
 | Transactions | ✓ | ✓ | ✓ |
-| Durable files | ✓ | ✓, the same ones | `save` and `load` |
-| `HISTORY`, `ASOF`, `REVERT` | ✓ | ✓ | |
+| Durable | ✓, files | ✓, the same ones | ✓, in the browser's storage |
+| `HISTORY`, `ASOF`, `REVERT` | ✓ | ✓ | ✓ |
 | Several programs at once, pub/sub, scripts, users, HTTP | ✓ | | |
-| Size | 4.3 MB | 1.9 MB | 390 KB compressed |
+| Size | 4.3 MB | 1.9 MB | 570 KB compressed |
 
 ## The C library
 
@@ -28,7 +28,7 @@ int32_t  bkv_close(uint64_t db);
 - `flags` 1 has every change on the disk before `bkv_run` returns. Otherwise files are synced once a second, and `bkv_sync` does it at once. Either way, a program that crashes loses nothing that `bkv_run` has answered.
 - Any thread may call at any time. Calls to one database take turns.
 
-The folder is the server's. Close it here and start `bloodkv --dir` on it, or the other way round. Only one of them can have it open at a time.
+The folder is the server's. Close it here and start `bloodkv --dir` on it, or the other way round. Only one of them can have it open at a time. The library has no cipher: [encrypted files](encryption.md) it refuses, and leaves them as they are.
 
 [`examples/embed/hello.c`](../examples/embed/hello.c) is a whole program.
 
@@ -54,19 +54,47 @@ Other languages take about as much: anything that can call C can do this.
 ```js
 import { open } from "bloodkv";                     // or "./bloodkv.mjs"
 
-const db = await open();
+const db = await open();                             // in memory
 db("SET", "hello", "world", "EX", 60);
 db("GET", "hello");                                  // "world"
 db.atomic([["INCR", "n"], ["LPUSH", "log", "hi"]]);  // [1, 1]
-const bytes = db.save();                             // for IndexedDB, a file, R2 ...
-(await open()).load(bytes);
 ```
 
 A call takes a few microseconds, since there is no network in between. The same leaderboard code, or cache, or vector search, can run in a test, in a browser tab and against the server.
 
+### Data that survives a reload
+
+```js
+const db = await open({ name: "app" });
+db("JSON.SET", "draft", "$", '{"text":"Dear"}');
+```
+
+With a name, everything stays in this browser, in IndexedDB. Calls are as fast as before, since they do not wait: what changed is stored right after them, all of it or nothing. `await db.sync()` waits until it is there, for example before you tell somebody that it is saved. Only one tab at a time can have a database open; for another one, `open` fails and says so.
+
+Browsers may clear what a site has stored when they run out of room. [`navigator.storage.persist()`](https://developer.mozilla.org/en-US/docs/Web/API/StorageManager/persist) asks them not to.
+
+### The past
+
+A database with a name remembers its past, like the server. One in memory does if you want it to:
+
+```js
+const db = await open({ history: true });            // or { hours: 1, bytes: 1_000_000 }
+db("SET", "price", 10);
+db("SET", "price", 99);
+db("HISTORY", "price");                              // [[1767225600123, ["SET", "price", "99"]], [..., ["SET", "price", "10"]]]
+db("ASOF", "-5m", "GET", "price");
+db("REVERT", "price", "-5m");                        // undo
+```
+
+The last 24 hours are kept, and 16 MB of them at most, if you do not say otherwise.
+
+### Somewhere else
+
+`db.save()` gives everything as bytes, for a file, R2, or wherever you like, and `db.load(bytes)` adds that to a database. To store every change by itself where there is no IndexedDB, give `open` a `keeper`, three small functions that put pieces of files somewhere and bring them back. What they have to do is written above `browser` in [`bloodkv.mjs`](../wasm/bloodkv.mjs), which is one, too.
+
 ## Blood
 
-The packages are ordinary Blood packages. `engine` is the data with every command, `store` the files, `pocket` the engine behind a single call. `engine` and `pocket` have `caps: []`: the compiler guarantees that they touch no file, no socket and no clock.
+The packages are ordinary Blood packages. `engine` is the data with every command, `store` the files, `pocket` the engine behind a single call, `home` that with files. `engine` and `pocket` have `caps: []`: the compiler guarantees that they touch no file, no socket and no clock.
 
 ```blood
 let p = pocket.Pocket.new(seed, 16)

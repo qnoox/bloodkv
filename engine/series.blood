@@ -1,0 +1,470 @@
+/// Time series: numbers with a time in milliseconds, kept in order and small.
+///
+/// They lie in chunks. A chunk writes for each sample only what is new since the one before, as in
+/// the paper on Gorilla (Pelkonen and others, 2015): how much the distance in time has changed, and
+/// which bits of the number. A sample every ten seconds that rarely changes takes two bits. How long
+/// the codes are, and when a chunk is full or split, is as in the RedisTimeSeries module, so that
+/// `TS.INFO` counts alike and values can move from one server to the other.
+namespace engine
+
+@derive(Copy)
+pub struct Sample { ts: u64, v: f64 }
+
+struct Chunk {
+    bits: Vec<u64> // the codes, filled from the low end; times and values in turn when it is raw
+    raw: bool
+    size: u64      // bytes it may grow to
+    n: u64         // samples
+    at: u64        // bits used
+    first: Sample  // has no code: codes only say what changed since
+    last: Sample
+    step: u64      // the last distance in time
+    lead: u64      // zero bits on either side of the last code for a value
+    tail: u64
+}
+
+/// The one NaN there is in a series, so that a row of them costs a bit each.
+const NOTHING: f64 = std.f64.NAN
+
+fn chunk_of(size: u64, raw: bool) -> Chunk {
+    let none = Sample { ts: 0, v: 0.0 }
+    Chunk { bits: [], raw, size, n: 0, at: 0, first: none, last: none, step: 0, lead: 32, tail: 32 }
+}
+
+fn Chunk.mem(c: Chunk) -> u64 { block(c.bits.cap() * 8) }
+
+/// Appends the lowest `n` bits of `x`.
+@inline
+fn put_bits(mut w: Vec<u64>, mut at: u64, x: u64, n: u64) {
+    let k = at & 63
+    let v = if n < 64 { x & ((1 << n) - 1) } else { x }
+    if k == 0 { w.push(v) } else {
+        w[at >> 6] = w[at >> 6] | (v << k)
+        if k + n > 64 { w.push(v >> (64 - k)) }
+    }
+    at += n
+}
+
+@inline
+fn take_bits(w: Vec<u64>, mut at: u64, n: u64) -> u64 {
+    let i = at >> 6
+    let k = at & 63
+    let v = w[i] >> k
+    if k + n > 64 { v = v | (w[i + 1] << (64 - k)) }
+    at += n
+    if n < 64 { v & ((1 << n) - 1) } else { v }
+}
+
+/// How many bits a change of the distance takes, by the number of ones in front of it.
+const STEPS: [u64; 7] = [0, 5, 8, 11, 15, 32, 64]
+
+/// Which of `STEPS` holds this change.
+@inline
+fn step_code(x: i64) -> u64 {
+    if x == 0 { return 0 }
+    for i in 1..6 { let most: i64 = 1 << (STEPS[i] - 1).to_i64(); if x >= 0 - most && x < most { return i } }
+    6
+}
+
+/// Appends a sample. False, and nothing has happened, when there is no room for it.
+@overflow(wrap)
+fn Chunk.add(mut c: Chunk, ts: u64, x: f64) -> bool {
+    let s = Sample { ts, v: if x.is_nan() { NOTHING } else { x } }
+    if c.raw {
+        if c.n == c.size / 16 { return false }
+        c.bits.push(s.ts)
+        c.bits.push(s.v.to_bits())
+        if c.n == 0 { c.first = s }
+        c.last = s
+        c.n += 1
+        return true
+    }
+    if c.n == 0 { c.first = s; c.last = s; c.n = 1; return true }
+    let step = ts - c.last.ts
+    let turn = (step - c.step).to_i64()
+    let code = step_code(turn)
+    let head = std.num.min(code + 1, 6)
+    let diff = s.v.to_bits() ^ c.last.v.to_bits()
+    let lead: u64 = 0
+    let tail: u64 = 0
+    let old = 64 - c.lead - c.tail
+    let again = false
+    let need = head + STEPS[code] + 1
+    if diff != 0 {
+        lead = std.num.min(diff.leading_zeros(), 31)
+        tail = diff.trailing_zeros()
+        // The place of the last code will do, unless a new one is shorter with all it takes to say so.
+        again = lead >= c.lead && tail >= c.tail && 75 - lead - tail > old
+        need += 1 + (if again { old } else { 75 - lead - tail })
+    }
+    if need > c.size * 8 - c.at { return false }
+    put_bits(mut c.bits, mut c.at, (1 << code) - 1, head)
+    if code > 0 { put_bits(mut c.bits, mut c.at, turn.to_u64(), STEPS[code]) }
+    if diff == 0 { put_bits(mut c.bits, mut c.at, 0, 1) } else if again {
+        put_bits(mut c.bits, mut c.at, 1, 2)
+        put_bits(mut c.bits, mut c.at, diff >> c.tail, old)
+    } else {
+        put_bits(mut c.bits, mut c.at, 3 | (lead << 2) | ((63 - lead - tail) << 7), 13)
+        put_bits(mut c.bits, mut c.at, diff >> tail, 64 - lead - tail)
+        c.lead = lead
+        c.tail = tail
+    }
+    c.step = step
+    c.last = s
+    c.n += 1
+    true
+}
+
+/// Appends a sample, whatever size that takes.
+fn Chunk.force(mut c: Chunk, s: Sample) {
+    while !c.add(s.ts, s.v) { c.size += if c.raw { 16 } else { 32 } }
+}
+
+/// Goes through a chunk from its beginning. `now` is the sample that `next` has come to.
+struct Samples { i: u64, at: u64, now: Sample, step: u64, lead: u64, tail: u64 }
+
+fn Samples.new() -> Samples { Samples { i: 0, at: 0, now: Sample { ts: 0, v: 0.0 }, step: 0, lead: 32, tail: 32 } }
+
+@inline @overflow(wrap)
+fn Samples.next(mut r: Samples, c: Chunk) -> bool {
+    if r.i == c.n { return false }
+    r.i += 1
+    if c.raw {
+        r.now = Sample { ts: c.bits[r.i * 2 - 2], v: std.f64.from_bits(c.bits[r.i * 2 - 1]) }
+        return true
+    }
+    if r.i == 1 { r.now = c.first; return true }
+    let code: u64 = 0
+    while code < 6 && take_bits(c.bits, mut r.at, 1) == 1 { code += 1 }
+    if code > 0 {
+        let n = STEPS[code]
+        let x = take_bits(c.bits, mut r.at, n)
+        if n < 64 && (x >> (n - 1)) == 1 { x -= 1 << n }
+        r.step += x
+    }
+    r.now.ts += r.step
+    if take_bits(c.bits, mut r.at, 1) == 1 {
+        if take_bits(c.bits, mut r.at, 1) == 1 {
+            let x = take_bits(c.bits, mut r.at, 11)
+            r.lead = x & 31
+            r.tail = 63 - r.lead - (x >> 5)
+        }
+        r.now.v = std.f64.from_bits(r.now.v.to_bits() ^ (take_bits(c.bits, mut r.at, 64 - r.lead - r.tail) << r.tail))
+    }
+    true
+}
+
+/// Puts a chunk together from what is written down of it. Nothing if it is not one: this comes from
+/// files and clients. `end` is how many bits it has, or MAX to find out.
+@overflow(wrap)
+fn chunk_from(move bits: Vec<u64>, raw: bool, size: u64, n: u64, first: Sample, end: u64) -> Option<Chunk> {
+    let c = chunk_of(size, raw)
+    let words = bits.len()
+    if size < 8 || size % 8 != 0 || size > MOST_ROOM { return .None }
+    if raw {
+        if n > size / 16 || words != n * 2 { return .None }
+        for i in 0..n { if std.f64.from_bits(bits[i * 2 + 1]).is_nan() { bits[i * 2 + 1] = NOTHING.to_bits() } }
+    } else if words > size / 8 || n > words * 32 + 1 || (n == 0 && words > 0) { return .None }
+    c.n = n
+    if n > 0 { c.first = if raw { Sample { ts: bits[0], v: std.f64.from_bits(bits[1]) } } else { first } }
+    // The longest code does not reach further than this, so that reading stops in time.
+    if !raw { for _ in 0..3 { bits.push(0) } }
+    c.bits = move bits
+    let r = Samples.new()
+    let before: u64 = 0
+    let odd = false
+    while r.next(c) {
+        if r.at > words * 64 || (r.i > 1 && r.now.ts <= before) || r.now.ts > MOST_TIME || r.tail > 63 { return .None }
+        if r.now.v.is_nan() && r.now.v.to_bits() != NOTHING.to_bits() { odd = true }
+        before = r.now.ts
+    }
+    if raw { c.last = r.now; return .Some(move c) }
+    if (end != std.u64.MAX && r.at != end) || (r.at + 63) / 64 != words { return .None }
+    c.bits.truncate(words)
+    c.at = r.at
+    c.last = r.now
+    c.step = r.step
+    c.lead = r.lead
+    c.tail = r.tail
+    if odd {
+        // Another NaN than ours, which a sum can come to on other machines: write it all again.
+        let v = chunk_of(size, false)
+        r = Samples.new()
+        while r.next(c) { v.force(r.now) }
+        c = move v
+    }
+    .Some(move c)
+}
+
+/// Times are what a client can write as a number.
+const MOST_TIME: u64 = 0x7fff_ffff_ffff_ffff
+
+/// Gives back the room behind what is there. The module rounds like this.
+fn Chunk.trim(mut c: Chunk) {
+    let spare = (c.size * 8 - c.at) / 8
+    if c.raw { c.size = c.n * 16 } else if spare > 1 { let n = c.size - spare + 1; c.size = n + 8 - n % 8 }
+    c.fit()
+}
+
+fn Chunk.fit(mut c: Chunk) {
+    if c.bits.cap() == c.bits.len() { return }
+    let v: Vec<u64> = Vec.with_capacity(c.bits.len())
+    for x in c.bits { v.push(x) }
+    c.bits = move v
+}
+
+/// Takes the later half away.
+fn Chunk.split(mut c: Chunk) -> Chunk {
+    let a = chunk_of(c.size, c.raw)
+    let b = chunk_of(c.size, c.raw)
+    let r = Samples.new()
+    while r.next(c) { if r.i <= c.n - c.n / 2 { a.force(r.now) } else { b.force(r.now) } }
+    a.trim()
+    b.trim()
+    c = move a
+    move b
+}
+
+/// Puts a sample in its place among the others. When there is one of that time, `rule` says which
+/// value stays; then no sample is added. Nothing if the rule says that there may not be another.
+fn Chunk.insert(mut c: Chunk, mut s: Sample, rule: u8) -> Option<u64> {
+    let v = chunk_of(c.size, c.raw)
+    let r = Samples.new()
+    let done = false
+    let more: u64 = 1
+    while r.next(c) {
+        if !done && r.now.ts >= s.ts {
+            if r.now.ts == s.ts {
+                if !settle(rule, r.now.v, mut s.v) { return .None }
+                more = 0
+            }
+            v.force(s)
+            done = true
+            if more == 0 { continue }
+        }
+        v.force(r.now)
+    }
+    if !done { v.force(s) }
+    c = move v
+    .Some(more)
+}
+
+/// Deletes the samples from `from` to `to`; answers how many.
+fn Chunk.cut(mut c: Chunk, from: u64, to: u64) -> u64 {
+    let v = chunk_of(c.size, c.raw)
+    let r = Samples.new()
+    while r.next(c) { if r.now.ts < from || r.now.ts > to { v.force(r.now) } }
+    let gone = c.n - v.n
+    if gone == 0 { return 0 }
+    c = move v
+    gone
+}
+
+// What happens to a second sample of the same time. The numbers are those in `.rdb` files.
+const TWICE_BLOCK: u8 = 1
+const TWICE_LAST: u8 = 2
+const TWICE_FIRST: u8 = 3
+const TWICE_MIN: u8 = 4
+const TWICE_MAX: u8 = 5
+const TWICE_SUM: u8 = 6
+
+const POLICIES: [str; 7] = ["", "block", "last", "first", "min", "max", "sum"]
+
+pub fn policy_named(d: [u8]) -> Option<u8> {
+    for i in 1..7 { if ieq(d, POLICIES[i]) { return .Some(i.to_u8()) } }
+    .None
+}
+
+/// Decides which value stays, `old` or `now`, and puts it into `now`. False if neither may.
+fn settle(rule: u8, old: f64, mut now: f64) -> bool {
+    if rule == TWICE_BLOCK { return false }
+    if old.is_nan() || now.is_nan() {
+        // One that is a number wins, but there is no sum with something else.
+        if old.is_nan() != now.is_nan() && rule >= TWICE_MIN { return false }
+        if now.is_nan() { now = old }
+        return true
+    }
+    match rule {
+        TWICE_FIRST => now = old
+        TWICE_MIN => if old < now { now = old }
+        TWICE_MAX => if old > now { now = old }
+        TWICE_SUM => now += old
+        _ => {}
+    }
+    true
+}
+
+/// How a series is kept.
+@derive(Copy)
+pub struct Habits {
+    keep: u64 = 0      // ms behind the newest sample, or 0 for all time
+    size: u64 = 4096   // bytes of a chunk
+    raw: bool = false
+    twice: u8 = 1      // what a second sample of the same time does, unless the command says
+    near_ts: u64 = 0   // a sample this close to the last one in both is left out
+    near_v: f64 = 0.0
+}
+
+pub struct Series {
+    name: Vec<u8>   // its key, by which rules and the index know it
+    ways: Habits
+    chunks: Vec<Chunk> // in order of time, one at least; only a series without samples has an empty one
+    n: u64
+    last: Sample
+    labels: Vec<u8> // names and values in turn, as `put_bytes` writes them
+    src: Option<Vec<u8>> // the series that this one sums up
+    rules: Vec<Rollup>
+    bytes: u64      // what the chunks take besides their handles
+}
+
+/// A rule that sums up a series in another one.
+struct Rollup {
+    to: Vec<u8>
+    span: u64     // ms in a bucket
+    align: u64
+    from: u64     // the bucket that is being filled, or MAX before the first
+    any: bool     // whether that has anything in it
+    sum: Tally
+}
+
+pub fn Series.new() -> Series {
+    Series { name: [], ways: Habits {}, chunks: [], n: 0, last: Sample { ts: 0, v: 0.0 }, labels: [], src: .None, rules: [], bytes: 0 }
+}
+
+fn series_of(ways: Habits) -> Series {
+    let s = Series.new()
+    s.ways = ways
+    s.chunks.push(chunk_of(ways.size, ways.raw))
+    s
+}
+
+fn Series.mem(s: Series) -> u64 {
+    let n = s.bytes + block(s.chunks.cap() * std.mem.size_of<Chunk>()) + room(s.name) + room(s.labels)
+    if s.src is .Some(x) { n += room(x) }
+    if s.rules.cap() > 0 { n += block(s.rules.cap() * std.mem.size_of<Rollup>()); for r in s.rules { n += room(r.to) } }
+    n
+}
+
+/// The chunk that holds `ts` or should: the last one to begin by then, else the first.
+fn Series.seek(s: Series, ts: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.chunks.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.chunks[mid].first.ts <= ts { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// The oldest time that still counts: retention goes by the newest sample, not by the clock, so the
+/// same writes always leave the same data.
+fn Series.oldest(s: Series) -> u64 { if s.ways.keep > 0 && s.last.ts > s.ways.keep { s.last.ts - s.ways.keep } else { 0 } }
+
+/// Adds a sample behind all others.
+fn Series.append(mut s: Series, ts: u64, v: f64) {
+    let k = s.chunks.len() - 1
+    // A rule can have filled in a bucket behind `last`, which does not follow. See `upsert`.
+    if s.chunks[k].n > 0 && ts <= s.chunks[k].last.ts { let _ = s.upsert(ts, v, TWICE_LAST); s.last = Sample { ts, v }; return }
+    let was = s.chunks[k].mem()
+    if !s.chunks[k].add(ts, v) {
+        s.trim()
+        let c = chunk_of(s.ways.size, s.ways.raw)
+        let _ = c.add(ts, v)
+        s.bytes += c.mem()
+        s.chunks.push(move c)
+    } else { s.bytes = s.bytes + s.chunks[k].mem() - was }
+    s.last = Sample { ts, v }
+    s.n += 1
+}
+
+/// Drops chunks that are past their time. Only when a new one begins: until then they are not shown.
+fn Series.trim(mut s: Series) {
+    if s.ways.keep == 0 { return }
+    let low = s.oldest()
+    let gone: u64 = 0
+    while gone < s.chunks.len() && s.chunks[gone].last.ts < low {
+        s.n -= s.chunks[gone].n
+        s.bytes -= s.chunks[gone].mem()
+        gone += 1
+    }
+    if gone > 0 { s.drop_chunks(0, gone) }
+}
+
+fn Series.drop_chunks(mut s: Series, from: u64, to: u64) {
+    let i: u64 = 0
+    s.chunks.retain { _ => i += 1; i <= from || i > to }
+}
+
+/// Puts a sample where it belongs by its time. False if there is one already and `rule` forbids it.
+/// `last` stays as it is if this one is newer, which only rules can bring about: as in the module.
+fn Series.upsert(mut s: Series, ts: u64, v: f64, rule: u8) -> bool {
+    let k = s.seek(ts)
+    if s.chunks[k].n > 1 && s.chunks[k].size * 5 > s.ways.size * 6 {
+        let was = s.chunks[k].mem()
+        let c = s.chunks[k].split()
+        s.bytes = s.bytes + s.chunks[k].mem() + c.mem() - was
+        let _ = try { s.chunks.insert(k + 1, move c)? }
+        if ts >= s.chunks[k + 1].first.ts { k += 1 }
+    }
+    let x = Sample { ts, v: if v.is_nan() { NOTHING } else { v } }
+    let was = s.chunks[k].mem()
+    let .Some(more) = s.chunks[k].insert(mut x, rule) else { return false }
+    s.bytes = s.bytes + s.chunks[k].mem() - was
+    s.n += more
+    if ts == s.last.ts { s.last.v = x.v }
+    true
+}
+
+/// Deletes what is from `from` to `to`; answers how many samples that were.
+fn Series.cut(mut s: Series, from: u64, to: u64) -> u64 {
+    if s.n == 0 || from > to { return 0 }
+    let gone: u64 = 0
+    let k = s.seek(from)
+    // Whole chunks go at once, but one always stays.
+    let empty: u64 = 0
+    let whole: u64 = 0
+    while k < s.chunks.len() && s.chunks[k].first.ts <= to {
+        if s.chunks[k].last.ts < from { k += 1; continue }
+        let was = s.chunks[k].mem()
+        if s.chunks[k].first.ts >= from && s.chunks[k].last.ts <= to && s.chunks[k].n + gone < s.n {
+            gone += s.chunks[k].n
+            s.bytes -= was
+            if whole == 0 { empty = k }
+            whole += 1
+        } else {
+            gone += s.chunks[k].cut(from, to)
+            s.bytes = s.bytes + s.chunks[k].mem() - was
+        }
+        k += 1
+    }
+    if whole > 0 { s.drop_chunks(empty, empty + whole) }
+    s.n -= gone
+    if from <= s.last.ts && to >= s.last.ts { s.last = if s.n == 0 { Sample { ts: 0, v: 0.0 } } else { s.chunks[s.chunks.len() - 1].last } }
+    gone
+}
+
+// ---- labels ----
+
+@derive(Copy)
+struct Label { k: [u8], v: [u8] }
+
+/// The next label of packed ones.
+@inline
+fn label_at(d: [u8], mut at: u64) -> Label from { d } {
+    let k = take_bytes(d, mut at)
+    Label { k, v: take_bytes(d, mut at) }
+}
+
+fn count_labels(d: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < d.len() { let _ = label_at(d, mut at); n += 1 }
+    n
+}
+
+/// The value of the first label with this name.
+fn label_of(d: [u8], name: [u8]) -> Option<[u8]> from { d } {
+    let at: u64 = 0
+    while at < d.len() { let l = label_at(d, mut at); if l.k == name { return .Some(l.v) } }
+    .None
+}

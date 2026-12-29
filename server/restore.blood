@@ -1,0 +1,170 @@
+/// Brings data back from a backup: `bloodkv restore`.
+namespace server
+
+/// A folder in the new one for what is not known to be good yet.
+const FETCHED: str = "restoring"
+
+pub fn run_restore(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    let x = order(a)?
+    if x.once || x.list { fail engine.Bad { msg: "there is no option ${if x.once { "--once" } else { "--list" }} here: `bloodkv backup` has it" } }
+    if x.rest.len() < 2 { fail engine.Bad { msg: "say from where and into which new folder: bloodkv restore s3://bucket/path DIR [--at TIME]" } }
+    if x.rest.len() > 2 { fail engine.Bad { msg: "what is ${x.rest[2]} for? The folder is ${x.rest[1]} already" } }
+    let dir = x.rest[1].clone()
+    let at: Option<i64> = if x.at.len() > 0 { .Some(moment_of(x.at)?) } else { .None }
+    if at is .Some(t) { if t > wall_us() { fail engine.Bad { msg: "${clock_text(t)} is yet to come" } } }
+    x.conf.keys.hold(key_env())?
+    make_room_in(dir)?
+    let d = dest_of(x.rest[0], x.conf.s3.with(s3_env()))?
+    let why = ""
+    try { bring(mut d, dir, at)? } catch { engine.Bad { msg } => why = msg.clone(), std.sys.IoError { kind, path } => why = "$path: $kind" }
+    d.close()
+    let _ = try std.sys.Fs.remove_tree("$dir/$FETCHED")
+    if why.len() > 0 { fail engine.Bad { msg: move why } }
+    0
+}
+
+/// Makes the folder. One with something in it is left alone.
+fn make_room_in(dir: str) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+    let there = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if there {
+        for e in std.sys.Fs.list(dir)? {
+            // A disk of its own has one of these, and the other comes from us.
+            if e.name != "lost+found" && e.name != FETCHED { fail engine.Bad { msg: "$dir is not empty: name a new folder, nothing gets overwritten" } }
+        }
+        let _ = try std.sys.Fs.remove_tree("$dir/$FETCHED")
+    }
+    std.sys.Fs.make_dir_all("$dir/$FETCHED")?
+}
+
+fn bring(mut d: Dest, dir: str, at: Option<i64>) needs { std.sys.Host, Crypt, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    let into = "$dir/$FETCHED"
+    let all = provide { Halt.Never } { all_series(mut d)? }
+    let t = at ?? std.i64.MAX
+    let good: Vec<str> = []  // what is here already, and as it should be
+    let best: Option<i64> = .None // how far it would go if everything was as it should be
+    let hurt: Vec<str> = []
+    let open: Option<str> = .None // the series whose keys are here
+    loop {
+        let i = store.pick_series(all, t) ?? fail engine.Bad { msg: nothing_for(d.name, all, t, hurt) }
+        let v = all[i].pieces.clone()
+        let w = store.way(v, t) ?? fail engine.Bad { msg: nothing_for(d.name, all, t, hurt) }
+        if best is .Some(b) {
+            if w.to < b { fail engine.Bad { msg: "${damage(hurt)}. Without ${if hurt.len() == 1 { "it" } else { "them" }}, the backup goes no further than ${exact_text(w.to)}: `--at ${exact_text(w.to)}` brings that back" } }
+        } else {
+            best = .Some(std.num.min(w.to, t))
+            if w.then is .Some(next) {
+                if at is .Some(t) { if t > w.to { fail engine.Bad { msg: "the backup does not know what happened between ${exact_text(w.to)} and ${exact_text(next)}. `--at` with either of them brings back what was there then" } } }
+                else { complain("the backup is not complete: it has something from ${exact_text(next)} on, but what came just before that is missing. This is how it was at ${exact_text(w.to)}") }
+            } else if t > w.to {
+                // After the end of one series, and before another begins.
+                let next = std.i64.MAX
+                for j in 0..all.len() { if j != i { for x in store.spans(all[j].pieces) { if x.from > w.to { next = std.num.min(next, x.from) } } } }
+                if at.is_some() && next < std.i64.MAX { complain("the backup does not know what happened between ${exact_text(w.to)} and ${exact_text(next)}, when no server added to it. This is how it was at ${exact_text(w.to)}") }
+            }
+        }
+        // Whether the main key fits should not come out after hours.
+        if open != .Some(all[i].name.clone()) { let note = get_keys(mut d, all[i].name, into)?; if note != "" { complain(note) }; open = .Some(all[i].name.clone()) }
+        if get_all(mut d, all[i].name, v, w, into, mut good, mut hurt)? is .Some(bad) {
+            // Perhaps there is a way without it.
+            complain("${hurt[hurt.len() - 1]}")
+            let left: Vec<store.Piece> = []
+            for p in v { if !(p.snap && p.same_snap(bad)) && p.name() != bad.name() { left.push(p.clone()) } }
+            all[i].pieces = move left
+            continue
+        }
+        if w.logs.len() > 0 { let _ = store.cut_at("$into/${v[w.logs[w.logs.len() - 1]].file()}", t)? }
+        break
+    }
+    // Reading it all once is the best proof that a server will be able to.
+    let db = blank_db()?
+    let why = ""
+    let n: u64 = 0
+    let last: i64 = 0
+    try { let f = store.recover(into, db, .None, false)?; last = f.us; n = count_keys(db); if f.lost > 0 { why = "the last ${f.lost} bytes make no sense" } } catch {
+        store.Damaged { msg } => why = msg.clone()
+        std.sys.IoError { kind, path } => why = "$path: $kind"
+    }
+    db.close()
+    if why.len() > 0 { fail engine.Bad { msg: "what came from the backup cannot be read: $why" } }
+    let clear = if store.Safe.facts().locks > 0 { store.Safe.look()?.clear } else { 0 }
+    if clear > 0 { complain("${if clear == 1 { "one of the files is" } else { "$clear of the files are" }} from before the encryption began. Somebody with access to the backup could have changed ${if clear == 1 { "it" } else { "them" }} unnoticed") }
+    store.move_in(into, dir)?
+    say("brought back $n keys to $dir, ${if at is .Some(t) { "as of ${clock_text(t)}; the last change was" } else { "the last change was" }} ${clock_text(last)}")
+    say("start the server with --dir $dir")
+}
+
+/// Fetches the keys of a series, if it has some, and sees whether the main key fits them. Answers what people should
+/// know about them.
+fn get_keys(mut d: Dest, series: str, into: str) -> str needs { Abroad, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    for name in [store.KEYS, store.KEYS_COPY] { if std.sys.Fs.exists("$into/$name")? { std.sys.Fs.remove("$into/$name")? } }
+    let why = ""
+    let bad: Vec<str> = []
+    for x in d.keys.clone() {
+        // The second one is for when something has happened to the first.
+        if x.0 != series || why.len() > 0 { continue }
+        let to = "$into/keys.new"
+        if std.sys.Fs.exists(to)? { std.sys.Fs.remove(to)? }
+        try { provide { Halt.Never } { d.fetch(series, x.1, x.2, to)? } } catch { Woe { msg, .. } => { bad.push("cannot get the keys $series/${x.1}: $msg"); continue } }
+        let k = std.sys.Fs.read(to)?
+        if !store.good_keys(k) { bad.push("the keys $series/${x.1} are damaged in the backup"); continue }
+        store.put_keys(into, k)?
+        let since: Vec<str> = []
+        for l in store.main_keys(k) { since.push(clock_text(l.1)) }
+        why = "that was in use since ${std.text.join(since, " or ")}"
+    }
+    if bad.len() > 0 && why.len() == 0 { fail engine.Bad { msg: "${bad[0]}. Without them nothing there can be read" } }
+    if why.len() > 0 && !store.Safe.facts().main { fail engine.Bad { msg: "the backup is encrypted. It takes the main key $why: say with --encryption-key-file or --encryption-key-command where that is" } }
+    try { store.Safe.ready(into, true)? } catch {
+        store.Damaged { msg } => fail engine.Bad { msg: if why.len() > 0 { "the main key does not open this backup: it takes the one $why" } else { msg.clone() } }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    store.Safe.brought()?
+    if bad.len() > 0 { "${bad[0]}. There is a second file with the same" } else { "" }
+}
+
+fn damage(v: Vec<str>) -> str { if v.len() == 1 { v[0].clone() } else { "${v.len()} files in the backup are missing or damaged" } }
+
+/// Says why nothing can be brought back.
+fn nothing_for(name: str, all: Vec<store.Series>, t: i64, hurt: Vec<str>) -> str {
+    let first = std.i64.MAX
+    for s in all { for x in store.spans(s.pieces) { first = std.num.min(first, x.from) } }
+    if first == std.i64.MAX { return if hurt.len() > 0 { "${damage(hurt)}, and there is no way around that" } else { "there is no backup in $name" } }
+    "the backup begins at ${exact_text(first)}, so it does not know what was there at ${exact_text(t)}"
+}
+
+/// Fetches all that is needed and not here yet. Answers the piece that is of no use, if there is one.
+fn get_all(mut d: Dest, series: str, v: Vec<store.Piece>, w: store.Way, into: str, mut good: Vec<str>, mut hurt: Vec<str>) -> Option<store.Piece> needs { Abroad, std.sys.Stdio, store.Safe } fails { engine.Bad, std.sys.IoError } {
+    let list: Vec<u64> = []
+    if w.snap is .Some(s) { for i in s.parts { list.push(i) } }
+    for i in w.logs { list.push(i) }
+    // What was fetched for another way and is not part of this one must not stay.
+    let files: Vec<str> = []
+    let bytes: u64 = 0
+    let todo: u64 = 0
+    for i in list { let f = v[i].file(); if !good.contains(f) { bytes += v[i].len; todo += 1 }; files.push(f) }
+    for f in store.files_in(into)? { if !files.contains(f.name()) || !good.contains(f.name()) { std.sys.Fs.remove("$into/${f.name()}")? } }
+    good.retain { f => files.contains(f) }
+    if todo > 0 { say("getting ${files_text(todo)}, ${size_text(bytes)}") }
+    let done: u64 = 0
+    let told = mono_ms()
+    for k in 0..list.len() {
+        let p = v[list[k]].clone()
+        let to = "$into/${p.file()}"
+        if good.contains(p.file()) { continue }
+        let bad = ""
+        try { provide { Halt.Never } { d.get(series, p, to)? } } catch { Woe { msg, code, what, .. } => {
+            if what != "length" && code != 404 { fail engine.Bad { msg: "cannot get ${p.name()}: $msg" } }
+            bad = if code == 404 { "is missing" } else { "is damaged" }
+        } }
+        let last = !p.snap || p.part == p.parts
+        if bad.len() == 0 && last && !(if p.snap { store.snap_is_whole(into, p.first)? } else { store.is_sound(to, p)? }) { bad = "is damaged" }
+        if bad.len() > 0 {
+            hurt.push(if p.snap && bad == "is damaged" { "the snapshot from ${clock_text(p.from)} is damaged in the backup ($series/${p.name()[0..45]}-*)" } else { "$series/${p.name()} $bad in the backup" })
+            return .Some(p)
+        }
+        if last { good.push(p.file()) }
+        done += p.len
+        if mono_ms() - told > 5000 { told = mono_ms(); say("${size_text(done)} of ${size_text(bytes)}") }
+    }
+    .None
+}

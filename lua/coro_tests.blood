@@ -1,0 +1,198 @@
+/// Coroutines, `loadstring` and `load`, next to what real Lua does.
+namespace lua
+
+/// Puts the values of a program into one text.
+priv const SHOW: str = "local function show(...) local s = '' for i = 1, select('#', ...) do local v = select(i, ...) local t = type(v) s = s..(i > 1 and ',' or '')..((t == 'table' and '{'..tostring(v[1])..'}') or ((t == 'function' or t == 'thread') and t) or tostring(v)) end return s end "
+
+/// Programs, and what real Lua 5.1 in a Redis server says to them.
+priv const CORO_CASES: [(str, str); 65] = [
+    // Values go both ways, and as many as there are.
+    ("local co = coroutine.create(function(a, b) local c = coroutine.yield(a + b) local d, e = coroutine.yield(c * 2) return d + e, 'end' end) return show(coroutine.resume(co, 1, 2))..';'..show(coroutine.resume(co, 10))..';'..show(coroutine.resume(co, 5, 6))..';'..show(coroutine.resume(co))..';'..coroutine.status(co)", "true,3;true,20;true,11,end;false,cannot resume dead coroutine;dead"),
+    ("local f = coroutine.wrap(function(...) local n = select('#', ...) while true do n = select('#', coroutine.yield(n, ...)) end end) return show(f())..';'..show(f(nil, nil))..';'..show(f(1, nil, nil))", "0;2;3"),
+    ("local co = coroutine.create(function() end) return show(coroutine.status(co), coroutine.resume(co))..';'..show(coroutine.status(co))", "suspended,true;dead"),
+    ("local f = coroutine.wrap(function() coroutine.yield(1, 2, 3) return 4, 5 end) local a, b = f() local t = {f(), 9} return show(a, b, unpack(t))", "1,2,4,9"),
+    ("local f = coroutine.wrap(function() return coroutine.yield(1) end) return show(f(), (f(7, 8)))", "1,7"),
+    ("local f = coroutine.wrap(function() local t = {coroutine.yield('a'), coroutine.yield('b')} return #t, t[1], t[2] end) f() f(1, 2) return show(f(3, 4))", "3,1,3"),
+    ("local f = coroutine.wrap(function(...) coroutine.yield(select('#', ...)) return ... end) local t = {} for i = 1, 200 do t[i] = i end local n = f(unpack(t)) return show(n, select('#', f()), n)", "200,200,200"),
+    // From the depth of nested calls, tail calls and unnamed arguments.
+    ("local function deep(n) if n == 0 then return coroutine.yield('bottom') end return (deep(n - 1)) end local co = coroutine.create(function() return deep(50) end) return show(coroutine.resume(co))..';'..show(coroutine.resume(co, 'up'))", "true,bottom;true,up"),
+    ("local function deep(n) if n == 0 then return coroutine.yield('bottom') end return deep(n - 1) end local co = coroutine.create(deep) return show(coroutine.resume(co, 50))..';'..show(coroutine.resume(co, 'up'))", "true,bottom;true,up"),
+    ("local function f(...) coroutine.yield(...) return select('#', ...), ... end local co = coroutine.wrap(function() local a, b, c = f(1, nil, 3) return a, b, c end) return show(co())..';'..show(co())", "1,nil,3;3,1,nil"),
+    ("local co = coroutine.wrap(coroutine.wrap(function() end) and function(...) return coroutine.yield(...) end) return show(co(1, 2))..';'..show(co())", "1,2;"),
+    // Variables shared with functions outside and in other coroutines.
+    ("local x = 1 local f = coroutine.wrap(function() x = x + 1 coroutine.yield(x) x = x + 10 coroutine.yield(x) end) local a = f() x = 100 return show(a, f(), x)", "2,110,110"),
+    ("local get, set local f = coroutine.wrap(function() local v = 1 get = function() return v end set = function(n) v = n end coroutine.yield(v) v = v + 1 coroutine.yield(v) return v end) local s = show(f()) set(50) s = s..show(get(), f(), get()) set(7) return s..show(f(), get())", "150,51,517,7"),
+    ("local fs = {} local f = coroutine.wrap(function() for i = 1, 3 do local j = i * 10 fs[i] = function() j = j + 1 return j end coroutine.yield(i) end end) f() fs[1]() fs[1]() f() f() f() return show(fs[1](), fs[2](), fs[3]())", "13,21,31"),
+    ("local f = coroutine.wrap(function() local a = 1 local g = coroutine.wrap(function() a = a + 1 coroutine.yield(a) a = a + 1 coroutine.yield(a) end) coroutine.yield(g()) coroutine.yield(a) g() coroutine.yield(a) end) return show(f(), f(), f())", "2,2,3"),
+    // Coroutines inside others, and what each of them is.
+    ("local a, b a = coroutine.create(function() local s = coroutine.status(a) local _, v = coroutine.resume(b) coroutine.yield(s, v) end) b = coroutine.create(function() coroutine.yield(coroutine.status(a)..coroutine.status(b)..tostring(coroutine.running() == b)) end) return show(coroutine.resume(a))..show(coroutine.status(a), coroutine.status(b), coroutine.running())", "true,running,normalrunningtruesuspended,suspended,nil"),
+    ("local f = coroutine.wrap(function() for v in coroutine.wrap(function() for i = 1, 3 do coroutine.yield(i) end end) do coroutine.yield(v * 2) end end) return show(f(), f(), f(), f())", "2,4,6"),
+    ("local co co = coroutine.create(function() return coroutine.resume(co) end) return show(coroutine.resume(co))", "true,false,cannot resume running coroutine"),
+    ("local a, b a = coroutine.create(function() return coroutine.resume(b) end) b = coroutine.create(function() return coroutine.resume(a) end) return show(coroutine.resume(a))", "true,true,false,cannot resume normal coroutine"),
+    ("local n = 0 local function f() n = n + 1 local ok, e = coroutine.resume(coroutine.create(f)) return ok and e or e end return show(f(), n)", "C stack overflow,200"),
+    ("local t = {} for i = 1, 300 do t[i] = coroutine.wrap(function() local s = 0 while true do s = s + i coroutine.yield(s) end end) end local s = 0 for j = 1, 3 do for i = 1, 300 do s = s + t[i]() end end return show(s)", "270900"),
+    // Called by built-in functions and as metamethods.
+    ("local s = 0 for a, b in coroutine.wrap(function() for i = 1, 5 do coroutine.yield(i, i * i) end end) do s = s + a * b end return show(s)", "225"),
+    ("local t = {3, 1, 2} table.sort(t, coroutine.wrap(function(a, b) while true do a, b = coroutine.yield(a < b) end end)) return show(unpack(t))", "1,2,3"),
+    ("return show(string.gsub('hello', 'l', coroutine.wrap(function() local i = 0 while true do i = i + 1 coroutine.yield(tostring(i)) end end)))", "he12o,2"),
+    ("local t = setmetatable({}, {__index = coroutine.wrap(function(t, k) while true do t, k = coroutine.yield(k..'!') end end)}) return show(t.a, t.b)", "a!,b!"),
+    ("local f = coroutine.wrap(function() local t = setmetatable({}, {__call = coroutine.yield}) return t(5) end) return show(f())..show(f(6))", "{nil},56"),
+    ("return show(pcall(coroutine.wrap(function() coroutine.yield(1, 2) end)))", "true,1,2"),
+    // Errors end a coroutine, not who resumed it.
+    ("local co = coroutine.create(function() error({'code'}) end) return show(coroutine.resume(co))..show(coroutine.status(co), coroutine.resume(co))", "false,{code}dead,false,cannot resume dead coroutine"),
+    ("local co = coroutine.create(function() local x = {} x[1]() end) return show(coroutine.resume(co))", "false,user_script:1: attempt to call field '?' (a nil value)"),
+    ("return show(coroutine.resume(coroutine.create(function() error() end)))..show(coroutine.resume(coroutine.create(function() error('x', 0) end)))..show(coroutine.resume(coroutine.create(function() error('x', 2) end)))", "false,nilfalse,xfalse,x"),
+    ("local co = coroutine.create(function() local ok, e = pcall(function() error('in') end) coroutine.yield(e) return 'after' end) return show(coroutine.resume(co))..show(coroutine.resume(co))", "true,user_script:1: intrue,after"),
+    ("local f = coroutine.wrap(function() error('boom') end)\nlocal a, b = pcall(f) return show(b)", "user_script:1: boom"),
+    ("local f = coroutine.wrap(function() error('boom') end)\nlocal a, b = pcall(function() f() end) return show(b)", "user_script:2: user_script:1: boom"),
+    ("local f = coroutine.wrap(function() error({'t'}) end) local ok, e = pcall(function() return f() end) return show(ok, e)", "false,{t}"),
+    ("local f = coroutine.wrap(coroutine.wrap(function() error('one') end) and function() return coroutine.wrap(function() error('two') end)() end)\nreturn show(pcall(function() f() end))", "false,user_script:2: user_script:1: user_script:1: two"),
+    ("local f = coroutine.wrap(function() return 1 end)\nf() return show(pcall(f))..show(pcall(function() return f() end))", "false,cannot resume dead coroutinefalse,user_script:2: cannot resume dead coroutine"),
+    ("return show(type(select(2, coroutine.resume(coroutine.create(function() error(5, 0) end)))), type(select(2, pcall(coroutine.wrap(function() error(5, 0) end)))))", "number,string"),
+    // A built-in function in between cannot wait.
+    ("return show(pcall(coroutine.yield, 1))", "false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() return pcall(coroutine.yield, 1) end)))", "true,false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() return pcall(function() coroutine.yield(1) end) end)))", "true,false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() return setmetatable({}, {__index = function(t, k) return coroutine.yield(k) end}).a end)))", "false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() for x in function() return coroutine.yield(3) end do return x end end)))", "false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() table.sort({3, 2, 1}, function(a, b) coroutine.yield(1) return a < b end) end)))", "false,attempt to yield across metamethod/C-call boundary"),
+    ("return show(coroutine.resume(coroutine.create(function() return string.gsub('ab', '.', coroutine.yield) end)))", "false,attempt to yield across metamethod/C-call boundary"),
+    // What is no coroutine, or no function.
+    ("return show(pcall(coroutine.create, type))..show(pcall(coroutine.wrap))..show(pcall(coroutine.resume, 1))..show(pcall(coroutine.status))", "false,bad argument #1 to '?' (Lua function expected)false,bad argument #1 to '?' (Lua function expected)false,bad argument #1 to '?' (coroutine expected)false,bad argument #1 to '?' (coroutine expected)"),
+    ("return show(pcall(function() coroutine.create(type) end))..show(pcall(function() coroutine.wrap({}) end))..show(pcall(function() coroutine.resume() end))..show(pcall(function() coroutine.status('x') end))", "false,user_script:1: bad argument #1 to 'create' (Lua function expected)false,user_script:1: bad argument #1 to 'wrap' (Lua function expected)false,user_script:1: bad argument #1 to 'resume' (coroutine expected)false,user_script:1: bad argument #1 to 'status' (coroutine expected)"),
+    ("local co = coroutine.create(function() end) return show(type(co), tostring(co):sub(1, 10) == 'thread: 0x', co == co, co == coroutine.create(function() end), ({[co] = 5})[co], getmetatable(co))", "thread,true,true,false,5,nil"),
+    ("local co = coroutine.create(function() end) return show(pcall(function() return co < co end))..show(pcall(function() return co < 1 end))", "false,user_script:1: attempt to compare two thread valuesfalse,user_script:1: attempt to compare thread with number"),
+    // Texts that become functions.
+    ("return show(loadstring('return 1 + 1, ...')(7, 8))..show(loadstring(5))..show(loadstring('x ='))", "2,7,8nil,[string \"5\"]:1: unexpected symbol near '5'nil,[string \"x =\"]:1: unexpected symbol near '<eof>'"),
+    ("return show(loadstring('local a = 1\\nreturn +'))..show(loadstring('return +', '=name'))..show(loadstring('return +', '@file'))", "nil,[string \"local a = 1...\"]:2: unexpected symbol near '+'nil,name:1: unexpected symbol near '+'nil,file:1: unexpected symbol near '+'"),
+    ("return show(loadstring('return +', string.rep('0123456789', 6)..'abc'))..show(loadstring('return +', string.rep('0123456789', 6)..'abcd'))", "nil,[string \"012345678901234567890123456789012345678901234567890123456789abc\"]:1: unexpected symbol near '+'nil,[string \"012345678901234567890123456789012345678901234567890123456789abc...\"]:1: unexpected symbol near '+'"),
+    ("return show(loadstring('return +', '='..string.rep('0123456789', 9)))..show(loadstring('return +', '@'..string.rep('0123456789', 9)))", "nil,0123456789012345678901234567890123456789012345678901234567890123456789012345678:1: unexpected symbol near '+'nil,...890123456789012345678901234567890123456789012345678901234567890123456789:1: unexpected symbol near '+'"),
+    ("return show(loadstring('\\27Lua'))..show(loadstring('return $$'))..show(loadstring('# no\\nreturn 1'))", "nil,[string \"\u{1b}Lua\"]:1: unexpected symbol near 'char(27)'nil,[string \"return $$\"]:1: unexpected symbol near '$$'nil,[string \"# no...\"]:1: unexpected symbol near '#'"),
+    ("return show(pcall(loadstring('error(\"a\")')))..show(pcall(loadstring('\\n\\nerror(\"a\")', '=n')))..show(pcall(loadstring('return nil + 1', '=n')))", "false,[string \"error(\"a\")\"]:1: afalse,n:3: afalse,n:1: attempt to perform arithmetic on a nil value"),
+    ("return show(select('#', loadstring('')()), type(loadstring('return function() return 1 end')()))", "0,function"),
+    ("local p = {'return ', 4, '2', ''} local i = 0 return show(load(function() i = i + 1 return p[i] end)())", "42"),
+    ("return show(load(function() end))..show(load(function() error({'t'}) end))", "functionnil,{t}"),
+    ("local i = 0 return show(load(function() i = i + 1 return ({'return +'})[i] end))..show(pcall(function() load('x') end))", "nil,(load):1: unexpected symbol near '+'false,user_script:1: bad argument #1 to 'load' (function expected, got string)"),
+    ("local co = coroutine.create(loadstring('coroutine.yield(...) return 2')) return show(coroutine.resume(co, 'a'))..show(coroutine.resume(co))", "true,atrue,2"),
+    ("return show(coroutine.resume(coroutine.create(function() return load(function() coroutine.yield(1) end) end)))", "true,nil,attempt to yield across metamethod/C-call boundary"),
+    // Where an error is said to have happened.
+    ("local f f = coroutine.wrap(function() return string.gsub('x', '.', f) end) return show(pcall(function() f() end))", "false,user_script:1: cannot resume running coroutine"),
+    ("local r = '' for l = -1, 2 do r = r..show(pcall(function() error('e', l) end))..';' end return r", "false,e;false,e;false,user_script:1: e;false,e;"),
+    ("return show(pcall(function() assert(false, 'm') end))..show(pcall(assert, false, 'm'))..show(pcall(function() end))", "false,user_script:1: mfalse,mtrue"),
+    ("local t = {} return show(pcall(function()\nt.a(1,\n2)\nend))..show(pcall(function() for x in\n5 do end end))", "false,user_script:2: attempt to call field 'a' (a nil value)false,user_script:5: attempt to call a number value"),
+    ("return show(loadstring('a\\n=\\n=')) .. show(loadstring('x', '@f')) .. show(loadstring('f(', '=(c)'))", "nil,[string \"a...\"]:3: unexpected symbol near '='nil,f:1: '=' expected near '<eof>'nil,(c):1: unexpected symbol near '<eof>'"),
+]
+
+priv fn probe_named(src: str, often: bool) -> EvalProbe {
+    let res: Result<Value, Error> = try {
+        let vm = Vm.with_limits(Limits { max_steps: 100_000_000, max_depth: 1000, max_tables: 100_000, max_mem_bytes: 64_000_000 })?
+        vm.set_chunk_name("user_script")
+        vm.state.gc_often = often
+        vm.eval("$SHOW$src")?
+    }
+    probe_result(res)
+}
+
+test "coroutines and texts that become functions do what they do in real Lua" {
+    for (src, want) in CORO_CASES {
+        let w = probe_result(.Ok(Value.from_str(want)))
+        let got = probe_named(src, false)
+        if got != w { std.r#test.fail_msg("${src}\nwant: $want\ngot: $got") }
+        let again = probe_named(src, true)
+        if again != w { std.r#test.fail_msg("other result when collecting before every instruction: ${src}\nwant: $want\ngot: $again") }
+    }
+}
+
+test "coroutines that nobody can resume any more are freed, and the rest is counted right" {
+    let lim = Limits { max_steps: 100_000_000, max_depth: 200, max_tables: 20_000, max_mem_bytes: 8_000_000 }
+    // Each makes many times more than the limits allow at once.
+    let loops: [str; 9] = [
+        "for i = 1, 100000 do coroutine.create(function() return i end) end return 1",
+        "local n = 0 for i = 1, 60000 do local f = coroutine.wrap(function(...) local a, b = {i}, 'text '..i coroutine.yield(...) n = n + #a end) n = n + f(1, 2, 3) end return n",
+        "for i = 1, 60000 do local co co = coroutine.create(function() local me = co coroutine.yield(function() return me end) end) coroutine.resume(co) end return 1",
+        "local n = 0 for i = 1, 60000 do n = n + select('#', coroutine.resume(coroutine.create(function() error({i}) end))) end return n",
+        "local n = 0 for v in coroutine.wrap(function() for i = 1, 60000 do coroutine.yield({i}) end end) do n = n + #v end return n",
+        "return coroutine.wrap(function() local t for i = 1, 200000 do t = {i} end return t[1] end)()",
+        "for x in coroutine.wrap(function() local t for i = 1, 200000 do t = {i} end return t[1] end) do return x end",
+        "local n = 0 for i = 1, 20000 do n = n + loadstring('local function f() return '..i..' end return f()', 'n'..i)() end return n",
+        "local n = 0 for i = 1, 20000 do n = n + select('#', loadstring('return '..i..' +')) end return n",
+    ]
+    for src in loops {
+        let vm = Vm.with_limits(lim)?
+        vm.collect()
+        let before = vm.mem_bytes()
+        match try vm.eval(src) {
+            .Ok(.Num(_)) => {}
+            .Ok(v) => std.r#test.fail_msg("${src}: ${Value.type_name(v)}")
+            .Err(e) => std.r#test.fail_msg("${src}: ${e.message}")
+        }
+        let left = vm.mem_bytes()
+        vm.collect()
+        if !(vm.mem_bytes() <= left && vm.mem_bytes() == before) { std.r#test.fail_msg("${src}: $before before, $left after, ${vm.mem_bytes()} when collected") }
+    }
+    // Waiting ones, with frames, unnamed arguments and shared variables, count the same during a script and after it.
+    let vm = Vm.new()?
+    let _ = vm.eval("cos = {} function make(k, ...) local x, y = {k}, k..'' local co = coroutine.create(function(...) local function f(n, ...) if n == 0 then return coroutine.yield(function() x = {x} return x end, ...) end return (f(n - 1, ...)) end return f(k, ...) end) coroutine.resume(co, ...) cos[k] = co return k end for i = 1, 6 do make(i, i, {}, 'v'..i) end")?
+    vm.collect()
+    assert collect_running(mut vm.state) == vm.mem_bytes()
+    let _ = vm.eval("for i = 1, 6 do coroutine.resume(cos[i], i) end cos[3] = nil")?
+    vm.state.gc_often = true
+    vm.eval("make(9, 1, 2, 3) coroutine.resume(cos[5])")?
+    let counted = vm.mem_bytes()
+    assert counted >= collect_running(mut vm.state)
+    vm.collect()
+    assert collect_running(mut vm.state) == vm.mem_bytes()
+    vm.eval("cos, make = nil, nil")?
+    vm.collect()
+    assert vm.state.coros.len() == 0
+}
+
+test "what is waiting between two scripts goes on in the next one" {
+    let vm = Vm.new()?
+    vm.eval("local n = 0 co = coroutine.create(function(...) local mine = {...} bump = function() n = n + 1 return n end while true do mine[#mine + 1] = coroutine.yield(n, #mine, mine[1]) end end) coroutine.resume(co, 'first')")?
+    for i in 1..6 {
+        if i % 2 == 0 { vm.collect() }
+        assert vm.eval("bump() local ok, a, b, c = coroutine.resume(co, 'x') return a..','..b..','..c")? == Value.from_str("$i,${i + 1},first")
+    }
+    // A script that is stopped takes the coroutines that were running with it, and no others.
+    vm.eval("other = coroutine.wrap(function() coroutine.yield(1) coroutine.yield(2) end) other()")?
+    vm.set_limits(Limits { max_steps: 20_000, max_depth: 200, max_tables: 1000, max_mem_bytes: 4_000_000 })
+    assert_err_kind(try vm.eval("bad = coroutine.create(function() worse = coroutine.create(function() while true do pcall(function() end) end end) coroutine.resume(worse) end) pcall(coroutine.resume, bad)"), .Limit, "steps")
+    assert vm.eval("return coroutine.status(bad)..coroutine.status(worse)..other()..coroutine.status(co)")? == Value.from_str("deaddead2suspended")
+}
+
+test "limits hold inside coroutines" {
+    let lim = Limits { max_steps: 3_000_000, max_depth: 200, max_tables: 5_000, max_mem_bytes: 2_000_000 }
+    let cases: [(str, str); 11] = [
+        ("coroutine.wrap(function() while true do end end)()", "steps"),
+        ("local f = coroutine.wrap(function() while true do coroutine.yield() end end) while true do f() end", "steps"),
+        ("pcall(function() coroutine.resume(coroutine.create(function() pcall(function() while true do end end) end)) end)", "steps"),
+        ("coroutine.wrap(function() local t = {} while true do t[#t + 1] = 'a long enough text '..#t end end)()", "memory"),
+        ("local t = {} while true do t[#t + 1] = coroutine.create(function() end) end", "memory"),
+        ("local t = {} while true do local f = coroutine.wrap(function(...) coroutine.yield() end) f() t[#t + 1] = f end", "memory"),
+        ("local t = {} for i = 1, 300 do t[i] = i end local c = {} while true do local f = coroutine.wrap(function(...) coroutine.yield(...) end) f(unpack(t)) c[#c + 1] = f end", "memory"),
+        ("coroutine.wrap(function() local t = {} while true do t[#t + 1] = {} end end)()", "table"),
+        ("local function f() return 1 + f() end coroutine.resume(coroutine.create(f))", "stack overflow"),
+        ("local t = {} while true do t[#t + 1] = loadstring('return '..#t) end", "memory"),
+        ("load(function() return 'local a = 1 ' end)", "memory"),
+    ]
+    for (src, sub) in cases { assert_limit(src, lim, sub) }
+    // One inside the other takes no room on the thread that runs them.
+    let wide = Limits { max_steps: 3_000_000, max_depth: 1000, max_tables: 5_000, max_mem_bytes: 2_000_000 }
+    assert_ok_int("local function f(n) if n == 0 then return 0 end return 1 + coroutine.wrap(f)(n - 1) end return f(199)", 199, wide)
+    assert_err_kind(try eval("local function f(n) if n == 0 then return 0 end return 1 + coroutine.wrap(f)(n - 1) end return f(200)", wide), .Runtime, "C stack overflow")
+    assert_limit("local function f(n) for v in coroutine.wrap(function() return f(n + 1) end) do return v end end return f(1)", Limits.standard(), "stack overflow")
+}
+
+test "load gives nil and why when the function that brings the text is no good" {
+    assert_str_cases([
+        ("local f, e = load(function() return {} end) return tostring(f)..e", "nilreader function must return a string"),
+        ("local f, e = load(function() error('r', 0) end) return tostring(f)..e", "nilr"),
+        ("local n = 0 local f, e = load(function() n = n + 1 return n < 3 and 'x' or nil end) return tostring(f)..e", "nil(load):1: '=' expected near '<eof>'"),
+    ])
+}
+
+test "a text for loadstring can be nested as deep as the parser goes, wherever it is called" {
+    assert_ok_int("local function go(n) if n == 0 then return loadstring('return '..string.rep('(', 150)..'1'..string.rep(')', 150))() end local ok, v = pcall(go, n - 1) return v end return go(60)", 1)
+    assert_ok_int("local f, e = loadstring('return '..string.rep('(', 250)..'1'..string.rep(')', 250)) return f == nil and #e > 0 and 1 or 0", 1)
+}

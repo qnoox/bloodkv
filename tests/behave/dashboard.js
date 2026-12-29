@@ -77,6 +77,11 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.locator(".past li button").nth(1).click(); await seen(".then", "As it was"); await p.click("#view .rest button"); await p.click("#view .rest button"); await p.locator("#view .rest").waitFor({ state: "detached" });
   eq((await sizes())[0], 1199, "the past has pages, too");
 
+  await cmd("TS.CREATE", "temp"); await cmd("TS.MADD", ...many.flatMap((i) => ["temp", String(1e12 + i * 1000), String(i / 2)]));
+  await p.press("#pattern", "Enter"); await seen("#list-note", "17 keys"); await pick("temp"); await seen("#view .facts", "1,200 items");
+  await p.click("#view .rest button"); await seen("#view .rest", "1,000 of 1,200"); await p.click("#view .rest button"); await p.locator("#view .rest").waitFor({ state: "detached" });
+  const ends = await cells(); eq([ends.length, ends[0][1], ends.at(-1)[1]], [1200, "599.5", "0"], "a time series shows its samples, the newest first");
+
   await p.click('a[href="#console"]'); await p.locator("#line").waitFor();
   const say = async (l, t) => { await p.fill("#line", l); await p.press("#line", "Enter"); await seen("#out div", t); };
   await say('SET "two words" "a\\nb"', "OK"); await say("LPUSH greeting x", "WRONGTYPE"); await say("ZRANGE score 0 -1", '1) "x"');
