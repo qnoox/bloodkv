@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The C library from Python: the binding in examples/, the same files as the server's, SIGKILL in the middle."""
-import os, signal, subprocess, sys, tempfile, time
+import os, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "../../examples/embed"), os.path.join(HERE, "../behave")]
@@ -95,7 +95,7 @@ def test_kill():
     d, had = folder(), 0
     for _ in range(4):
         p = subprocess.Popen([sys.executable, "-c", code, d], stdout=subprocess.PIPE, env={**os.environ, "PYTHONPATH": os.path.join(HERE, "../../examples/embed")})
-        time.sleep(0.6); p.send_signal(signal.SIGKILL); said = p.stdout.read().split(b"\n")[:-1]; p.wait()
+        time.sleep(0.6); p.kill(); said = p.stdout.read().split(b"\n")[:-1]; p.wait()
         with BloodKV(d) as db: n, l = int(db("GET", "n")), db("LLEN", "l")
         eq(n, l); assert had + len(said) <= n <= had + len(said) + 1, (had, len(said), n); had = n
     assert had > 1000, had

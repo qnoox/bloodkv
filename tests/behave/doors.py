@@ -97,6 +97,11 @@ def test_from_one_address_to_all():
     if not me or me.startswith("127."): return
     with Server() as s:
         c, p = s.client(), s.port
+        if rig.WINDOWS:  # The port has to change with it.
+            e = c.call("config", "set", "requirepass", "pw", "bind", "*"); fails(e, "ERR CONFIG SET failed (possibly related to argument 'bind')"); assert "change the port, too" in e and ping(p), e
+            q = free_port(); eq(c.call("config", "set", "requirepass", "pw", "bind", "*", "port", q), "OK")
+            assert ping(q, password="pw") and ping(q, me, "pw"); gone(p); s.port = q
+            return
         # Not without a password.
         e = c.call("config", "set", "bind", "*")
         fails(e, "ERR CONFIG SET failed (possibly related to argument 'bind')"); assert "without a password" in e, e
@@ -123,6 +128,7 @@ def test_from_one_address_to_all():
 def test_as_in_the_config_file_of_redis():
     with Server("--bind", "* -::*", "--requirepass", "pw") as s:  # with or without IPv6
         c = s.client("pw"); assert ping(s.port, password="pw"); eq(setting(c, "bind"), b"* -::*")
+        if rig.WINDOWS: return
         eq(c.call("config", "set", "bind", "127.0.0.1 -::1"), "OK"); assert ping(s.port, password="pw")
         eq(c.call("config", "set", "bind", "* -::*"), "OK"); assert ping(s.port, password="pw")
         if not SIX: e = c.call("config", "set", "bind", "::"); fails(e, "ERR CONFIG SET failed"); assert "no IPv6" in e and ping(s.port, password="pw"), e
@@ -134,6 +140,7 @@ def test_both_protocols():
     with Server("--bind", "* -::*", "--requirepass", "pw") as s:
         c, p = s.client("pw"), s.port
         assert ping(p, password="pw") and ping(p, "::1", "pw")
+        if rig.WINDOWS: return
         eq(c.call("config", "set", "bind", "::"), "OK"); assert ping(p, "::1", "pw")
         for to in ("* ::*", "127.0.0.1 ::", "::1 127.0.0.1"):
             eq((to, c.call("config", "set", "bind", to)), (to, "OK"))
@@ -143,6 +150,7 @@ def test_both_protocols():
 
 @both
 def test_the_socket_file_stays():
+    if rig.WINDOWS: return
     at = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "kv.sock")
     with Server("--unixsocket", at) as s:
         eq(s.client().call("config", "set", "port", 0), "OK"); gone(s.port)

@@ -137,7 +137,8 @@ def right(kind, how, want, a, words):
         return None if text in a.bad else "worded: " + sqlkit.first(a.bad) + "\n      and not: " + sqlkit.first(text)
     if a.bad is not None:
         return "error: " + sqlkit.first(a.bad)
-    want = want or []
+    if want is None:
+        return None     # it is only compared with others of the same label
     got = [["NULL" if v is None else v if v != "" else "(empty)" for v in r] for r in a.rows]
     if not a.names and a.count is not None and a.count >= 0:
         got = [[str(a.count)]]

@@ -292,10 +292,12 @@ fn series(p: Plan, seats: [u32], mut b: tables.Batch, j: Job, mut h: Hand, out: 
 pub fn add_months(us: i64, months: i64) -> Option<i64> {
     let day = tables.floor_div(us, 86_400_000_000).0
     let (y, mo, d) = tables.civil(day)
-    let all = y * 12 + (mo - 1) + months
+    let all = (y * 12 + (mo - 1)).saturating_add(months)
     if all < -3_600_000 || all > 3_600_000 { return .None }
     let (y2, m2) = tables.floor_div(all, 12)
-    .Some(tables.day_of(y2, m2 + 1, std.num.min(d, tables.days_in(y2, m2 + 1))) * 86_400_000_000 + tables.floor_div(us, 86_400_000_000).1)
+    let to = tables.day_of(y2, m2 + 1, std.num.min(d, tables.days_in(y2, m2 + 1)))
+    if to < -106_751_990 || to > 106_751_990 { return .None }
+    .Some(to * 86_400_000_000 + tables.floor_div(us, 86_400_000_000).1)
 }
 
 fn next_random(mut m: Moment) -> f64 { m.seed = m.seed.wrapping_add(0x9E37_79B9_7F4A_7C15); let z = m.seed; z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); ((z ^ (z >> 31)) >> 11).to_f64() / 9_007_199_254_740_992.0 }
@@ -326,7 +328,7 @@ fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fa
     match p.op {
         .One => Pipe { src: .One, parts: 1 }
         .Empty => Pipe {}
-        .Known => { let heap = std.mem.replace(mut p.heap, []); let q = Pipe.known(move heap); if p.want.len() > 0 || p.out.len() == 0 { q.narrow(p.want) }; q }
+        .Known => { let heap = std.mem.replace(mut p.heap, []); for b in heap { j.hold(batch_bytes(b))? }; let q = Pipe.known(move heap); if p.want.len() > 0 || p.out.len() == 0 { q.narrow(p.want) }; q }
         .Scan => { let parts = p.parts; Pipe { src: .Scan, plan: move p, parts } }
         .Mine => { let parts = j.store.parts_of(p.table); Pipe { src: .Mine, plan: move p, parts } }
         .Read => {
@@ -619,21 +621,32 @@ fn Job.reservoir(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks
 fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     let first = p.kid(0)
     let step = p.kid(1)
-    let types = types_of(p.out)
+    let types = types_of(first.out)
+    let k = Keyed.new(p, first.out)?
     let q = j.pipe(move first)?
     let new = j.empty(move q)?
-    let g = if p.by.len() > 0 { let t: Vec<tables.Type> = []; for k in p.by { t.push(types[k.to_u64()].clone()) }; Groups.new(t) } else { Groups.new(types) }
+    let g = Groups.new(types)
     let r: Vec<tables.Batch> = []
-    let last: Vec<u32> = []         // USING KEY: which row of `r` counts for each key
     let at = j.kept.len()
+    let keyed = p.by.len() > 0
     j.kept.push(Laid { id: p.table, v: [] })
-    if p.by.len() > 0 { j.kept.push(Laid { id: p.table + 1, v: [] }) }
+    if keyed { j.kept.push(Laid { id: p.table + 1, v: [] }) }
+    let looked = keyed && step.reads(p.table + 1)
     loop {
         alive()?
-        if !p.all { new = only_new(move new, mut g) }
-        if p.by.len() > 0 { new = by_key(move new, mut g, p.by, mut r, mut last, types) }
+        if !keyed && !p.all { new = only_new(move new, mut g) }
+        if keyed && count_rows(new) > 0 {
+            for b in new { j.hold(batch_bytes(b))? }
+            let was = k.g.n
+            let fresh = k.add(new, p.all, j)?
+            if looked || !p.all {
+                let now = k.show(p)?
+                if !p.all { new = other_rows(j.kept[at + 1].v, now, was, fresh, types_of(p.out)) }
+                j.kept[at + 1].v = move now
+            }
+        }
         if count_rows(new) == 0 { break }
-        if p.by.len() == 0 { for b in new { r.push(b.clone()); j.hold(batch_bytes(b))? } } else { j.kept[at + 1].v = in_that_order(r, last, types) }
+        if !keyed { for b in new { r.push(b.clone()); j.hold(batch_bytes(b))? } }
         for b in j.kept[at].v { j.let_go(batch_bytes(b)) }
         j.kept[at].v = move new
         let was = j.kept.len()
@@ -642,8 +655,87 @@ fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } f
         while j.kept.len() > was { let _ = try j.kept.pop() }
     }
     while j.kept.len() > at { let _ = try j.kept.pop() }
-    if p.by.len() > 0 { return Pipe.known(in_that_order(r, last, types)) }
+    if keyed { r = k.show(p)? }
     Pipe.known(move r)
+}
+/// USING KEY: for each key the row that came last, and aggregates over all its rows.
+struct Keyed { g: Groups, by: Vec<u32>, rows: Vec<tables.Batch> = [], last: Vec<u32> = [], sums: Vec<Totals> = [], xs: Vec<X> = [], of: Vec<(u64, u64, Option<u64>)> = [], types: Vec<tables.Type>, m: Moment = Moment {} }
+fn Keyed.new(p: Plan, own: [Slot]) -> Keyed fails { tables.Trouble } {
+    let t: Vec<tables.Type> = []
+    for k in p.by { t.push(own[k.to_u64()].type.clone()) }
+    let k = Keyed { g: Groups.new(t), by: p.by.clone(), types: types_of(own) }
+    for t in p.totals {
+        let given: Vec<Given> = []
+        let from = k.xs.len()
+        for a in t.args { given.push(a.given()); k.xs.push(a.clone()) }
+        let filter: Option<u64> = if t.filter.len() > 0 { .Some(k.xs.len()) } else { .None }
+        for f in t.filter { k.xs.push(f.clone()) }
+        k.of.push((from, from + t.args.len(), filter))
+        k.sums.push(Totals.new(t.f.clone(), given)?)
+    }
+    let seats: Vec<u32> = []
+    for s in own { seats.push(s.id) }
+    place_all(mut k.xs, seats)?
+    k
+}
+/// Takes in new rows. Answers which keys they have, unless nobody asks.
+fn Keyed.add(mut k: Keyed, v: [tables.Batch], quiet: bool, j: Job) -> Vec<u32> fails { tables.Trouble } {
+    let fresh: Vec<u32> = []
+    let seen: Vec<bool> = []
+    let to: Vec<u32> = []
+    for x in v {
+        let b = x.clone()
+        let keys: Vec<tables.Col> = []
+        for c in k.by { keys.push(b.cols[c.to_u64()].clone()) }
+        k.g.add(keys, b.n, mut to)
+        let base = k.rows.len().to_u32() << ROW_BITS
+        while k.last.len() < k.g.n { k.last.push(NOWHERE) }
+        for i in 0..b.n { k.last[to[i].to_u64()] = base | i.to_u32() }
+        if !quiet { while seen.len() < k.g.n { seen.push(false) }; for i in 0..b.n { let t = to[i].to_u64(); if !seen[t] { seen[t] = true; fresh.push(to[i]) } } }
+        let cols: Vec<tables.Col> = []
+        for x in k.xs { cols.push(eval(x, mut b, j, mut k.m)?) }
+        for i in 0..k.sums.len() {
+            let (from, end, filter) = k.of[i].clone()
+            let args = cols[from..end].to_vec()
+            if filter is .Some(f) {
+                let rows: Vec<u32> = []
+                yes_rows(cols[f], b.n, mut rows)
+                let ids: Vec<u32> = []
+                for r in rows { ids.push(to[r.to_u64()]) }
+                for a in mut args { if a.n != 1 { a = some_rows(a, rows) } }
+                k.sums[i].add(args, ids, k.g.n, mut k.m)?
+            } else { k.sums[i].add(args, to, k.g.n, mut k.m)? }
+        }
+        k.rows.push(move b)
+    }
+    fresh
+}
+/// All keys with what belongs to them now.
+fn Keyed.show(k: Keyed, p: Plan) -> Vec<tables.Batch> needs { std.tasks.Tasks } fails { tables.Trouble } {
+    let v = in_that_order(k.rows, k.last, k.types)
+    for i in 0..k.sums.len() {
+        let t = k.sums[i].clone()
+        let c = t.done(k.g.n)?
+        let at: u64 = 0
+        for b in mut v { b.cols[p.want[i]] = slice_of(c, at, b.n); at += b.n }
+    }
+    v
+}
+/// Those of the keys `fresh` whose row is not what it was before. The first `was` keys were there.
+fn other_rows(old: [tables.Batch], now: [tables.Batch], was: u64, fresh: [u32], types: [tables.Type]) -> Vec<tables.Batch> needs { std.tasks.Tasks } {
+    let ids: Vec<u32> = []
+    let there: Vec<u32> = []
+    for f in fresh { if f.to_u64() < was { there.push(f) } }
+    let g = Groups.new(types)
+    let a: Vec<u32> = []
+    let c: Vec<u32> = []
+    let same: Vec<bool> = []
+    let x = in_that_order(old, there, types)
+    let y = in_that_order(now, there, types)
+    for i in 0..x.len() { g.add(x[i].cols, x[i].n, mut a); g.add(y[i].cols, y[i].n, mut c); for r in 0..x[i].n { same.push(a[r] == c[r]) } }
+    let k: u64 = 0
+    for f in fresh { if f.to_u64() < was { k += 1; if same[k - 1] { continue } }; ids.push(f) }
+    in_that_order(now, ids, types)
 }
 fn only_new(move v: Vec<tables.Batch>, mut g: Groups) -> Vec<tables.Batch> {
     let r: Vec<tables.Batch> = []
@@ -658,23 +750,4 @@ fn only_new(move v: Vec<tables.Batch>, mut g: Groups) -> Vec<tables.Batch> {
         if b.n > 0 { r.push(move b) }
     }
     r
-}
-fn by_key(move v: Vec<tables.Batch>, mut g: Groups, by: [u32], mut r: Vec<tables.Batch>, mut last: Vec<u32>, types: [tables.Type]) -> Vec<tables.Batch> {
-    let ids: Vec<u32> = []          // of what is new, only the last row for each key
-    let fresh: Vec<u32> = []
-    let to: Vec<u32> = []
-    for b in move v {
-        let keys: Vec<tables.Col> = []
-        for k in by { keys.push(b.cols[k.to_u64()].clone()) }
-        g.add(keys, b.n, mut to)
-        let base = r.len().to_u32() << ROW_BITS
-        for i in 0..b.n { let t = to[i].to_u64(); while last.len() <= t { last.push(NOWHERE) }; if !fresh.contains(to[i]) { fresh.push(to[i]) }; last[t] = base | i.to_u32() }
-        r.push(move b)
-    }
-    for t in fresh { ids.push(last[t.to_u64()]) }
-    ids.sort()
-    let o: Vec<tables.Batch> = []
-    let at: u64 = 0
-    while at < ids.len() { let part = ids[at..std.num.min(at + tables.ROWS, ids.len())]; let b = tables.Batch { n: part.len() }; for c in 0..types.len() { b.cols.push(gather(r, c, part, types[c])) }; o.push(move b); at += part.len() }
-    o
 }

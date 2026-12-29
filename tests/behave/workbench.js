@@ -14,7 +14,10 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   const cmd = async (...c) => (await (await fetch(at, { method: "POST", body: JSON.stringify(c), headers: { Authorization: `Bearer ${password}` } })).json()).result;
   const state = (t) => p.locator("#b-state", { hasText: t }).waitFor();
   const cells = async () => (await p.locator(".sheet .line").allInnerTexts()).map((x) => x.split(/\n/).slice(1));
-  const run = async (q, want) => { await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); if (want) await state(want); };
+  // Rows are drawn a little later than they are counted.
+  const shows = async (want, name) => { for (let i = 0; i < 60 && JSON.stringify(await cells()) !== JSON.stringify(want); i++) await p.waitForTimeout(50); eq(await cells(), want, name); };
+  const wipe = () => p.evaluate(() => { document.querySelector("#b-state").textContent = ""; });     // what was said before does not count
+  const run = async (q, want) => { await wipe(); await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); if (want) await state(want); };
 
   for (let i = 0; i < 30; i++) await cmd("HSET", "user:" + i, "land", ["de", "fr", "se"][i % 3], "age", String(20 + i));
   await p.goto(at + "/#sql"); await p.fill("#pass", password); await p.press("#pass", "Enter"); await p.locator("#b-text").waitFor();
@@ -22,7 +25,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   checks.push("the keys of the server are there");
 
   await p.uncheck("#b-live");
-  await p.setInputFiles("#b-file", dir + "/sales.csv"); await state("1,000 rows");
+  await wipe(); await p.setInputFiles("#b-file", dir + "/sales.csv"); await state("1,000 rows");
   eq((await cells())[0], ["2026-01-01", "de", "0.5"], "a file that is opened shows its rows");
   await run("SELECT land, count(*) AS n, sum(amount) AS sold FROM 'sales.csv' GROUP BY land ORDER BY land", "3 rows");
   eq((await cells()).map((r) => r.slice(0, 2)), [["de", "1667"], ["fr", "1667"], ["se", "1666"]], "a question about a file");
@@ -30,7 +33,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
 
   await run("SELECT s.land, count(*) AS n FROM 'sales.csv' s JOIN hashes('user:*') u ON u.land = s.land GROUP BY ALL ORDER BY 1", "3 rows");
   eq((await cells()).map((r) => r[1]), ["16670", "16670", "16660"], "a file and live keys in one question");
-  await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); eq(await cells(), [["49"]], "keys alone");
+  await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["49"]], "keys alone");
 
   await run("SELECT i, i % 7 AS d FROM range(300000) t(i)", "300,000 rows");
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 26 * 200000; });
@@ -40,17 +43,23 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.waitForFunction(() => document.querySelector(".sheet .line")?.innerText.includes("299999")); checks.push("a long answer can be sorted");
   await p.fill('.sheet input >> nth=1', "=3"); await p.press('.sheet input >> nth=1', "Enter"); await state("42,857 of 300,000"); checks.push("and filtered");
 
-  await run("SELECT substr(day::VARCHAR, 1, 7) AS month, land, sum(amount) AS sold FROM 'sales.csv' GROUP BY ALL ORDER BY month", "36 rows");
+  const sold = "SELECT substr(day::VARCHAR, 1, 7) AS month, land, sum(amount) AS sold FROM 'sales.csv' GROUP BY ALL ORDER BY month";
+  await run(sold, "12 rows");
   await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); checks.push("a chart");
   await p.click('#b-looks button[value="overview"]'); await p.locator("#b-got", { hasText: "different" }).waitFor(); checks.push("an overview");
   await p.click('#b-looks button[value="rows"]');
 
-  for (const end of ["csv", "parquet", "xlsx"]) {
+  for (const end of ["csv", "tsv", "json", "ndjson", "parquet", "xlsx", "xls", "ods"]) {
+    await run(sold, "12 rows");
     const [d] = await Promise.all([p.waitForEvent("download"), p.selectOption("#b-save", end)]), to = `${dir}/back.${end}`; await d.saveAs(to);
-    if (end === "csv") eq(readFileSync(to, "utf8").split("\n").length, 38, "an answer can be saved");
-    await p.setInputFiles("#b-file", to); await state("36 rows");
-    await run(`SELECT count(*) AS n, count(DISTINCT land) AS l FROM 'back.${end}'`, "1 row"); eq(await cells(), [["36", "3"]], `and read again as ${end}`);
+    if (end === "csv") eq(readFileSync(to, "utf8").split("\n").length, 14, "an answer can be saved");
+    await wipe(); await p.setInputFiles("#b-file", to); await state("12 rows");
+    await run(`SELECT count(*) AS n, count(DISTINCT land) AS l FROM 'back.${end}'`, "1 row"); await shows( [["12", "3"]], `and read again as ${end}`);
   }
+  await run(sold, "12 rows");
+  const [db] = await Promise.all([p.waitForEvent("download"), p.selectOption("#b-save", "duckdb")]); await db.saveAs(dir + "/back.duckdb");
+  await wipe(); await p.setInputFiles("#b-file", dir + "/back.duckdb"); await state("1 row");
+  await run(`SELECT count(*) AS n, count(DISTINCT land) AS l FROM back."back-ods"`, "1 row"); await shows([["12", "3"]], "a database opens as one, with its tables");
 
   await run("SELECT nothing FROM 'sales.csv'"); await p.locator("#b-got .bad", { hasText: 'Referenced column "nothing" not found' }).waitFor(); checks.push("a mistake is explained");
   await p.fill("#b-text", "select land,count(*) from 'sales.csv' where amount>5 group by land"); await p.click("#b-tidy");
@@ -59,17 +68,17 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.uncheck("#b-live");
 
   await run("SELECT count(*) FROM range(100000000) a(i), range(1000) b(j) WHERE (i * j) % 7 = 3"); await p.waitForTimeout(300); await p.click("#b-stop"); await p.locator("#b-run").waitFor({ timeout: 6000 }); checks.push("a question can be stopped");
-  await run("SELECT 41 + 1 AS x", "1 row"); eq(await cells(), [["42"]], "and the next one works");
+  await run("SELECT 41 + 1 AS x", "1 row"); await shows( [["42"]], "and the next one works");
 
   await p.selectOption("#b-pin", "new"); await p.locator("#b-board .figure", { hasText: "42" }).waitFor(); checks.push("an answer can be pinned to a board");
   await p.click('#b-tabs button[aria-label="New query"]'); await run("SELECT land, count(*) AS n FROM hashes('user:*') GROUP BY ALL ORDER BY land", "3 rows");
   await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); await p.selectOption("#b-pin", { index: 1 }); await p.locator("#b-board svg.chart").waitFor(); checks.push("and a chart of live keys next to it");
   const [f] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a file")]); await f.saveAs(dir + "/mine.board.json");
   await p.click('#b-tabs button[aria-label="Close Board 1"]');
-  await p.setInputFiles("#b-file", dir + "/mine.board.json"); await p.locator("#b-board svg.chart").waitFor(); eq(await p.locator("#b-board article").count(), 2, "a board can be saved and opened");
+  await wipe(); await p.setInputFiles("#b-file", dir + "/mine.board.json"); await p.locator("#b-board svg.chart").waitFor(); eq(await p.locator("#b-board article").count(), 2, "a board can be saved and opened");
   await p.click('#b-tabs button[aria-label="New query"]');
 
-  await cmd("HSET", "user:0", "age", "99"); await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); eq(await cells(), [["99"]], "keys are always current");
+  await cmd("HSET", "user:0", "age", "99"); await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["99"]], "keys are always current");
   await p.reload(); await p.locator("#b-text").waitFor(); eq(await p.inputValue("#b-text"), "SELECT max(age) AS oldest FROM hashes('user:*')", "the text is there after a reload");
   await p.setViewportSize({ width: 360, height: 700 }); eq(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "it fits a phone");
   await p.click("#leave"); await p.locator("#login").waitFor(); eq(await p.evaluate(() => Object.keys(localStorage).filter((k) => /tabs|past/.test(k))), [], "who signs out leaves no questions behind");

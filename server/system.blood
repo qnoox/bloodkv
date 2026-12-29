@@ -1,0 +1,141 @@
+/// What every system does in its own way. This is the one place that tells them apart: `System.Unix`, for
+/// Linux and macOS, is here, `System.Windows` in windows.blood, and `main` picks the one that fits.
+namespace server
+
+pub shareable service System {
+    /// Files made from here on are for this user alone: they hold everybody's data.
+    fn keep_private();
+    /// Has all we say from now on go to an open file, and what programs we start say, too.
+    fn speak_to(raw: i32) fails { std.os.Errno };
+    /// Allows as many open files as `clients` need, or as many as we may. Answers how many that is.
+    fn open_files(clients: u64) -> u64;
+    /// The address of either end of a socket. False when there is none.
+    fn end_of(raw: i32, peer: bool, mut a: std.os.SockAddrIn) -> bool;
+    /// Lets nobody else in at a door, and has whoever waits there wake up. True when it is closed already.
+    fn turn_away(raw: i32) -> bool;
+    /// Makes the kernel tell the other side at once that nobody listens any more, when the connection is closed.
+    fn slam(raw: i32);
+    /// What this process has used so far.
+    fn used() -> Used;
+    /// Loads one half of OpenSSL: the one for connections, or the one with nothing but the ciphers.
+    fn openssl(tls: bool) -> u64 fails { engine.Bad };
+    /// Finds a function in a library. 0 when it is not there.
+    fn function(lib: u64, name: std.ffi.CStr) -> u64;
+}
+
+/// Processor time in hundredths of a second, and memory in bytes.
+@derive(Copy) pub struct Used { user: u64 = 0, sys: u64 = 0, memory: u64 = 0 }
+
+/// Whether a path says by itself where it begins.
+fn rooted(p: str) -> bool {
+    if p.starts_with("/") { return true }
+    std.os.windows() && (p.starts_with("\\") || (p.len() > 1 && p.byte(1) == ':'))
+}
+
+/// Has all we say from now on go to the end of a file.
+fn log_to(path: str) -> str needs { System, std.sys.Fs, std.sys.Net } {
+    try {
+        if (try std.path.parent(path)) is .Ok(dir) { if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? } }
+        let raw = std.os.into_raw(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0x180)?)
+        let bad: Option<i32> = .None
+        try { System.speak_to(raw)? } catch { std.os.Errno { code } => bad = .Some(code) }
+        shut_raw(raw)
+        if bad is .Some(code) { "cannot write the log to $path: system error $code" } else { "" }
+    } catch { std.sys.IoError { kind, .. } => "cannot write the log to $path: $kind" }
+}
+
+/// Which file a name stands for now; 0 when there is none.
+fn file_at(path: str) -> u64 needs { std.sys.Fs } { let n: u64 = 0; if (try std.sys.Fs.stat(path)) is .Ok(x) { n = x.inode }; n }
+
+/// File permissions as `chmod` takes them.
+fn octal(t: str) -> Option<u32> {
+    let n: u32 = 0
+    let d: [u8] = t
+    if d.len() == 0 || d.len() > 4 { return .None }
+    for c in d { if c < '0' || c > '7' { return .None }; n = n * 8 + (c - '0').to_u32() }
+    .Some(n)
+}
+
+/// The command `cmd` as the shell of this system runs it. What it says besides goes where we write to.
+fn shell(cmd: str, wait: u64) -> std.sys.Command {
+    let win = std.os.windows()
+    std.sys.Command {
+        program: if win { "cmd.exe" } else { "/bin/sh" }, args: if win { [] } else { ["-c", cmd.clone()] }, raw_win_args: if win { .Some("/d /s /c \"$cmd\"") } else { .None }
+        cwd: "", stdout: .Capture, stderr: .Inherit, timeout_ns: wait
+    }
+}
+
+// ---- Linux and macOS ----
+
+@repr(C) struct Limit { now: u64, most: u64 }
+
+@target(os: "linux", os: "macos")
+shareable extern service Posix {
+    fn getrlimit(what: i32, mut lim: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    fn setrlimit(what: i32, lim: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlerror() -> Option<std.ffi.CStr> = "dlerror"
+}
+
+pub layer System.Unix: System needs { Posix, std.os.Libc, std.sys.Fs } {
+    fn keep_private() { let _ = Posix.umask(63) }
+    fn speak_to(raw: i32) fails { std.os.Errno } { for to in [1i32, 2i32] { let _ = Posix.dup2(raw, to)? } }
+    fn open_files(clients: u64) -> u64 { raise_limit(clients + 256) }
+    fn end_of(raw: i32, peer: bool, mut a: std.os.SockAddrIn) -> bool {
+        let n = std.os.SockLen { len: 128 }
+        (if peer { try std.os.Libc.getpeername(raw, mut a, mut n) } else { try std.os.Libc.getsockname(raw, mut a, mut n) }).is_ok()
+    }
+    fn turn_away(raw: i32) -> bool { let _ = try std.os.Libc.shutdown(raw, 2); false }
+    // The kernel does so by itself if there is something unread, but with a ring, that has read it. Without this the
+    // other side could go on waiting for a minute until it may send the rest. Rings are only on Linux, where
+    // TCP_LINGER2 below zero does it.
+    fn slam(raw: i32) { let _ = try std.os.Libc.setsockopt(raw, 6, 8, std.os.SockOpt { value: -1 }, 4) }
+    fn used() -> Used { if std.os.linux() { used_by_proc() } else { Used {} } }
+    fn openssl(tls: bool) -> u64 fails { engine.Bad } { find_openssl(tls)? }
+    fn function(lib: u64, name: std.ffi.CStr) -> u64 { Posix.dlsym(lib, name) }
+}
+
+fn raise_limit(want: u64) -> u64 needs { Posix } {
+    let what: i32 = if std.os.target() is .MacOs { 8 } else { 7 }
+    let l = Limit { now: 0, most: 0 }
+    if (try Posix.getrlimit(what, mut l)).is_err() { return std.u64.MAX }
+    if l.now >= want { return l.now }
+    let more = Limit { now: std.num.min(want, l.most), most: l.most }
+    if (try Posix.setrlimit(what, more)).is_err() { return l.now }
+    more.now
+}
+
+fn used_by_proc() -> Used needs { std.sys.Fs } {
+    let r = Used {}
+    if (try std.sys.Fs.read("/proc/self/stat")).ok() is .Some(t) {
+        // The name, in parentheses, may hold anything: count from its end.
+        let at = t.len()
+        while at > 0 && t[at - 1] != ')' { at -= 1 }
+        let v = words(std.text.from_utf8_lossy(t[at..t.len()]))
+        if v.len() >= 13 { r.user = engine.parse_uint(v[11]) ?? 0; r.sys = engine.parse_uint(v[12]) ?? 0 }
+    }
+    if (try std.sys.Fs.read("/proc/self/statm")).ok() is .Some(t) {
+        let v = words(std.text.from_utf8_lossy(t))
+        if v.len() >= 2 { r.memory = (engine.parse_uint(v[1]) ?? 0) * 4096 }
+    }
+    r
+}
+
+fn find_openssl(tls: bool) -> u64 needs { Posix } fails { engine.Bad } {
+    // The plain name last: it comes with the files for developers, and may be of any version.
+    let ssl: [std.ffi.CStr; 9] = [c"libssl.so.3", c"libssl.so.4", c"libssl.so.1.1", c"libssl.3.dylib",
+        c"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", c"/usr/local/opt/openssl@3/lib/libssl.3.dylib", c"/opt/local/libexec/openssl3/lib/libssl.3.dylib", c"libssl.so", c"libssl.1.1.dylib"]
+    let crypto: [std.ffi.CStr; 9] = [c"libcrypto.so.3", c"libcrypto.so.4", c"libcrypto.so.1.1", c"libcrypto.3.dylib",
+        c"/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib", c"/usr/local/opt/openssl@3/lib/libcrypto.3.dylib", c"/opt/local/libexec/openssl3/lib/libcrypto.3.dylib", c"libcrypto.so", c"libcrypto.1.1.dylib"]
+    for i in 0..9 { let h = Posix.dlopen(if tls { ssl[i] } else { crypto[i] }, 2); if h != 0 { return h } }
+    let what = if tls { "TLS" } else { "encryption" }
+    // What musl says in a program that is all in one piece, see tools/portable.sh.
+    if Posix.dlerror() is .Some(e) && (std.ffi.CStr.to_str(e) ?? "") == "Dynamic loading not supported" {
+        let instead = if tls { "let a proxy do the encryption" } else { "let the system encrypt the disk" }
+        fail engine.Bad { msg: "$what needs OpenSSL, and this build of BloodKV, the static one, cannot load it: take the one for glibc, or $instead" }
+    }
+    fail engine.Bad { msg: "$what needs OpenSSL 1.1.1 or newer, and there is none here: install the package libssl3 (Debian, Ubuntu), openssl-libs (Fedora, Red Hat), libssl3 (Alpine) or openssl@3 (Homebrew)" }
+}

@@ -24,8 +24,14 @@ def ours(desk, texts, limit=60, threads=1):
             out, how = p.stdout, p.returncode
         except subprocess.TimeoutExpired as e:
             out, how = e.stdout or b"", "too long"
+    answers = read(out.decode("utf-8", "replace"))[len(pre):]
+    return answers + [None] * (len(texts) - len(answers)), how
+
+
+def read(said):
+    """The answers in what `desk sql` writes."""
     answers, a = [], Answer()
-    for line in out.decode("utf-8", "replace").split("\n"):
+    for line in said.split("\n"):
         if line == ";;":
             answers.append(a)
             a = Answer()
@@ -43,8 +49,7 @@ def ours(desk, texts, limit=60, threads=1):
             a.count = int(line[2:]) if line[2:] else -1
         elif line.startswith("! "):
             a.bad = line[2:].replace("\\n", "\n")
-    answers = answers[len(pre):]
-    return answers + [None] * (len(texts) - len(answers)), how
+    return answers
 
 
 ASKS = re.compile(r"\s*(\(|select|with|from|values|pivot|unpivot)\b", re.I)

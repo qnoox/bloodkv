@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
-import json, os, subprocess, sys, tempfile, threading, time, urllib.request
+import json, os, re, subprocess, sys, tempfile, threading, time, urllib.request
 from rig import Conn, Err, Server, eq, fails, main, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from s3 import S3
@@ -109,7 +109,8 @@ def test_the_past():
         c.call("HSET", "h", "v", 2); c.call("HSET", "h2", "v", 3)
         eq(ask(c, "SELECT now.v, was.v FROM hashes('h') now JOIN hashes('*', as_of = '%.3f') was USING (key)" % t), [[2, 1]])
         eq(ask(c, "SELECT count(*) FROM keys(as_of = '%.3f')" % t), [[1]])
-        fails(c.call("SQL", "SELECT * FROM keys(as_of = '-100d')"), "ERR")
+        eq(ask(c, "SELECT count(*) FROM keys(as_of = '-100d')"), [[0]])         # there was nothing yet
+        fails(c.call("SQL", "SELECT * FROM keys(as_of = 'soon')"), "ERR")
 
 
 def test_nobody_waits():
@@ -155,6 +156,7 @@ def test_what_a_server_allows():
         eq(open(d + "/out.csv").read(), "name,age\nu0,0\nu1,1\nu2,2\nu3,3\nu4,4\n")
         os.symlink("/tmp", d + "/away")
         fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
+        fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
 
 
 def test_http_and_agents():
@@ -190,6 +192,43 @@ def test_tool_on_files():
     p.stdout.read(100); p.stdout.close(); p.wait(20)
 
 
+FORMATS = ("csv", "csv.gz", "tsv", "json", "json.gz", "ndjson", "ndjson.zst", "parquet", "xlsx", "xls", "ods", "duckdb")
+
+
+def test_every_format():
+    """There and back, and all kinds of files in one folder."""
+    d = folder()
+    rows = "SELECT i AS id, 'n' || i AS name, (i * 0.5)::DOUBLE AS x, DATE '2026-01-01' + i::INTEGER AS day, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 2 = 0 END AS even FROM range(5000) r(i)"
+    os.mkdir(os.path.join(d, "all"))
+    for end in FORMATS:
+        tool(f"COPY ({rows}) TO 'all/f.{end}'", cwd=d)
+        eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i, count(DISTINCT name) AS k, sum(x)::BIGINT AS x, max(day)::VARCHAR AS day, count(even) AS e FROM 'all/f.{end}'", cwd=d), "n,i,k,x,day,e\n5000,12497500,5000,6248750,2039-09-09,4285\n")
+        eq(tool("--csv", f"SELECT id, name, x, day::VARCHAR AS day, even FROM 'all/f.{end}' WHERE id > 1 LIMIT 2", cwd=d), "id,name,x,day,even\n2,n2,1.0,2026-01-03,true\n3,n3,1.5,2026-01-04,false\n")
+    for end in ("csv", "parquet", "ndjson"):
+        os.makedirs(os.path.join(d, "many", end))
+        tool("; ".join(f"COPY (SELECT * FROM ({rows}) WHERE id % 3 = {k}) TO 'many/{end}/{k}.{end}'" for k in range(3)), cwd=d)
+        for path in (f"many/{end}/", f"many/{end}/*.{end}", f"many/*/?.{end}"): eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i FROM '{path}'", cwd=d), "n,i\n5000,12497500\n")
+    eq(tool("--csv", "SELECT count(*) AS n, sum(id)::BIGINT AS i FROM 'many/'", cwd=d), "n,i\n15000,37492500\n")
+    eq(tool("--csv", "SELECT count(*) AS n FROM glob('all/*')", cwd=d), f"n\n{len(FORMATS)}\n")
+    assert "macros" in tool("COPY (SELECT 1) TO 'x.xlsm'", bad=True, cwd=d)
+
+
+def test_sheets_and_databases():
+    d = folder()
+    go = lambda q: tool("--csv", q, cwd=d)
+    go("COPY (SELECT 1 AS a) TO 'two.xlsx' (SHEET 'first')")
+    eq(go("SELECT sheet FROM sheets('two.xlsx')"), "sheet\nfirst\n")
+    eq(go("SELECT a FROM read_xlsx('two.xlsx', sheet = 'first')"), "a\n1\n")
+    go("COPY (SELECT i AS id, 'x' AS name FROM range(3) r(i)) TO 'shop.duckdb'")
+    table = go("SELECT sheet FROM sheets('shop.duckdb')").split()[-1]
+    eq(go(f"ATTACH 'shop.duckdb' AS shop; SELECT count(*) AS n FROM shop.{table} s JOIN 'a.csv' a ON a.id = s.id"), "n\n2\n")
+    eq(tool("--csv", "--open", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
+    go("COPY (SELECT i AS id, 'x' AS name FROM range(3000) r(i)) TO 'p.parquet'")
+    eq(go("SELECT file_name, name, type FROM parquet_schema('p.parquet') WHERE name = 'name'"), "file_name,name,type\np.parquet,name,BYTE_ARRAY\n")
+    eq(go("SELECT num_rows FROM parquet_file_metadata('p.parquet')"), "num_rows\n3000\n")
+    eq(go("SELECT count(DISTINCT path_in_schema) AS n, sum(num_values)::BIGINT AS v FROM parquet_metadata('p.parquet')"), "n,v\n2,6000\n")
+
+
 def test_tool_with_a_server():
     d = folder()
     with Server() as s:
@@ -203,6 +242,36 @@ def test_tool_with_a_server():
         eq(go("SELECT count(*) AS n FROM 'users.csv'"), "n\n10\n")
         go("CREATE TABLE t AS SELECT * FROM hashes('user:*')")
     assert "connect" in tool("-p", "1", "SELECT * FROM keys()", bad=True).lower()
+
+
+def test_the_guides():
+    """Every question in the guides gets an answer."""
+    d = folder()
+    for sub in ("sales", "logs/a"): os.makedirs(os.path.join(d, sub), exist_ok=True)
+    with Server("--appendonly", "yes", "--sql-dir", d, "--sql-write", "yes") as s:
+        c = s.conn()
+        for i in range(20): c.call("HSET", "user:%d" % i, "name", "u%d" % i, "age", 20 + i, "plan", ("free", "pro")[i % 2], "land", ("de", "fr", "se")[i % 3])
+        c.call("HSET", "page:1", "title", "x"); c.call("JSON.SET", "order:1", "$", '{"id":1,"sum":3.5}'); c.call("ZADD", "scores", 1, "a"); c.call("RPUSH", "jobs", "a")
+        c.call("SADD", "tags", "a"); c.call("XADD", "events", "*", "kind", "x"); c.call("TS.ADD", "temp:1", "*", 20.5); c.call("SET", "page:x", "y")
+        time.sleep(1.2)
+        c.call("HSET", "user:1", "plan", "free")
+        go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
+        sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
+        go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'")
+        go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
+        n = 0
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
+        for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
+            for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
+                q = q.replace("'-1h'", "'-1s'").replace("s3://shop/", "")
+                try: got = go(q)
+                except AssertionError as e: raise AssertionError(f"{guide}: {q}\n{e}")
+                assert len(got.splitlines()) > 1, (guide, q, got); n += 1
+        assert n > 4, n
+        # what the table of the guide says about each function
+        for q, want in (("keys('user:*')", "key,type,expires,bytes,items"), ("hashes('page:*')", "key,title"), ("fields('page:*')", "key,field,value"), ("json('order:*')", "key,id,sum"), ("strings('page:*')", "key,value"),
+                        ("zset('scores')", "key,member,score"), ("list('jobs')", "key,index,value"), ("set('tags')", "key,member"), ("stream('events')", "key,id,time,kind"), ("series('temp:*')", "key,time,value")):
+            got = go("SELECT * FROM " + q).splitlines(); eq((got[0], len(got) > 1), (want, True))
 
 
 def test_buckets():

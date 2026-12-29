@@ -15,7 +15,7 @@ class Error(Exception):
 
 def _load():
     here = os.path.dirname(os.path.abspath(__file__))
-    for p in (os.environ.get("BLOODKV_LIB"), os.path.join(here, "libbloodkv.so"), os.path.join(here, "libbloodkv.dylib")):
+    for p in (os.environ.get("BLOODKV_LIB"), *(os.path.join(here, x) for x in ("libbloodkv.so", "libbloodkv.dylib", "bloodkv.dll"))):
         if p and os.path.exists(p): return ctypes.CDLL(os.path.abspath(p))
     raise ImportError("libbloodkv is not next to %s: build it, or say where it is with BLOODKV_LIB" % __file__)
 

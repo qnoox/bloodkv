@@ -30,7 +30,8 @@ def machine(d):
     """x86_64 or arm64, whatever kind of program it is."""
     if d[:4] == b"\x7fELF": return {62: "x86_64", 183: "arm64"}[struct.unpack_from("<H", d, 18)[0]]
     if d[:4] == b"\xcf\xfa\xed\xfe": return {0x01000007: "x86_64", 0x0100000c: "arm64"}[struct.unpack_from("<I", d, 4)[0]]
-    sys.exit("neither a Linux nor a macOS program")
+    if d[:2] == b"MZ": return {0x8664: "x86_64", 0xaa64: "arm64"}[struct.unpack_from("<H", d, struct.unpack_from("<I", d, 60)[0] + 4)[0]]
+    sys.exit("not a program for Linux, macOS or Windows")
 
 
 def glibc(d):
@@ -81,6 +82,7 @@ def wheel(path):
         tag = "manylinux_%d_%d_%s" % (a, b, m)
         if (a, b) == (2, 17): tag += ".manylinux2014_" + m
         name = "libbloodkv.so"
+    elif lib[:2] == b"MZ": tag = {"x86_64": "win_amd64", "arm64": "win_arm64"}[machine(lib)]; name = "bloodkv.dll"
     else:
         a, b = macos(lib); tag = "macosx_%d_%d_%s" % (a, 0 if a > 10 else b, machine(lib)); name = "libbloodkv.dylib"
     info = "bloodkv-%s.dist-info/" % VERSION

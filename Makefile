@@ -44,6 +44,11 @@ build/bloodkv.wasm: $(SRC)
 	$(BLOOD) build wasm --release --opt s --emit cdylib --target wasm32-unknown-unknown -o $@
 	@cp wasm/bloodkv.mjs build/
 
+# what the tests of files and of SQL ask, tests/tables
+build/desk: $(wildcard tables/*.blood sql/*.blood desk/*.blood probe/*.blood) workspace.blood
+	@mkdir -p build
+	$(BLOOD) build probe.main --lto off --opt 1 -o $@
+
 # the dashboard on top of the WebAssembly module: a page that needs no server
 playground: wasm build/sql.wasm.gz
 	@mkdir -p build/playground

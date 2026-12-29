@@ -5,6 +5,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from resp import Conn, Err, Push  # noqa: F401  (tests take them from here)
 
 BIN = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
+# There, or on Linux under wine. File permissions, Unix sockets and signals are not for it.
+WINDOWS = bool(BIN) and BIN.endswith(".exe")
 
 
 STARTED, FAILED = [], []
@@ -47,7 +49,8 @@ class Server:
         if self not in STARTED:
             STARTED.append(self)
         self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
-        self.p = subprocess.Popen([*self.within, BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.data or self.dir], stdout=self.log, stderr=self.log, start_new_session=True)
+        self.p = subprocess.Popen([*self.within, BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.data or self.dir], stdout=self.log, stderr=self.log, start_new_session=True,
+                                  creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         for _ in range(200 if wait else 0):
             try:
                 # A port can still belong to a server that was just killed, so ask for an answer.
@@ -88,12 +91,13 @@ class Server:
             assert dead is None and code == 0, "the server left with code %s:\n%s" % (code, self.output()[-3000:])
 
     def kill(self):
-        self.p.send_signal(signal.SIGKILL)
+        self.p.kill()
         self.p.wait()
 
     def stop(self):
         if self.p.poll() is None:
-            self.p.terminate()
+            # Ctrl+Break on Windows. Under wine only Ctrl+C can be had.
+            self.p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT if WINDOWS else signal.SIGTERM)
             try:
                 self.p.wait(10)
             except subprocess.TimeoutExpired:
