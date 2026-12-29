@@ -1,0 +1,165 @@
+/// What the small estimates have in common: Bloom and cuckoo filters, count-min sketches, top-k lists
+/// and t-digests. Each answers a question about a great many things without keeping them. Hashes,
+/// sizes and layouts are those of the RedisBloom module, so that the answers are the same to the last
+/// false positive, and values can move from one server to the other.
+namespace engine
+
+pub struct Sketches {
+    blooms: Pool<Bloom>
+    cuckoos: Pool<Cuckoo>
+    grids: Pool<Grid>
+    tops: Pool<Top>
+    digests: Pool<Digest>
+    most: u64 // what a value may take that a client brings, or 0
+}
+
+pub fn Sketches.new() -> Sketches { Sketches { blooms: Pool.new(), cuckoos: Pool.new(), grids: Pool.new(), tops: Pool.new(), digests: Pool.new(), most: 0 } }
+
+fn Sketches.held(s: Sketches) -> u64 { s.blooms.items.len() + s.cuckoos.items.len() + s.grids.items.len() + s.tops.items.len() + s.digests.items.len() }
+
+fn Sketches.mem(s: Sketches, kind: Kind, id: u64) -> u64 {
+    match kind {
+        .Bloom => s.blooms.items[id].mem() + std.mem.size_of<Bloom>()
+        .Cuckoo => s.cuckoos.items[id].mem() + std.mem.size_of<Cuckoo>()
+        .Grid => s.grids.items[id].mem() + std.mem.size_of<Grid>()
+        .Top => s.tops.items[id].mem() + std.mem.size_of<Top>()
+        .Digest => s.digests.items[id].mem() + std.mem.size_of<Digest>()
+        _ => 0
+    }
+}
+
+/// Takes a value out of use; a large one goes to `bin`, for another thread to free.
+fn Sketches.drop(mut s: Sketches, kind: Kind, id: u32, large: bool, mut bin: Sketches) {
+    match kind {
+        .Bloom => { let x = s.blooms.take(id, Bloom.new()); if large { bin.blooms.items.push(move x) } }
+        .Cuckoo => { let x = s.cuckoos.take(id, Cuckoo.new()); if large { bin.cuckoos.items.push(move x) } }
+        .Grid => { let x = s.grids.take(id, Grid.new()); if large { bin.grids.items.push(move x) } }
+        .Top => { let x = s.tops.take(id, Top.new()); if large { bin.tops.items.push(move x) } }
+        .Digest => { let x = s.digests.take(id, Digest.new()); if large { bin.digests.items.push(move x) } }
+        _ => {}
+    }
+}
+
+fn Sketches.dump(s: Sketches, kind: Kind, id: u64, mut b: std.bytes.Bytes) {
+    match kind {
+        .Bloom => s.blooms.items[id].dump(mut b)
+        .Cuckoo => s.cuckoos.items[id].dump(mut b)
+        .Grid => s.grids.items[id].dump(mut b)
+        .Top => s.tops.items[id].dump(mut b)
+        .Digest => s.digests.items[id].dump(mut b)
+        _ => {}
+    }
+}
+
+/// Reads what `dump` wrote and puts it into its pool.
+fn Sketches.load(mut s: Sketches, kind: Kind, d: [u8], mut at: u64) -> Option<u32> {
+    let most = if s.most == 0 { MOST_ROOM } else { std.num.min(s.most, MOST_ROOM) }
+    match kind {
+        .Bloom => { let .Some(x) = load_bloom(d, mut at, most) else { return .None }; .Some(s.blooms.put(move x)) }
+        .Cuckoo => { let .Some(x) = load_cuckoo(d, mut at, most) else { return .None }; .Some(s.cuckoos.put(move x)) }
+        .Grid => { let .Some(x) = load_grid(d, mut at, most) else { return .None }; .Some(s.grids.put(move x)) }
+        .Top => { let .Some(x) = load_top(d, mut at, most) else { return .None }; .Some(s.tops.put(move x)) }
+        .Digest => { let .Some(x) = load_digest(d, mut at) else { return .None }; .Some(s.digests.put(move x)) }
+        _ => .None
+    }
+}
+
+/// The names `TYPE` gives, which are those the module registers.
+fn sketch_name(k: Kind) -> str { match k { .Bloom => "MBbloom--", .Cuckoo => "MBbloomCF", .Grid => "CMSk-TYPE", .Top => "TopK-TYPE", _ => "TDIS-TYPE" } }
+
+/// No value of these kinds takes more. A few bytes from a client can ask for any size, and all of it
+/// has to be there at once.
+const MOST_ROOM: u64 = 2_147_483_648
+
+/// Whether there may be a new value of `n` bytes. The memory limit does not count for what has been
+/// done already, here or on the server this one follows.
+fn Shard.roomy(s: Shard, c: Call, n: u64) -> bool { n <= MOST_ROOM && (c.replay || s.cfg.most == 0 || n <= s.cfg.most) }
+
+/// The reply to a wrong number of arguments that only shows while they are read.
+fn few(a: Args) -> Bad { Bad { msg: "ERR wrong number of arguments for '${lower(a.get(0))}' command" } }
+
+/// The place of a word among all arguments, wherever it stands: that is how the module looks for options.
+fn arg_at(a: Args, w: [u8]) -> Option<u64> {
+    for i in 0..a.n() { if ieq(a.get(i), w) { return .Some(i) } }
+    .None
+}
+
+fn lower_at(d: [u8], i: u64) -> u8 { if i < d.len() { let c = d[i]; if c >= 'A' && c <= 'Z' { c + 32 } else { c } } else { 0 } }
+
+/// MurmurHash2 with 32 bits.
+@overflow(wrap)
+fn murmur32(d: [u8], seed: u32) -> u32 {
+    let m: u32 = 0x5bd1_e995
+    let h: u32 = seed ^ (d.len() & 0xffff_ffff).to_u32()
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        let k = std.bytes.load_u32_le(d, i) * m
+        k = (k ^ (k >> 24)) * m
+        h = (h * m) ^ k
+        i += 4
+    }
+    if i < d.len() {
+        let j = d.len()
+        while j > i { j -= 1; h = h ^ (d[j].to_u32() << ((j - i) * 8).to_u32()) }
+        h = h * m
+    }
+    h = (h ^ (h >> 13)) * m
+    h ^ (h >> 15)
+}
+
+/// Bytes that are mostly zero, as they are while there is little in a filter: runs of zeros are
+/// counted, the rest is written out.
+fn put_sparse(mut b: std.bytes.Bytes, d: [u8]) {
+    push_varint(mut b, d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        while at + 8 <= d.len() && std.bytes.load_u64_le(d, at) == 0 { at += 8 }
+        push_varint(mut b, at - from)
+        from = at
+        // One word of zeros costs less written out than as a run of its own.
+        while at < d.len() && !(at + 16 <= d.len() && std.bytes.load_u64_le(d, at) == 0 && std.bytes.load_u64_le(d, at + 8) == 0) { at = std.num.min(at + 8, d.len()) }
+        put_bytes(mut b, d[from..at])
+    }
+}
+
+/// Reads bytes that `put_sparse` wrote: exactly `n` of them, or `at` is MAX.
+fn take_sparse(d: [u8], mut at: u64, n: u64) -> Vec<u8> {
+    if read_varint(d, mut at) != n || at == std.u64.MAX { at = std.u64.MAX; return [] }
+    let v: Vec<u8> = Vec.filled(n, 0)
+    let i: u64 = 0
+    while i < n {
+        let zeros = read_varint(d, mut at)
+        let t = take_bytes(d, mut at)
+        if at == std.u64.MAX || zeros > n - i || t.len() > n - i - zeros || zeros + t.len() == 0 { at = std.u64.MAX; return [] }
+        i += zeros
+        if t.len() > 0 { v.copy_from_slice(i, t, 0, t.len()) }
+        i += t.len()
+    }
+    v
+}
+
+fn put_f64(mut b: std.bytes.Bytes, x: f64) { b.push_u64_le(x.to_bits()) }
+fn take_f64(d: [u8], mut at: u64) -> f64 { std.f64.from_bits(take_u64(d, mut at)) }
+
+/// The natural logarithm to the last bit, nearly always. How many bits a filter has hangs on it, and
+/// how the points of a t-digest are merged: one bit off, and the same data looks another way.
+fn fine_ln(x: f64) -> f64 {
+    let e = (x.to_bits() >> 52).to_i64() - 1023
+    if e <= -1023 || e >= 1024 { return std.f64.ln(x) }
+    let m = std.f64.from_bits((x.to_bits() & 0xf_ffff_ffff_ffff) | (1023u64 << 52))
+    if m > 1.4142135623730951 { m = m / 2.0; e += 1 }
+    // ln m = 2 (s + s^3/3 + s^5/5 ...) with s = (m - 1) / (m + 1), and what rounding took from s.
+    let b = m + 1.0
+    let s = (m - 1.0) / b
+    let rest = (std.f64.fma(0.0 - s, b, m - 1.0) - s * (1.0 - (b - m))) / b
+    let z = s * s
+    let sum: f64 = 0.0
+    let k: f64 = 27.0
+    while k > 1.0 { sum = (sum + 1.0 / k) * z; k -= 2.0 }
+    let n = e.to_f64()
+    let big = n * 0.6931471805599453
+    let small = std.f64.fma(n, 0.6931471805599453, 0.0 - big) + n * 2.3190468138462996e-17 + 2.0 * (rest + s * sum)
+    let h = big + 2.0 * s
+    h + ((if n == 0.0 { 0.0 } else { 2.0 * s - (h - big) }) + small)
+}

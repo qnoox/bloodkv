@@ -7,7 +7,7 @@
 namespace engine
 
 @derive(Copy, Eq)
-pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock }
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock, Bloom, Cuckoo, Grid, Top, Digest }
 
 /// The value was edited in place, so `OBJECT ENCODING` says `raw`.
 const F_RAW: u8 = 1
@@ -74,6 +74,7 @@ pub struct Cfg {
     hll_max: u64 = 3000
     node_entries: u64 = 100
     node_bytes: u64 = 4096
+    most: u64 = 0 // maxmemory: no single value is made that is larger
 }
 
 // What happened to a key, for keyspace events.
@@ -123,10 +124,11 @@ pub struct Trash {
     docs: Pool<Doc>
     vecs: Pool<VecSet>
     jobs: Pool<Jobs>
+    sketches: Sketches
 }
 
 pub fn Trash.new() -> Trash {
-    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new() }
+    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new() }
 }
 
 const LARGE: u64 = 16_384 // from this size on, values are freed later
@@ -146,6 +148,7 @@ pub struct Shard {
     docs: Pool<Doc>
     vecs: Pool<VecSet>
     jobs: Pool<Jobs>
+    sketches: Sketches
     mem: u64
     cfg: Cfg
     rng: std.rand.Rng
@@ -189,7 +192,7 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
     Shard {
         id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0),
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
-        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(),
+        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(),
         mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
         trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), events: [], stale: [], aside: [],
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
@@ -422,6 +425,7 @@ fn Shard.value_mem(s: Shard, kind: Kind, id: u64) -> u64 {
         .Json => s.docs.items[id].mem() + std.mem.size_of<Doc>()
         .Vectors => s.vecs.items[id].mem() + std.mem.size_of<VecSet>()
         .Jobs => s.jobs.items[id].mem() + std.mem.size_of<Jobs>()
+        .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.mem(kind, id)
     }
 }
 
@@ -480,6 +484,11 @@ pub fn Shard.rehook(mut s: Shard) {
 pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     s.before(c.db, i)
     let .Some(e) = s.ks[c.db].remove(s.sk, i) else { return }
+    s.let_go(mut c, move e, class, name)
+}
+
+/// What is left to do for a key that is no longer in the table.
+fn Shard.let_go(mut s: Shard, mut c: Call, move e: Entry, class: u32, name: str) {
     s.mem -= e.size
     if e.exp != 0 { s.exps[c.db] -= 1 }
     s.free(e.kind, e.id, e.size)
@@ -502,6 +511,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
             .Json => s.trash.docs.items.push(s.docs.take(id, Doc.new()))
             .Vectors => s.trash.vecs.items.push(s.vecs.take(id, VecSet.new()))
             .Jobs => s.trash.jobs.items.push(s.jobs.take(id, Jobs.new()))
+            .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.drop(kind, id, true, mut s.trash.sketches)
         }
         return
     }
@@ -515,6 +525,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
         .Json => { let _ = s.docs.take(id, Doc.new()) }
         .Vectors => { let _ = s.vecs.take(id, VecSet.new()) }
         .Jobs => { let _ = s.jobs.take(id, Jobs.new()) }
+        .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.drop(kind, id, false, mut s.trash.sketches)
     }
 }
 
@@ -620,6 +631,8 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         if s.trash.vecs.items.len() == 0 { s.trash.vecs = move vecs }
         let jobs = std.mem.replace(mut s.jobs, Pool.new())
         if s.trash.jobs.items.len() == 0 { s.trash.jobs = move jobs }
+        let sketches = std.mem.replace(mut s.sketches, Sketches.new())
+        if s.trash.sketches.held() == 0 { s.trash.sketches = move sketches }
     }
     s.bcast = bcast
     c.dirty += 1

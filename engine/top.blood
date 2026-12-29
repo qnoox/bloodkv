@@ -1,0 +1,301 @@
+/// Top-k lists: the k things that came by most often, out of any number, without counting them all
+/// (HeavyKeeper). Each thing has a counter in every row. One that finds a counter taken wears it down
+/// by chance, the less likely the higher it is: what is frequent stays, and the rest does not.
+namespace engine
+
+struct Listed { fp: u32, count: u32, item: Option<Vec<u8>> }
+
+pub struct Top {
+    cells: Vec<u8>    // for each counter four bytes that tell whose it is, and four with the count
+    width: u64
+    rows: u64
+    decay: f64
+    odds: Vec<f64>    // decay to the power of 0 to 255
+    heap: Vec<Listed>   // the k most frequent, the least of them first
+    bytes: u64        // what their names take
+    seed: u64         // where chance goes on. It is part of the value, so replaying a log ends the same
+}
+
+pub fn Top.new() -> Top { Top { cells: [], width: 0, rows: 0, decay: 1.0, odds: [], heap: [], bytes: 0, seed: 0 } }
+
+fn Top.mem(t: Top) -> u64 { block(t.cells.cap()) + block(t.odds.cap() * 8) + block(t.heap.cap() * std.mem.size_of<Listed>()) + t.bytes }
+
+/// The bytes that a list of this shape takes, or None when that is out of the question.
+fn top_size(k: u64, width: u64, rows: u64) -> Option<u64> {
+    if k == 0 || width == 0 || rows == 0 || rows > MOST_ROWS || width > MOST_ROOM / 8 / rows || k > MOST_ROOM / std.mem.size_of<Listed>() { return .None }
+    let n = width * rows * 8 + k * std.mem.size_of<Listed>()
+    if n > MOST_ROOM { return .None }
+    .Some(n)
+}
+
+fn top_of(k: u64, width: u64, rows: u64, decay: f64) -> Top {
+    let heap: Vec<Listed> = Vec.with_capacity(k)
+    for _ in 0..k { heap.push(Listed { fp: 0, count: 0, item: .None }) }
+    Top { cells: Vec.filled(width * rows * 8, 0), width, rows, decay, odds: odds_of(decay), heap: move heap, bytes: 0, seed: 0 }
+}
+
+fn odds_of(decay: f64) -> Vec<f64> {
+    let v: Vec<f64> = Vec.with_capacity(256)
+    for i in 0..256 { v.push(std.f64.pow(decay, i.to_f64())) }
+    v
+}
+
+/// The next number of a SplitMix64 row, from 0 up to 1.
+@inline
+fn chance(mut seed: u64) -> f64 {
+    let x = mix(seed)
+    seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15)
+    (x >> 11).to_f64() * 1.1102230246251565e-16
+}
+
+/// How likely a count goes down by one.
+fn Top.odds_at(t: Top, n: u32) -> f64 {
+    if n < 256 { return t.odds[n.to_u64()] }
+    std.f64.pow(t.odds[255], (n / 255).to_f64()) * t.odds[(n % 255).to_u64()]
+}
+
+const WHOSE: u32 = 1919 // the seed of the hash that tells whose a counter is
+
+fn Top.seek(t: Top, fp: u32, d: [u8]) -> Option<u64> {
+    let i = t.heap.len()
+    while i > 0 {
+        i -= 1
+        if t.heap[i].fp != fp { continue }
+        if t.heap[i].item is .Some(x) { let y: [u8] = x; if y.eq(d) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Counts `by` more. Answers what had to go from the list to make place.
+fn Top.add(mut t: Top, d: [u8], by: u32, mut seed: u64) -> Option<Vec<u8>> {
+    let fp = murmur32(d, WHOSE)
+    let least = t.heap[0].count
+    let high: u32 = 0
+    for r in 0..t.rows {
+        let at = (murmur32(d, r.to_u32()).to_u64() % t.width + r * t.width) * 8
+        let n = std.bytes.load_u32_le(t.cells, at + 4)
+        if n == 0 || std.bytes.load_u32_le(t.cells, at) == fp {
+            let now = n.wrapping_add(by)
+            t.cells.put_u32_le(at, fp)
+            t.cells.put_u32_le(at + 4, now)
+            high = std.num.max(high, now)
+            continue
+        }
+        let left = by
+        let p = t.odds_at(n)
+        while left > 0 {
+            if chance(mut seed) < p {
+                n -= 1
+                if n == 0 {
+                    t.cells.put_u32_le(at, fp)
+                    n = left
+                    high = std.num.max(high, n)
+                    break
+                }
+                p = t.odds_at(n)
+            }
+            left -= 1
+        }
+        t.cells.put_u32_le(at + 4, n)
+    }
+    if high < least { return .None }
+    if t.seek(fp, d) is .Some(i) {
+        // Not the higher of both: the count may have gone down since.
+        t.heap[i].count = high
+        t.sink(i)
+        return .None
+    }
+    let item = own(d)
+    t.bytes += room(item)
+    let was = std.mem.replace(mut t.heap[0], Listed { fp, count: high, item: .Some(move item) })
+    if was.item is .Some(x) { t.bytes -= room(x) }
+    t.sink(0)
+    was.item
+}
+
+/// Moves an entry down while one below it has a smaller count.
+fn Top.sink(mut t: Top, from: u64) {
+    let n = t.heap.len()
+    let i = from
+    if n < 2 || (n - 2) / 2 < i { return }
+    let j = t.lesser(i)
+    // The first step is taken for equal counts too: so does the module, and it shows in the order.
+    if t.heap[j].count > t.heap[i].count { return }
+    loop {
+        t.heap.swap(i, j)
+        i = j
+        if (n - 2) / 2 < i { return }
+        j = t.lesser(i)
+        if t.heap[j].count >= t.heap[i].count { return }
+    }
+}
+
+fn Top.lesser(t: Top, i: u64) -> u64 {
+    let j = 2 * i + 1
+    if j + 1 < t.heap.len() && t.heap[j].count > t.heap[j + 1].count { j + 1 } else { j }
+}
+
+fn Top.count(t: Top, d: [u8]) -> u64 {
+    let fp = murmur32(d, WHOSE)
+    let listed = t.seek(fp, d).is_some()
+    let high: u32 = 0
+    for r in 0..t.rows {
+        let at = (murmur32(d, r.to_u32()).to_u64() % t.width + r * t.width) * 8
+        let n = std.bytes.load_u32_le(t.cells, at + 4)
+        if std.bytes.load_u32_le(t.cells, at) == fp && (!listed || n >= t.heap[0].count) { high = std.num.max(high, n) }
+    }
+    high.to_u64()
+}
+
+fn Top.dump(t: Top, mut b: std.bytes.Bytes) {
+    push_varint(mut b, t.heap.len())
+    push_varint(mut b, t.width)
+    push_varint(mut b, t.rows)
+    put_f64(mut b, t.decay)
+    b.push_u64_le(t.seed)
+    put_sparse(mut b, t.cells)
+    for x in t.heap {
+        push_varint(mut b, x.count.to_u64())
+        if x.item is .Some(d) { b.push_byte(1); put_bytes(mut b, d) } else { b.push_byte(0) }
+    }
+}
+
+fn load_top(d: [u8], mut at: u64, most: u64) -> Option<Top> {
+    let k = read_varint(d, mut at)
+    let width = read_varint(d, mut at)
+    let rows = read_varint(d, mut at)
+    let decay = take_f64(d, mut at)
+    let seed = take_u64(d, mut at)
+    // Every entry of the list takes at least two bytes.
+    if at == std.u64.MAX || !(decay > 0.0 && decay <= 1.0) || k > d.len() || (top_size(k, width, rows) ?? std.u64.MAX) > most { return .None }
+    let cells = take_sparse(d, mut at, width * rows * 8)
+    let heap: Vec<Listed> = Vec.with_capacity(k)
+    let bytes: u64 = 0
+    for _ in 0..k {
+        let count = take_u32(d, mut at)
+        if at >= d.len() { return .None }
+        let some = d[at] == 1
+        at += 1
+        if !some { heap.push(Listed { fp: 0, count, item: .None }); continue }
+        let x = take_bytes(d, mut at)
+        let item = own(x)
+        bytes += room(item)
+        heap.push(Listed { fp: murmur32(x, WHOSE), count, item: .Some(move item) })
+    }
+    if at == std.u64.MAX { return .None }
+    .Some(Top { cells: move cells, width, rows, decay, odds: odds_of(decay), heap: move heap, bytes, seed })
+}
+
+// ---- commands ----
+
+const NO_TOP: str = "TopK: key does not exist"
+
+/// A name as the module answers it: up to the first zero byte.
+fn upto_zero(d: [u8]) -> [u8] from { d } {
+    for i in 0..d.len() { if d[i] == 0 { return d[0..i] } }
+    d
+}
+
+fn cmd_topk_reserve(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() != 3 && a.n() != 6 { fail few(a) }
+    let key = key_at(c.h, a, 1)
+    if s.find(mut c, key).is_some() { fail Bad { msg: "TopK: key already exists" } }
+    let v: [u64; 3] = [0, 8, 7]
+    let names: [str; 3] = ["k", "width", "depth"]
+    for j in 0..(if a.n() == 6 { 3u64 } else { 1u64 }) {
+        let x = parse_int(a.get(2 + j)) ?? 0
+        if x < 1 || x > 0xffff_ffff { fail Bad { msg: "TopK: invalid ${names[j]}" } }
+        v[j] = x.to_u64()
+    }
+    let decay: f64 = 0.9
+    if a.n() == 6 {
+        decay = parse_float(a.get(5)) ?? 0.0
+        if !(decay > 0.0 && decay <= 1.0) { fail Bad { msg: "TopK: invalid decay value. must be '<= 1' & '> 0'" } }
+    }
+    if !s.roomy(c, top_size(v[0], v[1], v[2]) ?? std.u64.MAX) { fail Bad { msg: "ERR Insufficient memory to create topk data structure" } }
+    let id = s.sketches.tops.put(top_of(v[0], v[1], v[2], decay))
+    let i = s.make(mut c, key, .Top, b"", id)
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}
+
+const BAD_RAISE: str = "TopK: increment must be an integer greater or equal to 0                            and smaller or equal to 100,000"
+
+/// Adds things, with `pairs` each followed by how often. `seeded` commands bring their own seed: that
+/// is how Redis tells its replicas.
+fn cmd_topk_add(mut s: Shard, mut c: Call, a: Args, mut o: Out, pairs: bool, seeded: bool) fails { Bad } {
+    let from: u64 = if seeded { 3 } else { 2 }
+    let step: u64 = if pairs { 2 } else { 1 }
+    if a.n() < from + step || (a.n() - from) % step != 0 { fail few(a) }
+    let seed: u64 = 0
+    if seeded { let x = parse_int(a.get(2)) ?? -1; if x < 0 { fail Bad { msg: "TopK: invalid seed" } }; seed = x.to_u64() }
+    let i = s.edit(mut c, key_at(c.h, a, 1), .Top)? ?? fail Bad { msg: NO_TOP }
+    let id = s.hid(c.db, i)
+    if !seeded { seed = s.sketches.tops.items[id].seed }
+    let mark = o.b.len()
+    let done: u64 = 0
+    let n: u64 = 0
+    let j = from
+    while j < a.n() {
+        let by: i64 = 1
+        n += 1
+        if pairs {
+            by = parse_int(a.get(j + 1)) ?? -1
+            if by < 0 || by > 100_000 { o.err(BAD_RAISE); break }
+        }
+        let gone = s.sketches.tops.items[id].add(a.get(j), by.to_u32(), mut seed)
+        if gone is .Some(x) { o.bulk(upto_zero(x)) } else { o.nil() }
+        done += 1
+        j += step
+    }
+    o.wrap(mark, '*', n)
+    if done == 0 { return }
+    if !seeded { s.sketches.tops.items[id].seed = seed }
+    s.changed(mut c, i, 0, "")
+}
+
+fn cmd_topk_query(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Top)? ?? fail Bad { msg: NO_TOP }
+    o.arr(a.n() - 2)
+    for j in 2..a.n() { o.flag(s.sketches.tops.items[s.hid(c.db, i)].seek(murmur32(a.get(j), WHOSE), a.get(j)).is_some()) }
+}
+
+fn cmd_topk_count(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Top)? ?? fail Bad { msg: NO_TOP }
+    o.arr(a.n() - 2)
+    for j in 2..a.n() { o.len(s.sketches.tops.items[s.hid(c.db, i)].count(a.get(j))) }
+}
+
+fn cmd_topk_list(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { fail few(a) }
+    let counts = a.n() == 3
+    if counts {
+        // The first letters of it will do.
+        let w = upto_zero(a.get(2))
+        if w.len() > 9 || !ieq(w, b"withcount"[0..w.len()]) { fail Bad { msg: "WITHCOUNT keyword expected" } }
+    }
+    let i = s.look(mut c, key_at(c.h, a, 1), .Top)? ?? fail Bad { msg: NO_TOP }
+    let t = s.sketches.tops.items[s.hid(c.db, i)]
+    let v: Vec<u64> = []
+    for j in 0..t.heap.len() { if t.heap[j].count > 0 { v.push(j) } }
+    v.sort_by { (x: u64, y: u64) -> std.Ordering => t.heap[y].count.cmp(t.heap[x].count) }
+    o.arr(v.len() * (if counts { 2 } else { 1 }))
+    for j in v {
+        if t.heap[j].item is .Some(x) { o.bulk(upto_zero(x)) } else { o.nil() }
+        if counts { o.len(t.heap[j].count.to_u64()) }
+    }
+}
+
+fn cmd_topk_info(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Top)? ?? fail Bad { msg: NO_TOP }
+    let t = s.sketches.tops.items[s.hid(c.db, i)]
+    o.map(4)
+    o.simple("k")
+    o.len(t.heap.len())
+    o.simple("width")
+    o.len(t.width)
+    o.simple("depth")
+    o.len(t.rows)
+    o.simple("decay")
+    o.float(t.decay)
+}

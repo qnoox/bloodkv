@@ -1,0 +1,211 @@
+/// The small estimates as the RedisBloom module writes them into `.rdb` files and `DUMP`s, so that
+/// they can be taken over from Redis, and back.
+namespace engine
+
+fn put_bit_num(mut b: std.bytes.Bytes, x: u64) { b.push_byte(2); put_rdb_len(mut b, x) }
+fn put_bit_real(mut b: std.bytes.Bytes, x: f64) { b.push_byte(4); put_f64(mut b, x) }
+fn put_bit_text(mut b: std.bytes.Bytes, d: [u8]) { b.push_byte(5); put_rdb_text(mut b, d) }
+
+fn bit_real(d: [u8], mut at: u64) -> f64 fails { Cut } { if read_bit(d, mut at)? is .Some(.Real(x)) { x } else { fail Cut {} } }
+
+/// The versions of the formats written here.
+fn sketch_version(k: Kind) -> u64 { match k { .Bloom | .Cuckoo => 4, .Grid => 1, _ => 0 } }
+
+/// Appends the value with the number of its module in front, as it follows the byte for the type.
+fn Sketches.write_rdb(s: Sketches, kind: Kind, id: u64, mut b: std.bytes.Bytes) {
+    put_rdb_len(mut b, module_id(sketch_name(kind), sketch_version(kind)))
+    match kind {
+        .Bloom => {
+            let f = s.blooms.items[id]
+            for x in [f.size, f.layers.len(), f.opts.to_u64(), f.growth.to_u64()] { put_bit_num(mut b, x) }
+            for l in f.layers {
+                put_bit_num(mut b, l.room)
+                put_bit_real(mut b, l.error)
+                put_bit_num(mut b, l.hashes.to_u64())
+                put_bit_real(mut b, l.bpe)
+                put_bit_num(mut b, l.bits.len() * 8)
+                put_bit_num(mut b, l.pow.to_u64())
+                put_bit_text(mut b, l.bits)
+                put_bit_num(mut b, l.size)
+            }
+        }
+        .Cuckoo => {
+            let f = s.cuckoos.items[id]
+            for x in [f.tables.len(), f.buckets, f.items, f.gone, f.slots, f.tries.to_u64(), f.growth.to_u64()] { put_bit_num(mut b, x) }
+            for t in f.tables { put_bit_num(mut b, t.len() / f.slots); put_bit_text(mut b, t) }
+        }
+        .Grid => {
+            let g = s.grids.items[id]
+            for x in [g.width, g.rows, g.total, g.cell] { put_bit_num(mut b, x) }
+            put_bit_text(mut b, g.cells)
+        }
+        .Top => {
+            let t = s.tops.items[id]
+            for x in [t.heap.len(), t.width, t.rows] { put_bit_num(mut b, x) }
+            put_bit_real(mut b, t.decay)
+            put_bit_text(mut b, t.cells)
+            // The list as it lies in the module's memory. Nobody reads the pointers in it, so the first
+            // one can hold where chance goes on.
+            let v = std.bytes.Bytes.with_capacity(t.heap.len() * 24)
+            for x in t.heap {
+                let n: u64 = if x.item is .Some(d) { d.len() } else { 0 }
+                v.push_u32_le(x.fp)
+                v.push_u32_le(n.to_u32())
+                v.push_u64_le(if v.len() == 8 { t.seed } else { 0 })
+                v.push_u32_le(x.count)
+                v.push_u32_le(0)
+            }
+            put_bit_text(mut b, v)
+            for x in t.heap {
+                v.clear()
+                if x.item is .Some(d) { v.push_bytes(d) }
+                v.push_byte(0)
+                put_bit_text(mut b, v)
+            }
+        }
+        .Digest => {
+            let p = s.digests.items[id].points().twin()
+            p.merge()
+            for x in [p.squeeze, p.low, p.high] { put_bit_real(mut b, x) }
+            for x in [points_for(p.squeeze), p.v.len(), 0, p.rounds.to_u64()] { put_bit_num(mut b, x) }
+            put_bit_real(mut b, p.old_w.to_f64())
+            put_bit_real(mut b, 0.0)
+            for x in p.v { put_bit_real(mut b, x.x) }
+            for x in p.v { put_bit_real(mut b, x.w.to_f64()) }
+        }
+        _ => {}
+    }
+    b.push_byte(0)
+}
+
+/// Reads a value whose end was found already, in the version `ver`, and puts it into its pool. Nothing
+/// when it makes no sense.
+fn Sketches.read_rdb(mut s: Sketches, kind: Kind, ver: u64, d: [u8]) -> Option<u32> {
+    if ver > sketch_version(kind) { return .None }
+    match try { s.read_from(kind, ver, d)? } { .Ok(x) => x, .Err(_) => .None }
+}
+
+fn Sketches.read_from(mut s: Sketches, kind: Kind, ver: u64, d: [u8]) -> Option<u32> fails { Cut } {
+    let at: u64 = 0
+    match kind {
+        .Bloom => { let .Some(x) = read_bloom(d, mut at, ver)? else { return .None }; .Some(s.blooms.put(move x)) }
+        .Cuckoo => { let .Some(x) = read_cuckoo(d, mut at, ver)? else { return .None }; .Some(s.cuckoos.put(move x)) }
+        .Grid => { let .Some(x) = read_grid(d, mut at, ver)? else { return .None }; .Some(s.grids.put(move x)) }
+        .Top => { let .Some(x) = read_top(d, mut at)? else { return .None }; .Some(s.tops.put(move x)) }
+        .Digest => { let .Some(x) = read_digest(d, mut at)? else { return .None }; .Some(s.digests.put(move x)) }
+        _ => .None
+    }
+}
+
+fn small(x: u64) -> u32 fails { Cut } { if x > 0xffff_ffff { fail Cut {} }; x.to_u32() }
+
+fn read_bloom(d: [u8], mut at: u64, ver: u64) -> Option<Bloom> fails { Cut } {
+    // The oldest ones, of 2017, count their bits in another way.
+    if ver == 0 { return .None }
+    let f = Bloom.new()
+    f.size = bit_num(d, mut at)?
+    let n = bit_num(d, mut at)?
+    if ver >= 2 { f.opts = small(bit_num(d, mut at)?)? }
+    f.growth = if ver >= 4 { small(bit_num(d, mut at)?)? } else { 2 }
+    for _ in 0..n {
+        let room = bit_num(d, mut at)?
+        let error = bit_real(d, mut at)?
+        let hashes = small(bit_num(d, mut at)?)?
+        let bpe = bit_real(d, mut at)?
+        let count = bit_num(d, mut at)?
+        let pow = small(bit_num(d, mut at)?)?
+        let bits = bit_text(d, mut at)?
+        let size = bit_num(d, mut at)?
+        if count != bits.len() * 8 { return .None }
+        f.bytes += block(bits.cap())
+        f.layers.push(Layer { bits: move bits, size, room, error, bpe, hashes, pow })
+    }
+    if !f.sound() { return .None }
+    .Some(move f)
+}
+
+fn read_cuckoo(d: [u8], mut at: u64, ver: u64) -> Option<Cuckoo> fails { Cut } {
+    let f = Cuckoo.new()
+    let n = bit_num(d, mut at)?
+    f.buckets = bit_num(d, mut at)?
+    f.items = bit_num(d, mut at)?
+    f.slots = 2
+    f.tries = 20
+    f.growth = 1
+    if ver >= 4 {
+        f.gone = bit_num(d, mut at)?
+        f.slots = bit_num(d, mut at)?
+        f.tries = small(bit_num(d, mut at)?)?
+        f.growth = small(bit_num(d, mut at)?)?
+    }
+    for _ in 0..n {
+        let buckets = if ver >= 4 { bit_num(d, mut at)? } else { f.buckets }
+        let t = bit_text(d, mut at)?
+        if !f.fits(t.len(), MOST_ROOM) || t.len() / f.slots != buckets || buckets & (buckets - 1) != 0 { return .None }
+        f.bytes += block(t.cap())
+        f.tables.push(move t)
+    }
+    if !f.sound() { return .None }
+    .Some(move f)
+}
+
+fn read_grid(d: [u8], mut at: u64, ver: u64) -> Option<Grid> fails { Cut } {
+    let width = bit_num(d, mut at)?
+    let rows = bit_num(d, mut at)?
+    let total = bit_num(d, mut at)?
+    let cell = if ver >= 1 { bit_num(d, mut at)? } else { 4 }
+    if cell != 1 && cell != 2 && cell != 4 && cell != 8 { return .None }
+    let cells = bit_text(d, mut at)?
+    if grid_size(width, rows, cell) != .Some(cells.len()) { return .None }
+    let g = Grid { cells: move cells, width, rows, cell, total }
+    if !g.sound() { return .None }
+    .Some(move g)
+}
+
+fn read_top(d: [u8], mut at: u64) -> Option<Top> fails { Cut } {
+    let k = bit_num(d, mut at)?
+    let width = bit_num(d, mut at)?
+    let rows = bit_num(d, mut at)?
+    let decay = bit_real(d, mut at)?
+    if !(decay > 0.0 && decay <= 1.0) || top_size(k, width, rows).is_none() { return .None }
+    let cells = bit_text(d, mut at)?
+    let list = bit_text(d, mut at)?
+    if cells.len() != width * rows * 8 || list.len() != k * 24 { return .None }
+    let t = Top { cells: move cells, width, rows, decay, odds: odds_of(decay), heap: Vec.with_capacity(k), bytes: 0, seed: std.bytes.load_u64_le(list, 8) }
+    for i in 0..k {
+        let count = std.bytes.load_u32_le(list, i * 24 + 16)
+        let x = bit_text(d, mut at)?
+        let n = x.len()
+        if n == 0 || x[n - 1] != 0 { return .None }
+        // A name of nothing and no name look alike, but one that is there was counted.
+        if n == 1 && count == 0 { t.heap.push(Listed { fp: 0, count, item: .None }); continue }
+        let item = own(x[0..n - 1])
+        t.bytes += room(item)
+        t.heap.push(Listed { fp: murmur32(x[0..n - 1], WHOSE), count, item: .Some(move item) })
+    }
+    .Some(move t)
+}
+
+fn read_digest(d: [u8], mut at: u64) -> Option<Digest> fails { Cut } {
+    let p = points_of(bit_real(d, mut at)?)
+    p.low = bit_real(d, mut at)?
+    p.high = bit_real(d, mut at)?
+    let _ = bit_num(d, mut at)?
+    let n = bit_num(d, mut at)?
+    if bit_num(d, mut at)? != 0 { return .None }
+    p.rounds = (bit_num(d, mut at)? & 0x7fff_ffff_ffff_ffff).to_i64()
+    let all = bit_real(d, mut at)?
+    if !(all >= 0.0) || bit_real(d, mut at)? != 0.0 { return .None }
+    p.old_w = whole_of(all)
+    for _ in 0..n { p.v.push(Point { x: bit_real(d, mut at)?, w: 0 }) }
+    for x in mut p.v { let w = bit_real(d, mut at)?; if !(w >= 1.0) { return .None }; x.w = whole_of(w) }
+    p.merged = p.v.len()
+    if !p.sound() { return .None }
+    .Some(Digest { now: move p, read: .None })
+}
+
+/// The kind of values a module writes under this name, if it is one of these.
+fn sketch_kind(name: str) -> Option<Kind> {
+    for k in [Kind.Bloom, Kind.Cuckoo, Kind.Grid, Kind.Top, Kind.Digest] { if sketch_name(k) == name { return .Some(k) } }
+    .None
+}

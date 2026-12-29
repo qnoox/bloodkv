@@ -1,0 +1,234 @@
+/// Count-min sketches: how often each of a great many things came by, in a grid of counters of fixed
+/// size. The answer is never too low, and too high by a small share of everything counted.
+namespace engine
+
+/// A row for every hash, `width` counters of `cell` bytes in each.
+pub struct Grid { cells: Vec<u8>, width: u64, rows: u64, cell: u64, total: u64 }
+
+pub fn Grid.new() -> Grid { Grid { cells: [], width: 0, rows: 0, cell: 4, total: 0 } }
+
+fn Grid.mem(g: Grid) -> u64 { block(g.cells.cap()) }
+
+/// No sketch has more rows. Each of them costs time with every count, and twenty are plenty.
+const MOST_ROWS: u64 = 65_536
+
+fn Grid.most(g: Grid) -> u64 { if g.cell == 8 { 0x7fff_ffff_ffff_ffff } else { (1u64 << (g.cell * 8)) - 1 } }
+
+@inline
+fn Grid.get(g: Grid, i: u64) -> u64 {
+    if g.cell == 4 { return std.bytes.load_u32_le(g.cells, i * 4).to_u64() }
+    if g.cell == 8 { return std.bytes.load_u64_le(g.cells, i * 8) }
+    if g.cell == 1 { g.cells[i].to_u64() } else { std.bytes.load_u16_le(g.cells, i * 2).to_u64() }
+}
+
+@inline
+fn Grid.set(mut g: Grid, i: u64, x: u64) {
+    if g.cell == 4 { g.cells.put_u32_le(i * 4, x.to_u32()) }
+    else if g.cell == 8 { g.cells.put_u64_le(i * 8, x) }
+    else if g.cell == 1 { g.cells[i] = x.to_u8() } else { g.cells.put_u16_le(i * 2, x.to_u16()) }
+}
+
+@inline
+fn Grid.at(g: Grid, d: [u8], row: u64) -> u64 { murmur32(d, row.to_u32()).to_u64() % g.width + row * g.width }
+
+fn Grid.count(g: Grid, d: [u8]) -> u64 {
+    let n = std.u64.MAX
+    for r in 0..g.rows { n = std.num.min(n, g.get(g.at(d, r))) }
+    n
+}
+
+/// Counts `by` more, or fewer when it is negative, and answers the new count. Where a counter would
+/// leave its bounds nothing changes, and the word for it fails.
+fn Grid.add(mut g: Grid, d: [u8], by: i64) -> u64 fails { Bad } {
+    let less = by < 0
+    let n = if less { (0 - by).to_u64() } else { by.to_u64() }
+    let most = g.most()
+    let fits = if less { n <= g.total } else { n <= 0x7fff_ffff_ffff_ffff - g.total }
+    if fits { for r in 0..g.rows { let x = g.get(g.at(d, r)); if (less && n > x) || (!less && n > most - x) { fits = false; break } } }
+    if !fits { fail Bad { msg: if less { "CMS: INCRBY underflow" } else { "CMS: INCRBY overflow" } } }
+    let low = std.u64.MAX
+    for r in 0..g.rows {
+        let i = g.at(d, r)
+        let x = g.get(i)
+        let y = if less { x - n } else { x + n }
+        g.set(i, y)
+        low = std.num.min(low, y)
+    }
+    g.total = if less { g.total - n } else { g.total + n }
+    low
+}
+
+/// The size of a grid, when there can be one of it.
+fn grid_size(width: u64, rows: u64, cell: u64) -> Option<u64> {
+    if width == 0 || rows == 0 || rows > MOST_ROWS || width > MOST_ROOM / rows || width * rows > MOST_ROOM / cell { return .None }
+    .Some(width * rows * cell)
+}
+
+/// Whether the counters can be what they are.
+fn Grid.sound(g: Grid) -> bool {
+    if g.total > 0x7fff_ffff_ffff_ffff { return false }
+    if g.cell == 8 { for i in 0..g.width * g.rows { if g.get(i) > 0x7fff_ffff_ffff_ffff { return false } } }
+    true
+}
+
+fn Grid.dump(g: Grid, mut b: std.bytes.Bytes) {
+    push_varint(mut b, g.width)
+    push_varint(mut b, g.rows)
+    push_varint(mut b, g.cell)
+    push_varint(mut b, g.total)
+    put_sparse(mut b, g.cells)
+}
+
+fn load_grid(d: [u8], mut at: u64, most: u64) -> Option<Grid> {
+    let width = read_varint(d, mut at)
+    let rows = read_varint(d, mut at)
+    let cell = read_varint(d, mut at)
+    let total = read_varint(d, mut at)
+    if at == std.u64.MAX || (cell != 1 && cell != 2 && cell != 4 && cell != 8) { return .None }
+    let .Some(n) = grid_size(width, rows, cell) else { return .None }
+    if n > most { return .None }
+    let g = Grid { cells: take_sparse(d, mut at, n), width, rows, cell, total }
+    if at == std.u64.MAX || !g.sound() { return .None }
+    .Some(move g)
+}
+
+// ---- commands ----
+
+const NO_CMS: str = "CMS: key does not exist"
+
+/// `by_error` reads how far off an answer may be, and how likely it is to be further off.
+fn cmd_cms_init(mut s: Shard, mut c: Call, a: Args, mut o: Out, by_error: bool) fails { Bad } {
+    if a.n() != 4 && a.n() != 6 { fail few(a) }
+    let k = key_at(c.h, a, 1)
+    if s.find(mut c, k).is_some() { fail Bad { msg: "CMS: key already exists" } }
+    let width: i64 = 0
+    let rows: i64 = 0
+    if by_error {
+        let e = parse_float(a.get(2)) ?? 0.0
+        if !(e > 0.0 && e < 1.0) { fail Bad { msg: "CMS: invalid overestimation value" } }
+        let p = parse_float(a.get(3)) ?? 0.0
+        if !(p > 0.0 && p < 1.0) { fail Bad { msg: "CMS: invalid prob value" } }
+        let w = (2.0 / e).ceil()
+        // The module works this one out in 32 bits, and rounding shows.
+        let r = (std.f64.log10(p.to_f32().to_f64()).to_f32() / std.f64.log10(0.5).to_f32()).to_f64().ceil()
+        if w < 9e18 { width = w.to_i64() }
+        if r < 9e18 { rows = r.to_i64() }
+    } else {
+        width = parse_int(a.get(2)) ?? 0
+        if width < 1 { fail Bad { msg: "CMS: invalid width" } }
+        rows = parse_int(a.get(3)) ?? 0
+        if rows < 1 { fail Bad { msg: "CMS: invalid depth" } }
+    }
+    if width < 1 || rows < 1 || width > std.i64.MAX / rows { fail Bad { msg: "CMS: invalid init arguments" } }
+    let cell: i64 = 4
+    if a.n() == 6 {
+        if !a.is(4, b"cell_size") { fail Bad { msg: "CMS: unknown argument" } }
+        cell = parse_int(a.get(5)) ?? 0
+        if cell != 1 && cell != 2 && cell != 4 && cell != 8 { fail Bad { msg: "CMS: CELL_SIZE must be 1, 2, 4 or 8" } }
+    }
+    let n = grid_size(width.to_u64(), rows.to_u64(), cell.to_u64()) ?? std.u64.MAX
+    if !s.roomy(c, n) { fail Bad { msg: "CMS: Insufficient memory to create the key" } }
+    let id = s.sketches.grids.put(Grid { cells: Vec.filled(n, 0), width: width.to_u64(), rows: rows.to_u64(), cell: cell.to_u64(), total: 0 })
+    let i = s.make(mut c, k, .Grid, b"", id)
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}
+
+fn cmd_cms_incrby(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() % 2 == 1 { fail few(a) }
+    let i = s.edit(mut c, key_at(c.h, a, 1), .Grid)? ?? fail Bad { msg: NO_CMS }
+    let by: Vec<i64> = Vec.with_capacity(a.n() / 2)
+    for j in 1..a.n() / 2 {
+        let x = parse_int(a.get(j * 2 + 1)) ?? fail Bad { msg: "CMS: Cannot parse number" }
+        if x == std.i64.MIN { fail Bad { msg: "CMS: invalid increment" } }
+        by.push(x)
+    }
+    let id = s.hid(c.db, i)
+    o.arr(by.len())
+    for j in 0..by.len() {
+        try { let n = s.sketches.grids.items[id].add(a.get(j * 2 + 2), by[j])?; o.len(n) } catch { Bad { msg } => o.err(msg) }
+    }
+    s.changed(mut c, i, 0, "")
+}
+
+fn cmd_cms_query(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Grid)? ?? fail Bad { msg: NO_CMS }
+    o.arr(a.n() - 2)
+    for j in 2..a.n() { o.len(s.sketches.grids.items[s.hid(c.db, i)].count(a.get(j))) }
+}
+
+fn cmd_cms_info(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Grid)? ?? fail Bad { msg: NO_CMS }
+    let g = s.sketches.grids.items[s.hid(c.db, i)]
+    o.map(4)
+    o.simple("width")
+    o.len(g.width)
+    o.simple("depth")
+    o.len(g.rows)
+    o.simple("count")
+    o.len(g.total)
+    o.simple("cell_size")
+    o.len(g.cell)
+}
+
+/// One sketch among those to merge: its shard, its place there, and how often it counts.
+@derive(Copy)
+struct Share { j: u64, id: u64, times: i64 }
+
+/// `CMS.MERGE key n source ... [WEIGHTS w ...]`: the target gets the weighted sum of the sources.
+fn cmd_cms_merge(mut w: World, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    w.settle(mut c, a, 1, 2)
+    w.settle(mut c, a, 3, a.n())
+    let k = hashed(w.sk, a.get(1))
+    let to = w.pick(k.h)
+    let i = w.held[to][0].edit(mut c, k, .Grid)? ?? fail Bad { msg: NO_CMS }
+    let id = w.held[to][0].hid(c.db, i)
+    let n = parse_int(a.get(2)) ?? fail Bad { msg: "CMS: invalid numkeys" }
+    if n <= 0 { fail Bad { msg: "CMS: Number of keys must be positive" } }
+    let mark = arg_at(a.from(3), b"weights")
+    let left = a.n() - 3
+    if mark is .Some(at) {
+        if at != n.to_u64() || left != 1 + n.to_u64() * 2 { fail Bad { msg: "CMS: wrong number of keys/weights" } }
+    } else if n.to_u64() != left { fail Bad { msg: "CMS: wrong number of keys" } }
+    let from: Vec<Share> = Vec.with_capacity(n.to_u64())
+    for x in 0..n.to_u64() {
+        let times = if mark.is_none() { 1 } else { parse_int(a.get(4 + n.to_u64() + x)) ?? fail Bad { msg: "CMS: invalid weight value" } }
+        let q = hashed(w.sk, a.get(3 + x))
+        let j = w.pick(q.h)
+        let e = w.held[j][0].look(mut c, q, .Grid)? ?? fail Bad { msg: NO_CMS }
+        let g = w.held[j][0].hid(c.db, e)
+        if w.held[j][0].sketches.grids.items[g].width != w.held[to][0].sketches.grids.items[id].width || w.held[j][0].sketches.grids.items[g].rows != w.held[to][0].sketches.grids.items[id].rows { fail Bad { msg: "CMS: width/depth is not equal" } }
+        if w.held[j][0].sketches.grids.items[g].cell != w.held[to][0].sketches.grids.items[id].cell { fail Bad { msg: "CMS: cell size is not equal" } }
+        from.push(Share { j, id: g, times })
+    }
+    let cells = w.held[to][0].sketches.grids.items[id].width * w.held[to][0].sketches.grids.items[id].rows
+    let most = w.held[to][0].sketches.grids.items[id].most().to_i64()
+    let over: str = "CMS: MERGE overflow"
+    let sum: Vec<i64> = Vec.filled(std.num.min(cells, 4096), 0)
+    let total: i64 = 0
+    for p in from { total = add_times(total, w.held[p.j][0].sketches.grids.items[p.id].total, p.times) ?? fail Bad { msg: over.clone() } }
+    if total < 0 { fail Bad { msg: over.clone() } }
+    // First a look whether every counter fits, then the change.
+    for write in [false, true] {
+        let at: u64 = 0
+        while at < cells {
+            let m = std.num.min(cells - at, 4096)
+            for y in 0..m { sum[y] = 0 }
+            for p in from { for y in 0..m { sum[y] = add_times(sum[y], w.held[p.j][0].sketches.grids.items[p.id].get(at + y), p.times) ?? fail Bad { msg: over.clone() } } }
+            for y in 0..m {
+                if write { w.held[to][0].sketches.grids.items[id].set(at + y, sum[y].to_u64()) } else if sum[y] < 0 || sum[y] > most { fail Bad { msg: over.clone() } }
+            }
+            at += m
+        }
+    }
+    w.held[to][0].sketches.grids.items[id].total = total.to_u64()
+    w.held[to][0].changed(mut c, i, 0, "")
+    o.ok()
+}
+
+/// `sum + n * times`, unless it leaves 64 bits on the way.
+@inline
+fn add_times(sum: i64, n: u64, times: i64) -> Option<i64> {
+    if times == 1 && n <= 0xffff_ffff && sum <= 0x7fff_ffff_0000_0000 { return .Some(sum + n.to_i64()) }
+    try { let m = n.to_i64().checked_mul(times)?; .Some(sum.checked_add(m)?) } catch { std.Overflow { .. } => .None }
+}

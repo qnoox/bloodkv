@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-303 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+358 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -255,6 +255,86 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **PFMERGE** destkey [sourcekey [sourcekey ...]] | Merges one or more HyperLogLog values into a single key. |
 | **PFDEBUG** subcommand key | Internal commands for debugging HyperLogLog values. |
 | **PFSELFTEST** | An internal command for testing HyperLogLog values. |
+
+## Bloom filters
+
+| Command | What it does |
+|---|---|
+| **BF.RESERVE** key error_rate capacity [EXPANSION n] [NONSCALING] | Creates an empty Bloom filter for so many items, of which so large a share may be taken for known when they are not. |
+| **BF.ADD** key item | Adds an item to a Bloom filter, creating it if it isn't there. Returns 0 when the item may have been added before. |
+| **BF.MADD** key item [item ...] | Adds items to a Bloom filter, creating it if it isn't there. |
+| **BF.INSERT** key [CAPACITY n] [ERROR rate] [EXPANSION n] [NOCREATE] [NONSCALING] ITEMS item [item ...] | Adds items to a Bloom filter, and says how to create it if it isn't there. |
+| **BF.EXISTS** key item | Tells whether an item may have been added to a Bloom filter. A no is certain. |
+| **BF.MEXISTS** key item [item ...] | Tells for each item whether it may have been added to a Bloom filter. |
+| **BF.INFO** key [CAPACITY \| SIZE \| FILTERS \| ITEMS \| EXPANSION] | Returns what is known about a Bloom filter. |
+| **BF.CARD** key | Returns how many items were added to a Bloom filter that it didn't know. |
+| **BF.SCANDUMP** key iterator | Returns a Bloom filter piece by piece, for BF.LOADCHUNK. |
+| **BF.LOADCHUNK** key iterator data | Restores a piece of a Bloom filter that BF.SCANDUMP gave. |
+| **BF.DEBUG** key | Shows how a Bloom filter is laid out. |
+
+## Cuckoo filters
+
+| Command | What it does |
+|---|---|
+| **CF.RESERVE** key capacity [BUCKETSIZE n] [MAXITERATIONS n] [EXPANSION n] | Creates an empty cuckoo filter for so many items. |
+| **CF.ADD** key item | Adds an item to a cuckoo filter, creating it if it isn't there. The same item can be added more than once. |
+| **CF.ADDNX** key item | Adds an item to a cuckoo filter unless it may be in it already. |
+| **CF.INSERT** key [CAPACITY n] [NOCREATE] ITEMS item [item ...] | Adds items to a cuckoo filter, and says how to create it if it isn't there. |
+| **CF.INSERTNX** key [CAPACITY n] [NOCREATE] ITEMS item [item ...] | Adds those items to a cuckoo filter that are not in it, and says how to create it if it isn't there. |
+| **CF.EXISTS** key item | Tells whether an item may be in a cuckoo filter. A no is certain. |
+| **CF.MEXISTS** key item [item ...] | Tells for each item whether it may be in a cuckoo filter. |
+| **CF.DEL** key item | Deletes an item once from a cuckoo filter. Delete only what was added. |
+| **CF.COUNT** key item | Tells how often an item may be in a cuckoo filter. |
+| **CF.COMPACT** key | Moves the items of a cuckoo filter into its first parts, where there is room again after deletes. |
+| **CF.INFO** key | Returns what is known about a cuckoo filter. |
+| **CF.SCANDUMP** key iterator | Returns a cuckoo filter piece by piece, for CF.LOADCHUNK. |
+| **CF.LOADCHUNK** key iterator data | Restores a piece of a cuckoo filter that CF.SCANDUMP gave. |
+| **CF.DEBUG** key | Shows how a cuckoo filter is laid out. |
+
+## How often, about
+
+| Command | What it does |
+|---|---|
+| **CMS.INITBYDIM** key width depth | Creates a count-min sketch with so many counters in each of so many rows. |
+| **CMS.INITBYPROB** key error probability | Creates a count-min sketch whose counts are too high by at most a share of everything counted, except with a small probability. |
+| **CMS.INCRBY** key item increment [item increment ...] | Counts items in a count-min sketch, and returns what it now takes their counts for. |
+| **CMS.QUERY** key item [item ...] | Returns how often items were counted, or a little more, but never less. |
+| **CMS.MERGE** destination numkeys source [source ...] [WEIGHTS weight [weight ...]] | Writes the sum of several count-min sketches of one shape over another one. |
+| **CMS.INFO** key | Returns the shape of a count-min sketch and how much was counted in all. |
+
+## The most frequent
+
+| Command | What it does |
+|---|---|
+| **TOPK.RESERVE** key k [width depth decay] | Creates an empty list of the k most frequent items. |
+| **TOPK.ADD** key item [item ...] | Counts items once each, and returns what each of them pushed off the list. |
+| **TOPK.INCRBY** key item increment [item increment ...] | Counts items more than once, and returns what each of them pushed off the list. |
+| **TOPK.QUERY** key item [item ...] | Tells which items are on the list of the most frequent ones. |
+| **TOPK.COUNT** key item [item ...] | Returns about how often items were counted. Out of date: use TOPK.LIST with WITHCOUNT. |
+| **TOPK.LIST** key [WITHCOUNT] | Returns the most frequent items, the most frequent first. |
+| **TOPK.INFO** key | Returns the shape of a top-k list. |
+| **TOPK._ADD_SEEDED** key seed item [item ...] | TOPK.ADD with a given start of chance. This is how Redis tells its replicas what to do. |
+| **TOPK._INCRBY_SEEDED** key seed item increment [item increment ...] | TOPK.INCRBY with a given start of chance. This is how Redis tells its replicas what to do. |
+
+## Quantiles and ranks
+
+| Command | What it does |
+|---|---|
+| **TDIGEST.CREATE** key [COMPRESSION n] | Creates an empty t-digest, which estimates quantiles and ranks of many numbers. |
+| **TDIGEST.RESET** key | Empties a t-digest. |
+| **TDIGEST.ADD** key value [value ...] | Adds numbers to a t-digest. |
+| **TDIGEST.MERGE** destination numkeys source [source ...] [COMPRESSION n] [OVERRIDE] | Merges several t-digests into one. |
+| **TDIGEST.MIN** key | Returns the smallest number that was added to a t-digest. |
+| **TDIGEST.MAX** key | Returns the largest number that was added to a t-digest. |
+| **TDIGEST.QUANTILE** key quantile [quantile ...] | Returns the numbers below which these shares of all numbers lie, about. |
+| **TDIGEST.CDF** key value [value ...] | Returns which share of all numbers is less than or equal to each value, about. |
+| **TDIGEST.RANK** key value [value ...] | Returns how many numbers are less than each value, about. |
+| **TDIGEST.REVRANK** key value [value ...] | Returns how many numbers are greater than each value, about. |
+| **TDIGEST.BYRANK** key rank [rank ...] | Returns the numbers at these places, counted from the smallest, about. |
+| **TDIGEST.BYREVRANK** key rank [rank ...] | Returns the numbers at these places, counted from the largest, about. |
+| **TDIGEST.TRIMMED_MEAN** key low_cut_quantile high_cut_quantile | Returns the mean of the numbers between two quantiles, about. |
+| **TDIGEST.INFO** key | Returns what is known about a t-digest. |
+| **TDIGEST._READ_ADD** key value [value ...] 🩸 | TDIGEST.ADD to a t-digest that was read before. The log says it this way, as reading sorts the numbers. |
 
 ## Job queues
 

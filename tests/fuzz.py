@@ -510,6 +510,112 @@ def dryrun():
 ACL = [lambda: ["ACL", "SETUSER", USER[0], "reset", "on", "nopass", "~*", "&*", pick("+@all", "-@all"), *rep(rule, 0, 7)]] + [dryrun] * 40 + [lambda: ["COMMAND", "INFO", R.choice(list(COMMANDS))]]
 
 
+# Estimates: Bloom and cuckoo filters, count-min sketches, top-k lists, t-digests. False positives and
+# all, the answers have to be those of the RedisBloom module.
+def ekey(kind):
+    if R.random() < 0.03:
+        kind = R.choice("bcmkts")
+    return "%s%d" % (kind, R.randint(0, 3))
+
+
+def item():
+    return "i%d" % R.randint(0, 400) if R.random() < 0.9 else R.choice(WORDS)
+
+
+def few_or_many():
+    return rep(item, 1, 4) if R.random() < 0.7 else rep(item, 20, 90)
+
+
+def zero_to_one():
+    return pick(0, 1, 0.5, 0.01, 0.99, 0.001, 0.25, "%.3f" % R.random(), "%.6f" % R.random(), "%.17g" % R.random(), -0.1, 1.1, "x", "nan", "1e-3")
+
+
+def measure():
+    x = R.random()
+    if x < 0.5:
+        return R.randint(-30, 30)
+    if x < 0.95:
+        return "%.4f" % R.gauss(0, 100)
+    return pick("inf", "-inf", "nan", "x", "", "1e300", "-1e300", "1e-300", "1e400", "+5", " 1")
+
+
+def count():
+    return pick(1, 1, 1, 2, 3, 10, 1000, 0, -1, "x", 100000, 100001, 4294967295) if R.random() < 0.3 else R.randint(1, 9)
+
+
+FILTERS = [
+    lambda: ["BF.RESERVE", ekey("b"), pick(0.01, 0.1, 0.5, 0.001, 0.3, "0.0001", 0, 1, -1, "x", "1e-9"), pick(1, 5, 10, 100, 1000, 0, -1, "x")] + opt("EXPANSION", pick(1, 2, 3, 4, 0, -1, 32769, "x")) + opt("NONSCALING"),
+    lambda: ["BF.RESERVE", ekey("b"), 0.01, 100, pick("NONSCALING", "EXPANSION", "foo", "nonscaling")] + opt(pick(2, "x", "EXPANSION")),
+    lambda: ["BF.ADD", ekey("b"), item()],
+    lambda: ["BF.MADD", ekey("b")] + few_or_many(),
+    lambda: ["BF.INSERT", ekey("b")] + opt("CAPACITY", pick(1, 10, 100, 0, -1, "x")) + opt("ERROR", pick(0.01, 0.1, 0.3, 0, 1, "x")) + opt("EXPANSION", pick(1, 2, 4, 0, "x")) + opt("NOCREATE", p=0.15) + opt("NONSCALING", p=0.15) + ["ITEMS"] + few_or_many(),
+    lambda: ["BF.INSERT", ekey("b"), pick("ITEMS", "foo", "NOCREATE")] + rep(item, 0, 2),
+    lambda: ["BF.EXISTS", ekey("b"), item()],
+    lambda: ["BF.MEXISTS", ekey("b")] + few_or_many(),
+    lambda: ["BF.INFO", ekey("b")] + opt(pick("CAPACITY", "SIZE", "FILTERS", "ITEMS", "EXPANSION", "items", "foo")),
+    lambda: ["BF.CARD", ekey("b")],
+    lambda: ["BF.DEBUG", ekey("b")],
+    lambda: ["BF.SCANDUMP", ekey("b"), pick(0, 1, 0, 1, 2, 30, -1, "x")],
+    lambda: ["CF.RESERVE", ekey("c"), pick(1, 4, 8, 16, 100, 1000, 0, -1, "x")] + opt("BUCKETSIZE", pick(1, 2, 4, 8, 0, 256, "x")) + opt("MAXITERATIONS", pick(1, 20, 500, 0, "x")) + opt("EXPANSION", pick(0, 1, 2, 3, 4, "x", 40000)) + opt("foo", p=0.05),
+    lambda: ["CF.ADD", ekey("c"), item()],
+    lambda: ["CF.ADDNX", ekey("c"), item()],
+    lambda: [pick("CF.INSERT", "CF.INSERTNX"), ekey("c")] + opt("CAPACITY", pick(4, 8, 64, 1000, 1, 0, "x")) + opt("NOCREATE", p=0.15) + ["ITEMS"] + few_or_many(),
+    lambda: ["CF.INSERT", ekey("c"), pick("ITEMS", "foo", "NOCREATE")] + rep(item, 0, 2),
+    lambda: ["CF.DEL", ekey("c"), item()],
+    lambda: ["CF.DEL", ekey("c"), item()],
+    lambda: ["CF.EXISTS", ekey("c"), item()],
+    lambda: ["CF.MEXISTS", ekey("c")] + few_or_many(),
+    lambda: ["CF.COUNT", ekey("c"), item()],
+    lambda: ["CF.INFO", ekey("c")],
+    lambda: ["CF.DEBUG", ekey("c")],
+    lambda: ["CF.COMPACT", ekey("c")] if R.random() < 0.3 else ["CF.INFO", ekey("c")],
+    lambda: ["CF.SCANDUMP", ekey("c"), pick(0, 1, 0, 1, 2, 30, -1, "x")],
+    lambda: ["DEL", ekey("b"), ekey("c")] if R.random() < 0.3 else ["TYPE", ekey(pick("b", "c"))],
+    lambda: ["SET", ekey("s"), "x"],
+]
+
+SKETCHES = [
+    lambda: ["CMS.INITBYDIM", ekey("m"), pick(5, 10, 100, 100, 100, 0, -1, "x"), pick(1, 3, 3, 3, 0, -1, "x")] + opt(pick(4, 8, 1, "x")),
+    lambda: ["CMS.INITBYPROB", ekey("m"), pick(0.1, 0.01, 0.5, 0, 1, "x"), pick(0.1, 0.01, 0.5, 0, 1, "x")],
+    lambda: ["CMS.INCRBY", ekey("m")] + pairs(item, count, 1, 4),
+    lambda: ["CMS.INCRBY", ekey("m")] + pairs(item, lambda: R.randint(1, 50), 1, 30),
+    lambda: ["CMS.INCRBY", ekey("m"), item(), pick(9223372036854775807, 4294967290, 4611686018427387904, 1)] + opt(item()),
+    lambda: ["CMS.QUERY", ekey("m")] + few_or_many(),
+    lambda: ["CMS.INFO", ekey("m")],
+    lambda: (lambda n: ["CMS.MERGE", ekey("m"), pick(n, n, n, n, n + 1, 0, -1, "x")] + [ekey("m") for _ in range(n)] + opt("WEIGHTS", *[pick(1, 2, 3, -1, 0, "x", 1000000) for _ in range(n)]) + opt("foo", p=0.05))(R.randint(1, 3)),
+    lambda: ["TOPK.RESERVE", ekey("k"), pick(1, 3, 5, 10, 0, -1, "x")] + pick([], [pick(8, 20, 50, 0, "x"), pick(1, 3, 7, 0, "x"), pick(0.9, 0.5, 1, 0.99, 0, 1.1, "x")], [5]),
+    lambda: ["TOPK._ADD_SEEDED", ekey("k"), pick(R.randint(0, 1 << 62), R.randint(0, 1 << 62), 5, 0, -1, "x")] + few_or_many(),
+    lambda: ["TOPK._INCRBY_SEEDED", ekey("k"), R.randint(0, 1 << 62)] + pairs(item, count, 1, 6),
+    lambda: ["TOPK._INCRBY_SEEDED", ekey("k"), R.randint(0, 1 << 62)] + pairs(item, lambda: R.randint(1, 300), 1, 20),
+    lambda: ["TOPK.QUERY", ekey("k")] + few_or_many(),
+    lambda: ["TOPK.COUNT", ekey("k")] + few_or_many(),
+    lambda: ["TOPK.LIST", ekey("k")] + pick([], ["WITHCOUNT"], ["withcount"], ["WITH"], [""], ["foo"], ["WITHCOUNTS"]),
+    lambda: ["TOPK.INFO", ekey("k")],
+    lambda: ["DEL", ekey("m"), ekey("k"), ekey("t")] if R.random() < 0.3 else ["TYPE", ekey(pick("m", "k", "t"))],
+    lambda: ["SET", ekey("s"), "x"],
+]
+
+DIGESTS = [
+    lambda: ["TDIGEST.CREATE", ekey("t")] + pick([], [], ["COMPRESSION", pick(1, 5, 10, 20, 50, 100, 1000, 0, -1, "x")], ["foo", 5], ["COMPRESSION"], [5, "COMPRESSION"]),
+    lambda: ["TDIGEST.CREATE", ekey("t"), "COMPRESSION", R.randint(1, 30)],
+    lambda: ["TDIGEST.ADD", ekey("t")] + rep(measure, 1, 4),
+    lambda: ["TDIGEST.ADD", ekey("t")] + rep(lambda: "%.3f" % R.gauss(0, 50), 10, 400),
+    lambda: ["TDIGEST.ADD", ekey("t")] + rep(lambda: R.randint(0, 40), 10, 200),
+    lambda: ["TDIGEST.RESET", ekey("t")] if R.random() < 0.2 else ["TDIGEST.INFO", ekey("t")],
+    lambda: (lambda n: ["TDIGEST.MERGE", ekey("t"), pick(n, n, n, n, n, n, n + 1, 0, -1, "x")] + [ekey("t") for _ in range(n)] + opt("COMPRESSION", pick(5, 100, 30, 0, "x")) + opt("OVERRIDE") + opt("foo", p=0.05))(R.randint(1, 3)),
+    lambda: [pick("TDIGEST.MIN", "TDIGEST.MAX", "TDIGEST.INFO"), ekey("t")],
+    lambda: ["TDIGEST.QUANTILE", ekey("t")] + rep(zero_to_one, 1, 4),
+    lambda: ["TDIGEST.QUANTILE", ekey("t")] + sorted(rep(lambda: "%.4f" % R.random(), 3, 20)),
+    lambda: ["TDIGEST.CDF", ekey("t")] + rep(measure, 1, 5),
+    lambda: [pick("TDIGEST.RANK", "TDIGEST.REVRANK"), ekey("t")] + rep(measure, 1, 5),
+    lambda: [pick("TDIGEST.BYRANK", "TDIGEST.BYREVRANK"), ekey("t")] + rep(lambda: pick(0, 1, 2, 5, R.randint(0, 2000), R.randint(0, 200), -1, "x"), 1, 5),
+    lambda: ["TDIGEST.TRIMMED_MEAN", ekey("t"), zero_to_one(), zero_to_one()],
+    lambda: ["TDIGEST.TRIMMED_MEAN", ekey("t"), pick(0, 0.1, 0.4), pick(0.5, 0.9, 1)],
+    lambda: ["DEL", ekey("t")] if R.random() < 0.2 else ["TYPE", ekey("t")],
+    lambda: ["SET", ekey("s"), "x"],
+]
+
+
 def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
@@ -571,6 +677,8 @@ def bind(src, inner, keys, args):
 
 FAMILY["scripts"] = [script]
 FAMILY["acl"] = ACL  # by itself only: it has no keys
+FAMILY["filters"], FAMILY["sketches"], FAMILY["digests"] = FILTERS, SKETCHES, DIGESTS  # only next to a server that has the RedisBloom module
+ESTIMATES = ("filters", "sketches", "digests")
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
 PAIRED = {"HGETALL"}
@@ -581,6 +689,8 @@ WORDING = set()
 
 def norm(c, r):
     name = str(c[0]).upper()
+    if name.startswith("TDIGEST."):
+        return nearly(r)
     if isinstance(r, list):
         if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
             return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
@@ -593,6 +703,16 @@ def norm(c, r):
         if name in UNORDERED:
             return sorted(map(rough, r), key=repr)
     return deep(r)
+
+
+def nearly(r):
+    """The last digits of a logarithm are not the same everywhere."""
+    if isinstance(r, list):
+        return [nearly(x) for x in r]
+    try:
+        return "%.12g" % float(r) if isinstance(r, (bytes, float)) else r
+    except ValueError:
+        return r
 
 
 def deep(r):
@@ -702,6 +822,16 @@ def worker(db, a, out):
     fams = [FAMILY[a.only]] if a.only else FAMILIES
     if a.only == "acl":
         learn(ours, theirs, db, a.loose)
+    if a.only in ESTIMATES:
+        if theirs.call("COMMAND", "INFO", "BF.ADD") in ([None], [[]]):
+            print("left out: no RedisBloom next door")
+            out.put((seed, 0, None, None, None, None))
+            return
+        for c in (ours, theirs):
+            c.call("HELLO", 2 + seed % 2)
+        # How TOPK tells its replicas where chance starts. Only replicas may say so, and tests.
+        if theirs.call("DEBUG", "MARK-INTERNAL-CLIENT") != "OK":
+            fams = [[f for f in fams[0] if "_SEEDED" not in str(f.__code__.co_consts)]]
     log, n, bad, seen = [], 0, [], set()
     end = time.time() + a.seconds
     while time.time() < end:
@@ -730,7 +860,15 @@ def worker(db, a, out):
                 c.call("FLUSHDB")
             log = []
             continue
-        if R.random() < a.check and a.only != "acl":
+        if R.random() < a.check * 5 and a.only in ESTIMATES:
+            for k in ["%s%d" % (kind, j) for kind in "bcmkt" for j in range(4)]:
+                off = moved(ours, theirs, k)
+                if off and off[0] not in seen:
+                    seen.add(off[0])
+                    out.put((seed, n, ["moved", k, off[0]], off[1], off[2], related(log, ["", k])))
+            if len(seen) >= a.most:
+                break
+        elif R.random() < a.check and a.only != "acl":
             for kind in "shlzexgp":
                 for j in range(5):
                     k = "%s%d" % (kind, j)
@@ -746,6 +884,48 @@ def worker(db, a, out):
                 c.call("FLUSHDB")
             log = []
     out.put((seed, n, None, None, None, None))
+
+
+def moved(ours, theirs, k):
+    """Takes a value from each server to the other, by DUMP and piece by piece, and asks both about it."""
+    kind = theirs.call("TYPE", k)
+    asks = {
+        "MBbloom--": [["BF.INFO"], ["BF.DEBUG"], ["BF.SCANDUMP", 0], ["BF.SCANDUMP", 1]],
+        "MBbloomCF": [["CF.INFO"], ["CF.DEBUG"], ["CF.SCANDUMP", 0], ["CF.SCANDUMP", 1]],
+        "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY"] + ["i%d" % i for i in range(400)]],
+        "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT"] + ["i%d" % i for i in range(400)]],
+        "TDIS-TYPE": [["TDIGEST.INFO"], ["TDIGEST.QUANTILE"] + [i / 50 for i in range(51)]],
+    }.get(kind)
+    if not asks:
+        return None
+    a, b = ours.call("DUMP", k), theirs.call("DUMP", k)
+    x, y = ours.call("RESTORE", "to:" + k, 0, b, "REPLACE"), theirs.call("RESTORE", "to:" + k, 0, a, "REPLACE")
+    if (x, y) != ("OK", "OK"):
+        return "restore " + kind, x, y
+    name = kind[:7] == "MBbloom" and ("CF" if kind[7:] == "CF" else "BF")
+    if name:
+        for c, d in ((ours, theirs), (theirs, ours)):
+            c.call("DEL", "by:" + k)
+            r = d.call(name + ".SCANDUMP", k, 0)
+            if isinstance(r, Err):
+                return "scandump " + kind, r, d is ours
+            at, piece = r
+            if at == 0:  # with nothing in it, there is nothing to take
+                name = ""
+                break
+            while at:
+                r = c.call(name + ".LOADCHUNK", "by:" + k, at, piece)
+                if r != "OK":
+                    return "loadchunk " + kind, r, at
+                at, piece = d.call(name + ".SCANDUMP", k, at)
+    for q in asks:
+        for to in ("to:", "by:") if name else ("to:",):
+            q = [q[0], to + k] + q[1:]
+            x, y, z = norm(q, ours.call(*q)), norm(q, theirs.call(*q)), norm(q, theirs.call(q[0], k, *q[2:]))
+            q = [q[0]] + q[2:]
+            if x != y or x != z and not (to == "by:" and q[0].endswith("INFO")):
+                return "%s %s" % (to, q[0]), x, (y, z)
+    return None
 
 
 def related(hist, c):

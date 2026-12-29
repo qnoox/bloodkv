@@ -1,0 +1,483 @@
+/// Bloom filters: "have I seen this before?" in some ten bits a thing, whatever its length. No is
+/// certain, yes is wrong now and then, as often as the filter was made for.
+///
+/// A filter is a chain of layers. When the last one has as many things as it was made for, a larger
+/// one with half the error follows, so that all of them together stay within the error asked for.
+namespace engine
+
+struct Layer {
+    bits: Vec<u8>
+    size: u64   // things in it
+    room: u64   // things it was made for
+    error: f64
+    bpe: f64    // bits for each thing
+    hashes: u32
+    pow: u32    // when not 0, only the first 2^pow bits are used: filters of old versions
+}
+
+pub struct Bloom {
+    layers: Vec<Layer>
+    size: u64
+    opts: u32
+    growth: u32
+    bytes: u64  // what the bits of all layers take, counted along
+}
+
+// How a chain was made. These numbers go into dumps.
+const B_EXACT: u32 = 1  // the number of bits is not rounded up to a power of two
+const B_POWER: u32 = 2  // the size asked for is that power
+const B_WIDE: u32 = 4   // hashes of 64 bits
+const B_FIXED: u32 = 8  // does not grow
+
+pub fn Bloom.new() -> Bloom { Bloom { layers: [], size: 0, opts: 0, growth: 0, bytes: 0 } }
+
+fn Bloom.mem(f: Bloom) -> u64 { block(f.layers.cap() * std.mem.size_of<Layer>()) + f.bytes }
+
+const LN2_SQUARED: f64 = 0.480453013918201
+const LN2: f64 = 0.693147180559945
+
+/// How many bytes of bits a layer takes, and the rest about it.
+fn plan_layer(room: u64, error: f64, opts: u32) -> (u64, Layer) fails { Bad } {
+    if room < 1 || !(error > 0.0) || error >= 1.0 { fail Bad { msg: "ERR could not create filter" } }
+    let bpe = std.f64.abs(fine_ln(error) / LN2_SQUARED)
+    let want = room.to_f64() * bpe
+    let l = Layer { bits: [], size: 0, room, error, bpe, hashes: (LN2 * bpe).ceil().to_u32(), pow: 0 }
+    let n: u64 = 0
+    if (opts & B_POWER) != 0 {
+        if room > 63 { fail Bad { msg: "ERR could not create filter" } }
+        l.pow = room.to_u32()
+        n = 1u64 << room
+        l.room = (n.to_f64() / bpe).to_u64()
+    } else {
+        if want > MOST_ROOM.to_f64() * 8.0 { fail Bad { msg: "ERR Insufficient memory to create filter" } }
+        if (opts & B_EXACT) != 0 { n = std.num.max(want.to_u64(), 1) } else {
+            while (1u64 << l.pow.to_u64()).to_f64() <= want { l.pow += 1 }
+            if l.pow == 0 { l.pow = 1 }
+            n = 1u64 << l.pow.to_u64()
+            l.room += ((n.to_f64() - want).to_u64().to_f64() / bpe).to_u64()
+        }
+    }
+    let bytes = (n / 64 + (if n % 64 > 0 { 1 } else { 0 })) * 8
+    if bytes > MOST_ROOM { fail Bad { msg: "ERR Insufficient memory to create filter" } }
+    (bytes, move l)
+}
+
+/// The two numbers from which all places of a thing follow.
+fn Bloom.places(f: Bloom, d: [u8]) -> (u64, u64) {
+    if (f.opts & B_WIDE) != 0 {
+        let a = murmur(d, 0xc6a4_a793_5bd1_e995)
+        return (a, murmur(d, a))
+    }
+    let a = murmur32(d, 0x9747_b28c)
+    (a.to_u64(), murmur32(d, a).to_u64())
+}
+
+@inline
+fn Layer.span(l: Layer) -> u64 { if l.pow > 0 { 1u64 << l.pow.to_u64() } else { l.bits.len() * 8 } }
+
+@overflow(wrap)
+fn Layer.has(l: Layer, p: (u64, u64)) -> bool {
+    let n = l.span()
+    for i in 0..l.hashes.to_u64() {
+        let x = (p.0 + i * p.1) % n
+        if (l.bits[x >> 3] & (1u8 << (x & 7).to_u8())) == 0 { return false }
+    }
+    true
+}
+
+/// Answers whether any of the bits was new.
+@overflow(wrap)
+fn Layer.mark(mut l: Layer, p: (u64, u64)) -> bool {
+    let n = l.span()
+    let new = false
+    for i in 0..l.hashes.to_u64() {
+        let x = (p.0 + i * p.1) % n
+        let bit = 1u8 << (x & 7).to_u8()
+        let was = l.bits[x >> 3]
+        if (was & bit) == 0 { l.bits[x >> 3] = was | bit; new = true }
+    }
+    new
+}
+
+fn Bloom.has(f: Bloom, d: [u8]) -> bool {
+    let p = f.places(d)
+    let i = f.layers.len()
+    while i > 0 { i -= 1; if f.layers[i].has(p) { return true } }
+    false
+}
+
+/// Adds one more layer, if there is room for it.
+fn Bloom.extend(mut f: Bloom, room: u64, error: f64) fails { Bad } {
+    let (n, l) = plan_layer(room, error, f.opts)?
+    if f.bytes + n > MOST_ROOM { fail Bad { msg: "ERR Insufficient memory to create filter" } }
+    l.bits = Vec.filled(n, 0)
+    f.bytes += block(l.bits.cap())
+    f.layers.push(move l)
+}
+
+/// What became of adding a thing: 1 it is new, 0 it was there or seemed to be, -1 there was no room
+/// for more, -2 it is full for good.
+fn Bloom.add(mut f: Bloom, d: [u8]) -> i64 {
+    let p = f.places(d)
+    let i = f.layers.len()
+    while i > 0 { i -= 1; if f.layers[i].has(p) { return 0 } }
+    let last = f.layers.len() - 1
+    if f.layers[last].size >= f.layers[last].room {
+        if (f.opts & B_FIXED) != 0 { return -2 }
+        let room = f.layers[last].room
+        let g = f.growth.to_u64()
+        if g == 0 || room > std.u64.MAX / g { return -1 }
+        if !(try { f.extend(room * g, f.layers[last].error * 0.5)?; true } catch { Bad { .. } => false }) { return -1 }
+        last += 1
+    }
+    if !f.layers[last].mark(p) { return 0 }
+    f.layers[last].size += 1
+    f.size += 1
+    1
+}
+
+/// A new filter that grows by `growth` when it is full, or does not grow.
+fn bloom_of(room: u64, error: f64, growth: u32, fixed: bool) -> Bloom fails { Bad } {
+    let f = Bloom { layers: [], size: 0, opts: B_EXACT | B_WIDE | (if fixed { B_FIXED } else { 0 }), growth, bytes: 0 }
+    f.extend(room, if fixed { error } else { error * 0.5 })?
+    f
+}
+
+/// Whether what came from outside can be a layer.
+fn Layer.sound(l: Layer) -> bool {
+    if !(l.error > 0.0) || l.error >= 1.0 || !l.bpe.is_finite() || l.bpe <= 0.0 { return false }
+    let h = (LN2 * l.bpe).ceil()
+    if h < 1.0 || h > 1075.0 || l.hashes.to_u64().to_f64() != h || l.pow > 63 || l.bits.len() == 0 { return false }
+    l.pow == 0 || l.bits.len() * 8 >= (1u64 << l.pow.to_u64())
+}
+
+fn Bloom.sound(f: Bloom) -> bool {
+    let n: u64 = 0
+    for l in f.layers { if !l.sound() || l.size > MOST_ROOM * 8 { return false }; n += l.size }
+    n == f.size && f.opts < 16 && f.layers.len() > 0
+}
+
+fn Bloom.dump(f: Bloom, mut b: std.bytes.Bytes) {
+    push_varint(mut b, f.opts.to_u64())
+    push_varint(mut b, f.growth.to_u64())
+    push_varint(mut b, f.size)
+    push_varint(mut b, f.layers.len())
+    for l in f.layers {
+        push_varint(mut b, l.bits.len())
+        push_varint(mut b, l.size)
+        push_varint(mut b, l.room)
+        put_f64(mut b, l.error)
+        put_f64(mut b, l.bpe)
+        push_varint(mut b, l.hashes.to_u64())
+        push_varint(mut b, l.pow.to_u64())
+        put_sparse(mut b, l.bits)
+    }
+}
+
+/// A number that has to fit into 32 bits.
+fn take_u32(d: [u8], mut at: u64) -> u32 {
+    let x = read_varint(d, mut at)
+    if at == std.u64.MAX || x > 0xffff_ffff { at = std.u64.MAX; return 0 }
+    x.to_u32()
+}
+
+fn load_bloom(d: [u8], mut at: u64, most: u64) -> Option<Bloom> {
+    let f = Bloom.new()
+    f.opts = take_u32(d, mut at)
+    f.growth = take_u32(d, mut at)
+    f.size = read_varint(d, mut at)
+    let n = read_varint(d, mut at)
+    for _ in 0..n {
+        let bytes = read_varint(d, mut at)
+        if at == std.u64.MAX || bytes > most - std.num.min(f.bytes, most) { return .None }
+        let size = read_varint(d, mut at)
+        let room = read_varint(d, mut at)
+        let error = take_f64(d, mut at)
+        let bpe = take_f64(d, mut at)
+        let hashes = take_u32(d, mut at)
+        let pow = take_u32(d, mut at)
+        let bits = take_sparse(d, mut at, bytes)
+        if at == std.u64.MAX { return .None }
+        f.bytes += block(bits.cap())
+        f.layers.push(Layer { bits: move bits, size, room, error, bpe, hashes, pow })
+    }
+    if at == std.u64.MAX || !f.sound() { return .None }
+    .Some(move f)
+}
+
+// ---- in pieces, for BF.SCANDUMP and BF.LOADCHUNK ----
+
+const PIECE: u64 = 16_777_216
+
+fn Bloom.header(f: Bloom) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(20 + f.layers.len() * 53)
+    b.push_u64_le(f.size)
+    b.push_u32_le(f.layers.len().to_u32())
+    b.push_u32_le(f.opts)
+    b.push_u32_le(f.growth)
+    for l in f.layers {
+        b.push_u64_le(l.bits.len())
+        b.push_u64_le(l.bits.len() * 8)
+        b.push_u64_le(l.size)
+        put_f64(mut b, l.error)
+        put_f64(mut b, l.bpe)
+        b.push_u32_le(l.hashes)
+        b.push_u64_le(l.room)
+        b.push_byte(l.pow.to_u8())
+    }
+    b
+}
+
+/// An empty filter of the shape that a header describes.
+fn bloom_from(d: [u8]) -> Option<Bloom> {
+    if d.len() < 20 { return .None }
+    let n = std.bytes.load_u32_le(d, 8).to_u64()
+    if n == 0 || d.len() != 20 + n * 53 { return .None }
+    let f = Bloom.new()
+    f.size = std.bytes.load_u64_le(d, 0)
+    f.opts = std.bytes.load_u32_le(d, 12)
+    f.growth = std.bytes.load_u32_le(d, 16)
+    let total: u64 = 0
+    for i in 0..n {
+        let at = 20 + i * 53
+        let bytes = std.bytes.load_u64_le(d, at)
+        if bytes > MOST_ROOM - total || std.bytes.load_u64_le(d, at + 8) != bytes * 8 { return .None }
+        total += bytes
+        let l = Layer {
+            bits: Vec.filled(bytes, 0), size: std.bytes.load_u64_le(d, at + 16), room: std.bytes.load_u64_le(d, at + 44), error: std.f64.from_bits(std.bytes.load_u64_le(d, at + 24)),
+            bpe: std.f64.from_bits(std.bytes.load_u64_le(d, at + 32)), hashes: std.bytes.load_u32_le(d, at + 40), pow: d[at + 52].to_u32()
+        }
+        f.bytes += block(l.bits.cap())
+        f.layers.push(move l)
+    }
+    if !f.sound() { return .None }
+    .Some(move f)
+}
+
+/// The layer that has byte `at` of all bits in a row, and where in it.
+fn Bloom.piece(f: Bloom, at: u64) -> Option<(u64, u64)> {
+    let left = at
+    for i in 0..f.layers.len() {
+        if left < f.layers[i].bits.len() { return .Some((i, left)) }
+        left -= f.layers[i].bits.len()
+    }
+    .None
+}
+
+// ---- commands ----
+
+const NOT_FOUND: str = "ERR not found"
+const TAKEN: str = "ERR item exists"
+
+/// What a client may choose about a filter that is to be made.
+@derive(Copy)
+struct Wish { room: u64 = 100, error: f64 = 0.01, growth: u32 = 2, fixed: bool = false }
+
+fn Shard.new_bloom(mut s: Shard, mut c: Call, k: K, w: Wish) -> u64 fails { Bad } {
+    let (n, _) = plan_layer(w.room, if w.fixed { w.error } else { w.error * 0.5 }, B_EXACT)?
+    if !s.roomy(c, n) { fail Bad { msg: "ERR Insufficient memory to create filter" } }
+    let f = bloom_of(w.room, w.error, w.growth, w.fixed)?
+    let id = s.sketches.blooms.put(move f)
+    s.make(mut c, k, .Bloom, b"", id)
+}
+
+/// Fails unless there is nothing at `k` yet.
+fn Shard.vacant(mut s: Shard, mut c: Call, k: K, kind: Kind) fails { Bad } {
+    if s.edit(mut c, k, kind)? is .Some(_) { fail Bad { msg: TAKEN } }
+}
+
+fn cmd_bf_reserve(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 7 { fail few(a) }
+    let w = Wish {}
+    w.error = parse_float(a.get(2)) ?? fail Bad { msg: "ERR bad error rate" }
+    if !(w.error > 0.0 && w.error < 1.0) { fail Bad { msg: "ERR error rate must be in the range (0.000000, 1.000000)" } }
+    w.error = std.num.min(w.error, 0.25)
+    let room = parse_int(a.get(3)) ?? fail Bad { msg: "ERR bad capacity" }
+    if room < 1 || room > 1_073_741_824 { fail Bad { msg: "ERR capacity must be in the range [1, 1073741824]" } }
+    w.room = room.to_u64()
+    w.fixed = arg_at(a, b"nonscaling").is_some()
+    if arg_at(a, b"expansion") is .Some(i) {
+        if i + 1 == a.n() { fail Bad { msg: "ERR no expansion" } }
+        let g = parse_int(a.get(i + 1)) ?? fail Bad { msg: "ERR bad expansion" }
+        if g != 0 && w.fixed { fail Bad { msg: "Nonscaling filters cannot expand" } }
+        if g < 0 || g > 32_768 { fail Bad { msg: "ERR expansion must be in the range [0, 32768]" } }
+        if g == 0 { w.fixed = true }
+        w.growth = g.to_u32()
+    }
+    let k = key_at(c.h, a, 1)
+    s.vacant(mut c, k, .Bloom)?
+    let i = s.new_bloom(mut c, k, w)?
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}
+
+/// Adds the arguments from `from` on. `made` is what to make when there is no filter yet.
+fn Shard.bf_put(mut s: Shard, mut c: Call, a: Args, from: u64, made: Option<Wish>, many: bool, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let hit = s.edit(mut c, k, .Bloom)?
+    let i: u64 = 0
+    if hit is .Some(e) { i = e } else {
+        let .Some(w) = made else { fail Bad { msg: NOT_FOUND } }
+        i = s.new_bloom(mut c, k, w)?
+    }
+    let id = s.hid(c.db, i)
+    let news = hit.is_none()
+    let mark = o.b.len()
+    let n: u64 = 0
+    for j in from..a.n() {
+        let r = s.sketches.blooms.items[id].add(a.get(j))
+        n += 1
+        if r > 0 { news = true }
+        if r >= 0 { o.flag(r > 0) } else { o.err(if r == -2 { "ERR non scaling filter is full" } else { "ERR problem inserting into filter" }) }
+        if r == -2 { break }
+    }
+    if many { o.wrap(mark, '*', n) }
+    // What was there already changes nothing, and need not be logged.
+    if news { s.changed(mut c, i, 0, "") }
+}
+
+fn cmd_bf_insert(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let w = Wish {}
+    let make = true
+    let at: u64 = 2
+    while at < a.n() {
+        let t = a.get(at)
+        let l = lower_at(t, 0)
+        if l == 'i' {
+            if at + 1 == a.n() { fail few(a) }
+            return s.bf_put(mut c, a, at + 1, if make { .Some(w) } else { .None }, true, mut o)?
+        } else if l == 'n' {
+            if lower_at(t, 2) == 'c' { make = false } else { w.fixed = true }
+            at += 1
+            continue
+        } else if l != 'e' && l != 'c' { fail Bad { msg: "Unknown argument received" } }
+        if at + 1 == a.n() { fail few(a) }
+        let v = a.get(at + 1)
+        if l == 'e' && lower_at(t, 1) == 'r' {
+            w.error = parse_float(v) ?? 0.0
+            if !(w.error > 0.0 && w.error < 1.0) { fail Bad { msg: "Bad error rate" } }
+            w.error = std.num.min(w.error, 0.25)
+        } else if l == 'e' {
+            let g = parse_int(v) ?? -1
+            if g < 0 || g > 32_768 { fail Bad { msg: "Bad expansion" } }
+            w.growth = g.to_u32()
+            if g == 0 { w.fixed = true }
+        } else {
+            let n = parse_int(v) ?? 0
+            if n < 1 || n > 1_073_741_824 { fail Bad { msg: "Bad capacity" } }
+            w.room = n.to_u64()
+        }
+        at += 2
+    }
+    fail few(a)
+}
+
+/// Whether each argument from 2 on may have been added. A missing key has seen nothing, and neither
+/// has a value of another kind.
+fn cmd_bf_exists(mut s: Shard, mut c: Call, a: Args, mut o: Out, many: bool) {
+    let hit = try { s.look(mut c, key_at(c.h, a, 1), .Bloom)? } catch { Bad { .. } => .None }
+    if many { o.arr(a.n() - 2) }
+    for j in 2..a.n() {
+        let .Some(i) = hit else { o.flag(false); continue }
+        o.flag(s.sketches.blooms.items[s.hid(c.db, i)].has(a.get(j)))
+    }
+}
+
+fn Bloom.fact(f: Bloom, i: u64, mut o: Out) {
+    if i == 0 { let n: u64 = 0; for l in f.layers { n = n.wrapping_add(l.room) }; o.len(n & 0x7fff_ffff_ffff_ffff) }
+    else if i == 1 { let n: u64 = 32; for l in f.layers { n += 64 + l.bits.len() }; o.len(n) }
+    else if i == 2 { o.len(f.layers.len()) }
+    else if i == 3 { o.len(f.size) }
+    else if (f.opts & B_FIXED) != 0 { o.nil() } else { o.len(f.growth.to_u64()) }
+}
+
+fn cmd_bf_info(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() > 3 { fail few(a) }
+    let i = s.look(mut c, key_at(c.h, a, 1), .Bloom)? ?? fail Bad { msg: NOT_FOUND }
+    let f = s.sketches.blooms.items[s.hid(c.db, i)]
+    let names: [str; 5] = ["Capacity", "Size", "Number of filters", "Number of items inserted", "Expansion rate"]
+    if a.n() == 3 {
+        let ask: [str; 5] = ["capacity", "size", "filters", "items", "expansion"]
+        for j in 0..5 {
+            if !a.is(2, ask[j]) { continue }
+            if o.v3 { o.map(1); o.simple(names[j]) } else { o.arr(1) }
+            f.fact(j, mut o)
+            return
+        }
+        fail Bad { msg: "Invalid information value" }
+    }
+    o.map(5)
+    for j in 0..5 { o.simple(names[j]); f.fact(j, mut o) }
+}
+
+fn cmd_bf_card(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    match s.look(mut c, key_at(c.h, a, 1), .Bloom)? { .Some(i) => o.len(s.sketches.blooms.items[s.hid(c.db, i)].size), .None => o.int(0) }
+}
+
+/// A number between 0 and 1 as `%g` prints it: six digits, and of two that are as near the even one.
+fn short_float(x: f64) -> str {
+    let e = std.f64.log10(x).floor().to_i64()
+    let p = std.f64.pow(10.0, (5 - e).to_f64())
+    let n = (x * p).floor()
+    let off = std.f64.fma(x, p, 0.0 - n - 0.5)
+    if off > 0.0 || (off == 0.0 && n % 2.0 == 1.0) { n += 1.0 }
+    if n >= 1_000_000.0 { n = n / 10.0; e += 1 }
+    let k = n.to_u64()
+    while k > 0 && k % 10 == 0 { k = k / 10 }
+    let d = "$k"
+    if e >= -4 { return "0.${"0".repeat((-1 - e).to_u64())}$d" }
+    let low = if e > -10 { "0" } else { "" }
+    "${d[0..1]}${if d.len() > 1 { "." } else { "" }}${d[1..]}e-$low${0 - e}"
+}
+
+fn cmd_bf_debug(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Bloom)? ?? fail Bad { msg: NOT_FOUND }
+    let f = s.sketches.blooms.items[s.hid(c.db, i)]
+    o.arr(1 + f.layers.len())
+    o.bulk("size:${f.size}")
+    for l in f.layers {
+        o.bulk("bytes:${l.bits.len()} bits:${l.bits.len() * 8} hashes:${l.hashes} hashwidth:${if (f.opts & B_WIDE) != 0 { 64u64 } else { 32u64 }} capacity:${l.room} size:${l.size} ratio:${short_float(l.error)}")
+    }
+}
+
+fn cmd_bf_scandump(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Bloom)? ?? fail Bad { msg: NOT_FOUND }
+    let at = parse_int(a.get(2)) ?? fail Bad { msg: "Second argument must be numeric" }
+    let f = s.sketches.blooms.items[s.hid(c.db, i)]
+    o.arr(2)
+    if at == 0 { o.int(1); o.bulk(f.header()); return }
+    let p: Option<(u64, u64)> = if at > 0 { f.piece((at - 1).to_u64()) } else { .None }
+    let .Some(x) = p else { o.int(0); o.bulk(b""); return }
+    let n = std.num.min(f.layers[x.0].bits.len() - x.1, PIECE)
+    o.len(at.to_u64() + n)
+    o.bulk(f.layers[x.0].bits.view_range(x.1, x.1 + n))
+}
+
+fn cmd_bf_loadchunk(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = parse_int(a.get(2)) ?? fail Bad { msg: "ERR Second argument must be numeric" }
+    let d = a.get(3)
+    let k = key_at(c.h, a, 1)
+    let bad: str = "ERR received bad data"
+    let hit = s.edit(mut c, k, .Bloom)?
+    let i: u64 = 0
+    if hit is .Some(e) {
+        i = e
+        if at <= 0 || at.to_u64() < d.len() { fail Bad { msg: move bad } }
+        let id = s.hid(c.db, i)
+        let from = at.to_u64() - d.len()
+        let p: Option<(u64, u64)> = if from > 0 { s.sketches.blooms.items[id].piece(from - 1) } else { .None }
+        let .Some(x) = p else { fail Bad { msg: "ERR invalid offset - no link found" } }
+        if d.len() > s.sketches.blooms.items[id].layers[x.0].bits.len() - x.1 { fail Bad { msg: "ERR invalid chunk - Too big for current filter" } }
+        s.sketches.blooms.items[id].layers[x.0].bits.copy_from_slice(x.1, d, 0, d.len())
+    } else {
+        if at != 1 { fail Bad { msg: NOT_FOUND } }
+        let n: u64 = 0
+        for j in 0..(std.num.max(d.len(), 20) - 20) / 53 { n = std.num.min(n + std.num.min(std.bytes.load_u64_le(d, 20 + j * 53), MOST_ROOM), MOST_ROOM) }
+        if !s.roomy(c, n) { fail Bad { msg: move bad } }
+        let .Some(f) = bloom_from(d) else { fail Bad { msg: move bad } }
+        let id = s.sketches.blooms.put(move f)
+        i = s.make(mut c, k, .Bloom, b"", id)
+    }
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}

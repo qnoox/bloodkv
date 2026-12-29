@@ -59,3 +59,37 @@ DELIFEQ key old
 ```
 
 Both as in Valkey. For anything larger there are `WATCH`, `MULTI` and `EXEC`, and scripts.
+
+## Have I seen this before?
+
+Keep every id in a set, and a million of them take some 70 MB. A **Bloom filter** does it in 2 MB, and is wrong once in a thousand times, to one side only:
+
+```
+BF.RESERVE seen:mail 0.001 1000000    1 error in 1000, for a million ids
+BF.ADD seen:mail msg:81723            → 1, new: handle it
+BF.ADD seen:mail msg:81723            → 0, seen before: skip it
+```
+
+- **"No" is certain, "yes" is nearly so.** What was added is always found. About one new id in a thousand is taken for one that was seen. Where that must not happen, take the `yes` as a reason to look it up properly, which is then rare.
+- **`BF.ADD` asks and adds in one step,** so two workers with the same message cannot both get a 1.
+- **Reserve what you expect.** A filter that gets more grows by itself, but every part it grows by has to be asked, too. One that begins with room for 50 and grows to thousands is also wrong more often than it was asked to be. This is the same in Redis.
+- **Forget by time:** a filter a day, `BF.ADD seen:2026-12-29 ...` with `EXPIRE`, and ask those of today and yesterday.
+- **To take things out again,** there are cuckoo filters: `CF.ADD`, `CF.DEL`. Only delete what was added, or something else may vanish.
+
+There are more questions that need no exact answer:
+
+```
+CMS.INITBYPROB hits 0.001 0.01        how often was each of a million pages opened?
+CMS.INCRBY hits /home 1 /blog 3
+CMS.QUERY hits /home                  → 1. Never too low, and at most 0.1% of all hits too high, 99 times in 100
+
+TOPK.RESERVE trending 10              which are the ten that come up most?
+TOPK.ADD trending red blue red        → for each, what it pushed off the list
+TOPK.LIST trending WITHCOUNT          → red 2 blue 1
+
+TDIGEST.CREATE latency                how slow are the slowest 1%?
+TDIGEST.ADD latency 12.1 9.8 240
+TDIGEST.QUANTILE latency 0.5 0.99     → 12.1 240
+```
+
+How much they take does not depend on how much goes in: 56 KB for the counts above, at most 10 KB for the t-digest. All of these commands are those of RedisBloom, so its client libraries work.

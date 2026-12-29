@@ -114,6 +114,8 @@ FAMILIES = [fuzz.STRINGS, fuzz.BITS, fuzz.LISTS, fuzz.HASHES, fuzz.SETS, fuzz.ZS
 def command():
     family = R.choice(FAMILIES)
     c = R.choice(family)()
+    # What theirs sends to its replicas by itself is no command for its clients.
+    if "_" in c[0]: return ["PING"]
     # What is broken afterwards need not be broken in the same way.
     if family in (fuzz.STRINGS, fuzz.BITS): c = [x for x in c if not (isinstance(x, str) and len(x) == 2 and x[0] == "p")] + (["s1"] if len(c) == 1 else [])
     # When this fails, Redis 7 creates the key all the same, and does not tell its replicas.
@@ -141,6 +143,15 @@ def writer(a, stop, count):
         if R.random() < 0.3: time.sleep(R.random() * 0.01)
 
 
+ITEMS = ["i%d" % i for i in range(400)]
+# What there is to ask. A t-digest says more or less the same: which of its points are merged when hangs on what is
+# read, and theirs does not tell its replicas what is read.
+ESTIMATES = {
+    "MBbloom--": [["BF.DEBUG"], ["BF.MEXISTS", *ITEMS]], "MBbloomCF": [["CF.INFO"], ["CF.MEXISTS", *ITEMS]], "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY", *ITEMS]],
+    "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT", *ITEMS]], "TDIS-TYPE": [["TDIGEST.MIN"], ["TDIGEST.MAX"], ["TDIGEST.RANK", 1e308]],
+}
+
+
 def look(c, k, kinds):
     t = c.call("TYPE", k)
     if t == "stream":
@@ -156,6 +167,8 @@ def look(c, k, kinds):
         names = sorted(r[::2])
         body = sorted(zip(r[::2], r[1::2]))
         if "hpexpiretime" in kinds: body = [body, c.call("HPEXPIRETIME", k, "FIELDS", len(names), *names)]
+    elif t in ESTIMATES:
+        body = [fuzz.norm(q, c.call(q[0], k, *q[1:])) for q in ESTIMATES[t]]
     else:
         q = {"string": ["GET", k], "list": ["LRANGE", k, 0, -1], "set": ["SMEMBERS", k], "zset": ["ZRANGE", k, 0, -1, "WITHSCORES"]}.get(t)
         body = c.call(*q) if q else None
@@ -207,6 +220,7 @@ c = Node("replica", BIN, "--threads", "2", "--replicaof", "127.0.0.1", b.port)
 ca = a.start()
 kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL") if x}
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
+if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
 stop, count = threading.Event(), [0]
 ws = [threading.Thread(target=writer, args=(a, stop, count), daemon=True) for _ in range(3)]
 for w in ws: w.start()

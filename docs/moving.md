@@ -54,7 +54,8 @@ If the connection breaks, or BloodKV loses it for a while, it goes on where it w
 Not along come:
 
 - **Settings and users.** BloodKV reads the same config file, and the same `ACL SETUSER` lines.
-- **What does not exist here:** the data of modules other than JSON and vector sets, and commands and kinds of values that Redis or Valkey got lately. The server names each of them once in its output, counts all of them, and goes on.
+- **What does not exist here:** the data of modules other than JSON, vector sets and RedisBloom, and commands and kinds of values that Redis or Valkey got lately. The server names each of them once in its output, counts all of them, and goes on.
+- **When somebody read a t-digest.** That decides which of its points are merged, and Redis does not tell its replicas. So quantiles may differ a little, as they do between Redis and its own replicas.
 - **`SCRIPT LOAD`.** Client libraries send a script again by themselves when a server does not know it.
 
 What BloodKV held before is gone when it begins to follow, though [`ASOF`](time-travel.md) can still look at it.

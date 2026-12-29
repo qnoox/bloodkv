@@ -138,7 +138,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [303 commands](docs/commands.md), no modules to install for JSON or vectors.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [358 commands](docs/commands.md), no modules to install for JSON, vectors or Bloom filters.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -152,6 +152,7 @@ curl localhost:6379/json.get/user:1/name
 | `FETCH` `FILL` | A cache in which one caller computes and the rest wait, instead of a stampede |
 | `JSON.SET` `JSON.GET` … | Documents, with JSONPath |
 | `VADD` `VSIM` … | Vector search, with filters on attributes |
+| `BF.ADD` `TOPK.ADD` `TDIGEST.ADD` … | "Have I seen this before?", the most frequent, the slowest 1%: of millions, in very little memory |
 
 **[One port for everything.](docs/http.md)** The Redis protocol, commands over HTTP in the shape of Upstash's API, live events for browsers, `/metrics` for Prometheus, and `/mcp` for AI agents, who get a memory with an undo button:
 

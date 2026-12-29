@@ -9,7 +9,8 @@
 #   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
-#            replica that has to end up with the same data, and moving over from that server while it is written to
+#            replica that has to end up with the same data, and moving over from that server while it is written to.
+#            BLOOM="path/to/redis-server path/to/redisbloom.so", both of Redis 8, compares filters and estimates, too
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
@@ -53,6 +54,18 @@ fuzz() {
   echo strings bits lists hashes sets zsets generic streams geo hll small scripts acl | tr ' ' '\n' | nl -v0 | xargs -P 4 -L 1 bash -c \
     'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
+  if [ -n "${BLOOM:-}" ]; then
+    local bloom d; read -r -a bloom <<< "$BLOOM"; d=$(port)
+    local module=(--enable-debug-command local --loadmodule "${bloom[1]}")
+    "${bloom[0]}" --port "$d" --save '' "${module[@]}" > "$out/fuzz-bloom.txt" 2>&1 & local bloomed=$!
+    sleep 1
+    for f in filters sketches digests; do
+      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f || r=1
+      grep -q " 0 kinds" "$out/fuzz-$f.txt" || r=1
+    done
+    kill $bloomed; wait $bloomed 2> /dev/null
+    file moving-bloom python3 tests/moving.py "$bin" "${bloom[0]}" "${MOVING_SECONDS:-20}" "$RANDOM" -- "${module[@]}" || r=1
+  else echo "filters, sketches and digests left out: BLOOM does not say where a Redis 8 with that module is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
   file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" || r=1

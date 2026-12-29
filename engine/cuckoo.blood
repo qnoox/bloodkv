@@ -1,0 +1,407 @@
+/// Cuckoo filters: like a Bloom filter, but what was added can be taken out again, and counted. Of
+/// each thing one byte is kept, in one of two buckets that follow from the thing itself.
+namespace engine
+
+pub struct Cuckoo {
+    tables: Vec<Vec<u8>> // each has `slots` bytes for every bucket
+    buckets: u64         // in the first table, a power of two
+    slots: u64           // bytes in a bucket
+    tries: u32           // how many bytes may be moved to make room for one
+    growth: u32          // each table has as many times more buckets; 0 when there is only one, for good
+    items: u64
+    gone: u64            // taken out since the tables were last tidied
+    bytes: u64
+}
+
+pub fn Cuckoo.new() -> Cuckoo { Cuckoo { tables: [], buckets: 0, slots: 0, tries: 0, growth: 0, items: 0, gone: 0, bytes: 0 } }
+
+fn Cuckoo.mem(f: Cuckoo) -> u64 { block(f.tables.cap() * 24) + f.bytes }
+
+/// A single command does not add more tables than this: every one more has to be looked through.
+const MOST_TABLES: u64 = 1024
+
+fn power_from(n: u64) -> u64 { let p: u64 = 1; while p < n { p = p * 2 }; p }
+
+/// The other bucket for a byte. Going there twice leads back.
+@overflow(wrap)
+fn beyond(fp: u8, h: u64) -> u64 { h ^ (fp.to_u64() * 0x5bd1_e995) }
+
+fn mark_of(h: u64) -> u8 { (h % 255 + 1).to_u8() }
+
+/// Where the byte `x` lies in the bucket that starts at `at`.
+@inline
+fn in_bucket(t: Vec<u8>, at: u64, slots: u64, x: u8) -> Option<u64> {
+    for i in at..at + slots { if t[i] == x { return .Some(i) } }
+    .None
+}
+
+@inline
+fn Cuckoo.at(f: Cuckoo, t: u64, h: u64) -> u64 { (h % (f.tables[t].len() / f.slots)) * f.slots }
+
+/// The first place in either bucket of table `t` that holds `x`; 0 is a free one.
+fn Cuckoo.seek(f: Cuckoo, t: u64, h: u64, fp: u8, x: u8) -> Option<u64> {
+    if in_bucket(f.tables[t], f.at(t, h), f.slots, x) is .Some(i) { return .Some(i) }
+    in_bucket(f.tables[t], f.at(t, beyond(fp, h)), f.slots, x)
+}
+
+fn Cuckoo.has(f: Cuckoo, h: u64) -> bool {
+    let fp = mark_of(h)
+    for t in 0..f.tables.len() { if f.seek(t, h, fp, fp).is_some() { return true } }
+    false
+}
+
+fn Cuckoo.count(f: Cuckoo, h: u64) -> u64 {
+    let fp = mark_of(h)
+    let n: u64 = 0
+    for t in 0..f.tables.len() {
+        for at in [f.at(t, h), f.at(t, beyond(fp, h))] { for i in at..at + f.slots { if f.tables[t][i] == fp { n += 1 } } }
+    }
+    n
+}
+
+/// One more table, larger than the last. False when it would be too large.
+fn Cuckoo.extend(mut f: Cuckoo) -> bool {
+    let n = f.buckets * f.slots
+    if f.growth != 1 { for _ in 0..f.tables.len() { n = n * f.growth.to_u64(); if n == 0 || n > MOST_ROOM { return false } } }
+    if f.bytes + n > MOST_ROOM { return false }
+    let t: Vec<u8> = Vec.filled(n, 0)
+    f.bytes += block(t.cap())
+    f.tables.push(move t)
+    true
+}
+
+/// What became of adding: 1 it is in, -1 there is no room, -2 there is no room and no memory for more.
+fn Cuckoo.add(mut f: Cuckoo, h: u64) -> i64 {
+    let fp = mark_of(h)
+    let t = f.tables.len()
+    while t > 0 {
+        t -= 1
+        if f.seek(t, h, fp, 0) is .Some(i) { f.tables[t][i] = fp; f.items += 1; return 1 }
+    }
+    if f.push_out(h, fp) { f.items += 1; return 1 }
+    if f.growth == 0 { return -1 }
+    if f.tables.len() >= MOST_TABLES || !f.extend() { return -2 }
+    let i = f.at(f.tables.len() - 1, h)
+    f.tables[f.tables.len() - 1][i] = fp
+    f.items += 1
+    1
+}
+
+/// Puts a byte in the place of another, that one in its other bucket, and so on until one finds a
+/// free place. When none does, everything goes back to where it was.
+fn Cuckoo.push_out(mut f: Cuckoo, h: u64, first: u8) -> bool {
+    let t = f.tables.len() - 1
+    let n = f.tables[t].len() / f.slots
+    let fp = first
+    let b = h % n
+    let j: u64 = 0
+    for _ in 0..f.tries {
+        let was = f.tables[t][b * f.slots + j]
+        f.tables[t][b * f.slots + j] = fp
+        fp = was
+        b = beyond(fp, b) % n
+        if in_bucket(f.tables[t], b * f.slots, f.slots, 0) is .Some(i) { f.tables[t][i] = fp; return true }
+        j = (j + 1) % f.slots
+    }
+    for _ in 0..f.tries {
+        j = (j + f.slots - 1) % f.slots
+        b = beyond(fp, b) % n
+        let was = f.tables[t][b * f.slots + j]
+        f.tables[t][b * f.slots + j] = fp
+        fp = was
+    }
+    false
+}
+
+fn Cuckoo.remove(mut f: Cuckoo, h: u64) -> bool {
+    let fp = mark_of(h)
+    let t = f.tables.len()
+    while t > 0 {
+        t -= 1
+        let .Some(i) = f.seek(t, h, fp, fp) else { continue }
+        f.tables[t][i] = 0
+        f.items = f.items.wrapping_sub(1)
+        f.gone += 1
+        if f.tables.len() > 1 && f.gone.to_f64() > f.items.to_f64() * 0.1 { f.tidy(false) }
+        return true
+    }
+    false
+}
+
+/// Moves what is in later tables into earlier ones, and drops the last one while it is empty. Stops
+/// at the first table that cannot be emptied, unless it is to try `all`.
+fn Cuckoo.tidy(mut f: Cuckoo, all: bool) {
+    let t = f.tables.len()
+    while t > 1 {
+        t -= 1
+        let left = false
+        let i: u64 = 0
+        let n = f.tables[t].len()
+        while i < n {
+            // Most of a table that can be emptied is empty.
+            if i + 8 <= n && std.bytes.load_u64_le(f.tables[t], i) == 0 { i += 8; continue }
+            let fp = f.tables[t][i]
+            if fp != 0 { if f.move_down(t, i, fp) { f.tables[t][i] = 0 } else { left = true } }
+            i += 1
+        }
+        if !left && t == f.tables.len() - 1 { if f.tables.try_pop() is .Some(x) { f.bytes -= block(x.cap()) } }
+        if left && !all { break }
+    }
+    f.gone = 0
+}
+
+/// Finds a place for one byte in a table before `t`. It has no more buckets, so the number of the
+/// bucket is all that has to be known of the hash.
+fn Cuckoo.move_down(mut f: Cuckoo, t: u64, i: u64, fp: u8) -> bool {
+    for j in 0..t { if f.seek(j, i / f.slots, fp, 0) is .Some(x) { f.tables[j][x] = fp; return true } }
+    false
+}
+
+fn Cuckoo.sound(f: Cuckoo) -> bool {
+    let n = f.tables.len()
+    n > 0 && n <= 65_535 && f.slots >= 1 && f.slots <= 255 && f.tries >= 1 && f.tries <= 65_535 && f.growth <= 32_768 && (f.growth > 0 || n == 1) && f.buckets > 0 && f.buckets & (f.buckets - 1) == 0
+}
+
+fn Cuckoo.dump(f: Cuckoo, mut b: std.bytes.Bytes) {
+    push_varint(mut b, f.buckets)
+    push_varint(mut b, f.slots)
+    push_varint(mut b, f.tries.to_u64())
+    push_varint(mut b, f.growth.to_u64())
+    push_varint(mut b, f.items)
+    push_varint(mut b, f.gone)
+    push_varint(mut b, f.tables.len())
+    for t in f.tables { push_varint(mut b, t.len()); put_sparse(mut b, t) }
+}
+
+fn load_cuckoo(d: [u8], mut at: u64, most: u64) -> Option<Cuckoo> {
+    let f = Cuckoo.new()
+    f.buckets = read_varint(d, mut at)
+    f.slots = read_varint(d, mut at)
+    f.tries = take_u32(d, mut at)
+    f.growth = take_u32(d, mut at)
+    f.items = read_varint(d, mut at)
+    f.gone = read_varint(d, mut at)
+    let n = read_varint(d, mut at)
+    for _ in 0..n {
+        let bytes = read_varint(d, mut at)
+        if at == std.u64.MAX || !f.fits(bytes, most) { return .None }
+        let t = take_sparse(d, mut at, bytes)
+        if at == std.u64.MAX { return .None }
+        f.bytes += block(t.cap())
+        f.tables.push(move t)
+    }
+    if at == std.u64.MAX || !f.sound() { return .None }
+    .Some(move f)
+}
+
+/// Whether a table of `n` bytes can be one of this filter.
+fn Cuckoo.fits(f: Cuckoo, n: u64, most: u64) -> bool { f.slots >= 1 && f.slots <= 255 && n > 0 && n % f.slots == 0 && n <= most && f.bytes + n <= most }
+
+const CF_HEADER: u64 = 38
+
+fn Cuckoo.header(f: Cuckoo) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(CF_HEADER)
+    b.push_u64_le(f.items)
+    b.push_u64_le(f.buckets)
+    b.push_u64_le(f.gone)
+    b.push_u64_le(f.tables.len())
+    b.push_u16_le(f.slots.to_u16())
+    b.push_u16_le(f.tries.to_u16())
+    b.push_u16_le(f.growth.to_u16())
+    b
+}
+
+/// An empty filter of the shape that a header describes. `most` is the room it may take.
+fn cuckoo_from(d: [u8], most: u64) -> Option<Cuckoo> {
+    let f = Cuckoo {
+        tables: [], items: std.bytes.load_u64_le(d, 0), buckets: std.bytes.load_u64_le(d, 8), gone: std.bytes.load_u64_le(d, 16), slots: std.bytes.load_u16_le(d, 32).to_u64(),
+        tries: std.bytes.load_u16_le(d, 34).to_u32(), growth: std.bytes.load_u16_le(d, 36).to_u32(), bytes: 0
+    }
+    let n = std.bytes.load_u64_le(d, 24)
+    if n == 0 || n > 65_535 || f.buckets == 0 || f.buckets > MOST_ROOM || f.slots == 0 || f.slots > 255 { return .None }
+    for _ in 0..n { if !f.extend() || f.bytes > most { return .None } }
+    if !f.sound() { return .None }
+    .Some(move f)
+}
+
+// ---- commands ----
+
+fn Shard.new_cuckoo(mut s: Shard, mut c: Call, k: K, room: u64, slots: u64, tries: u32, growth: u32) -> u64 fails { Bad } {
+    let f = Cuckoo.new()
+    f.buckets = power_from(room / slots)
+    f.slots = slots
+    f.tries = tries
+    f.growth = if growth == 0 { 0 } else { power_from(growth.to_u64()).to_u32() }
+    if !s.roomy(c, f.buckets * slots) || !f.extend() { fail Bad { msg: "ERR Insufficient memory to create filter" } }
+    let id = s.sketches.cuckoos.put(move f)
+    s.make(mut c, k, .Cuckoo, b"", id)
+}
+
+fn cmd_cf_reserve(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    if a.n() % 2 == 0 { fail few(a) }
+    let room = parse_int(a.get(2)) ?? fail Bad { msg: "Bad capacity" }
+    let names: [str; 3] = ["MAXITERATIONS", "BUCKETSIZE", "EXPANSION"]
+    let words: [str; 3] = ["maxiterations", "bucketsize", "expansion"]
+    let least: [i64; 3] = [1, 1, 0]
+    let most: [i64; 3] = [65_535, 255, 32_768]
+    let v: [i64; 3] = [20, 2, 1]
+    for i in 0..3 {
+        let .Some(at) = arg_at(a, words[i]) else { continue }
+        let x: Option<i64> = if at + 1 < a.n() { parse_int(a.get(at + 1)) } else { .None }
+        v[i] = x ?? fail Bad { msg: "Couldn't parse ${names[i]}" }
+        if v[i] < least[i] || v[i] > most[i] { fail Bad { msg: "${names[i]}: value must be in the range [${least[i]}, ${most[i]}]" } }
+    }
+    if v[1] * 2 > room || room > 1_073_741_824 { fail Bad { msg: "Capacity must be in the range [2 * BUCKETSIZE, 1073741824]" } }
+    let k = key_at(c.h, a, 1)
+    s.vacant(mut c, k, .Cuckoo)?
+    let i = s.new_cuckoo(mut c, k, room.to_u64(), v[1].to_u64(), v[0].to_u32(), v[2].to_u32())?
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}
+
+/// Adds the arguments from `from` on, with `once` only those that do not seem to be there. `room` is
+/// for how many things to make a filter when there is none.
+fn Shard.cf_put(mut s: Shard, mut c: Call, a: Args, from: u64, room: Option<u64>, once: bool, many: bool, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let hit = s.edit(mut c, k, .Cuckoo)?
+    let i: u64 = 0
+    let news = hit.is_none()
+    if hit is .Some(e) { i = e } else {
+        let .Some(n) = room else { fail Bad { msg: NOT_FOUND } }
+        i = s.new_cuckoo(mut c, k, n, 2, 20, 1)?
+    }
+    let id = s.hid(c.db, i)
+    if s.sketches.cuckoos.items[id].tables.len() >= 32 { fail Bad { msg: "Maximum expansions reached" } }
+    if many { o.arr(a.n() - from) }
+    for j in from..a.n() {
+        let h = murmur(a.get(j), 0)
+        let r: i64 = 0
+        if !once || !s.sketches.cuckoos.items[id].has(h) { r = s.sketches.cuckoos.items[id].add(h) }
+        if r > 0 { news = true }
+        if r < 0 && !many { o.err(if r == -1 { "Filter is full" } else { "ERR Insufficient memory" }) }
+        else if o.v3 && !(once && many) { o.flag(r > 0) } else { o.int(std.num.max(r, -1)) }
+    }
+    if news { s.changed(mut c, i, 0, "") }
+}
+
+fn cmd_cf_insert(mut s: Shard, mut c: Call, a: Args, mut o: Out, once: bool) fails { Bad } {
+    let room: Option<u64> = .Some(1024)
+    let make = true
+    let at: u64 = 2
+    while at < a.n() {
+        let l = lower_at(a.get(at), 0)
+        if l == 'i' {
+            if at + 1 == a.n() { fail few(a) }
+            return s.cf_put(mut c, a, at + 1, if make { room } else { .None }, once, true, mut o)?
+        } else if l == 'n' { make = false } else if l == 'c' {
+            at += 1
+            if at == a.n() { fail few(a) }
+            let n = parse_int(a.get(at)) ?? fail Bad { msg: "Bad capacity" }
+            if n < 4 || n > 1_073_741_824 { fail Bad { msg: "Capacity must be in the range [cf-bucket-size * 2, 1073741824]" } }
+            room = .Some(n.to_u64())
+        } else { fail Bad { msg: "Unknown argument received" } }
+        at += 1
+    }
+    fail few(a)
+}
+
+fn cmd_cf_exists(mut s: Shard, mut c: Call, a: Args, mut o: Out, many: bool) {
+    let hit = try { s.look(mut c, key_at(c.h, a, 1), .Cuckoo)? } catch { Bad { .. } => .None }
+    if many { o.arr(a.n() - 2) }
+    for j in 2..a.n() {
+        let .Some(i) = hit else { o.flag(false); continue }
+        o.flag(s.sketches.cuckoos.items[s.hid(c.db, i)].has(murmur(a.get(j), 0)))
+    }
+}
+
+fn cmd_cf_count(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
+    let hit = try { s.look(mut c, key_at(c.h, a, 1), .Cuckoo)? } catch { Bad { .. } => .None }
+    let .Some(i) = hit else { o.int(0); return }
+    o.len(s.sketches.cuckoos.items[s.hid(c.db, i)].count(murmur(a.get(2), 0)))
+}
+
+fn cmd_cf_del(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let hit = try { s.edit(mut c, key_at(c.h, a, 1), .Cuckoo)? } catch { Bad { .. } => .None }
+    let .Some(i) = hit else { fail Bad { msg: "Not found" } }
+    let id = s.hid(c.db, i)
+    let gone = s.sketches.cuckoos.items[id].remove(murmur(a.get(2), 0))
+    if gone { s.changed(mut c, i, 0, "") }
+    o.flag(gone)
+}
+
+fn cmd_cf_compact(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let hit = try { s.edit(mut c, key_at(c.h, a, 1), .Cuckoo)? } catch { Bad { .. } => .None }
+    let .Some(i) = hit else { fail Bad { msg: "Cuckoo filter was not found" } }
+    let id = s.hid(c.db, i)
+    s.sketches.cuckoos.items[id].tidy(true)
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}
+
+fn cmd_cf_info(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Cuckoo)? ?? fail Bad { msg: NOT_FOUND }
+    let f = s.sketches.cuckoos.items[s.hid(c.db, i)]
+    let size: u64 = 40
+    for t in f.tables { size += 16 + t.len() }
+    let names: [str; 8] = ["Size", "Number of buckets", "Number of filters", "Number of items inserted", "Number of items deleted", "Bucket size", "Expansion rate", "Max iterations"]
+    let v: [u64; 8] = [size, f.buckets, f.tables.len(), f.items, f.gone, f.slots, f.growth.to_u64(), f.tries.to_u64()]
+    o.map(8)
+    for j in 0..8 { o.simple(names[j]); o.len(v[j] & 0x7fff_ffff_ffff_ffff) }
+}
+
+fn cmd_cf_debug(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let i = s.look(mut c, key_at(c.h, a, 1), .Cuckoo)? ?? fail Bad { msg: NOT_FOUND }
+    let f = s.sketches.cuckoos.items[s.hid(c.db, i)]
+    o.bulk("bktsize:${f.slots} buckets:${f.buckets} items:${f.items} deletes:${f.gone} filters:${f.tables.len()} max_iterations:${f.tries} expansion:${f.growth}")
+}
+
+fn cmd_cf_scandump(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = parse_int(a.get(2)) ?? -1
+    if at < 0 { fail Bad { msg: "Invalid position" } }
+    let i = s.look(mut c, key_at(c.h, a, 1), .Cuckoo)? ?? fail Bad { msg: NOT_FOUND }
+    let f = s.sketches.cuckoos.items[s.hid(c.db, i)]
+    o.arr(2)
+    if f.items == 0 { o.int(0); o.nil(); return }
+    if at == 0 { o.int(1); o.bulk(f.header()); return }
+    let left = at.to_u64() - 1
+    for t in f.tables {
+        if left >= t.len() { left -= t.len(); continue }
+        // A table that fits into one piece goes out whole, wherever in it the position is.
+        let from = if t.len() <= PIECE { 0 } else { left }
+        let n = std.num.min(t.len() - from, PIECE)
+        o.len(at.to_u64() + n)
+        o.bulk(t.view_range(from, from + n))
+        return
+    }
+    o.int(0)
+    o.nil()
+}
+
+fn cmd_cf_loadchunk(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let at = parse_int(a.get(2)) ?? 0
+    if at == 0 { fail Bad { msg: "Invalid position" } }
+    let d = a.get(3)
+    let k = key_at(c.h, a, 1)
+    let hit = s.edit(mut c, k, .Cuckoo)?
+    let i: u64 = 0
+    if at == 1 {
+        if hit.is_some() { fail Bad { msg: TAKEN } }
+        if d.len() != CF_HEADER { fail Bad { msg: "Invalid header" } }
+        let most = if c.replay || s.cfg.most == 0 { MOST_ROOM } else { s.cfg.most }
+        let .Some(f) = cuckoo_from(d, most) else { fail Bad { msg: "Couldn't create filter!" } }
+        let id = s.sketches.cuckoos.put(move f)
+        i = s.make(mut c, k, .Cuckoo, b"", id)
+    } else {
+        i = hit ?? fail Bad { msg: NOT_FOUND }
+        let id = s.hid(c.db, i)
+        let wrong: str = "Couldn't load chunk!"
+        if d.len() == 0 || at <= 0 || at.to_u64() - 1 < d.len() { fail Bad { msg: move wrong } }
+        let left = at.to_u64() - 1 - d.len()
+        let t: u64 = 0
+        while t < s.sketches.cuckoos.items[id].tables.len() && left >= s.sketches.cuckoos.items[id].tables[t].len() { left -= s.sketches.cuckoos.items[id].tables[t].len(); t += 1 }
+        if t == s.sketches.cuckoos.items[id].tables.len() || d.len() > s.sketches.cuckoos.items[id].tables[t].len() - left { fail Bad { msg: move wrong } }
+        s.sketches.cuckoos.items[id].tables[t].copy_from_slice(left, d, 0, d.len())
+    }
+    s.changed(mut c, i, 0, "")
+    o.ok()
+}

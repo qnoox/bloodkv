@@ -13,6 +13,7 @@ pub fn kind_name(k: Kind) -> str {
         .Vectors => "vectorset"
         .Jobs => "jobs"
         .Lock => "lock"
+        .Bloom | .Cuckoo | .Grid | .Top | .Digest => sketch_name(k)
     }
 }
 
@@ -243,7 +244,7 @@ pub fn Shard.scan_keys(mut s: Shard, mut c: Call, a: Args, q: ScanOpts, cur: u64
         at -= 1
         left -= 1
         let e = s.ks[c.db].ents[at]
-        if q.kind > 0 && !ieq(kind_name(e.kind), a.get(q.kind)) { if !(e.kind == .Json && ieq(a.get(q.kind), b"rejson-rl")) { continue } }
+        if q.kind > 0 && !ieq(a.get(q.kind), lower(kind_name(e.kind))) { continue }
         if q.pat > 0 && !glob(a.get(q.pat), Keyed.key(e), false) { continue }
         // The last entry moves into the gap; it has been visited already.
         if e.exp != 0 && e.exp <= c.now { s.expire_at(mut c, at); continue }
@@ -273,6 +274,7 @@ fn encoding(s: Shard, db: u64, i: u64) -> str {
         .Vectors => "vectors"
         .Jobs => "jobs"
         .Lock => "lock"
+        .Bloom | .Cuckoo | .Grid | .Top | .Digest => "raw"
     }
 }
 
@@ -307,9 +309,26 @@ pub fn cmd_memory_usage(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
 
 fn cmd_dump(mut s: Shard, mut c: Call, a: Args, mut o: Out) {
     let .Some(i) = s.find(mut c, key_at(c.h, a, 1)) else { o.nil(); return }
+    // What goes out of a t-digest are merged points, so this is a way of reading it.
+    if s.ks[c.db].ents[i].kind == .Digest { s.settle_points(c, (i, s.hid(c.db, i))) }
     o.bulk(s.payload(c.db, i))
 }
 
+
+/// Makes a key of a payload that came whole. The inner `None`: it says that there is nothing in it.
+fn Shard.load_payload(mut s: Shard, mut c: Call, k: K, d: [u8]) -> Option<Option<u64>> {
+    let n = d.len() - 10
+    let at: u64 = 0
+    if std.bytes.load_u16_le(d, n) == DUMP_VERSION {
+        // A few bytes can say that there are gigabytes of zeros.
+        s.sketches.most = if c.replay { 0 } else { s.cfg.most }
+        let got = s.load_value(mut c, k, d[0..n], mut at)
+        s.sketches.most = 0
+        return if got is .Some(e) { .Some(.Some(e)) } else { .None }
+    }
+    at = 1
+    try { .Some(s.load_rdb(mut c, k, d[0], d[0..n], mut at)?) } catch { Cut { .. } => .None }
+}
 
 fn cmd_restore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     let k = key_at(c.h, a, 1)
@@ -342,17 +361,17 @@ fn cmd_restore(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
     if !good_payload(d) { fail Bad { msg: move wrong } }
     let n = d.len() - 10
     if d[0] == 34 || d[0] == 35 { fail Bad { msg: "ERR members of sets do not run out here" } }
-    if old is .Some(e) { s.replace_at(mut c, e) }
-    let at: u64 = 0
-    let made: Option<u64> = .None
-    if std.bytes.load_u16_le(d, n) == DUMP_VERSION {
-        let .Some(e) = s.load_value(mut c, k, d[0..n], mut at) else { fail Bad { msg: "ERR Bad data format" } }
-        made = .Some(e)
-    } else {
-        at = 1
-        made = try { s.load_rdb(mut c, k, d[0], d[0..n], mut at)? } catch { Cut { .. } => fail Bad { msg: "ERR Bad data format" } }
+    // What was there is only let go of when the new value turns out to be good.
+    let kept: Option<Entry> = .None
+    if old is .Some(e) { s.before(c.db, e); kept = s.ks[c.db].remove(s.sk, e) }
+    let made = s.load_payload(mut c, k, d)
+    if made is .Some(e) { if e.is_none() && d[0] == 7 { made = .None } }
+    let .Some(got) = made else {
+        if kept.take() is .Some(e) { let _ = s.ks[c.db].add_h(s.sk, k.h, move e) }
+        fail Bad { msg: "ERR Bad data format" }
     }
-    let .Some(e) = made else { o.ok(); return }
+    if kept.take() is .Some(e) { s.let_go(mut c, move e, 0, "") }
+    let .Some(e) = got else { o.ok(); return }
     if ttl > 0 {
         let exp = if abs { ttl } else { ttl.checked_add(c.now) ?? std.i64.MAX }
         if exp <= c.now { s.replace_at(mut c, e); o.ok(); return }
