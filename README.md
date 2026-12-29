@@ -129,7 +129,7 @@ docker build -t bloodkv .
 docker run -p 6379:6379 -v bloodkv:/data bloodkv --requirepass secret
 ```
 
-The image is 25 MB, for x86 and ARM. `make portable` and `make static` build programs that run on [old Linux systems, on Alpine, or anywhere](docs/install.md).
+The image is 31 MB, 15 to download, for x86 and ARM. `make portable` and `make static` build programs that run on [old Linux systems, on Alpine, or anywhere](docs/install.md).
 
 </details>
 

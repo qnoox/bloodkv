@@ -93,7 +93,7 @@ docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
 docker exec -it NAME bloodkv cli
 ```
 
-The image is 25 MB: the program, the C library, OpenSSL, and the authorities that sign certificates. There is no shell and no package manager in it, and the server does not run as root. It is there for x86 and ARM.
+The image is 31 MB, 15 to download: the program, the C library, OpenSSL, and the authorities that sign certificates. There is no shell and no package manager in it, and the server does not run as root. It is there for x86 and ARM.
 
 `bloodkv cli --alive` is made for health checks. It ends with 0 as soon as the server answers anything, even that it wants a password or that it is still loading. Docker uses it by itself. For Kubernetes:
 
