@@ -3,7 +3,7 @@
 Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of what Redis 8 and Valkey 9 added](#what-redis-8-and-valkey-9-added). This is how that is tested, all of it by `tests/run.sh`:
 
 - **Valkey's own test suite.** 51 units of the suite of Valkey 8.0.6, about 2,840 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
-- **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey or Redis and compares every reply, in more than a dozen families of commands and in random Lua programs, and in six more next to a Redis with its modules. The newer commands are compared when the other one has them: with Redis 8.12 and Valkey 9.1 beside it there are no differences either, but for the few below. A run counts as passed at zero differences, and if a replica holds the same data in the end. It also listens to every event and to which keys a client's own copy went stale for. [`tests/crowd.py`](../tests/crowd.py) has five clients wait, subscribe, keep copies, run scripts and transactions at once, on both servers, and compares what each of them gets.
+- **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey or Redis and compares every reply, in more than a dozen families of commands and in random Lua programs, and in seven more next to a Redis with its modules, search included. The newer commands are compared when the other one has them: with Redis 8.12 and Valkey 9.1 beside it there are no differences either, but for the few below. A run counts as passed at zero differences, and if a replica holds the same data in the end. It also listens to every event and to which keys a client's own copy went stale for. [`tests/crowd.py`](../tests/crowd.py) has five clients wait, subscribe, keep copies, run scripts and transactions at once, on both servers, and compares what each of them gets.
 - **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
 
 | Language | Libraries |
@@ -65,7 +65,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 | **Sentinel** | [`bloodkv sentinel`](failover.md), or `--sentinel`, with the same config file, commands and events. It works together with those of Valkey and Redis, on either side. |
 | **Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
-| **Modules** | None can be loaded. JSON documents, vector sets and what RedisBloom has are built in: [Bloom and cuckoo filters, counts, top lists, t-digests](building-blocks.md#have-i-seen-this-before), and [time series](time-series.md). Search indexes are not there. |
+| **Modules** | None can be loaded. JSON documents, vector sets and what RedisBloom has are built in: [Bloom and cuckoo filters, counts, top lists, t-digests](building-blocks.md#have-i-seen-this-before), [time series](time-series.md) and [search](search.md), with [some differences](#search). `MODULE LIST` is empty. |
 | **Filters and estimates** | The same answers as RedisBloom, down to its false positives, and the same bytes in `BF.SCANDUMP`, `CF.SCANDUMP` and in .rdb files. Smaller limits: 2 GB for a value, 65,536 rows for `CMS` and `TOPK`, 1,000,000 for the `COMPRESSION` of a t-digest. With `maxmemory`, one that would not fit is refused. The `bf-*` and `cf-*` settings are not there; their defaults apply. Filters written by RedisBloom 1 cannot be read. |
 | **Time series** | The same answers as RedisTimeSeries 8.12, and the same bytes in .rdb files. Labels and rules work in every database, not only in the first one, and after `SWAPDB`, too. A reply can have 4,194,304 buckets with nothing in them (`EMPTY`), and `GROUPBY`, `TS.NRANGE` and `TS.NREVRANGE` can put 32 million samples together; beyond that there is an error. As in Redis, `DUMP` leaves out the rules. The settings `ts-num-threads`, `ts-libmr-protocol` and `ts-topology-events` are not there. |
 | **JSON paths** | Filters know `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~`, `&&`, `\|\|`, `!` and parentheses. What Redis 8 has added to them is not there: `in`, `size` and the like, arithmetic, and functions such as `length()`. |
@@ -76,3 +76,21 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 | **`CONFIG SET`** | `dir`, `databases`, `logfile` and `unixsocket` can only be given at start. `bind` never opens a server without a password to other machines, unless `protected-mode` is `no`. |
 | **Signals** | `SIGTERM` and `SIGINT` write everything down and stop, or go on if that fails, as Redis does. `shutdown-on-sigterm` and `shutdown-on-sigint` work. |
 | **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |
+
+## Search
+
+[Search](search.md) gives the same answers as the search module of Redis 8.12, in the same order and with the same scores, and mostly the same error texts. Random indexes, documents and queries are sent to both, `FT.EXPLAIN` included. This is different:
+
+| | |
+|---|---|
+| **Not there** | Vector fields, `FT.AGGREGATE` and `FT.HYBRID`; shapes (`GEOSHAPE`); synonyms, dictionaries, spelling and suggestions (`FT.SYN*`, `FT.DICT*`, `FT.SPELLCHECK`, `FT.SUG*`); `FT.PROFILE`; `HIGHLIGHT` and `SUMMARIZE`; `PHONETIC`, `FILTER` and `TEMPORARY` in `FT.CREATE`; `EXPLAINSCORE`. They give an error that says so. |
+| **Query language** | Always dialect 2. `DIALECT` 1, 3 and 4 are accepted and change nothing. |
+| **Languages** | Any can be given, but only English words are reduced to their stem. |
+| **Scores** | `BM25STD`, which is the default, `BM25STD.TANH`, `BM25STD.NORM` and `DOCSCORE`. With a pattern such as `lam*`, a document counts one of its words that fit, and it need not be the one RediSearch takes. |
+| **What is up to date** | Everything, always. In RediSearch, expired fields and documents can still be found for a while. A new index has a small number of documents at once and the rest from the background, as there. |
+| **Memory** | An index counts towards `maxmemory`, and keys are evicted for it. |
+| **Databases** | Indexes are in database 0, as in RediSearch. `FT.SEARCH` can be sent from any. `FLUSHDB` drops them only there. `ASOF` does not go with `FT.SEARCH`. |
+| **Rights** | To search, a user has to be allowed to read all prefixes of the index, by one and the same selector. `FT.DROPINDEX ... DD` needs the right to write them; in RediSearch, reading is enough. |
+| **Limits** | 64 text fields in an index (there 128), 1,024 fields. A word or tag counts up to 4,096 bytes. A query can be nested 200 levels deep. An answer can have 512 MB. |
+| **Settings** | `FT.CONFIG GET` answers, `FT.CONFIG SET` says that they are fixed. The `search-*` settings and the search section of `INFO` are not there. |
+| **.rdb files** | An index in a file from Redis is left out. Create it again after the import; it is built from the documents within seconds. |

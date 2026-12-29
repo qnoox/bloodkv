@@ -43,8 +43,8 @@ The best ones come first (BM25, with the weights of the fields), or in the order
 ## Good to know
 
 - **It is always up to date.** When `HSET` has answered, the next search knows. A document that is found matches at the moment it is handed over, also while others write, and what has run out is not found.
-- **Making one stops nobody.** `FT.CREATE` answers at once and takes in what is there in the background, some 100,000 small documents a second. `FT.INFO` says how far it is.
-- **It costs memory and some speed of writing.** About SIZE_NUMBER bytes for a document with a short text, a tag and a number, on top of the document. It counts towards `maxmemory`.
+- **Making one stops nobody.** `FT.CREATE` answers at once and takes in what is there in the background, some 70,000 small documents a second. `FT.INFO` says how far it is.
+- **It costs memory and some speed of writing.** About 280 bytes for a document with eight words, a tag and a number, on top of the document. It counts towards `maxmemory`.
 - **After a restart it is made again** from the documents; only its definition is on the disk. Replicas have it as well.
 - **A search ends.** After 500 ms, or `TIMEOUT`, it hands over what it has by then.
 - **Rights.** Who may not read all of an index's prefixes cannot search it.

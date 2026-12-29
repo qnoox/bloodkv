@@ -80,6 +80,20 @@ The log then names all these keys: `TS._WITH settings numkeys key ... command` s
 
 Both ends of a rule know each other by name. `RENAME` tells the other side; when a key is deleted, expires or is evicted, the other side finds out when it next looks for it, sees that nobody there knows of the rule, and drops its end.
 
+## Search
+
+**Every shard has an index of its own** for each `FT.CREATE`, over the documents that live in it (`engine/index.blood`). A write changes only what is behind the lock it holds anyway. A search visits one shard after the other, each for a short time, and puts the answers together (`engine/hunt.blood`).
+
+That raises two questions. *Is what it finds still true when it is handed over?* Each document has a number that every change to it renews. Before the contents of a document go into the answer, its number must be the one it had when it matched; if not, that shard is searched once more, and this time the contents are read under the same lock. So a document that is returned matches, and one that matched all the time is never missing. What is not promised is that all shards are seen at one moment: of two documents that change together in a transaction, a search can see one before and one after. *Are scores the same as with one large index?* Yes: the shards first add up how many documents have each word and how long they are, and only then does any of them count points.
+
+**One place knows of every change.** Whatever happens to a value ends in the same few functions of a shard, those that keep the memory count and wake those who wait. There, and where keys come and go, one branch asks whether there is an index at all. No command knows of it, whether it comes from a client, a script, the log or another server. Without an index nothing measurable changes; `HSET` of a field that no index has costs about a tenth more with one.
+
+**A definition is data, an index is not.** `FT.CREATE` is in the log and in snapshots, so replicas and `REVERT` have it as well. The index itself is made from the documents: after a start, and when it is new, a few documents at a time and each shard by itself, while others write (`Shard.index_some`). A document that is changed meanwhile goes in right then. All of this happens in database 0, the only one that is indexed, as in RediSearch.
+
+**In memory,** each word has the numbers of its documents as distances, one to three bytes each, with how often and in which fields. What a query finds in a shard is a row of bits, one per document, so `AND`, `OR` and `NOT` go 64 documents at a time. A document with eight words, a tag and a sortable number takes 277 bytes in the index, about half of what RediSearch reports for the same.
+
+**No search is endless.** Whatever takes time is paid for from an account that `TIMEOUT` fills, in steps rather than by a clock, as the engine has none. An empty account ends the search with what it has: less than there is, but nothing that does not match. No shard is held for more than about 30 ms, however long the time limit is; a common search holds one for far less than a millisecond. Queries can be nested 200 levels deep and have 65,536 parts.
+
 ## Tests
 
 `tests/run.sh build/bloodkv` runs all of it; name parts to run only those.
