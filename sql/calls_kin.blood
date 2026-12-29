@@ -1,0 +1,286 @@
+/// Which types go into which without being asked, and how a function is chosen by the types of its arguments.
+namespace sql
+
+fn is_literal_text(g: Given) -> bool { g.literal && g.type.kind == .Text }
+fn is_literal_whole(g: Given) -> bool { g.literal && is_whole(g.type.kind) }
+
+/// Whether the constant is a whole number that fits.
+fn whole_fits(g: Given, k: tables.Kind) -> bool {
+    let x = match g.v { .Some(v) => match v { .Int { v } => tables.wide(v), .Wide { v } => v, _ => return false }, _ => return false }
+    match k { .I128 => true, .U128 => !x.neg(), .U64 => x.hi == 0, _ => if x.small() is .Some(s) { let (l, h) = limits(k); s >= l && s <= h } else { false } }
+}
+
+/// How good a type is as a target: the lower, the better.
+fn worth(t: tables.Type) -> u64 {
+    match t.kind { .I64 => 101, .I32 => 102, .I128 => 103, .F64 => 104, .Decimal => 105, .StampNs => 119, .Stamp => 120, .StampMs => 121, .StampS => 122, .StampTz => 123, .Text => 149, .Json => 200, .List | .Array | .Struct | .Map | .Union => 160, _ => 110 }
+}
+
+/// Whether numbers of one type always go into the other, more or less.
+fn widens(a: tables.Kind, b: tables.Kind) -> bool {
+    if b == .F64 { return a != .F64 }
+    if b == .F32 { return a != .F64 && a != .F32 }
+    if b == .Decimal { return is_whole(a) }
+    if !is_whole(a) || !is_whole(b) { return false }
+    let (x, s) = size_of(a)
+    let (y, t) = size_of(b)
+    if s == t { y > x } else { t && y > x }
+}
+/// The bits of a whole number, and whether it has a sign.
+fn size_of(k: tables.Kind) -> (u64, bool) { match k { .I8 => (8, true), .I16 => (16, true), .I32 => (32, true), .I64 => (64, true), .I128 => (128, true), .U8 => (8, false), .U16 => (16, false), .U32 => (32, false), .U64 => (64, false), _ => (128, false) } }
+
+/// How far it is from one type to another without being asked: 0 for the same, more for worse, and nothing when somebody has to write CAST.
+pub fn cost(from: Given, to: tables.Type) -> Option<u64> {
+    let a: view tables.Type = from.type
+    if a == to { return .Some(0) }
+    if a.kind == .Nothing { return .Some(worth(to)) }
+    if is_literal_text(from) { return .Some(if to.kind == .Text { 1 } else { 20 }) }
+    if is_literal_whole(from) && is_whole(to.kind) { return if whole_fits(from, to.kind) { .Some(worth(to) - 90) } else if widens(a.kind, to.kind) { .Some(worth(to)) } else { .None } }
+    if a.kind == .Json { return if to.kind == .Text { .Some(1) } else if to.kind == .Union { of_member(from, to) } else { .None } }
+    if to.kind == .Json { return .Some(worth(to)) }
+    if to.kind == .Union { return of_member(from, to) }
+    if a.kind == .Decimal && to.kind == .Decimal { return .Some(1) }
+    if is_number(a.kind) && is_number(to.kind) { return if widens(a.kind, to.kind) { .Some(worth(to)) } else { .None } }
+    let ok = match (a.kind, to.kind) {
+        (.Date, .StampS) | (.Date, .StampMs) | (.Date, .Stamp) | (.Date, .StampNs) | (.Date, .StampTz) => true
+        (.StampS, .StampMs) | (.StampS, .Stamp) | (.StampS, .StampNs) | (.StampS, .StampTz) => true
+        (.StampMs, .Stamp) | (.StampMs, .StampNs) | (.StampMs, .StampTz) => true
+        (.Stamp, .StampNs) | (.Stamp, .StampTz) | (.StampNs, .Stamp) => true
+        (.Enum, .Text) => true
+        (.List, .List) | (.List, .Array) | (.Array, .List) | (.Array, .Array) => { if a.kind == .Array && to.kind == .Array && a.size != to.size { return .None }; return if cost(Given { type: a.kids[0].type.clone() }, to.kids[0].type) is .Some(x) { .Some(x + (if a.kind == to.kind { 0 } else { 1 })) } else { .None } }
+        (.Struct, .Struct) | (.Map, .Map) => {
+            if a.kids.len() != to.kids.len() { return .None }
+            let all: u64 = 0
+            for i in 0..a.kids.len() { if !a.kids[i].name.is_empty() && !to.kids[i].name.is_empty() && a.kids[i].name != to.kids[i].name { return .None }; all += cost(Given { type: a.kids[i].type.clone() }, to.kids[i].type) ?? return .None }
+            return .Some(all)
+        }
+        _ => false
+    }
+    if ok { .Some(worth(to)) } else { .None }
+}
+
+fn of_member(from: Given, to: tables.Type) -> Option<u64> { let best: Option<u64> = .None; if from.type.kind == .Union { return .None }; for f in to.kids { if cost(from, f.type) is .Some(x) { if x < (best ?? std.u64.MAX) { best = .Some(x) } } }; if best is .Some(x) { .Some(x + 1) } else { .None } }
+
+/// The type that both can be: for UNION, CASE, comparisons and lists.
+pub fn common(a: Given, b: Given) -> Option<tables.Type> {
+    let s = a.type.clone()
+    let t = b.type.clone()
+    if s == t || t.kind == .Nothing { return .Some(s.clone()) }
+    if s.kind == .Nothing { return .Some(t.clone()) }
+    // A text in quotes is whatever the other one is.
+    if is_literal_text(a) { return .Some(if t.kind == .Enum { tables.of(.Text) } else { t.clone() }) }
+    if is_literal_text(b) { return .Some(if s.kind == .Enum { tables.of(.Text) } else { s.clone() }) }
+    if is_literal_whole(a) && !b.literal && is_whole(t.kind) && whole_fits(a, t.kind) { return .Some(t.clone()) }
+    if is_literal_whole(b) && !a.literal && is_whole(s.kind) && whole_fits(b, s.kind) { return .Some(s.clone()) }
+    if s.kind == .Json || t.kind == .Json { return .Some(tables.of(.Json)) }
+    if s.kind == .Union && t.kind != .Union { return if of_member(b, s) is .Some(_) { .Some(s.clone()) } else { .None } }
+    if t.kind == .Union && s.kind != .Union { return if of_member(a, t) is .Some(_) { .Some(t.clone()) } else { .None } }
+    if s.kind == .Bool && is_whole(t.kind) { return .Some(t.clone()) }
+    if t.kind == .Bool && is_whole(s.kind) { return .Some(s.clone()) }
+    if is_number(s.kind) && is_number(t.kind) { return .Some(both_numbers(s, t)) }
+    if s.kind == .Date && is_stamp(t.kind) { return .Some(t.clone()) }
+    if t.kind == .Date && is_stamp(s.kind) { return .Some(s.clone()) }
+    if is_stamp(s.kind) && is_stamp(t.kind) {
+        if s.kind == .StampTz || t.kind == .StampTz { return if s.kind == .StampNs || t.kind == .StampNs { .None } else { .Some(tables.of(.StampTz)) } }
+        return .Some(if fine(s.kind) > fine(t.kind) { s.clone() } else { t.clone() })
+    }
+    if (s.kind == .Enum || s.kind == .Text) && (t.kind == .Enum || t.kind == .Text) { return .Some(tables.of(.Text)) }
+    if (s.kind == .List || s.kind == .Array) && (t.kind == .List || t.kind == .Array) {
+        let kid = common(Given { type: s.kids[0].type.clone() }, Given { type: t.kids[0].type.clone() }) ?? return .None
+        if s.kind == .Array && t.kind == .Array && s.size != t.size { return .Some(tables.list(move kid)) }
+        // The array stays one if it holds the elements of the list as it is.
+        let size = if s.kind == .Array && s.kids[0].type == kid { s.size } else if t.kind == .Array && t.kids[0].type == kid { t.size } else { 0 }
+        return .Some(if size > 0 { tables.Type { kind: .Array, size, kids: [tables.Field { name: "", type: move kid }] } } else { tables.list(move kid) })
+    }
+    if s.kind == .Map && t.kind == .Map { return .Some(tables.map(common(Given { type: s.kids[0].type.clone() }, Given { type: t.kids[0].type.clone() }) ?? return .None, common(Given { type: s.kids[1].type.clone() }, Given { type: t.kids[1].type.clone() }) ?? return .None)) }
+    if s.kind == .Struct && t.kind == .Struct {
+        let plain = (s.kids.len() > 0 && s.kids[0].name.is_empty(), t.kids.len() > 0 && t.kids[0].name.is_empty())
+        let v: Vec<tables.Field> = []
+        if plain.0 || plain.1 {
+            if s.kids.len() != t.kids.len() { return .None }
+            for i in 0..s.kids.len() { v.push(tables.Field { name: if plain.0 { t.kids[i].name.clone() } else { s.kids[i].name.clone() }, type: common(Given { type: s.kids[i].type.clone() }, Given { type: t.kids[i].type.clone() }) ?? return .None }) }
+            return .Some(tables.record(move v))
+        }
+        for f in s.kids { v.push(tables.Field { name: f.name.clone(), type: if field_of(t, f.name) is .Some(j) { common(Given { type: f.type.clone() }, Given { type: t.kids[j].type.clone() }) ?? return .None } else { f.type.clone() } }) }
+        for f in t.kids { if field_of(s, f.name) is .None { v.push(f.clone()) } }
+        return .Some(tables.record(move v))
+    }
+    .None
+}
+
+fn both_numbers(s: tables.Type, t: tables.Type) -> tables.Type {
+    let a = s.kind
+    let b = t.kind
+    if a == .F64 || b == .F64 { return tables.of(.F64) }
+    if a == .F32 || b == .F32 { return tables.of(.F32) }
+    if a == .Decimal || b == .Decimal {
+        let (w, p): (u8, u8) = if a == .Decimal { (s.width, s.scale) } else { (digits_of(a), 0) }
+        let (v, q): (u8, u8) = if b == .Decimal { (t.width, t.scale) } else { (digits_of(b), 0) }
+        let place = std.num.max(p, q)
+        return tables.decimal(std.num.min(std.num.max(w - p, v - q) + place, 38), place)
+    }
+    let (x, m) = size_of(a)
+    let (y, n) = size_of(b)
+    if m == n { return tables.of(if x > y { a } else { b }) }
+    // One with a sign and one without: the next larger one that holds both.
+    let (with, without) = if m { (x, y) } else { (y, x) }
+    if without == 128 { return tables.of(match with { 8 => .I16, 16 => .I32, 32 => .I64, 64 => .I128, _ => .F64 }) }
+    tables.of(match std.num.max(with, without * 2) { 8 => .I8, 16 => .I16, 32 => .I32, 64 => .I64, _ => .I128 })
+}
+
+/// The type in which two values are compared. A text is read as what the other one is, also when it is a column.
+pub fn common_compare(a: Given, b: Given) -> Option<tables.Type> {
+    let s = a.type.clone()
+    let t = b.type.clone()
+    if s.kind == .Text && t.kind != .Text && t.kind != .Nothing { return .Some(t.clone()) }
+    if t.kind == .Text && s.kind != .Text && s.kind != .Nothing { return .Some(s.clone()) }
+    if (s.kind == .Bool && is_number(t.kind)) || (t.kind == .Bool && is_number(s.kind)) { return .Some(if s.kind == .Bool { t.clone() } else { s.clone() }) }
+    common(a, b)
+}
+
+// How functions are written down
+
+/// One way to call a function, as in `i32, text[] -> text | text, any... -> bool`. T stands for the same type everywhere, K and V as well;
+/// `dec` is any DECIMAL, `num` one of the other numbers, `whole` one without digits after the point. With `?` for the result the family finds it out.
+struct Way { args: Vec<str>, more: str = "", gives: str }
+
+fn ways(e: Entry) -> Vec<Way> {
+    let v: Vec<Way> = []
+    for w in e.takes.split("|") {
+        let p = w.split("->")
+        let args: Vec<str> = []
+        let more = ""
+        let class = ""
+        for a in p[0].split(",") { let t = a.trim(); if t == "num" || t == "whole" || t == "real" { class = t.clone() }; if t.ends_with("...") { more = t[0..t.len() - 3].clone() } else if !t.is_empty() { args.push(move t) } }
+        let gives = p[1].trim()
+        // One for each type that the word stands for.
+        if !class.is_empty() {
+            for k in ["i8", "i16", "i32", "i64", "i128", "f32", "f64", "u8", "u16", "u32", "u64", "u128"] {
+                let real = k == "f32" || k == "f64"
+                if (class == "whole" && real) || (class == "real" && !real) { continue }
+                v.push(Way { args: [if a == class { k.clone() } else { a.clone() } for a in args], gives: if gives == class { k.clone() } else { gives.clone() } })
+            }
+            continue
+        }
+        v.push(Way { args: move args, more: move more, gives: move gives })
+    }
+    v
+}
+
+/// The type a word of a signature stands for. Nothing for those that only the call decides about.
+fn word_type(w: str) -> Option<tables.Type> {
+    if w.ends_with("[]") { return if word_type(w[0..w.len() - 2].clone()) is .Some(t) { .Some(tables.list(t.clone())) } else { .None } }
+    .Some(tables.of(match w { "bool" => .Bool, "i8" => .I8, "i16" => .I16, "i32" => .I32, "i64" => .I64, "i128" => .I128, "u8" => .U8, "u16" => .U16, "u32" => .U32, "u64" => .U64, "u128" => .U128, "f32" => .F32, "f64" => .F64, "text" => .Text, "json" => .Json, "blob" => .Blob, "bits" => .Bits, "uuid" => .Uuid, "date" => .Date
+        "time" => .Time, "timens" => .TimeNs, "timetz" => .TimeTz, "stamps" => .StampS, "stampms" => .StampMs, "stamp" => .Stamp, "stampns" => .StampNs, "stamptz" => .StampTz, "iv" => .Interval, "null" => .Nothing, _ => return .None }))
+}
+
+/// How well an argument fits a word, and what T, K and V would have to be.
+fn suits(g: Given, w: str, mut free: Vec<(str, tables.Type)>) -> Option<u64> {
+    let k = g.type.kind
+    match w {
+        "any" => return .Some(5)
+        "T" | "K" | "V" => { return if bind_free(g, w, mut free) { .Some(5) } else { .None } }
+        "dec" => return if k == .Decimal { .Some(0) } else if is_whole(k) { .Some(105) } else if k == .Nothing || is_literal_text(g) { .Some(110) } else { .None }
+        "struct" => return if k == .Struct { .Some(0) } else if k == .Nothing { .Some(160) } else { .None }
+        "union" => return if k == .Union { .Some(0) } else { .None }
+        "enum" => return if k == .Enum { .Some(0) } else if k == .Nothing { .Some(160) } else { .None }
+        "map" => {
+            if k == .Nothing { return .Some(160) }
+            if k != .Map { return .None }
+            return if bind_free(Given { type: g.type.kids[0].type.clone() }, "K", mut free) && bind_free(Given { type: g.type.kids[1].type.clone() }, "V", mut free) { .Some(0) } else { .None }
+        }
+        _ => {}
+    }
+    if word_type(w) is .Some(t) { return cost(g, t) }
+    if w.ends_with("[]") {
+        if k == .Nothing { return .Some(160) }
+        if k != .List && k != .Array { return .None }
+        return suits(Given { type: g.type.kids[0].type.clone() }, w[0..w.len() - 2].clone(), mut free)
+    }
+    .None
+}
+
+fn bind_free(g: Given, w: str, mut free: Vec<(str, tables.Type)>) -> bool {
+    for f in mut free {
+        if f.0 == w { if common(Given { type: f.1.clone() }, g) is .Some(t) { f.1 = t.clone(); return true }; return false }
+    }
+    free.push((w.clone(), if is_literal_text(g) { tables.of(.Text) } else { g.type.clone() }))
+    true
+}
+
+/// The type of an argument after the choice.
+fn settled(w: str, g: Given, free: Vec<(str, tables.Type)>) -> tables.Type {
+    if word_type(w) is .Some(t) { return t.clone() }
+    for f in free { if f.0 == w { return f.1.clone() } }
+    if w.ends_with("[]") {
+        let kid = if g.type.kids.len() > 0 { g.type.kids[0].type.clone() } else { tables.of(.Nothing) }
+        let t = settled(w[0..w.len() - 2].clone(), Given { type: move kid }, free)
+        return if g.type.kind == .Array { tables.Type { kind: .Array, size: g.type.size, kids: [tables.Field { name: "", type: move t }] } } else { tables.list(move t) }
+    }
+    if w == "map" && g.type.kind == .Map { return tables.map(settled("K", Given { type: g.type.kids[0].type.clone() }, free), settled("V", Given { type: g.type.kids[1].type.clone() }, free)) }
+    if w == "dec" && g.type.kind != .Decimal { return tables.decimal(if is_whole(g.type.kind) { digits_of(g.type.kind) } else { 18 }, if is_whole(g.type.kind) { 0 } else { 3 }) }
+    g.type.clone()
+}
+
+/// The way to call `e` that needs the least casting. Nothing in `gives` when only the function itself knows.
+fn pick(name: str, e: Entry, args: [Given]) -> (Vec<tables.Type>, Option<tables.Type>) fails { tables.Trouble } {
+    let all = ways(e)
+    let best = std.u64.MAX
+    let which: Vec<u64> = []
+    for i in 0..all.len() {
+        let w: view Way = all[i]
+        if args.len() < w.args.len() || (args.len() > w.args.len() && w.more.is_empty()) { continue }
+        let free: Vec<(str, tables.Type)> = []
+        let sum: u64 = 0
+        let ok = true
+        for j in 0..args.len() { if suits(args[j], if j < w.args.len() { w.args[j].clone() } else { w.more.clone() }, mut free) is .Some(x) { sum += x } else { ok = false; break } }
+        if !ok { continue }
+        if sum < best { best = sum; which.clear() }
+        if sum == best { which.push(i) }
+    }
+    if which.len() == 0 {
+        let v: Vec<str> = []
+        for w in all { let a: Vec<str> = []; for x in w.args { a.push(word_name(x)) }; if !w.more.is_empty() { a.push("[${word_name(w.more)}...]") }; v.push("\n\t$name(${std.text.join(a, ", ")}) -> ${word_name(w.gives)}") }
+        fail tables.Trouble { msg: "Binder Error: No function matches the given name and argument types '${called(name, args)}'. You might need to add explicit type casts.\n\tCandidate functions:${std.text.join(v, "")}\n" }
+    }
+    let w: view Way = all[which[0]]
+    if which.len() > 1 {
+        let same = true
+        for i in which { if all[i].gives != w.gives { same = false } }
+        for a in args { if a.type.kind == .Nothing { same = true } }
+        if !same {
+            let v: Vec<str> = []
+            for i in which { let a: Vec<str> = []; for x in all[i].args { a.push(word_name(x)) }; v.push("\n\t$name(${std.text.join(a, ", ")}) -> ${word_name(all[i].gives)}") }
+            fail tables.Trouble { msg: "Binder Error: Could not choose a best candidate function for the function call \"${called(name, args)}\". In order to select one, please add explicit type casts.\n\tCandidate functions:${std.text.join(v, "")}\n" }
+        }
+    }
+    let free: Vec<(str, tables.Type)> = []
+    for j in 0..args.len() { let _ = suits(args[j], if j < w.args.len() { w.args[j].clone() } else { w.more.clone() }, mut free) }
+    let to: Vec<tables.Type> = []
+    for j in 0..args.len() { to.push(settled(if j < w.args.len() { w.args[j].clone() } else { w.more.clone() }, args[j], free)) }
+    let gives: Option<tables.Type> = if word_type(w.gives) is .Some(t) { Option<tables.Type>.Some(t.clone()) } else if w.gives == "dec" || w.gives == "any" || w.gives == "?" || w.gives.starts_with("any[") { Option<tables.Type>.None } else { .Some(settled(w.gives, Given { type: if to.len() > 0 { to[0].clone() } else { tables.of(.Nothing) } }, free)) }
+    (move to, move gives)
+}
+
+fn called(name: str, args: [Given]) -> str { let v: Vec<str> = []; for a in args { v.push(if is_literal_text(a) { "STRING_LITERAL" } else if is_literal_whole(a) { "INTEGER_LITERAL" } else { a.type.text() }) }; "$name(${std.text.join(v, ", ")})" }
+fn word_name(w: str) -> str { if word_type(w) is .Some(t) { t.text() } else if w.ends_with("[]") { "${word_name(w[0..w.len() - 2].clone())}[]" } else { match w { "any" | "?" => "ANY", "dec" => "DECIMAL", "map" => "MAP(K, V)", "struct" => "STRUCT", "union" => "UNION", _ => w.clone() } } }
+
+/// How many letters have to be changed to get from one to the other, for "did you mean".
+fn far(a: [u8], b: [u8]) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..=b.len() { row.push(j) }
+    for i in 0..a.len() {
+        let last = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() { let x = std.num.min(std.num.min(row[j + 1], row[j]) + 1, last + (if a[i] == b[j] { 0 } else { 1 })); last = row[j + 1]; row[j + 1] = x }
+    }
+    row[b.len()]
+}
+
+/// The name that looks most like `name`.
+pub fn nearest(name: str) -> Option<str> {
+    let best: Option<str> = .None
+    let low = std.text.ascii_lower_str(name)
+    let least: u64 = name.len() / 2 + 1
+    for n in function_names() { if n.len() + least < name.len() || n.len() > name.len() + least { continue }; let x = far(low, n); if x < least { least = x; best = .Some(n.clone()) } }
+    best
+}
