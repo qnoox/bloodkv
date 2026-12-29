@@ -4,7 +4,7 @@ acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [ro
 MORE="--encryption no" has more arguments for the server; with BLOODKV_ENCRYPTION_KEY its files are encrypted."""
 import os, random, shutil, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from resp import Conn
+from resp import Conn, Err
 
 BIN = os.path.abspath(sys.argv[1])
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 6
@@ -70,16 +70,69 @@ def witness(i, seen, stop):
         pass
 
 
+def steps():
+    """What a clerk does with their table, one after the other: the statement, and what is then true of the table."""
+    v, n = {}, 0
+    while True:
+        yield n, (len(v) * 50, sum(v) * 50, sum(v.values()) * 50)
+        n += 1
+        if n % 5 == 0: v = {k: x + (k % 2 == 0) for k, x in v.items()}
+        elif n % 7 == 0: v = {k: x for k, x in v.items() if k >= n - 60}
+        else: v[n] = n
+
+
+def statement(i, n):
+    if n % 5 == 0: return f"UPDATE t{i} SET v = v + 1 WHERE n % 2 = 0"
+    if n % 7 == 0: return f"DELETE FROM t{i} WHERE n < {n - 60}"
+    return f"INSERT INTO t{i} SELECT {n}, {n} FROM range(50)"
+
+
+def clerk(i, base, acked, stop):
+    """Changes a table of their own, and adds to one that all of them share."""
+    c = Conn(PORT)
+    n = base
+    try:
+        while not stop.is_set():
+            n += 1
+            for q in (statement(i, n), f"INSERT INTO everybody VALUES ({i}, {n})"):
+                a = c.call("SQL", q)
+                if isinstance(a, Err): raise AssertionError(f"{q}: {a}")
+            acked[i] = n
+    except (OSError, EOFError, ConnectionError):
+        pass
+
+
+def row(c, q): return [tuple(int(x or 0) for x in r) for r in c.call("SQL", q)[5]]
+
+
+def tables(c, mode, r, done):
+    """How many tables are not what they were made to be. `done` is what each clerk was told is there, and gets what is there."""
+    bad = 0
+    for i in range(len(done)):
+        have, all = row(c, f"SELECT count(*), sum(n), sum(v) FROM t{i}")[0], row(c, f"SELECT count(*), max(n) FROM everybody WHERE c = {i}")[0]
+        found = -1
+        for n, want in steps():
+            if want == have and n >= found: found = n
+            if n > done[i]: break
+        if found < 0 or all[0] != all[1] or not all[1] in (found, found - 1) or (mode == "always" and found < done[i]):
+            print(f"{mode} round {r}: table {i} had {done[i]} changes, found {found}: {have}, and {all} in the shared one"); bad += 1
+        if all[1] < found: c.call("SQL", f"INSERT INTO everybody VALUES ({i}, {found})")
+        done[i] = max(found, 0)
+    return bad
+
+
 def main():
     bad = 0
     for mode in ("always", "everysec"):
         d = tempfile.mkdtemp(prefix="crash-")
-        acked, seen, looks = [0] * 8, [[0] * 8 for _ in range(3)], 0
+        acked, seen, looks, done = [0] * 8, [[0] * 8 for _ in range(3)], 0, [0] * 2
         for r in range(ROUNDS):
             p = start(d, mode, SLOWLY if r % 2 else [])
             c = Conn(PORT)
             if r == 0:
                 for i in range(8): c.call("TS.CREATE", f"s{i}"); c.call("TS.CREATE", f"s{i}:sum"); c.call("TS.CREATERULE", f"s{i}", f"s{i}:sum", "AGGREGATION", "sum", 3)
+                for q in ["CREATE TABLE everybody (c INT, n INT)"] + [f"CREATE TABLE t{i} (n INT, v INT)" for i in range(len(done))]: c.call("SQL", q)
+            bad += tables(c, mode, r, done)
             for i in range(8):
                 n = int(c.call("GET", f"n{i}") or 0)
                 a, b = int(c.call("GET", f"a{i}") or 0), int(c.call("GET", f"b{i}") or 0)
@@ -106,13 +159,14 @@ def main():
             # A thread that writes itself waits for the disk anyway. So there are rounds with two writers, and most only look.
             ts = [threading.Thread(target=client, args=(i, acked[i], acked, stop)) for i in (range(8) if r % 2 == 0 else [r // 2 % 8, (r // 2 + 1) % 8])]
             ts += [threading.Thread(target=witness, args=(i, seen, stop)) for i in range(3)]
+            ts += [threading.Thread(target=clerk, args=(i, done[i], done, stop)) for i in range(len(done))]
             for t in ts: t.start()
             time.sleep(0.2 + random.random() * 0.5)
             p.kill()
             p.wait()
             stop.set()
             for t in ts: t.join()
-        print(f"{mode}: {ROUNDS} kills, {sum(acked)} rounds of writes, {looks} times somebody saw more than was acknowledged, {bad} problems")
+        print(f"{mode}: {ROUNDS} kills, {sum(acked)} rounds of writes, {sum(done)} changes of tables, {looks} times somebody saw more than was acknowledged, {bad} problems")
     sys.exit(1 if bad else 0)
 
 

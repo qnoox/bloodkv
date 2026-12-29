@@ -90,6 +90,31 @@ def writer(i, node, base, acked, sure, stop):
         pass
 
 
+def rows(c):
+    """How many rows the table has, the largest of them, and how many of them were changed once more."""
+    r = c.call("SQL", "SELECT count(*), max(n), sum(v) FROM rows")
+    return r if isinstance(r, Err) else [int(x or 0) for x in r[5][0]]
+
+
+def clerk(node, stop, bad):
+    """Adds to a table, one row or many, and changes what is in it."""
+    try:
+        c = node.conn()
+        r = c.call("SQL", "CREATE TABLE IF NOT EXISTS rows (n INT, v INT)")
+        if isinstance(r, Err): return
+        n = rows(c)[1]
+        while not stop.is_set():
+            m = R.choice((1, 1, 1, 100))
+            for q in (f"INSERT INTO rows SELECT {n} + i, 0 FROM range(1, {m + 1}) t(i)", "UPDATE rows SET v = 1 WHERE v = 0 AND n % 10 = 0"):
+                r = c.call("SQL", q)
+                if isinstance(r, Err):
+                    if not any(x in r for x in ("READONLY", "read-only", "LOADING")): bad.append(f"{q}: {r}")
+                    return
+            n += m
+    except (OSError, EOFError, ConnectionError):
+        pass
+
+
 def reader(node, stop, bad):
     """On a replica too: what was written first is seen first, and nothing goes back."""
     last = {}
@@ -188,9 +213,11 @@ def main():
             c.call("MSET", f"a{i}", n, f"b{i}", n)
             acked[i] = n
             sure[i] = 0
+        t = rows(c)
+        if not isinstance(t, Err) and (t[0] != t[1] or not t[1] // 10 - 10 <= t[2] <= t[1] // 10): bad.append(f"torn table: {t}")
         if R.random() < 0.3: c.call("BGSAVE")
         stop = threading.Event()
-        ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, sure, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead]
+        ts = [threading.Thread(target=writer, args=(i, lead, acked[i], acked, sure, stop)) for i in range(CLIENTS)] + [threading.Thread(target=reader, args=(x, stop, bad)) for x in nodes if x is not lead] + [threading.Thread(target=clerk, args=(lead, stop, bad))]
         for t in ts: t.start()
         time.sleep(R.random() * 0.5)
         if R.random() < 0.4:
@@ -243,6 +270,8 @@ def main():
                     if int(c.call("GET", f"n{i}") or 0) < acked[i]: bad.append(f"client {i} had {acked[i]}, found less")
         if R.random() < 0.5: level(nodes, "round %d" % rounds)
     level(nodes, "in the end")
+    held_rows = {str(rows(x.conn())) for x in nodes}
+    if len(held_rows) != 1: bad.append(f"the tables differ: {held_rows}")
     for x in nodes:
         if "makes no sense" in open(x.dir + "/out.txt").read(): bad.append(x.name + " got something that made no sense: " + x.dir)
     copies = sum(open(x.dir + "/out.txt").read().count("getting a copy") for x in nodes)
@@ -250,7 +279,7 @@ def main():
         x.p.terminate()
         if x.p.wait() != 0: bad.append("%s left with code %s, see %s" % (x.name, x.p.returncode, x.dir))
     for b in bad: print(b)
-    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, {held} times what WAIT confirmed was looked for after a takeover, {', '.join(f'{v} {k}' for k, v in tally.items())} of the swaps on purpose, {len(bad)} problems (seed {SEED})")
+    print(f"{rounds} rounds, {kills} kills, {took} takeovers, {copies} copies, {sum(acked)} rounds of writes, a table of {held_rows.pop().split(',')[0][1:]} rows, {held} times what WAIT confirmed was looked for after a takeover, {', '.join(f'{v} {k}' for k, v in tally.items())} of the swaps on purpose, {len(bad)} problems (seed {SEED})")
     sys.exit(1 if bad else 0)
 
 
