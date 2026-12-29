@@ -1,0 +1,962 @@
+/// Expressions.
+///
+/// How strongly operators bind, from loosest to tightest. A chain of the same level begins on the left.
+namespace sql
+
+const BY_OR: u64 = 1
+const BY_AND: u64 = 2
+const BY_NOT: u64 = 3
+const BY_IS: u64 = 4
+const BY_SIZE: u64 = 5      // = < and so on. Only one in a row
+const BY_LIKE: u64 = 6      // LIKE, IN, BETWEEN, ~. Only one in a row
+const BY_ANY: u64 = 7       // || -> @> and all signs that are not listed here
+const BY_BITS: u64 = 8      // & | << >>
+const BY_PLUS: u64 = 9
+const BY_TIMES: u64 = 10
+const BY_POWER: u64 = 11
+const BY_COLLATE: u64 = 12
+const BY_ZONE: u64 = 13
+
+/// Where an operator with this sign stands. 0 for signs that are none.
+fn level_of(d: [u8]) -> u64 {
+    match d[0] {
+        '+' | '-' => if d.len() == 1 { return BY_PLUS }
+        '*' => if d.len() == 1 { return BY_TIMES } else if d == b"**" { return BY_POWER }
+        '/' => if d.len() == 1 || d == b"//" { return BY_TIMES }
+        '%' => if d.len() == 1 { return BY_TIMES }
+        '^' => if d.len() == 1 { return BY_POWER }
+        '=' => { if d.len() == 1 || d == b"==" { return BY_SIZE }; if d == b"=>" { return 0 } }
+        '<' | '>' => { if d.len() == 1 || d == b"<=" || d == b">=" || d == b"<>" { return BY_SIZE }; if d == b"<<" || d == b">>" { return BY_BITS } }
+        '!' => { if d.len() == 1 { return 0 }; if d == b"!=" { return BY_SIZE }; if d[1] == '~' && d.len() < 5 { return BY_LIKE } }
+        '~' => if d.len() < 4 { return BY_LIKE }
+        '&' | '|' => if d.len() == 1 { return BY_BITS }
+        '@' => {}
+        _ => return 0
+    }
+    BY_ANY
+}
+
+fn call_of(at: u32, name: str, move args: Vec<Expr>) -> Expr {
+    let v: Vec<Arg> = []
+    for x in move args { v.push(Arg { x: move x }) }
+    .Call { at, call: Call { name: [name.clone()], args: move v } }
+}
+fn yes() -> Expr { .Const { v: .Int { v: 1 }, type: tables.of(.Bool) } }
+fn text_const(t: str) -> Expr { let d: [u8] = t; .Const { v: .Text { v: std.slice.to_vec(d) }, type: tables.of(.Text) } }
+fn not_if(yes: bool, at: u32, move x: Expr) -> Expr { if yes { .Op { at, op: "not", args: [move x] } } else { x } }
+
+pub fn Parser.expr(mut p: Parser) -> Expr fails { Stuck } { p.climb(BY_OR)? }
+
+/// An expression in which no operator binds more loosely than `min`.
+fn Parser.climb(mut p: Parser, min: u64) -> Expr fails { Stuck } {
+    let was = p.enter()?
+    let at = p.here()
+    let x = if min <= BY_NOT && p.take("not") { let y = p.climb(BY_NOT)?; p.grow()?; Expr.Op { at, op: "not", args: [move y] } } else { p.prefix()? }
+    let y = p.climb_on(move x, min)?
+    p.leave(was)
+    y
+}
+
+/// The same, where the first operand has been read already.
+fn Parser.climb_on(mut p: Parser, move x: Expr, min: u64) -> Expr fails { Stuck } {
+    let one = false     // whether a comparison was the last thing, and `liked` a LIKE: another one cannot follow
+    let liked = false
+    loop {
+        let t = p.v[p.i]
+        if t.kind == .Sign {
+            let d = p.bytes(p.i)
+            let level = if t.to - t.from > 4 { BY_ANY } else { level_of(d) }
+            if level < min || level == 0 { break }
+            if level == BY_SIZE {
+                if one || liked && false { break }
+                x = p.compared(move x)?
+                one = true
+                liked = false
+            } else if level == BY_LIKE {
+                if liked { break }
+                x = p.liked(move x)?
+                liked = true
+            } else if d == b"->" {
+                x = p.arrow(move x)?
+            } else {
+                let op = p.raw(p.i)
+                p.i += 1
+                let y = p.climb(level + 1)?
+                x = Expr.Op { at: t.from, op: move op, args: [move x, move y] }
+            }
+            p.grow()?
+            continue
+        }
+        if t.kind != .Word || t.class == 0 { break }
+        if min <= BY_AND && (p.is("and") || (min <= BY_OR && p.is("or"))) {
+            let and = p.is("and")
+            let word = if and { "and" } else { "or" }
+            let v: Vec<Expr> = [move x]
+            while p.take(word) { v.push(p.climb(if and { BY_NOT } else { BY_AND })?) }
+            x = p.chain(move v, t.from, word)?
+            one = false
+            liked = false
+            continue
+        }
+        if min <= BY_IS && (p.is("is") || p.is("isnull") || p.is("notnull") || (p.is("not") && p.is_at(1, "null"))) {
+            x = p.is_what(move x)?
+            // What it gives is a value like any other: (a IS NULL) = b
+            one = false
+            liked = false
+            p.grow()?
+            continue
+        }
+        if min <= BY_LIKE && (p.is("like") || p.is("ilike") || p.is("glob") || p.is("similar") || p.is("in") || p.is("between") || p.is("not")) {
+            if liked { break }
+            let k: u64 = if p.is("not") { 1 } else { 0 }
+            if k == 1 && !(p.is_at(1, "like") || p.is_at(1, "ilike") || p.is_at(1, "glob") || p.is_at(1, "similar") || p.is_at(1, "in") || p.is_at(1, "between")) { break }
+            let in = p.is_at(k, "in")
+            x = if in { p.in_what(move x)? } else if p.is_at(k, "between") { p.between(move x)? } else { p.liked(move x)? }
+            liked = !in
+            p.grow()?
+            continue
+        }
+        if min <= BY_COLLATE && p.is("collate") {
+            p.i += 1
+            let name = p.label()?
+            while p.take_sign(".") { name.push(".${p.label()?}") }
+            x = Expr.Op { at: t.from, op: "collate", args: [move x, text_const(name)] }
+            p.grow()?
+            continue
+        }
+        if p.take("at time zone") {
+            let zone = p.prefix()?
+            x = Expr.Op { at: t.from, op: "at time zone", args: [move x, move zone] }
+            p.grow()?
+            continue
+        }
+        if p.is("operator") && p.sign_at(1, "(") && min <= BY_ANY {
+            // OPERATOR(pg_catalog.+)
+            p.i += 2
+            while p.is_name() { p.i += 1; p.need_sign(".")? }
+            if p.kind() != .Sign { fail p.stuck() }
+            let op = p.raw(p.i)
+            p.i += 1
+            p.need_sign(")")?
+            let y = p.climb(BY_BITS)?
+            x = Expr.Op { at: t.from, op: move op, args: [move x, move y] }
+            p.grow()?
+            continue
+        }
+        break
+    }
+    x
+}
+
+/// `a and b and c`. It makes no difference which two are put together first, so a long chain becomes a flat tree.
+fn Parser.chain(mut p: Parser, move v: Vec<Expr>, at: u32, op: str) -> Expr fails { Stuck } {
+    let left = move v
+    while left.len() > 1 {
+        let next: Vec<Expr> = Vec.with_capacity(left.len() / 2 + 1)
+        let half: Vec<Expr> = []
+        for x in move left {
+            if half.len() == 0 { half.push(move x); continue }
+            let a = half.pop() ?? fail p.stuck()
+            next.push(.Op { at, op: op.clone(), args: [move a, move x] })
+        }
+        for x in move half { next.push(move x) }
+        left = move next
+        p.grow()?
+    }
+    left.pop() ?? fail p.stuck()
+}
+
+/// = < and so on, also with ANY and ALL behind it.
+fn Parser.compared(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    let op = match p.raw(p.i) { "==" => "=", "!=" => "<>", s => s }
+    p.i += 1
+    if p.is("any") || p.is("all") || p.is("some") {
+        let all = p.is("all")
+        p.i += 1
+        if p.take_sign("(") {
+            match move p.inside()? {
+                .Asked(q) => return .AnyOf { at, op: move op, all, x: move x, q: move q }
+                .Listed(v) => { if v.len() != 1 { fail p.stuck() }; let of = v.pop() ?? fail p.stuck(); return .Each { at, op: move op, all, x: move x, of: move of } }
+            }
+        }
+        let of = p.prefix()?
+        return .Each { at, op: move op, all, x: move x, of: move of }
+    }
+    let y = if p.is("not") { p.climb(BY_NOT)? } else { p.climb(BY_LIKE)? }
+    .Op { at, op: move op, args: [move x, move y] }
+}
+
+/// LIKE and what is similar, as a word and as a sign. After `*` it is a pattern for the names of columns.
+fn Parser.liked(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    let not = p.take("not")
+    let op = ""
+    let some_case = true
+    if p.kind() == .Sign {
+        match p.raw(p.i) {
+            "~~" => { op = "like" }, "!~~" => { op = "like"; not = true }, "~~*" => { op = "ilike" }, "!~~*" => { op = "ilike"; not = true }, "~~~" => { op = "glob" }
+            "~" => { op = "regex" }, "!~" => { op = "regex"; not = true }, "~*" => { op = "regex"; some_case = false }, _ => { op = "regex"; some_case = false; not = true }
+        }
+        p.i += 1
+        if op == "regex" && (p.is("any") || p.is("all")) {
+            // x ~ ANY(list): whether a match for one p of the list is true. DuckDB looks for p anywhere in x here, unlike for `x ~ p`.
+            let all = p.is("all")
+            p.i += 1
+            let of = p.prefix()?
+            let args: Vec<Expr> = [move x, Expr.Name { at, parts: ["__regex_pattern"] }]
+            if !some_case { args.push(text_const("i")) }
+            let one = not_if(not, at, call_of(at, "regexp_matches", move args))
+            return .Each { at, op: "=", all, x: yes(), of: call_of(at, "list_apply", [move of, .Lambda { at, names: ["__regex_pattern"], body: move one }]) }
+        }
+    } else if p.take("like") { op = "like" } else if p.take("ilike") { op = "ilike" } else if p.take("glob") { op = "glob" } else { p.need("similar to")?; op = "similar to" }
+    let y = p.climb(BY_ANY)?
+    let star = x is .Star { .. }
+    if p.is("escape") && (op == "like" || op == "ilike" || op == "similar to") {
+        if op == "similar to" { fail Stuck { msg: "ESCAPE clause is not supported with SIMILAR TO and regular expression match operators", alone: true } }
+        p.i += 1
+        let e = p.climb(BY_ANY)?
+        return not_if(not, at, if op == "like" { Expr.Op { at, op: "escape", args: [move x, move y, move e] } } else { call_of(at, "ilike_escape", [move x, move y, move e]) })
+    }
+    if star && !some_case {
+        // All of this is said by the pattern itself then.
+        if y is .Const { v, .. } && v is .Text { v } { y = text_const("(?is).*(?:${std.text.from_utf8_lossy(v)}).*") } else { fail nay("a pattern for the names of columns must be a text") }
+    }
+    if star {
+        if x is .Star { at, of, except, replace, rename, like } {
+            let how = not_if(not, at, .Op { at, op: move op, args: [move y] })
+            return .Star { at, of: of.clone(), except: except.clone(), replace: replace.clone(), rename: rename.clone(), like: [move how] }
+        }
+    }
+    not_if(not, at, if some_case { Expr.Op { at, op: move op, args: [move x, move y] } } else { call_of(at, "regexp_matches", [move x, move y, text_const("i")]) })
+}
+
+fn Parser.between(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    let not = p.take("not")
+    p.need("between")?
+    let _ = p.take("asymmetric")
+    let a = p.climb(BY_ANY)?
+    p.need("and")?
+    let b = p.climb(BY_ANY)?
+    not_if(not, at, .Op { at, op: "between", args: [move x, move a, move b] })
+}
+
+fn Parser.in_what(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    let not = p.take("not")
+    p.need("in")?
+    if !p.sign("(") { let of = p.climb(BY_ANY)?; return not_if(not, at, call_of(at, "contains", [move of, move x])) }
+    p.i += 1
+    let empty = p.here()
+    let y = match move p.inside()? {
+        .Asked(q) => Expr.AnyOf { at, op: "=", all: false, x: move x, q: move q }
+        .Listed(v) => {
+            if v.len() == 0 { call_of(at, "contains", [Expr.Row { at: empty, v: [] }, move x]) }
+            else { let args: Vec<Expr> = [move x]; args.append_move(move v); Expr.Op { at, op: "in", args: move args } }
+        }
+    }
+    p.cast_on(not_if(not, at, move y))?
+}
+/// `x IS NULL::INT` turns the whole into a number.
+fn Parser.cast_on(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let y = move x
+    while p.sign("::") { y = p.cast_to(move y)? }
+    y
+}
+
+fn Parser.is_what(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    if p.take("isnull") { return p.cast_on(.Op { at, op: "is null", args: [move x] })? }
+    if p.take("notnull") || p.take("not null") { return p.cast_on(.Op { at, op: "is not null", args: [move x] })? }
+    p.need("is")?
+    let not = p.take("not")
+    let word = if p.take("null") || p.take("unknown") { "null" } else if p.take("true") { "true" } else if p.take("false") { "false" } else { "" }
+    if !word.is_empty() { return p.cast_on(.Op { at, op: if not { "is not $word" } else { "is $word" }, args: [move x] })? }
+    if x is .Op { op, .. } && (op == "is distinct from" || op == "is not distinct from") { fail nay("Chained comparisons are not supported, use AND to combine comparisons") }
+    p.need("distinct from")?
+    let y = p.climb(BY_SIZE)?
+    .Op { at, op: if not { "is not distinct from" } else { "is distinct from" }, args: [move x, move y] }
+}
+
+/// `a -> 'x'` on JSON and `x -> x + 1` look alike. Either way, everything up to the end belongs to the right side: `a -> 'x' = b` is `a -> ('x' = b)`. Only another
+/// arrow ends it: `a -> 'x' ->> 'y'` goes from left to right.
+fn Parser.arrow(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 1
+    let y = if p.is("not") { p.climb(BY_OR)? } else { let a = p.climb(BY_BITS)?; if p.sign("->") || p.sign("->>") { a } else { p.climb_on(move a, BY_OR)? } }
+    .Op { at, op: "->", args: [move x, move y] }
+}
+
+/// What is in front of a value, and the value.
+fn Parser.prefix(mut p: Parser) -> Expr fails { Stuck } {
+    if p.kind() != .Sign { let x = p.primary()?; return p.suffix(move x)? }
+    let at = p.here()
+    let d = p.bytes(p.i)
+    if d.len() == 1 && (d[0] == '-' || d[0] == '+') {
+        let minus = d[0] == '-'
+        p.i += 1
+        let was = p.enter()?
+        let x = p.prefix()?
+        p.leave(was)
+        if minus { if negated(x) is .Some(y) { return y } }
+        return .Op { at, op: if minus { "neg" } else { "+" }, args: [move x] }
+    }
+    if d.len() == 1 && (d[0] == '~' || d[0] == '!' || d[0] == '@') {
+        let op = p.raw(p.i)
+        p.i += 1
+        let x = p.climb(BY_PLUS)?
+        p.grow()?
+        return .Op { at, op: move op, args: [move x] }
+    }
+    let x = p.primary()?
+    p.suffix(move x)?
+}
+
+/// The number with the other sign, if it is one.
+fn negated(x: Expr) -> Option<Expr> {
+    if x is .Const { v, type, said } && type.kind != .Bool {
+        // A zero has no sign, but its name has.
+        let zero = v is .Int { v: i } && i == 0
+        let s = if said.is_empty() { if zero { "-${x.text()}" } else { "" } } else if said.starts_with("-") { said[1..said.len()].clone() } else { "-$said" }
+        match v {
+            .Int { v } => return .Some(.Const { v: .Int { v: -v }, type: type.clone(), said: move s })
+            .Real { v } => return .Some(.Const { v: .Real { v: -v }, type: type.clone(), said: move s })
+            .Wide { v } => {
+                if type.kind == .U128 { return if v == tables.WIDE_MIN { .Some(.Const { v: .Wide { v }, type: tables.of(.I128), said: move s }) } else { .None } }
+                let w = v.minus() ?? return .None
+                if type.kind == .I128 { if w.small() is .Some(i) { return .Some(.Const { v: .Int { v: i }, type: tables.of(.I64), said: move s }) } }
+                return .Some(.Const { v: .Wide { v: w }, type: type.clone(), said: move s })
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// What stands directly behind a value: ::type, [i], .field, .function() and !
+fn Parser.suffix(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    loop {
+        if p.kind() != .Sign { break }
+        let d = p.bytes(p.i)
+        let at = p.here()
+        if d == b"::" {
+            x = p.cast_to(move x)?
+        } else if d == b"[" {
+            p.i += 1
+            x = p.index(move x, at)?
+        } else if d == b"." {
+            p.i += 1
+            if p.sign("*") {
+                if x is .Name { parts, .. } { let of = parts.clone(); x = p.star(move of)?; continue }
+                fail p.stuck()
+            }
+            let name = p.label()?
+            if p.take_sign("(") {
+                let first: Vec<Arg> = [Arg { x: move x }]
+                x = p.call(at, [move name], move first)?
+            } else { x = Expr.Field { at, x: move x, name: move name } }
+        } else if d == b"!" {
+            p.i += 1
+            x = Expr.Op { at, op: "factorial", args: [move x] }
+        } else { break }
+        p.grow()?
+    }
+    x
+}
+
+fn Parser.cast_to(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.need_sign("::")?
+    let (to, said) = p.type()?
+    .Cast { at, x: move x, to: move to, soft: false, said: move said }
+}
+
+/// `[i]`, `[a:b]`, `[a:b:c]`. A minus alone stands for the end: `[1:-:2]`.
+fn Parser.index(mut p: Parser, move x: Expr, at: u32) -> Expr fails { Stuck } {
+    if p.sign("]") { fail Stuck { msg: "Empty subscript '[]' is not allowed", alone: true } }
+    let from: Option<Expr> = if p.sign(":") { .None } else { .Some(p.expr()?) }
+    if p.take_sign("]") { return .At { at, x: move x, i: (move from) ?? fail p.stuck() } }
+    p.need_sign(":")?
+    if p.sign("-") && (p.sign_at(1, ":") || p.sign_at(1, "]")) { p.i += 1 }
+    let to: Option<Expr> = if p.sign(":") || p.sign("]") { .None } else { .Some(p.expr()?) }
+    let step: Option<Expr> = if p.take_sign(":") && !p.sign("]") { .Some(p.expr()?) } else { .None }
+    p.need_sign("]")?
+    .Slice { at, x: move x, from: move from, to: move to, step: move step }
+}
+
+/// What is found in brackets.
+enum Inside { Asked { q: Query }, Listed { v: Vec<Expr> } }
+
+/// What stands behind an open bracket, and the one that closes it: a query, or values with commas between them. `one` in the parser says whether there was
+/// a comma, as `(a)` is `a` and `(a,)` a row.
+fn Parser.inside(mut p: Parser) -> Inside fails { Stuck } {
+    if p.begins_query() { let q = p.query()?; p.need_sign(")")?; return .Asked(move q) }
+    let v: Vec<Expr> = []
+    while !p.sign(")") {
+        let x = p.expr()?
+        if v.len() == 0 && x is .Sub { .. } && p.goes_on() {
+            // ((SELECT 1) UNION SELECT 2): what looked like a value was the beginning of a query.
+            match move x { .Sub { at, q } => { let all = p.query_on(move q)?; p.need_sign(")")?; return .Asked(move all) }, _ => fail p.stuck() }
+        }
+        v.push(move x)
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign(")")?
+    if v.len() == 1 && v[0] is .Sub { .. } && !p.sign_at_before(",") {
+        let x = v.pop() ?? fail p.stuck()
+        match move x { .Sub { at, q } => return .Asked(move q), _ => fail p.stuck() }
+    }
+    .Listed(move v)
+}
+
+/// Whether the piece in front of the bracket that was just closed is this sign.
+fn Parser.sign_at_before(p: Parser, s: str) -> bool { let w: [u8] = s; p.i > 1 && p.bytes(p.i - 2) == w }
+
+fn Parser.primary(mut p: Parser) -> Expr fails { Stuck } {
+    let t = p.v[p.i]
+    match t.kind {
+        .Number => { p.i += 1; number(p.bytes(p.i - 1)) }
+        .Text => { let (type, v) = p.text_of(p.i)?; p.i += 1; Expr.Const { v: .Text { v: move v }, type: move type } }
+        .Word => if t.class == 0 { p.path()? } else { p.special()? }
+        .Quoted => p.path()?
+        .Param => {
+            p.i += 1
+            let raw = p.raw(p.i - 1)
+            if raw == "?" { p.params += 1; Expr.Param { at: t.from, name: "${p.params}" } } else {
+                let name = raw[1..raw.len()].clone()
+                while name.len() > 1 && name.starts_with("0") { name = name[1..name.len()].clone() }
+                Expr.Param { at: t.from, name: move name }
+            }
+        }
+        .Sign => {
+            let d = p.bytes(p.i)
+            if d == b"(" {
+                p.i += 1
+                let x = match move p.inside()? {
+                    .Asked(q) => Expr.Sub { at: t.from, q: move q }
+                    .Listed(v) => if v.len() == 1 && !p.sign_at_before(",") { v.pop() ?? fail p.stuck() } else { Expr.Row { at: t.from, v: move v } }
+                }
+                p.grow()?
+                x
+            } else if d == b"[" { p.i += 1; p.list(t.from, false)? }
+            else if d == b"{" { p.record()? }
+            else if d == b"*" {
+                p.i += 1
+                if (p.is("columns") && p.sign_at(1, "(")) { let x = p.columns()?; if x is .Columns { at, of, spread } { Expr.Columns { at, of: of.clone(), spread: true } } else { fail p.stuck() } } else { p.i -= 1; p.star([])? }
+            } else if d == b"#" {
+                p.i += 1
+                let n = p.count()?
+                if n == 0 { fail Stuck { msg: "Positional reference node needs to be >= 1", alone: true } }
+                Expr.Place { at: t.from, n }
+            } else { fail p.stuck() }
+        }
+        _ => fail p.stuck()
+    }
+}
+
+/// `*` with what may stand behind it.
+fn Parser.star(mut p: Parser, move of: Vec<str>) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.need_sign("*")?
+    if of.len() > 1 { fail Stuck { msg: "Did not expect more than one column in front of a star expression", alone: true } }
+    let except: Vec<Vec<str>> = []
+    let replace: Vec<Item> = []
+    let rename: Vec<(Vec<str>, str)> = []
+    if (p.is("exclude") || p.is("except")) && (p.sign_at(1, "(") || p.is_name_at(1)) {
+        p.i += 1
+        if p.take_sign("(") { loop { except.push(p.names()?); if !p.more(")") { break } }; p.need_sign(")")? } else { except.push(p.names()?) }
+    }
+    if p.is("replace") && !p.sign_at(1, ",") {
+        p.i += 1
+        let many = p.take_sign("(")
+        loop {
+            let x = p.expr()?
+            p.need("as")?
+            replace.push(Item { x: move x, name: p.name()? })
+            if !many || !p.more(")") { break }
+        }
+        if many { p.need_sign(")")? }
+    }
+    if p.is("rename") && !p.sign_at(1, ",") {
+        p.i += 1
+        let many = p.take_sign("(")
+        loop {
+            let a = p.names()?
+            p.need("as")?
+            rename.push((move a, p.name()?))
+            if !many || !p.more(")") { break }
+        }
+        if many { p.need_sign(")")? }
+    }
+    // Every column may turn up only once.
+    let names: Vec<(str, str)> = []
+    for e in except { names.push(("EXCLUDE", std.text.ascii_lower_str(std.text.join(e, ".")))) }
+    for e in replace { names.push(("REPLACE", std.text.ascii_lower_str(e.name))) }
+    for e in rename { names.push(("RENAME", std.text.ascii_lower_str(std.text.join(e.0, ".")))) }
+    if names.len() > 1 && names.len() < 1000 {
+        for i in 0..names.len() { for j in 0..i { if names[i].1 == names[j].1 {
+            if names[i].0 == names[j].0 { fail nay("Duplicate entry \"${names[i].1}\" in ${names[i].0} list") }
+            fail nay("Column \"${names[i].1}\" cannot occur in both ${names[j].0} and ${names[i].0} list")
+        } } }
+    }
+    .Star { at, of: move of, except: move except, replace: move replace, rename: move rename, like: [] }
+}
+
+/// `[a, b]`, and `[x + 1 FOR x IN l IF x > 2]`, which is short for calls of list functions.
+fn Parser.list(mut p: Parser, at: u32, long: bool) -> Expr fails { Stuck } {
+    let v: Vec<Expr> = []
+    while !p.sign("]") {
+        v.push(p.expr()?)
+        if v.len() == 1 && p.take("for") {
+            let names: Vec<str> = []
+            loop { names.push(p.name()?); if !p.take_sign(",") { break } }
+            p.need("in")?
+            let of = p.expr()?
+            let when: Option<Expr> = if p.take("if") { .Some(p.expr()?) } else { .None }
+            p.need_sign("]")?
+            let x = v.pop() ?? fail p.stuck()
+            p.top += 5
+            return comprehension(at, move x, move names, move of, move when)
+        }
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign("]")?
+    p.grow()?
+    .List { at, v: move v, long }
+}
+
+fn comprehension(at: u32, move x: Expr, move names: Vec<str>, move of: Expr, move when: Option<Expr>) -> Expr {
+    match move when {
+        .None => call_of(at, "list_apply", [move of, Expr.Lambda { at, names: move names, body: move x }])
+        .Some(w) => {
+            // Condition and result are worked out together, because both may ask for the place in the list.
+            let both = Expr.Call { at, call: Call { name: ["struct_pack"], args: [Arg { name: "filter", x: move w }, Arg { name: "result", x: move x }] } }
+            let all = call_of(at, "list_apply", [move of, Expr.Lambda { at, names: move names, body: move both }])
+            let some = call_of(at, "list_filter", [move all, picks(at, "filter")])
+            call_of(at, "list_apply", [move some, picks(at, "result")])
+        }
+    }
+}
+fn picks(at: u32, field: str) -> Expr { .Lambda { at, names: ["elem"], body: call_of(at, "struct_extract", [Expr.Name { at, parts: ["elem"] }, text_const(field)]) } }
+
+/// `{'a': 1, b: 2}`
+fn Parser.record(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 1
+    let v: Vec<(str, Expr)> = []
+    while !p.sign("}") {
+        let name = if p.kind() == .Text { p.text()? } else { p.name()? }
+        p.need_sign(":")?
+        v.push((move name, p.expr()?))
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign("}")?
+    p.grow()?
+    .Record { at, v: move v }
+}
+
+fn Parser.columns(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    let x = p.expr()?
+    if p.take_sign(",") { return p.call(at, ["columns"], [Arg { x: move x }])? }
+    p.need_sign(")")?
+    p.grow()?
+    .Columns { at, of: as_lambda(move x, true), spread: false }
+}
+
+/// `x -> ...` as a lambda, if there are names on the left.
+fn as_lambda(move x: Expr, may: bool) -> Expr {
+    let yes = false
+    let names: Vec<str> = []
+    if may && x is .Op { op, args, .. } && op == "->" && args.len() == 2 {
+        if args[0] is .Name { parts, .. } && parts.len() == 1 { names.push(parts[0].clone()); yes = true }
+        if args[0] is .Row { v, .. } { yes = v.len() > 0; for a in v { if a is .Name { parts, .. } && parts.len() == 1 { names.push(parts[0].clone()) } else { yes = false } } }
+    }
+    if !yes { return x }
+    match move x { .Op { at, op, args } => { let body = args.pop() ?? return .Default { at }; .Lambda { at, names: move names, body: move body } }, y => y }
+}
+
+/// The functions that take a lambda.
+fn takes_lambda(name: str) -> bool {
+    match name { "list_transform" | "list_apply" | "array_transform" | "array_apply" | "apply" | "list_filter" | "array_filter" | "filter" | "list_reduce" | "array_reduce" | "reduce" => true, _ => false }
+}
+
+/// The words that can begin a value and have a syntax of their own. Everything else is a name.
+fn Parser.special(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    let w = std.text.ascii_lower_str(p.raw(p.i))
+    let open = p.sign_at(1, "(")
+    match w {
+        "null" => { p.i += 1; return .Const { v: .Null, type: tables.of(.Nothing) } }
+        "true" | "false" => { p.i += 1; return .Const { v: .Int { v: if w == "true" { 1 } else { 0 } }, type: tables.of(.Bool) } }
+        "default" => { p.i += 1; return .Default { at } }
+        "case" => return p.case()?
+        "cast" | "try_cast" => if open {
+            p.i += 2
+            let x = p.expr()?
+            p.need("as")?
+            let (to, said) = p.type()?
+            p.need_sign(")")?
+            p.grow()?
+            return .Cast { at, x: move x, to: move to, soft: w == "try_cast", said: move said }
+        }
+        "exists" => if open {
+            p.i += 2
+            match move p.inside()? { .Asked(q) => return .Exists { at, q: move q }, _ => fail p.stuck() }
+        }
+        "array" => {
+            if open { p.i += 2; match move p.inside()? { .Asked(q) => return .ListOf { at, q: move q }, _ => fail p.stuck() } }
+            if p.sign_at(1, "[") { p.i += 2; return p.list(at, true)? }
+            fail p.stuck()
+        }
+        "map" => if p.sign_at(1, "{") { return p.map()? }
+        "row" => if open {
+            p.i += 2
+            let v: Vec<Expr> = []
+            while !p.sign(")") { v.push(p.expr()?); if !p.take_sign(",") { break } }
+            p.need_sign(")")?
+            p.grow()?
+            return .Row { at, v: move v }
+        }
+        "columns" => if open { return p.columns()? }
+        "lambda" => {
+            p.i += 1
+            let names: Vec<str> = []
+            loop { names.push(p.name()?); if !p.take_sign(",") { break } }
+            p.need_sign(":")?
+            let body = p.expr()?
+            p.grow()?
+            return .Lambda { at, names: move names, body: move body }
+        }
+        "interval" => if p.interval()? is .Some(x) { return x }
+        "extract" => if open {
+            p.i += 2
+            let part = if p.kind() == .Text { p.text()? } else if p.unit() is .Some(u) { p.i += 1; "${std.text.ascii_upper_str(u)}${if u.starts_with("m") && u.ends_with("second") { "S" } else { "" }}" } else { p.label()? }
+            p.need("from")?
+            let x = p.expr()?
+            p.need_sign(")")?
+            p.grow()?
+            return call_of(at, "date_part", [text_const(part), move x])
+        }
+        "substring" | "overlay" | "position" | "trim" => if open { p.i += 2; return p.text_call(at, w)? }
+        "grouping_id" => if open { p.i += 2; return p.call(at, ["grouping"], [])? }
+        _ => {}
+    }
+    p.path()?
+}
+
+fn Parser.case(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 1
+    let of: Option<Expr> = if p.is("when") { .None } else { .Some(p.expr()?) }
+    let when: Vec<(Expr, Expr)> = []
+    while p.take("when") {
+        let a = p.expr()?
+        p.need("then")?
+        when.push((move a, p.expr()?))
+    }
+    if when.len() == 0 { fail p.stuck() }
+    let other: Option<Expr> = if p.take("else") { .Some(p.expr()?) } else { .None }
+    p.need("end")?
+    p.grow()?
+    .Case { at, of: move of, when: move when, other: move other }
+}
+
+/// `MAP {a: 1}`
+fn Parser.map(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    let v: Vec<(Expr, Expr)> = []
+    while !p.sign("}") {
+        let k = p.expr()?
+        p.need_sign(":")?
+        v.push((move k, p.expr()?))
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign("}")?
+    p.grow()?
+    .Map { at, v: move v }
+}
+
+/// The part of a date that is here, by its usual name.
+fn Parser.unit(p: Parser) -> Option<str> {
+    if p.kind() != .Word { return .None }
+    for u in ["year", "month", "day", "hour", "minute", "second", "millisecond", "microsecond", "week", "quarter", "decade"] { if p.is(u) || p.is("${u}s") { return .Some(u.clone()) } }
+    if p.is("century") || p.is("centuries") { return .Some("century") }
+    if p.is("millennium") || p.is("millennia") { return .Some("millennium") }
+    .None
+}
+
+/// INTERVAL '1 day', INTERVAL 1 DAY, INTERVAL (x) DAY. Nothing when it is only a name.
+fn Parser.interval(mut p: Parser) -> Option<Expr> fails { Stuck } {
+    let from = p.i
+    let at = p.here()
+    p.i += 1
+    let x = if p.kind() == .Text || p.kind() == .Number { p.primary()? } else if p.take_sign("(") {
+        match move p.inside()? { .Asked(q) => Expr.Sub { at, q: move q }, .Listed(v) => { if v.len() != 1 { p.i = from; return .None }; v.pop() ?? fail p.stuck() } }
+    } else { p.i = from; return .None }
+    let text = x is .Const { type, .. } && type.kind == .Text
+    let u = p.unit() ?? ""
+    if u.is_empty() { if text { return .Some(.Cast { at, x: move x, to: tables.of(.Interval), soft: false }) }; fail p.stuck() }
+    p.i += 1
+    if p.is("to") { let to = std.text.ascii_upper_str(p.raw(p.i + 1)); fail nay("${std.text.ascii_upper_str(u)} TO ${to.strip_suffix("S") ?? to} is not supported") }
+    p.top += 4
+    .Some(units_of(at, move x, u))
+}
+
+/// So many of a unit. What is not whole is cut off, except for seconds and less.
+fn units_of(at: u32, move x: Expr, unit: str) -> Expr {
+    let real = Expr.Cast { at, x: move x, to: tables.of(.F64), soft: false }
+    let name = match unit { "century" => "to_centuries", "millennium" => "to_millennia", _ => "to_${unit}s" }
+    if unit == "second" || unit == "millisecond" { return call_of(at, name, [move real]) }
+    let big = unit == "hour" || unit == "minute" || unit == "microsecond"
+    call_of(at, name, [Expr.Cast { at, x: call_of(at, "trunc", [move real]), to: tables.of(if big { .I64 } else { .I32 }), soft: false }])
+}
+
+/// SUBSTRING(a FROM 1 FOR 2), OVERLAY(a PLACING b FROM 1), POSITION(a IN b), TRIM(LEADING 'x' FROM a), and all of them with commas.
+fn Parser.text_call(mut p: Parser, at: u32, name: str) -> Expr fails { Stuck } {
+    let to = name.clone()
+    let v: Vec<Expr> = []
+    if name == "trim" {
+        if p.take("leading") { to = "ltrim" } else if p.take("trailing") { to = "rtrim" } else { let _ = p.take("both") }
+        if !p.sign(")") && !p.take("from") {
+            v.push(p.expr()?)
+            if p.take("from") {
+                let what = v.pop() ?? fail p.stuck()
+                loop { v.push(p.expr()?); if !p.take_sign(",") { break } }
+                v.push(move what)
+                p.need_sign(")")?
+                return call_of(at, to, move v)
+            }
+            while p.more(")") { v.push(p.expr()?) }
+        } else { loop { v.push(p.expr()?); if !p.more(")") { break } } }
+        p.need_sign(")")?
+        p.grow()?
+        return call_of(at, to, move v)
+    }
+    if name == "position" {
+        // The IN of an expression must not be taken for the one of POSITION.
+        let x = p.climb(BY_ANY)?
+        if !p.take("in") { let _ = p.take_sign(","); return p.call(at, [name.clone()], [Arg { x: move x }])? }
+        v.push(p.expr()?)
+        v.push(move x)
+        p.need_sign(")")?
+        p.grow()?
+        return call_of(at, name, move v)
+    }
+    if p.sign(")") { return p.call(at, [name.clone()], [])? }
+    let x = p.expr()?
+    if p.take_sign(",") || p.sign(")") { return p.call(at, [name.clone()], [Arg { x: move x }])? }
+    v.push(move x)
+    if name == "overlay" { p.need("placing")?; v.push(p.expr()?); p.need("from")?; v.push(p.expr()?); if p.take("for") { v.push(p.expr()?) } }
+    else if p.take("from") { v.push(p.expr()?); if p.take("for") { v.push(p.expr()?) } }
+    else { p.need("for")?; let n = p.expr()?; v.push(number(b"1")); v.push(move n); if p.take("from") { v[1] = p.expr()? } }
+    p.need_sign(")")?
+    p.grow()?
+    call_of(at, to, move v)
+}
+
+/// A name, perhaps with others in front of it, and what it is the name of: a column, a function, or a type with a text behind it.
+fn Parser.path(mut p: Parser) -> Expr fails { Stuck } {
+    let from = p.i
+    let t = p.v[p.i]
+    let c = if t.kind == .Quoted { 0 } else { t.class & 7 }
+    if c == TAKEN || (t.kind != .Word && t.kind != .Quoted) { fail p.stuck() }
+    if (c == AS_COLUMN && !p.is("coalesce") && !p.is("nullif") && !p.is("values")) || p.is("double") || (p.sign_at(1, "[") && p.sign_at(2, "]")) {
+        // INT[] '[1]', DECIMAL(3, 1) '1.5'
+        if p.typed()? is .Some(x) { return x }
+    }
+    p.i += 1
+    let parts: Vec<str> = [p.name_of(p.i - 1)]
+    while p.sign(".") {
+        if p.sign_at(1, "*") { p.i += 1; return p.star(move parts)? }
+        p.i += 1
+        parts.push(p.label()?)
+    }
+    if p.sign("(") {
+        p.i += 1
+        let x = p.call(t.from, move parts, [])?
+        if p.kind() == .Text && p.plain_text() { p.i = from; if p.typed()? is .Some(y) { return y }; fail p.stuck() }
+        return x
+    }
+    if p.kind() == .Text && p.plain_text() { p.i = from; if p.typed()? is .Some(x) { return x }; fail p.stuck() }
+    if c == AS_CALL && parts.len() == 1 { fail p.stuck() }
+    if parts.len() == 1 && t.kind == .Word && (t.class == 0 || p.is_at_from(from, "user")) {
+        if bare_word(std.text.ascii_lower_str(parts[0])) { return .Call { at: t.from, call: Call { name: move parts, bare: true } } }
+    }
+    .Name { at: t.from, parts: move parts }
+}
+fn Parser.is_at_from(p: Parser, i: u64, w: str) -> bool { p.v[i].kind == .Word && same(p.bytes(i), w) }
+fn Parser.plain_text(p: Parser) -> bool { let c = low(p.bytes(p.i)[0]); c != 'x' && c != 'b' }
+
+/// A type with a text behind it: DATE '2026-01-01'. Nothing, and nothing read, when it is something else.
+fn Parser.typed(mut p: Parser) -> Option<Expr> fails { Stuck } {
+    let from = p.i
+    let at = p.here()
+    let (deep, top) = (p.deep, p.top)
+    let got = try p.type()
+    if got is .Ok(t) && p.kind() == .Text && p.plain_text() {
+        let x = p.primary()?
+        return .Some(.Cast { at, x: move x, to: t.0.clone(), soft: false, said: t.1.clone() })
+    }
+    p.i = from
+    p.deep = deep
+    p.top = top
+    .None
+}
+
+/// A function: what is in its brackets, from behind the open one on, and what stands behind them.
+fn Parser.call(mut p: Parser, at: u32, move name: Vec<str>, move args: Vec<Arg>) -> Expr fails { Stuck } {
+    let last = std.text.ascii_lower_str(name[name.len() - 1])
+    name[name.len() - 1] = last.clone()
+    let c = Call { name: move name, args: move args }
+    let before = c.args.len()
+    let was = p.enter()?
+    let plain = !p.is("distinct") && !p.is("all")
+    if p.take("distinct") { c.distinct = true } else { let _ = p.take("all") }
+    if !plain && before == 0 && p.sign(")") { fail nay("${if c.distinct { "DISTINCT" } else { "ALL" }} requires at least one argument") }
+    if last == "coalesce" && before == 0 && p.sign(")") { fail p.stuck() }
+    if p.sign("*") && p.sign_at(1, ")") && !c.distinct { p.i += 1; if last == "count" && before == 0 { last = "count_star" } }
+    else if last == "count" && before == 0 && p.sign(")") { last = "count_star" }
+    let lambda = takes_lambda(last)
+    while !p.sign(")") && !p.is("order") && !p.is("ignore") && !p.is("respect") || (p.kind() == .Word && (p.sign_at(1, ",") || p.sign_at(1, ")") || p.sign_at(1, "."))) {
+        let label = ""
+        if (p.kind() == .Word || p.kind() == .Quoted) && (p.sign_at(1, ":=") || p.sign_at(1, "=>")) { label = p.arg_name()?; p.i += 1 }
+        let from = p.i
+        let x = p.expr()?
+        let may = x is .Op { op, .. } && op == "->" && c.args.len() > 0 && (lambda || p.comes_again(from))
+        c.args.push(Arg { name: move label, x: as_lambda(move x, may) })
+        if !p.take_sign(",") { break }
+    }
+    if p.take("order by") { c.order = p.orders()? }
+    if p.take("ignore nulls") { c.skip_null = .Some(true) } else if p.take("respect nulls") { c.skip_null = .Some(false) }
+    p.need_sign(")")?
+    c.name[c.name.len() - 1] = last.clone()
+    if p.is("within") && p.is_at(1, "group") {
+        p.i += 2
+        p.need_sign("(")?
+        p.need("order by")?
+        c.order = p.orders()?
+        p.need_sign(")")?
+        let to = match last { "percentile_cont" => "quantile_cont", "percentile_disc" => "quantile_disc", "mode" => "mode", _ => fail Stuck { msg: "Unknown ordered aggregate \"$last\".", alone: true } }
+        c.name[c.name.len() - 1] = to
+        if c.order.len() > 1 { fail nay("Cannot use multiple ORDER BY clauses with WITHIN GROUP") }
+        if c.args.len() != (if last == "mode" { 0u64 } else { 1u64 }) { fail nay("Wrong number of arguments for ${std.text.ascii_upper_str(last)}") }
+    }
+    if p.is("filter") && p.sign_at(1, "(") {
+        p.i += 2
+        let _ = p.take("where")
+        c.filter = .Some(p.expr()?)
+        p.need_sign(")")?
+    }
+    if p.take("ignore nulls") { c.skip_null = .Some(true) } else if p.is("respect") && p.take("respect nulls") { c.skip_null = .Some(false) }
+    let state = p.take("export_state")
+    if state && p.is("over") { fail nay("EXPORT_STATE is not supported for window functions!") }
+    if p.take("over") {
+        p.overs += 1
+        if p.sign("(") { c.over = .Some(p.window()?) } else {
+            let w = p.name()?
+            c.over = .Some(p.named_window(w)?)
+        }
+        if last == "first" { c.name[c.name.len() - 1] = "first_value" } else if last == "last" { c.name[c.name.len() - 1] = "last_value" }
+    } else if c.skip_null is .Some(_) { fail Stuck { msg: "RESPECT/IGNORE NULLS is not supported for non-window functions", alone: true } }
+    if last == "ifnull" || last == "coalesce" {
+        let name = std.text.ascii_upper_str(last)
+        if c.distinct { fail nay("DISTINCT is not supported in $name expressions") }
+        if c.order.len() > 0 { fail nay("ORDER BY is not supported in $name expressions") }
+        for a in c.args { if !a.name.is_empty() { fail nay("Named arguments are not supported in $name expressions") } }
+        if last == "ifnull" && c.args.len() != 2 { fail nay("Wrong number of arguments to IFNULL.") }
+    }
+    if last == "date" && c.name.len() == 1 && c.over is .None {
+        if c.args.len() != 1 { fail nay("Wrong number of arguments provided to DATE function") }
+        p.grow()?
+        p.leave(was)
+        return .Cast { at, x: c.args[0].x.clone(), to: tables.of(.Date), soft: false }
+    }
+    if last == "ifnull" { c.name[c.name.len() - 1] = "coalesce" }
+    p.grow()?
+    p.leave(was)
+    // `sum(a) EXPORT_STATE` is what the function export_state makes of sum(a).
+    if state { p.grow()?; return .Call { at, call: Call { name: ["export_state"], args: [Arg { x: .Call { at, call: move c } }] } } }
+    .Call { at, call: move c }
+}
+/// Whether the name at `from` is there a second time before the end of the argument: that is how `f(l, x -> x + 1)` differs from `f(l, j -> 'a')` for a
+/// function that is not known to take a lambda.
+fn Parser.comes_again(p: Parser, from: u64) -> bool {
+    let at = if p.sign_at_from(from, "(") { from + 1 } else { from }
+    for i in at + 1..std.num.min(p.i, at + 1000) { if p.v[i].kind == p.v[at].kind && p.bytes(i) == p.bytes(at) { return true } }
+    false
+}
+fn Parser.sign_at_from(p: Parser, i: u64, s: str) -> bool { let w: [u8] = s; p.bytes(i) == w }
+fn Parser.arg_name(mut p: Parser) -> str fails { Stuck } { let t = p.v[p.i]; if t.kind == .Word && t.class & 7 == TAKEN { fail p.stuck() }; p.i += 1; p.name_of(p.i - 1) }
+
+/// `a DESC NULLS LAST, b`
+fn Parser.orders(mut p: Parser) -> Vec<Order> fails { Stuck } {
+    let v: Vec<Order> = []
+    loop {
+        let x = p.expr()?
+        v.push(p.order_of(move x)?)
+        if !p.take_sign(",") || p.ends_list() { break }
+    }
+    v
+}
+fn Parser.one_order(mut p: Parser) -> Order fails { Stuck } { let x = p.expr()?; p.order_of(move x)? }
+fn Parser.order_of(mut p: Parser, move x: Expr) -> Order fails { Stuck } {
+    let o = Order { x: move x }
+    if p.take("asc") || p.take("ascending") { o.down = .Some(false) } else if p.take("desc") || p.take("descending") { o.down = .Some(true) }
+    if p.take("nulls first") { o.null_first = .Some(true) } else if p.take("nulls last") { o.null_first = .Some(false) }
+    o
+}
+
+/// `(PARTITION BY a ORDER BY b ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)`, which may begin with the name of another one.
+fn Parser.window(mut p: Parser) -> Window fails { Stuck } {
+    p.need_sign("(")?
+    let w = Window {}
+    let from = p.i
+    if p.is_name() && !p.is("partition") && !p.is("order") && !p.is("rows") && !p.is("range") && !p.is("groups") { let name = p.name()?; w = p.named_window(name)? }
+    let overs = p.overs
+    let (split, order) = (w.split.len() > 0, w.order.len() > 0)
+    let name = if from != p.i { p.name_of(from) } else { "" }
+    if !name.is_empty() && w.frame is .Some(_) { fail nay("cannot copy window \"$name\" because it has a frame clause") }
+    if split && p.is("partition") { fail nay("Cannot override PARTITION BY clause of window \"$name\"") }
+    if p.take("partition by") { w.split = []; loop { w.split.push(p.expr()?); if !p.take_sign(",") || p.ends_list() { break } } }
+    if order && p.is("order") { fail nay("Cannot override ORDER BY clause of window \"$name\"") }
+    if p.take("order by") {
+        if p.is("all") { fail nay("Cannot ORDER BY ALL in a window expression") }
+        w.order = p.orders()?
+    }
+    if p.overs != overs { fail nay("window functions are not allowed in window definitions") }
+    if p.is("rows") || p.is("range") || p.is("groups") {
+        let unit: Unit = if p.is("rows") { .Rows } else if p.is("range") { .Range } else { .Groups }
+        p.i += 1
+        let f = Frame { unit, from: .First, to: .Here }
+        if p.take("between") { f.from = p.edge()?; p.need("and")?; f.to = p.edge()? } else { f.from = p.edge()? }
+        if f.from is .Last { fail nay("Frame start cannot be UNBOUNDED FOLLOWING") }
+        if f.to is .First { fail nay("Frame end cannot be UNBOUNDED PRECEDING") }
+        if p.take("exclude") { f.leave = if p.take("current row") { .Current } else if p.take("group") { .Group } else if p.take("ties") { .Ties } else { p.need("no others")?; .Nobody } }
+        w.frame = .Some(move f)
+    }
+    p.need_sign(")")?
+    w
+}
+
+fn Parser.edge(mut p: Parser) -> Edge fails { Stuck } {
+    if p.take("unbounded") { return if p.take("preceding") { .First } else { p.need("following")?; .Last } }
+    if p.take("current row") { return .Here }
+    let x = p.climb(BY_ANY)?
+    if p.take("preceding") { .Before { x: move x } } else { p.need("following")?; .After { x: move x } }
+}
+
+/// What the WINDOW clause further down says about `name`. The first time around that is not known yet: see `select`.
+fn Parser.named_window(mut p: Parser, name: str) -> Window fails { Stuck } {
+    let low = std.text.ascii_lower_str(name)
+    for x in p.clause { if tables.same_word(x.0, low) { return x.1.clone() } }
+    if p.windows.get_cloned(p.open) is .Some(v) { for x in v { if tables.same_word(x.0, low) { return x.1.clone() } } }
+    p.lost = .Some(name.clone())
+    Window { base: name.clone() }
+}
+
+/// Whether a list with a comma too many ends here.
+fn Parser.ends_list(p: Parser) -> bool { p.kind() == .End || p.sign(")") || p.sign(";") || p.sign("]") }

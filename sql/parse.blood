@@ -1,22 +1,560 @@
 /// From text to a tree.
+///
+/// Each part of the language has a function that begins where the reader stands and leaves it behind what it has read.
+/// A text can say most things in one way only, so there is hardly any going back.
 namespace sql
 
 /// All statements of a text. What cannot be read is complained about like this:
 ///
 ///     syntax error at or near "form"
-///     LINE 1: SELECT a form t
-///                      ^
-pub fn parse(text: str) -> Vec<Said> fails { tables.Trouble } { fail tables.Trouble { msg: "SQL cannot be read yet" } }
+///
+///     LINE 1: SELECT a form t x
+///                             ^
+pub fn parse(text: str) -> Vec<Said> fails { tables.Trouble } {
+    let p = Parser.new(text)?
+    try { p.statements()? } catch { e => fail tables.Trouble { msg: p.told(e) } }
+}
 
 /// A type as it is written: `INTEGER[]`, `DECIMAL(10,2)`, `STRUCT(a INT, b VARCHAR)`, `ENUM('a','b')`. One that somebody has made
 /// is Nothing with its name in `names`.
-pub fn parse_type(text: str) -> tables.Type fails { tables.Trouble } { fail tables.Trouble { msg: "types cannot be read yet" } }
+pub fn parse_type(text: str) -> tables.Type fails { tables.Trouble } {
+    let p = Parser.new(text)?
+    try { let (t, _) = p.type()?; p.end()?; t } catch { e => fail tables.Trouble { msg: p.told(e) } }
+}
 
 /// An expression alone.
-pub fn parse_expr(text: str) -> Expr fails { tables.Trouble } { fail tables.Trouble { msg: "SQL cannot be read yet" } }
+pub fn parse_expr(text: str) -> Expr fails { tables.Trouble } {
+    let p = Parser.new(text)?
+    try { let x = p.expr()?; p.end()?; x } catch { e => fail tables.Trouble { msg: p.told(e) } }
+}
 
 /// Whether a name must be in quotes because it is a word of the language.
-pub fn reserved(name: str) -> bool { false }
+pub fn reserved(name: str) -> bool { let c = word_class(name) & 7; c == TAKEN || c == AS_CALL }
 
-/// The tree as text again, for the names of columns without one and for views. DuckDB's own way of writing it: `(a + 1)`, `count_star()`.
-pub fn Expr.text(x: Expr) -> str { "" }
+/// `msg` with the line of `text` that has byte `at`, and `len` signs ^ under what is there. This is how DuckDB complains about something in a query.
+pub fn point_at(msg: str, text: str, at: u64, len: u64) -> str {
+    let d: [u8] = text
+    let from = std.num.min(at, d.len())
+    let line: u64 = 1
+    for c in d[0..from] { if c == '\n' { line += 1 } }
+    let a = from
+    let b = from
+    let before: u64 = 0     // characters, not bytes
+    while a > 0 && d[a - 1] != '\n' && before < 60 { a -= 1; while a > 0 && d[a] & 0xC0 == 0x80 { a -= 1 }; before += 1 }
+    let more = a > 0 && d[a - 1] != '\n'
+    let after: u64 = 0
+    while b < d.len() && d[b] != '\n' && after < 60 { b += 1; while b < d.len() && d[b] & 0xC0 == 0x80 { b += 1 }; after += 1 }
+    let less = b < d.len() && d[b] != '\n'
+    while b > a && d[b - 1] == '\r' { b -= 1 }
+    let o = std.bytes.Bytes.new()
+    o.push_str("$msg\n\nLINE $line: ${if more { "..." } else { "" }}")
+    let gap = o.len() - msg.len() - 2 + before
+    o.push_bytes(d[a..b])
+    if less { o.push_bytes(b"...") }
+    o.push_byte('\n')
+    for c in d[a..from] { if c == '\t' && gap > 0 { gap -= 1 } }
+    for _ in 0..gap { o.push_byte(' ') }
+    let marks: u64 = 0
+    let i = from
+    while i < std.num.min(from + len, b) { if d[i] & 0xC0 != 0x80 { marks += 1 }; i += 1 }
+    for _ in 0..std.num.max(marks, 1) { o.push_byte('^') }
+    std.text.from_utf8_lossy(o)
+}
+
+/// Why it does not go on. Without words of its own, it is the farthest place that somebody was stuck at. `alone` leaves the line out.
+struct Stuck { msg: str = "", from: u32 = 0, to: u32 = 0, alone: bool = false }
+
+/// As in DuckDB, how deep something may be nested. More would need more stack than a thread has.
+const DEEPEST: u64 = 1000
+
+struct Parser {
+    d: Vec<u8>              // the text
+    v: Vec<Token>           // what it is made of, an End last
+    i: u64 = 0              // where we are in it
+    far: u64 = 0            // the farthest place where something else was wanted
+    deep: u64 = 0           // how many functions are waiting for another one that reads an expression, a query or a table
+    top: u64 = 0            // how high the tree of what has just been read is
+    params: u64 = 0         // how many ? there were
+    windows: Map<u64, Vec<(str, Window)>> = Map.new()    // what the WINDOW clause of the SELECT at this place says
+    clause: Vec<(str, Window)> = []                      // what the WINDOW clause that we are in has said so far
+    overs: u64 = 0          // how many OVER there were
+    open: u64 = 0           // the place of the SELECT that we are in
+    lost: Option<str> = .None                       // a window in it that is not known (yet)
+}
+
+fn Parser.new(text: str) -> Parser fails { tables.Trouble } {
+    let d: [u8] = text
+    if d.len() > 2_000_000_000 { fail tables.Trouble { msg: "this text is too long" } }
+    let p = Parser { d: std.slice.to_vec(d), v: read_tokens(d) }
+    // A piece that does not end makes everything behind it part of it, so that is wrong first.
+    for t in p.v {
+        if t.kind != .Bad { continue }
+        let c = d[t.from.to_u64()]
+        let msg = if c == '"' || c == '`' { if t.to - t.from == 2 { "zero-length delimited identifier" } else { "unterminated quoted identifier" } } else if c == '/' { "unterminated /* comment at or near \"/*\"" } else if c == '$' || c < 0x80 && !name_start(c) && c != '\'' { continue } else { "unterminated string literal" }
+        fail tables.Trouble { msg: point_at(msg, text, t.from.to_u64(), 1) }
+    }
+    p
+}
+
+/// What to say about it.
+fn Parser.told(p: Parser, e: Stuck) -> str {
+    if e.alone { return e.msg.clone() }
+    let text = std.text.from_utf8_lossy(p.d)
+    if !e.msg.is_empty() { return point_at(e.msg, text, e.from.to_u64(), (e.to - e.from).to_u64()) }
+    // At the end, it is the last piece that something is missing behind.
+    let i = std.num.min(p.far, p.v.len() - 1)
+    if p.v[i].kind == .End && i > 0 { i -= 1 }
+    let t = p.v[i]
+    if t.kind == .End { return "syntax error at end of input" }
+    point_at("syntax error at or near \"${p.raw(i)}\"", text, t.from.to_u64(), (t.to - t.from).to_u64())
+}
+
+/// Something else has to be here.
+fn Parser.stuck(mut p: Parser) -> Stuck { if p.i > p.far { p.far = p.i }; Stuck {} }
+/// A message without a place.
+fn nay(msg: str) -> Stuck { Stuck { msg: msg.clone(), alone: true } }
+/// What is here can be read but makes no sense.
+fn Parser.wrong(p: Parser, msg: str) -> Stuck { let t = p.v[p.i]; Stuck { msg: msg.clone(), from: t.from, to: t.to } }
+
+@inline
+fn Parser.here(p: Parser) -> u32 { p.v[p.i].from }
+@inline
+fn Parser.kind(p: Parser) -> TokenKind { p.v[p.i].kind }
+@inline
+fn Parser.bytes(p: Parser, i: u64) -> [u8] from { p } { let t = p.v[i]; p.d.view_of()[t.from.to_u64()..t.to.to_u64()] }
+fn Parser.raw(p: Parser, i: u64) -> str { std.text.from_utf8_lossy(p.bytes(i)) }
+
+/// Whether the word `w` is here, or `k` pieces further on.
+@inline
+fn Parser.is(p: Parser, w: str) -> bool { p.is_at(0, w) }
+@inline
+fn Parser.is_at(p: Parser, k: u64, w: str) -> bool { let i = p.i + k; i < p.v.len() && p.v[i].kind == .Word && same(p.bytes(i), w) }
+/// The same for a sign.
+@inline
+fn Parser.sign(p: Parser, s: str) -> bool { p.sign_at(0, s) }
+@inline
+fn Parser.sign_at(p: Parser, k: u64, s: str) -> bool { let i = p.i + k; let w: [u8] = s; i < p.v.len() && p.v[i].kind == .Sign && p.bytes(i) == w }
+@inline
+fn Parser.kind_at(p: Parser, k: u64) -> TokenKind { let i = p.i + k; if i < p.v.len() { p.v[i].kind } else { .End } }
+
+/// Whether they are here, one after the other. If so, they are read.
+fn Parser.take(mut p: Parser, words: str) -> bool {
+    let w: [u8] = words
+    let from: u64 = 0
+    let k: u64 = 0
+    while from < w.len() {
+        let to = from
+        while to < w.len() && w[to] != ' ' { to += 1 }
+        let i = p.i + k
+        if i >= p.v.len() || p.v[i].kind != .Word || !same(p.bytes(i), w[from..to]) { return false }
+        k += 1
+        from = to + 1
+    }
+    p.i += k
+    true
+}
+fn Parser.need(mut p: Parser, words: str) fails { Stuck } { if !p.take(words) { while p.kind() == .Word && words.starts_with("${std.text.ascii_lower_str(p.raw(p.i))} ") { p.i += 1 }; fail p.stuck() } }
+@inline
+fn Parser.take_sign(mut p: Parser, s: str) -> bool { if p.sign(s) { p.i += 1; true } else { false } }
+@inline
+fn Parser.need_sign(mut p: Parser, s: str) fails { Stuck } { if !p.take_sign(s) { fail p.stuck() } }
+fn Parser.end(mut p: Parser) fails { Stuck } { if p.kind() != .End { fail p.stuck() } }
+
+/// After a comma: whether the list goes on, or whether that comma was one too many at the end of it.
+fn Parser.more(mut p: Parser, end: str) -> bool { p.take_sign(",") && !p.sign(end) }
+
+/// What is here can be any name: one in quotes, or a word that is not taken.
+@inline
+fn Parser.is_name(p: Parser) -> bool { p.is_name_at(0) }
+fn Parser.is_name_at(p: Parser, k: u64) -> bool {
+    let i = p.i + k
+    if i >= p.v.len() { return false }
+    let t = p.v[i]
+    t.kind == .Quoted || (t.kind == .Word && { let c = t.class & 7; c != TAKEN && c != AS_CALL })
+}
+/// Whether it can be an alias without AS in front.
+fn Parser.is_label(p: Parser) -> bool { let t = p.v[p.i]; t.kind == .Quoted || (t.kind == .Word && t.class & NO_LABEL == 0) }
+
+/// The name that the piece `i` stands for.
+fn Parser.name_of(p: Parser, i: u64) -> str {
+    let d = p.bytes(i)
+    if p.v[i].kind != .Quoted { return std.text.from_utf8_lossy(d) }
+    unquoted(d[1..d.len() - 1], d[0])
+}
+fn unquoted(d: [u8], q: u8) -> str {
+    let o = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() { o.push_byte(d[i]); i += if d[i] == q { 2 } else { 1 } }
+    std.text.from_utf8_lossy(o)
+}
+fn Parser.name(mut p: Parser) -> str fails { Stuck } { if !p.is_name() { fail p.stuck() }; p.i += 1; p.name_of(p.i - 1) }
+/// Any word at all, as after AS or a dot.
+fn Parser.label(mut p: Parser) -> str fails { Stuck } { if p.kind() != .Word && p.kind() != .Quoted { fail p.stuck() }; p.i += 1; p.name_of(p.i - 1) }
+/// `a`, `s.a` or `c.s.a`
+fn Parser.names(mut p: Parser) -> Vec<str> fails { Stuck } {
+    let v: Vec<str> = [p.name()?]
+    while p.take_sign(".") { v.push(p.label()?) }
+    v
+}
+/// The name of a table and the like, which may be a text as well: DROP TABLE 'x'.
+fn Parser.any_name(mut p: Parser) -> str fails { Stuck } { if p.kind() == .Text { p.text()? } else { p.name()? } }
+fn Parser.thing(mut p: Parser) -> Vec<str> fails { Stuck } {
+    if p.kind() != .Text { return p.names()? }
+    let v: Vec<str> = [p.text()?]
+    while p.take_sign(".") { v.push(p.label()?) }
+    v
+}
+/// `(a, b)`
+fn Parser.name_list(mut p: Parser) -> Vec<str> fails { Stuck } {
+    let v: Vec<str> = []
+    p.need_sign("(")?
+    loop { v.push(p.name()?); if !p.more(")") { break } }
+    p.need_sign(")")?
+    v
+}
+
+/// Counts how deep we are. Everything that can hold something of its own kind begins with this and ends with `leave`, which wants what it gave.
+fn Parser.enter(mut p: Parser) -> u64 fails { Stuck } {
+    p.deep += 1
+    if p.deep > DEEPEST { fail too_deep() }
+    let was = p.top
+    p.top = 0
+    was
+}
+fn Parser.leave(mut p: Parser, was: u64) {
+    p.deep -= 1
+    if was > p.top { p.top = was }
+}
+/// The tree has got a new root.
+@inline
+fn Parser.grow(mut p: Parser) fails { Stuck } { p.top += 1; if p.top > DEEPEST { fail too_deep() } }
+fn too_deep() -> Stuck { Stuck { msg: "Max expression depth limit of $DEEPEST exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.", alone: true } }
+
+/// What a text stands for, without its quotes. It is no UTF-8 if it is a Blob.
+fn Parser.text_of(p: Parser, i: u64) -> (tables.Type, Vec<u8>) fails { Stuck } {
+    let d = p.bytes(i)
+    let c = low(d[0])
+    if c == '\'' || c == 'n' {
+        let from: u64 = if c == 'n' { 2 } else { 1 }
+        return (tables.of(.Text), without_double(d[from..d.len() - 1]))
+    }
+    if c == '$' {
+        let n: u64 = 1
+        while d[n] != '$' { n += 1 }
+        return (tables.of(.Text), std.slice.to_vec(d[n + 1..d.len() - n - 1]))
+    }
+    let inner = d[2..d.len() - 1]
+    if c == 'b' {
+        for x in inner { if x != '0' && x != '1' { fail p.wrong("Bit string literal can only contain 0 and 1") } }
+        return (tables.of(.Bits), std.slice.to_vec(inner))
+    }
+    if c == 'x' {
+        if inner.len() % 2 != 0 { fail p.wrong("Hex string literal must have an even number of hex digits") }
+        let v: Vec<u8> = Vec.with_capacity(inner.len() / 2)
+        for j in 0..inner.len() / 2 { v.push((hex_of(inner[j * 2]) ?? fail p.wrong("Hex string literal contains a character that is no hex digit")) * 16 + (hex_of(inner[j * 2 + 1]) ?? fail p.wrong("Hex string literal contains a character that is no hex digit"))) }
+        return (tables.of(.Blob), move v)
+    }
+    (tables.of(.Text), unescaped(inner))
+}
+fn Parser.text(mut p: Parser) -> str fails { Stuck } {
+    if p.kind() != .Text { fail p.stuck() }
+    let (_, d) = p.text_of(p.i)?
+    p.i += 1
+    std.text.from_utf8_lossy(d)
+}
+
+fn without_double(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(d.len())
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() { if d[i] == '\'' { v.push_bytes(d[from..i + 1]); i += 2; from = i } else { i += 1 } }
+    if from < d.len() { v.push_bytes(d[from..d.len()]) }
+    v
+}
+
+fn hex_of(c: u8) -> Option<u8> { if is_digit(c) { return .Some(c - '0') }; let l = c | 32; if l >= 'a' && l <= 'f' { .Some(l - 'a' + 10) } else { .None } }
+
+/// E'..': \n and the like, \x41, \101, \u0041 and \U00000041.
+fn unescaped(d: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '\'' { o.push_byte(c); i += 2; continue }
+        if c != '\\' || i + 1 == d.len() { o.push_byte(c); i += 1; continue }
+        let e = d[i + 1]
+        i += 2
+        let most: u64 = match e { 'x' => 2, 'u' => 4, 'U' => 8, _ => 0 }
+        if most > 0 {
+            let x: u32 = 0
+            let n: u64 = 0
+            while n < most && i < d.len() { let h = hex_of(d[i]) ?? break; x = x * 16 + h.to_u32(); n += 1; i += 1 }
+            if n == 0 { o.push_byte(e) } else if most == 2 { o.push_byte(x.to_u8()) } else { push_char(mut o, x) }
+            continue
+        }
+        if e >= '0' && e <= '7' {
+            let x = (e - '0').to_u32()
+            let n: u64 = 1
+            while n < 3 && i < d.len() && d[i] >= '0' && d[i] <= '7' { x = x * 8 + (d[i] - '0').to_u32(); n += 1; i += 1 }
+            o.push_byte(x.to_u8())
+            continue
+        }
+        o.push_byte(match e { 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => 8, 'f' => 12, _ => e })
+    }
+    // What the bytes of \x make may be no text.
+    let t = std.text.from_utf8_lossy(o)
+    std.slice.to_vec(t)
+}
+
+fn push_char(mut o: std.bytes.Bytes, x: u32) {
+    if x < 0x80 { o.push_byte(x.to_u8()) }
+    else if x < 0x800 { o.push_byte((0xC0 | (x >> 6)).to_u8()); o.push_byte((0x80 | (x & 63)).to_u8()) }
+    else if x < 0x10000 { o.push_byte((0xE0 | (x >> 12)).to_u8()); o.push_byte((0x80 | ((x >> 6) & 63)).to_u8()); o.push_byte((0x80 | (x & 63)).to_u8()) }
+    else if x < 0x110000 { o.push_byte((0xF0 | (x >> 18)).to_u8()); o.push_byte((0x80 | ((x >> 12) & 63)).to_u8()); o.push_byte((0x80 | ((x >> 6) & 63)).to_u8()); o.push_byte((0x80 | (x & 63)).to_u8()) }
+    else { o.push_bytes(b"\xEF\xBF\xBD") }
+}
+
+/// A number: INTEGER, BIGINT or HUGEINT if it is whole, DECIMAL if it has a point and at most 38 digits, and DOUBLE otherwise.
+fn number(raw: [u8]) -> Expr {
+    let d = raw
+    let plain = true
+    for c in d { if !is_digit(c) { plain = false } }
+    if plain && d.len() < 19 {
+        let x: i64 = 0
+        for c in d { x = x * 10 + (c - '0').to_i64() }
+        return .Const { v: .Int { v: x }, type: tables.of(if x > 2_147_483_647 { .I64 } else { .I32 }), said: if d.len() > 1 && d[0] == '0' { std.text.from_utf8_lossy(d) } else { "" } }
+    }
+    let said = std.text.from_utf8_lossy(raw)
+    let v: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { if c != '_' { v.push(c) } }
+    d = v
+    if d.len() > 2 && d[0] == '0' && (d[1] | 32 == 'x' || d[1] | 32 == 'b') {
+        let x = uint.U128.parse_bytes_radix(d[2..d.len()], if d[1] | 32 == 'x' { 16 } else { 2 }) catch { _ => return .Const { v: .Real { v: std.f64.INFINITY }, type: tables.of(.F64), said: move said } }
+        return whole(x, "")
+    }
+    let digits: u64 = 0
+    let scale: u64 = 0
+    let point = false
+    let exp = false
+    for c in d { if c == '.' { point = true } else if c | 32 == 'e' { exp = true; break } else { digits += 1; if point { scale += 1 } } }
+    if !point && !exp { let x: Option<uint.U128> = try uint.U128.parse_bytes_radix(d, 10); if x is .Some(y) { return whole(y, if plain { "" } else { said }) } }
+    if point && !exp && digits <= 38 {
+        let w: Vec<u8> = []
+        for c in d { if c != '.' { w.push(c) } }
+        if tables.read_wide(w) is .Some(x) {
+            let t = tables.decimal(digits.to_u8(), scale.to_u8())
+            let looks = d.len() > 1 && d[0] != '.' && d[d.len() - 1] != '.' && !(d[0] == '0' && d[1] != '.') && v.len() == raw.len()
+            return .Const { v: if digits > 18 { .Wide { v: x } } else { .Int { v: x.small() ?? 0 } }, type: move t, said: if looks { "" } else { move said } }
+        }
+    }
+    .Const { v: .Real { v: std.num.parse_f64_bytes(d) catch { _ => std.f64.INFINITY } }, type: tables.of(.F64), said: move said }
+}
+
+fn whole(x: uint.U128, said: str) -> Expr {
+    let (hi, lo) = x.split()
+    let w = tables.Wide { hi: hi.to_i64(), lo }
+    if w.hi < 0 { return .Const { v: .Wide { v: w }, type: tables.of(.U128), said: said.clone() } }
+    if w.small() is .Some(i) { return .Const { v: .Int { v: i }, type: tables.of(if i > 2_147_483_647 { .I64 } else { .I32 }), said: said.clone() } }
+    .Const { v: .Wide { v: w }, type: tables.of(.I128), said: said.clone() }
+}
+
+/// The names of types that are not words of the language, and what they are.
+const TYPES: [(str, tables.Kind); 58] = [
+    ("int8", .I64), ("int64", .I64), ("long", .I64), ("oid", .I64), ("bitstring", .Bits), ("binary", .Blob), ("blob", .Blob), ("bytea", .Blob), ("varbinary", .Blob),
+    ("bool", .Bool), ("logical", .Bool), ("date", .Date), ("double", .F64), ("float8", .F64), ("float4", .F32), ("hugeint", .I128), ("int128", .I128),
+    ("int4", .I32), ("int32", .I32), ("integral", .I32), ("signed", .I32), ("int2", .I16), ("int16", .I16), ("short", .I16), ("int1", .I8), ("tinyint", .I8),
+    ("ubigint", .U64), ("uint64", .U64), ("uhugeint", .U128), ("uint128", .U128), ("uinteger", .U32), ("uint32", .U32), ("usmallint", .U16), ("uint16", .U16),
+    ("utinyint", .U8), ("uint8", .U8), ("uuid", .Uuid), ("guid", .Uuid), ("text", .Text), ("string", .Text), ("bpchar", .Text), ("nvarchar", .Text), ("json", .Json),
+    ("datetime", .Stamp), ("timestamp_us", .Stamp), ("timestamp_ms", .StampMs), ("timestamp_ns", .StampNs), ("timestamp_s", .StampS), ("timestamptz", .StampTz),
+    ("timetz", .TimeTz), ("time_ns", .TimeNs), ("null", .Nothing), ("bigint", .I64), ("integer", .I32), ("varchar", .Text), ("boolean", .Bool), ("timestamp", .Stamp), ("interval", .Interval),
+]
+
+/// A type, and how DuckDB writes it when it is not how our own text for it looks: `text` instead of VARCHAR. Empty when there is no difference.
+fn Parser.type(mut p: Parser) -> (tables.Type, str) fails { Stuck } {
+    let was = p.enter()?
+    let _ = p.take("setof")
+    let (t, said) = p.type_alone()?
+    loop {
+        if p.take_sign("[") {
+            let size: u64 = 0
+            if !p.sign("]") { size = p.count()?; p.need_sign("]")?; t = tables.Type { kind: .Array, size, kids: [tables.Field { name: "", type: move t }] }; said.push("[$size]") } else { p.i += 1; t = tables.list(move t); said.push("[]") }
+        } else if p.take("array") {
+            if p.take_sign("[") { let size = p.count()?; p.need_sign("]")?; t = tables.Type { kind: .Array, size, kids: [tables.Field { name: "", type: move t }] }; said.push("[$size]") } else { t = tables.list(move t); said.push("[]") }
+        } else { break }
+        p.grow()?
+    }
+    p.leave(was)
+    if said == t.text() { said = "" }
+    (move t, move said)
+}
+
+/// A whole number that is not below zero, and not too large to be a size.
+fn Parser.count(mut p: Parser) -> u64 fails { Stuck } {
+    if p.kind() != .Number { fail p.stuck() }
+    let v = tables.read_int(p.bytes(p.i)) ?? fail p.stuck()
+    p.i += 1
+    v.to_u64()
+}
+
+/// (10, 2) behind a type. What is there must be constant, and nothing is worked out.
+fn Parser.type_args(mut p: Parser) -> Vec<Expr> fails { Stuck } {
+    let v: Vec<Expr> = []
+    if !p.take_sign("(") { return v }
+    while !p.sign(")") {
+        let k: u64 = if p.sign("-") { 1 } else { 0 }
+        let kind = p.kind_at(k)
+        if kind != .Number && kind != .Text || !(p.sign_at(k + 1, ",") || p.sign_at(k + 1, ")")) { let _ = p.stuck(); fail p.wrong("Expected a constant as type modifier") }
+        v.push(p.prefix()?)
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign(")")?
+    v
+}
+
+/// The numbers among them; -1 for something else.
+fn small_args(v: Vec<Expr>) -> Vec<i64> { let o: Vec<i64> = []; for x in v { o.push(if x is .Const { v, .. } { if v is .Int { v } { v } else { -1 } } else { -1 }) }; o }
+
+fn args_text(v: Vec<Expr>) -> str {
+    if v.len() == 0 { return "" }
+    let o = "("
+    for i in 0..v.len() { if i > 0 { o.push(", ") }; o.push(v[i].text()) }
+    o.push(")")
+    o
+}
+
+fn Parser.type_alone(mut p: Parser) -> (tables.Type, str) fails { Stuck } {
+    let t = p.v[p.i]
+    if p.is("union") && p.sign_at(1, "(") {
+        p.i += 1
+        let (kids, said) = p.fields()?
+        return (tables.Type { kind: .Union, kids: move kids }, "UNION$said")
+    }
+    if t.kind == .Word && t.class != 0 {
+        if t.class & 7 == TAKEN { fail p.stuck() }
+        let w = std.text.ascii_lower_str(p.raw(p.i))
+        let from = p.i
+        p.i += 1
+        match w {
+            "int" | "integer" => return (tables.of(.I32), "INTEGER")
+            "bigint" => return (tables.of(.I64), "BIGINT")
+            "smallint" => return (tables.of(.I16), "SMALLINT")
+            "boolean" => return (tables.of(.Bool), "BOOLEAN")
+            "real" => return (tables.of(.F32), "FLOAT")
+            "float" => {
+                let a = p.type_args()?
+                let n = small_args(a)
+                return (tables.of(if n.len() > 0 && n[0] > 24 { .F64 } else { .F32 }), "FLOAT${args_text(a)}")
+            }
+            "varchar" | "char" | "character" | "nchar" | "national" => {
+                if w == "national" { if !p.take("character") { p.need("char")? } }
+                let _ = p.take("varying")
+                return (tables.of(.Text), "VARCHAR${args_text(p.type_args()?)}")
+            }
+            "bit" => { let _ = p.take("varying"); let _ = p.type_args()?; return (tables.of(.Bits), "BIT") }
+            "decimal" | "dec" | "numeric" => {
+                let a = p.type_args()?
+                let n = small_args(a)
+                let width = if n.len() > 0 { n[0] } else { 18 }
+                let scale = if n.len() > 1 { n[1] } else if n.len() > 0 { 0 } else { 3 }
+                if width < 1 || width > 38 { p.i = from; fail p.wrong("Width must be between 1 and 38!") }
+                if scale < 0 || scale > width { p.i = from; fail p.wrong("Scale cannot be bigger than width!") }
+                return (tables.decimal(width.to_u8(), scale.to_u8()), "DECIMAL${args_text(a)}")
+            }
+            "interval" => {
+                // YEAR TO MONTH and the like change nothing.
+                if p.unit() is .Some(_) { p.i += 1; if p.take("to") { if p.unit() is .None { fail p.stuck() }; p.i += 1 } }
+                return (tables.of(.Interval), "INTERVAL")
+            }
+            "time" | "timestamp" => {
+                let n = small_args(p.type_args()?)
+                let zone = p.take("with time zone")
+                if !zone { let _ = p.take("without time zone") }
+                if n.len() > 0 && (zone || w == "time") { p.i = from; fail p.wrong(if w == "time" { "Type TIME does not allow any modifiers" } else { "TIMESTAMP WITH TIME ZONE does not take a precision" }) }
+                if w == "time" { return if zone { (tables.of(.TimeTz), "TIME WITH TIME ZONE") } else { (tables.of(.Time), "TIME") } }
+                if zone { return (tables.of(.StampTz), "TIMESTAMP WITH TIME ZONE") }
+                if n.len() == 0 { return (tables.of(.Stamp), "TIMESTAMP") }
+                return if n[0] <= 0 { (tables.of(.StampS), "TIMESTAMP_S") } else if n[0] <= 3 { (tables.of(.StampMs), "TIMESTAMP_MS") } else if n[0] <= 6 { (tables.of(.Stamp), "TIMESTAMP") } else { (tables.of(.StampNs), "TIMESTAMP_NS") }
+            }
+            "struct" | "row" => {
+                if !p.sign("(") { return (tables.record([]), "STRUCT") }
+                let (kids, said) = p.fields()?
+                return (tables.record(move kids), "STRUCT$said")
+            }
+            "map" => {
+                if !p.take_sign("(") { return (tables.Type { kind: .Nothing, names: ["map"] }, "MAP") }
+                let (k, a) = p.type()?
+                let ka = if a.is_empty() { k.text() } else { a }
+                p.need_sign(",")?
+                let (x, b) = p.type()?
+                let xb = if b.is_empty() { x.text() } else { b }
+                p.need_sign(")")?
+                return (tables.map(move k, move x), "MAP($ka, $xb)")
+            }
+            "tuple" => {
+                p.need_sign("(")?
+                let kids: Vec<tables.Field> = []
+                let said = "TUPLE("
+                loop {
+                    let (t, a) = p.type()?
+                    if kids.len() > 0 { said.push(", ") }
+                    said.push(if a.is_empty() { t.text() } else { a })
+                    kids.push(tables.Field { name: "", type: move t })
+                    if !p.more(")") { break }
+                }
+                p.need_sign(")")?
+                said.push(")")
+                return (tables.record(move kids), move said)
+            }
+            _ => p.i = from
+        }
+    }
+    if t.kind != .Word && t.kind != .Quoted { fail p.stuck() }
+    if t.kind == .Word {
+        if p.is("enum") && p.sign_at(1, "(") {
+            p.i += 2
+            let names: Vec<str> = []
+            while p.kind() == .Text { names.push(p.text()?); if !p.take_sign(",") { break } }
+            p.need_sign(")")?
+            let t = tables.Type { kind: .Enum, names: move names }
+            let said = t.text()
+            return (move t, move said)
+        }
+        if p.is("double") && p.is_at(1, "precision") { p.i += 2; return (tables.of(.F64), "DOUBLE") }
+    }
+    let name: Vec<str> = [p.label()?]
+    let said = match std.text.ascii_lower_str(name[0]) { "variant" | "geometry" => std.text.ascii_upper_str(name[0]), _ => type_name_text(name[0]) }
+    while p.take_sign(".") { name.push(p.label()?); said.push(".${type_name_text(name[name.len() - 1])}") }
+    let args = p.type_args()?
+    said.push(args_text(args))
+    if name.len() == 1 {
+        let d: [u8] = name[0]
+        let n = small_args(args)
+        for w in TYPES { if same(d, w.0) { return (tables.of(w.1), move said) } }
+        if same(d, "decimal") || same(d, "numeric") { return (tables.decimal((if n.len() > 0 { n[0] } else { 18 }).to_u8(), (if n.len() > 1 { n[1] } else { 0 }).to_u8()), move said) }
+        if same(d, "float") || same(d, "real") { return (tables.of(.F32), move said) }
+        if same(d, "int") { return (tables.of(.I32), move said) }
+        if same(d, "smallint") { return (tables.of(.I16), move said) }
+        if same(d, "char") { return (tables.of(.Text), move said) }
+        if same(d, "bit") { return (tables.of(.Bits), move said) }
+        if same(d, "time") { return (tables.of(.Time), move said) }
+    }
+    (tables.Type { kind: .Nothing, names: move name }, move said)
+}
+
+/// `(a INT, b VARCHAR)`
+fn Parser.fields(mut p: Parser) -> (Vec<tables.Field>, str) fails { Stuck } {
+    p.need_sign("(")?
+    let kids: Vec<tables.Field> = []
+    let said = "("
+    loop {
+        let name = p.name()?
+        let (t, a) = p.type()?
+        if kids.len() > 0 { said.push(", ") }
+        said.push("${name_text(name)} ${if a.is_empty() { t.text() } else { a }}")
+        kids.push(tables.Field { name: move name, type: move t })
+        if !p.more(")") { break }
+    }
+    p.need_sign(")")?
+    said.push(")")
+    (move kids, move said)
+}
