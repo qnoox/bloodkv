@@ -1,0 +1,504 @@
+/// Zip archives: what .xlsx and .ods files are. An entry is unpacked and packed as a stream, so that a large sheet
+/// never has to be in memory.
+namespace tables
+
+struct ZipEntry { name: str, method: u16, crc: u32, packed: u64, size: u64, at: u64 }
+
+/// What an archive holds.
+struct Zip { file: u64, size: u64, entries: Vec<ZipEntry> }
+
+fn zip16(d: [u8], at: u64) -> u64 { std.bytes.load_u16_le(d, at).to_u64() }
+fn zip32(d: [u8], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+const ZIP_DIRECTORY: u64 = 67_108_864  // that is more than half a million entries
+
+/// Reads the list at the end of the file.
+fn Zip.open(file: u64) -> Zip needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    let tail = std.bytes.Bytes.new()
+    let n = std.num.min(size, 65_557)
+    Files.read(file, size - n, n, mut tail)?
+    // The last record has a remark of up to 64 KB behind it.
+    let at: Option<u64> = .None
+    if tail.len() == n && n >= 22 {
+        let i = n - 22
+        loop {
+            if zip32(tail, i) == 0x0605_4b50 && i + 22 + zip16(tail, i + 20) <= n { at = .Some(i); break }
+            if i == 0 { break }
+            i -= 1
+        }
+    }
+    let i = at ?? fail Trouble { msg: "this is no zip archive, or its end is missing" }
+    let end = size - n + i
+    let len = zip32(tail, i + 12)
+    let from = zip32(tail, i + 16)
+    if i >= 20 && zip32(tail, i - 20) == 0x0706_4b50 {
+        let far = std.bytes.Bytes.new()
+        let p = std.bytes.load_u64_le(tail, i - 12)
+        if p < size { Files.read(file, p, 56, mut far)? }
+        if far.len() == 56 && zip32(far, 0) == 0x0606_4b50 { len = std.bytes.load_u64_le(far, 40); from = std.bytes.load_u64_le(far, 48); end = p }
+    }
+    if len > ZIP_DIRECTORY || len > end { fail Trouble { msg: "the list of what is in the archive is damaged" } }
+    // Something else may stand in front of the archive; then all places are off by as much.
+    let skip = if from <= end - len { end - len - from } else { fail Trouble { msg: "the list of what is in the archive is damaged" } }
+    let d = std.bytes.Bytes.new()
+    Files.read(file, end - len, len, mut d)?
+    let v: Vec<ZipEntry> = []
+    let p: u64 = 0
+    while p + 46 <= d.len() && zip32(d, p) == 0x0201_4b50 {
+        let (a, b, c) = (zip16(d, p + 28), zip16(d, p + 30), zip16(d, p + 32))
+        if p + 46 + a + b + c > d.len() { break }
+        let e = ZipEntry { name: std.text.from_utf8_lossy(d.view_range(p + 46, p + 46 + a)).replace("\\", "/"), method: std.bytes.load_u16_le(d, p + 10), crc: std.bytes.load_u32_le(d, p + 16), packed: zip32(d, p + 20), size: zip32(d, p + 24), at: zip32(d, p + 42) }
+        if zip16(d, p + 8) & 1 != 0 { fail Trouble { msg: "the file is encrypted with a password, so it cannot be read" } }
+        // Sizes from 4 GB on are in a field of their own.
+        let x = p + 46 + a
+        let stop = x + b
+        while x + 4 <= stop {
+            let k = zip16(d, x + 2)
+            if x + 4 + k > stop { break }
+            if zip16(d, x) == 1 {
+                let y = x + 4
+                let far = x + 4 + k
+                if e.size == 0xffff_ffff && y + 8 <= far { e.size = std.bytes.load_u64_le(d, y); y += 8 }
+                if e.packed == 0xffff_ffff && y + 8 <= far { e.packed = std.bytes.load_u64_le(d, y); y += 8 }
+                if e.at == 0xffff_ffff && y + 8 <= far { e.at = std.bytes.load_u64_le(d, y) }
+            }
+            x += 4 + k
+        }
+        if e.at > size || e.packed > size { fail Trouble { msg: "${e.name}: the place in the archive is wrong" } }
+        e.at += skip
+        v.push(move e)
+        p = stop + c
+    }
+    Zip { file, size, entries: move v }
+}
+
+/// The place of an entry in the list. Some programs do not care about capital letters.
+fn Zip.find(z: Zip, name: str) -> Option<u64> {
+    for i in 0..z.entries.len() { if z.entries[i].name == name { return .Some(i) } }
+    let low = name.lower()
+    for i in 0..z.entries.len() { if z.entries[i].name.lower() == low { return .Some(i) } }
+    .None
+}
+
+const SHEET_PIECE: u64 = 262_144
+
+/// An entry as it is unpacked. A stream of deflate within a frame of gzip has a check of what comes out, and the archive knows
+/// all that this frame needs.
+struct Unzip { file: u64, name: str, at: u64, left: u64, packed: u64, stored: bool, crc: u32, size: u64, d: std.compress.gzip.Decoder, begun: bool, done: bool, got: u64, sum: u32, raw: std.bytes.Bytes }
+
+fn Zip.unzip(z: Zip, i: u64) -> Unzip needs { Files } fails { Trouble } {
+    let e = z.entries[i]
+    let h = std.bytes.Bytes.new()
+    if e.at < z.size { Files.read(z.file, e.at, 30, mut h)? }
+    if h.len() < 30 || zip32(h, 0) != 0x0403_4b50 { fail Trouble { msg: "${e.name}: the place in the archive is wrong" } }
+    let at = e.at + 30 + zip16(h, 26) + zip16(h, 28)
+    if at + e.packed > z.size { fail Trouble { msg: "${e.name}: the archive ends in the middle of it" } }
+    if e.method != 0 && e.method != 8 { fail Trouble { msg: "${e.name} is packed in a way (${e.method}) that office files do not use" } }
+    let d = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    Unzip { file: z.file, name: e.name.clone(), at, left: e.packed, packed: e.packed, stored: e.method == 0, crc: e.crc, size: e.size, d: move d, begun: false, done: false, got: 0, sum: 0, raw: std.bytes.Bytes.new() }
+}
+
+/// Adds the next piece to `out`. False when there is nothing left.
+fn Unzip.more(mut u: Unzip, mut out: Vec<u8>) -> bool needs { Files } fails { Trouble } {
+    if u.done { return false }
+    let was = out.len()
+    if u.stored {
+        if u.left == 0 { u.done = true; if u.sum != u.crc { fail Trouble { msg: "${u.name} is damaged" } }; return false }
+        u.raw.clear()
+        u.read()?
+        u.sum = std.hash.crc32_from(u.sum, u.raw)
+        out.push_bytes(u.raw)
+        return true
+    }
+    loop {
+        let went = try {
+            if !u.begun {
+                u.begun = true
+                let _ = u.d.push_bounded(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff", SHEET_PIECE, mut out)?
+            } else {
+                let (_, k) = u.d.push_bounded([], SHEET_PIECE, mut out)?
+                if k == 0 {
+                    if u.d.is_finished() || u.left == 0 {
+                        u.done = true
+                        while u.d.finish_bounded(SHEET_PIECE, mut out)? > 0 {}
+                    } else {
+                        u.raw.clear()
+                        u.read()?
+                        if u.left == 0 { u.raw.push_u32_le(u.crc); u.raw.push_u64_le(u.size); u.raw.truncate(u.raw.len() - 4) }
+                        let _ = u.d.push_bounded(u.raw, SHEET_PIECE, mut out)?
+                    }
+                }
+            }
+        } catch {
+            Trouble { msg } => fail Trouble { msg }
+            std.compress.gzip.Error.Truncated => fail Trouble { msg: "${u.name}: the archive ends in the middle of it" }
+            _ => fail Trouble { msg: "${u.name} is damaged" }
+        }
+        went
+        let k = out.len() - was
+        u.got += k
+        // Text shrinks to a tenth or a fiftieth, and never to less than a thousandth.
+        if u.got > 268_435_456 && u.got / 500 > u.packed { fail Trouble { msg: "${u.name} becomes more than 500 times as large when it is unpacked: that looks like an attack" } }
+        if k > 0 || u.done { return k > 0 }
+    }
+}
+
+fn Unzip.read(mut u: Unzip) needs { Files } fails { Trouble } {
+    let n = std.num.min(u.left, SHEET_PIECE)
+    Files.read(u.file, u.at, n, mut u.raw)?
+    if u.raw.len() != n { fail Trouble { msg: "the file has become shorter while it was read" } }
+    u.at += n
+    u.left -= n
+}
+
+/// All of an entry that has to be small.
+fn Zip.whole(z: Zip, i: u64, max: u64) -> Vec<u8> needs { Files } fails { Trouble } {
+    let u = z.unzip(i)?
+    let v: Vec<u8> = []
+    while u.more(mut v)? { if v.len() > max { fail Trouble { msg: "${u.name} is larger than ${max / 1_048_576} MB" } } }
+    v
+}
+
+// ---- Packing
+
+const PRESS_BLOCK: u64 = 65_536
+const PRESS_BACK: u64 = 32_768
+
+/// Packs a stream with deflate. The compressors of `std` want all of it at once.
+struct Press {
+    buf: Vec<u8>            // up to 32 KB that have been packed, and what has not
+    at: u64                 // where in `buf` that begins
+    base: u32               // the place of buf[0] in the stream; it may wrap around
+    head: Vec<u32>          // the last place of four bytes with that hash
+    prev: Vec<u32>          // the one before the place, for each of the last 32 KB
+    toks: Vec<u32>          // a byte, or a length above and a distance below with the highest bit set
+    acc: u64
+    n: u64
+}
+
+fn Press.new() -> Press { Press { buf: [], at: 0, base: 0, head: Vec.filled(32_768, 0), prev: Vec.filled(32_768, 0), toks: [], acc: 0, n: 0 } }
+
+fn Press.add(mut p: Press, d: [u8], mut out: Vec<u8>) {
+    p.buf.push_bytes(d)
+    while p.buf.len() - p.at >= PRESS_BLOCK + 512 { p.block(p.at + PRESS_BLOCK, false, mut out) }
+}
+
+fn Press.finish(mut p: Press, mut out: Vec<u8>) {
+    while p.buf.len() - p.at > PRESS_BLOCK { p.block(p.at + PRESS_BLOCK, false, mut out) }
+    p.block(p.buf.len(), true, mut out)
+    if p.n > 0 { p.bits(0, 8 - p.n % 8); p.flush(mut out) }
+}
+
+@inline @overflow(wrap)
+fn Press.bits(mut p: Press, x: u64, n: u64) { p.acc = p.acc | (x << p.n); p.n += n }
+@inline
+fn Press.flush(mut p: Press, mut out: Vec<u8>) { while p.n >= 8 { out.push((p.acc & 255).to_u8()); p.acc = p.acc >> 8; p.n -= 8 } }
+
+@inline @overflow(wrap)
+fn press_hash(d: [u8], at: u64) -> u64 { ((std.bytes.load_u32_le(d, at) * 0x9e37_79b1) >> 17).to_u64() }
+
+/// How many bytes are the same at `a` and `b`, up to `max`.
+@inline @overflow(wrap)
+fn press_run(d: [u8], a: u64, b: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n + 8 <= max {
+        let x = std.bytes.load_u64_le(d, a + n) ^ std.bytes.load_u64_le(d, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while n < max && d[a + n] == d[b + n] { n += 1 }
+    n
+}
+
+/// Finds what has been there before in buf[at..to].
+@overflow(wrap)
+fn press_scan(d: [u8], from: u64, to: u64, base: u32, mut head: Vec<u32>, mut prev: Vec<u32>, mut toks: Vec<u32>, mut lits: [u32], mut dists: [u32]) {
+    let i = from
+    let end = d.len()
+    while i < to {
+        let best: u64 = 3
+        let far: u64 = 0
+        if i + 4 <= end {
+            let h = press_hash(d, i)
+            let here = base + i.to_u32()
+            let c = head[h]
+            head[h] = here
+            prev[(here & 32_767).to_u64()] = c
+            let max = std.num.min(std.num.min(to - i, 258), end - i)
+            for _ in 0u64..6 {
+                let back = (here - c).to_u64()
+                if back == 0 || back > PRESS_BACK || back > i { break }
+                if best >= max { break }
+                if d[i - back + best] == d[i + best] {
+                    let n = press_run(d, i - back, i, max)
+                    if n > best { best = n; far = back; if n >= 64 { break } }
+                }
+                c = prev[(c & 32_767).to_u64()]
+            }
+        }
+        if far == 0 { toks.push(d[i].to_u32()); lits[d[i].to_u64()] += 1; i += 1; continue }
+        toks.push(0x8000_0000 | (best.to_u32() << 16) | (far - 1).to_u32())
+        lits[PRESS_LEN[best - 3].to_u64()] += 1
+        dists[press_dist(far - 1)] += 1
+        let next = i + best
+        i += 1
+        let known = std.num.min(next, if end >= 4 { end - 3 } else { 0 })
+        while i < known { let h = press_hash(d, i); let here = base + i.to_u32(); prev[(here & 32_767).to_u64()] = head[h]; head[h] = here; i += 1 }
+        i = next
+    }
+}
+
+const PRESS_LEN: [u16; 256] = press_lens()
+fn press_lens() -> [u16; 256] {
+    let t: [u16; 256] = [0; 256]
+    let c: u64 = 0
+    for i in 0u64..256 { while c < 28 && std.compress.deflate.LENGTH_BASE[c + 1].to_u64() <= i + 3 { c += 1 }; t[i] = 257 + c.to_u16() }
+    t
+}
+
+@inline @overflow(wrap)
+fn press_dist(x: u64) -> u64 { if x < 4 { return x }; let n = 63 - x.leading_zeros(); 2 * n + ((x >> (n - 1)) & 1) }
+
+/// Packs buf[at..to] as one block.
+fn Press.block(mut p: Press, to: u64, last: bool, mut out: Vec<u8>) {
+    let lits: [u32; 288] = [0; 288]
+    let dists: [u32; 32] = [0; 32]
+    p.toks.clear()
+    press_scan(p.buf, p.at, to, p.base, mut p.head, mut p.prev, mut p.toks, mut lits, mut dists)
+    lits[256] = 1
+    let la: [u8; 288] = [0; 288]
+    let lb: [u8; 32] = [0; 32]
+    press_lengths(lits, 15, mut la)
+    press_lengths(dists, 15, mut lb)
+    let na: u64 = 286
+    while na > 257 && la[na - 1] == 0 { na -= 1 }
+    let nb: u64 = 30
+    while nb > 1 && lb[nb - 1] == 0 { nb -= 1 }
+    // The lengths of the codes are packed with codes of their own.
+    let all: Vec<u8> = []
+    all.push_bytes(la[0..na])
+    all.push_bytes(lb[0..nb])
+    let runs: Vec<(u64, u64, u64)> = []
+    let freq: [u32; 19] = [0; 19]
+    let i: u64 = 0
+    while i < all.len() {
+        let c = all[i]
+        let n: u64 = 1
+        while i + n < all.len() && all[i + n] == c { n += 1 }
+        i += n
+        if c == 0 {
+            while n >= 11 { let k = std.num.min(n, 138); runs.push((18, k - 11, 7)); freq[18] += 1; n -= k }
+            if n >= 3 { runs.push((17, n - 3, 3)); freq[17] += 1; n = 0 }
+        } else {
+            runs.push((c.to_u64(), 0, 0))
+            freq[c.to_u64()] += 1
+            n -= 1
+            while n >= 3 { let k = std.num.min(n, 6); runs.push((16, k - 3, 2)); freq[16] += 1; n -= k }
+        }
+        for _ in 0..n { runs.push((c.to_u64(), 0, 0)); freq[c.to_u64()] += 1 }
+    }
+    let lc: [u8; 19] = [0; 19]
+    press_lengths(freq, 7, mut lc)
+    let nc: u64 = 19
+    while nc > 4 && lc[std.compress.deflate.CL_ORDER[nc - 1].to_u64()] == 0 { nc -= 1 }
+    p.bits(if last { 5 } else { 4 }, 3)
+    p.bits(na - 257, 5)
+    p.bits(nb - 1, 5)
+    p.bits(nc - 4, 4)
+    p.flush(mut out)
+    for j in 0..nc { p.bits(lc[std.compress.deflate.CL_ORDER[j].to_u64()].to_u64(), 3); p.flush(mut out) }
+    let cc = press_codes(lc)
+    for r in runs { p.bits((cc[r.0] >> 4).to_u64(), (cc[r.0] & 15).to_u64()); p.bits(r.1, r.2); p.flush(mut out) }
+    let ca = press_codes(la)
+    let cb = press_codes(lb)
+    let (acc, n) = press_out(p.toks, ca, cb, p.acc, p.n, mut out)
+    p.acc = acc
+    p.n = n
+    p.bits((ca[256] >> 4).to_u64(), (ca[256] & 15).to_u64())
+    p.flush(mut out)
+    p.at = to
+    if p.at > 4 * PRESS_BLOCK { let cut = p.at - PRESS_BACK; p.buf.consume(cut); p.at = PRESS_BACK; p.base = p.base.wrapping_add(cut.to_u32()) }
+}
+
+@overflow(wrap)
+fn press_out(toks: [u32], ca: [u32], cb: [u32], move acc: u64, move n: u64, mut out: Vec<u8>) -> (u64, u64) {
+    for t in toks {
+        if t & 0x8000_0000 == 0 {
+            let c = ca[t.to_u64()]
+            acc = acc | ((c >> 4).to_u64() << n)
+            n += (c & 15).to_u64()
+        } else {
+            let len = ((t >> 16) & 0x7fff).to_u64()
+            let far = (t & 0xffff).to_u64()
+            let k = PRESS_LEN[len - 3].to_u64()
+            let c = ca[k]
+            acc = acc | ((c >> 4).to_u64() << n)
+            n += (c & 15).to_u64()
+            acc = acc | ((len - std.compress.deflate.LENGTH_BASE[k - 257].to_u64()) << n)
+            n += std.compress.deflate.LENGTH_EXTRA[k - 257].to_u64()
+            if n >= 32 { out.push_u32_le(acc.to_u32()); acc = acc >> 32; n -= 32 }
+            let q = press_dist(far)
+            let d = cb[q]
+            acc = acc | ((d >> 4).to_u64() << n)
+            n += (d & 15).to_u64()
+            acc = acc | ((far + 1 - std.compress.deflate.DIST_BASE[q].to_u64()) << n)
+            n += std.compress.deflate.DIST_EXTRA[q].to_u64()
+        }
+        if n >= 32 { out.push_u32_le(acc.to_u32()); acc = acc >> 32; n -= 32 }
+    }
+    (acc, n)
+}
+
+/// How long the code of each symbol is, by how often it comes up, and none longer than `max` (Huffman).
+fn press_lengths(freq: [u32], max: u8, mut len: [u8]) {
+    let v: Vec<(u64, u64)> = []
+    for i in 0..freq.len() { if freq[i] > 0 { v.push((freq[i].to_u64(), i)) } }
+    if v.len() == 0 { return }
+    if v.len() == 1 { len[v[0].1] = 1; return }
+    v.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let n = v.len()
+    loop {
+        // Leaves first, then the nodes above them, which come out in order as well.
+        let w: Vec<u64> = []
+        for x in v { w.push(x.0) }
+        let up: Vec<u64> = Vec.filled(2 * n - 1, 0)
+        let (a, b) = (0u64, n)
+        for k in n..2 * n - 1 {
+            let sum: u64 = 0
+            for _ in 0u64..2 {
+                let least = if a < n && (b >= k || w[a] <= w[b]) { a += 1; a - 1 } else { b += 1; b - 1 }
+                sum += w[least]
+                up[least] = k
+            }
+            w.push(sum)
+        }
+        let deep: Vec<u8> = Vec.filled(2 * n - 1, 0)
+        let most: u8 = 0
+        let k = 2 * n - 2
+        while k > 0 { k -= 1; deep[k] = deep[up[k]] + 1; if k < n && deep[k] > most { most = deep[k] } }
+        if most <= max { for j in 0..n { len[v[j].1] = deep[j] }; return }
+        for x in mut v { x.0 = x.0 / 2 + 1 }
+    }
+}
+
+/// The codes for these lengths, the first bit lowest: 16 times the code, plus the length.
+fn press_codes(len: [u8]) -> Vec<u32> {
+    let count: [u32; 16] = [0; 16]
+    for x in len { if x > 0 { count[x.to_u64()] += 1 } }
+    let next: [u32; 17] = [0; 17]
+    let c: u32 = 0
+    for i in 1u64..16 { next[i] = c; c = (c + count[i]) << 1 }
+    let v: Vec<u32> = []
+    for x in len {
+        if x == 0 { v.push(0); continue }
+        let c = next[x.to_u64()]
+        next[x.to_u64()] += 1
+        v.push(((c << (32 - x.to_u32())).reverse_bits() << 4) | x.to_u32())
+    }
+    v
+}
+
+/// Writes an archive, one entry after the other, without ever going back.
+struct ZipOut { file: u64, at: u64, out: Vec<u8>, done: Vec<ZipEntry>, p: Press }
+
+fn ZipOut.open(file: u64) -> ZipOut { ZipOut { file, at: 0, out: [], done: [], p: Press.new() } }
+
+fn ZipOut.place(z: ZipOut) -> u64 { z.at + z.out.len() }
+
+fn ZipOut.write(mut z: ZipOut, all: bool) needs { Files } fails { Trouble } {
+    if z.out.len() == 0 || (!all && z.out.len() < SHEET_PIECE) { return }
+    Files.write(z.file, z.at, z.out)?
+    z.at += z.out.len()
+    z.out.clear()
+}
+
+fn ZipOut.head(mut z: ZipOut, name: str, flags: u16, method: u16, crc: u32, size: u64) {
+    let at = z.place()
+    z.out.push_u32_le(0x0403_4b50)
+    z.out.push_u16_le(20)
+    z.out.push_u16_le(flags)
+    z.out.push_u16_le(method)
+    z.out.push_u32_le(0x0021_0000)      // the first day that a zip archive knows
+    z.out.push_u32_le(crc)
+    z.out.push_u32_le(size.to_u32())
+    z.out.push_u32_le(size.to_u32())
+    z.out.push_u16_le(name.len().to_u16())
+    z.out.push_u16_le(0)
+    z.out.push_str(name)
+    z.done.push(ZipEntry { name: name.clone(), method, crc, packed: size, size, at })
+}
+
+/// An entry that is not packed.
+fn ZipOut.plain(mut z: ZipOut, name: str, d: [u8]) needs { Files } fails { Trouble } { z.head(name, 0, 0, std.hash.crc32(d), d.len()); z.out.push_bytes(d); z.write(false)? }
+
+/// Begins one that comes in pieces: how long it is stands behind it.
+fn ZipOut.begin(mut z: ZipOut, name: str) { z.head(name, 8, 8, 0, 0); z.p = Press.new() }
+
+fn ZipOut.add(mut z: ZipOut, d: [u8]) needs { Files } fails { Trouble } {
+    let i = z.done.len() - 1
+    z.done[i].crc = std.hash.crc32_from(z.done[i].crc, d)
+    z.done[i].size += d.len()
+    z.p.add(d, mut z.out)
+    z.write(false)?
+}
+
+fn ZipOut.end(mut z: ZipOut) needs { Files } fails { Trouble } {
+    z.p.finish(mut z.out)
+    let i = z.done.len() - 1
+    let n = z.place() - z.done[i].at - 30 - z.done[i].name.len()
+    z.done[i].packed = n
+    z.out.push_u32_le(0x0807_4b50)
+    z.out.push_u32_le(z.done[i].crc)
+    if n >= 0xffff_ffff || z.done[i].size >= 0xffff_ffff { z.out.push_u64_le(n); z.out.push_u64_le(z.done[i].size) } else { z.out.push_u32_le(n.to_u32()); z.out.push_u32_le(z.done[i].size.to_u32()) }
+    z.write(false)?
+}
+
+fn ZipOut.entry(mut z: ZipOut, name: str, d: [u8]) needs { Files } fails { Trouble } { z.begin(name); z.add(d)?; z.end()? }
+
+fn zip_cut(x: u64) -> u32 { std.num.min(x, 0xffff_ffff).to_u32() }
+
+fn ZipOut.finish(mut z: ZipOut) needs { Files } fails { Trouble } {
+    let from = z.place()
+    for e in z.done {
+        let far = e.size >= 0xffff_ffff || e.packed >= 0xffff_ffff || e.at >= 0xffff_ffff
+        z.out.push_u32_le(0x0201_4b50)
+        z.out.push_u16_le(if far { 45 } else { 20 })
+        z.out.push_u16_le(if far { 45 } else { 20 })
+        z.out.push_u16_le(if e.method == 0 { 0 } else { 8 })
+        z.out.push_u16_le(e.method)
+        z.out.push_u32_le(0x0021_0000)
+        z.out.push_u32_le(e.crc)
+        z.out.push_u32_le(if far { 0xffff_ffff } else { e.packed.to_u32() })
+        z.out.push_u32_le(if far { 0xffff_ffff } else { e.size.to_u32() })
+        z.out.push_u16_le(e.name.len().to_u16())
+        z.out.push_u16_le(if far { 28 } else { 0 })
+        for _ in 0u64..5 { z.out.push_u16_le(0) }
+        z.out.push_u32_le(if far { 0xffff_ffff } else { e.at.to_u32() })
+        z.out.push_str(e.name)
+        if far { z.out.push_u16_le(1); z.out.push_u16_le(24); z.out.push_u64_le(e.size); z.out.push_u64_le(e.packed); z.out.push_u64_le(e.at) }
+    }
+    let n = z.done.len()
+    let len = z.place() - from
+    if from + len >= 0xffff_ffff {
+        let at = z.place()
+        z.out.push_u32_le(0x0606_4b50)
+        z.out.push_u64_le(44)
+        z.out.push_u16_le(45)
+        z.out.push_u16_le(45)
+        z.out.push_u64_le(0)
+        for x in [n, n, len, from] { z.out.push_u64_le(x) }
+        z.out.push_u32_le(0x0706_4b50)
+        z.out.push_u32_le(0)
+        z.out.push_u64_le(at)
+        z.out.push_u32_le(1)
+    }
+    z.out.push_u32_le(0x0605_4b50)
+    z.out.push_u32_le(0)
+    z.out.push_u16_le(n.to_u16())
+    z.out.push_u16_le(n.to_u16())
+    z.out.push_u32_le(zip_cut(len))
+    z.out.push_u32_le(zip_cut(from))
+    z.out.push_u16_le(0)
+    z.write(true)?
+}

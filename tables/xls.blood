@@ -1,28 +1,499 @@
-/// .xls.
+/// .xls, the format of Excel from 1993 to 2003: records in one stream of a compound file (BIFF8, and BIFF5 before 1997).
 namespace tables
 
-/// The tables in a file.
-pub fn xls_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: ".xls cannot be read yet" } }
+// Records.
+const BIFF_FORMULA: u64 = 0x06
+const BIFF_EOF: u64 = 0x0a
+const BIFF_1904: u64 = 0x22
+const BIFF_FILEPASS: u64 = 0x2f
+const BIFF_CONTINUE: u64 = 0x3c
+const BIFF_CODEPAGE: u64 = 0x42
+const BIFF_SHEET: u64 = 0x85
+const BIFF_MULRK: u64 = 0xbd
+const BIFF_MULBLANK: u64 = 0xbe
+const BIFF_RSTRING: u64 = 0xd6
+const BIFF_XF: u64 = 0xe0
+const BIFF_SST: u64 = 0xfc
+const BIFF_LABELSST: u64 = 0xfd
+const BIFF_BLANK: u64 = 0x201
+const BIFF_NUMBER: u64 = 0x203
+const BIFF_LABEL: u64 = 0x204
+const BIFF_BOOLERR: u64 = 0x205
+const BIFF_STRING: u64 = 0x207
+const BIFF_RK: u64 = 0x27e
+const BIFF_FORMAT: u64 = 0x41e
+const BIFF_BOF: u64 = 0x809
 
-pub struct XlsReader { fields: Vec<Field> = [], parts: u64 = 0 }
+/// The records of a stream, one after the other.
+struct Biff { s: CfbRuns, buf: std.bytes.Bytes = std.bytes.Bytes.new(), base: u64 = 0, at: u64 = 0, a: u64 = 0, b: u64 = 0 }
+
+fn Biff.go(mut r: Biff, to: u64) { r.buf.clear(); r.base = to; r.at = 0 }
+
+/// The kind of the next record, whose data is then buf[a..b].
+fn Biff.next(mut r: Biff) -> Option<u64> needs { Files } fails { Trouble } {
+    loop {
+        if r.at + 4 <= r.buf.len() {
+            let n = zip16(r.buf, r.at + 2)
+            if r.at + 4 + n <= r.buf.len() { let id = zip16(r.buf, r.at); r.a = r.at + 4; r.b = r.a + n; r.at = r.b; return .Some(id) }
+        }
+        r.buf.consume(r.at)
+        r.base += r.at
+        r.at = 0
+        let was = r.buf.len()
+        r.s.read(r.base + was, SHEET_PIECE, mut r.buf)?
+        if r.buf.len() == was { return .None }
+    }
+}
+
+struct XlsBook { s: CfbRuns, new: bool, sheets: Vec<(str, u64)>, since_1904: bool, means: Vec<SheetMeans>, texts: SheetTexts, page: Option<Vec<u32>>, page_no: u64 }
+
+fn xls_stream(file: u64) -> CfbRuns needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    let h = std.bytes.Bytes.new()
+    Files.read(file, 0, 512, mut h)?
+    if h.len() < 8 { fail Trouble { msg: "the file is empty" } }
+    let d = h.view_of()
+    if d[0..8].eq(CFB_MAGIC) {
+        let c = Cfb.open(file)?
+        if c.find("EncryptedPackage").is_some() { fail Trouble { msg: "the file is encrypted with a password, so it cannot be read" } }
+        return c.stream(c.find("Workbook") ?? c.find("Book") ?? fail Trouble { msg: "there is no workbook in this file" })?
+    }
+    if d[0..4].eq(b"PK\x03\x04") { fail Trouble { msg: "this is not .xls but the newer .xlsx (or .ods), whatever its name says" } }
+    if d[0] == 9 && d[1] == 8 { let r = CfbRuns { file }; r.push(0, size); return r }
+    if d[0] == 9 && (d[1] == 0 || d[1] == 2 || d[1] == 4) { fail Trouble { msg: "this file is from before Excel 5, which cannot be read" } }
+    let t = std.text.from_utf8_lossy(d).lower()
+    if t.contains("<html") || t.contains("<table") || t.contains("<?xml") { fail Trouble { msg: "this is a web page or XML that only has the name of an .xls file" } }
+    fail Trouble { msg: "this is no .xls file" }
+}
+
+/// Adds `n` characters at `at`, as they are in BIFF8 when `new` is set: one byte of flags first, then one or two bytes for each.
+fn XlsBook.chars(b: XlsBook, d: [u8], move at: u64, n: u64, mut out: std.bytes.Bytes) fails { Trouble } {
+    let wide = false
+    if b.new { if at >= d.len() { return }; wide = d[at] & 1 != 0; at += 1 }
+    let to = std.num.min(at + (if wide { n * 2 } else { n }), d.len())
+    if at >= to { return }
+    b.letters(d[at..to], wide, mut out)?
+}
+fn XlsBook.letters(b: XlsBook, d: [u8], wide: bool, mut out: std.bytes.Bytes) fails { Trouble } {
+    if wide { let v = std.Vec.with_capacity_u8(d.len()); let _ = xml_utf16(d, false, mut v); out.push_bytes(v); return }
+    if std.bytes.find_non_ascii(d, 0, d.len()) == d.len() { out.push_bytes(d); return }
+    if b.new { for c in d { let _ = out.push_scalar(c.to_u32()) }; return }
+    if b.page is .Some(p) { for c in d { let _ = out.push_scalar(if c < 128 { c.to_u32() } else { p[(c - 128).to_u64()] }) } } else { fail Trouble { msg: "its text is in code page ${b.page_no}, which cannot be read" } }
+}
+
+/// Reads all that is in front of the sheets.
+fn xls_book(file: u64) -> XlsBook needs { Files } fails { Trouble } {
+    let r = Biff { s: xls_stream(file)? }
+    let b = XlsBook { s: r.s.clone(), new: true, sheets: [], since_1904: false, means: [], texts: SheetTexts {}, page: xls_page(1252), page_no: 1252 }
+    let own: Map<u64, SheetMeans> = Map.new()
+    let ids: Vec<u64> = []
+    let sst = std.bytes.Bytes.new()
+    let cuts: Vec<u64> = []
+    let in_sst = false
+    if (r.next()? ?? 0) != BIFF_BOF { fail Trouble { msg: "this is no workbook of Excel 5 or later" } }
+    if r.b - r.a >= 2 { b.new = zip16(r.buf, r.a) >= 0x600 }
+    loop {
+        let id = r.next()? ?? break
+        let d = r.buf.view_range(r.a, r.b)
+        let n = d.len()
+        if id != BIFF_CONTINUE { in_sst = false }
+        match id {
+            BIFF_EOF => break
+            BIFF_FILEPASS => fail Trouble { msg: "the file is encrypted with a password, so it cannot be read" }
+            BIFF_1904 => if n >= 2 { b.since_1904 = zip16(d, 0) == 1 }
+            BIFF_CODEPAGE => if n >= 2 { b.page_no = zip16(d, 0); b.page = xls_page(b.page_no) }
+            BIFF_FORMAT => if n >= 4 {
+                let t = std.bytes.Bytes.new()
+                if b.new { b.chars(d, 4, zip16(d, 2), mut t)? } else { b.chars(d, 3, d[2].to_u64(), mut t)? }
+                own.insert(zip16(d, 0), sheet_means(std.text.from_utf8_lossy(t)))
+            }
+            BIFF_XF => if n >= 4 { ids.push(zip16(d, 2)) }
+            BIFF_SHEET => if n >= 8 && d[5] == 0 {
+                let t = std.bytes.Bytes.new()
+                b.chars(d, 7, d[6].to_u64(), mut t)?
+                b.sheets.push((std.text.from_utf8_lossy(t), zip32(d, 0)))
+            }
+            BIFF_SST => if n > 8 { in_sst = true; sst.push_bytes(d[8..n]) }
+            BIFF_CONTINUE => if in_sst { cuts.push(sst.len()); sst.push_bytes(d) }
+            _ => {}
+        }
+    }
+    for i in ids { b.means.push(own.lookup(i) ?? sheet_means_of(i)) }
+    b.shared(sst, cuts)?
+    b
+}
+
+/// Takes the texts that all sheets share apart. They run on over the ends of records, at `cuts`; if that is within the
+/// characters of a text, a new byte of flags comes first.
+fn XlsBook.shared(mut b: XlsBook, d: [u8], cuts: [u64]) fails { Trouble } {
+    let texts = SheetTexts {}
+    let p: u64 = 0
+    let k: u64 = 0
+    while p + 3 <= d.len() {
+        while k < cuts.len() && cuts[k] <= p { k += 1 }
+        let left = zip16(d, p)
+        let flags = d[p + 2]
+        p += 3
+        let behind: u64 = 0
+        if flags & 8 != 0 { if p + 2 > d.len() { break }; behind += 4 * zip16(d, p); p += 2 }
+        if flags & 4 != 0 { if p + 4 > d.len() { break }; behind += zip32(d, p); p += 4 }
+        let wide = flags & 1 != 0
+        let split = std.bytes.Bytes.new()       // the first half of a character beyond 16 bits
+        while left > 0 && p < d.len() {
+            while k < cuts.len() && cuts[k] < p { k += 1 }
+            if k < cuts.len() && cuts[k] == p { wide = d[p] & 1 != 0; p += 1; k += 1 }
+            let end = std.num.min(if k < cuts.len() { cuts[k] } else { d.len() }, d.len())
+            let n = std.num.min(left, if wide { (end - p) / 2 } else { end - p })
+            if n == 0 { if end == d.len() { p = end } else { p = end }; continue }
+            let piece = d[p..p + (if wide { 2 * n } else { n })]
+            p += piece.len()
+            left -= n
+            if wide && (split.len() > 0 || (left > 0 && piece[piece.len() - 1] & 0xfc == 0xd8)) {
+                split.push_bytes(piece)
+                if left > 0 && piece[piece.len() - 1] & 0xfc == 0xd8 { continue }
+                b.letters(split, true, mut texts.data)?
+                split.clear()
+            } else { b.letters(piece, wide, mut texts.data)? }
+        }
+        texts.ends.push(texts.data.len())
+        if behind > d.len() - std.num.min(p, d.len()) { break }
+        p += behind
+    }
+    b.texts = move texts
+}
+
+/// The rows of a sheet. Usually they are in order in the file; if not, all cells are kept in `all` and sorted.
+struct XlsRows { r: Biff, deep: u64 = 0, row: u64 = 0, done: bool = false, all: Vec<(u64, SheetCell)> = [], text: std.bytes.Bytes = std.bytes.Bytes.new(), i: u64 = 0, sorted: bool = false }
+
+/// Whether a record is a cell; its data then begins with row and column.
+fn xls_is_cell(id: u64) -> bool { match id { BIFF_FORMULA | 0x206 | 0x406 | BIFF_MULRK | BIFF_MULBLANK | BIFF_RSTRING | BIFF_LABELSST | BIFF_BLANK | BIFF_NUMBER | BIFF_LABEL | BIFF_BOOLERR | BIFF_RK => true, _ => false } }
+
+fn XlsBook.open_sheet(b: XlsBook, i: u64) -> XlsRows needs { Files } fails { Trouble } {
+    let r = Biff { s: b.s.clone() }
+    r.go(b.sheets[i].1)
+    if b.sheets[i].1 >= b.s.size || (r.next()? ?? 0) != BIFF_BOF { fail Trouble { msg: "sheet ${quoted(b.sheets[i].0)} is not where it should be in the file" } }
+    let deep: u64 = 0
+    let last: u64 = 0
+    let good = true
+    loop {
+        let id = r.next()? ?? break
+        if id == BIFF_BOF { deep += 1 } else if id == BIFF_EOF { if deep == 0 { break }; deep -= 1 } else if deep == 0 && xls_is_cell(id) && r.b - r.a >= 6 { let row = zip16(r.buf, r.a); if row < last { good = false; break }; last = row }
+    }
+    r.go(b.sheets[i].1)
+    let _ = r.next()?
+    let s = XlsRows { r: move r }
+    if !good {
+        let l = SheetLine {}
+        while s.next(b, mut l)? {
+            let at = s.text.len()
+            s.text.push_bytes(l.text)
+            for c in l.cells { let x = c; if c.is == .Text { x.x += (at << 32).to_i64() }; s.all.push((l.row, x)) }
+            if s.text.len() > 2_147_483_648 { fail Trouble { msg: "sheet ${quoted(b.sheets[i].0)} has more than 2 GB of text" } }
+            l.clear()
+        }
+        s.all.sort_by { a, c => a.0.cmp(c.0) }
+        s.sorted = true
+    }
+    s
+}
+
+/// The next row, or a piece of it if its cells are not together.
+fn XlsRows.next(mut s: XlsRows, b: XlsBook, mut l: SheetLine) -> bool needs { Files } fails { Trouble } {
+    if s.sorted {
+        if s.i == s.all.len() { return false }
+        l.row = s.all[s.i].0
+        while s.i < s.all.len() && s.all[s.i].0 == l.row {
+            let c = s.all[s.i].1
+            if c.is == .Text { let at = l.text.len(); l.text.push_bytes(xls_text(s.text, c)); l.words(c.col, at) } else { l.cells.push(c) }
+            s.i += 1
+        }
+        return true
+    }
+    if s.done { return false }
+    let begun = false
+    loop {
+        let was = s.r.at
+        let base = s.r.base
+        let id = s.r.next()? ?? fail Trouble { msg: "the sheet ends in the middle" }
+        if id == BIFF_BOF { s.deep += 1; continue }
+        if id == BIFF_EOF { if s.deep == 0 { s.done = true; return begun }; s.deep -= 1; continue }
+        if s.deep > 0 || !xls_is_cell(id) { continue }
+        let d = s.r.buf.view_range(s.r.a, s.r.b)
+        if d.len() < 6 { continue }
+        let row = zip16(d, 0)
+        if !begun { l.row = row; begun = true } else if row != l.row {
+            // It belongs to the next row, so it is read again. The buffer may have moved on meanwhile.
+            s.r.at = s.r.a - 4
+            let _ = (was, base)
+            return true
+        }
+        let col = zip16(d, 2).to_u32()
+        let m = b.means.get_cloned(zip16(d, 4)) ?? .Number
+        match id {
+            BIFF_NUMBER => if d.len() >= 14 { l.cells.push(cell_real(col, std.f64.from_bits(std.bytes.load_u64_le(d, 6)), m, b.since_1904)) }
+            BIFF_RK => if d.len() >= 10 { l.cells.push(cell_real(col, xls_rk(std.bytes.load_u32_le(d, 6)), m, b.since_1904)) }
+            BIFF_MULRK => for j in 0..(d.len() - 6) / 6 { l.cells.push(cell_real(col + j.to_u32(), xls_rk(std.bytes.load_u32_le(d, 6 + j * 6)), b.means.get_cloned(zip16(d, 4 + j * 6)) ?? .Number, b.since_1904)) }
+            BIFF_LABELSST => if d.len() >= 10 { l.cells.push(SheetCell { col, is: .Shared, x: zip32(d, 6).to_i64() }) }
+            BIFF_LABEL | BIFF_RSTRING => if d.len() >= 8 { let at = l.text.len(); b.chars(d, 8, zip16(d, 6), mut l.text)?; l.words(col, at) }
+            BIFF_BOOLERR => if d.len() >= 8 { l.cells.push(if d[7] != 0 { SheetCell { col, is: .Wrong } } else { SheetCell { col, is: .Bool, x: if d[6] != 0 { 1 } else { 0 } } }) }
+            BIFF_BLANK => l.cells.push(SheetCell { col, is: .Blank })
+            BIFF_MULBLANK => for j in 0..(d.len() - 4) / 2 { l.cells.push(SheetCell { col: col + j.to_u32(), is: .Blank }) }
+            _ => if d.len() >= 14 {
+                if d[12] != 0xff || d[13] != 0xff { l.cells.push(cell_real(col, std.f64.from_bits(std.bytes.load_u64_le(d, 6)), m, b.since_1904)); continue }
+                match d[6] {
+                    0 => s.string(b, col, mut l)?
+                    1 => l.cells.push(SheetCell { col, is: .Bool, x: if d[8] != 0 { 1 } else { 0 } })
+                    2 => l.cells.push(SheetCell { col, is: .Wrong })
+                    _ => { let at = l.text.len(); l.words(col, at) }
+                }
+            }
+        }
+    }
+}
+
+/// The text of a formula stands in a record behind it, and may go on in others.
+fn XlsRows.string(mut s: XlsRows, b: XlsBook, col: u32, mut l: SheetLine) needs { Files } fails { Trouble } {
+    let at = l.text.len()
+    let left: u64 = 0
+    let first = true
+    loop {
+        let id = s.r.next()? ?? break
+        let d = s.r.buf.view_range(s.r.a, s.r.b)
+        if first && id == BIFF_STRING && d.len() >= 2 {
+            let n = zip16(d, 0)
+            b.chars(d, 2, n, mut l.text)?
+            left = n - std.num.min(n, if !b.new { d.len() - 2 } else if d.len() < 3 { 0 } else if d[2] & 1 != 0 { (d.len() - 3) / 2 } else { d.len() - 3 })
+            first = false
+        } else if !first && id == BIFF_CONTINUE && left > 0 && d.len() > 1 {
+            b.chars(d, 0, left, mut l.text)?
+            left -= std.num.min(left, if !b.new { d.len() } else if d[0] & 1 != 0 { (d.len() - 1) / 2 } else { d.len() - 1 })
+        } else if first && (id == 0x4bc || id == 0x21 || id == 0x221 || id == 0x236 || id == 0x37 || id == BIFF_CONTINUE) {
+            // formulas that several cells share
+        } else { s.r.at = s.r.a - 4; break }
+        if !first && left == 0 { break }
+    }
+    l.words(col, at)
+}
+
+fn xls_text(d: std.bytes.Bytes, c: SheetCell) -> [u8] from { d } { let at = c.x.to_u64() >> 32; d.view_range(at, at + (c.x.to_u64() & 0xffff_ffff)) }
+
+/// A number in 32 bits: a whole one or the upper part of a floating one, perhaps times 100.
+fn xls_rk(x: u32) -> f64 { let v = if x & 2 != 0 { (x.to_i32() >> 2).to_f64() } else { std.f64.from_bits((x & 0xffff_fffc).to_u64() << 32) }; if x & 1 != 0 { v / 100.0 } else { v } }
+
+/// The tables in a file.
+pub fn xls_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".xls")?
+    let b = xls_book(file)?
+    let names: Vec<str> = []
+    for x in b.sheets { names.push(x.0.clone()) }
+    let v: Vec<Sheet> = []
+    for i in sheets_wanted(names, w)? { let r = b.open_sheet(i)?; let a = sheet_look(w, { mut l => r.next(b, mut l)? })?.area(w, b.texts); v.push(Sheet { name: names[i].clone(), fields: a.fields.clone(), rows: a.rows() }) }
+    v
+}
+
+pub struct XlsReader { fields: Vec<Field> = [], parts: u64 = 1, book: XlsBook, at: u64, area: SheetArea, going: SheetGoing, rows: Vec<XlsRows> = [] }
 
 /// Reads the table `sheet`, one of those from `xls_sheets`.
-pub fn XlsReader.open(file: u64, sheet: Sheet, o: Options) -> XlsReader needs { Files } fails { Trouble } { fail Trouble { msg: ".xls cannot be read yet" } }
+pub fn XlsReader.open(file: u64, sheet: Sheet, o: Options) -> XlsReader needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".xls")?
+    let b = xls_book(file)?
+    let at = b.sheets.find_index({ x => x.0 == sheet.name }) ?? fail Trouble { msg: "there is no sheet ${quoted(sheet.name)}" }
+    let r = b.open_sheet(at)?
+    let a = sheet_look(w, { mut l => r.next(b, mut l)? })?.area(w, b.texts)
+    XlsReader { fields: a.fields.clone(), book: move b, at, going: SheetGoing.start(a), area: move a }
+}
 
 /// Goes to the beginning of a part.
-pub fn XlsReader.seek(mut r: XlsReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn XlsReader.seek(mut r: XlsReader, part: u64) needs { Files } fails { Trouble } { r.going = SheetGoing.start(r.area); r.rows.clear() }
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn XlsReader.next(mut r: XlsReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn XlsReader.next(mut r: XlsReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.rows.is_empty() { r.rows.push(r.book.open_sheet(r.at)?) }
+    for x in mut r.rows { return x.into(r.book, r.area, mut r.going, want, mut b)? }
+    false
+}
+fn XlsRows.into(mut s: XlsRows, k: XlsBook, a: SheetArea, mut g: SheetGoing, want: [u64], mut b: Batch) -> bool needs { Files } fails { Trouble } { sheet_fill(mut g, a, k.texts, want, mut b, { mut l => s.next(k, mut l)? })? }
 
-pub struct XlsWriter { file: u64 }
+// ---- Writing
 
-pub fn XlsWriter.open(file: u64, o: Options) -> XlsWriter needs { Files } fails { Trouble } { fail Trouble { msg: ".xls cannot be written yet" } }
+const XLS_ROWS: u64 = 65_536
+const XLS_COLS: u64 = 256
+const XLS_DATA: u64 = 8224      // the most that a record holds
+
+// Styles, by their place among the XF records. The first 15 are not for cells.
+const XLS_PLAIN: u64 = 15       // the others follow in the order of those of .xlsx
+
+/// The first sheet of the file is behind the list of texts, so everything is kept until the end.
+pub struct XlsWriter { file: u64, m: SheetMake, tabs: Vec<(str, Vec<u8>)> = [], fields: Vec<Field> = [], wish: str = "", waits: bool = false, open: bool = false, row: u64 = 0, size: u64 = 0, kept: u64 = 0, wide: Vec<u64> = [], o: Vec<u8> = [], texts: Vec<u8> = [], ends: Vec<u64> = [], count: u64 = 0, last: Vec<u32> = [] }
+
+pub fn XlsWriter.open(file: u64, o: Options) -> XlsWriter needs { Files } fails { Trouble } { XlsWriter { file, m: sheet_make(o, ".xls", XLS_ROWS, XLS_COLS)?, last: Vec.filled(65_536, 0) } }
+
+fn biff_put(mut o: Vec<u8>, id: u64, d: [u8]) { o.push_u16_le(id.to_u16()); o.push_u16_le(d.len().to_u16()); o.push_bytes(d) }
+fn biff_put16(mut o: Vec<u8>, id: u64, v: [u16]) { o.push_u16_le(id.to_u16()); o.push_u16_le((v.len() * 2).to_u16()); for x in v { o.push_u16_le(x) } }
 
 /// Begins a table.
-pub fn XlsWriter.sheet(mut w: XlsWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn XlsWriter.sheet(mut w: XlsWriter, s: Sheet) needs { Files } fails { Trouble } {
+    w.close()?
+    w.m.check_cols(s.fields.len())?
+    w.fields = s.fields.clone()
+    w.wish = s.name.clone()
+    w.waits = true
+}
 
-pub fn XlsWriter.add(mut w: XlsWriter, b: Batch) needs { Files } fails { Trouble } {}
+fn XlsWriter.begin(mut w: XlsWriter) fails { Trouble } {
+    let name = w.m.next_name(w.wish)
+    w.o = []
+    biff_put16(mut w.o, BIFF_BOF, [0x600, 0x10, 0x0dbb, 0x07cc, 0, 0, 6, 0])
+    for j in 0..w.wide.len() { biff_put16(mut w.o, 0x7d, [j.to_u16(), j.to_u16(), (w.wide[j] * 256).to_u16(), XLS_PLAIN.to_u16(), 0, 0]) }
+    w.size = w.o.len()          // how large it is will be known at the end
+    biff_put16(mut w.o, 0x200, [0, 0, 0, 0, 0, w.fields.len().to_u16(), 0])
+    w.tabs.push((move name, []))
+    w.row = 0
+    if w.m.header && !w.fields.is_empty() {
+        for j in 0..w.fields.len() { let n = sheet_chars16(w.fields[j].name); if n > SHEET_CHARS { fail sheet_too_long(0, "header", n) }; let t = w.fields[j].name.clone(); w.label(j, XF_HEAD, t) }
+        w.row = 1
+    }
+    w.open = true
+}
+
+/// A cell with text. Those that have just come up before are not kept twice.
+fn XlsWriter.label(mut w: XlsWriter, col: u64, style: u64, d: [u8]) {
+    let h = std.slice.hash(d) & 65_535
+    let i = w.last[h].to_u64()
+    if i == 0 || !w.texts.view_range(if i > 1 { w.ends[i - 2] } else { 0 }, w.ends[i - 1]).eq(d) { w.texts.push_bytes(d); w.ends.push(w.texts.len()); i = w.ends.len(); w.last[h] = i.to_u32() }
+    w.count += 1
+    w.head(BIFF_LABELSST, 10, col, style)
+    w.o.push_u32_le((i - 1).to_u32())
+}
+@inline
+fn XlsWriter.head(mut w: XlsWriter, id: u64, n: u16, col: u64, style: u64) { w.o.push_u16_le(id.to_u16()); w.o.push_u16_le(n); w.o.push_u16_le(w.row.to_u16()); w.o.push_u16_le(col.to_u16()); w.o.push_u16_le((XLS_PLAIN + style).to_u16()) }
+fn XlsWriter.number(mut w: XlsWriter, col: u64, style: u64, x: f64) { w.head(BIFF_NUMBER, 14, col, style); w.o.push_u64_le(x.to_bits()) }
+
+fn XlsWriter.close(mut w: XlsWriter) fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .None, w.m.header); w.begin()?; w.waits = false }
+    if !w.open { return }
+    w.o.put_u32_le(w.size + 8, w.row.to_u32())
+    let on: u16 = if w.tabs.len() == 1 { 0x600 } else { 0 }
+    biff_put16(mut w.o, 0x23e, [(if w.m.header { 0x1be } else { 0xb6 }) | on, 0, 0, 64, 0, 0, 0, 0, 0])
+    if w.m.header { biff_put16(mut w.o, 0x41, [0, 1, 1, 0, 2]); biff_put(mut w.o, 0x1d, [2, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0]) }
+    biff_put(mut w.o, BIFF_EOF, [])
+    let i = w.tabs.len() - 1
+    w.kept += w.o.len()
+    w.tabs[i].1 = std.mem.take(mut w.o)
+    w.open = false
+}
+
+pub fn XlsWriter.add(mut w: XlsWriter, b: Batch) needs { Files } fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .Some(b), w.m.header); w.begin()?; w.waits = false }
+    if b.n > 0 && w.fields.is_empty() { fail Trouble { msg: "a table without columns cannot be written" } }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..b.n {
+        if w.row == w.m.limit { if !w.m.split { fail w.m.full() }; w.close()?; w.begin()? }
+        let none = true
+        for j in 0..b.cols.len() {
+            let p = b.cols[j].sheet_cell(i, SHEET_1900)
+            if p.is == .None { continue }
+            none = false
+            match p.is {
+                .Int => if p.x < 536_870_912 && p.x >= -536_870_912 { w.head(BIFF_RK, 10, j, 0); w.o.push_u32_le((p.x << 2 | 2).to_u32()) } else { w.number(j, 0, p.x.to_f64()) }
+                .Real => w.number(j, 0, p.r)
+                .Decimal => { let t = b.cols[j].sheet_text(i, mut buf); w.number(j, XF_DECIMAL + b.cols[j].type.scale.to_u64(), read_real(t) ?? 0.0) }
+                .Bool => { w.head(BIFF_BOOLERR, 8, j, 0); w.o.push(p.x.to_u8()); w.o.push(0) }
+                .Day => w.number(j, XF_DATE, sheet_number_day(p.x).to_f64())
+                .Moment => w.number(j, if p.x % 1_000_000 == 0 { XF_STAMP } else { XF_STAMP_MS }, sheet_number_moment(p.x))
+                .Clock => w.number(j, if p.x % 1_000_000 == 0 { XF_TIME } else { XF_TIME_MS }, p.x.to_f64() / 86_400_000_000.0)
+                _ => { let t = b.cols[j].sheet_text(i, mut buf); if t.len() > SHEET_CHARS { let n = sheet_chars16(t); if n > SHEET_CHARS { fail sheet_too_long(w.row, w.fields[j].name, n) } }; w.label(j, 0, t) }
+            }
+        }
+        if none { w.head(BIFF_BLANK, 6, 0, 0) }
+        w.row += 1
+    }
+    if w.kept + w.o.len() + w.texts.len() * 2 > 2_000_000_000 { fail Trouble { msg: "an .xls file cannot have more than 2 GB" } }
+}
+
+/// A text as BIFF8 has it, without its length: one byte for each character where that is enough.
+fn biff_text(d: [u8]) -> (u8, Vec<u8>) {
+    let v = std.Vec.with_capacity_u8(d.len())
+    if std.bytes.find_non_ascii(d, 0, d.len()) == d.len() { v.push_bytes(d); return (0, v) }
+    let t = std.text.from_utf8_lossy(d)
+    let narrow = true
+    for c in t.chars() { let x: u32 = c; if x > 255 { narrow = false } }
+    for c in t.chars() {
+        let x: u32 = c
+        if narrow { v.push(x.to_u8()) } else if x > 0xffff { v.push_u16_le((0xd800 + ((x - 0x1_0000) >> 10)).to_u16()); v.push_u16_le((0xdc00 + ((x - 0x1_0000) & 0x3ff)).to_u16()) } else { v.push_u16_le(x.to_u16()) }
+    }
+    (if narrow { 0 } else { 1 }, v)
+}
 
 /// Without this the file is not complete.
-pub fn XlsWriter.finish(mut w: XlsWriter) needs { Files } fails { Trouble } {}
+pub fn XlsWriter.finish(mut w: XlsWriter) needs { Files } fails { Trouble } {
+    if w.tabs.is_empty() && !w.waits { w.waits = true }
+    w.close()?
+    let g: Vec<u8> = []
+    biff_put16(mut g, BIFF_BOF, [0x600, 5, 0x0dbb, 0x07cc, 0, 0, 6, 0])
+    biff_put16(mut g, BIFF_CODEPAGE, [1200])
+    biff_put16(mut g, 0x3d, [0, 0, 0x4000, 0x2000, 0x38, 0, 0, 1, 0x258])
+    for i in 0u64..4 {
+        let bold = i == 1
+        let d: Vec<u8> = []
+        for x in [220u16, if bold { 1 } else { 0 }, 0x7fff, if bold { 700 } else { 400 }, 0] { d.push_u16_le(x) }
+        d.push_bytes([0, 2, 0, 0, 7, 0])
+        d.push_bytes(b"Calibri")
+        biff_put(mut g, 0x31, d)
+    }
+    let forms: Vec<str> = ["yyyy\\-mm\\-dd", "yyyy\\-mm\\-dd\\ hh:mm:ss", "yyyy\\-mm\\-dd\\ hh:mm:ss.000", "hh:mm:ss", "hh:mm:ss.000", "0"]
+    for k in 1u64..39 { let zeros = ""; for _ in 0..k { zeros.push("0") }; forms.push("0.$zeros") }
+    for i in 0..forms.len() { let d: Vec<u8> = []; d.push_u16_le((164 + i).to_u16()); d.push_u16_le(forms[i].len().to_u16()); d.push(0); d.push_str(forms[i]); biff_put(mut g, BIFF_FORMAT, d) }
+    for i in 0..XLS_PLAIN + 2 + forms.len() {
+        let style = i < XLS_PLAIN
+        let d: Vec<u8> = []
+        d.push_u16_le(if i == XLS_PLAIN + XF_HEAD { 1 } else { 0 })
+        d.push_u16_le(if i >= XLS_PLAIN + 2 { (164 + i - XLS_PLAIN - 2).to_u16() } else { 0 })
+        d.push_u16_le(if style { 0xfff5 } else { 1 })
+        d.push_bytes([0x20, 0, 0, if style { 0 } else if i == XLS_PLAIN + XF_HEAD { 8 } else if i > XLS_PLAIN { 4 } else { 0 }])
+        d.push_u64_le(0)
+        d.push_u16_le(0x20c0)
+        biff_put(mut g, BIFF_XF, d)
+    }
+    biff_put(mut g, 0x293, [0, 0x80, 0, 0xff])
+    let places: Vec<u64> = []
+    for t in w.tabs {
+        let (flags, name) = biff_text(t.0)
+        let d: Vec<u8> = [0, 0, 0, 0, 0, 0, (if flags == 0 { name.len() } else { name.len() / 2 }).to_u8(), flags]
+        d.push_bytes(name)
+        places.push(g.len() + 4)
+        biff_put(mut g, BIFF_SHEET, d)
+    }
+    // The texts, over as many records as it takes. No text has its head apart from its first character.
+    let d: Vec<u8> = []
+    let id = BIFF_SST
+    d.push_u32_le(w.count.to_u32())
+    d.push_u32_le(w.ends.len().to_u32())
+    for i in 0..w.ends.len() {
+        let (flags, t) = biff_text(w.texts.view_range(if i > 0 { w.ends[i - 1] } else { 0 }, w.ends[i]))
+        let one: u64 = if flags == 0 { 1 } else { 2 }
+        if d.len() + 3 + one > XLS_DATA { biff_put(mut g, id, d); d.clear(); id = BIFF_CONTINUE }
+        d.push_u16_le((t.len() / one).to_u16())
+        d.push(flags)
+        let p: u64 = 0
+        loop {
+            let n = std.num.min(t.len() - p, (XLS_DATA - d.len()) / one * one)
+            d.push_bytes(t.view_range(p, p + n))
+            p += n
+            if p == t.len() { break }
+            biff_put(mut g, id, d)
+            d.clear()
+            id = BIFF_CONTINUE
+            d.push(flags)
+        }
+    }
+    biff_put(mut g, id, d)
+    biff_put(mut g, BIFF_EOF, [])
+    if g.len() + w.kept > 4_000_000_000 { fail Trouble { msg: "an .xls file cannot have more than 2 GB" } }
+    let at = g.len()
+    let all: Vec<Vec<u8>> = []
+    for i in 0..w.tabs.len() { g.put_u32_le(places[i], at.to_u32()); at += w.tabs[i].1.len() }
+    all.push(move g)
+    for t in mut w.tabs { all.push(std.mem.take(mut t.1)) }
+    write_cfb(w.file, "Workbook", all)?
+}
