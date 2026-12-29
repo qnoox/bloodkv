@@ -464,7 +464,7 @@ def test_agents():
         eq(w.ask("POST", "/mcp", b'{"jsonrpc":"2.0","method":"notifications/initialized"}'), (202, b""))
         eq(rpc("ping")["result"], {})
         tools = {t["name"]: t for t in rpc("tools/list")["result"]["tools"]}
-        eq(set(tools), {"get", "set", "delete", "find_keys", "key_history", "undo", "run_command"})
+        eq(set(tools), {"get", "set", "delete", "find_keys", "key_history", "undo", "sql", "run_command"})
         for t in tools.values(): eq(t["inputSchema"]["type"], "object")
         eq(tool("set", key="note", value="first"), (False, "OK"))
         time.sleep(1.1)

@@ -31,6 +31,8 @@ class S3:
         self.bucket, self.key, self.secret, self.token, self.zone, self.by_host, self.tls, self.page = bucket, key, secret, token, zone, by_host, tls, page
         self.files, self.asked, self.refused, self.trouble = {}, [], [], lambda how, key: None
         self.keep = False  # nothing may be deleted
+        self.whole = False # ranges are ignored, as some do
+        self.sent = 0      # bytes of files
         self.lock = threading.Lock()
         self.port = port
         self.open()
@@ -176,7 +178,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(d[i:i + (1 << 18)])
                 if ill == "slow": time.sleep(0.02)
             return
-        self.answer(200, d, "application/octet-stream")
+        tag = '"%s"' % hashlib.md5(d).hexdigest()
+        if heads.get("if-match", tag) != tag: return self.refuse(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+        m = re.fullmatch(r"bytes=(\d+)-(\d+)", heads.get("range", ""))
+        if m and how == "GET" and not s3.whole:
+            a, b = int(m[1]), min(int(m[2]), len(d) - 1)
+            if a > b: return self.refuse(416, "InvalidRange", "The requested range is not satisfiable")
+            with s3.lock: s3.sent += b + 1 - a
+            return self.answer(206, d[a:b + 1], "application/octet-stream", ETag=tag, Content_Range="bytes %d-%d/%d" % (a, b, len(d)))
+        with s3.lock: s3.sent += len(d) if how == "GET" else 0
+        self.answer(200, d, "application/octet-stream", ETag=tag)
 
     def list(self, q):
         """ListObjectsV2."""
