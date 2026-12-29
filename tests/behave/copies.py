@@ -43,6 +43,26 @@ def fill(c, n=300, tag=""):
         c.call("SADD", "e" + k, *range(i % 7 + 1)); c.call("ZADD", "z" + k, i, "m", i * 1.5, "n"); c.call("XADD", "x" + k, "*", "f", i)
 
 
+def test_whoever_is_listed_has_everything():
+    """A replica is in ROLE, and "online" in INFO, only when it has all that was there when it came, or got its copy."""
+    with Server(*DEBUG) as a:
+        x = a.conn(); fill(x, 4000); stop = threading.Event(); n = [0]
+        def more():
+            with a.conn() as c:
+                while not stop.is_set(): c.call("SET", "more%d" % n[0], 1); n[0] += 1
+        t = threading.Thread(target=more); t.start()
+        try:
+            for how in ("ROLE", "INFO", "ROLE", "INFO"):
+                with Server(*DEBUG) as b:
+                    y = b.conn(); before = x.call("DBSIZE"); y.call("REPLICAOF", "127.0.0.1", a.port)
+                    there = (lambda: x.call("ROLE")[2]) if how == "ROLE" else (lambda: "state=online" in (info(x, "slave0") or ""))
+                    end = time.time() + 20
+                    while not there(): assert time.time() < end
+                    assert y.call("DBSIZE") >= before, how
+                until(lambda: not x.call("ROLE")[2])
+        finally: stop.set(); t.join()
+
+
 def test_everything_arrives():
     a, b = Server(*DEBUG), Server(*DEBUG)
     with a, b:
@@ -710,7 +730,7 @@ def test_settings():
         eq(info(cy, "slave_priority"), "7")
         role = cy.call("ROLE")
         eq(role[:4], [b"slave", b"127.0.0.1", x.port, b"connected"])
-        eq([i[:2] for i in cx.call("ROLE")[2]], [[b"127.0.0.1", str(y.port).encode()]])
+        until(lambda: [i[:2] for i in cx.call("ROLE")[2]] == [[b"127.0.0.1", str(y.port).encode()]])
         cy.call("CONFIG", "SET", "replica-announce-ip", "db2.example", "slave-announce-port", 7777, "primaryuser", "", "primaryauth", ""); cut_off(cx)
         until(lambda: [i[:2] for i in cx.call("ROLE")[2]] == [[b"db2.example", b"7777"]])
         cx.call("SET", "a", 1)
