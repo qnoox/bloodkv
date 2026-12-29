@@ -359,6 +359,8 @@ ft.explaincli -3 r 0 0 0 search s
 ft.info 2 r 0 0 0 search s
 ft._list -1 r 0 0 0 search s
 ft.config -2 r 0 0 0 search s
+ft.aggregate -3 r 0 0 0 search s
+ft.cursor -2 r 0 0 0 search s
 ts.create -2 wdF 1 1 1 timeseries o
 ts.alter -2 wd 1 1 1 timeseries o
 ts.add -4 wd 1 1 1 timeseries o

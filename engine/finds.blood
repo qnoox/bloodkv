@@ -180,12 +180,12 @@ fn cmd_ft_aliasdel(mut w: World, mut c: Call, a: Args, mut o: Out, quiet: bool) 
 
 /// A question to all shards. `next` says which one is wanted, `visit` is called with it, and in the end
 /// `answer`. Whoever asks in_sorted one shard at a time, or all of them in a transaction.
-struct Quest { id: Cmd, name: Vec<u8>, def: Def, shards: u64, at: u64, hunt: Vec<Hunt>, sum: Census, tags: Vec<Vec<u8>>, field: u64, from: Vec<u8>, gone: bool }
+struct Quest { id: Cmd, name: Vec<u8>, def: Def, shards: u64, at: u64, hunt: Vec<Hunt>, tour: Vec<Tour>, idle: i64, sum: Census, tags: Vec<Vec<u8>>, field: u64, from: Vec<u8>, gone: bool }
 
 /// What `FT.INFO` adds up.
-struct Census { docs: u64, last: u64, words: u64, posts: u64, terms: u64, nums: u64, rows: u64, cols: u64, all: u64, todo: u64, keys: u64, trouble: Trouble, each: Vec<Trouble> }
+struct Census { docs: u64, last: u64, words: u64, posts: u64, terms: u64, nums: u64, rows: u64, cols: u64, all: u64, todo: u64, keys: u64, trouble: Trouble, each: Vec<Trouble>, waiting: u64 }
 
-fn Census.new() -> Census { Census { docs: 0, last: 0, words: 0, posts: 0, terms: 0, nums: 0, rows: 0, cols: 0, all: 0, todo: 0, keys: 0, trouble: Trouble { n: 0, why: "", key: [] }, each: [] } }
+fn Census.new() -> Census { Census { waiting: 0, docs: 0, last: 0, words: 0, posts: 0, terms: 0, nums: 0, rows: 0, cols: 0, all: 0, todo: 0, keys: 0, trouble: Trouble { n: 0, why: "", key: [] }, each: [] } }
 
 fn Def.slim(d: Def) -> Def {
     Def {
@@ -201,10 +201,11 @@ fn Shard.def_of(s: Shard, c: Call, name: [u8]) -> Def fails { Bad } {
     s.finder.list[k].def.slim()
 }
 
-fn Quest.new(id: Cmd, move def: Def, a: Args, c: Call, shards: u64) -> Quest fails { Bad } {
-    let q = Quest { id, name: own(def.name), def: move def, shards, at: 0, hunt: [], sum: Census.new(), tags: [], field: 0, from: [], gone: false }
+fn Quest.new(id: Cmd, move def: Def, a: Args, c: Call, shards: u64, sk: std.crypto.SipKey) -> Quest fails { Bad } {
+    let q = Quest { id, name: own(def.name), def: move def, shards, at: 0, hunt: [], tour: [], idle: 0, sum: Census.new(), tags: [], field: 0, from: [], gone: false }
     match id {
         .FtSearch => { let (ask, y) = read_quarry(q.def, a, c.v3, true)?; q.hunt.push(Hunt.new(move ask, move y, q.name, q.def.id, c.v3, shards)) }
+        .FtAggregate => { q.tour.push(Tour.new(q.def, a, c, shards, sk)?); q.idle = q.tour[0].plan.idle }
         .FtTagvals => {
             q.field = q.def.find(a.get(2)) ?? fail Bad { msg: "SEARCH_ATTR_BAD No such field" }
             if q.def.fields[q.field].kind != .Tag { fail Bad { msg: "SEARCH_ATTR_BAD Not a tag field" } }
@@ -217,13 +218,14 @@ fn Quest.new(id: Cmd, move def: Def, a: Args, c: Call, shards: u64) -> Quest fai
 
 fn Quest.next(mut q: Quest) -> Option<u64> {
     if q.hunt.len() > 0 { return q.hunt[0].next() }
+    if q.tour.len() > 0 { return q.tour[0].next() }
     if q.gone || q.at == q.shards { return .None }
     .Some(q.at)
 }
 
 fn Quest.visit(mut q: Quest, mut s: Shard, mut c: Call, j: u64) {
     let mem = s.mem
-    if q.hunt.len() > 0 { q.hunt[0].visit(mut s, mut c, j) } else { q.look(mut s, mut c) }
+    if q.hunt.len() > 0 { q.hunt[0].visit(mut s, mut c, j) } else if q.tour.len() > 0 { q.tour[0].visit(mut s, mut c, j) } else { q.look(mut s, mut c) }
     c.grew += s.mem.to_i64() - mem.to_i64()
     if s.hooks { s.hand_over(mut c) }
 }
@@ -238,6 +240,7 @@ fn Quest.look(mut q: Quest, mut s: Shard, mut c: Call) {
     q.at += 1
     let x = s.finder.list[k]
     q.sum.docs += x.n
+    q.sum.waiting += x.waiting.len()
     q.sum.last += x.rows.len()
     let at = x.terms.seek([T_TEXT])
     q.sum.words += x.terms.count_from([T_TEXT], [T_TAG])
@@ -282,6 +285,7 @@ fn Quest.more_tags(mut q: Quest, x: Index) {
 
 fn Quest.answer(mut q: Quest, c: Call, mut o: Out) fails { Bad } {
     if q.hunt.len() > 0 { q.hunt[0].answer(mut o)?; return }
+    if q.tour.len() > 0 { q.tour[0].answer(mut o)?; return }
     if q.gone { fail Bad { msg: "$FT_NO_INDEX: ${shown(q.name)}" } }
     if q.id == .FtTagvals {
         q.tags.sort_by { a, b => let k = cmp_bytes(a, b); if k < 0 { .Less } else if k > 0 { .Greater } else { .Equal } }
@@ -291,6 +295,60 @@ fn Quest.answer(mut q: Quest, c: Call, mut o: Out) fails { Bad } {
         return
     }
     q.tell(mut o)
+}
+
+// ---- cursors ----
+
+/// `FT.CURSOR <READ index id [COUNT n] | DEL index id | GC index id>`, asked of shard 0. With `READ` it gives
+/// the aggregate that waited there.
+fn Shard.cursor(mut s: Shard, mut c: Call, a: Args, mut o: Out) -> Option<Quest> fails { Bad } {
+    let (read, drop) = (a.is(1, b"read"), a.is(1, b"del"))
+    if !read && !drop && !a.is(1, b"gc") { fail Bad { msg: "ERR unknown subcommand '${shown(a.get(1))}'. Try FT.CURSOR HELP." } }
+    if a.n() < 4 { fail Bad { msg: "ERR wrong number of arguments for 'FT.CURSOR|${shown(plain_case(a.get(1), true))}' command" } }
+    let k = s.finder.find(a.get(2)) ?? fail Bad { msg: "$FT_NO_INDEX: ${shown(a.get(2))}" }
+    if !c.may_see(s.finder.list[k].def, false) { fail Bad { msg: FT_DENIED } }
+    let id = int_like(a.get(3)) ?? -1
+    if id < 0 { fail Bad { msg: "Bad cursor ID" } }
+    let count: u64 = 0
+    if read && a.n() > 4 {
+        if !a.is(4, b"count") { fail Bad { msg: "Unknown argument `${shown(a.get(4))}`" } }
+        if a.n() > 5 { count = std.num.max(int_like(a.get(5)) ?? fail Bad { msg: "Bad value for COUNT: `${shown(a.get(5))}`" }, 0).to_u64() }
+    }
+    s.finder.list[k].tidy(c.now)
+    let i: u64 = 0
+    while i < s.finder.list[k].waiting.len() && s.finder.list[k].waiting[i].id != id.to_u64() { i += 1 }
+    if !read && !drop { s.weigh_anew(mut c); o.int(0); return .None }
+    if i == s.finder.list[k].waiting.len() { s.weigh_anew(mut c); fail Bad { msg: if read { "Cursor not found, id: $id" } else { "Cursor does not exist" } } }
+    let Waiting { tour, .. } = s.finder.list[k].waiting.swap_remove(i) catch { _ => fail Bad { msg: "Cursor does not exist" } }
+    s.weigh_anew(mut c)
+    if drop { o.ok(); return .None }
+    let t = move tour
+    t.flow.m = Meter { work: t.h.work, late: false }
+    t.h.late = false
+    t.want = if count > 0 { count } else { t.plan.chunk }
+    let q = Quest { id: .FtCursor, name: t.h.name.clone(), def: Def.none(), shards: 0, at: 0, hunt: [], tour: [], idle: t.plan.idle, sum: Census.new(), tags: [], field: 0, from: [], gone: false }
+    q.tour.push(move t)
+    .Some(move q)
+}
+
+/// The memory of the indexes has changed without a document.
+fn Shard.weigh_anew(mut s: Shard, mut c: Call) { let mem = s.mem; s.weigh_finder(); c.grew += s.mem.to_i64() - mem.to_i64() }
+
+/// Whether rows are left, so that the aggregate is to wait in shard 0.
+fn Quest.waits(q: Quest) -> bool { q.tour.len() > 0 && q.tour[0].plan.cursor && q.tour[0].at == q.tour[0].want }
+
+/// Puts it there and returns by what number it is found again.
+fn Quest.wait(mut q: Quest, mut s: Shard, mut c: Call) -> i64 fails { Bad } {
+    let t = q.tour.try_pop() ?? return 0
+    let k = s.finder.find(t.h.name) ?? return 0
+    if s.finder.list[k].def.id != t.h.id { return 0 }
+    s.finder.list[k].tidy(c.now)
+    if s.finder.list[k].waiting.len() >= WAITING_MAX { s.weigh_anew(mut c); fail Bad { msg: "SEARCH_LIMIT_OVER INDEX_CURSOR_LIMIT of $WAITING_MAX has been reached for an index" } }
+    let id = t.flow.rng.below(2_147_483_646) + 1
+    let mem = t.mem()
+    s.finder.list[k].waiting.push(Waiting { id, tour: move t, mem, due: c.now + q.idle })
+    s.weigh_anew(mut c)
+    id.to_i64()
 }
 
 fn mb(n: u64) -> f64 { n.to_f64() / 1_048_576.0 }
@@ -365,7 +423,7 @@ fn Quest.tell(q: Quest, mut o: Out) {
     for x in ["bytes_collected", "total_ms_run", "total_cycles", "average_cycle_time_ms", "last_run_time_ms", "gc_numeric_trees_missed", "gc_blocks_denied"] { o.size(x, 0.0) }
     o.simple("cursor_stats")
     o.map(5)
-    for x in ["global_idle", "global_total", "index_capacity", "index_total", "index_total_internal"] { o.much(x, if x == "index_capacity" { 128 } else { 0 }) }
+    for x in ["global_idle", "global_total", "index_capacity", "index_total", "index_total_internal"] { o.much(x, if x == "index_capacity" { WAITING_MAX } else if x == "index_total_internal" { 0 } else { s.waiting }) }
     if d.own_stops { o.simple("stopwords_list"); o.arr(d.stops.len()); for x in d.stops { o.bulk(x) } }
     o.simple("dialect_stats")
     o.map(4)
@@ -422,15 +480,33 @@ pub fn Db.quest(db: Db, mut c: Call, id: Cmd, a: Args, mut o: Out) {
     try {
         if ft_alone(c, id, a, mut o)? { return }
         let bad = ""
+        if id == .FtCursor {
+            let q: Vec<Quest> = []
+            db.on(0) { mut s => match (try { s.cursor(mut c, a, mut o)? }) { .Ok(.Some(x)) => q.push(move x), .Ok(.None) => {}, .Err(e) => bad = e.msg.clone() } }
+            if bad != "" { fail Bad { msg: bad } }
+            if q.len() > 0 { db.pursue(mut c, mut q[0], mut o)? }
+            return
+        }
         let def = Def.none()
         db.on(0) { mut s => if id == .FtList { s.list_indexes(mut o) } else { match (try { s.def_of(c, a.get(1))? }) { .Ok(d) => def = move d, .Err(e) => bad = e.msg.clone() } } }
         if bad != "" { fail Bad { msg: bad } }
         if id == .FtList { return }
         if ft_explain(def, c, id, a, mut o)? { return }
-        let q = Quest.new(id, move def, a, c, db.shards())?
-        while q.next() is .Some(j) { db.on(j) { mut s => q.visit(mut s, mut c, j) } }
-        q.answer(c, mut o)?
+        let q = Quest.new(id, move def, a, c, db.shards(), db.sk)?
+        db.pursue(mut c, mut q, mut o)?
     } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+/// Asks one shard after another until there is an answer, and sees to what is left.
+fn Db.pursue(db: Db, mut c: Call, mut q: Quest, mut o: Out) fails { Bad } {
+    while q.next() is .Some(j) { db.on(j) { mut s => q.visit(mut s, mut c, j) } }
+    q.answer(c, mut o)?
+    if q.tour.len() == 0 || !q.tour[0].plan.cursor { return }
+    let id: i64 = 0
+    let bad = ""
+    if q.waits() { db.on(0) { mut s => match (try { q.wait(mut s, mut c)? }) { .Ok(n) => id = n, .Err(e) => bad = e.msg.clone() } } }
+    if bad != "" { fail Bad { msg: bad } }
+    o.int(id)
 }
 
 /// The same, in a transaction or script that already in_sorted every shard.
@@ -442,12 +518,20 @@ pub fn World.quest(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) {
         if ft_alone(c, id, a, mut o)? { return }
         let k = w.at[0].to_u64()
         if id == .FtList { w.held[k][0].list_indexes(mut o); return }
+        if id == .FtCursor { if w.held[k][0].cursor(mut c, a, mut o)? is .Some(q) { let q = move q; w.pursue(mut c, mut q, mut o)? }; return }
         let def = w.held[k][0].def_of(c, a.get(1))?
         if ft_explain(def, c, id, a, mut o)? { return }
-        let q = Quest.new(id, move def, a, c, w.mask + 1)?
-        while q.next() is .Some(j) { let i = w.at[j].to_u64(); q.visit(mut w.held[i][0], mut c, j) }
-        q.answer(c, mut o)?
+        let q = Quest.new(id, move def, a, c, w.mask + 1, w.sk)?
+        w.pursue(mut c, mut q, mut o)?
     } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+fn World.pursue(mut w: World, mut c: Call, mut q: Quest, mut o: Out) fails { Bad } {
+    while q.next() is .Some(j) { let i = w.at[j].to_u64(); q.visit(mut w.held[i][0], mut c, j) }
+    q.answer(c, mut o)?
+    if q.tour.len() == 0 || !q.tour[0].plan.cursor { return }
+    let k = w.at[0].to_u64()
+    o.int(if q.waits() { q.wait(mut w.held[k][0], mut c)? } else { 0 })
 }
 
 fn Shard.list_indexes(s: Shard, mut o: Out) { o.set(s.finder.list.len()); for x in s.finder.list { o.simple(x.def.name) } }

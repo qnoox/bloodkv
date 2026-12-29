@@ -94,6 +94,7 @@ def typed(f):
 
 KEYS = ["d:%d" % i for i in range(12)] + ["e:%d" % i for i in range(4)]
 FIELDS = "t u s n m g c p e k q lang x".split()
+INDEXED = "t u s n m g c z p e k".split()
 
 
 def dumps(x):
@@ -380,6 +381,268 @@ def about(theirs, json, log, a, b):
     return out
 
 
+# ---- FT.AGGREGATE ----
+
+ODD = [0]  # how often, in percent, something is asked that can only be wrong
+
+
+def odd():
+    return P() * 100 < ODD[0]
+
+
+class Steps:
+    """A random plan. `has` are the names that can be used at this point, with what they are."""
+
+    def __init__(self, made, json):
+        self.json, self.has, self.c, self.grouped, self.n, self.sorted, self.free = json, {}, [], False, 0, False, True
+        spec = made[made.index("SCHEMA") + 1:]
+        self.sortable = {f for f in INDEXED if "SORTABLE" in self.part(spec, f)}
+        for f in self.sortable:
+            self.has[f] = "num" if f in "nmz" else "text"
+
+    def part(self, spec, f):
+        """The options of a field."""
+        rest = spec[spec.index("$." + f if self.json else f) + 1:]
+        ends = [j for j, x in enumerate(rest) if x in ["$." * self.json + y for y in INDEXED]]
+        return rest[:ends[0]] if ends else rest
+
+    def new(self, kind):
+        self.n += 1
+        name = "v%d" % self.n if P() < 0.9 or not self.has else R.choice(list(self.has))
+        self.has[name] = kind
+        return name
+
+    def one(self, *kinds):
+        v = [k for k, x in self.has.items() if not kinds or x in kinds]
+        return R.choice(v) if v and not odd() else pick("n", "nosuch", "m") if odd() or not self.has else R.choice(list(self.has))
+
+    def number(self, deep=0):
+        x = P()
+        if x < 0.3 or deep > 3:
+            return str(num())
+        if x < 0.65:
+            f = self.one("num")
+            return pick("@%s", "@%s", "case(exists(@%s), @%s, %d)") .replace("%s", f).replace("%d", str(num()))
+        if x < 0.85:
+            return pick("%s + %s", "%s - %s", "%s * %s", "%s / %s", "(%s + %s) * 2", "%s % %s", "%s ^ %s").replace("%s", "\0", 1).replace("%s", self.number(deep + 1)).replace("\0", self.number(deep + 1))
+        if x < 0.93:
+            return "%s(%s)" % (pick("abs", "ceil", "floor", "sqrt", "log", "log2", "exp", "year", "month", "day", "hour", "minute", "dayofweek", "dayofyear", "dayofmonth", "monthofyear"), self.number(deep + 1))
+        return pick("strlen(%s)", "contains(%s, 'e')", "startswith(%s, 'h')", "to_number(%s)", "contains(%s, '')") % self.text(deep + 1)
+
+    def text(self, deep=0):
+        x = P()
+        if x < 0.25 or deep > 3:
+            return pick("'red'", "'a b'", '"x"', "''", "'It\\'s'", "'5'", "'%d'" % R.randint(-3, 30))
+        if x < 0.6:
+            f = self.one("text")
+            return pick("@%s", "@%s", "case(exists(@%s), @%s, 'none')").replace("%s", f)
+        if x < 0.7:
+            return "%s(%s)" % (pick("lower", "upper"), self.text(deep + 1))
+        if x < 0.8:
+            return "substr(%s, %d, %d)" % (self.text(deep + 1), R.randint(-6, 6), R.randint(-3, 6))
+        if x < 0.9:
+            return "format('%%s-%%s', %s, %s)" % (self.text(deep + 1), pick(self.text, self.number)(deep + 1))
+        if x < 0.95:
+            return "to_str(%s)" % self.number(deep + 1)
+        return "timefmt(%s%s)" % (self.number(deep + 1), pick("", ", '%Y %j'", ", '%d.%m.%y %H:%M'"))
+
+    def test(self, deep=0):
+        x = P()
+        if deep < 3 and x < 0.25:
+            return "%s %s %s" % (self.test(deep + 1), pick("&&", "||"), self.test(deep + 1))
+        if x < 0.35:
+            return "!%s" % pick("(%s)" % self.test(deep + 1), "exists(@%s)" % self.one())
+        if x < 0.5:
+            return "exists(@%s)" % self.one()
+        f = pick(self.number, self.number, self.text)
+        return "%s %s %s" % (f(2), pick("==", "!=", "<", "<=", ">", ">="), f(2))
+
+    def load(self):
+        if self.grouped and not odd():
+            return
+        v, k = [], R.randint(1, 4)
+        if P() < 0.1:
+            self.c += ["LOAD", "*"]
+            return
+        for _ in range(k):
+            f = R.choice(FIELDS + ["__key", "x", "nosuch"] + (["$.t", "$.n", "$.g", "$.c[0]"] if self.json else []))
+            kind = "num" if f in ("n", "m", "z", "$.n") else "text"
+            if P() < 0.2:
+                v += [pick("", "@") + f, "AS", "w" + f.strip("$.[0]")]
+                self.has.setdefault("w" + f.strip("$.[0]"), kind)
+            else:
+                v.append(pick("@", "@", "") + f)
+                self.has.setdefault(f, kind) if "$" not in f else None
+        self.c += ["LOAD", len(v) + (1 if odd() else 0), *v]
+
+    def apply(self):
+        k = pick("num", "num", "text", "list") if P() < 0.9 else "num"
+        e = {"num": lambda: pick(self.number, self.number, self.test)(), "text": self.text, "list": lambda: pick("split('b, a,,b')", "split(%s, 'e l')" % self.text(2))}[k]()
+        self.c += ["APPLY", e, "AS", self.new(k)]
+
+    def filter(self):
+        self.c += ["FILTER", self.test()]
+
+    def group(self):
+        v = [k for k in dict.fromkeys([self.one() for _ in range(R.randint(0, 2))] + ([R.choice(FIELDS)] if P() < 0.3 and not self.grouped else []))]
+        kinds = {k: "text" if self.has.get(k) == "list" else self.has.get(k, "num" if k in "nmz" else "text") for k in v}
+        self.c += ["GROUPBY", len(v)] + ["@" + k for k in v]
+        out = {}
+        for _ in range(pick(0, 1, 1, 2, 3)):
+            f = "@" + (R.choice(FIELDS) if P() < 0.3 and not self.grouped else self.one("num", "text"))
+            r = pick("COUNT", "SUM", "AVG", "MIN", "MAX", "STDDEV", "COUNT_DISTINCT", "TOLIST", "QUANTILE", "FIRST_VALUE", "RANDOM_SAMPLE", "COLLECT")
+            args = [] if r == "COUNT" else [f]
+            if r == "QUANTILE":
+                args.append(pick(0.5, 0.25, 1, 0.9, 0.99))
+            if r == "FIRST_VALUE":
+                if self.grouped:
+                    continue  # which one is first is chance there
+                args += pick([], ["BY", "@" + self.one("num")] + pick([], ["ASC"], ["DESC"]))
+            if r == "RANDOM_SAMPLE":
+                args.append(1000)
+            if r == "COLLECT":
+                if "@" + self.one() == f or self.grouped:
+                    continue
+                args = ["FIELDS", 1, f] + pick([], ["DISTINCT"], ["LIMIT", 0, 1000])
+            self.n += 1
+            name = "r%d" % self.n
+            self.c += ["REDUCE", r, len(args), *args] + ["AS", name]
+            out[name] = "num" if r in ("COUNT", "SUM", "AVG", "MIN", "MAX", "STDDEV", "COUNT_DISTINCT", "QUANTILE") else "none"
+        self.has = {**kinds, **out}
+        self.keys, self.grouped, self.sorted, self.free = v, True, False, True
+
+    def sort(self):
+        if self.sorted and not odd():
+            return
+        v = [k for k in self.has if self.has[k] != "none"]
+        v = R.sample(v, min(len(v), R.randint(1, 3))) if v else []
+        if self.grouped:  # equal ones come as chance has it there, so none are to be equal
+            v += [k for k in self.keys if k not in v]
+        c = sum([["@" + k] + pick([], ["ASC"], ["DESC"]) for k in v], [])
+        self.c += ["SORTBY", len(c), *c] + pick([], [], ["MAX", R.randint(1, 30)])
+        if P() < 0.5:
+            self.c += self.limit()
+        self.sorted, self.free = True, False
+
+    def limit(self):
+        return ["LIMIT", pick(0, 0, 0, 1, 3), pick(1, 2, 5, 100)] if P() < 0.95 else ["LIMIT", 0, 0]
+
+    def make(self):
+        for _ in range(R.randint(0, 5)):
+            x = P()
+            if x < 0.2:
+                self.load()
+            elif x < 0.45:
+                self.apply()
+            elif x < 0.6:
+                self.filter()
+            elif x < 0.8:
+                self.group()
+            elif x < 0.93:
+                self.sort()
+            elif not (self.grouped and self.free):
+                self.c += self.limit()
+        return self.c
+
+
+def aggregate(name, made, json):
+    ODD[0] = pick(0, 0, 0, 5)
+    q = "*" if P() < 0.7 else pick("hello|red|shoe", "@n:[-3 6]", "@g:{red}", "@m:[-inf (5]", "@s:(run|shop)", "nosuch")
+    c = ["FT.AGGREGATE", name, q]
+    if P() < 0.1:
+        c += ["ADDSCORES"]
+    if P() < 0.05:
+        c += ["WITHSCORES"]
+    if P() < 0.05:
+        c += ["NOCONTENT"]
+    c += Steps(made, json).make()
+    return c + pick([], ["WITHCURSOR", "COUNT", R.randint(1, 30)] if P() < 0.5 else []) + ["TIMEOUT", 10000]
+
+
+def in_any_order(x):
+    return sorted((in_any_order(y) if isinstance(y, (list, dict)) else y for y in x), key=repr) if isinstance(x, list) else {k: in_any_order(y) for k, y in x.items()} if isinstance(x, dict) else x
+
+
+def rows(c, r):
+    """Total and rows. Those of groups come in any order, and what is in a list, too."""
+    if not isinstance(r, (list, dict)):
+        return r
+    total, r = (r["total_results"], [[(x["extra_attributes"]), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
+    r = [dict(zip(x[::2], x[1::2])) if isinstance(x, list) and not isinstance(x[:1], dict) and x and isinstance(x[0], bytes) else x for x in r]
+    if "GROUPBY" in c:
+        r = [{k: in_any_order(v) for k, v in x.items()} if isinstance(x, dict) else x for x in r]
+        if "SORTBY" not in c[len(c) - c[::-1].index("GROUPBY"):]:
+            r.sort(key=lambda x: repr(rounded(x)))
+    # Without a step that has to see all rows, it says how many it has looked at so far.
+    if "LIMIT" in c and not ({"GROUPBY", "SORTBY"} & set(map(str, c[:c.index("LIMIT")]))):
+        total = 0
+    return [total, *r]
+
+
+def rounded(x):
+    if isinstance(x, dict):
+        return {k: rounded(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [rounded(v) for v in x]
+    try:
+        return "%.9g" % float(x)
+    except (TypeError, ValueError):
+        return x
+
+
+def drain(conn, c, r):
+    """All chunks of a cursor, one after another."""
+    if "WITHCURSOR" not in c or not isinstance(r, list):
+        return r, []
+    out, sizes, n = [], [], 0
+    while True:
+        part, at = r
+        got = rows([], part)
+        n += got[0]
+        sizes.append(len(got) - 1)
+        out += got[1:]
+        if not at:
+            return [n, *out], sizes
+        r = conn.call("FT.CURSOR", "READ", c[1], at)
+        if isinstance(r, Err):
+            return r, sizes
+
+
+def same_rows(c, a, b):
+    if isinstance(a, Err) and isinstance(b, Err):
+        return str(a).split(" ")[0] == str(b).split(" ")[0]
+    if isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes)):
+        return False
+    x, y = rows(c, a), rows(c, b)
+    return near(plain_nan(x), plain_nan(y))
+
+
+def plain_nan(x):
+    if isinstance(x, dict):
+        return {k: plain_nan(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [plain_nan(v) for v in x]
+    return b"none" if x in (b"nan", b"-nan") else x
+
+
+def aggregates(ours, theirs, name, made, json, seen, out):
+    """A few of them, and what is not the same."""
+    asks = [aggregate(name, made, json) for _ in range(15)]
+    for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
+        a, x = drain(ours, c, flat(a))
+        b, y = drain(theirs, c, flat(b))
+        if x == y and same_rows(c, a, b):
+            continue
+        if str(b) == "Error converting string" or "Invalid geo string" in str(b):
+            continue
+        kind = (str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "GROUPBY" in c, "SORTBY" in c)
+        if kind in seen:
+            continue
+        seen.add(kind)
+        out(c, a if isinstance(a, Err) or isinstance(b, Err) else rows(c, a), b if isinstance(a, Err) or isinstance(b, Err) else rows(c, b), x, y)
+    return len(asks)
+
+
 def run(ours, theirs, seed, seconds, most, out):
     R.seed(seed)
     end, n, seen, rounds = time.time() + seconds, 0, set(), 0
@@ -465,6 +728,9 @@ def run(ours, theirs, seed, seconds, most, out):
                 out(seed, n, c, *where(a, b), [x for x in log if x[0] == "FT.CREATE"] + about(theirs, json, log, a, b))
                 if len(seen) >= most:
                     return n
+            n += aggregates(ours, theirs, name, first[-1], json, seen, lambda c, a, b, x, y: out(seed, n, c, *(where(a, b) if x == y else (x, y)), [first[-1]] + about(theirs, json, log, [], [b"d:%d" % i for i in range(3)])))
+            if len(seen) >= most:
+                return n
             for c in (ours, theirs):
                 c.call("HELLO", 2)
     return n
