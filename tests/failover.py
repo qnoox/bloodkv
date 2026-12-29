@@ -124,14 +124,15 @@ def level(nodes, why):
         time.sleep(0.02)
 
 
-def swap(lead, new, rest, acked, bad, tally):
-    """Swaps roles on purpose, while clients write, and maybe one of the two dies in the middle. Answers who leads then."""
+def swap(lead, new, rest, bad, tally):
+    """Swaps roles on purpose, while clients write, and maybe one of the two dies in the middle. Answers who leads then,
+    and whether that one must have everything."""
     c = lead.conn()
     r = c.call("FAILOVER", "TO", "127.0.0.1", new.port, "TIMEOUT", 10000)
     if r != "OK":
         # It is still being copied.
         assert str(r).startswith("ERR FAILOVER"), r
-        return lead
+        return lead, True
     victim = R.choice([None, None, lead, new])
     if victim:
         time.sleep(R.random() * R.choice([0.002, 0.02]))
@@ -146,7 +147,7 @@ def swap(lead, new, rest, acked, bad, tally):
             for x in (lead, rest): x.leader = new
             rest.follow(new)
             lead.start()
-            return new
+            return new, False
     else:
         end = time.time() + (0.3 if victim else 15)
         while lead.info("master_failover_state") != "no-failover" and time.time() < end: time.sleep(0.002)
@@ -162,12 +163,8 @@ def swap(lead, new, rest, acked, bad, tally):
     now.leader = None
     if victim: victim.start()
     if now is new: rest.follow(new)
-    c = now.conn()
-    if c.call("ROLE")[0] != b"master": bad.append("nobody leads")
-    for i in range(CLIENTS):
-        n = int(c.call("GET", f"n{i}") or 0)
-        if n < acked[i]: bad.append(f"lost although the roles were swapped on purpose: client {i} had {acked[i]}, found {n}")
-    return now
+    if now.conn().call("ROLE")[0] != b"master": bad.append("nobody leads")
+    return now, True
 
 
 def main():
@@ -197,9 +194,13 @@ def main():
         if R.random() < 0.4:
             others = [x for x in nodes if x is not lead]
             R.shuffle(others)
-            lead = swap(lead, *others, acked, bad, tally)
+            lead, whole = swap(lead, *others, bad, tally)
             stop.set()
             for t in ts: t.join()
+            c = lead.conn()
+            for i in range(CLIENTS if whole else 0):
+                n = int(c.call("GET", f"n{i}") or 0)
+                if n < acked[i]: bad.append(f"lost although the roles were swapped on purpose: client {i} had {acked[i]}, found {n}")
             level(nodes, "round %d, after a swap" % rounds)
             continue
         victim = R.choice([None, lead, lead, *nodes])

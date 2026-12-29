@@ -85,6 +85,13 @@ if command -v ruby > /dev/null; then ruby -c "$t/bloodkv.rb" > "$t/said" 2>&1 ||
 
 # ---- Debian, Ubuntu, Fedora, RHEL ----
 [ "$(uname)" = Linux ] || exit 0
+# Every setting that the file of the service suggests has to be one.
+sed 's/^# \([a-z-]* [^ ]*\)$/\1/' packages/linux/bloodkv.conf > "$t/all.conf"; mkdir "$t/data"
+[ "$(grep -c '^history\|^requirepass\|^maxmemory' "$t/all.conf")" = 5 ] || bad "bloodkv.conf: not what is expected"
+kill $server; "$bin" "$t/all.conf" --dir "$t/data" --port "$port" > "$t/said" 2>&1 < /dev/null & server=$!
+for _ in $(seq 100); do ! "$bin" cli -p "$port" -a something-long --alive > /dev/null 2>&1 || break; sleep 0.1; done
+[ "$("$bin" cli -p "$port" -a something-long config get history-hours 2> /dev/null | tail -1 | tr -dc 0-9)" = 168 ] || bad "bloodkv.conf"
+ok "bloodkv.conf"
 python3 tools/pack.py deb "$bin" --to "$t/pk" > /dev/null
 if command -v rpmbuild > /dev/null; then python3 tools/pack.py rpm "$bin" --to "$t/pk" > /dev/null; else echo "     .rpm: left out, no rpmbuild"; fi
 cat > "$t/pk/try.sh" <<'X'
@@ -132,7 +139,7 @@ X
   done <<X
 debian:12 deb apt-get update && apt-get install -y systemd systemd-sysv procps
 ubuntu:20.04 deb apt-get update && apt-get install -y systemd systemd-sysv procps
-fedora:43 rpm dnf install -y systemd procps-ng shadow-utils
+amazonlinux:2023 rpm dnf install -y systemd procps-ng shadow-utils
 rockylinux/rockylinux:9 rpm dnf install -y systemd procps-ng shadow-utils
 X
 else echo "     .deb and .rpm in containers: left out, no Docker"; fi

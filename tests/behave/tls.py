@@ -226,7 +226,8 @@ def test_garbage_does_no_harm():
             raw.close(); x.s.close()
         for x in socks: x.close()
         eq(s.secure().call("ping"), "PONG")
-        until(lambda: "connected_clients:1\r" in c.call("info", "clients").decode() or c.call("info", "clients") and False, 8)
+        def left(): x = s.client(); n = x.call("info", "clients").decode(); x.close(); return "connected_clients:1\r" in n
+        until(left, 8)  # not even `c`, which has had nothing to do for longer than allowed
 
 
 def test_no_memory_is_lost():
