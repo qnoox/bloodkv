@@ -180,6 +180,34 @@ def dashboard():
         finally: going = False; t.join()
 
 
+def sql():
+    """Files and live keys in one question, as a chart."""
+    dice = random.Random(7); plans = ("free", "pro", "team")
+    with tempfile.TemporaryDirectory() as d, Server() as s:
+        c = s.client()
+        for i in range(400): c.call("HSET", f"user:{i}", "name", dice.choice(("Ada", "Bo", "Cy", "Dee", "Eli")), "plan", dice.choices(plans, (5, 3, 1))[0], "country", dice.choice(("DE", "FR", "SE", "US")))
+        for i in range(30): c.call("ZADD", "scores", dice.randrange(500), f"user:{i}")
+        for i in range(200): c.call("XADD", "clicks", "*", "page", f"/p{i % 9}", "user", dice.randrange(400))
+        with open(d + "/sales.csv", "w") as f:
+            f.write("id,day,customer,product,amount\n")
+            for i in range(60000):
+                day = min(363, int(364 * dice.random() ** .8))
+                f.write(f"{i},{time.strftime('%Y-%m-%d', time.gmtime(1767225600 + day * 86400))},{dice.randrange(400)},{dice.choice(('tea', 'coffee', 'cups', 'filters'))},{dice.uniform(2, 60) * (1 + .3 * math.sin(day / 29)):.2f}\n")
+        for q in ("COPY (SELECT * FROM 'sales.csv') TO 'sales.parquet'", "COPY (SELECT product, count(*) AS stock FROM 'sales.csv' GROUP BY ALL) TO 'stock.xlsx'"):
+            subprocess.run([os.path.abspath("build/bloodkv"), "sql", q], cwd=d, check=True, stdout=subprocess.DEVNULL)
+        browser("""for (const scheme of ["light", "dark"]) {
+    const p = await see(a[0] + "/#sql", 1280, 760, scheme), q = `-- A file on this computer, and the keys of the server
+SELECT date_trunc('month', s.day) AS month, u.plan, round(sum(s.amount)) AS sold
+FROM 'sales.parquet' s
+JOIN hashes('user:*') u ON u.key = 'user:' || s.customer
+GROUP BY ALL
+ORDER BY month;`;
+    await p.setInputFiles("#b-file", [a[2] + "/sales.parquet", a[2] + "/stock.xlsx"]); await p.locator("#b-state", { hasText: "rows" }).waitFor(); await rest(800);
+    await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); await p.locator("#b-state", { hasText: "36 rows" }).waitFor();
+    await p.click('#b-looks button[value="plot"]'); await rest(900); await p.mouse.move(1000, 560); await rest(400);
+    await p.screenshot({ path: `${a[1]}/sql-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, d)
+
+
 def seats():
     with Server() as s:
         port = free_port(); p = subprocess.Popen(["php", "-S", f"127.0.0.1:{port}", "examples/seats.php"], env={**os.environ, **at(s)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -250,6 +278,6 @@ p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;backgrou
 
 
 if __name__ == "__main__":
-    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, seats, chat, board, social)}
+    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, seats, chat, board, social)}
     for name in wanted or all_of_them:
         t = time.time(); all_of_them[name](); print(f"{name:12} {time.time() - t:5.1f}s", flush=True)
