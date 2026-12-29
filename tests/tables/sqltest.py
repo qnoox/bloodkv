@@ -188,8 +188,8 @@ def alike(s, t):
         return re.search(t[8:], s, re.S) is not None
     if t.startswith("<!REGEX>:"):
         return re.search(t[9:], s, re.S) is None
-    if s in ("true", "false") and t in ("1", "0", "True", "False"):
-        return (s == "true") == (t in ("1", "True"))
+    if s in ("true", "false") and t.lower() in ("1", "0", "true", "false"):
+        return (s == "true") == (t.lower() in ("1", "true"))
     try:
         return abs(float(s) - float(t)) <= abs(float(t)) * 0.0101 and ("." in t or "e" in t)
     except ValueError:
@@ -214,9 +214,19 @@ def run_file(desk, path, words):
     except (Skip, ValueError, IndexError) as e:
         return str(e), []
     answers, how_ended = sqlkit.ours(desk, [s[2].replace("\n;;\n", "\n") for s in all_steps], 20)
-    r = []
+    r, first = [], {}
     for (kind, how, sql, want, line), a in zip(all_steps, answers):
-        bad = right(kind, how, want, a, words)
+        label = how[2] if kind == "query" and len(how) > 2 else None
+        if label and a and a.bad is None and (not want or label in first):
+            # Queries with the same label have the same answer, whatever it is.
+            got = sorted(a.rows, key=repr) if how[1] != "nosort" else a.rows
+            b = first.setdefault(label, got)
+            same = len(got) == len(b) and all(len(x) == len(y) and all(sqlkit.close(s, t) for s, t in zip(x, y)) for x, y in zip(got, b))
+            bad = None if same else f"not the same as the other {label}: {got[:3]} and not {b[:3]}"[:600]
+        else:
+            bad = right(kind, how, want, a, words)
+            if label and a:
+                first[label] = sorted(a.rows, key=repr) if how[1] != "nosort" else a.rows
         if a is None:
             bad = f"the program ended ({how_ended})"
         r.append((line, bad, sql))
