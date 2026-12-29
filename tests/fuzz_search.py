@@ -334,6 +334,9 @@ def alike(a, b, q):
     if "Invalid numeric range" in a and "Invalid numeric range" in b or a == b.replace("\\", ""):
         return True
     a, b = a.partition(" near "), b.partition(" near ")
+    offset = lambda x: re.fullmatch(r"SEARCH_SYNTAX Syntax error at offset (\d+)", x[0])
+    if a[2] == b[2] and offset(a) and offset(b) and 0 < int(offset(b)[1]) - int(offset(a)[1]) <= len(a[2]) + 2:
+        return True  # the place behind the word, now and then
     return a[0] == b[0] and (re.fullmatch(r"-?\d+\.\d{6}", b[2]) or "\ufffd" in a[2]) is not None
 
 
@@ -632,7 +635,7 @@ def odd_order(conn, c):
 def same_rows(c, a, b):
     if isinstance(a, Err) and isinstance(b, Err):
         return True  # which of several mistakes it finds first is chance
-    if isinstance(b, Err) and "LIMIT" in c and str(b).startswith(("SEARCH_VALUE_NOT_FOUND", "SEARCH_PARSE_ARGS to_number")):
+    if isinstance(b, Err) and "LIMIT" in c and str(b).startswith(("SEARCH_VALUE_NOT_FOUND", "SEARCH_NUMERIC_VALUE_INVALID", "SEARCH_PARSE_ARGS to_number")):
         return True  # it goes on to rows that nobody wants to see, and one of them has a mistake
     if isinstance(a, Err) and "LIMIT" in c and c[c.index("LIMIT") + 1:][:2] == [0, 0]:
         return True  # nothing is looked at after that there
@@ -924,6 +927,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
         if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
             continue  # documents that had an empty text count on
+        if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and set(no_scores(c, b)) < set(no_scores(c, a)):
+            continue  # looking further than asked for is a factor there, which does not help with what is less than nothing
         if lost_words(theirs, c) and not lost_words(ours, c):
             continue
         if "KNN" in c[2] and forgets(theirs, c) and not forgets(ours, c):
@@ -999,8 +1004,8 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue  # it takes some of what is not text for a word that is nowhere
                 if a != b and not near(roughly(a), roughly(b)) and c[0] == "FT.SEARCH":
                     b = sorted_fields(c, asked_again(theirs, name, c, b))
-                if re.search(PATTERN, str(c[2])) and ("$slop" in str(c[2]) or "$inorder" in str(c[2]) or "SLOP" in c or "INORDER" in c) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)):
-                    continue  # it looks at the places of one of the words that fit, whichever comes first
+                if (re.search(PATTERN, str(c[2])) or "-" in str(c[2])) and ("$slop" in str(c[2]) or "$inorder" in str(c[2]) or "SLOP" in c or "INORDER" in c) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)):
+                    continue  # it looks at the places of one of the words that fit, whichever comes first; so it does with a word and its stem behind a minus
                 if '"' in str(c[2]) and "GEOFILTER" in c:
                     continue  # the same: the place becomes a part of the phrase
                 if c[0] == "FT.EXPLAIN" and isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
