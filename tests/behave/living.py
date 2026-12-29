@@ -323,6 +323,9 @@ def test_a_socket_in_the_file_system():
     assert b"cannot reach" in rig.subprocess.run(cli, capture_output=True).stderr
     s.port = 0; s.start(wait=False)  # and without any port
     rig.until(lambda: os.path.exists(at)); eq(rig.Conn(at).call("get", "k"), b"x" * 500_000)
+    s.stop()
+    at = os.path.join(os.path.dirname(at), "s" * (103 if sys.platform == "darwin" else 107))[:103 if sys.platform == "darwin" else 107]  # as long as the system allows
+    s = Server("--unixsocket", at); eq((rig.Conn(at).call("ping"), os.stat(at).st_mode & 0o777), ("PONG", 0o700)); s.stop()
     eq(s.stop(), 0)
 
 
