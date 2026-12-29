@@ -331,9 +331,10 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 51 units, about 2,840 tests, and those for its Sentinel and its cluster. Then once more with every connection encrypted |
-| **Side by side with Valkey** | Random commands to both; every reply has to be the same |
-| **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over |
+| **Valkey's own test suite** | 55 units, about 2,900 tests, and those for its Sentinel and its cluster. Then once more with every connection encrypted |
+| **Side by side with the others** | Random commands to BloodKV and to Valkey, or to Redis with its modules for search, JSON, Bloom filters and time series; every reply has to be the same |
+| **DuckDB's own tests** | 1,647 files of them for SQL, and random questions to both |
+| **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over, and with a cluster whose slots move while servers are killed |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
 | **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
 

@@ -7,6 +7,7 @@ Prints every kind of difference once, with the commands that led there.
 """
 import argparse
 import json
+import math
 import multiprocessing
 import queue
 import random
@@ -1436,6 +1437,14 @@ def by_value(x):
     return ("f", float(x)) if isinstance(x, bytes) and len(x) > 16 and re.fullmatch(rb"-?\d+\.\d+(e[+-]?\d+)?", x) else x
 
 
+def a_hair(a, b):
+    """Whether two powers only differ in the last bit. Ours are rounded as they should be, those of a C library nearly always."""
+    if not isinstance(a, bytes) or not isinstance(b, bytes): return False
+    a, b = json.loads(a), json.loads(b)
+    a, b = a if isinstance(a, list) else [a], b if isinstance(b, list) else [b]
+    return len(a) == len(b) and all(x == y or isinstance(x, float) and isinstance(y, float) and math.nextafter(x, y) == y for x, y in zip(a, b))
+
+
 def number(x):
     """By value where it looks like a number."""
     if x == b"-0":
@@ -1657,6 +1666,11 @@ def worker(db, a, out):
         if bad and a.only == "series" and spoilt(theirs):
             theirs = Typed(a.theirs)
             theirs.call("SELECT", db), theirs.call("HELLO", speak)
+            for c in (ours, theirs):
+                c.call("FLUSHDB")
+            bad, log = [], []
+            continue
+        if bad and bad[0][0][0] == "JSON.NUMPOWBY" and a_hair(bad[0][1], bad[0][2]):
             for c in (ours, theirs):
                 c.call("FLUSHDB")
             bad, log = [], []
