@@ -910,6 +910,12 @@ def lost_words(c, asked):
     return False
 
 
+def found_by(conn, asked):
+    """The documents that a query finds, whatever is done with them then."""
+    q = ["FT.SEARCH", asked[1], asked[2], *(asked[asked.index("PARAMS"):][:14] if "PARAMS" in asked else []), "DIALECT", 2]
+    return a_set(conn, q) or set()
+
+
 def cut_off(ours, theirs, asked, f, made):
     """Whether its graph no longer leads to every document, not even when a thousand are asked for, and does when it is made anew."""
     q = ["FT.SEARCH", asked[1], "*=>[KNN 1000 @%s $q%s]" % (f, f), *(asked[asked.index("PARAMS"):][:14] if "PARAMS" in asked else []), "DIALECT", 2]
@@ -992,7 +998,7 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
         if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
             continue  # documents that had an empty text count on
-        if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and (set(no_scores(c, b)) < set(no_scores(c, a)) or (a_set(theirs, c) or set()) < (a_set(ours, c) or set())):
+        if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and (set(no_scores(c, b)) < set(no_scores(c, a)) or found_by(theirs, c) < found_by(ours, c)):
             continue  # looking further than asked for is a factor there, which does not help with what is less than nothing
         if lost_words(theirs, c) and not lost_words(ours, c):
             continue
