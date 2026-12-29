@@ -17,21 +17,25 @@ pub struct Circle {
     doors: std.sync.Mutex<Vec<i32>>             // where other members come in
     still: std.sync.Atomic<u64>                 // how much there is, once nothing changes any more for a handover
     held: std.sync.Atomic<u64>                  // clients wait for a slot that is about to be ours
+    minded: std.sync.Mutex<(u64, u64)>          // the last one from our primary that has taken effect: session and number
     frozen: std.sync.Mutex<Vec<u64>>            // slots that do not change just now, each as often as somebody wants that
 }
 
 /// A command that changes what we know of the cluster.
-pub struct Motion { to: u64, args: Vec<Vec<u8>>, facts: cluster.Facts }
+///
+/// Before a slot moves on, the replicas hear of it: one of them may have to go on with it. `no` counts that, and
+/// `session` says from which stay with our primary it comes.
+pub struct Motion { to: u64, args: Vec<Vec<u8>>, facts: cluster.Facts, no: u64 = 0, session: u64 = 0, passed: bool = false }
 
 /// Something published, for the others.
-pub struct Shout { chan: Vec<u8>, msg: Vec<u8>, shard: bool }
+pub struct Shout { chan: Vec<u8>, msg: Vec<u8>, shard: bool, epoch: u64 }
 
 pub fn Circle.new(move start: Vec<cluster.Mesh>, move doors: Vec<i32>) -> Circle {
-    Circle { on: start.len() > 0, state: std.sync.Mutex.new(move start), asks: std.sync.Mutex.new([]), words: std.sync.Mutex.new([]), waker: std.sync.Mutex.new(Vec.new_linear()), doors: std.sync.Mutex.new(move doors), still: std.sync.Atomic.new(0), held: std.sync.Atomic.new(0), frozen: std.sync.Mutex.new([]) }
+    Circle { on: start.len() > 0, state: std.sync.Mutex.new(move start), asks: std.sync.Mutex.new([]), words: std.sync.Mutex.new([]), waker: std.sync.Mutex.new(Vec.new_linear()), doors: std.sync.Mutex.new(move doors), still: std.sync.Atomic.new(0), held: std.sync.Atomic.new(0), minded: std.sync.Mutex.new((0, 0)), frozen: std.sync.Mutex.new([]) }
 }
 
 pub fn Circle.close(move c: Circle) {
-    let Circle { state, asks, words, waker, doors, still, held, frozen, .. } = move c
+    let Circle { state, asks, words, waker, doors, still, held, minded, frozen, .. } = move c
     let _ = std.sync.Mutex.into_inner(move state)
     let _ = std.sync.Mutex.into_inner(move asks)
     let _ = std.sync.Mutex.into_inner(move words)
@@ -39,6 +43,7 @@ pub fn Circle.close(move c: Circle) {
     let _ = std.sync.Mutex.into_inner(move doors)
     let _ = std.sync.Atomic.into_inner(move still)
     let _ = std.sync.Atomic.into_inner(move held)
+    let _ = std.sync.Mutex.into_inner(move minded)
     let _ = std.sync.Mutex.into_inner(move frozen)
 }
 
@@ -46,6 +51,56 @@ pub fn wake_weaver(srv: Server) { std.sync.Mutex.with(srv.circle.waker) { mut w 
 
 /// Looks at or changes what we know of the cluster. Only when this server is in one.
 pub fn with_mesh(srv: Server, f: (mut cluster.Mesh) -> ()) { std.sync.Mutex.with(srv.circle.state) { mut v => f(mut v[0]) } }
+
+/// Has the other members tell those who listen there.
+@cold
+fn shout(srv: Server, chan: [u8], msg: [u8], shard: bool, epoch: u64) {
+    std.sync.Mutex.with(srv.circle.words) { mut v => v.push(Shout { chan: engine.own(chan), msg: engine.own(msg), shard, epoch }) }
+    wake_weaver(srv)
+}
+
+// ---- what a primary tells its replicas ----
+
+fn pack_motion(no: u64, args: Vec<Vec<u8>>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(no)
+    for x in args { b.push_u32_le(x.len().to_u32()); b.push_bytes(x) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The slots that are moving, for a new replica.
+pub fn open_slots(srv: Server) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    with_mesh(srv) { mut m => for x in m.open_slots() { v.push(pack_motion(0, x)) } }
+    v
+}
+
+/// Takes in what our primary says about a slot. False when it makes no sense.
+pub fn take_motion(srv: Server, session: u64, d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    let args: Vec<Vec<u8>> = []
+    let at: u64 = 8
+    while at < d.len() {
+        if d.len() - at < 4 || args.len() > 16 { return false }
+        let n = std.bytes.load_u32_le(d, at).to_u64()
+        at += 4
+        if n > d.len() - at { return false }
+        args.push(engine.own(d[at..at + n]))
+        at += n
+    }
+    if args.len() < 4 || !engine.ieq(args[1], b"setslot") { return false }
+    have_done(srv, session, std.bytes.load_u64_le(d, 0), args)
+    true
+}
+
+/// Has the thread that lives by the rules do what our primary does.
+pub fn have_done(srv: Server, session: u64, no: u64, args: Vec<Vec<u8>>) {
+    std.sync.Mutex.with(srv.circle.asks) { mut l => l.push(Motion { to: 0, args: args.clone(), facts: cluster.Facts { boss: true, caller: "primary" }, no, session }) }
+    wake_weaver(srv)
+}
+
+/// The number of the last such thing that has taken effect here, in this stay with our primary.
+pub fn minded(srv: Server, session: u64) -> u64 { let n: u64 = 0; std.sync.Mutex.with(srv.circle.minded) { mut x => if x.0 == session { n = x.1 } }; n }
 
 // ---- who is served here ----
 
