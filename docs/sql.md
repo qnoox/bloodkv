@@ -116,12 +116,25 @@ A user sees the keys that their [ACL](https://valkey.io/topics/acl/) lets them r
 
 The page is part of the binary, and so is the SQL that runs in it. It fetches nothing from anywhere else.
 
-- **Files.** Drop files or a folder, or press *Open*. A file of any size is read piece by piece. The files of the server show up as well if it [may show them](#what-a-server-allows): `bloodkv --sql-dir .` is a quick way to look at the folder you are in.
+- **Files.** Drop files or a folder, or press *Open*. A file of any size is read piece by piece. The files of the server show up as well if it [may show them](#what-a-server-allows): `bloodkv open sales.csv` shows a file or a folder without a server that runs already, only to you, and keeps nothing.
 - **Editor.** Ctrl or ⌘ and Enter runs the statement at the cursor, with Shift all of them. The first rows show up while you type. *Format* lays the text out.
 - **Rows.** Any number of them. Click a name to sort, type below it to filter (`>5`, `=x`, `null`), pull over cells and copy them for a spreadsheet, as CSV, Markdown or `INSERT`.
 - **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
 - **Overview.** What is in each column: how many are empty, how many different, from where to where, and which are the most frequent.
 - **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read.
+- **Notebooks.** Text, questions and charts one below the other, each with its answer. Shift and Enter runs a cell and goes on to the next. A notebook is a plain `.sql` file, so it can be compared and committed like code, and still runs as a whole anywhere else:
+
+  ```sql
+  -- %% [markdown]
+  -- # Sales in January
+  -- What **sells** best.
+
+  -- %% By country {"chart":"bar","x":"country","y":["sold"]}
+  SELECT country, sum(amount) AS sold FROM 'sales.csv' GROUP BY country
+  ```
+
+  Drop such a file on the page to go on with it. It asks nothing before you press *Run*.
+- **Show it around.** A notebook or a board can be saved as one page that shows the answers as they are now, without a server and without a script. Notebooks also as Markdown or for Jupyter. *A link* carries the question itself: who follows it sees the question, and an answer only if the server lets them.
 - **Save.** The whole answer as CSV, Excel, Parquet or any other format that can be written.
 - **Keys as of.** The same question, about the keys as they were.
 

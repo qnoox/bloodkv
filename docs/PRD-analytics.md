@@ -120,9 +120,9 @@ What [DuckLocal](https://ducklocal.app) does well on one desk, in the dashboard 
 | Charts | Bar, line, area, scatter, pie, stacked, heatmap, histogram, map. A first one is chosen from the columns | P0 |
 | Overview | For each column: empty values, distinct values, range, median and distribution | P0 |
 | History | Every query that ran, with its time and rows. Searchable | P1 |
-| Notebooks | Plain `.sql` files with `-- %%` between cells: SQL, text and charts. They can be compared and committed like code, and exported as HTML, Markdown or Jupyter | P1 |
+| Notebooks | Plain `.sql` files with `-- %%` between cells: SQL, text and charts. They can be compared and committed like code, and exported as HTML, Markdown or Jupyter | P1 ✓ |
 | Dashboards | Plain text files. Charts that filter each other, a range of time for all, and live ones that change with the data | P1 |
-| Sharing | One HTML file without a server, or a link that only shows this | P1 |
+| Sharing | One HTML file without a server, or a link that only shows this | P1 ✓ |
 | Metrics | A name and one definition for "revenue", for people and agents alike | P2 |
 | Agents | Propose a query, a chart or a dashboard, which a person looks at first | P1 |
 | Plans | Where the time of a query went | P1 |
