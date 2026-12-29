@@ -69,7 +69,7 @@ WHERE now.plan <> was.plan;
 
 ## Tables
 
-`CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page, unless they are in a file: `ATTACH 'shop.duckdb'` opens one that DuckDB can read as well.
+`CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page. `COPY orders TO 'shop.duckdb'` keeps one, in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
 
 ## What a server allows
 

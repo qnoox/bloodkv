@@ -132,14 +132,18 @@ function line_plot(g, rows, p, W, H, area) {
     const e = svg("path", { d: path, class: "stroke" }); e.style.stroke = stacked ? "var(--card)" : k === 1 ? "var(--blood)" : colour(j); q.s.append(e);
     if (pts.length === 1) { const c = svg("circle", { cx: X(pts[0]), cy: q.y(vals[pts[0]][j]), r: 4 }); c.style.fill = k === 1 ? "var(--blood)" : colour(j); q.s.append(c); }
   }
-  const wide = x1 - x0, name = (i) => (cat ? xs[i] : d.x_time ? day(xs[i], wide) : figure(xs[i])), n = Math.min(xs.length, Math.max(2, Math.floor((q.R - q.L) / 90))), some = [...new Set(Array.from({ length: n }, (_, i) => Math.round((i * (xs.length - 1)) / Math.max(1, n - 1))))];
-  let end = -1e9; for (const i of some) { const w = cut(name(i), 18).length * 7 + 12; if (X(i) - w / 2 < end) continue; end = X(i) + w / 2; q.s.append(label(Math.min(q.R - w / 2 + 6, Math.max(q.L + w / 2 - 6, X(i))), q.B + 18, cut(name(i), 18), { "text-anchor": "middle" })); }
+  const wide = x1 - x0, name = (i) => (cat ? xs[i] : d.x_time ? day(xs[i], wide) : figure(xs[i]));
+  // Every one, every second, every third: as many as there is room for.
+  const room = Math.max(...[0, xs.length >> 1, xs.length - 1].map((i) => cut(name(i), 18).length)) * 7 + 12, step = Math.ceil(xs.length / Math.max(1, Math.floor((q.R - q.L) / room + 1)));
+  for (let i = 0, end = -1e9, last; i < xs.length; i += step) { const t = cut(name(i), 18), w = t.length * 7 + 8, at = Math.min(q.R - w / 2 + 6, Math.max(q.L + w / 2 - 6, X(i))); if (at - w / 2 < end || t === last) continue; end = at + w / 2; last = t; q.s.append(label(at, q.B + 18, t, { "text-anchor": "middle" })); }
+  const all = (n) => xs.every((x) => new Date(x).toISOString().endsWith(n)), brief = !d.x_time ? 0 : all("-01T00:00:00.000Z") && xs.length > 1 ? 7 : all("T00:00:00.000Z") ? 10 : 0;
+  const when = (i) => { if (!d.x_time) return name(i); const t = new Date(xs[i]).toISOString(); return brief ? t.slice(0, brief) : t.replace("T", " ").replace(/(:00)?\.000Z$/, ""); };
   // One line down through all of them, with every value.
   const hair = svg("line", { class: "hair", y1: q.T, y2: q.B, visibility: "hidden" }), over = svg("rect", { x: q.L, y: q.T, width: q.R - q.L, height: q.B - q.T, fill: "transparent" });
   over.addEventListener("pointermove", (e) => {
     const r = q.s.getBoundingClientRect(), at = ((e.clientX - r.left) / r.width) * W; let a = 0, b = xs.length - 1; while (b - a > 1) { const m = (a + b) >> 1; if (X(m) < at) a = m; else b = m; } const i = Math.abs(X(a) - at) < Math.abs(X(b) - at) ? a : b, v = d.at.get(xs[i]);
     hair.setAttribute("x1", X(i)); hair.setAttribute("x2", X(i)); hair.setAttribute("visibility", "visible");
-    tip(e.clientX, e.clientY - 24 - (k > 1 ? k * 18 : 0), k === 1 ? figure(v[0] ?? 0) : d.x_time ? new Date(xs[i]).toISOString().replace("T", " ").replace(/(:00)?\.000Z$/, "") : name(i), k === 1 ? (d.x_time ? new Date(xs[i]).toISOString().replace("T", " ").replace(/(:00)?\.000Z$/, "") : name(i)) : el("span", { class: "tip-list" }, d.keys.map((t, j) => { const s = el("i"); s.style.background = colour(j); return el("span", {}, s, `${t}: ${v[j] === null ? "–" : figure(v[j])}`); })));
+    tip(e.clientX, e.clientY - 24 - (k > 1 ? k * 18 : 0), k === 1 ? figure(v[0] ?? 0) : when(i), k === 1 ? when(i) : el("span", { class: "tip-list" }, d.keys.map((t, j) => { const s = el("i"); s.style.background = colour(j); return el("span", {}, s, `${t}: ${v[j] === null ? "–" : figure(v[j])}`); })));
   });
   over.addEventListener("pointerleave", () => { hair.setAttribute("visibility", "hidden"); $("tip").hidden = true; });
   q.s.append(hair, over);

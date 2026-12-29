@@ -8,7 +8,7 @@ BloodKV is young, and there is far more to do than one pair of hands can. Every 
 |---|---|
 | **Ten minutes** | Run it with a program of yours, and [say how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml). Give the [issues](https://github.com/qnoox/bloodkv/issues) you care about a thumbs-up: that decides what comes next |
 | **A page that confused you** | Fix the sentence. The pencil on GitHub is enough |
-| **A machine I do not have** | Many cores: [measure it](https://github.com/qnoox/bloodkv/issues/14). Windows: [make it run there](https://github.com/qnoox/bloodkv/issues/3). A Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
+| **A machine I do not have** | Many cores: [measure it](https://github.com/qnoox/bloodkv/issues/14). Windows: [run it there](docs/install.md#windows), and `tests/windows.sh`. A Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples) in it. A client library that [`tests/clients`](tests/clients) does not have yet. A binding on top of the [C library](docs/embedding.md): five functions, and the [one for Python](examples/embed/bloodkv.py) shows how |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22), or a command of Redis that you miss: [what is not there yet](docs/compatibility.md) |
 | **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), or one of the others that [ask for help](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22help+wanted%22) |
@@ -105,7 +105,7 @@ Look around and do the same. Short names, few comments, and those say why. Text 
 ## Making a release
 
 1. Write the new number into `server/state.blood`, and as a heading over what is new into `CHANGELOG.md`.
-2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`. [`release.yml`](.github/workflows/release.yml) builds and tests for Linux and macOS, tries the packages, and puts everything on the release page: archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image and brings the Homebrew formula up to date.
+2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`. [`release.yml`](.github/workflows/release.yml) builds and tests for Linux, macOS and Windows, tries the packages, and puts everything on the release page: archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image and brings the Homebrew formula up to date.
 
 PyPI and npm have to know once that this repository may publish there. No password is kept anywhere; GitHub vouches for the workflow.
 

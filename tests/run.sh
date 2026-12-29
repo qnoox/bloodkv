@@ -1,11 +1,13 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients] [packages]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [tables] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients] [packages]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
+#   tables   files, and SQL, compared with DuckDB, pyarrow, openpyxl, xlrd, xlwt and LibreOffice, as far as they are there
+#            (PYTHONPATH says where). SQLTESTS=path/to/duckdb/test/sql runs the tests of DuckDB that have to pass, too
 #   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
@@ -20,7 +22,7 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel clients packages)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave tables embed crash fuzz valkey valkey-tls sentinel clients packages)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -39,6 +41,16 @@ unit() {
   local r=0; for p in engine store lua sentinel tables sql desk server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
+tables() {
+  export PATH="$HOME/.blood/bin:$PATH"
+  command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
+  make -s build/desk || return 1
+  local r=0
+  printf '%s\n' text duck parquet sheets parse calls | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
+  if [ -d "${SQLTESTS:-}" ] && [ -f tests/tables/green.txt ]; then xargs -a tests/tables/green.txt python3 tests/tables/sqltest.py build/desk "$SQLTESTS" > "$out/tables-sqltest.txt" 2>&1 || r=1; tail -1 "$out/tables-sqltest.txt"
+  else echo "left out: the tests of DuckDB, SQLTESTS says where they are"; fi
+  return $r
+}
 embed() { tests/embed/run.sh "$bin"; }
 crash() {
   local r=0

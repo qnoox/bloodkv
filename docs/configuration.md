@@ -57,7 +57,7 @@ bloodkv cli config set port 0 tls-port 6379                 # encrypted from now
 
 - Whoever is connected stays connected. Those who connect again, replicas too, have to know the new address.
 - When a port is taken or an address is not there, the answer says so, and nothing has changed: neither this setting nor the others in the same command.
-- To go from one address to all of them on the same port, the old one has to close first. For a moment nobody gets in.
+- To go from one address to all of them on the same port, the old one has to close first. For a moment nobody gets in. On Windows that takes another port or a restart.
 - `bind ''` or `port 0` lets nobody else in. Keep a connection open, or a `unixsocket`, to change it back.
 - `config rewrite` keeps it for the next start.
 

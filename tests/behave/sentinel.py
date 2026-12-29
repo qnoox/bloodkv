@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Servers started with --sentinel: they watch over a primary and its replicas, and replace a primary that is gone."""
 import os, signal, subprocess, threading, time
+import rig
 from rig import BIN, Conn, Err, Server, eq, fails, main, until
 from copies import DEBUG, info, same
 from full_disk import Disk, can_have_disks
@@ -318,6 +319,7 @@ def script(dir, name, text):
 
 
 def test_programs_are_told():
+    if rig.WINDOWS: return  # these are shell scripts, and there it takes an .exe
     nodes = [Server(*DEBUG) for _ in range(2)]
     nodes[1].conn().call("REPLICAOF", LOCAL, nodes[0].port)
     d = nodes[0].dir

@@ -2,7 +2,7 @@
 """Encryption of the files: what somebody with the disk can read and change, the main key and its change, on and off."""
 import base64, glob, importlib.util, json, os, random, shutil, struct, subprocess, sys, tempfile, threading, time
 import rig
-from rig import BIN, eq, fails, main, until
+from rig import BIN, WINDOWS, eq, fails, main, until
 
 ROOT = tempfile.mkdtemp(prefix="bloodkv-encryption-")
 rig.atexit.register(lambda: rig.FAILED or shutil.rmtree(ROOT, ignore_errors=True))
@@ -46,7 +46,9 @@ class Server(rig.Server):
         return dict(l.split(":", 1) for l in self.conn().call("info", what).decode().split("\r\n") if ":" in l)
 
     def snapshot(self):
-        eq(self.conn(timeout=60).call("save"), "OK")
+        # Switching encryption on or off makes one, too, and that may still be going on.
+        def save(): r = self.conn(timeout=60).call("save"); return None if "already in progress" in str(r) else r
+        eq(until(save, 20), "OK")
 
 
 def cannot_start(*args, **kw):
@@ -112,7 +114,7 @@ def test_a_disk_that_is_full():
     from full_disk import Disk
     os.environ[ENV] = KEY
     try: disk = Disk("--appendfsync", "always", size="6m")
-    except AssertionError: print("     left out: no small disk here"); return
+    except (AssertionError, FileNotFoundError): print("     left out: no small disk here"); return
     finally: os.environ.pop(ENV, None)
     with disk as k:
         k.s.key = KEY
@@ -164,9 +166,12 @@ def test_where_the_key_comes_from():
             some(c, 2); want = c.call("debug", "digest")
             eq(s.info()["encryption_enabled"], "1")
     eq(readable(folder), [])
-    for args, why in ((["--encryption-key-file", key_file(KEY, 0o644)], "chmod 600"), (["--encryption-key-file", key_file(KEY, 0o602)], "chmod 600"), (["--encryption-key-file", "/nowhere/at/all"], "No such file"),
+    if not WINDOWS:  # it has nothing like it
+        for mode in (0o644, 0o602):
+            said = cannot_start("--encryption-key-file", key_file(KEY, mode), key=None, dir=folder); assert "chmod 600" in said and KEY not in said, said
+    for args, why in ((["--encryption-key-file", "/nowhere/at/all"], "No such file"),
                       (["--encryption-key-file", KEY], "not the key itself"), (["--encryption-key-file", folder], "is a folder"), (["--encryption-key-file", key_file(b"")], "is empty"),
-                      (["--encryption-key-command", "echo %s; exit 3" % KEY], "ended with code 3"), (["--encryption-key-command", "true"], "is empty"),
+                      (["--encryption-key-command", "echo %s%s exit 3" % (KEY, "&" if WINDOWS else ";")], "ended with code 3"), (["--encryption-key-command", "rem" if WINDOWS else "true"], "is empty"),
                       (["--encryption-key-file", key_file(KEY), "--encryption-key-command", "echo %s" % KEY], "not from both"), (["--encryption", "yes"], "there is no main key"),
                       (["--encryption-key", KEY], "there is no setting called 'encryption-key'")):
         said = cannot_start(*args, key=None, dir=folder)
@@ -530,7 +535,7 @@ def test_tools():
     c.call("set", "SECRETa", "SECRET1"); time.sleep(1.1); t = str(int(time.time() * 1000)); time.sleep(0.05); c.call("set", "SECRETa", "SECRET2"); time.sleep(0.1)
     conf = os.path.join(new("conf"), "kv.conf")
     with open(conf, "w") as x: x.write("dir %s\nport 1234\nencryption-key-file %s\n" % (s.dir, f))
-    for how in (["--config", conf], ["--dir", s.dir, "--encryption-key-file=" + f], [s.dir, "--encryption-key-command", "cat " + f]):  # next to the server
+    for how in (["--config", conf], ["--dir", s.dir, "--encryption-key-file=" + f], [s.dir, "--encryption-key-command", "type " + f.replace("/", "\\") if WINDOWS else "cat " + f]):  # next to the server
         said = run("check", *how); assert "all good: 1 keys" in said and ", encrypted" in said, said
     for tool in (["check"], ["export", ROOT + "/no.rdb"]): assert "takes the main key" in run(*tool, "--dir", s.dir, code=1)
     s.stop()

@@ -20,6 +20,8 @@ Everything the server writes about the data is encrypted: the log, snapshots, [h
 | `encryption-key-command` | A command that prints the key, in the same ways. It runs once at the start, with `/bin/sh`, and has 30 seconds. So any vault will do: `vault kv get -field=key secret/bloodkv`, `aws secretsmanager get-secret-value ...`, `gpg -d main.key.gpg` |
 | `BLOODKV_ENCRYPTION_KEY` | The same in the environment, if neither of the two is set |
 
+**On Windows**, OpenSSL is [two files](install.md#windows), and the command runs with `cmd.exe`. Who else can read the file with the key is not looked at there, so see to it yourself: `icacls main.key /inheritance:r /grant:r "${env:USERNAME}:R"` in PowerShell leaves it to you alone.
+
 There is no setting for the key itself, because the command line and the config file are read by too many. The server never writes the key anywhere, and does not show it: not in `CONFIG GET`, the slow log, `MONITOR`, `INFO` or an error. The command of `encryption-key-command` is hidden as well, as there may be a password in it. For that reason, too, it can only be set at the start.
 
 | `encryption` | |

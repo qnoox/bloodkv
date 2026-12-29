@@ -8,13 +8,9 @@
 /// always do.
 namespace server
 
-/// Finds functions while the program runs, and calls them. The names say what goes in: `p` stands
+/// Calls functions that were found while the program runs. The names say what goes in: `p` stands
 /// for something of OpenSSL's, `n` for a number, `t` for a text, `b` for bytes.
-@target(os: "linux", os: "macos")
 shareable extern service Libssl {
-    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
-    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
-    fn dlerror() -> Option<std.ffi.CStr> = "dlerror"
     @indirect fn get(fp: u64) -> u64
     @indirect fn p_get(fp: u64, p: u64) -> u64
     @indirect fn p_do(fp: u64, p: u64)
@@ -60,7 +56,7 @@ pub shareable service Crypt {
     fn drop(l: Ossl, mut v: Veil);
 }
 
-pub layer Crypt.Real: Crypt needs { Libssl } {
+pub layer Crypt.Real: Crypt needs { Libssl, System } {
     fn make(mut l: Ossl, c: TlsConf, out: bool) -> u64 fails { engine.Bad } { l.load()?; l.context(c, out)? }
     fn let_go(l: Ossl, ctx: u64) { if ctx != 0 { Libssl.p_do(l.ctx_free, ctx) } }
     fn open(l: Ossl, ctx: u64, out: bool) -> Option<Veil> { l.open(ctx, out) }
@@ -86,6 +82,7 @@ pub layer Crypt.Real: Crypt needs { Libssl } {
     ctx_match: u64 = 0
     ctx_trust: u64 = 0
     ctx_home: u64 = 0
+    ctx_store: u64 = 0
     ctx_verify: u64 = 0
     ctx_ciphers: u64 = 0
     ctx_suites: u64 = 0
@@ -154,32 +151,24 @@ const SSL_ENDED: i32 = 6
 const TLS_1_2: i64 = 0x303
 const TLS_1_3: i64 = 0x304
 
-fn at(h: u64, name: std.ffi.CStr, mut why: str) -> u64 needs { Libssl } {
-    let p = Libssl.dlsym(h, name)
+fn at(h: u64, name: std.ffi.CStr, mut why: str) -> u64 needs { System } {
+    let p = System.function(h, name)
     if p == 0 && why.len() == 0 { why = "the OpenSSL here is too old: it has no ${std.ffi.CStr.to_str(name) ?? ""}" }
     p
 }
 
-/// Finds one of the two libraries of OpenSSL. `what` needs it; without it one would have to do `instead`.
-fn find_openssl(names: [std.ffi.CStr; 9], what: str, instead: str) -> u64 needs { Libssl } fails { engine.Bad } {
-    let h: u64 = 0
-    for n in names { if h == 0 { h = Libssl.dlopen(n, 2) } }
-    // What musl says in a program that is all in one piece, see tools/portable.sh.
-    if h == 0 && Libssl.dlerror() is .Some(e) && (std.ffi.CStr.to_str(e) ?? "") == "Dynamic loading not supported" {
-        fail engine.Bad { msg: "$what needs OpenSSL, and this build of BloodKV, the static one, cannot load it: take the one for glibc, or $instead" }
-    }
-    if h == 0 { fail engine.Bad { msg: "$what needs OpenSSL 1.1.1 or newer, and there is none here: install the package libssl3 (Debian, Ubuntu), openssl-libs (Fedora, Red Hat), libssl3 (Alpine) or openssl@3 (Homebrew)" } }
-    h
-}
-
 /// Loads OpenSSL, unless that has been done.
-fn Ossl.load(mut l: Ossl) needs { Libssl } fails { engine.Bad } {
+fn Ossl.load(mut l: Ossl) needs { Libssl, System } fails { engine.Bad } {
     if l.new != 0 { return }
-    // The plain name last: it comes with the files for developers, and may be of any version.
-    let h = find_openssl([c"libssl.so.3", c"libssl.so.4", c"libssl.so.1.1", c"libssl.3.dylib",
-        c"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", c"/usr/local/opt/openssl@3/lib/libssl.3.dylib", c"/opt/local/libexec/openssl3/lib/libssl.3.dylib", c"libssl.so", c"libssl.1.1.dylib"],
-        "TLS", "let a proxy do the encryption")?
+    let h = System.openssl(true)?
     let why = ""
+    // Only Windows has a place of its own for the certificates it trusts. OpenSSL knows it since 3.2, and an older
+    // one would not say so before the first handshake.
+    let store: u64 = 0
+    if std.os.windows() {
+        let f = System.function(h, c"OpenSSL_version_num")
+        if f != 0 && (Libssl.get(f) & 0xffff_ffff) >= 0x3020_0000 { store = System.function(h, c"SSL_CTX_load_verify_store") }
+    }
     let x = Ossl {
         server: at(h, c"TLS_server_method", mut why)
         client: at(h, c"TLS_client_method", mut why)
@@ -193,6 +182,7 @@ fn Ossl.load(mut l: Ossl) needs { Libssl } fails { engine.Bad } {
         ctx_match: at(h, c"SSL_CTX_check_private_key", mut why)
         ctx_trust: at(h, c"SSL_CTX_load_verify_locations", mut why)
         ctx_home: at(h, c"SSL_CTX_set_default_verify_paths", mut why)
+        ctx_store: store
         ctx_verify: at(h, c"SSL_CTX_set_verify", mut why)
         ctx_ciphers: at(h, c"SSL_CTX_set_cipher_list", mut why)
         ctx_suites: at(h, c"SSL_CTX_set_ciphersuites", mut why)
@@ -230,13 +220,18 @@ fn Ossl.load(mut l: Ossl) needs { Libssl } fails { engine.Bad } {
     l = x
 }
 
+/// What C calls `long` is only half as long on Windows, and the other half of an answer means nothing there.
+fn long(n: i64) -> i64 { if std.os.windows() { n.to_i32().to_i64() } else { n } }
+
 /// What OpenSSL says went wrong last, in its own words.
 fn Ossl.fault(l: Ossl) -> str needs { Libssl } {
     let first = ""
     loop {
-        let n = Libssl.get(l.err_next)
+        let n = long(Libssl.get(l.err_next).to_i64()).to_u64()
         if n == 0 { break }
-        if Libssl.text(l.err_text, n) is .Some(t) { if first.len() == 0 { first = std.ffi.CStr.to_str(t) ?? "" } }
+        let t = if Libssl.text(l.err_text, n) is .Some(x) { std.ffi.CStr.to_str(x) ?? "" } else { "" }
+        // On Windows it complains before that about its own folder, which looks like a URL to it: C:/...
+        if first.len() == 0 || t.contains("verify failed") { first = t.clone() }
     }
     if first.len() == 0 { "unknown error" } else { first }
 }
@@ -294,7 +289,10 @@ fn Ossl.furnish(l: Ossl, x: u64, c: TlsConf, out: bool) needs { Libssl } fails {
     }
     if c.ca_dir.len() > 0 { if (with_text(c.ca_dir) { t => Libssl.ppp_try(l.ctx_trust, x, 0, std.ffi.CStr.as_ptr(t)) }) != 1 { fail engine.Bad { msg: "cannot use the CA certificates in ${c.ca_dir}: ${l.fault()}" } } }
     if out {
-        if c.ca.len() + c.ca_dir.len() == 0 { let _ = Libssl.p_try(l.ctx_home, x) }
+        if c.ca.len() + c.ca_dir.len() == 0 {
+            let _ = Libssl.p_try(l.ctx_home, x)
+            if l.ctx_store != 0 { let _ = Libssl.pt_try(l.ctx_store, x, c"org.openssl.winstore://") }
+        }
         Libssl.pnp_do(l.ctx_verify, x, if c.clients == "no" { 0 } else { 1 }, 0)
         return
     }
@@ -434,7 +432,7 @@ fn Veil.unveil(mut v: Veil, l: Ossl, mut rx: std.bytes.Bytes, mut why: str) -> S
         rx.resize(from + 16_384, 0)
         let got = Libssl.pull(l.read, v.ssl, mut rx.slice_mut(from, from + 16_384), 16_384)
         rx.resize(from + if got > 0 { got.to_i64().to_u64() } else { 0 }, 0)
-        if got > 0 { if Libssl.ctrl(l.bio_ctrl, v.rd, 10, 0, 0) == 0 { break }; continue }
+        if got > 0 { if long(Libssl.ctrl(l.bio_ctrl, v.rd, 10, 0, 0)) == 0 { break }; continue }
         match Libssl.pn_try(l.error, v.ssl, got) {
             SSL_WANT_READ | SSL_WANT_WRITE => {}
             SSL_ENDED => seen = .Ended
@@ -451,7 +449,7 @@ fn Veil.unveil(mut v: Veil, l: Ossl, mut rx: std.bytes.Bytes, mut why: str) -> S
 fn Veil.reason(v: Veil, l: Ossl) -> str needs { Libssl } {
     let t = l.fault()
     if !t.contains("verify failed") { return t }
-    let n = Libssl.p_get(l.verdict, v.ssl)
+    let n = long(Libssl.p_get(l.verdict, v.ssl).to_i64()).to_u64()
     if n != 0 { if Libssl.text(l.verdict_text, n) is .Some(x) { return std.ffi.CStr.to_str(x) ?? t } }
     t
 }
@@ -482,7 +480,7 @@ fn Veil.bye(mut v: Veil, l: Ossl) needs { Libssl } {
 /// Moves what OpenSSL wants sent to `wire`.
 fn Veil.fetch(mut v: Veil, l: Ossl) needs { Libssl } {
     loop {
-        let n = Libssl.ctrl(l.bio_ctrl, v.wr, 10, 0, 0)
+        let n = long(Libssl.ctrl(l.bio_ctrl, v.wr, 10, 0, 0))
         if n <= 0 { return }
         let from = v.wire.len()
         let more = n.to_u64()

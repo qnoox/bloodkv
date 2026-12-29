@@ -1,0 +1,602 @@
+/// Functions on JSON.
+namespace sql
+
+const JSONS: str = """
+json_extract json_extract_path -> : json, i64 -> ? | text, i64 -> ? | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_extract_string json_extract_path_text ->> : json, i64 -> ? | text, i64 -> ? | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_value : json, i64 -> ? | text, i64 -> ? | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_exists : json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_type : json -> text | text -> text | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_keys : json -> text[] | text -> text[] | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json_array_length : json -> u64 | text -> u64 | json, text -> ? | text, text -> ? | json, text[] -> ? | text, text[] -> ?
+json : json -> json | text -> json
+json_valid : json -> bool | text -> bool
+json_structure : json -> json | text -> json
+json_contains : json, json -> bool | text, text -> bool | json, text -> bool | text, json -> bool
+json_transform from_json : json, text -> ? | text, text -> ?
+json_transform_strict from_json_strict : json, text -> ? | text, text -> ?
+json_merge_patch :n json, json, json... -> json
+json_deep_merge :n json, json, json... -> json
+json_merge_patch_diff :n json, json -> json
+json_set : json, text, json -> json
+json_insert : json, text, json -> json
+json_replace : json, text, json -> json
+json_remove : json, text -> json
+json_strip_nulls : json -> json
+json_normalize : json -> text
+json_pretty : json -> text
+to_json json_quote :n -> ? | any, any... -> ?
+row_to_json :n -> ? | any, any... -> ?
+array_to_json :n -> ? | any, any... -> ?
+json_array :n -> json | any, any... -> json
+json_object :n -> json | any, any... -> ?
+"""
+
+/// One step of a path: into a key ('k'), to an element ('i', from the end with `n` below 0), behind the last ('#'),
+/// to all elements ('['), all values ('*'), or a key or index of a pointer ('/'). `deep`: from everything below as well.
+struct PathStep { what: u8, key: Vec<u8> = [], n: i64 = 0, deep: bool = false }
+struct JsonPath { v: Vec<PathStep>, wild: bool = false }
+
+/// `why`: the kind of error, which is another one when the path is known before the query runs.
+fn read_path(d: [u8], why: str) -> JsonPath fails { tables.Trouble } {
+    let p = JsonPath { v: [] }
+    if d.len() == 0 { return p }
+    if d[0] == '/' {
+        let at: u64 = 1
+        loop {
+            let key: Vec<u8> = []
+            while at < d.len() && d[at] != '/' { if d[at] == '~' && at + 1 < d.len() && (d[at + 1] == '0' || d[at + 1] == '1') { key.push(if d[at + 1] == '0' { '~' } else { '/' }); at += 2 } else { key.push(d[at]); at += 1 } }
+            let i: u64 = 0
+            let n = if key.len() == 1 && key[0] == '-' { -2 } else { tables.few(key, mut i, 18) ?? -1 }
+            p.v.push(PathStep { what: '/', n: if n == -2 || (i > 0 && i == key.len() && (key[0] != '0' || i == 1)) { n } else { -1 }, key: move key })
+            if at >= d.len() { return p }
+            at += 1
+        }
+    }
+    if d[0] != '$' { p.v.push(PathStep { what: 'k', key: std.slice.to_vec(d) }); return p }
+    let at: u64 = 1
+    while at < d.len() {
+        let from = at
+        let wrong = tables.Trouble { msg: "$why Error: JSON path error near '${std.text.from_utf8_lossy(d[from..d.len()])}'" }
+        let deep = false
+        if d[at] == '.' {
+            at += 1
+            if at < d.len() && d[at] == '.' { deep = true; p.wild = true; at += 1 }
+            if at >= d.len() { fail wrong }
+            if !(deep && d[at] == '[') {
+                let key: Vec<u8> = []
+                if d[at] == '"' {
+                    at += 1
+                    while at < d.len() && d[at] != '"' { if d[at] == '\\' && at + 1 < d.len() { at += 1 }; key.push(d[at]); at += 1 }
+                    if at >= d.len() { fail wrong }
+                    at += 1
+                } else {
+                    while at < d.len() && d[at] != '.' && d[at] != '[' { key.push(d[at]); at += 1 }
+                    if key.len() == 0 { fail wrong }
+                    if key.len() == 1 && key[0] == '*' { p.wild = true; p.v.push(PathStep { what: '*', deep }); continue }
+                }
+                p.v.push(PathStep { what: 'k', key: move key, deep })
+                continue
+            }
+        } else if d[at] != '[' { fail wrong }
+        at += 1
+        let s = PathStep { what: 'i', deep }
+        if at < d.len() && d[at] == '*' { s.what = '['; p.wild = true; at += 1 } else {
+            let end = at < d.len() && d[at] == '#'
+            if end { at += 1 }
+            let minus = at < d.len() && d[at] == '-'
+            if minus { at += 1 }
+            if end && !minus { s.what = '#' } else { let n = tables.few(d, mut at, 18) ?? fail wrong; s.n = if minus { -n } else { n } }
+        }
+        if at >= d.len() || d[at] != ']' { fail wrong }
+        at += 1
+        p.v.push(move s)
+    }
+    p
+}
+
+/// Where a step leads from `p`, if to one place. Nowhere is `NOT`.
+const NOT: u64 = 0xffff_ffff_ffff_ffff
+fn js_step(d: [u8], p: u64, s: PathStep) -> u64 {
+    if s.what == 'k' || (s.what == '/' && p < d.len() && d[p] == '{') { return js_find(d, p, s.key) ?? NOT }
+    if p >= d.len() || d[p] != '[' || s.what == '#' || (s.what == '/' && s.n < 0) { return NOT }
+    let n = s.n
+    if n < 0 { n += js_count(d, p).to_i64(); if n < 0 { return NOT } }
+    let q = js_open(d, p)
+    while !js_done(d, q) { if n == 0 { return q }; n -= 1; q = js_next(d, q) }
+    NOT
+}
+fn js_go(d: [u8], path: JsonPath) -> u64 { let p = js_space(d, 0); for s in path.v { p = js_step(d, p, s); if p == NOT { return NOT } }; p }
+
+/// All places a path with wildcards leads to.
+fn js_all(d: [u8], path: JsonPath, mut to: Vec<u64>) {
+    to.clear()
+    to.push(js_space(d, 0))
+    let from: Vec<u64> = []
+    for j in 0..path.v.len() {
+        let s: view PathStep = path.v[j]
+        let last = j + 1 == path.v.len()
+        from.clear()
+        for p in to { from.push(p) }
+        to.clear()
+        // `from` grows by what is below when the step goes deep: level by level.
+        // In the middle of a path `..*` may also stand for nothing.
+        if s.what == '*' && s.deep && !last { for p in from { to.push(p) } }
+        let i: u64 = 0
+        while i < from.len() {
+            let p = from[i]
+            i += 1
+            if p >= d.len() || (d[p] != '{' && d[p] != '[') { continue }
+            let object = d[p] == '{'
+            if (s.what == '*' && (object || s.deep)) || (s.what == '[' && !object) { let q = js_open(d, p); while !js_done(d, q) { if object { q = js_value(d, q) }; to.push(q); q = js_next(d, q) } } else if s.what != '*' && s.what != '[' { let q = js_step(d, p, s); if q != NOT { to.push(q) } }
+            if s.deep { let q = js_open(d, p); while !js_done(d, q) { if object { q = js_value(d, q) }; if q < d.len() && (d[q] == '{' || d[q] == '[') { from.push(q) }; q = js_next(d, q) } }
+        }
+    }
+}
+
+/// What a function says of the value at a place, or that there is none.
+fn js_answer(name: str, d: [u8], p: u64, mut o: tables.Col) {
+    if name == "json_exists" { o.push_int(if p == NOT { 0 } else { 1 }); return }
+    if p >= d.len() { o.push_null(); return }
+    let from = o.data.len()
+    match name {
+        "json_extract" => js_tidy(d, p, mut o.data)
+        "json_extract_string" => { if js_null(d, p) { o.push_null(); return }; if d[p] == '"' { js_text(d, p, mut o.data) } else { js_tidy(d, p, mut o.data) } }
+        "json_value" => { if d[p] == '{' || d[p] == '[' || js_null(d, p) { o.push_null(); return }; js_tidy(d, p, mut o.data) }
+        "json_type" => o.data.push_str(js_kind(d, p))
+        "json_array_length" => { o.push_wide(tables.wide_of(if d[p] == '[' { js_count(d, p) } else { 0 })); return }
+        _ => {
+            let at = o.kids[0].n
+            if d[p] == '{' { let q = js_open(d, p); while !js_done(d, q) { let k = o.kids[0].data.len(); js_text(d, q, mut o.kids[0].data); let e = o.kids[0].data.len(); o.kids[0].push_part(k, e - k); q = js_next(d, js_value(d, q)) } }
+            o.push_part(at, o.kids[0].n - at)
+            return
+        }
+    }
+    let len = o.data.len() - from
+    o.push_part(from, len)
+}
+
+fn js_bad(d: [u8]) -> tables.Trouble { let (p, why) = js_check(d) ?? (0, ""); tables.Trouble { msg: "Invalid Input Error: Malformed JSON at byte $p of input: $why.  Input: \"${std.text.from_utf8_lossy(d)}\"" } }
+/// A text argument that has to be JSON; a column of that type already is.
+fn js_at(c: tables.Col, i: u64) -> [u8] from { c } fails { tables.Trouble } { let d = text_at(c, i); if c.type.kind != .Json { if js_check(d) is .Some(_) { fail js_bad(d) } }; d }
+
+fn json_bind(mut f: Chosen, args: [Given]) fails { tables.Trouble } {
+    let name = f.name.clone()
+    match name {
+        "to_json" | "row_to_json" | "array_to_json" => {
+            if args.len() != 1 { fail bind_no("$name() takes exactly one argument") }
+            let k = args[0].type.kind
+            if name == "array_to_json" && k != .List && k != .Array && k != .Nothing { fail bind_no("array_to_json() argument type must be LIST or ARRAY") }
+            if name == "row_to_json" && (k != .Struct || args[0].type.is_tuple()) && k != .Nothing { fail bind_no("row_to_json() argument type must be STRUCT") }
+            f.gives = tables.of(.Json)
+        }
+        "json_object" => {
+            if args.len() % 2 != 0 { fail bind_no("json_object() requires an even number of arguments") }
+            for j in 0..args.len() { if j % 2 == 0 && args[j].type.kind != .Text { fail bind_no("json_object() keys must be VARCHAR, add an explicit cast to argument \"${j + 1}\"") } }
+            f.gives = tables.of(.Json)
+        }
+        "json_transform" | "json_transform_strict" => {
+            if args[0].type.kind == .Nothing || args[1].type.kind == .Nothing { f.gives = tables.of(.Nothing); return }
+            let v = args[1].v ?? fail bind_no("JSON structure must be a constant!")
+            let d = match v { .Text { v: x } => x.clone(), _ => { f.gives = tables.of(.Nothing); return } }
+            if js_check(d) is .Some(_) { fail js_bad(d) }
+            f.gives = shape_type(d, js_space(d, 0))?
+        }
+        _ => {
+            // Those with a path. Many paths, and those with wildcards, give lists.
+            let one = match name { "json_extract" => tables.of(.Json), "json_exists" => tables.of(.Bool), "json_array_length" => tables.of(.U64), "json_keys" => tables.list(tables.of(.Text)), _ => tables.of(.Text) }
+            let many = f.args[1].kind == .List
+            if args[1].v is .Some(v) { match v {
+                .Text { v: d } => { if read_path(d, "Binder")?.wild { many = true } }
+                .Many { v: l } => { for x in l { if x is .Text { v: d } { if read_path(d, "Binder")?.wild { fail bind_no("Cannot have wildcards in JSON path when supplying multiple paths") } } else { fail bind_no("JSON path cannot be NULL") } } }
+                _ => {}
+            } }
+            f.gives = if many { tables.list(one) } else { one }
+        }
+    }
+}
+
+/// The type that a structure in JSON stands for: {"a": "INTEGER", "b": ["DATE"]}
+fn shape_type(d: [u8], p: u64) -> tables.Type fails { tables.Trouble } {
+    if p >= d.len() { fail bind_no("invalid JSON structure") }
+    if d[p] == '"' {
+        let t = std.bytes.Bytes.new()
+        js_text(d, p, mut t)
+        let name = std.text.from_utf8_lossy(t)
+        return read_type(name) ?? fail tables.Trouble { msg: "Catalog Error: Type with name $name does not exist!" }
+    }
+    if d[p] == '[' {
+        let q = js_open(d, p)
+        if js_count(d, p) != 1 { fail bind_no("Too many values in array of JSON structure") }
+        return tables.list(shape_type(d, q)?)
+    }
+    if d[p] != '{' { fail bind_no("invalid JSON structure") }
+    let v: Vec<tables.Field> = []
+    let q = js_open(d, p)
+    while !js_done(d, q) { let t = std.bytes.Bytes.new(); js_text(d, q, mut t); q = js_value(d, q); v.push(tables.Field { name: std.text.from_utf8_lossy(t), type: shape_type(d, q)? }); q = js_next(d, q) }
+    if v.len() == 0 { fail bind_no("Empty object in JSON structure") }
+    no_twins(v, "Invalid Input Error: Duplicate keys in object in JSON structure:")?
+    tables.record(move v)
+}
+
+fn json_run(f: Chosen, args: [tables.Col], mut out: tables.Col, mut m: Moment) fails { tables.Trouble } {
+    let name = f.name.clone()
+    let n = out.n
+    match name {
+        "json_array" | "json_object" => {
+            let object = name == "json_object"
+            for i in 0..n {
+                room(out, 0)?
+                let from = out.data.len()
+                out.data.push_byte(if object { '{' } else { '[' })
+                for j in 0..args.len() {
+                    if j > 0 { out.data.push_byte(if object && j % 2 == 1 { ':' } else { ',' }) }
+                    if object && j % 2 == 0 { if null_at(args[j], i) { fail tables.Trouble { msg: "Invalid Input Error: JSON key cannot be NULL" } }; js_quote(text_at(args[j], i), mut out.data) } else { js_show(args[j], at(args[j], i), mut out.data) }
+                }
+                out.data.push_byte(if object { '}' } else { ']' })
+                given(mut out, from)
+            }
+            return
+        }
+        _ => {}
+    }
+    let a: view tables.Col = args[0]
+    match name {
+        "to_json" | "row_to_json" | "array_to_json" => for i in 0..n { if null_at(a, i) { skip(mut out); out.mark(i); continue }; room(out, 0)?; let from = out.data.len(); js_show(a, at(a, i), mut out.data); given(mut out, from) }
+        "json" => each(mut out) { o, i => room(o, 0)?; let from = o.data.len(); let d = js_at(a, i)?; js_tidy(d, js_space(d, 0), mut o.data); given(mut o, from) }
+        "json_valid" => each(mut out) { o, i => o.ints.push(if js_check(text_at(a, i)) is .Some(_) { 0 } else { 1 }) }
+        "json_structure" => each(mut out) { o, i => let d = js_at(a, i)?; let from = o.data.len(); let s = shape_of(d, js_space(d, 0)); push_shape(s, mut o.data); given(mut o, from) }
+        "json_contains" => each(mut out) { o, i => let d = js_at(a, i)?; let e = js_at(args[1], i)?; o.ints.push(if js_holds(d, js_space(d, 0), e, js_space(e, 0)) { 1 } else { 0 }) }
+        "json_transform" | "json_transform_strict" => {
+            if out.type.kind == .Nothing { out = nothing(out.type, n); return }
+            let all = std.bytes.Bytes.new()
+            let places: Vec<Option<u64>> = []
+            for i in 0..n { if out.is_null(i) { places.push(.None); continue }; let p = all.len(); all.push_bytes(js_at(a, i)?); all.push_byte(' '); places.push(.Some(js_space(all, p))) }
+            out = json_make(all, places, f.gives, name == "json_transform", if name == "json_transform" { 0 } else { 1 }) catch { e => fail tables.Trouble { msg: e.msg.replace("Conversion Error: ", "Invalid Input Error: ") } }
+        }
+        "json_merge_patch" | "json_deep_merge" => {
+            let deep = name == "json_deep_merge"
+            for i in 0..n {
+                // NULL forgets all before it.
+                let now: Option<std.bytes.Bytes> = .None
+                for j in 0..args.len() {
+                    if null_at(args[j], i) { now = .None; continue }
+                    let d = text_at(args[j], i)
+                    let o = std.bytes.Bytes.new()
+                    if now is .Some(was) { js_merge(was, js_space(was, 0), d, js_space(d, 0), deep, true, mut o) } else { js_tidy(d, js_space(d, 0), mut o) }
+                    now = .Some(move o)
+                }
+                room(out, 0)?
+                if now is .Some(o) { give(mut out, o) } else { skip(mut out); out.mark(i) }
+            }
+        }
+        "json_merge_patch_diff" => for i in 0..n {
+            if null_at(args[1], i) { skip(mut out); out.mark(i); continue }
+            room(out, 0)?
+            let from = out.data.len()
+            let e = text_at(args[1], i)
+            if null_at(a, i) { js_tidy(e, js_space(e, 0), mut out.data) } else { let d = text_at(a, i); js_diff(d, js_space(d, 0), e, js_space(e, 0), mut out.data) }
+            given(mut out, from)
+        }
+        "json_set" | "json_insert" | "json_replace" | "json_remove" => {
+            let fixed = args[1].n == 1 && !args[1].is_null(0)
+            let same = if fixed { read_path(args[1].text(0), "Invalid Input")? } else { JsonPath { v: [] } }
+            each(mut out) { o, i =>
+                let own = if fixed { JsonPath { v: [] } } else { read_path(text_at(args[1], i), "Invalid Input")? }
+                let path: [PathStep] = if fixed { same.v } else { own.v }
+                if (fixed && same.wild) || own.wild { fail tables.Trouble { msg: "Invalid Input Error: JSON path wildcards are not supported in JSON modification functions" } }
+                room(o, 0)?
+                let from = o.data.len()
+                let d = text_at(a, i)
+                let p = js_space(d, 0)
+                let value: [u8] = if name == "json_remove" { b"" } else { text_at(args[2], i) }
+                let how: u8 = match name { "json_set" => 's', "json_insert" => 'i', "json_replace" => 'r', _ => 'x' }
+                if how == 'x' && path.len() == 0 { skip(mut o); o.mark(i); return }
+                js_put(d, p, path, value, how, mut o.data)
+                given(mut o, from)
+            }
+        }
+        "json_strip_nulls" => each(mut out) { o, i => room(o, 0)?; let from = o.data.len(); let d = text_at(a, i); js_full(d, js_space(d, 0), mut o.data); given(mut o, from) }
+        "json_normalize" => each(mut out) { o, i => room(o, 0)?; let from = o.data.len(); let d = text_at(a, i); js_sorted(d, js_space(d, 0), mut o.data); given(mut o, from) }
+        "json_pretty" => each(mut out) { o, i => room(o, 0)?; let from = o.data.len(); let d = text_at(a, i); js_pretty(d, js_space(d, 0), 0, mut o.data); given(mut o, from) }
+        _ => look_run(name, args, mut out)?
+    }
+}
+
+/// The functions that look at the places of a path.
+fn look_run(name: str, args: [tables.Col], mut out: tables.Col) fails { tables.Trouble } {
+    let a: view tables.Col = args[0]
+    let n = out.n
+    let o = tables.Col.new(out.type.clone())
+    if args.len() == 1 { for i in 0..n { if null_at(a, i) { o.push_null() } else { let d = js_at(a, i)?; room(o, d.len())?; js_answer(name, d, js_space(d, 0), mut o) } }; out = move o; return }
+    let c: view tables.Col = args[1]
+    let words: view tables.Col = if c.type.kind == .List { c.kids[0] } else { c }
+    let number = c.type.kind == .I64
+    let some: Vec<JsonPath> = []
+    // A path is read once when it is a constant.
+    let fixed = c.n == 1
+    if fixed && !number { for j in 0..words.n { some.push(if words.is_null(j) { JsonPath { v: [] } } else { read_path(words.text(j), "Invalid Input")? }) } }
+    let list = out.type.kind == .List && (name != "json_keys" || out.type.kids[0].type.kind == .List)
+    let to: Vec<u64> = []
+    for i in 0..n {
+        if null_at(a, i) || null_at(c, i) { o.push_null(); continue }
+        let d = js_at(a, i)?
+        room(o, d.len())?
+        if number {
+            let s = PathStep { what: 'i', n: int_at(c, i) }
+            js_answer(name, d, js_step(d, js_space(d, 0), s), mut o)
+            continue
+        }
+        if !fixed { some.clear() }
+        let at = o.kids.len()
+        if c.type.kind == .List {
+            let p = part_at(c, i)
+            let from = o.kids[0].n
+            for j in p.at..p.at + p.len {
+                if !fixed { some.push(read_path(words.text(j.to_u64()), "Invalid Input")?) }
+                let w: view JsonPath = some[if fixed { j.to_u64() } else { some.len() - 1 }]
+                if w.wild { fail bind_no("Cannot have wildcards in JSON path when supplying multiple paths") }
+                js_answer(name, d, if words.is_null(j.to_u64()) { NOT } else { js_go(d, w) }, mut o.kids[0])
+            }
+            o.push_part(from, o.kids[0].n - from)
+            continue
+        }
+        if !fixed { some.push(read_path(text_at(c, i), "Invalid Input")?) }
+        if !fixed || !list { if some[0].wild { fail tables.Trouble { msg: "Invalid Input Error: JSON path cannot contain wildcards if the path is not a constant parameter" } }; js_answer(name, d, js_go(d, some[0]), mut o); continue }
+        let from = o.kids[0].n
+        js_all(d, some[0], mut to)
+        for p in to { js_answer(name, d, p, mut o.kids[0]) }
+        o.push_part(from, o.kids[0].n - from)
+    }
+    out = move o
+}
+
+/// Whether two values say the same; the order of keys does not matter.
+fn js_same(d: [u8], p: u64, e: [u8], q: u64) -> bool {
+    if p >= d.len() || q >= e.len() { return p >= d.len() && q >= e.len() }
+    if d[p] == '{' {
+        if e[q] != '{' || js_count(d, p) != js_count(e, q) { return false }
+        let k = js_open(d, p)
+        while !js_done(d, k) { let t = std.bytes.Bytes.new(); js_text(d, k, mut t); let v = js_value(d, k); if !js_same(d, v, e, js_find(e, q, t) ?? return false) { return false }; k = js_next(d, v) }
+        return true
+    }
+    if d[p] == '[' {
+        if e[q] != '[' { return false }
+        let j = js_open(d, p)
+        let k = js_open(e, q)
+        while !js_done(d, j) && !js_done(e, k) { if !js_same(d, j, e, k) { return false }; j = js_next(d, j); k = js_next(e, k) }
+        return js_done(d, j) && js_done(e, k)
+    }
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    js_tidy(d, p, mut x)
+    js_tidy(e, q, mut y)
+    x.view_of().eq(y.view_of())
+}
+/// Whether the value at `q` is a part of the one at `p`: an object with some of its keys, a list with some of its elements.
+fn js_fits(d: [u8], p: u64, e: [u8], q: u64) -> bool {
+    if p >= d.len() || q >= e.len() || d[p] != e[q] || (d[p] != '{' && d[p] != '[') { return js_same(d, p, e, q) }
+    let k = js_open(e, q)
+    if d[p] == '{' {
+        while !js_done(e, k) { let t = std.bytes.Bytes.new(); js_text(e, k, mut t); let v = js_value(e, k); if !js_fits(d, js_find(d, p, t) ?? return false, e, v) { return false }; k = js_next(e, v) }
+        return true
+    }
+    while !js_done(e, k) {
+        let any = false
+        let j = js_open(d, p)
+        while !js_done(d, j) { if js_fits(d, j, e, k) { any = true; break }; j = js_next(d, j) }
+        if !any { return false }
+        k = js_next(e, k)
+    }
+    true
+}
+/// The same for the value at `p` or any below it.
+fn js_holds(d: [u8], p: u64, e: [u8], q: u64) -> bool {
+    if js_fits(d, p, e, q) { return true }
+    if p >= d.len() || (d[p] != '{' && d[p] != '[') { return false }
+    let object = d[p] == '{'
+    let j = js_open(d, p)
+    while !js_done(d, j) { if object { j = js_value(d, j) }; if js_holds(d, j, e, q) { return true }; j = js_next(d, j) }
+    false
+}
+
+fn js_key(d: [u8], k: u64, first: bool, mut o: std.bytes.Bytes) { if !first { o.push_byte(',') }; js_tidy(d, k, mut o); o.push_byte(':') }
+
+/// `d` changed by `e`: its keys replace those of the same name and go behind them, null takes one away. With `deep` null changes nothing.
+fn js_merge(d: [u8], p: u64, e: [u8], q: u64, deep: bool, top: bool, mut o: std.bytes.Bytes) {
+    if q >= e.len() || e[q] != '{' { if deep && top && q < e.len() && js_null(e, q) { js_tidy(d, p, mut o) } else { js_tidy(e, q, mut o) }; return }
+    let object = p < d.len() && d[p] == '{'
+    if !object && (top || deep) { js_tidy(e, q, mut o); return }
+    o.push_byte('{')
+    let first = true
+    if object {
+        let k = js_open(d, p)
+        while !js_done(d, k) {
+            let t = std.bytes.Bytes.new()
+            js_text(d, k, mut t)
+            let v = js_value(d, k)
+            let new = js_find(e, q, t)
+            if if new is .Some(w) { deep && w < e.len() && js_null(e, w) } else { true } { js_key(d, k, first, mut o); js_tidy(d, v, mut o); first = false }
+            k = js_next(d, v)
+        }
+    }
+    let k = js_open(e, q)
+    while !js_done(e, k) {
+        let v = js_value(e, k)
+        if v < e.len() && !js_null(e, v) {
+            let t = std.bytes.Bytes.new()
+            js_text(e, k, mut t)
+            js_key(e, k, first, mut o)
+            first = false
+            js_merge(d, if object { js_find(d, p, t) ?? NOT } else { NOT }, e, v, deep, false, mut o)
+        }
+        k = js_next(e, v)
+    }
+    o.push_byte('}')
+}
+
+/// The patch that makes `e` of `d`.
+fn js_diff(d: [u8], p: u64, e: [u8], q: u64, mut o: std.bytes.Bytes) {
+    if p >= d.len() || q >= e.len() || d[p] != '{' || e[q] != '{' { js_tidy(e, q, mut o); return }
+    o.push_byte('{')
+    let first = true
+    let k = js_open(d, p)
+    while !js_done(d, k) {
+        let t = std.bytes.Bytes.new()
+        js_text(d, k, mut t)
+        if js_find(e, q, t) is .None { js_key(d, k, first, mut o); o.push_str("null"); first = false }
+        k = js_next(d, js_value(d, k))
+    }
+    let k = js_open(e, q)
+    while !js_done(e, k) {
+        let t = std.bytes.Bytes.new()
+        js_text(e, k, mut t)
+        let v = js_value(e, k)
+        let old = js_find(d, p, t)
+        if if old is .Some(w) { !js_same(d, w, e, v) } else { true } { js_key(e, k, first, mut o); js_diff(d, old ?? NOT, e, v, mut o); first = false }
+        k = js_next(e, v)
+    }
+    o.push_byte('}')
+}
+
+/// The value at `p` with a change at the end of `path`: 's'et, 'i'nsert only, 'r'eplace only, or take away ('x').
+fn js_put(d: [u8], p: u64, path: [PathStep], value: [u8], how: u8, mut o: std.bytes.Bytes) {
+    if path.len() == 0 { if how == 'i' { js_tidy(d, p, mut o) } else { js_tidy(value, js_space(value, 0), mut o) }; return }
+    if p >= d.len() || (d[p] != '{' && d[p] != '[') { js_tidy(d, p, mut o); return }
+    let s: view PathStep = path[0]
+    let rest = path[1..path.len()]
+    let object = d[p] == '{'
+    let last = rest.len() == 0
+    // Which one is meant; more than one key may have the name.
+    let to = js_step(d, p, s)
+    let named = object && (s.what == 'k' || s.what == '/')
+    o.push_byte(d[p])
+    let first = true
+    let gone = false
+    let k = js_open(d, p)
+    while !js_done(d, k) {
+        let v = if object { js_value(d, k) } else { k }
+        let mine = v == to || (named && to != NOT && js_is(d, k, s.key))
+        if !(mine && ((how == 'x' && last) || gone)) {
+            if object { js_key(d, k, first, mut o) } else if !first { o.push_byte(',') }
+            first = false
+            if mine { js_put(d, v, rest, value, how, mut o) } else { js_tidy(d, v, mut o) }
+        }
+        if mine { gone = true }
+        k = js_next(d, v)
+    }
+    if to == NOT && (how == 's' || how == 'i') && can_make(rest) {
+        let end = !object && (s.what == '#' || (s.what == '/' && s.n == -2) || (s.what != 'k' && s.n >= 0 && s.n == js_count(d, p).to_i64()))
+        if named || end {
+            if !first { o.push_byte(',') }
+            if named { js_quote(s.key, mut o); o.push_byte(':') }
+            js_new(rest, value, mut o)
+        }
+    }
+    o.push_byte(if object { '}' } else { ']' })
+}
+/// Whether a value can be made where there is none: only lists that begin at the beginning.
+fn can_make(path: [PathStep]) -> bool { for s in path { if s.what == 'i' && s.n != 0 { return false } }; true }
+fn js_new(path: [PathStep], value: [u8], mut o: std.bytes.Bytes) {
+    for s in path { if s.what == 'k' || s.what == '/' { o.push_byte('{'); js_quote(s.key, mut o); o.push_byte(':') } else { o.push_byte('[') } }
+    js_tidy(value, js_space(value, 0), mut o)
+    for j in 0..path.len() { let s: view PathStep = path[path.len() - 1 - j]; o.push_byte(if s.what == 'k' || s.what == '/' { '}' } else { ']' }) }
+}
+
+/// Without the keys whose value is null.
+fn js_full(d: [u8], p: u64, mut o: std.bytes.Bytes) {
+    if p >= d.len() || (d[p] != '{' && d[p] != '[') { js_tidy(d, p, mut o); return }
+    let object = d[p] == '{'
+    o.push_byte(d[p])
+    let first = true
+    let k = js_open(d, p)
+    while !js_done(d, k) {
+        let v = if object { js_value(d, k) } else { k }
+        if !object || !js_null(d, v) { if object { js_key(d, k, first, mut o) } else if !first { o.push_byte(',') }; js_full(d, v, mut o); first = false }
+        k = js_next(d, v)
+    }
+    o.push_byte(if object { '}' } else { ']' })
+}
+
+/// With the keys of every object in order.
+fn js_sorted(d: [u8], p: u64, mut o: std.bytes.Bytes) {
+    if p >= d.len() || (d[p] != '{' && d[p] != '[') { js_tidy(d, p, mut o); return }
+    o.push_byte(d[p])
+    let k = js_open(d, p)
+    if d[p] == '[' { let first = true; while !js_done(d, k) { if !first { o.push_byte(',') }; first = false; js_sorted(d, k, mut o); k = js_next(d, k) }; o.push_byte(']'); return }
+    let names = tables.Col.new(tables.of(.Text))
+    let at: Vec<(u64, u64)> = []
+    while !js_done(d, k) { let t = std.bytes.Bytes.new(); js_text(d, k, mut t); names.push_text(t); let v = js_value(d, k); at.push((k, v)); k = js_next(d, v) }
+    let v = [j.to_u32() for j in 0..at.len()]
+    v.sort_by { x, y => let r = std.slice.cmp(names.text(x.to_u64()), names.text(y.to_u64())); if r == .Equal { order(x.to_i64(), y.to_i64()) } else { r } }
+    for j in 0..v.len() { let (key, value) = at[v[j].to_u64()]; js_key(d, key, j == 0, mut o); js_sorted(d, value, mut o) }
+    o.push_byte('}')
+}
+
+fn js_line(depth: u64, mut o: std.bytes.Bytes) { o.push_byte('\n'); for _ in 0..depth { o.push_str("    ") } }
+fn js_pretty(d: [u8], p: u64, depth: u64, mut o: std.bytes.Bytes) {
+    if p >= d.len() || (d[p] != '{' && d[p] != '[') || js_done(d, js_open(d, p)) { js_tidy(d, p, mut o); return }
+    let object = d[p] == '{'
+    o.push_byte(d[p])
+    let first = true
+    let k = js_open(d, p)
+    while !js_done(d, k) {
+        if !first { o.push_byte(',') }
+        first = false
+        js_line(depth + 1, mut o)
+        if object { js_tidy(d, k, mut o); o.push_str(": "); k = js_value(d, k) }
+        js_pretty(d, k, depth + 1, mut o)
+        k = js_next(d, k)
+    }
+    js_line(depth, mut o)
+    o.push_byte(if object { '}' } else { ']' })
+}
+
+/// What a value looks like: a name of a type, or "{" with keys, or "[" with one thing for all elements.
+struct JsonForm { what: str, keys: Vec<str> = [], kids: Vec<JsonForm> = [] }
+
+fn shape_of(d: [u8], p: u64) -> JsonForm {
+    if p >= d.len() { return JsonForm { what: "NULL" } }
+    if d[p] == '[' {
+        let of = JsonForm { what: "NULL" }
+        let k = js_open(d, p)
+        while !js_done(d, k) { of = blend(move of, shape_of(d, k)); k = js_next(d, k) }
+        return JsonForm { what: "[", kids: [move of] }
+    }
+    if d[p] == '{' {
+        let f = JsonForm { what: "{" }
+        let k = js_open(d, p)
+        while !js_done(d, k) {
+            let t = std.bytes.Bytes.new()
+            js_text(d, k, mut t)
+            let v = js_value(d, k)
+            f = add_key(move f, std.text.from_utf8_lossy(t), shape_of(d, v))
+            k = js_next(d, v)
+        }
+        return f
+    }
+    JsonForm { what: js_kind(d, p) }
+}
+fn add_key(move f: JsonForm, move key: str, move x: JsonForm) -> JsonForm {
+    for j in 0..f.keys.len() { if f.keys[j] == key { let was = f.kids[j].clone(); f.kids[j] = blend(move was, move x); return f } }
+    f.keys.push(move key)
+    f.kids.push(move x)
+    f
+}
+/// What two values have in common.
+fn blend(move a: JsonForm, move b: JsonForm) -> JsonForm {
+    if a.what == "NULL" { return b }
+    if b.what == "NULL" { return a }
+    if a.what == b.what {
+        if a.what == "[" { let x = a.kids[0].clone(); a.kids[0] = blend(move x, b.kids[0].clone()) } else if a.what == "{" { for j in 0..b.keys.len() { a = add_key(move a, b.keys[j].clone(), b.kids[j].clone()) } }
+        return a
+    }
+    if a_number(a.what) && a_number(b.what) { return JsonForm { what: if a.what == "DOUBLE" || b.what == "DOUBLE" { "DOUBLE" } else { "HUGEINT" } } }
+    JsonForm { what: "JSON" }
+}
+fn a_number(s: str) -> bool { match s { "UBIGINT" | "BIGINT" | "HUGEINT" | "DOUBLE" => true, _ => false } }
+fn push_shape(f: JsonForm, mut o: std.bytes.Bytes) {
+    if f.what == "[" { o.push_byte('['); push_shape(f.kids[0], mut o); o.push_byte(']'); return }
+    if f.what == "{" && f.keys.len() > 0 { o.push_byte('{'); for j in 0..f.keys.len() { if j > 0 { o.push_byte(',') }; js_quote(f.keys[j], mut o); o.push_byte(':'); push_shape(f.kids[j], mut o) }; o.push_byte('}'); return }
+    js_quote(if f.what == "{" { "JSON" } else { f.what }, mut o)
+}

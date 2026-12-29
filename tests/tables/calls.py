@@ -79,16 +79,19 @@ class Case:
         xs = [n + (t[1:] if t.startswith("=") else f"c{i}") for i, (t, n) in enumerate(zip(types, s.names))]
         s.expr = expr or (f"{f.upper()}({xs[0]} AS {to})" if to else sql_of(f, xs))
     def name(s): return f"{s.f}({', '.join(n + t for n, t in zip(s.names, s.types))})" + (f" -> {s.to}" if s.to else "")
-    def ask_duck(s, rows):
+    def ask_duck(s, rows, soft=False):
+        x = f"TRY({s.expr})" if soft else s.expr
         cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
         body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
         names = ", ".join(["k"] + [f"v{i}" for i in range(len(s.types))])
-        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {s.expr} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
+        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {x} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
         try: got = db.execute(text).fetchall()
         except Exception as e:
             if "FATAL" in str(e): fresh(); return None, "FATAL"
+            if soft: return None, []
             return None, str(e).split("\n")[0]
-        return got[0][0] if got else "", [r[1] for r in got]
+        s.duck_type = got[0][0] if got else ""
+        return s.duck_type, [r[1] for r in got]
     def for_desk(s, rows):
         args = []
         for i, t in enumerate(s.types):
@@ -170,8 +173,13 @@ def run(cases):
         else:
             for r in c.rows: again.append((c, r)); lines.append(c.for_desk([r]))
     if lines:
+        last = None
         for (c, r), o in zip(again, desk(lines)):
-            t, v = c.ask_duck([r])
+            # What TRY gives for all rows at once is enough for the rows without an error. Of the others some are asked for one by one, with -a all.
+            if c is not last: last, left, soft = c, 4, dict(zip(map(tuple, c.rows), c.ask_duck(c.rows, True)[1] or [])) if "-a" not in sys.argv else {}
+            if (v := soft.get(tuple(r))) is not None: t, v = c.duck_type, [v]
+            elif not left and (o["bad"] or o["v"] == [None]): continue
+            else: left -= left > 0; t, v = c.ask_duck([r])
             if t is None:
                 if not o["bad"]: c.bad.append(f"{r}: {o['v']} instead of error {v}")
                 elif message(v) and message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
@@ -429,7 +437,52 @@ def main():
     sys.exit(1 if bad else 0)
 
 # What is different on purpose, or because the reference does not agree with itself.
+
+# JSON: texts and columns, paths of all forms, once as constants and once as columns.
+DOCS = ['{"a":1,"b":[1,2,{"c":null}]}', '{"a":{"b":{"c":[1,2,3]}},"a b":"x","é":-1.50}', '[[1,2],[3,{"a":"\\u00e9\\n\\"q\\""}],null]', '{"a":null,"a":2,"x":{"a":[{"a":1},{"a":2,"b":"z"}]}}', ' { "a" : [ 1 , "x" , true , 1e2 ] } ',
+        '18446744073709551616', '-9223372036854775809', '"text"', 'null', '[]', '{}', '', '{"a":1', 'nul', '{"a/b":1,"m~n":2,"":3,"*":4}', '[1,-1,2.5]', '[{"a":1,"b":"x"},{"a":-2,"c":[1,"a"]},{}]', '{"b":1,"a":{"z":1,"y":[]}}', '1.0', '[true,false]']
+PATHS = ["a", "b", "a b", "$", "", "/", "$.a", "$.a.b", "$.a.b.c[1]", "$.b[2].c", "$[0]", "$[0][1]", "$[-1]", "$[#-1]", "$[#-2]", "$[#]", "$[9]", "$.\"a b\"", "$.é", "/a/b/c/2", "/b/2/c", "/0/1", "/a~1b", "/m~0n", "/b/x", "/b/01", "$.\"*\"",
+         "$[*]", "$.*", "$..a", "$..*", "$..[0]", "$.b[*]", "$[*].a", "$[*][*]", "$.x.a[*].b", "$..a[0]", "$..a.b", "$.a.*", "$..\"a\"", "$..[*]", "$..*.a",
+         "$.", "$a", "$.a.", "$.a[", "$.a[x]", "$.a[1", "$.a[0:1]", "$[1,2]", "$..", "$...a", "$['a']", "$[*", "$.a[1]b", "$[-]", "$[#+1]", "$[99999999999999999999]", "$.\"a", "$ .a"]
+lit = lambda p: "='" + p.replace("'", "''") + "'"
+for path in PATHS: add("json path", "json_extract json_extract_string json_value json_type json_exists json_keys json_array_length: VARCHAR, " + lit(path), most=0, rows=[[d, path] for d in DOCS])
+add("json path", "json_extract json_extract_string json_type json_exists: VARCHAR, VARCHAR", most=0, rows=[[d, path] for d in DOCS[:6] for path in PATHS] + [[None, "a"], ["{}", None]])
+add("json path", "json_extract -> json_extract_string ->> json_value: JSON, BIGINT | VARCHAR, BIGINT | JSON, =1 | JSON, =-1 | JSON, =NULL", most=0, rows=[[d, i] for d in DOCS[:5] + DOCS[15:] for i in ("0", "1", "-1", "-4", None)])
+add("json path", "json_extract json_extract_string json_value json_type json_exists json_keys json_array_length: JSON, =['a','/b/2','/a/b'] | JSON, =['$.a','$.*'] | JSON, =['a',NULL] | JSON, VARCHAR[]", most=0, rows=[[d, p] for d in DOCS[:5] for p in ("[a, b]", "[]", "['$.a', '/b/1']", "['$..a']")] + [["{}", None]])
+add("json path", "json_extract_path json_extract_path_text: JSON, ='a'"); add("json path", "-> ->>: INTEGER, ='a' | JSON, DOUBLE")
+add("json look", "json_valid json_structure json_type json_keys json_array_length json: VARCHAR | JSON", most=0, rows=[[d] for d in DOCS + ['{"a":1,}', '[1,]', "{'a':1}", 'NaN', '[1,1]x', '[1 2]', '"\\x"', '"\\ud83e\\udd86"', '"a\tb"', '01', '1.', '.5', '-', '+1', '1e5', 'true', 'True', '[[[[]]]]', '[[],[1],["a"]]', '[{"a":[1]},{"a":[-1.5]}]', '{"a":1,"a":"x"}', '[null,null]', '[{},{}]', '[{},null]']] + [[None]])
+add("json look", "json_normalize json_pretty json_strip_nulls: JSON", most=0, rows=[[d] for d in DOCS if d not in ("", '{"a":1', "nul")] + [[None], ['{"b":1,"b":0,"a":null,"B":[null,{"x":null}]}'], ['[[],{},[{}],{"a":{}}]']])
+SOME = ['{"a":1,"b":[1,2]}', '{"a":1}', '{"b":2}', '[1,2]', '[2,1,3]', '1', '2', '"a"', '{"a":null}', 'null', '{"a":{"x":1,"y":null}}', '{"a":{"x":2,"z":[1]}}', '[[1,2],[3]]', '{}', '[]', '{"b":[1,2],"a":1}', '1.0', None]
+PAIRS = [[x, y] for x in SOME for y in SOME]
+add("json pair", "json_contains json_merge_patch json_deep_merge json_merge_patch_diff: JSON, JSON", most=0, rows=PAIRS); add("json pair", "json_contains: VARCHAR, VARCHAR | VARCHAR, JSON", most=0, rows=PAIRS[:60] + [["{", "1"], ["1", "{"]])
+add("json pair", "json_merge_patch json_deep_merge: JSON, JSON, JSON", most=0, rows=[[x, y, z] for x in SOME[:4] + [None] for y in SOME[1:3] + SOME[8:12] + [None] for z in SOME[1:3] + SOME[8:12] + [None]]); add("json pair", "json_merge_patch: JSON")
+WAYS = ["a", "$.a", "$.b.c", "$.b[0]", "$.b[1]", "$.b[2]", "$.b[#]", "$.b[#-1]", "$.b[-1]", "$[0]", "$[2]", "$[#]", "$", "", "/a", "/b/1", "/b/2", "/b/-", "/c/d/0", "/c/0", "$.a.x", "$.a.y.z", "$.c[0].d", "$.c[1].d", "$.c[#].d", "$.\"x y\"", "$.*", "$[*]", "$..a", "$.a["]
+for path in WAYS: add("json change", f"json_set json_insert json_replace: JSON, {lit(path)}, JSON", most=0, rows=[[d, path, v] for d in SOME if d for v in ("7", '{"n":[null]}')] + [[None, path, "1"], ["{}", path, None]]); add("json change", f"json_remove: JSON, {lit(path)}", most=0, rows=[[d, path] for d in SOME])
+add("json change", "json_set json_insert json_replace: JSON, VARCHAR, JSON", most=0, rows=[[d, w, "7"] for d in SOME[:4] for w in WAYS + [None]]); add("json change", "json_remove: JSON, VARCHAR", most=0, rows=[[d, w] for d in SOME[:4] for w in WAYS + [None]])
+add("json make", "to_json json_quote: ANY | " + PAIR + " | " + TWO + " | INTEGER[] | VARCHAR[][] | MAP(VARCHAR, INTEGER) | MAP(INTEGER, DATE) | ENUM('a', 'B', 'x y') | INTEGER[3] | INTEGER, INTEGER | =NULL | =1.50 | ='a'"); add("json make", "to_json:")
+add("json make", f"array_to_json: INTEGER[] | {PAIR} | =NULL | INTEGER[3] | INTEGER[], INTEGER[] | VARCHAR"); add("json make", f"row_to_json: {PAIR} | {TWO} | =NULL | INTEGER[] | INTEGER | {PAIR}, {PAIR}")
+add("json make", f"json_array: ANY | INTEGER, VARCHAR, =NULL | JSON, {PAIR}, INTEGER[]"); add("json make", "json_array json_object:")
+add("json make", f"json_object: VARCHAR, INTEGER | ='a', ANY | ='a', =1, ='a', =NULL | =1, =2 | =NULL, =2 | VARCHAR | ='a', INTEGER, ='b' | VARCHAR, JSON, VARCHAR, {PAIR}")
+FORMS = ['{"a":"INTEGER","b":["DOUBLE"]}', '"JSON"', '"VARCHAR"', '{"a":"JSON"}', '["INTEGER"]', '"INTEGER[]"', '"MAP(VARCHAR, INTEGER)"', '{"a":"DATE","A":"TIMESTAMP"}', '{"a":{"b":{"c":["TINYINT"]}}}', '[["VARCHAR"]]', '"DECIMAL(4,1)"', '"BOOLEAN"', '{"a":"STRUCT(b INTEGER)"}', '{}', '[]', '["INTEGER","INTEGER"]', '1', 'null', '{"a":1}', '{"a":"nope"}', 'x', '{"a":"INTEGER","a":"DATE"}']
+for form in FORMS: add("json read", f"json_transform json_transform_strict from_json from_json_strict: JSON, {lit(form)}", most=0, rows=[[d, form] for d in DOCS if d not in ("", '{"a":1', "nul")] + [[None, form], ['{"a":"2020-01-01"}', form], ['{"a":true,"b":["1.5","x"]}', form], ["12.345", form], ['"0"', form]])
+add("json read", "from_json: VARCHAR, ='{\"a\":\"INTEGER\"}' | JSON, =NULL | JSON, VARCHAR", most=0, rows=[['{"a":1}', '"JSON"'], ['{"a":1', '"JSON"'], ["", '"JSON"']])
+
+# Bits, UUIDs, what a value is, and what programs ask a server. What chance gives is only looked at for its type.
+add("others", "bit_position: BIT, BIT"); add("others", "bitstring: BIT, INTEGER | VARCHAR, INTEGER | ='101', INTEGER", most=0, rows=[[b, n] for b in ("101", "0", "", "1x1", None) for n in ("6", "3", "2", "0", "-1", None)])
+add("others", "get_bit: BIT, INTEGER", most=0, rows=[["101", i] for i in ("0", "1", "2", "3", "-1", None)]); add("others", "set_bit: BIT, INTEGER, INTEGER", most=0, rows=[["101", i, x] for i in ("0", "1", "2", "3", "-1", None) for x in ("0", "1", "2", None)])
+add("others", "uuid_extract_version: UUID"); add("others", "uuid_extract_timestamp: UUID", most=0, rows=[["019b6a3b-9c0b-7ef8-bb6d-6bb9bd380a11"], ["a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"], ["00000000-0000-7000-0000-000000000000"], [None]])
+add("others", f"typeof pg_typeof: ANY | =NULL | {PAIR} | {TWO} | INTEGER[] | INTEGER[3] | MAP(VARCHAR, INTEGER) | =1.5 | =1 | ='a' | ENUM('a', 'B', 'x y')"); add("others", "error: VARCHAR | =NULL"); add("others", "assert_true: BOOLEAN | =true | =false | BOOLEAN, VARCHAR")
+add("others", f"constant_or_null: ANY, =2 | =1, ANY | ='a', INTEGER, DATE | =1, =NULL | =NULL, =1 | {PAIR}, =1 | INTEGER | INTEGER[], =2"); add("others", "can_cast_implicitly: ANY, BIGINT | ANY, VARCHAR | =NULL, INTEGER | ='a', INTEGER | =1, =2.5 | INTEGER[], BIGINT[] | INTEGER[], INTEGER")
+add("others", "cast_to_type: VARCHAR, INTEGER | INTEGER, =NULL | INTEGER, VARCHAR | DOUBLE, INTEGER | ='12', =1", most=0, rows=[["12", "1"], ["7", None], [None, "3"], ["0", "0"]])
+add("others", "is_histogram_other_bin: ANY | INTEGER[] | =NULL", most=0, rows=[["2147483647"], ["infinity"], [""], ["1"], [None]]); add("others", "switch: INTEGER, MAP(INTEGER, VARCHAR) | INTEGER, MAP(INTEGER, VARCHAR), VARCHAR", most=0, rows=[[k, m, "z"] for k in ("1", "2", "3", None) for m in ("{1=a, 2=NULL}", "{}", None)])
+add("others", "switch: MAP(BOOLEAN, INTEGER) | MAP(BOOLEAN, INTEGER), INTEGER", most=0, rows=[[m, "7"] for m in ("{true=1}", "{false=1}", "{}", None)]); add("others", "json_copy_strftime_if_date json_copy_strftime_if_timestamp: ANY, ='%d.%m.%Y'")
+add("others", "nullif: INTEGER, INTEGER | INTEGER, DOUBLE | VARCHAR, VARCHAR | INTEGER, =7 | DATE, TIMESTAMP | =1, =NULL | INTEGER[], INTEGER[]"); add("others", "coalesce ifnull: INTEGER, INTEGER | INTEGER, DOUBLE | VARCHAR, ='x' | DATE, TIMESTAMP | =NULL, =NULL | INTEGER[], INTEGER[] | DECIMAL(4,1), INTEGER"); add("others", "coalesce: INTEGER | INTEGER, BIGINT, DOUBLE | =NULL, VARCHAR, =NULL")
+add("others", "current_schema:"); add("others", "in_search_path: ='memory', ='main'"); add("others", "has_table_privilege: ='a', ='b' | ='a', ='b', ='c'"); add("others", "pg_table_is_visible pg_type_is_visible: INTEGER"); add("others", "setseed: DOUBLE")
+
 KNOWN = [
+    r"switch\(.*constant map|constant_or_null\(.*must be a constant|constant_or_null\(=1, =NULL\)|json_copy_strftime_if_timestamp\(DATE",  # a column does as well here
+    r"from_json(_strict)?\(JSON, (VARCHAR|=NULL)|.*strict\(JSON, ='\"BOOLEAN\"'\) \['\"0", r"uuid_extract_version\(.*54",  # structures from a column; '0' - '0' of a hex digit above 9
+    r"json_\w+\(VARCHAR, VARCHAR\).*(wildcards if the path is not|message .*path error near)",  # one row is a constant for `desk call`
     r"(struct_\w+\(STRUCT|map_from_entries\(INTEGER).*message",  # rows that are no such values
     r"struct_pack\((INTEGER)?\)", r"row\(\)", r"union_tag\(.*\[None\]",
     r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
