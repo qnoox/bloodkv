@@ -1,0 +1,358 @@
+/// Texts of a DuckDB file: as they are, by their number in a dictionary, or with codes for what comes up often.
+namespace tables
+
+/// So much text may be in one batch: more has no place in a `Part`.
+const DK_TEXT: u64 = 4_000_000_000
+
+fn dk_put(mut o: Col, d: [u8]) -> Part fails { Trouble } {
+    let at = o.data.len()
+    if at + d.len() > DK_TEXT { fail Trouble { msg: "$ROWS rows of the DuckDB file have more than 4 GB of text" } }
+    o.data.push_bytes(d)
+    Part { at: at.to_u32(), len: d.len().to_u32() }
+}
+
+/// Adds `n` texts from row `at` on to `o.spans` and `o.data`.
+fn dk_texts(mut f: DkFile, v: [DkSeg], mut u: DkRun, at: u64, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    let done: u64 = 0
+    u.call = u.call.wrapping_add(1)
+    if u.call == 0 { u.seen.clear(); u.call = 1 }
+    while done < n {
+        let i = dk_find(v, mut u, at + done)?
+        let s = v[i]
+        let p = at + done - s.first
+        let m = std.num.min(n - done, s.n - p)
+        if s.codec != DK_PLAIN { m = std.num.min(m, ROWS - (p & (ROWS - 1))) }
+        let new = dk_fresh(mut u, i)
+        if s.codec == DK_PLAIN { dk_plain_texts(mut f, s, p, m, mut o)?; done += m; continue }
+        if s.codec == DK_SAME {
+            // Only what has no value at all is kept like this.
+            for _ in 0..m { o.spans.push(Part { at: 0, len: 0 }) }
+            done += m
+            continue
+        }
+        if s.codec == DK_ZSTD { dk_zstd(mut f, s, p, m, mut u, mut o)?; done += m; continue }
+        let (b, from) = f.bytes_of(s)?
+        let whole = f.v[b].d.view_of()
+        let d = whole[from..whole.len()]
+        let end = d.len() - DK_PAD
+        match s.codec {
+            DK_DICT => dk_dict(d, end, s.n, p, m, new, mut u, mut o)?
+            DK_FSST => dk_fsst(d, end, s.n, p, m, new, mut u, mut o)?
+            DK_DICT_FSST => dk_dict_fsst(d, end, s.n, p, m, new, mut u, mut o, o.n + done)?
+            _ => fail Trouble { msg: "the DuckDB file has texts packed in way ${s.codec}, which is not known here" }
+        }
+        done += m
+    }
+}
+
+/// The texts lie backwards from `last`, and there is an offset for each. A negative one stands for a text in blocks of
+/// its own.
+fn dk_plain_texts(mut f: DkFile, s: DkSeg, p: u64, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    let (b, from) = f.bytes_of(s)?
+    let long: Vec<(u64, u64, u64)> = []
+    {
+        let whole = f.v[b].d.view_of()
+        let d = whole[from..whole.len()]
+        let end = d.len() - DK_PAD
+        let last = std.bytes.load_u32_le(d, 4).to_u64()
+        if last > end || 8 + s.n * 4 > last { fail dk_bad("the texts of a segment are not there") }
+        let was = if p == 0 { 0u64 } else { std.bytes.load_i32_le(d, 4 + p * 4).to_i64().unsigned_abs() }
+        let first = was
+        let to = o.data.len()
+        let at = std.bytes.load_i32_le(d, 4 + (p + n) * 4).to_i64().unsigned_abs()
+        if at < first || at > last { fail dk_bad("a text is outside of its segment") }
+        let longs = false
+        for i in p..p + n { if std.bytes.load_i32_le(d, 8 + i * 4) < 0 { longs = true } }
+        // All of them are copied together, when they are all here.
+        if !longs { let _ = dk_put(mut o, d[last - at..last - first])? }
+        for i in 0..n {
+            let x = std.bytes.load_i32_le(d, 8 + (p + i) * 4).to_i64()
+            let y = x.unsigned_abs()
+            if y < was || y > at { fail dk_bad("a text is outside of its segment") }
+            if x < 0 {
+                if y - was < 12 { fail dk_bad("a long text is not told") }
+                long.push((o.spans.len(), std.bytes.load_u64_le(d, last - y), std.bytes.load_u32_le(d, last - y + 8).to_u64()))
+                o.spans.push(Part { at: 0, len: 0 })
+            } else if longs { let part = dk_put(mut o, d[last - y..last - was])?; o.spans.push(part) } else { o.spans.push(Part { at: (to + at - y).to_u32(), len: (y - was).to_u32() }) }
+            was = y
+        }
+    }
+    for x in long { let part = dk_long(mut f, x.1, x.2, mut o)?; o.spans[x.0] = part }
+}
+
+/// A text that goes from block to block. The last 8 bytes of each tell which is next.
+fn dk_long(mut f: DkFile, block: u64, at: u64, mut o: Col) -> Part needs { Files } fails { Trouble } {
+    let room = f.alloc - 8
+    if at + 12 > room { fail dk_bad("a long text begins after its block") }
+    let b = f.block(block)?
+    let left = std.bytes.load_u32_le(f.v[b].d.view_of(), 8 + at).to_u64()
+    if left > f.size { fail dk_bad("a text would have $left bytes") }
+    let from = o.data.len()
+    let part = Part { at: from.to_u32(), len: left.to_u32() }
+    if from + left > DK_TEXT { fail Trouble { msg: "$ROWS rows of the DuckDB file have more than 4 GB of text" } }
+    let i = at + 4
+    loop {
+        let k = std.num.min(left, room - 8 - i)
+        o.data.push_bytes(f.v[b].d.view_range(8 + i, 8 + i + k))
+        left -= k
+        if left == 0 { return part }
+        b = f.block(std.bytes.load_u64_le(f.v[b].d.view_of(), room))?
+        i = 0
+    }
+}
+
+/// Makes room for what was put where during a call.
+fn dk_words(mut u: DkRun, n: u64) { u.seen.clear(); u.put.clear(); for _ in 0..n { u.seen.push(0); u.put.push(Part { at: 0, len: 0 }) } }
+
+/// The texts lie backwards from `last` and are numbered: each row has a number, and 0 is NULL.
+fn dk_dict(d: [u8], end: u64, rows: u64, p: u64, n: u64, new: bool, mut u: DkRun, mut o: Col) fails { Trouble } {
+    let last = std.bytes.load_u32_le(d, 4).to_u64()
+    let index = std.bytes.load_u32_le(d, 8).to_u64()
+    let count = std.bytes.load_u32_le(d, 12).to_u64()
+    let width = std.bytes.load_u32_le(d, 16).to_u64()
+    let piece = p / ROWS
+    if last > end || width > 32 || index + count * 4 > last || 20 + dk_pack_size(rows, width) > index { fail dk_bad("a dictionary is outside of its segment") }
+    if new { dk_words(mut u, count) }
+    if u.piece != piece { dk_unpack(d[20 + piece * ROWS / 8 * width..d.len()], width, std.num.min(ROWS, rows - piece * ROWS), mut u.raw, 0); u.piece = piece }
+    let from = p - piece * ROWS
+    for i in from..from + n {
+        let x = u.raw[i]
+        if x >= count { fail dk_bad("a text is not in its dictionary") }
+        if u.seen[x] != u.call {
+            let y = std.bytes.load_u32_le(d, index + x * 4).to_u64()
+            let was = if x == 0 { 0u64 } else { std.bytes.load_u32_le(d, index + x * 4 - 4).to_u64() }
+            if was > y || y > last { fail dk_bad("a text is outside of its dictionary") }
+            u.put[x] = dk_put(mut o, d[last - y..last - was])?
+            u.seen[x] = u.call
+        }
+        o.spans.push(u.put[x])
+    }
+}
+
+/// Reads what the codes of FSST stand for: how many have 2 bytes, 3 and so on up to 8, and then 1. False when there are none.
+fn dk_symbols(d: [u8], mut u: DkRun) -> bool fails { Trouble } {
+    u.sym.clear()
+    u.long.clear()
+    if d.len() < 17 + DK_PAD { fail dk_bad("the codes of a segment are not there") }
+    if std.bytes.load_u64_le(d, 0) >> 32 == 0 { return false }
+    let at: u64 = 17
+    let zero = d[8] & 1 != 0
+    // With zeros at the end of texts code 0 stands for one, and is not told.
+    if zero { u.sym.push(0); u.long.push(1) }
+    for i in 0..8u64 {
+        let len = if i == 7 { 1u64 } else { i + 2 }
+        let n = d[9 + (i + 1) % 8].to_u64()
+        if zero && len == 1 { if n > 0 { n -= 1 } }
+        for _ in 0..n {
+            if at + len + DK_PAD > d.len() || u.sym.len() >= 255 { fail dk_bad("the codes of a segment are wrong") }
+            let x = std.bytes.load_u64_le(d, at)
+            u.sym.push(if len < 8 { x & ((1u64 << (len * 8).to_u32()) - 1) } else { x })
+            u.long.push(len.to_u8())
+            at += len
+        }
+    }
+    while u.sym.len() < 256 { u.sym.push(0); u.long.push(0) }
+    true
+}
+
+/// Unpacks `d` to `out[to..]`, which has room for 8 bytes for each of `d` and 8 more. Gives where it ends.
+fn dk_unfsst(d: [u8], sym: [u64], long: [u8], mut out: Vec<u8>, to: u64) -> u64 {
+    let at = to
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i].to_u64()
+        i += 1
+        if c == 255 {
+            // The next byte stands for itself.
+            if i < d.len() { out[at] = d[i]; at += 1; i += 1 }
+        } else {
+            out.put_u64_le(at, sym[c])
+            at += long[c].to_u64()
+        }
+    }
+    at
+}
+
+fn dk_room(mut out: Vec<u8>, n: u64) { if out.len() < n { out.resize_u8(n, 0) } }
+
+/// Texts lie backwards, each packed for itself; what is kept for a row is the length.
+fn dk_fsst(d: [u8], end: u64, rows: u64, p: u64, n: u64, new: bool, mut u: DkRun, mut o: Col) fails { Trouble } {
+    let last = std.bytes.load_u32_le(d, 4).to_u64()
+    let width = std.bytes.load_u32_le(d, 8).to_u64()
+    let table = std.bytes.load_u32_le(d, 12).to_u64()
+    let piece = p / ROWS
+    if last > end || width > 32 || table > end || 16 + dk_pack_size(rows, width) > end { fail dk_bad("the texts of a segment are not there") }
+    if new { u.b = if dk_symbols(d[table..d.len()], mut u)? { 1 } else { 0 } }
+    if u.b == 0 { for _ in 0..n { o.spans.push(Part { at: 0, len: 0 }) }; return }
+    if u.piece != piece {
+        if piece < u.next || u.next == 0 { u.next = 0; u.a = 0 }
+        while u.next <= piece {
+            dk_unpack(d[16 + u.next * ROWS / 8 * width..d.len()], width, std.num.min(ROWS, rows - u.next * ROWS), mut u.raw, 0)
+            let sum = u.a
+            for i in 0..ROWS { if u.next * ROWS + i >= rows { break }; sum += u.raw[i]; u.raw[i] = sum }
+            if u.next < piece { u.a = sum } else { u.ends.clear(); u.ends.push(u.a); for i in 0..ROWS { u.ends.push(u.raw[i]) }; u.a = sum }
+            u.next += 1
+        }
+        u.piece = piece
+    }
+    let from = p - piece * ROWS
+    let (first, stop) = (u.ends[from], u.ends[from + n])
+    if stop > last || first > stop { fail dk_bad("a text is outside of its segment") }
+    dk_room(mut u.text, (stop - first) * 8 + 8)
+    let at: u64 = 0
+    let to = o.data.len()
+    if to + (stop - first) * 8 > DK_TEXT { fail Trouble { msg: "$ROWS rows of the DuckDB file have more than 4 GB of text" } }
+    for i in from..from + n {
+        let next = dk_unfsst(d[last - u.ends[i + 1]..last - u.ends[i]], u.sym, u.long, mut u.text, at)
+        o.spans.push(Part { at: (to + at).to_u32(), len: (next - at).to_u32() })
+        at = next
+    }
+    o.data.push_bytes(u.text[0..at])
+}
+
+/// Numbered texts that may be packed for themselves as well. Number 0 is NULL.
+fn dk_dict_fsst(d: [u8], end: u64, rows: u64, p: u64, n: u64, new: bool, mut u: DkRun, mut o: Col, row: u64) fails { Trouble } {
+    let size = std.bytes.load_u32_le(d, 0).to_u64()
+    let count = std.bytes.load_u32_le(d, 4).to_u64()
+    let mode = d[8]
+    let (len_width, width) = (d[9].to_u64(), d[10].to_u64())
+    let table_size = std.bytes.load_u32_le(d, 12).to_u64()
+    let table = (16 + size + 7) & 0xffff_ffff_fff8
+    let lens = (table + table_size + 7) & 0xffff_ffff_fff8
+    let index = (lens + dk_pack_size(count, len_width) + 7) & 0xffff_ffff_fff8
+    if mode > 2 || len_width > 32 || width > 32 || count == 0 || index > end || (mode < 2 && index + dk_pack_size(rows, width) > end) || (mode == 2 && rows >= count) { fail dk_bad("a dictionary is outside of its segment") }
+    if new {
+        if mode > 0 { if !dk_symbols(d[table..d.len()], mut u)? { fail dk_bad("the codes of a segment are not there") } }
+        dk_words(mut u, count)
+        u.ends = Vec.filled(count + 1, 0)
+        let sum: u64 = 0
+        let i: u64 = 0
+        while i < count {
+            let k = std.num.min(ROWS, count - i)
+            dk_unpack(d[lens + i / 8 * len_width..d.len()], len_width, k, mut u.raw, 0)
+            for j in 0..k { sum += u.raw[j]; u.ends[i + j + 1] = sum }
+            i += k
+        }
+        if sum > size { fail dk_bad("a dictionary is outside of its segment") }
+    }
+    let piece = p / ROWS
+    if u.piece != piece {
+        let k = std.num.min(ROWS, rows - piece * ROWS)
+        if mode == 2 { for i in 0..k { u.raw[i] = piece * ROWS + i + 1 } } else { dk_unpack(d[index + piece * ROWS / 8 * width..d.len()], width, k, mut u.raw, 0) }
+        u.piece = piece
+    }
+    let from = p - piece * ROWS
+    for i in from..from + n {
+        let x = u.raw[i]
+        if x >= count { fail dk_bad("a text is not in its dictionary") }
+        if x == 0 { dk_mark_late(mut o, row + i - from) }
+        if u.seen[x] != u.call {
+            let t = d[16 + u.ends[x]..16 + u.ends[x + 1]]
+            if mode == 0 { u.put[x] = dk_put(mut o, t)? } else {
+                dk_room(mut u.text, t.len() * 8 + 8)
+                let k = dk_unfsst(t, u.sym, u.long, mut u.text, 0)
+                u.put[x] = dk_put(mut o, u.text[0..k])?
+            }
+            u.seen[x] = u.call
+        }
+        o.spans.push(u.put[x])
+    }
+}
+
+/// Marks a row that is not counted yet.
+fn dk_mark_late(mut o: Col, i: u64) {
+    while o.nulls.len() <= i >> 6 { o.nulls.push(0) }
+    o.nulls[i >> 6] = o.nulls[i >> 6] | (1u64 << (i & 63).to_u32())
+}
+
+/// Goes on through blocks: the last 8 bytes of each tell which is next.
+@derive(Copy) struct DkWalk { b: u64, at: u64, room: u64 }
+
+fn dk_walk(mut f: DkFile, mut w: DkWalk, n: u64, mut out: Vec<u8>) needs { Files } fails { Trouble } {
+    if n > f.size { fail dk_bad("a text would have $n bytes") }
+    let left = n
+    while left > 0 {
+        if w.at >= w.room { w.b = f.block(std.bytes.load_u64_le(f.v[w.b].d.view_of(), 8 + w.room))?; w.at = 0 }
+        let k = std.num.min(left, w.room - w.at)
+        out.push_bytes(f.v[w.b].d.view_range(8 + w.at, 8 + w.at + k))
+        w.at += k
+        left -= k
+    }
+}
+
+/// 2048 texts are packed together, with their lengths before them.
+fn dk_zstd(mut f: DkFile, s: DkSeg, p: u64, n: u64, mut u: DkRun, mut o: Col) needs { Files } fails { Trouble } {
+    let piece = p / ROWS
+    if u.piece != piece {
+        let (b, from) = f.bytes_of(s)?
+        let count = (s.n + ROWS - 1) / ROWS
+        let k = std.num.min(ROWS, s.n - piece * ROWS)
+        let w = DkWalk { b, at: 0, room: f.alloc - 16 }
+        let page = DK_NONE
+        let size: u64 = 0
+        let packed: u64 = 0
+        {
+            let whole = f.v[b].d.view_of()
+            let d = whole[from..whole.len()]
+            let sizes = (count * 12 + 7) & 0xffff_ffff_fff8
+            if sizes + count * 16 > d.len() - DK_PAD { fail dk_bad("the texts of a segment are not there") }
+            page = std.bytes.load_u64_le(d, piece * 8)
+            w.at = std.bytes.load_u32_le(d, count * 8 + piece * 4).to_u64()
+            size = std.bytes.load_u64_le(d, sizes + piece * 8)
+            packed = std.bytes.load_u64_le(d, sizes + count * 8 + piece * 8)
+        }
+        if page == DK_NONE { w.at += s.at } else { w.b = f.block(page)? }
+        w.at = (w.at + 3) & 0xffff_fffc
+        if w.at > w.room { fail dk_bad("the texts of a segment are not there") }
+        if size > DK_ZSTD_MAX { fail Trouble { msg: "$ROWS rows of the DuckDB file have more than ${DK_ZSTD_MAX >> 20} MB of text" } }
+        let d: Vec<u8> = []
+        dk_walk(mut f, mut w, k * 4, mut d)?
+        u.ends.clear()
+        let sum: u64 = 0
+        u.ends.push(0)
+        for i in 0..k { sum += std.bytes.load_u32_le(d, i * 4).to_u64(); u.ends.push(sum) }
+        d.clear()
+        dk_walk(mut f, mut w, packed, mut d)?
+        u.text.clear()
+        let got = std.compress.zstd.decompress_into(d, size, mut u.text) catch { _ => fail dk_bad("texts cannot be unpacked") }
+        if got != size || sum != size || u.text.len() != size { fail dk_bad("texts have another length than they should") }
+        u.piece = piece
+    }
+    let from = p - piece * ROWS
+    let first = u.ends[from]
+    let to = dk_put(mut o, u.text[first..u.ends[from + n]])?.at
+    for i in from..from + n { o.spans.push(Part { at: to + (u.ends[i] - first).to_u32(), len: (u.ends[i + 1] - u.ends[i]).to_u32() }) }
+}
+
+const DK_ZSTD_MAX: u64 = 1 << 30
+
+/// The types that are shown in another way than they are kept.
+fn dk_shown(id: u64, d: [u8], old: bool, mut o: std.bytes.Bytes) fails { Trouble } {
+    if d.len() == 0 { return }
+    match id {
+        36 => {
+            // The first byte tells how many bits of the second do not count.
+            if d.len() < 2 || d[0] > 7 { fail dk_bad("a BIT is wrong") }
+            for i in d[0].to_u64()..(d.len() - 1) * 8 { o.push_byte(if (d[1 + i / 8] >> (7 - i % 8).to_u8()) & 1 != 0 { '1' } else { '0' }) }
+        }
+        DK_BIGNUM => dk_bignum(d, mut o)?
+        _ => if old { dk_shape(dk_new_shape(d)?, mut o)? } else { dk_shape(d, mut o)? }
+    }
+}
+
+/// A whole number of any length: three bytes with sign and length, then its bytes, the highest first. All bits are
+/// turned when it is negative.
+fn dk_bignum(d: [u8], mut o: std.bytes.Bytes) fails { Trouble } {
+    if d.len() < 4 { fail dk_bad("a BIGNUM is wrong") }
+    let below = d[0] & 0x80 == 0
+    // Nine digits at a time, the lowest first.
+    let v: Vec<u64> = []
+    for i in 3..d.len() {
+        let c = (if below { ~d[i] } else { d[i] }).to_u64()
+        for x in mut v { c += x * 256; x = c % 1_000_000_000; c = c / 1_000_000_000 }
+        if c > 0 { v.push(c) }
+    }
+    if v.len() == 0 { o.push_byte('0'); return }
+    if below { o.push_byte('-') }
+    for i in 0..v.len() { if i == 0 { o.push_u64(v[v.len() - 1]) } else { push_padded(mut o, v[v.len() - 1 - i].to_i64(), 9) } }
+}
