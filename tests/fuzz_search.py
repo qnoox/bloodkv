@@ -622,7 +622,10 @@ def drain(conn, c, r):
 def odd_order(conn, c):
     """Whether it sorts by a list or by something that is not a number in some group, or takes the least or the most
     of such: what comes first then is chance there."""
-    many = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "COLLECT" in c[max(0, i - 8):i]}
+    many = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and ("COLLECT" in c[max(0, i - 8):i] or {"TOLIST", "RANDOM_SAMPLE"} & set(map(str, c[max(0, i - 3):i])))}
+    for i in range(3, len(c) - 3):
+        if c[i] == "APPLY" and c[i + 1] in many:
+            many.add("@" + str(c[i + 3]))
     groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
     keys = {str(x)[1:] for i in groups for x in c[i + 2:i + 2 + int(c[i + 1])]}
     if groups and {"LIMIT", "SORTBY"} & set(map(str, c[groups[0]:])) and any(c[i] == "APPLY" and c[i + 2] == "AS" and c[i + 3] in keys for i in range(groups[0], len(c) - 3)):
@@ -674,7 +677,8 @@ def same_rows(c, a, b):
         odd += [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] == "COUNT_DISTINCT"]
     # What is made of them is as odd.
     for i in range(3, len(c) - 3):
-        if c[i] == "APPLY" and c[i + 2] == "AS" and any("@%s" % str(x, "utf8") in re.findall(r"@\w+", str(c[i + 1])) for x in odd):
+        used = [] if c[i + 2] != "AS" else c[i + 1:i + 2] if c[i] == "APPLY" else c[max(0, i - 3):i + 2] if "REDUCE" in c[max(0, i - 3):i + 1] else []
+        if any("@%s" % str(x, "utf8") in re.findall(r"@\w+", " ".join(map(str, used))) for x in odd):
             odd.append(bytes(str(c[i + 3]), "utf8"))
     if odd:
         a, b = (without(odd, r) for r in (a, b))
