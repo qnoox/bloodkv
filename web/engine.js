@@ -82,6 +82,8 @@ const does = {
   start, ask,
   files({ add = [], drop = [] }) { for (const k of drop) files.delete(k); for (const [k, f] of add) files.set(k, f); return [...files].map(([name, f]) => ({ name, size: f.size })); },
   server(x) { server = x; },
+  /** Asks the server alone. */
+  async far({ query }) { const d = JSON.parse(out.decode(await there(JSON.stringify({ query, readonly: true })))); if (d.error) throw new Error(d.error); return d.result; },
   /** Where each statement begins and ends, counted in characters. */
   split({ text }) {
     const v = JSON.parse(out.decode(take(lend(text, (p, n) => m.page_split(den, p, n)))));

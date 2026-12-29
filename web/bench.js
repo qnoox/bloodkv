@@ -1,7 +1,7 @@
 "use strict";
 // The workbench: questions in SQL about dropped files, tables and the keys of this server.
 
-const bench = { alone: self.BLOODKV_ALONE, tabs: [], at: 0, wait: new Map(), no: 0, files: new Map(), tables: [], keys: [], cols: new Map(), past: [], busy: false, open: new Set(["files", "tables", "keys"]) };
+const bench = { alone: self.BLOODKV_ALONE, tabs: [], at: 0, wait: new Map(), no: 0, files: new Map(), tables: [], keys: [], cols: new Map(), past: [], busy: false, open: new Set(["files", "there", "tables", "keys"]) };
 /** What should still be there tomorrow. */
 const stored = (k, or) => { try { return JSON.parse(localStorage.getItem("bloodkv." + k)) ?? or; } catch { return or; } };
 const store = (k, v) => { try { localStorage.setItem("bloodkv." + k, JSON.stringify(v)); } catch { } };
@@ -377,6 +377,7 @@ async function show_tree() {
   };
   fill($("b-tree"),
     group("files", "Files", [...bench.files].filter(([n]) => has(n)).map(([n, x]) => thing(n, quote(n), size(x.size), true)), "Drop some anywhere on this page."),
+    !!bench.there?.length && group("there", "Files on the server", bench.there.filter((n) => has(n)).map((n) => thing(n, quote(n), "", true))),
     group("tables", "Tables", bench.tables.filter((t) => has(t.name)).map((t) => thing(t.name, t.from, t.kind, true)), "CREATE TABLE makes one, for as long as this page is open."),
     !bench.alone && group("keys", "Keys", bench.keys.filter((k) => has(k.name)).map((k) => thing(k.name, `${KEY_CALLS[k.type]}(${quote(k.name)})`, `${k.type.replace("ReJSON-RL", "json").replace("TSDB-TYPE", "series")} · ${short(k.n)}`, true)), "None that SQL can show."),
     group("past", "Earlier questions", bench.past.filter((x) => has(x.query)).slice(0, f ? 100 : 30).map((x) => el("li", {}, el("button", { class: "past", title: x.query, onclick: () => add_tab(x.query + ";") }, x.query.replace(/\s+/g, " ").slice(0, 80)), el("small", {}, `${took(x.ms)} · ${new Date(x.when).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}`))), "Nothing yet."));
@@ -403,6 +404,8 @@ async function refresh_keys() {
     const r = await sql(`SELECT type, CASE WHEN contains(key, ':') THEN split_part(key, ':', 1) || ':*' ELSE key END AS name, count(*) AS n FROM keys() WHERE type IN (${Object.keys(KEY_CALLS).map(quote).join(", ")}) GROUP BY ALL ORDER BY n DESC, name LIMIT 200`);
     bench.keys = r.rows.map(([type, name, n]) => ({ type, name, n }));
   } catch { bench.keys = []; }
+  // Only there when the server may show a folder (sql-dir).
+  try { bench.there = (await call("far", { query: "SELECT file FROM glob('**') LIMIT 2000" })).rows.map((r) => r[0]).filter((n) => KNOWN.test(n)).slice(0, 300); } catch { bench.there = []; }
   show_tree();
 }
 
