@@ -104,7 +104,8 @@ def writer(w, stop, calm, acked, sure, tried):
                 c.run(k, ("LSET", "l" + k, -1, r[0]), once=True)
                 n = r[0]
             acked[k] = n
-            if copies and copies >= 1: sure[k] = n
+            # One that has just become a replica does not wait for others.
+            if confirm and not isinstance(copies, Err) and copies >= 1: sure[k] = n
     except Exception as e:
         STATE["bad"].append("writer %d: %s: %s" % (w, type(e).__name__, traceback.format_exc()[-700:]))
 
@@ -177,36 +178,25 @@ def move(j, a, b):
 
 
 def mend(j):
-    """What `valkey-cli --cluster fix` does with a slot that has got stuck."""
+    """Ends a move that got stuck, the way `valkey-cli --cluster fix` does: forward, because clients are being sent to
+    where the slot goes. As long as the old owner has a key it is the one that counts."""
     ids = primaries()
-    has = {m: int(m.call("CLUSTER", "COUNTKEYSINSLOT", j)) for m in ids}
+    # With one missing, nobody can say whether it has some of the keys.
+    if len(ids) != STATE["shards"]: raise RuntimeError("%d primaries are there" % len(ids))
     view = {m: m.nodes()[ids[m]] for m in ids}
     mine = [m for m in ids if any(a <= j <= b for a, b in view[m]["slots"])]
     if len(mine) != 1: raise RuntimeError("slot %d belongs to %d servers" % (j, len(mine)))
     a = mine[0]
-    # As long as the owner has a key it is the one that counts, so everything goes back there, and only what is missing there.
-    for b in ids:
-        if b is a: continue
-        if has[b]:
-            ok(a.call("CLUSTER", "SETSLOT", j, "STABLE"))
-            ok(b.call("CLUSTER", "SETSLOT", j, "IMPORTING", ids[a]))
-            while True:
-                v = b.call("CLUSTER", "GETKEYSINSLOT", j, 1)
-                if not v: break
-                r = b.call("MIGRATE", "127.0.0.1", a.port, v[0], 0, 3000)
-                if "BUSYKEY" in str(r):
-                    # It went back when the one that had just sent it died, or was not deleted there yet.
-                    ok(drop(b, v[0]))
-                else: ok(r, "NOKEY")
-        ok(b.call("CLUSTER", "SETSLOT", j, "STABLE"))
+    has = [b for b in ids if b is not a and (int(b.call("CLUSTER", "COUNTKEYSINSLOT", j)) or any(x.startswith("[%d-<-" % j) for x in view[b]["open"]))]
+    if len(has) > 1: raise RuntimeError("%d servers think that they are to get slot %d" % (len(has), j))
+    for b in has:
+        ok(b.call("CLUSTER", "SETSLOT", j, "IMPORTING", ids[a]))
+        ok(a.call("CLUSTER", "SETSLOT", j, "MIGRATING", ids[b]))
+        carry(j, a, b, ids[b], ("REPLACE",))
+        ok(b.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
+        ok(a.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
+        return
     ok(a.call("CLUSTER", "SETSLOT", j, "STABLE"))
-
-
-def drop(m, key):
-    c = m.conn()
-    ok(c.call("ASKING"))
-    r = c.call("DEL", key)
-    return "OK" if r == 1 else r
 
 
 def mover(stop, calm, hold):
@@ -291,7 +281,7 @@ def main():
     else:
         leads, copies = [Member(BIN) for _ in range(3)], [Member(BIN) for _ in range(3)]
     members = leads + copies
-    STATE["members"] = list(members)
+    STATE["members"], STATE["shards"] = list(members), len(leads)
     try:
         for m in members: m.start()
         form(leads, copies)

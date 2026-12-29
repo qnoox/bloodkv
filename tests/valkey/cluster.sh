@@ -27,6 +27,8 @@ if [ -n "${TLS:-}" ]; then
   [ -f "$work/certs/tests/tls/valkey.crt" ] || { mkdir -p "$work/certs"; (cd "$work/certs" && bash "$src/utils/gen-test-certs.sh" > "$work/out/certs.txt" 2>&1) || { cat "$work/out/certs.txt"; exit 2; }; }
   tags="-debugger -large-memory"
 fi
+# Theirs do not look whether there is IPv6 before they use it.
+python3 -c 'import socket; socket.create_server(("::1", 0), family=socket.AF_INET6)' 2> /dev/null || tags="$tags -ipv6"
 
 one() { # number, unit
   local d="$work/slots$1" out="$work/out/cluster_${version}_$2.txt"
