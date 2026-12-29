@@ -200,6 +200,8 @@ curl localhost:6379/json.get/user:1/name
 
 ![The first server is killed while somebody writes. After three seconds writing goes on with another one, and nothing that was confirmed is lost.](docs/images/failover.svg)
 
+**[Data on several servers.](docs/cluster.md)** `--cluster-enabled yes`, and up to a thousand of them share the data. Parts of it move from one to another while you use it, and when one dies, a replica takes over. It is the cluster protocol of Redis and Valkey, for your client library, for `valkey-cli --cluster`, and for a real Valkey in the same cluster.
+
 **[Moving in without a standstill.](docs/moving.md)** BloodKV follows your running Redis or Valkey like one of its replicas, for as long as you want to look at it. Then you switch, and writing pauses for a few milliseconds.
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
@@ -267,7 +269,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 
 By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
-**What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
+**What is missing,** and what is different from Redis and Valkey, [is written down](docs/compatibility.md#what-is-different).
 
 ## Help wanted
 
@@ -279,7 +281,7 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | **A machine I do not have** | [Windows](https://github.com/qnoox/bloodkv/issues/3), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [Windows](https://github.com/qnoox/bloodkv/issues/3), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [Windows](https://github.com/qnoox/bloodkv/issues/3) |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).
@@ -296,6 +298,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
+- [Data on several servers](docs/cluster.md)
 - [Encrypted connections](docs/tls.md), [encrypted files](docs/encryption.md)
 - [Which build runs where](docs/install.md), containers and health checks
 - [Settings](docs/configuration.md)

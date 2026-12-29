@@ -46,12 +46,21 @@ group() {
 disband() { [ -z "${GROUP:-}" ] || cat "$GROUP"/*.pid | xargs -r kill 2> /dev/null; }
 # With the program that follows, a primary gets killed.
 watched() { group "$data/group" && timeout 100 "$@"; local code=$?; disband; return $code; }
+# With the program that follows, slots move from one server to another, and a primary gets killed.
+clustered() {
+  local d="$data/circle" i code; mkdir -p "$d"
+  python3 "$here/circle.py" "$bin" "$d" > "$d/out.txt" 2>&1 < /dev/null & local keeper=$!
+  for i in $(seq 300); do [ -s "$d/nodes" ] && break; kill -0 $keeper 2> /dev/null || break; sleep 0.1; done
+  GROUP=$d NODES=$(cat "$d/nodes") timeout 100 "$@"; code=$?
+  kill -0 $keeper 2> /dev/null || { tail -5 "$d/out.txt"; code=1; }
+  kill $keeper 2> /dev/null; wait $keeper 2> /dev/null; return $code
+}
 need() { command -v "$1" > /dev/null || { echo "$1 is not installed"; return 3; }; }
 each() { for f in "$@"; do timeout 120 $run "$f" || return 1; done; }
-in_node() { need node && { [ -d node_modules ] || npm install --silent --no-audit --no-fund; } && run=node each ioredis.mjs redis.mjs upstash.mjs mcp.mjs bullmq.mjs && watched node watched.mjs; }
+in_node() { need node && { [ -d node_modules ] || npm install --silent --no-audit --no-fund; } && run=node each ioredis.mjs redis.mjs upstash.mjs mcp.mjs bullmq.mjs && watched node watched.mjs && clustered node clustered.mjs; }
 in_bun() { need bun && { [ -d node_modules ] || bun install --silent; } && run="bun run" each ioredis.mjs redis.mjs upstash.mjs && timeout 60 bun run native.mjs; }
-in_python() { need python3 && { [ -d venv ] || { python3 -m venv venv && venv/bin/pip install -q -r requirements.txt; }; } && run=venv/bin/python each redis_py.py queues.py && watched venv/bin/python watched.py; }
-in_go() { need go && { [ -f go.sum ] || go mod tidy > setup.txt 2>&1 || { tail setup.txt; return 1; }; } && go build -o check . && timeout 120 ./check && watched ./check watched; }
+in_python() { need python3 && { [ -d venv ] || { python3 -m venv venv && venv/bin/pip install -q -r requirements.txt; }; } && run=venv/bin/python each redis_py.py queues.py && watched venv/bin/python watched.py && clustered venv/bin/python clustered.py; }
+in_go() { need go && { [ -f go.sum ] || go mod tidy > setup.txt 2>&1 || { tail setup.txt; return 1; }; } && go build -o check . && timeout 120 ./check && watched ./check watched && clustered ./check clustered; }
 in_ruby() { need bundle && export BUNDLE_PATH=$PWD/gems && { [ -f Gemfile.lock ] || bundle install --quiet; } && timeout 120 bundle exec ruby check.rb && watched bundle exec ruby watched.rb; }
 in_php() { need composer && { [ -d vendor ] || composer install -q --no-interaction; } && timeout 120 php check.php; }
 in_java() { need mvn && timeout 300 mvn -q compile exec:java; }
@@ -80,5 +89,5 @@ one() {
   printf '%-7s %-7s %3ss  %s\n' "$how" "$1" $((SECONDS - from)) "$(if [ $how = FAILED ]; then echo "$out" | tail -40; else echo "$out" | grep 'checks$\|installed$\|built-in' | paste -sd'|' | sed 's/|/, /g'; fi)"
   [ $how != FAILED ]
 }
-export -f one need each free group disband watched; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
+export -f one need each free group disband watched clustered; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
 printf '%s\n' "${langs[@]}" | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' || { echo "some clients failed"; exit 1; }

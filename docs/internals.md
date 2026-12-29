@@ -25,6 +25,7 @@ flowchart TB
 | [`store/`](../store) | The log, snapshots, recovery, the past | files, clock |
 | [`home/`](../home) | `pocket` with files, for `embed` and `wasm` | files |
 | [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
+| [`cluster/`](../cluster) | Who has which slot, who is gone, who takes over, and what the servers of a cluster tell each other | nothing |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 
@@ -57,6 +58,16 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 **[Encryption](encryption.md)** sits where a frame goes to the disk and where it comes back (`store/files.blood`), not in a layer around the file system, though Blood would let us wrap `std.sys.Fs` in one. The frame is the unit that everything here relies on: it is there or it is not, it has a number, it is found again from the middle of a file, it is what a backup is cut at and what a torn end is measured in. A layer that knows only bytes and offsets would need blocks of its own, with a tag for each. A power cut in the middle of a write to such a block would look like tampering, appending would mean writing the last one again, with a new nonce to be kept somewhere, and it could not say which frame belongs behind which, which is just what makes a missing one noticeable. So an encrypted file has frames as well, a little longer, with the sum over what is on the disk: `check`, backups and the search behind a damaged spot work on them without any key. All that is above, replay, `ASOF`, feeding replicas, gets the frame in the clear and does not know the difference. The keys are with the service `Safe` (`store/safe.blood`). It does not know where the main key is from (`server/keys.blood`), nor whose cipher it is: the service `Cipher` is OpenSSL in the server (`server/cipher.blood`), Blood's own in the tests, which has not been audited, and none in the libraries. Files in the clear are written and read by the same code as before.
 
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
+
+## In a cluster
+
+As with Sentinel, the rules are a package that has neither network nor clock (`cluster/`): what a message says, who may vote for whom, when somebody counts as gone. `cluster/world_tests.blood` puts many of them into a simulated world, where messages get lost, networks fall apart, and servers crash and forget what they had not written down. At every step, no two primaries may have the same slot with the same epoch, and what clients were told is safe must be there in the end.
+
+`server/bus.blood` is the other half: one thread, the **weaver**, that has the connections to the other servers, hands what arrives to the rules, and does what they decide in this order: first `nodes.conf` is on the disk, then the slots open or close, then answers and messages go out. So nobody hears of a decision that a crash could take back.
+
+**A key's slot decides its shard** when the cluster is on. All keys of a slot are in one shard, commands with several keys need one lock, and each shard keeps a list of the keys of every slot (`engine/slots.blood`). Counting, listing or deleting a slot looks at nothing else. Each shard also has one byte per slot that says whether it is served here. The command reads it while it holds the lock anyway, so a slot can be closed without stopping everything: once each shard has been locked for a moment, nobody is in it any more. Without a cluster all this costs one comparison.
+
+**`MIGRATE`** has a thread of its own (`server/ferry.blood`), so a slow target keeps nobody waiting but the one who asked. Keys are read, sent, and deleted when the other side has confirmed them, if they are still the same; otherwise it starts over. While a key is on its way, whoever wants to write to it waits. In a cluster the target's replica gets it as well before it is deleted here, and our replicas learn that it is gone before the client hears `OK`; neither is waited for longer than half a second. So whichever of the four servers dies, the key is somewhere, and not in two places.
 
 ## Memory
 
@@ -93,5 +104,6 @@ Both ends of a rule know each other by name. `RENAME` tells the other side; when
 | `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
+| `cluster` | Clients count while slots move and servers are killed, also with real Valkeys in the same cluster; not one count may be missing. Random commands to a cluster of ours and one of theirs, every reply compared. The tests Valkey has for its cluster |
 | `clients` | Client libraries in eight languages, and a shell |
 | `packages` | npm, pip, `.deb`, `.rpm`, Homebrew and the install script: made, installed and tried, the services with a real systemd |

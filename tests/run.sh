@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients] [packages]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [cluster] [clients] [packages]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
@@ -15,12 +15,15 @@
 #            Redis 8, compares filters, estimates, time series, JSON and vectors, too
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
+#   cluster  slots that move and servers that die while clients write, also with real Valkeys in the same cluster, random
+#            commands sent to a cluster of ours and one of theirs (both need REFERENCE to be a Valkey 8 or newer), and the
+#            tests that Valkey has for its cluster
 #   clients  client libraries in eight languages, and a shell
 #   packages npm, pip, .deb, .rpm, Homebrew and the install script: made, installed and tried
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel clients packages)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel cluster clients packages)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -34,7 +37,7 @@ export -f file; export out
 unit() {
   export PATH="$HOME/.blood/bin:$PATH"
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
-  local r=0; for p in engine store lua sentinel server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel cluster server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 embed() { tests/embed/run.sh "$bin"; }
@@ -96,6 +99,16 @@ valkey() { tests/valkey/run.sh "$bin"; }
 valkey-tls() {
   echo "package require tls" | tclsh > /dev/null 2>&1 || { echo "left out: no tcl-tls"; return; }
   TLS=1 tests/valkey/run.sh "$bin"
+}
+cluster() {
+  local ref=${REFERENCE:-$(command -v valkey-server)} s=${SEED:-$RANDOM} r=0
+  file cluster python3 tests/cluster.py "$bin" "${CLUSTER_SECONDS:-40}" "$s" || r=1
+  if [ -n "$ref" ] && "$ref" --version | grep -q '^Valkey'; then
+    printf 'together with theirs: '; file cluster-mixed python3 tests/cluster.py "$bin" "${CLUSTER_SECONDS:-40}" "$s" "$ref" || r=1
+    file slots python3 tests/slots.py "$bin" "$ref" "${CLUSTER_SECONDS:-40}" "$s" || r=1
+  else echo "a mixed cluster, and one of theirs to compare with: left out, there is no valkey-server"; fi
+  if command -v tclsh > /dev/null; then tests/valkey/cluster.sh "$bin" || r=1; else echo "the tests of Valkey: left out, no tclsh"; fi
+  return $r
 }
 sentinel() {
   command -v tclsh > /dev/null || { echo "left out: no tclsh"; return; }

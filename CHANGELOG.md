@@ -2,6 +2,12 @@
 
 ## Next
 
+- **Clusters.** With `cluster-enabled yes`, data spreads over several servers. BloodKV speaks the cluster protocol of Valkey, with the same settings and commands, so client libraries and `valkey-cli --cluster` work as they are, and a BloodKV can be in one cluster with real Valkeys, to move in server by server. Slots move while clients read and write, and replicas take over by themselves. [How](docs/cluster.md)
+- `MIGRATE` moves keys to another server, also without a cluster. `RESTORE-ASKING`, `ASKING`, `READONLY` and `READWRITE` are there.
+- `SHUTDOWN FAILOVER` hands over to a replica before the server stops, and `SHUTDOWN SAFE` refuses while slots depend on it. Both work in a cluster, and with `shutdown-on-sigterm`, too.
+- `bloodkv cli -c` goes to the server of the cluster that has the key.
+- A server that was started with fewer `databases` than its files have, crashed. Now it says which one is missing. The same went for a replica with fewer than its primary.
+- `SELECT` with something that is no number says what Valkey says.
 - **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
 - `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
 - A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.

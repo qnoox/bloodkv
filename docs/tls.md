@@ -92,6 +92,7 @@ It always checks that the primary's certificate comes from one of those authorit
 | `tls-auth-clients` | `yes` | See above |
 | `tls-client-cert-file`, `tls-client-key-file`, `tls-client-key-file-pass` | the server's | What a replica shows its primary |
 | `tls-replication` | `no` | See above |
+| `tls-cluster` | `no` | The connections between the servers of a [cluster](cluster.md#encrypted), and keys that move there |
 | `tls-protocols` | `TLSv1.2 TLSv1.3` | Older ones are refused: they are not safe any more |
 | `tls-ciphers`, `tls-ciphersuites` | OpenSSL's | For TLS 1.2 and for 1.3 |
 | `tls-prefer-server-ciphers` | `no` | Whose order counts |

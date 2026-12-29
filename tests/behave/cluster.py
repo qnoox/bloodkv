@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
-import json, os, socket, subprocess, threading, time, urllib.error, urllib.request
+import json, os, shutil, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
 from rig import BIN, Err, eq, fails, main, until
 from fleet import SLOTS, Member, form, free_port, settled, slot  # noqa
@@ -235,6 +235,22 @@ def test_the_primary_dies():
         eq(a.nodes()[a.id()]["boss"], c.id())
 
 
+def test_most_primaries_are_gone():
+    """Nobody can be elected then. Somebody who knows better can still have a replica take over."""
+    with cluster(3, 3) as ms:
+        for m in ms[:2]: m.kill()
+        rest = ms[2:]
+        until(lambda: all(m.info("cluster_state") == "fail" for m in rest), 20)
+        fails(ms[2].call("SET", HIGH + "k", 1), "CLUSTERDOWN")
+        time.sleep(1); assert all(m.nodes()[m.id()]["boss"] != "-" for m in ms[3:])
+        for m in ms[3:5]:
+            r = m.call("CLUSTER", "FAILOVER", "TAKEOVER")
+            assert r == "OK" or m.nodes()[m.id()]["boss"] == "-", r
+        settled(rest); eq(ms[2].call("SET", HIGH + "k", 1), "OK")
+        for m in ms[:2]: m.start()
+        settled(ms); assert all(m.nodes()[m.id()]["boss"] != "-" for m in ms[:2])
+
+
 def test_leaving_in_good_order():
     with cluster(3, 3, "--shutdown-timeout", "10") as ms:
         a, c = ms[0], ms[3]
@@ -318,6 +334,43 @@ def test_the_tool():
         eq(cli("-c", input="SET %s 1\nGET %s\nSET %s 2\nGET %s\n" % (LOW, LOW, HIGH, HIGH)).stdout, "OK\n1\nOK\n2\n")
         begin(a, b, slot(LOW))
         eq(cli("-c", "SET", LOW + "new", "x").stdout, "OK\n"); eq(b.call("CLUSTER", "GETKEYSINSLOT", slot(LOW), 9), [LOW.encode() + b"new"])
+
+
+def test_encrypted():
+    if not shutil.which("openssl"): print("left out: no openssl command to make certificates with"); return
+    d = tempfile.mkdtemp(prefix="cluster-")
+    ssl = lambda *a: subprocess.run(["openssl", *a], cwd=d, check=True, capture_output=True)
+    for ca in ("ca", "other"):
+        ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", ca + ".key", "-out", ca + ".crt", "-days", "2", "-subj", "/CN=" + ca)
+        ssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", ca + "-s.key", "-out", "s.csr", "-subj", "/CN=server")
+        ssl("x509", "-req", "-in", "s.csr", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial", "-days", "2", "-out", ca + "-s.crt")
+    how = lambda ca: ["--tls-cluster", "yes", "--tls-replication", "yes", "--tls-cert-file", "%s/%s-s.crt" % (d, ca), "--tls-key-file", "%s/%s-s.key" % (d, ca), "--tls-ca-cert-file", "%s/%s.crt" % (d, ca)]
+    ms = []
+    try:
+        for ca in ("ca", "ca", "ca", "other"):
+            m = Member(BIN); m.safe = free_port(); m.args = [*how(ca), "--tls-port", str(m.safe)]; m.start(); ms.append(m)
+        a, b, c, stranger = ms
+        for i, m in enumerate((a, b, c)): eq(m.call("CLUSTER", "SET-CONFIG-EPOCH", i + 1), "OK")
+        for m in (b, c): eq(m.call("CLUSTER", "MEET", "127.0.0.1", a.safe), "OK")
+        until(lambda: all(len(m.nodes()) == 3 and "handshake" not in str(m.nodes()) for m in (a, b, c)), 20)
+        eq(a.call("CLUSTER", "ADDSLOTSRANGE", 0, SLOTS // 2), "OK"); eq(b.call("CLUSTER", "ADDSLOTSRANGE", SLOTS // 2 + 1, SLOTS - 1), "OK")
+        until(lambda: a.id() in c.nodes() and c.nodes()[a.id()]["slots"]); eq(c.call("CLUSTER", "REPLICATE", a.id()), "OK")
+        settled((a, b, c)); until(lambda: c.info("master_link_status", "replication") == "up", 20)
+        # Everybody is told the port that is like the one they came to.
+        x = a.conn(); eq(str(x.call("GET", HIGH + "k")), "MOVED %d 127.0.0.1:%d" % (slot(HIGH), b.port))
+        x.call("SET", LOW + "k", "v"); eq(x.call("WAIT", 1, 5000), 1)
+        begin(a, b, slot(LOW)); eq(x.call("MIGRATE", "127.0.0.1", b.safe, LOW + "k", 0, 5000), "OK"); end(a, b, slot(LOW))
+        eq(b.call("GET", LOW + "k"), b"v")
+        # Neither without encryption nor with papers of somebody else.
+        stranger.call("CLUSTER", "MEET", "127.0.0.1", a.safe); time.sleep(1.5)
+        assert stranger.id() not in a.nodes() and all("handshake" in n["flags"] or "myself" in n["flags"] for n in stranger.nodes().values()), stranger.nodes()
+        with socket.create_connection(("127.0.0.1", a.safe + 10_000), timeout=3) as s:
+            s.sendall(b"RCmb\x00\x00\x08\x00" + b"\0" * 3000)
+            try: assert b"RCmb" not in s.recv(100)
+            except ConnectionError: pass
+    finally:
+        for m in ms: m.close()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_nonsense_on_the_bus():
