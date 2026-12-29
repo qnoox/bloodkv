@@ -1,0 +1,452 @@
+/// What a member does as time goes by: keeps up its links, finds out who is gone, and as a replica takes
+/// over when its primary is.
+namespace cluster
+
+/// How often `tick` wants to be called, ms.
+pub const PACE: i64 = 100
+const CALM: i64 = 2000          // a primary that starts waits this long, others may know better
+const TRIES: i64 = 10           // to connect, within half a timeout
+const STAY: i64 = 5000          // a replica moves to another primary only when it was without for that long
+
+const NO_FULL: u64 = 1
+const MINORITY: u64 = 2
+
+/// Has the outer half do what has come up, and looks at our state again. After everything that was heard,
+/// asked or done; then the file is written, then `tx` is sent.
+pub fn Mesh.settle(mut m: Mesh) {
+    if m.act { m.look() }
+    if m.haste && m.is(ME, REPLICA) { m.haste = false; m.catch_up(); m.stand_in() }
+    m.haste = false
+    if m.act { m.look() }
+    if m.all { m.all = false; m.tell_all(false) }
+}
+
+pub fn Mesh.tick(mut m: Mesh, now: i64) {
+    m.now = now
+    m.turn += 1
+    m.doubts = 0
+    let before = m.links_due()
+    for i in 1..m.nodes.len() {
+        if !m.nodes[i].live { continue }
+        m.trim(m.nodes[i].out)
+        m.trim(m.nodes[i].inn)
+        if !m.no_calls { m.call(i, mut before) }
+    }
+    if !m.no_pings && m.turn % 10 == 0 { m.ping_some() }
+    let help = m.helpers()
+    let (lone, most, mine): (u64, u64, u64) = (0, 0, 0)
+    let news = false
+    for i in 1..m.nodes.len() {
+        if !m.nodes[i].live || m.is(i, NOADDR | GREETING) { continue }
+        if m.is(ME, REPLICA) && m.is(i, PRIMARY) && !m.is(i, FAILED) {
+            if help[i] == 0 && m.nodes[i].count > 0 && m.is(i, REFUGE) { lone += 1 }
+            most = std.num.max(most, help[i])
+            if m.nodes[ME].boss == i { mine = help[i] }
+        }
+        let quiet = now - m.nodes[i].heard_at
+        let owed = now - m.nodes[i].ping_sent
+        let half = m.t.timeout / 2
+        let l = m.nodes[i].out
+        // Half the time is gone: perhaps it is only the link.
+        if l != NONE && now - m.links[l].born > m.t.timeout && m.nodes[i].ping_sent != 0 && owed > half && quiet > half { m.cut(l) }
+        let l = m.nodes[i].out
+        if l != NONE && m.links[l].open && m.nodes[i].ping_sent == 0 && now - m.nodes[i].pong_at > (if m.t.ping_every > 0 { m.t.ping_every } else { half }) { m.ping(l, K_PING); continue }
+        if m.mf_end != 0 && m.is(ME, PRIMARY) && m.mf_to == i && l != NONE { m.ping(l, K_PING); continue }
+        if m.nodes[i].ping_sent == 0 { continue }
+        if std.num.min(owed, quiet) > m.t.timeout && !m.is(i, DOUBT | FAILED) {
+            m.nodes[i].flags = m.nodes[i].flags | DOUBT
+            news = true
+            if m.votes(ME) { m.give_up_on(i) } else { m.log(NOTICE, "NODE ${m.called(i)} possibly failing.") }
+        }
+    }
+    let boss = m.nodes[ME].boss
+    if m.is(ME, REPLICA) && !m.copying && boss != NONE && !m.is(boss, NOADDR) { m.follow(boss, false) }
+    if m.mf_end != 0 && m.mf_end < now { m.log(WARNING, "Manual failover timed out."); m.reset_handover() }
+    if m.is(ME, REPLICA) {
+        m.catch_up()
+        m.stand_in()
+        if lone > 0 && most >= 2 && mine == most && m.t.migrate { m.move_over(most, help) }
+    }
+    if news || !m.up { m.look() }
+    m.settle()
+}
+
+// ---- links ----
+
+fn Mesh.patience(m: Mesh) -> i64 { std.num.max(m.t.timeout, 1000) }
+
+/// How many members have to be called again in one turn to get to all of them in time.
+fn Mesh.links_due(m: Mesh) -> i64 {
+    let half = m.t.timeout / 2
+    if half <= 0 { 0 } else { m.known.to_i64() * PACE / half * TRIES }
+}
+
+/// Ends a link on which too much is waiting.
+fn Mesh.trim(mut m: Mesh, l: u64) {
+    if l == NONE || m.t.sendbuf == 0 || m.links[l].tx.len() <= m.t.sendbuf { return }
+    let i = m.links[l].node
+    m.log(WARNING, "Freeing cluster link(${if m.links[l].inbound { "from" } else { "to" }} node ${m.called(i)}, used memory: ${m.links[l].tx.len()}) due to exceeding send buffer memory limit.")
+    m.cut(l)
+    m.full_links += 1
+}
+
+/// Sees to it that there is a link to a member.
+fn Mesh.call(mut m: Mesh, i: u64, mut left: i64) {
+    if m.is(i, NOADDR) { return }
+    if m.is(i, DOUBT) { m.doubts += 1 }
+    if m.is(i, GREETING) && m.now - m.nodes[i].born > m.patience() {
+        m.log(WARNING, "Clusterbus handshake timeout ${m.nodes[i].ip}:${m.nodes[i].bus}")
+        m.drop_node(i)
+        return
+    }
+    let n = m.nodes[i]
+    let (out, inn, gone, met, tried) = (n.out, n.inn, n.inn_gone_at, n.meet_sent, n.tried_at)
+    // We reach it, and it does not come to us: perhaps it does not know us.
+    if !m.is(i, GREETING | MEET | DOUBT | FAILED) && out != NONE && inn == NONE && m.links[out].open && m.now - gone > m.patience() && m.now - met > m.patience() && m.is(i, LIGHT_MORE) {
+        m.nodes[i].flags = m.nodes[i].flags | MEET
+        m.log(NOTICE, "Sending MEET packet to node ${m.called(i)} because there is no inbound link for it")
+        m.ping(out, K_MEET)
+    }
+    if out != NONE { return }
+    if inn == NONE && m.now - tried < m.t.timeout / 2 / TRIES && left <= 0 { return }
+    left -= 1
+    m.nodes[i].tried_at = m.now
+    let _ = m.link(i, false)
+}
+
+/// Pings the one of a few that has been quiet for longest.
+fn Mesh.ping_some(mut m: Mesh) {
+    let old = NONE
+    for _ in 0..5 {
+        let i = m.chance(m.nodes.len())
+        let n = m.nodes[i]
+        if i == ME || !n.live || n.out == NONE || n.ping_sent != 0 || (n.flags & GREETING) != 0 || !m.links[n.out].open { continue }
+        if old == NONE || n.pong_at < m.nodes[old].pong_at { old = i }
+    }
+    if old != NONE { m.ping(m.nodes[old].out, K_PING) }
+}
+
+// ---- who is gone ----
+
+fn Mesh.forget_reports(mut m: Mesh, i: u64) {
+    let since = m.now - m.t.timeout * 2
+    m.nodes[i].reports.retain { r => r.1 >= since }
+}
+
+pub fn Mesh.reports_on(mut m: Mesh, i: u64) -> u64 { m.forget_reports(i); m.nodes[i].reports.len() }
+
+/// Takes down that `who` finds `i` gone. Says whether that is news.
+fn Mesh.note_report(mut m: Mesh, i: u64, who: u64) -> bool {
+    if m.is(i, FAILED) { return false }
+    for k in 0..m.nodes[i].reports.len() { if m.nodes[i].reports[k].0 == who { m.nodes[i].reports[k].1 = m.now; return false } }
+    m.nodes[i].reports.push((who, m.now))
+    true
+}
+
+fn Mesh.take_back(mut m: Mesh, i: u64, who: u64) -> bool {
+    let n = m.nodes[i].reports.len()
+    m.nodes[i].reports.retain { r => r.0 != who }
+    m.nodes[i].reports.len() < n
+}
+
+/// Calls a member failed when most primaries cannot reach it.
+fn Mesh.give_up_on(mut m: Mesh, i: u64) {
+    if !m.is(i, DOUBT) || m.is(i, FAILED) { return }
+    let n = m.reports_on(i) + (if m.votes(ME) { 1 } else { 0 })
+    if n < m.size / 2 + 1 { return }
+    m.log(NOTICE, "Marking node ${m.called(i)} as failing (quorum reached).")
+    m.fail(i)
+    m.tell_failed(m.nodes[i].name.clone())
+}
+
+fn Mesh.fail(mut m: Mesh, i: u64) {
+    m.nodes[i].flags = (m.nodes[i].flags | FAILED) & ~DOUBT
+    m.nodes[i].fail_at = m.now
+    if m.is(ME, REPLICA) && m.nodes[ME].boss == i { m.nodes[ME].flags = m.nodes[ME].flags | ORPHAN; m.haste = true }
+    m.act = true
+    m.save(false)
+}
+
+/// A member that had failed answers again.
+fn Mesh.unfail(mut m: Mesh, i: u64) {
+    if m.votes(i) {
+        // Perhaps somebody is just taking over from it.
+        if m.now - m.nodes[i].fail_at <= m.t.timeout * 2 { return }
+        m.log(NOTICE, "Clear FAIL state for node ${m.called(i)}: is reachable again and nobody is serving its slots after some time.")
+    } else { m.log(NOTICE, "Clear FAIL state for node ${m.called(i)}: ${if m.is(i, REPLICA) { "replica" } else { "primary without slots" }} is reachable again.") }
+    m.nodes[i].flags = m.nodes[i].flags & ~FAILED
+    if m.nodes[ME].boss == i { m.nodes[ME].flags = m.nodes[ME].flags & ~ORPHAN }
+    m.act = true
+    m.save(false)
+}
+
+/// Whether slots can be served.
+fn Mesh.look(mut m: Mesh) {
+    m.act = false
+    if m.is(ME, PRIMARY) && !m.up && m.now - m.born < CALM { m.may_vote = false; return }
+    m.may_vote = true
+    let why: u64 = 0
+    let (size, there, served): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].live || !m.votes(i) { continue }
+        size += 1
+        if !m.is(i, FAILED) { served += m.nodes[i].count }
+        if !m.is(i, DOUBT | FAILED) { there += 1 }
+    }
+    if m.t.full && served < SLOTS { why = NO_FULL }
+    m.size = size
+    if there < size / 2 + 1 { why = MINORITY; m.lost_at = m.now }
+    let up = why == 0
+    if up != m.up {
+        // After it was cut off, a primary gives the others time to tell it who has its slots now.
+        let wait = std.num.min(std.num.max(m.t.timeout, 500), 5000)
+        if up && m.is(ME, PRIMARY) && m.now - m.lost_at < wait { return }
+        m.log(if up { NOTICE } else { WARNING }, "Cluster state changed: ${if up { "ok" } else { "fail" }}")
+        m.up = up
+        m.redraw = true
+        if up { m.why = 0 }
+    }
+    if !up && why != m.why {
+        m.why = why
+        m.log(WARNING, if why == NO_FULL { "Cluster is currently down: At least one hash slot is not served by any available node. Please check the 'cluster-require-full-coverage' configuration." } else { "Cluster is currently down: I am part of a minority partition." })
+    }
+}
+
+// ---- taking over ----
+
+/// How many other replicas of our primary have more of its data.
+fn Mesh.place(m: Mesh) -> u64 {
+    let me = m.nodes[ME]
+    let n: u64 = 0
+    for i in 1..m.nodes.len() {
+        let x = m.nodes[i]
+        if !x.live || x.boss != me.boss || (x.flags & NOFAILOVER) != 0 { continue }
+        if x.offset > m.offset || (x.offset == m.offset && x.name < me.name) { n += 1 }
+    }
+    n
+}
+
+/// Several primaries are gone, and their replicas had better not all ask for votes at once.
+fn Mesh.late_place(m: Mesh) -> u64 {
+    let n: u64 = 0
+    let help = m.all_replicas()
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].live || !m.is(i, FAILED) || !m.votes(i) || help[i] == 0 { continue }
+        if m.t.validity != 0 && m.now - m.nodes[i].fail_at > m.t.timeout * m.t.validity { continue }
+        if m.nodes[i].shard < m.nodes[ME].shard { n += 1 }
+    }
+    n
+}
+
+fn Mesh.all_replicas(m: Mesh) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(m.nodes.len(), 0)
+    for n in m.nodes { if n.live && n.boss != NONE { v[n.boss] += 1 } }
+    v
+}
+
+/// Whether nobody has a better claim, and all replicas of our primary find it gone. Then there is nothing to wait for.
+fn Mesh.first_in_line(m: Mesh) -> bool {
+    if m.rank != 0 || m.late_rank != 0 || m.t.no_failover { return false }
+    let boss = m.nodes[ME].boss
+    if boss == NONE { return false }
+    for i in 0..m.nodes.len() { if m.nodes[i].live && m.nodes[i].boss == boss && !m.is(i, ORPHAN) { return false } }
+    true
+}
+
+fn Mesh.cannot(mut m: Mesh, why: u64) {
+    if why == m.stuck && m.now - m.stuck_at < (if why == TOO_OLD { 10_000 } else { 1000 }) { return }
+    m.stuck = why
+    m.stuck_at = m.now
+    let t = match why {
+        STRANGE => "I have never had the data of my primary."
+        TOO_OLD => "Disconnected from primary for longer than allowed. Please check the 'cluster-replica-validity-factor' configuration option."
+        DELAYED => "Waiting the delay before I can start a new failover."
+        EXPIRED => "Failover attempt expired."
+        _ => "Waiting for votes, but majority still not reached."
+    }
+    m.log(NOTICE, "Currently unable to failover: $t")
+    if why == VOTING || why == EXPIRED { m.log(NOTICE, "Needed quorum: ${m.size / 2 + 1}. Number of votes received so far: ${m.votes}") }
+}
+
+/// Asks for votes when our primary is gone, and takes its place with enough of them.
+fn Mesh.stand_in(mut m: Mesh) {
+    let boss = m.nodes[ME].boss
+    let wanted = m.mf_end != 0 && m.mf_go
+    if m.is(ME, PRIMARY) || boss == NONE || (!m.is(boss, FAILED) && !wanted) || (m.t.no_failover && !wanted) { m.stuck = FINE; return }
+    if !m.whole && !wanted { m.cannot(STRANGE); return }
+    let age = if m.age > m.t.timeout { m.age - m.t.timeout } else { m.age }
+    if m.t.validity != 0 && age > 10_000 + m.t.timeout * m.t.validity && !wanted { m.cannot(TOO_OLD); return }
+    let limit = std.num.max(m.t.timeout * 2, 2000)
+    let delay = std.num.max(std.num.min(m.t.timeout / 30, 500), 1)
+    let since = m.now - m.bid_at
+    if since > limit * 2 {
+        m.votes = 0
+        m.asked = false
+        m.rank = m.place()
+        m.late_rank = m.late_place()
+        // The FAIL has to reach everybody first. Who has more data goes first.
+        m.bid_at = m.now + delay + m.chance(delay.to_u64()).to_i64() + (m.rank * 2 + m.late_rank).to_i64() * delay + (if m.offset == 0 { 500 } else { 0 })
+        if m.mf_end != 0 { m.bid_at = m.now; m.rank = 0; m.late_rank = 0 }
+        else if m.first_in_line() { m.bid_at = m.now; m.log(NOTICE, "This is the best ranked replica and can initiate the election immediately.") }
+        since = m.now - m.bid_at
+        m.log(NOTICE, "Start of election delayed for ${m.bid_at - m.now} milliseconds (rank #${m.rank}, primary rank #${m.late_rank}, offset ${m.offset}).")
+        m.tell_all(true)
+        if m.now < m.bid_at { return }
+    }
+    if !m.asked && m.mf_end == 0 && m.bid_at != m.now {
+        let rank = m.place()
+        if rank != m.rank {
+            let more = (rank.to_i64() - m.rank.to_i64()) * delay * 2
+            m.bid_at += more
+            m.rank = rank
+            m.log(NOTICE, "Replica rank updated to #$rank, added $more milliseconds of delay.")
+        }
+        let late = m.late_place()
+        if late != m.late_rank {
+            let more = (late.to_i64() - m.late_rank.to_i64()) * delay
+            m.bid_at += more
+            m.late_rank = late
+            m.log(NOTICE, "Failed primary rank updated to #$late, added $more milliseconds of delay.")
+        }
+        if m.first_in_line() { m.bid_at = m.now; since = 0; m.log(NOTICE, "Myself become the best ranked replica, initiate the election immediately.") }
+    }
+    if m.now < m.bid_at { m.cannot(DELAYED); return }
+    if since > limit { m.cannot(EXPIRED); return }
+    if !m.asked {
+        m.epoch += 1
+        m.bid = m.epoch
+        m.log(NOTICE, "Starting a failover election for epoch ${m.epoch}, node config epoch is ${m.epoch_of(ME)}")
+        m.ask_votes()
+        m.asked = true
+        m.act = true
+        m.save(true)
+        return
+    }
+    if m.votes < m.size / 2 + 1 { m.cannot(VOTING); return }
+    m.log(NOTICE, "Failover election won: I'm the new primary.")
+    if m.nodes[ME].epoch < m.bid { m.nodes[ME].epoch = m.bid; m.log(NOTICE, "configEpoch set to ${m.bid} after successful failover") }
+    m.replace_boss()
+}
+
+/// Takes the slots of our primary.
+fn Mesh.replace_boss(mut m: Mesh) {
+    let old = m.nodes[ME].boss
+    if m.is(ME, PRIMARY) || old == NONE { return }
+    m.log(NOTICE, "Setting myself to primary in shard ${m.nodes[ME].shard} after failover; my old primary is ${m.called(old)}")
+    m.raise(ME)
+    for j in 0..SLOTS { if m.owner[j] == old { m.take(j); m.give(ME, j) } }
+    m.look()
+    m.save(true)
+    m.all = true
+    m.reset_handover()
+    m.bid_at = 0
+    m.deeds.push(.Check)
+}
+
+/// Makes a member a primary.
+fn Mesh.raise(mut m: Mesh, i: u64) {
+    if m.is(i, PRIMARY) { return }
+    m.log(NOTICE, "Reconfiguring node ${m.called(i)} as primary for shard ${m.nodes[i].shard}")
+    if m.nodes[i].boss != NONE && i != ME { m.nodes[i].flags = m.nodes[i].flags | REFUGE }
+    m.tie(i, NONE)
+    m.nodes[i].flags = (m.nodes[i].flags & ~REPLICA) | PRIMARY
+    if i == ME { m.nodes[ME].flags = m.nodes[ME].flags & ~ORPHAN; m.copying = false; m.deeds.push(.Lead) }
+    m.act = true
+    m.redraw = true
+    m.save(false)
+}
+
+/// Copies from a member from now on. `anew` when we have belonged to somebody else.
+fn Mesh.set_boss(mut m: Mesh, i: u64, close: bool, anew: bool) {
+    if m.is(ME, PRIMARY) { m.nodes[ME].flags = (m.nodes[ME].flags & ~(PRIMARY | REFUGE)) | REPLICA }
+    m.nodes[ME].flags = m.nodes[ME].flags & ~ORPHAN
+    if m.is(i, FAILED) { m.nodes[ME].flags = m.nodes[ME].flags | ORPHAN }
+    if close { m.leaving.clear(); m.coming.clear() }
+    m.tie(ME, i)
+    let shard = m.nodes[i].shard.clone()
+    m.set_shard(ME, shard)
+    if anew { m.whole = false; m.offset = 0 }
+    m.follow(i, anew)
+    m.reset_handover()
+    m.bid_at = 0
+    m.act = true
+    m.redraw = true
+    m.save(true)
+}
+
+fn Mesh.follow(mut m: Mesh, i: u64, anew: bool) {
+    m.copying = true
+    m.deeds.push(.Follow { ip: m.nodes[i].ip.clone(), port: m.door(i), anew })
+}
+
+// ---- because somebody wants it ----
+
+fn Mesh.reset_handover(mut m: Mesh) {
+    if m.mf_to != NONE { m.deeds.push(.Free) }
+    m.mf_end = 0
+    m.mf_go = false
+    m.mf_to = NONE
+    m.mf_offset = .None
+}
+
+fn Mesh.may_begin(mut m: Mesh) {
+    if m.bid_at != 0 {
+        m.bid_at = 0
+        m.log(WARNING, "Failover election in progress for epoch ${m.bid}, but received a new manual failover. Resetting the election.")
+    }
+    m.mf_go = true
+}
+
+/// Whether we have all that our primary had when it stopped taking changes.
+fn Mesh.catch_up(mut m: Mesh) {
+    if m.mf_end == 0 || m.mf_go { return }
+    let .Some(n) = m.mf_offset else { return }
+    if n != m.offset { return }
+    m.log(NOTICE, "All primary replication stream processed, manual failover can start.")
+    m.may_begin()
+}
+
+/// Tells the rules how much we have, how old that is, and whether we have got all from the one we copy from.
+pub fn Mesh.have(mut m: Mesh, amount: u64, age: i64, linked: bool) {
+    m.age = age
+    if !m.whole && (linked || m.is(ME, PRIMARY)) { m.whole = true; m.save(true) }
+    // Others must not take us for a good replica as long as we have another shard's data.
+    let offset = if m.whole { amount } else { 0 }
+    if offset != m.offset { m.offset = offset; if m.mf_end != 0 && !m.mf_go { m.haste = true } }
+}
+
+/// Moves to a primary that has no replicas, if our own can do without us.
+fn Mesh.move_over(mut m: Mesh, most: u64, help: Vec<u64>) {
+    let boss = m.nodes[ME].boss
+    if !m.up || boss == NONE { return }
+    let ok: u64 = 0
+    for i in m.replicas(boss) { if !m.is(i, FAILED | DOUBT) { ok += 1 } }
+    if ok <= m.t.barrier { return }
+    let first = ME
+    let to = NONE
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].live { continue }
+        if m.is(i, PRIMARY) && !m.is(i, FAILED) && m.is(i, REFUGE) && help[i] == 0 {
+            if to == NONE && m.nodes[i].count > 0 { to = i }
+            if m.nodes[i].lone_at == 0 { m.nodes[i].lone_at = m.now }
+        } else { m.nodes[i].lone_at = 0 }
+        // Of all that could go, the one whose name comes first does.
+        if m.is(i, PRIMARY) && help[i] == most { for k in m.replicas(i) { if m.nodes[k].name < m.nodes[first].name { first = k } } }
+    }
+    if to == NONE || first != ME || m.now - m.nodes[to].lone_at <= STAY { return }
+    m.log(NOTICE, "Migrating to orphaned primary ${m.called(to)} in shard ${m.nodes[to].shard}")
+    m.set_boss(to, true, true)
+    m.all = true
+}
+
+/// Compares the keys we have, by slot, with our slots. What nobody else has is ours.
+pub fn Mesh.adopt(mut m: Mesh, count: [u32]) {
+    if m.is(ME, REPLICA) { return }
+    for j in 0..SLOTS {
+        if count[j] == 0 || m.owner[j] != NONE || m.coming.contains(j) { continue }
+        m.log(NOTICE, "I have keys for unassigned slot $j. Taking responsibility for it.")
+        m.give(ME, j)
+        m.act = true
+        m.save(true)
+    }
+}

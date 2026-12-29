@@ -141,10 +141,14 @@ const LARGE: u64 = 16_384 // from this size on, values are freed later
 pub struct Shard {
     trash: Trash
     id: u64
-    sk: std.crypto.SipKey
+    sk: Salt
     now: i64      // ms, never goes back
     ks: Vec<Dict<Entry>>
     exps: Vec<u64>  // keys with an expiry, per database
+    rosters: Vec<Roster> // which keys are in which slot, in a cluster
+    gates: Vec<u8>  // who may use the slots of this shard
+    shift: u32      // how many bits of a slot say which shard has it
+    second: bool    // we copy from another server of the cluster
     tags: Vec<Tags> // time series by their labels, per database
     lists: Pool<Ring>
     hashes: Pool<Hash>
@@ -193,12 +197,12 @@ pub struct Shard {
     evicted: u64
 }
 
-pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
+pub fn Shard.new(id: u64, sk: Salt, dbs: u64, seed: u64) -> Shard {
     let ks: Vec<Dict<Entry>> = Vec.with_capacity(dbs)
     let tags: Vec<Tags> = Vec.with_capacity(dbs)
     for _ in 0..dbs { ks.push(Dict.new()); tags.push(Tags.new()) }
     Shard {
-        id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0), tags: move tags,
+        id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0), rosters: [], gates: [], shift: 0, second: false, tags: move tags,
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(),
         mem: 0, cfg: Cfg {}, custom: Custom {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
@@ -249,13 +253,16 @@ pub struct Call {
     custom: Option<Custom> // the settings for time series that a logged command ran under
     reads: Option<Vec<Vec<u8>>> // patterns of the only keys that this user may read
     woken: Woken  // whether this is for a client who has waited
+    gate: u8      // in a cluster: what the client has said, see `ASKS`; 0 for what the server does itself
+    fate: Fate    // and why the command cannot be served here
+    slot: u64
 }
 
 pub fn Call.new(us: i64) -> Call {
     Call {
         us, now: us / 1000, db: 0, h: 0, v3: false, nested: false, replay: false, led: false, still: false, frozen: false, block: false, wait: 0, retry: 0, dirty: 0,
         fx_on: false, fx: std.bytes.Bytes.new(), again: std.bytes.Bytes.new(), client: 0, epoch: 0, clk: 0, ready: [],
-        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: [], need: [], custom: .None, reads: .None, woken: .No
+        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: [], need: [], custom: .None, reads: .None, woken: .No, gate: 0, fate: .Serve, slot: 0
     }
 }
 
@@ -266,7 +273,7 @@ pub fn Call.new(us: i64) -> Call {
 pub fn key_at(h: u64, a: Args, i: u64) -> K from { a } { K { k: a.get(i), h } }
 
 @inline
-pub fn hashed(sk: std.crypto.SipKey, k: [u8]) -> K from { k } { K { k, h: sk.hash13(k) } }
+pub fn hashed(sk: Salt, k: [u8]) -> K from { k } { K { k, h: sk.hash13(k) } }
 
 /// `db` and key as one string, for tables that span databases.
 pub fn scoped(db: u64, k: [u8]) -> Vec<u8> {
@@ -418,6 +425,7 @@ fn Shard.enter(mut s: Shard, mut c: Call, k: K, kind: Kind, move blob: Vec<u8>, 
     let i = s.ks[c.db].add_h(s.sk, k.h, Entry {
         blob: move blob, exp: 0, size: 0, klen: k.k.len().to_u32(), id, used, kind, flags: 0, gen
     })
+    if s.sk.slots { s.enroll(c.db, k.h, i) }
     if (s.cfg.notify & N_NEW) != 0 { s.tell(mut c, k.k, N_NEW, "new") }
     if kind == .Series { s.tag(c.db, id, k.k) }
     i
@@ -520,7 +528,7 @@ pub fn Shard.rehook(mut s: Shard) {
 /// Deletes the key at `i`. Another key may take its index.
 pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     s.before(c.db, i)
-    let .Some(e) = s.ks[c.db].remove(s.sk, i) else { return }
+    let .Some(e) = s.pull(c.db, i) else { return }
     s.let_go(mut c, move e, class, name)
 }
 
@@ -649,6 +657,7 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         }
         let old = std.mem.replace(mut s.ks[d], Dict.new())
         s.exps[d] = 0
+        if s.sk.slots { s.rosters[d] = Roster.new() }
         s.drop_tags(d)
         for e in old.ents {
             s.mem -= e.size

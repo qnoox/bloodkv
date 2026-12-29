@@ -1,0 +1,553 @@
+/// A cluster spreads the keys over several primaries. Every key belongs to one of 16,384 slots, and every
+/// slot to one primary. The members tell each other what they know, agree on who is gone, and vote for the
+/// replica that takes over.
+///
+/// Here is what to say to whom, when, and what to make of what others say. `server/mesh.blood` moves the
+/// bytes, writes the file and says what time it is. A test does the same with a made-up network and
+/// made-up time.
+///
+/// The members speak the bus protocol of Valkey, so its servers can be members, too.
+namespace cluster
+
+pub const SLOTS: u64 = 16_384
+const BITS: u64 = 2048     // bytes that say for every slot whether it is meant
+pub const NONE: u64 = std.u64.MAX
+pub const ME: u64 = 0      // where we are in `nodes`
+
+// What a member is, as it goes over the wire.
+pub const PRIMARY: u32 = 1
+pub const REPLICA: u32 = 2
+pub const DOUBT: u32 = 4        // it does not answer, seen from here
+pub const FAILED: u32 = 8       // most primaries find that
+pub const MYSELF: u32 = 16
+pub const GREETING: u32 = 32    // we have not heard its name yet
+pub const NOADDR: u32 = 64
+const MEET: u32 = 128           // tell it that it is one of us now
+const REFUGE: u32 = 256         // a primary that spare replicas may move to
+const NOFAILOVER: u32 = 512
+const EXTRAS: u32 = 1024        // it understands what comes after the gossip
+const LIGHT: u32 = 2048         // and short headers for messages
+const LIGHT_MORE: u32 = 4096    // the same for modules, and it does not mind being met again
+const ORPHAN: u32 = 8192        // it finds its primary gone
+
+/// What somebody has set.
+pub struct Terms {
+    timeout: i64 = 15_000       // ms without an answer until a member is taken for gone
+    full: bool = true           // serve nothing when some slots are served by nobody
+    validity: i64 = 10          // how old the data of a replica may be to take over, in timeouts
+    barrier: u64 = 1            // a primary keeps this many replicas when others have none
+    migrate: bool = true
+    no_failover: bool = false
+    sendbuf: u64 = 0            // bytes that may wait on a link
+    ping_every: i64 = 0
+    gossip: u64 = 10            // percent of all members that a ping tells about
+    handover: i64 = 5000        // ms that a wanted failover may take
+    forget: i64 = 60            // seconds that a member stays forgotten
+    reads_down: bool = false
+    pubsub_down: bool = true
+    endpoint: Endpoint = Endpoint.Ip
+    tls: bool = false
+    port: u64 = 6379            // where our clients reach us, as others are told
+    tls_port: u64 = 0
+    bus: u64 = 16_379
+    ip: str = ""
+    host: str = ""
+    human: str = ""
+    zone: str = ""
+    v4: str = ""                // for clients that come from elsewhere
+    v6: str = ""
+    client_port: u64 = 0
+    client_tls: u64 = 0
+}
+
+/// What clients are told to connect to.
+@derive(Copy, Eq) pub enum Endpoint { Ip, Host, Unknown }
+
+pub struct Node {
+    live: bool = true           // false when this place is free
+    name: str                   // 40 digits
+    shard: str                  // the same for a primary and its replicas
+    flags: u32
+    epoch: u64 = 0              // of the vote that made it the primary; the higher one is right
+    slots: std.bytes.Bytes
+    count: u64 = 0              // of slots
+    boss: u64 = NONE            // whom it follows
+    born: i64
+    ping_sent: i64 = 0          // since when an answer is owed, 0 when none is
+    pong_at: i64 = 0
+    heard_at: i64 = 0
+    meet_sent: i64 = 0
+    fail_at: i64 = 0
+    lone_at: i64 = 0            // since when it has no replicas
+    tried_at: i64 = 0
+    inn_gone_at: i64
+    offset: u64 = 0             // how much of the changes it has
+    ip: str = ""
+    port: u64 = 0
+    tls: u64 = 0
+    bus: u64 = 0
+    host: str = ""
+    human: str = ""
+    zone: str = ""
+    v4: str = ""
+    v6: str = ""
+    client_port: u64 = 0
+    client_tls: u64 = 0
+    out: u64 = NONE             // the link we have opened, and the one it has
+    inn: u64 = NONE
+    reports: Vec<(u64, i64)> = [] // who else finds it gone, and when they said so
+    told: u64 = 0               // the last ping that spoke of it
+}
+
+/// A connection to another member. Whoever moves the bytes opens it when `open` is false, sends what is in
+/// `tx`, and ends it when it is not `live` any more or `ver` has changed.
+pub struct Link {
+    live: bool
+    ver: u64
+    node: u64                   // NONE as long as we do not know who that is
+    inbound: bool
+    open: bool
+    born: i64
+    tx: std.bytes.Bytes
+    rx: std.bytes.Bytes
+    extras: bool = false
+    peer: str = ""              // the address of the other side
+    own: str = ""               // and ours, seen from there
+}
+
+/// Something to do for whoever moves the bytes.
+pub enum Deed {
+    Follow { ip: str, port: u64, anew: bool }  // copy from there
+    Lead                                       // copy from nobody any more
+    Flush                                      // forget all data
+    Hold { until: i64 }                        // no changes from clients
+    Free
+    Say { chan: Vec<u8>, msg: Vec<u8>, shard: bool }
+    Check                                      // are there keys that we have no slots for?
+}
+
+pub struct News { level: u64, text: str }
+
+pub const DEBUG: u64 = 0
+pub const VERBOSE: u64 = 1
+pub const NOTICE: u64 = 2
+pub const WARNING: u64 = 3
+
+const KINDS: u64 = 11           // of messages
+/// Why a replica that should take over does not.
+const FINE: u64 = 0
+const TOO_OLD: u64 = 1
+const DELAYED: u64 = 2
+const EXPIRED: u64 = 3
+const VOTING: u64 = 4
+const STRANGE: u64 = 5
+
+/// What this member knows.
+pub struct Mesh {
+    now: i64                    // ms
+    seed: u64
+    t: Terms
+    nodes: Vec<Node>            // we are the first
+    links: Vec<Link>
+    names: Map<str, u64>
+    known: u64                  // how many nodes there are
+    owner: Vec<u64>             // of each slot
+    leaving: Map<u64, u64>      // slots on their way to another member
+    coming: Map<u64, u64>       // and from one to us
+    unsure: std.bytes.Bytes     // slots whose owner says that it does not have them
+    epoch: u64 = 0
+    voted: u64 = 0              // the epoch we have voted in
+    up: bool = false            // slots are served
+    why: u64 = 0                // why not
+    may_vote: bool = false
+    size: u64 = 0               // primaries that have slots
+    lost_at: i64 = 0            // when most of them could last not be reached
+    born: i64
+    barred: Vec<(str, i64)> = [] // members that somebody has told us to forget, until when
+    // how we take over
+    bid_at: i64 = 0
+    votes: u64 = 0
+    asked: bool = false
+    rank: u64 = 0
+    late_rank: u64 = 0
+    bid: u64 = 0
+    stuck: u64 = 0              // why it does not go on, and when we last said so
+    stuck_at: i64 = 0
+    // because somebody wants it
+    mf_end: i64 = 0
+    mf_to: u64 = NONE
+    mf_offset: Option<u64> = .None
+    mf_go: bool = false
+    // what the outer half finds out
+    offset: u64 = 0             // how much of the changes we have
+    age: i64 = 0                // ms since we last heard from the primary we copy from
+    copying: bool = false       // we have been told whom to copy from
+    whole: bool = true          // what we have is a copy of what the primary of our shard had, not of another's
+    // what it has to do
+    news: Vec<News> = []
+    deeds: Vec<Deed> = []
+    dirty: bool = false         // the file has to be written before anybody hears more from us
+    sync: bool = false
+    redraw: bool = true         // slots have changed hands
+    act: bool = false           // look at our state again
+    haste: bool = false         // and at our chances to take over
+    all: bool = false           // tell everybody
+    vers: u64 = 0
+    pings: u64 = 0
+    turn: u64 = 0
+    doubts: u64 = 0
+    // numbers
+    sent: Vec<u64>
+    got: Vec<u64>
+    bytes: [u64; 6]             // sent and got: all of them, messages, modules
+    full_links: u64 = 0
+    // to see how the others cope
+    deaf: i64 = -1              // a kind of message that is not heard; -2 for all
+    rude: bool = false          // and ends the link
+    no_calls: bool = false
+    no_pings: bool = false
+}
+
+pub fn fresh_slots() -> std.bytes.Bytes { std.bytes.Bytes.zeroed(BITS) }
+
+pub fn Mesh.new(name: str, shard: str, now: i64, seed: u64, t: Terms) -> Mesh {
+    let m = Mesh { now, seed, t: t.clone(), nodes: [], links: [], names: Map.new(), known: 1, owner: Vec.filled(SLOTS, NONE), leaving: Map.new(), coming: Map.new(), unsure: fresh_slots(), born: now,
+        sent: Vec.filled(KINDS, 0), got: Vec.filled(KINDS, 0), bytes: [0; 6] }
+    m.nodes.push(Node { name: name.clone(), shard: shard.clone(), flags: MYSELF | PRIMARY, slots: fresh_slots(), born: now, inn_gone_at: now })
+    m.names.insert(name.clone(), ME)
+    m.settle_terms()
+    m
+}
+
+/// Something below `n`.
+fn Mesh.chance(mut m: Mesh, n: u64) -> u64 {
+    m.seed = m.seed.wrapping_add(0x9E3779B97F4A7C15)
+    let z = m.seed
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB)
+    (z ^ (z >> 31)) % n
+}
+
+/// A name that nobody else has.
+pub fn Mesh.new_name(mut m: Mesh) -> str {
+    let b = std.bytes.Bytes.with_capacity(40)
+    for _ in 0..40 { b.push_byte(b"0123456789abcdef"[m.chance(16)]) }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+fn Mesh.log(mut m: Mesh, level: u64, text: str) { m.news.push(News { level, text: text.clone() }) }
+
+/// How a member is called in the log.
+fn Mesh.called(m: Mesh, i: u64) -> str {
+    let n = m.nodes[i]
+    if n.human.len() > 0 { return "${n.name} (${n.human})" }
+    "${n.name} (${n.ip}:${m.door(i)})"
+}
+
+/// The port that a member has for others like us.
+fn Mesh.door(m: Mesh, i: u64) -> u64 { if m.t.tls { m.nodes[i].tls } else { m.nodes[i].port } }
+
+pub fn Mesh.is(m: Mesh, i: u64, f: u32) -> bool { (m.nodes[i].flags & f) != 0 }
+
+/// A primary with slots: these vote.
+fn Mesh.votes(m: Mesh, i: u64) -> bool { (m.nodes[i].flags & PRIMARY) != 0 && m.nodes[i].count > 0 }
+
+/// The primary that a member belongs to: itself, or the one it follows.
+pub fn Mesh.lead_of(m: Mesh, i: u64) -> u64 { if m.nodes[i].boss != NONE { m.nodes[i].boss } else { i } }
+
+/// The epoch in which its slots were given to it.
+fn Mesh.epoch_of(m: Mesh, i: u64) -> u64 { m.nodes[m.lead_of(i)].epoch }
+
+fn Mesh.kin(m: Mesh, a: u64, b: u64) -> bool { m.nodes[a].shard == m.nodes[b].shard }
+
+pub fn Mesh.replicas(m: Mesh, i: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for j in 0..m.nodes.len() { if m.nodes[j].live && m.nodes[j].boss == i { v.push(j) } }
+    v.sort_by_key { k => m.nodes[k].name.clone() }
+    v
+}
+
+/// Has a member follow another, or nobody. A primary that has had replicas is one that spare ones may move to.
+fn Mesh.tie(mut m: Mesh, i: u64, boss: u64) {
+    let old = m.nodes[i].boss
+    if old == boss { return }
+    m.nodes[i].boss = boss
+    if old != NONE {
+        let left = false
+        for n in m.nodes { if n.live && n.boss == old { left = true; break } }
+        if !left { m.nodes[old].flags = m.nodes[old].flags & ~REFUGE }
+    }
+    if boss != NONE { m.nodes[boss].flags = m.nodes[boss].flags | REFUGE }
+}
+
+/// How many replicas each member has that have not failed.
+fn Mesh.helpers(m: Mesh) -> Vec<u64> {
+    let v: Vec<u64> = Vec.filled(m.nodes.len(), 0)
+    for n in m.nodes { if n.live && n.boss != NONE && (n.flags & FAILED) == 0 { v[n.boss] += 1 } }
+    v
+}
+
+pub fn Mesh.find(m: Mesh, name: [u8]) -> Option<u64> {
+    if name.len() != 40 { return .None }
+    let .Some(i) = m.names.get_view(std.text.from_utf8_lossy(name)) else { return .None }
+    .Some(i)
+}
+
+/// Whether this can be the name of a member.
+pub fn is_name(d: [u8]) -> bool {
+    if d.len() != 40 { return false }
+    for c in d { if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { return false } }
+    true
+}
+
+/// Whether this can go into the file as an address. Others tell us these.
+fn is_ip(d: [u8]) -> bool {
+    if d.len() > 45 { return false }
+    for c in d { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' || c == '.' || c == ':') { return false } }
+    true
+}
+
+/// The same for names of hosts.
+pub fn is_host(d: [u8]) -> bool {
+    if d.len() > 255 { return false }
+    for c in d { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-' || c == '.' || c == '_') { return false } }
+    true
+}
+
+/// And for names that people give their servers.
+pub fn is_human(d: [u8]) -> bool {
+    if d.len() > 255 { return false }
+    for c in d { if c <= 32 || c >= 127 || std.bytes.count_byte(b"!#$$%&()*+;<>?@[]^{|}~,=\"'\\", c) > 0 { return false } }
+    true
+}
+
+// ---- members ----
+
+fn Mesh.add(mut m: Mesh, name: str, flags: u32) -> u64 {
+    let n = Node { name: name.clone(), shard: m.new_name(), flags, slots: fresh_slots(), born: m.now, inn_gone_at: m.now }
+    let at = m.nodes.len()
+    for i in 1..m.nodes.len() { if !m.nodes[i].live { at = i; break } }
+    if at == m.nodes.len() { m.nodes.push(move n) } else { m.nodes[at] = move n }
+    m.names.insert(name.clone(), at)
+    m.known += 1
+    at
+}
+
+/// Forgets a member and everything about it.
+fn Mesh.drop_node(mut m: Mesh, i: u64) {
+    m.log(DEBUG, "Deleting node ${m.called(i)} from cluster view")
+    m.clear_slots(i)
+    m.tie(i, NONE)
+    m.leaving.retain { _, to => to != i }
+    m.coming.retain { _, from => from != i }
+    for j in 0..m.nodes.len() {
+        if m.nodes[j].boss == i { m.nodes[j].boss = NONE }
+        m.nodes[j].reports.retain { r => r.0 != i }
+    }
+    if m.mf_to == i { m.reset_handover() }
+    m.cut(m.nodes[i].out)
+    m.cut(m.nodes[i].inn)
+    m.names.remove(m.nodes[i].name)
+    m.nodes[i].live = false
+    m.nodes[i].flags = 0
+    m.nodes[i].count = 0
+    m.known -= 1
+    m.redraw = true
+}
+
+fn Mesh.rename(mut m: Mesh, i: u64, name: str) {
+    m.names.remove(m.nodes[i].name)
+    m.nodes[i].name = name.clone()
+    m.names.insert(name.clone(), i)
+}
+
+// ---- links ----
+
+fn Mesh.link(mut m: Mesh, node: u64, inbound: bool) -> u64 {
+    m.vers += 1
+    let l = Link { live: true, ver: m.vers, node, inbound, open: inbound, born: m.now, tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new() }
+    let at = m.links.len()
+    for i in 0..m.links.len() { if !m.links[i].live { at = i; break } }
+    if at == m.links.len() { m.links.push(move l) } else { m.links[at] = move l }
+    if !inbound { m.nodes[node].out = at }
+    at
+}
+
+/// Ends a link, if it is one.
+fn Mesh.cut(mut m: Mesh, l: u64) {
+    if l == NONE || !m.links[l].live { return }
+    let n = m.links[l].node
+    if n != NONE {
+        if m.nodes[n].out == l { m.nodes[n].out = NONE }
+        if m.nodes[n].inn == l { m.nodes[n].inn = NONE; m.nodes[n].inn_gone_at = m.now }
+    }
+    m.links[l].live = false
+    m.links[l].node = NONE
+    m.links[l].tx = std.bytes.Bytes.new()
+    m.links[l].rx = std.bytes.Bytes.new()
+}
+
+/// Now we know who is at the other end of a link that was opened from there.
+fn Mesh.bind(mut m: Mesh, l: u64, i: u64) {
+    m.cut(m.nodes[i].inn)
+    m.nodes[i].inn = l
+    m.links[l].node = i
+    m.log(VERBOSE, "Bound cluster node ${m.called(i)} to connection of client ${m.links[l].peer}")
+}
+
+/// Another member has connected to us.
+pub fn Mesh.come(mut m: Mesh, peer: str, own: str) -> u64 {
+    let l = m.link(NONE, true)
+    m.links[l].peer = peer.clone()
+    m.links[l].own = own.clone()
+    l
+}
+
+/// A link we wanted is there.
+pub fn Mesh.reached(mut m: Mesh, l: u64, ver: u64, peer: str, own: str) {
+    if l >= m.links.len() || !m.links[l].live || m.links[l].ver != ver { return }
+    m.links[l].open = true
+    m.links[l].peer = peer.clone()
+    m.links[l].own = own.clone()
+    let i = m.links[l].node
+    let owed = m.nodes[i].ping_sent
+    m.ping(l, if m.is(i, MEET) { K_MEET } else { K_PING })
+    // An answer that was owed before is still owed since then.
+    if owed != 0 { m.nodes[i].ping_sent = owed }
+}
+
+/// A link has ended, or did not come about.
+pub fn Mesh.lost(mut m: Mesh, l: u64, ver: u64) {
+    if l >= m.links.len() || !m.links[l].live || m.links[l].ver != ver { return }
+    let i = m.links[l].node
+    if !m.links[l].open && i != NONE && m.nodes[i].ping_sent == 0 { m.nodes[i].ping_sent = m.now }
+    m.cut(l)
+}
+
+// ---- slots ----
+
+pub fn has_bit(d: [u8], j: u64) -> bool { (d[j >> 3] >> (j & 7).to_u8()) & 1 != 0 }
+fn set_bit(mut b: std.bytes.Bytes, j: u64) { b.set(j >> 3, b.byte(j >> 3) | (1u8 << (j & 7).to_u8())) }
+fn clear_bit(mut b: std.bytes.Bytes, j: u64) { b.set(j >> 3, b.byte(j >> 3) & (255u8 ^ (1u8 << (j & 7).to_u8()))) }
+
+/// Gives a slot that nobody has to a member.
+fn Mesh.give(mut m: Mesh, i: u64, j: u64) {
+    if m.owner[j] != NONE { return }
+    m.owner[j] = i
+    set_bit(mut m.nodes[i].slots, j)
+    m.nodes[i].count += 1
+    if m.nodes[i].count == 1 {
+        // Spare replicas may come here once anybody has some.
+        for n in m.nodes { if n.live && n.boss != NONE { m.nodes[i].flags = m.nodes[i].flags | REFUGE; break } }
+    }
+    clear_bit(mut m.unsure, j)
+    m.redraw = true
+}
+
+fn Mesh.take(mut m: Mesh, j: u64) {
+    let i = m.owner[j]
+    if i == NONE { return }
+    m.owner[j] = NONE
+    clear_bit(mut m.nodes[i].slots, j)
+    m.nodes[i].count -= 1
+    clear_bit(mut m.unsure, j)
+    m.redraw = true
+}
+
+/// Takes all slots from a member, and says how many that were.
+fn Mesh.clear_slots(mut m: Mesh, i: u64) -> u64 {
+    let n = m.nodes[i].count
+    if n > 0 { for j in 0..SLOTS { if m.owner[j] == i { m.take(j) } } }
+    n
+}
+
+/// Whether nobody can be said to have a slot.
+fn Mesh.unclaimed(m: Mesh, j: u64) -> bool { m.owner[j] == NONE || has_bit(m.unsure, j) }
+
+/// The slots of a member as pairs of first and last.
+pub fn Mesh.spans(m: Mesh, i: u64) -> Vec<(u64, u64)> {
+    let v: Vec<(u64, u64)> = []
+    let left = m.nodes[i].count
+    let j: u64 = 0
+    while left > 0 {
+        if (j & 7) == 0 && m.nodes[i].slots.byte(j >> 3) == 0 { j += 8; continue }
+        if m.owner[j] != i { j += 1; continue }
+        let from = j
+        while j < SLOTS && m.owner[j] == i { j += if (j & 7) == 0 && m.nodes[i].slots.byte(j >> 3) == 255 { 8 } else { 1 } }
+        v.push((from, j - 1))
+        left -= j - from
+    }
+    v
+}
+
+// ---- epochs ----
+
+fn Mesh.top_epoch(m: Mesh) -> u64 {
+    let top = m.epoch
+    for n in m.nodes { if n.live && n.epoch > top { top = n.epoch } }
+    top
+}
+
+/// Takes a higher epoch than anybody has, without asking. For slots that are ours because somebody says so.
+fn Mesh.bump(mut m: Mesh) -> bool {
+    if m.nodes[ME].epoch != 0 && m.nodes[ME].epoch == m.top_epoch() { return false }
+    m.epoch += 1
+    m.nodes[ME].epoch = m.epoch
+    m.save(true)
+    m.all = true
+    m.log(NOTICE, "New configEpoch set to ${m.epoch}")
+    true
+}
+
+fn Mesh.save(mut m: Mesh, sync: bool) { m.dirty = true; if sync { m.sync = true } }
+
+// ---- members that are to be forgotten ----
+
+fn Mesh.bar(mut m: Mesh, name: str, secs: i64) {
+    let until = m.now + secs * 1000
+    for i in 0..m.barred.len() { if m.barred[i].0 == name { m.barred[i].1 = until; return } }
+    m.barred.push((name.clone(), until))
+}
+
+fn Mesh.is_barred(mut m: Mesh, name: str) -> bool {
+    let now = m.now
+    m.barred.retain { b => b.1 >= now }
+    for b in m.barred { if b.0 == name { return true } }
+    false
+}
+
+// ---- ourselves ----
+
+/// Has what somebody has set take effect. Others hear of it with the next message.
+pub fn Mesh.settle_terms(mut m: Mesh) {
+    let t = m.t.clone()
+    let was = m.nodes[ME].flags
+    m.nodes[ME].flags = (was & ~NOFAILOVER) | (if t.no_failover { NOFAILOVER } else { 0 }) | EXTRAS | LIGHT | LIGHT_MORE
+    m.nodes[ME].port = t.port
+    m.nodes[ME].tls = t.tls_port
+    m.nodes[ME].bus = t.bus
+    m.nodes[ME].host = t.host.clone()
+    m.nodes[ME].human = t.human.clone()
+    m.nodes[ME].zone = t.zone.clone()
+    m.nodes[ME].v4 = t.v4.clone()
+    m.nodes[ME].v6 = t.v6.clone()
+    m.nodes[ME].client_port = t.client_port
+    m.nodes[ME].client_tls = t.client_tls
+    if t.ip.len() > 0 { m.nodes[ME].ip = t.ip.clone() }
+    m.act = true
+    m.save(false)
+}
+
+/// The address others know us by is not set any more.
+pub fn Mesh.forget_ip(mut m: Mesh) { m.nodes[ME].ip = "" }
+
+/// Puts a member and its shard together.
+fn Mesh.set_shard(mut m: Mesh, i: u64, shard: str) {
+    // A replica is where its primary is, whatever it says.
+    if m.is(i, REPLICA) && m.nodes[m.lead_of(i)].shard != shard {
+        m.log(NOTICE, "Shard id $shard update request for node id ${m.nodes[i].name} diverges from existing primary shard id ${m.nodes[m.lead_of(i)].shard}, rejecting!")
+        return
+    }
+    if m.nodes[i].shard != shard { m.nodes[i].shard = shard.clone(); m.save(false) }
+    if i != ME && m.nodes[ME].boss == i && m.nodes[ME].shard != shard { m.nodes[ME].shard = shard.clone(); m.save(true) }
+}

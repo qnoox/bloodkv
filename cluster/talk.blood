@@ -1,0 +1,513 @@
+/// What to make of what other members say.
+namespace cluster
+
+/// Takes in bytes from a link. One that talks nonsense is ended.
+pub fn Mesh.hear(mut m: Mesh, l: u64, ver: u64, d: [u8]) {
+    if l >= m.links.len() || !m.links[l].live || m.links[l].ver != ver { return }
+    m.links[l].rx.push_bytes(d)
+    let at: u64 = 0
+    while m.links[l].live && m.links[l].ver == ver {
+        let n = next_len(m.links[l].rx.view_of()[at..m.links[l].rx.len()], if m.links[l].node == NONE { MOST_STRANGE } else { MOST })
+        if n == NONE { m.log(WARNING, "Bad message length or signature received on the Cluster bus from ${m.links[l].peer}"); m.cut(l); return }
+        if n == 0 || m.links[l].rx.len() - at < n { break }
+        // Many messages may be waiting, and they are short.
+        let d = engine.own(m.links[l].rx.view_range(at, at + n))
+        at += n
+        m.take_in(l, d)
+    }
+    if m.links[l].live && m.links[l].ver == ver { m.links[l].rx.consume(at) }
+}
+
+/// Whom a message is from, if we know that.
+fn Mesh.sender(mut m: Mesh, l: u64, d: [u8]) -> u64 {
+    let i = m.links[l].node
+    if i != NONE && !m.is(i, GREETING) { return i }
+    let who = m.find(d[H_SENDER..H_SENDER + 40]) ?? NONE
+    if who == ME { return NONE }
+    if who != NONE && i == NONE { m.bind(l, who) }
+    who
+}
+
+fn Mesh.take_in(mut m: Mesh, l: u64, d: [u8]) {
+    let word = num(d, 12, 2)
+    let kind = word & ~SHORT
+    let short = (word & SHORT) != 0
+    if kind < KINDS { m.got[kind] += 1; m.count_bytes(kind, d.len(), 1) }
+    if m.deaf == -2 || m.deaf == kind.to_i64() {
+        m.log(WARNING, "Dropping packet of type ${kind_name(kind)} that matches debug drop filter")
+        if m.rude { m.cut(l) }
+        return
+    }
+    if !sound(d, kind, short) { m.log(WARNING, "Received invalid ${kind_name(kind)} packet of length ${d.len()}"); return }
+    if short {
+        let i = m.links[l].node
+        // What this is about nobody can tell from somebody who has not said a name.
+        if i == NONE || m.is(i, GREETING) { m.log(NOTICE, "Closing link that sent a lightweight message of type ${kind_name(kind)} as its first message on the link"); m.cut(l); return }
+        m.nodes[i].heard_at = m.now
+        if kind != K_MODULE { m.pass_on(d[SHORT_HEAD..d.len()], kind) }
+        return
+    }
+    let who = m.sender(l, d)
+    let flags = num(d, H_FLAGS, 2).to_u32()
+    let marks = d[H_MARKS]
+    let leads = d[H_BOSS] == 0
+    let epoch = num(d, 24, 8)
+    if (marks & MARK_EXTRAS) != 0 { m.links[l].extras = true }
+    let (was_replica, was_primary) = (who != NONE && m.is(who, REPLICA), who != NONE && m.is(who, PRIMARY))
+    if who != NONE {
+        let kept = m.nodes[who].flags & ~(LIGHT | LIGHT_MORE | ORPHAN)
+        m.nodes[who].flags = kept | (flags & (LIGHT | LIGHT_MORE | ORPHAN)) | (if m.links[l].extras { EXTRAS } else { 0 })
+        m.nodes[who].heard_at = m.now
+        if !m.is(who, GREETING) { m.note_state(who, d, leads, epoch, marks) }
+    }
+    match kind {
+        K_PING | K_PONG | K_MEET => m.take_ping(l, who, d, kind, flags, leads, epoch, was_primary, was_replica)
+        K_FAIL => {
+            if who == NONE { m.log(NOTICE, "Ignoring FAIL message from unknown node"); return }
+            let i = m.find(d[HEAD..HEAD + 40]) ?? NONE
+            if i == NONE || m.is(i, FAILED | MYSELF) { return }
+            m.log(NOTICE, "FAIL message received from ${m.called(who)} about ${m.called(i)}")
+            m.fail(i)
+        }
+        K_PUBLISH | K_SPUBLISH => if who != NONE { m.pass_on(d[HEAD..d.len()], kind) }
+        K_ASK_VOTE => if who != NONE { m.vote_for(who, d) }
+        K_VOTE => if who != NONE && m.votes(who) && num(d, 16, 8) >= m.bid { m.votes += 1; m.haste = true }
+        K_HANDOVER => {
+            if who == NONE || m.nodes[who].boss != ME { return }
+            m.reset_handover()
+            m.mf_end = m.now + m.t.handover
+            m.mf_to = who
+            m.deeds.push(.Hold { until: m.now + m.t.handover * 2 })
+            m.log(NOTICE, "Manual failover requested by replica ${m.called(who)}.")
+            // The answer has to say how much there was when changes stopped. Whoever holds them back asks for it.
+        }
+        K_UPDATE => {
+            let e = num(d, HEAD, 8)
+            let i = m.find(d[HEAD + 8..HEAD + 48]) ?? NONE
+            if who == NONE || i == NONE || m.nodes[i].epoch >= e { return }
+            m.log(NOTICE, "Processing UPDATE message received from ${m.called(who)} about node ${m.called(i)}. old configEpoch ${m.nodes[i].epoch}, new configEpoch $e")
+            if i == ME { m.log(NOTICE, "Discarding UPDATE message about myself."); return }
+            if m.is(i, REPLICA) { m.raise(i) }
+            m.nodes[i].epoch = e
+            m.save(true)
+            m.take_slots(i, e, d[HEAD + 48..HEAD + 48 + BITS])
+        }
+        _ => {}
+    }
+}
+
+/// Changes from clients are held back now: tells the replica that wants to take over how much there is.
+pub fn Mesh.held(mut m: Mesh) {
+    if m.mf_end == 0 || m.mf_to == NONE { return }
+    m.ping(m.nodes[m.mf_to].out, K_PING)
+}
+
+fn Mesh.pass_on(mut m: Mesh, d: [u8], kind: u64) {
+    let n = num(d, 0, 4)
+    m.deeds.push(.Say { chan: engine.own(d[8..8 + n]), msg: engine.own(d[8 + n..d.len()]), shard: kind == K_SPUBLISH })
+}
+
+/// Epochs and how much data the sender has.
+fn Mesh.note_state(mut m: Mesh, who: u64, d: [u8], leads: bool, epoch: u64, marks: u8) {
+    let now = num(d, 16, 8)
+    // Epochs count takeovers. One that is near the end of all numbers is no epoch, and would leave us none.
+    if now < 1u64 << 62 && now > m.epoch { m.epoch = now }
+    if leads && epoch > m.nodes[who].epoch && epoch < 1u64 << 62 {
+        m.nodes[who].epoch = epoch
+        m.save(true)
+        if m.bid_at != 0 && m.asked && epoch >= m.bid {
+            m.bid_at = 0
+            m.log(WARNING, "Failover election in progress for epoch ${m.bid}, but received a claim from node ${m.called(who)} with an equal or higher epoch $epoch. Resetting the election since we cannot win an election in the past.")
+            m.haste = true
+        }
+    }
+    m.nodes[who].offset = num(d, 32, 8)
+    if m.mf_end != 0 && m.nodes[ME].boss == who && (marks & MARK_HELD) != 0 && m.mf_offset.is_none() {
+        m.mf_offset = .Some(m.nodes[who].offset)
+        m.haste = true
+        m.log(NOTICE, "Received replication offset for paused primary manual failover: ${m.nodes[who].offset}")
+    }
+}
+
+/// The address and ports that a message gives for its sender. Empty addresses are seen on the link.
+fn Mesh.address_in(m: Mesh, l: u64, d: [u8]) -> (str, u64, u64, u64) {
+    let said = text_of(d[H_IP..H_IP + 46])
+    let ip = if said.len() > 0 && is_ip(said) { std.text.from_utf8_lossy(said) } else { m.links[l].peer.clone() }
+    let (a, b) = (num(d, 10, 2), num(d, H_PORT2, 2))
+    if m.t.tls { (ip, b, a, num(d, H_BUS, 2)) } else { (ip, a, b, num(d, H_BUS, 2)) }
+}
+
+/// A member is somewhere else than we thought.
+fn Mesh.move_to(mut m: Mesh, i: u64, ip: str, port: u64, tls: u64, bus: u64) {
+    m.nodes[i].ip = ip.clone()
+    m.nodes[i].port = port
+    m.nodes[i].tls = tls
+    m.nodes[i].bus = bus
+    m.cut(m.nodes[i].out)
+    m.nodes[i].flags = m.nodes[i].flags & ~NOADDR
+    m.log(NOTICE, "Address updated for node ${m.called(i)}, now $ip:${m.door(i)}")
+    if m.nodes[ME].boss == i { m.follow(i, false) }
+    m.act = true
+    m.save(false)
+}
+
+fn Mesh.check_address(mut m: Mesh, i: u64, l: u64, d: [u8]) {
+    if m.nodes[i].out == l { return }
+    let (ip, port, tls, bus) = m.address_in(l, d)
+    let n = m.nodes[i]
+    if n.ip == ip && n.port == port && n.tls == tls && n.bus == bus { return }
+    m.move_to(i, ip, port, tls, bus)
+}
+
+fn Mesh.take_ping(mut m: Mesh, l: u64, who: u64, d: [u8], kind: u64, flags: u32, leads: bool, epoch: u64, was_primary: bool, was_replica: bool) {
+    let ver = m.links[l].ver
+    if kind != K_PONG {
+        // Where they reach us tells us our own address.
+        if (kind == K_MEET || m.nodes[ME].ip.len() == 0) && m.t.ip.len() == 0 && m.links[l].own.len() > 0 && m.links[l].own != m.nodes[ME].ip {
+            m.nodes[ME].ip = m.links[l].own.clone()
+            m.log(NOTICE, "IP address for this node updated to ${m.nodes[ME].ip}")
+            m.save(false)
+        }
+        if kind == K_MEET && who == NONE && !d[H_SENDER..H_SENDER + 40].eq(m.nodes[ME].name) {
+            if m.links[l].node == NONE {
+                let (ip, port, tls, bus) = m.address_in(l, d)
+                let name = m.new_name()
+                let i = m.add(name, GREETING | (if m.links[l].extras { EXTRAS } else { 0 }))
+                m.nodes[i].ip = ip
+                m.nodes[i].port = port
+                m.nodes[i].tls = tls
+                m.nodes[i].bus = bus
+                m.bind(l, i)
+                m.save(false)
+            }
+            m.gossip(l, who, d)
+        } else if kind == K_MEET && who != NONE && m.nodes[who].out != NONE && m.nodes[who].out != l && m.now - m.nodes[who].born > m.patience() {
+            // It has begun anew, and what it knows of us is gone.
+            m.log(NOTICE, "Freeing outbound link to node ${m.called(who)} after receiving a MEET packet from this known node")
+            m.cut(m.nodes[who].out)
+        }
+        m.ping(l, K_PONG)
+    }
+    if who != NONE && m.is(who, MEET) { m.nodes[who].flags = m.nodes[who].flags & ~MEET; m.log(NOTICE, "Successfully completed handshake with ${m.called(who)}") }
+    let i = m.links[l].node
+    if !m.links[l].inbound {
+        if m.is(i, GREETING) {
+            if who != NONE {
+                m.check_address(who, l, d)
+                m.drop_node(i)
+                return
+            }
+            let name = d[H_SENDER..H_SENDER + 40]
+            // Somebody has told us to meet ourselves, or something that is no member.
+            if !is_name(name) || m.find(name).is_some() { m.drop_node(i); return }
+            m.rename(i, std.text.from_utf8_lossy(name))
+            m.nodes[i].flags = (m.nodes[i].flags & ~GREETING) | (flags & (PRIMARY | REPLICA))
+            if !m.is(i, PRIMARY | REPLICA) { m.nodes[i].flags = m.nodes[i].flags | PRIMARY }
+            m.save(false)
+        } else if !d[H_SENDER..H_SENDER + 40].eq(m.nodes[i].name) {
+            m.log(NOTICE, "PONG contains mismatching sender ID. About node ${m.called(i)} in shard ${m.nodes[i].shard} added ${m.now - m.nodes[i].born} ms ago, having flags ${m.nodes[i].flags}")
+            m.nodes[i].flags = m.nodes[i].flags | NOADDR
+            m.nodes[i].ip = ""
+            m.nodes[i].port = 0
+            m.nodes[i].tls = 0
+            m.nodes[i].bus = 0
+            m.cut(l)
+            // Whoever had this name is not there any more.
+            if !m.is(i, FAILED) { m.fail(i); m.tell_failed(m.nodes[i].name.clone()) }
+            m.act = true
+            m.save(false)
+            return
+        }
+    }
+    if who != NONE {
+        if ((m.nodes[who].flags ^ flags) & NOFAILOVER) != 0 { m.nodes[who].flags = m.nodes[who].flags ^ NOFAILOVER; m.save(false) }
+        if kind == K_PING && !m.is(who, GREETING) { m.check_address(who, l, d) }
+    }
+    if !m.links[l].live || m.links[l].ver != ver { return }
+    if !m.links[l].inbound && kind == K_PONG {
+        m.nodes[i].pong_at = m.now
+        m.nodes[i].ping_sent = 0
+        if m.is(i, DOUBT) { m.nodes[i].flags = m.nodes[i].flags & ~DOUBT; m.act = true; m.save(false) } else if m.is(i, FAILED) { m.unfail(i) }
+    }
+    if who == NONE { return }
+    if leads { if was_replica { m.raise(who) } } else if !m.note_boss(who, d, epoch, was_primary) { return }
+    let slots = d[H_SLOTS..H_SLOTS + BITS]
+    if leads && (was_replica || !m.nodes[who].slots.view_of().eq(slots)) {
+        m.take_slots(who, epoch, slots)
+        // Does it claim something that somebody else has got since?
+        for j in 0..SLOTS {
+            if slots[j >> 3] == m.nodes[who].slots.byte(j >> 3) || !has_bit(slots, j) { continue }
+            let i = m.owner[j]
+            if i == who || m.unclaimed(j) || m.nodes[i].epoch <= epoch { continue }
+            m.log(VERBOSE, "Node ${m.called(who)} has old slots configuration, sending an UPDATE message about ${m.called(i)}")
+            m.tell_update(m.nodes[who].out, i)
+            break
+        }
+    }
+    if m.is(ME, PRIMARY) && m.is(who, PRIMARY) && epoch == m.nodes[ME].epoch { m.part(who) }
+    m.gossip(l, who, d)
+    m.take_extras(who, d)
+}
+
+/// Two primaries with the same epoch: one of them takes another.
+fn Mesh.part(mut m: Mesh, who: u64) {
+    if m.nodes[who].epoch != m.nodes[ME].epoch || m.nodes[who].name <= m.nodes[ME].name { return }
+    m.epoch += 1
+    m.nodes[ME].epoch = m.epoch
+    m.save(true)
+    m.all = true
+    m.log(NOTICE, "configEpoch collision with node ${m.called(who)}. configEpoch set to ${m.epoch}")
+}
+
+/// The sender follows somebody. False when it says something that is not so any more.
+fn Mesh.note_boss(mut m: Mesh, who: u64, d: [u8], epoch: u64, was_primary: bool) -> bool {
+    let boss = m.find(d[H_BOSS..H_BOSS + 40]) ?? NONE
+    // Nobody follows itself.
+    if boss == who { return false }
+    if was_primary {
+        if boss != NONE && m.kin(boss, who) {
+            if m.epoch_of(who) > epoch || m.epoch_of(boss) > epoch {
+                m.log(NOTICE, "Ignore stale message from ${m.called(who)} in shard ${m.nodes[who].shard}; gossip config epoch: $epoch, current config epoch: ${std.num.max(m.epoch_of(who), m.epoch_of(boss))}")
+                return false
+            }
+            // It has lost against its replica, and the news of that has come from the loser first.
+            if m.is(boss, REPLICA) && boss != ME {
+                let n: u64 = 0
+                for j in 0..SLOTS { if m.owner[j] == who { m.take(j); m.give(boss, j); n += 1 } }
+                m.coming.for_each_mut { _, mut from => if from == who { from = boss } }
+                m.leaving.for_each_mut { _, mut to => if to == who { to = boss } }
+                m.raise(boss)
+                m.nodes[boss].epoch = epoch
+                if n > 0 { m.log(NOTICE, "A failover occurred in shard ${m.nodes[who].shard}; node ${m.called(who)} lost $n slot(s) and failed over to node ${m.called(boss)} with a config epoch of $epoch") }
+            }
+        } else {
+            let n = m.clear_slots(who)
+            m.log(NOTICE, "Node ${m.called(who)} is no longer primary of shard ${m.nodes[who].shard}; removed all $n slot(s) it used to own")
+            if boss != NONE { m.log(NOTICE, "Node ${m.called(who)} is now part of shard ${m.nodes[boss].shard}") }
+        }
+        if m.nodes[who].count > 0 { let _ = m.clear_slots(who) }
+        m.nodes[who].flags = (m.nodes[who].flags & ~(PRIMARY | REFUGE)) | REPLICA
+        m.act = true
+        m.redraw = true
+        m.save(true)
+    }
+    if boss != NONE && m.nodes[who].boss != boss {
+        m.log(NOTICE, "Node ${m.called(who)} is now a replica of node ${m.called(boss)} in shard ${m.nodes[boss].shard}")
+        m.tie(who, boss)
+        m.redraw = true
+        let mine = m.nodes[ME].boss
+        if mine != NONE && m.nodes[mine].boss != NONE && m.nodes[mine].boss != ME {
+            let top = m.nodes[mine].boss
+            m.log(NOTICE, "I'm a sub-replica! Reconfiguring myself as a replica of ${m.nodes[top].name} from ${m.nodes[mine].name}")
+            m.set_boss(top, true, !m.kin(top, ME))
+            m.all = true
+        }
+        let shard = m.nodes[boss].shard.clone()
+        m.set_shard(who, shard)
+        m.save(false)
+    }
+    true
+}
+
+/// The slots that a primary has, in the epoch it has got them.
+fn Mesh.take_slots(mut m: Mesh, who: u64, epoch: u64, slots: [u8]) {
+    let mine = m.lead_of(ME)
+    let kin = m.kin(who, ME)
+    let (all, lost): (u64, u64) = (0, 0)
+    let next = false
+    // Slots that change hands, for the log.
+    let (from, to, whose) = (NONE, NONE, NONE)
+    for k in 0..BITS {
+        all += slots[k].popcount().to_u64()
+        if slots[k] == m.nodes[who].slots.byte(k) && m.unsure.byte(k) == 0 { continue }
+        for j in k * 8..k * 8 + 8 {
+            let old = m.owner[j]
+            // One that it does not have any more may have moved to somebody we have not heard from yet.
+            if !has_bit(slots, j) { if old == who { set_bit(mut m.unsure, j) }; continue }
+            if old == who { clear_bit(mut m.unsure, j); continue }
+            if !m.unclaimed(j) && m.nodes[old].epoch >= epoch { continue }
+            if !m.unclaimed(j) && !m.kin(old, who) {
+                if from != NONE && (whose != old || j != to + 1) { m.log_move(from, to, whose, who); from = NONE }
+                if from == NONE { from = j; whose = old }
+                to = j
+            }
+            if old == mine { next = true; lost += 1 }
+            if m.leaving.contains(j) && !kin { m.log(NOTICE, "Slot $j is no longer being migrated to another node."); let _ = m.leaving.remove(j) }
+            let source = m.coming.lookup(j) ?? NONE
+            if source != NONE && source != who {
+                if m.kin(who, source) { m.coming.insert(j, who) } else { m.log(NOTICE, "Slot $j is no longer being imported from node ${m.called(source)} in shard ${m.nodes[source].shard}."); let _ = m.coming.remove(j) }
+            }
+            m.take(j)
+            m.give(who, j)
+            m.act = true
+            m.save(true)
+        }
+    }
+    if from != NONE { m.log_move(from, to, whose, who) }
+    if m.leaving.len() + m.coming.len() > 0 { m.follow_moves(who, epoch, slots) }
+    if !next && m.nodes[ME].boss != who && all == 0 && m.nodes[ME].count == 0 && m.epoch_of(ME) < epoch && kin { next = true }
+    if !next || m.nodes[mine].count > 0 { return }
+    if m.t.migrate || kin {
+        m.log(NOTICE, "Configuration change detected. Reconfiguring myself as a replica of node ${m.called(who)} in shard ${m.nodes[who].shard}")
+        m.set_boss(who, !kin, !kin)
+        m.all = true
+    } else if m.is(ME, PRIMARY) && all >= lost {
+        m.log(NOTICE, "My last slot was migrated to node ${m.called(who)} in shard ${m.nodes[who].shard}. I am now an empty primary.")
+    }
+}
+
+/// Slots that are on their way, and that the sender does not claim.
+fn Mesh.follow_moves(mut m: Mesh, who: u64, epoch: u64, slots: [u8]) {
+    for j in m.leaving.keys() {
+        let goal = m.leaving.lookup(j) ?? who
+        if has_bit(slots, j) || goal == who || (m.nodes[goal].epoch >= epoch && !m.is(goal, REPLICA)) || !m.kin(goal, who) { continue }
+        m.log(VERBOSE, "Failover occurred in migration target. Slot $j is now being migrated to node ${m.called(who)} in shard ${m.nodes[who].shard}.")
+        m.leaving.insert(j, who)
+        m.act = true
+        m.redraw = true
+        m.save(true)
+    }
+    if !m.is(ME, PRIMARY) { return }
+    let bump = false
+    for j in m.coming.keys() {
+        if has_bit(slots, j) || m.coming.lookup(j) != .Some(who) { continue }
+        // It has given the slot away while we got it from there: to us, then.
+        m.log(NOTICE, "Slot $j is no longer being imported from node ${m.called(who)} in shard ${m.nodes[who].shard}; Clear my importing source for the slot.")
+        let _ = m.coming.remove(j)
+        if m.owner[j] != ME { m.take(j); m.give(ME, j); bump = true }
+        m.act = true
+        m.redraw = true
+        m.save(true)
+    }
+    if bump { let _ = m.bump() }
+}
+
+fn Mesh.log_move(mut m: Mesh, from: u64, to: u64, old: u64, new: u64) {
+    m.log(NOTICE, "Slot range [$from, $to] is migrated from node ${m.called(old)} in shard ${m.nodes[old].shard} to node ${m.called(new)} in shard ${m.nodes[new].shard}.")
+}
+
+/// What the sender thinks of others.
+fn Mesh.gossip(mut m: Mesh, l: u64, who: u64, d: [u8]) {
+    let n = num(d, H_COUNT, 2)
+    for k in 0..n { if !is_name(d[HEAD + k * RUMOR..HEAD + k * RUMOR + 40]) { m.log(WARNING, "Node ${if who != NONE { m.called(who) } else { m.links[l].peer.clone() }} gossiped nodes with invalid IDs."); return } }
+    for k in 0..n {
+        let at = HEAD + k * RUMOR
+        let name = d[at..at + 40]
+        let pong = num(d, at + 44, 4).to_i64() * 1000
+        let said = text_of(d[at + 48..at + 94])
+        let (a, bus, flags, b) = (num(d, at + 94, 2), num(d, at + 96, 2), num(d, at + 98, 2).to_u32(), num(d, at + 100, 2))
+        let (port, tls) = if m.t.tls { (b, a) } else { (a, b) }
+        let bad = (flags & (FAILED | DOUBT)) != 0
+        let usable = (flags & NOADDR) == 0 && said.len() > 0 && is_ip(said)
+        if m.find(name) is .Some(i) {
+            if i == ME || who == NONE { continue }
+            if bad {
+                if m.votes(who) && m.note_report(i, who) { m.log(VERBOSE, "Node ${m.called(who)} reported node ${m.called(i)} as not reachable.") }
+                m.give_up_on(i)
+                continue
+            }
+            if m.take_back(i, who) { m.log(VERBOSE, "Node ${m.called(who)} reported node ${m.called(i)} is back online.") }
+            // It has answered somebody else: that will do for us, too.
+            if !m.is(i, GREETING | MEET | DOUBT | FAILED) && m.nodes[i].ping_sent == 0 && m.reports_on(i) == 0 && pong <= m.now + 500 && pong > m.nodes[i].pong_at { m.nodes[i].pong_at = pong }
+            if m.is(i, FAILED | DOUBT) && usable {
+                let ip = std.text.from_utf8_lossy(said)
+                let x = m.nodes[i]
+                if x.ip != ip || x.port != port || x.tls != tls || x.bus != bus { m.move_to(i, ip, port, tls, bus) }
+            }
+            continue
+        }
+        // Somebody new. Only a member may bring others along.
+        if who == NONE || !usable || bus == 0 || m.known >= 20_000 { continue }
+        let name = std.text.from_utf8_lossy(name)
+        if m.is_barred(name) { continue }
+        let i = m.add(name, flags & (PRIMARY | REPLICA | DOUBT | FAILED | NOFAILOVER))
+        m.nodes[i].ip = std.text.from_utf8_lossy(said)
+        m.nodes[i].port = port
+        m.nodes[i].tls = tls
+        m.nodes[i].bus = bus
+        m.save(false)
+    }
+}
+
+/// Names and other things that came after the gossip.
+fn Mesh.take_extras(mut m: Mesh, who: u64, d: [u8]) {
+    let name = m.nodes[who].name.clone()
+    let (host, human, zone, v4, v6, shard) = ("", "", "", "", "", "")
+    let (port, tls): (u64, u64) = (0, 0)
+    let at = HEAD + num(d, H_COUNT, 2) * RUMOR
+    let n = if (d[H_MARKS] & MARK_EXTRAS) != 0 { num(d, H_EXTRAS, 2) } else { 0 }
+    for _ in 0..n {
+        let size = num(d, at, 4)
+        let x = d[at + 8..at + size]
+        let t = text_of(x)
+        match num(d, at + 4, 2) {
+            X_HOST => if is_host(t) { host = std.text.from_utf8_lossy(t) }
+            X_HUMAN => if is_human(t) { human = std.text.from_utf8_lossy(t) }
+            X_ZONE => if is_human(t) { zone = std.text.from_utf8_lossy(t) }
+            X_V4 => if is_ip(t) { v4 = std.text.from_utf8_lossy(t) }
+            X_V6 => if is_ip(t) { v6 = std.text.from_utf8_lossy(t) }
+            X_PORT => if x.len() >= 2 { port = num(x, 0, 2) }
+            X_TLS => if x.len() >= 2 { tls = num(x, 0, 2) }
+            X_SHARD => if x.len() >= 40 && is_name(x[0..40]) { shard = std.text.from_utf8_lossy(x[0..40]) }
+            X_FORGOTTEN => if x.len() >= 48 {
+                // Nobody can have us forget ourselves or whom we copy from.
+                let i = m.find(x[0..40]) ?? NONE
+                if i != NONE && i != ME && m.nodes[ME].boss != i {
+                    m.bar(m.nodes[i].name.clone(), std.num.min(num(x, 40, 8), 86_400 * 365).to_i64())
+                    m.drop_node(i)
+                    m.act = true
+                    m.save(false)
+                }
+            }
+            _ => {}
+        }
+        at += size
+    }
+    // It may have had itself forgotten.
+    if !m.nodes[who].live || m.nodes[who].name != name { return }
+    let x = m.nodes[who]
+    let news = x.host != host || x.human != human || x.zone != zone || x.v4 != v4 || x.v6 != v6 || x.client_port != port || x.client_tls != tls
+    if news {
+        m.nodes[who].host = host
+        m.nodes[who].human = human
+        m.nodes[who].zone = zone
+        m.nodes[who].v4 = v4
+        m.nodes[who].v6 = v6
+        m.nodes[who].client_port = port
+        m.nodes[who].client_tls = tls
+        m.save(false)
+    }
+    if shard.len() == 0 { shard = m.nodes[m.lead_of(who)].shard.clone() }
+    m.set_shard(who, shard)
+}
+
+// ---- votes ----
+
+fn Mesh.deny(mut m: Mesh, who: u64, why: str) { m.log(WARNING, "Failover auth denied to ${m.called(who)}$why") }
+
+/// A replica wants to take over. Every primary has one vote in an epoch.
+fn Mesh.vote_for(mut m: Mesh, who: u64, d: [u8]) {
+    if !m.votes(ME) { return }
+    let (now, epoch) = (num(d, 16, 8), num(d, 24, 8))
+    let boss = m.nodes[who].boss
+    if !m.may_vote { m.deny(who, ": it is not safe to vote in this moment"); return }
+    if now < m.epoch { m.deny(who, ": reqEpoch ($now) < curEpoch(${m.epoch})"); return }
+    if m.voted == m.epoch { m.deny(who, ": already voted for epoch ${m.epoch}"); return }
+    if m.is(who, PRIMARY) { m.deny(who, " for epoch $now: it is a primary node"); return }
+    if boss == NONE { m.deny(who, " for epoch $now: I don't know its primary"); return }
+    if !m.is(boss, FAILED) && (d[H_MARKS] & MARK_FORCED) == 0 { m.deny(who, " for epoch $now: its primary is up"); return }
+    for j in 0..SLOTS {
+        if !has_bit(d[H_SLOTS..H_SLOTS + BITS], j) || m.unclaimed(j) { continue }
+        let i = m.owner[j]
+        if m.nodes[i].epoch <= epoch { continue }
+        m.deny(who, ": slot $j epoch (${m.nodes[i].epoch}) > reqConfigEpoch ($epoch)")
+        m.log(VERBOSE, "Node ${m.called(who)} has old slots configuration, sending an UPDATE message about ${m.called(i)}")
+        m.tell_update(m.nodes[who].out, i)
+        return
+    }
+    m.voted = m.epoch
+    m.save(true)
+    let b = m.head(K_VOTE)
+    m.post(m.nodes[who].out, mut b)
+    m.log(NOTICE, "Failover auth granted to ${m.called(who)} for epoch ${m.epoch}")
+}

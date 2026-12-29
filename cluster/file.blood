@@ -1,0 +1,152 @@
+/// The file in which a member keeps what it knows of the others, in the form Valkey has it.
+namespace cluster
+
+pub fn Mesh.file(m: Mesh) -> str {
+    let s = std.bytes.Bytes.new()
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].live || m.is(i, GREETING) { continue }
+        s.push_str(m.describe(i, Facts {}, true))
+        s.push_byte('\n')
+    }
+    s.push_str("vars currentEpoch ${m.epoch} lastVoteEpoch ${m.voted}${if m.whole { "" } else { " strange 1" }}\n")
+    std.bytes.Bytes.into_str_lossy(move s)
+}
+
+/// What is wrong with the file.
+pub struct Torn { why: str }
+
+fn torn(line: str) -> Torn { Torn { why: "corrupted cluster config file \"$line\"" } }
+
+fn port_of(s: str) -> u64 fails { Torn } {
+    let n = engine.parse_uint(s) ?? { fail torn(s) }
+    if n > 65_535 { fail torn(s) }
+    n
+}
+
+/// The member with this name, which comes later in the file if it is not there yet.
+fn Mesh.meant(mut m: Mesh, name: str) -> u64 {
+    if m.find(name) is .Some(i) { return i }
+    m.add(name, 0)
+}
+
+/// Reads what `file` has written.
+pub fn Mesh.load(text: str, now: i64, seed: u64, t: Terms) -> Mesh fails { Torn } {
+    let me = ""
+    for line in text.split("\n") {
+        let w = line.split(" ")
+        if w.len() < 8 { continue }
+        for f in w[2].split(",") { if f == "myself" { if me.len() > 0 { fail torn(line.clone()) }; me = w[0].clone() } }
+    }
+    if !is_name(me) { fail Torn { why: "the cluster config file does not say who I am" } }
+    let m = Mesh.new(me, "", now, seed, t)
+    m.nodes[ME].flags = MYSELF
+    m.nodes[ME].ip = ""
+    let seen: Map<str, bool> = Map.new()
+    for line in text.split("\n") {
+        let line = line.trim().clone()
+        if line.len() == 0 { continue }
+        let w: Vec<str> = []
+        for x in line.split(" ") { if x.len() > 0 { w.push(x.clone()) } }
+        if w[0] == "vars" {
+            if w.len() % 2 == 0 { fail torn(line) }
+            for k in 0..w.len() / 2 {
+                let n = engine.parse_uint(w[k * 2 + 2]) ?? { fail torn(line) }
+                if w[k * 2 + 1] == "currentEpoch" { m.epoch = n } else if w[k * 2 + 1] == "lastVoteEpoch" { m.voted = n } else if w[k * 2 + 1] == "strange" { m.whole = n == 0 }
+            }
+            continue
+        }
+        if w.len() < 8 || !is_name(w[0]) || seen.contains(w[0]) { fail torn(line) }
+        seen.insert(w[0].clone(), true)
+        let i = m.meant(w[0])
+        m.load_line(i, w, line)?
+    }
+    if !m.is(ME, PRIMARY | REPLICA) { m.nodes[ME].flags = m.nodes[ME].flags | PRIMARY }
+    // A replica is in the shard of its primary, whatever the file says.
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].boss != NONE {
+            let b = m.nodes[i].boss
+            if m.nodes[b].boss == i || b == i { fail Torn { why: "two members in the cluster config file follow each other" } }
+            m.nodes[i].shard = m.nodes[b].shard.clone()
+            m.nodes[i].epoch = 0
+        }
+        if m.nodes[i].shard.len() == 0 { let s = m.new_name(); m.nodes[i].shard = s }
+    }
+    m.epoch = std.num.max(m.epoch, m.top_epoch())
+    m.settle_terms()
+    m.dirty = false
+    m.log(NOTICE, "Node configuration loaded, I'm $me")
+    m
+}
+
+fn Mesh.load_line(mut m: Mesh, i: u64, w: Vec<str>, line: str) fails { Torn } {
+    let parts = w[1].split(",")
+    let (saw_port, saw_tls) = (false, false)
+    for k in 1..parts.len() {
+        let x = parts[k]
+        if k == 1 { if is_host(x) { m.nodes[i].host = x.clone() } else { fail torn(line) }; continue }
+        let kv = x.split("=")
+        if kv.len() != 2 || !is_human(kv[1]) && !is_ip(kv[1]) { fail torn(line) }
+        let v = kv[1].clone()
+        match kv[0] {
+            "shard-id" => { if !is_name(v) { fail torn(line) }; m.nodes[i].shard = v }
+            "nodename" => m.nodes[i].human = v
+            "tcp-port" => { m.nodes[i].port = port_of(v)?; saw_port = true }
+            "tls-port" => { m.nodes[i].tls = port_of(v)?; saw_tls = true }
+            "client-ipv4" => m.nodes[i].v4 = v
+            "client-ipv6" => m.nodes[i].v6 = v
+            "client-tcp-port" => m.nodes[i].client_port = port_of(v)?
+            "client-tls-port" => m.nodes[i].client_tls = port_of(v)?
+            "availability-zone" => m.nodes[i].zone = v
+            _ => fail torn(line)
+        }
+    }
+    let at = parts[0]
+    let colon = std.bytes.rfind_byte(at, ':') ?? { fail torn(line) }
+    if !is_ip(at[0..colon]) { fail torn(line) }
+    m.nodes[i].ip = at[0..colon].clone()
+    let rest = std.text.from_utf8_lossy(at[colon + 1..at.len()])
+    let ports = rest.split("@")
+    let p = port_of(ports[0])?
+    if saw_port { m.nodes[i].tls = p } else if saw_tls || !m.t.tls { m.nodes[i].port = p } else { m.nodes[i].tls = p }
+    m.nodes[i].bus = if ports.len() > 1 { port_of(ports[1])? } else { p + 10_000 }
+    for f in w[2].split(",") {
+        let bit = match f {
+            "myself" | "noflags" => 0
+            "master" | "primary" => PRIMARY
+            "slave" | "replica" => REPLICA
+            "fail?" => DOUBT
+            "fail" => { m.nodes[i].fail_at = m.now; FAILED }
+            "handshake" => GREETING
+            "noaddr" => { m.nodes[i].fail_at = m.now; NOADDR | FAILED }
+            "nofailover" => NOFAILOVER
+            _ => fail torn(line)
+        }
+        m.nodes[i].flags = m.nodes[i].flags | bit
+    }
+    if w[3] != "-" {
+        if !is_name(w[3]) { fail torn(line) }
+        let boss = m.meant(w[3])
+        m.tie(i, boss)
+    }
+    if w[4] != "0" { m.nodes[i].ping_sent = if i == ME { 0 } else { m.now } }
+    if w[5] != "0" { m.nodes[i].pong_at = m.now }
+    m.nodes[i].epoch = engine.parse_uint(w[6]) ?? { fail torn(line) }
+    for k in 8..w.len() {
+        let x = w[k]
+        if x.starts_with("[") {
+            // [12->-name] leaves for there, [12-<-name] comes from there.
+            let (n, sign) = (x.len(), x.find("-") ?? 0)
+            if sign < 2 || n < sign + 5 || !x.ends_with("]") || !is_name(x[sign + 3..n - 1]) { fail torn(line) }
+            let j = slot_arg(x[1..sign]) catch { engine.Bad { .. } => fail torn(line) }
+            let to = m.meant(x[sign + 3..n - 1].clone())
+            if x.byte(sign + 1) == '>' { m.leaving.insert(j, to) } else { m.coming.insert(j, to) }
+            continue
+        }
+        let r = x.split("-")
+        let from = slot_arg(r[0]) catch { engine.Bad { .. } => fail torn(line) }
+        let to = slot_arg(r[r.len() - 1]) catch { engine.Bad { .. } => fail torn(line) }
+        if r.len() > 2 { fail torn(line) }
+        let j = from
+        while j <= to { m.give(i, j); j += 1 }
+    }
+}

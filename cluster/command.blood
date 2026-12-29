@@ -1,0 +1,526 @@
+/// CLUSTER, and where to send clients whose keys are elsewhere.
+namespace cluster
+
+/// What the outer half knows about who is asking, and about our data.
+pub struct Facts {
+    tls: bool = false           // the client is on an encrypted connection
+    v6: bool = false            // it came over IPv6
+    v3: bool = false
+    caller: str = ""            // for the log
+    keys: u64 = 0               // that we have, in all
+    held: u64 = 0               // keys in the slot that this is about
+    boss: bool = false          // it is our primary that says so, not a client
+}
+
+/// The port that a client is to use.
+fn Mesh.client_door(m: Mesh, i: u64, f: Facts) -> u64 {
+    let n = m.nodes[i]
+    if f.tls { if n.client_tls != 0 { n.client_tls } else { n.tls } } else if n.client_port != 0 { n.client_port } else { n.port }
+}
+
+fn Mesh.client_ip(m: Mesh, i: u64, f: Facts) -> str {
+    let n = m.nodes[i]
+    let other = if f.v6 { n.v6.clone() } else { n.v4.clone() }
+    if other.len() > 0 { other } else { n.ip.clone() }
+}
+
+/// Where a client is told to go for the slots of a member.
+pub fn Mesh.endpoint(m: Mesh, i: u64, f: Facts) -> str {
+    match m.t.endpoint {
+        .Ip => m.client_ip(i, f)
+        .Host => if m.nodes[i].host.len() > 0 { m.nodes[i].host.clone() } else { "?" }
+        .Unknown => ""
+    }
+}
+
+/// `MOVED 12 10.0.0.1:6379` and the like.
+pub fn Mesh.elsewhere(m: Mesh, word: str, j: u64, i: u64, f: Facts) -> str { "$word $j ${m.endpoint(i, f)}:${m.client_door(i, f)}" }
+
+fn flag_names(f: u32) -> str {
+    let s = std.bytes.Bytes.new()
+    for x in [(MYSELF, "myself,"), (PRIMARY, "master,"), (REPLICA, "slave,"), (DOUBT, "fail?,"), (FAILED, "fail,"), (GREETING, "handshake,"), (NOADDR, "noaddr,"), (NOFAILOVER, "nofailover,")] { if (f & x.0) != 0 { s.push_str(x.1) } }
+    if s.len() == 0 { return "noflags" }
+    s.truncate(s.len() - 1)
+    std.bytes.Bytes.into_str_lossy(move s)
+}
+
+/// A member in one line, as CLUSTER NODES has it. The file has more, and what is only for clients less.
+fn Mesh.describe(m: Mesh, i: u64, f: Facts, file: bool) -> str {
+    let n = m.nodes[i]
+    let s = std.bytes.Bytes.new()
+    s.push_str(n.name)
+    if file { s.push_str(" ${n.ip}:${n.port}@${n.bus},${n.host}") } else {
+        s.push_str(" ${m.client_ip(i, f)}:${m.client_door(i, f)}@${n.bus}")
+        if n.host.len() > 0 { s.push_str(",${n.host}") }
+    }
+    if file {
+        if n.zone.len() > 0 { s.push_str(",availability-zone=${n.zone}") }
+        if n.client_tls != 0 { s.push_str(",client-tls-port=${n.client_tls}") }
+        if n.client_port != 0 { s.push_str(",client-tcp-port=${n.client_port}") }
+        if n.v6.len() > 0 { s.push_str(",client-ipv6=${n.v6}") }
+        if n.v4.len() > 0 { s.push_str(",client-ipv4=${n.v4}") }
+        if n.tls != 0 { s.push_str(",tls-port=${n.tls}") }
+        if n.human.len() > 0 { s.push_str(",nodename=${n.human}") }
+        s.push_str(",shard-id=${n.shard}")
+    }
+    s.push_str(" ${flag_names(n.flags)} ${if n.boss != NONE { m.nodes[n.boss].name.clone() } else { "-" }} ${n.ping_sent} ${n.pong_at} ${m.epoch_of(i)} ${if i == ME || (n.out != NONE && m.links[n.out].open) { "connected" } else { "disconnected" }}")
+    for x in m.spans(i) { s.push_str(if x.0 == x.1 { " ${x.0}" } else { " ${x.0}-${x.1}" }) }
+    if i == ME && m.leaving.len() + m.coming.len() > 0 {
+        for j in 0..SLOTS {
+            if m.leaving.get_view(j) is .Some(to) { s.push_str(" [$j->-${m.nodes[to].name}]") } else if m.coming.get_view(j) is .Some(from) { s.push_str(" [$j-<-${m.nodes[from].name}]") }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move s)
+}
+
+pub fn Mesh.nodes_text(m: Mesh, f: Facts) -> str {
+    let s = std.bytes.Bytes.new()
+    for i in 0..m.nodes.len() { if m.nodes[i].live { s.push_str(m.describe(i, f, false)); s.push_byte('\n') } }
+    std.bytes.Bytes.into_str_lossy(move s)
+}
+
+pub fn Mesh.info_text(m: Mesh) -> str {
+    let (ok, doubt, fail, d, x, vd, vx): (u64, u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0, 0)
+    for i in 0..m.nodes.len() {
+        let n = m.nodes[i]
+        if !n.live { continue }
+        let (is_out, is_doubt) = ((n.flags & FAILED) != 0, (n.flags & DOUBT) != 0)
+        if is_out { fail += n.count } else if is_doubt { doubt += n.count } else { ok += n.count }
+        if is_doubt { d += 1; if m.votes(i) { vd += 1 } }
+        if is_out { x += 1; if m.votes(i) { vx += 1 } }
+    }
+    let s = std.bytes.Bytes.new()
+    s.push_str("cluster_state:${if m.up { "ok" } else { "fail" }}\r\ncluster_slots_assigned:${ok + doubt + fail}\r\ncluster_slots_ok:$ok\r\ncluster_slots_pfail:$doubt\r\ncluster_slots_fail:$fail\r\ncluster_nodes_pfail:$d\r\ncluster_nodes_fail:$x\r\ncluster_voting_nodes_pfail:$vd\r\ncluster_voting_nodes_fail:$vx\r\ncluster_known_nodes:${m.known}\r\ncluster_size:${m.size}\r\ncluster_current_epoch:${m.epoch}\r\ncluster_my_epoch:${m.epoch_of(ME)}\r\n")
+    let all: u64 = 0
+    for k in 0..KINDS { if m.sent[k] > 0 { all += m.sent[k]; s.push_str("cluster_stats_messages_${kind_name(k)}_sent:${m.sent[k]}\r\n") } }
+    s.push_str("cluster_stats_messages_sent:$all\r\n")
+    all = 0
+    for k in 0..KINDS { if m.got[k] > 0 { all += m.got[k]; s.push_str("cluster_stats_messages_${kind_name(k)}_received:${m.got[k]}\r\n") } }
+    s.push_str("cluster_stats_messages_received:$all\r\n")
+    let b = m.bytes
+    s.push_str("cluster_stats_bytes_sent:${b[0]}\r\ncluster_stats_bytes_received:${b[1]}\r\ncluster_stats_pubsub_bytes_sent:${b[2]}\r\ncluster_stats_pubsub_bytes_received:${b[3]}\r\ncluster_stats_module_bytes_sent:${b[4]}\r\ncluster_stats_module_bytes_received:${b[5]}\r\ntotal_cluster_links_buffer_limit_exceeded:${m.full_links}\r\n")
+    std.bytes.Bytes.into_str_lossy(move s)
+}
+
+pub fn Mesh.reset_numbers(mut m: Mesh) {
+    for k in 0..KINDS { m.sent[k] = 0; m.got[k] = 0 }
+    m.bytes = [0; 6]
+    m.full_links = 0
+}
+
+fn Mesh.offset_of(m: Mesh, i: u64) -> u64 { if i == ME { m.offset } else { m.nodes[i].offset } }
+
+/// A replica that clients can read from.
+fn Mesh.ready(m: Mesh, i: u64) -> bool { !m.is(i, FAILED) && m.offset_of(i) != 0 }
+
+fn Mesh.slots_reply(m: Mesh, f: Facts, mut o: engine.Out) {
+    let at = o.b.len()
+    let n: u64 = 0
+    let j: u64 = 0
+    while j < SLOTS {
+        let i = m.owner[j]
+        let from = j
+        while j < SLOTS && m.owner[j] == i { j += 1 }
+        if i == NONE { continue }
+        let v = m.replicas(i)
+        v.retain { k => m.ready(k) }
+        o.arr(3 + v.len())
+        o.len(from)
+        o.len(j - 1)
+        m.place_reply(i, f, mut o)
+        for k in v { m.place_reply(k, f, mut o) }
+        n += 1
+    }
+    o.wrap(at, '*', n)
+}
+
+fn Mesh.place_reply(m: Mesh, i: u64, f: Facts, mut o: engine.Out) {
+    let x = m.nodes[i]
+    o.arr(4)
+    if m.t.endpoint is .Unknown { o.nil() } else { o.bulk(m.endpoint(i, f)) }
+    o.len(m.client_door(i, f))
+    o.bulk(x.name)
+    let (ip, host) = (!(m.t.endpoint is .Ip), !(m.t.endpoint is .Host) && x.host.len() > 0)
+    o.map((if ip { 1 } else { 0 }) + (if host { 1 } else { 0 }) + (if x.zone.len() > 0 { 1 } else { 0 }))
+    if ip { o.bulk("ip"); o.bulk(m.client_ip(i, f)) }
+    if host { o.bulk("hostname"); o.bulk(x.host) }
+    if x.zone.len() > 0 { o.bulk("availability-zone"); o.bulk(x.zone) }
+}
+
+fn Mesh.shards_reply(m: Mesh, f: Facts, mut o: engine.Out) {
+    let done: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    let at = o.b.len()
+    let n: u64 = 0
+    for i in 0..m.nodes.len() {
+        if done[i] || !m.nodes[i].live { continue }
+        let v: Vec<u64> = []
+        for k in i..m.nodes.len() { if m.nodes[k].live && !done[k] && m.kin(i, k) { v.push(k); done[k] = true } }
+        n += 1
+        o.map(3)
+        o.bulk("slots")
+        let spans: Vec<(u64, u64)> = []
+        for k in v { if m.nodes[k].count > 0 { spans = m.spans(k); break } }
+        o.arr(spans.len() * 2)
+        for x in spans { o.len(x.0); o.len(x.1) }
+        o.bulk("nodes")
+        o.arr(v.len())
+        for k in v { m.shard_member(k, f, mut o) }
+        o.bulk("id")
+        o.bulk(m.nodes[i].shard)
+    }
+    o.wrap(at, '*', n)
+}
+
+fn Mesh.shard_member(m: Mesh, i: u64, f: Facts, mut o: engine.Out) {
+    let x = m.nodes[i]
+    let offset = m.offset_of(i)
+    o.map(6 + (if x.port != 0 { 1 } else { 0 }) + (if x.tls != 0 { 1 } else { 0 }) + (if x.host.len() > 0 { 1 } else { 0 }) + (if x.zone.len() > 0 { 1 } else { 0 }))
+    o.bulk("id")
+    o.bulk(x.name)
+    if x.port != 0 { o.bulk("port"); o.len(if x.client_port != 0 { x.client_port } else { x.port }) }
+    if x.tls != 0 { o.bulk("tls-port"); o.len(if x.client_tls != 0 { x.client_tls } else { x.tls }) }
+    o.bulk("ip")
+    o.bulk(m.client_ip(i, f))
+    o.bulk("endpoint")
+    o.bulk(m.endpoint(i, f))
+    if x.host.len() > 0 { o.bulk("hostname"); o.bulk(x.host) }
+    o.bulk("role")
+    o.bulk(if m.is(i, REPLICA) { "replica" } else { "master" })
+    o.bulk("replication-offset")
+    o.len(offset)
+    o.bulk("health")
+    o.bulk(if m.is(i, FAILED) { "fail" } else if m.is(i, REPLICA) && offset == 0 { "loading" } else { "online" })
+    if x.zone.len() > 0 { o.bulk("availability-zone"); o.bulk(x.zone) }
+}
+
+fn Mesh.links_reply(m: Mesh, mut o: engine.Out) {
+    let at = o.b.len()
+    let n: u64 = 0
+    for i in 1..m.nodes.len() {
+        for l in [m.nodes[i].out, m.nodes[i].inn] {
+            if !m.nodes[i].live || l == NONE { continue }
+            let x = m.links[l]
+            n += 1
+            o.map(6)
+            o.bulk("direction")
+            o.bulk(if x.inbound { "from" } else { "to" })
+            o.bulk("node")
+            o.bulk(m.nodes[i].name)
+            o.bulk("create-time")
+            o.int(x.born)
+            o.bulk("events")
+            o.bulk(if !x.open { "" } else if x.tx.len() > 0 { "rw" } else { "r" })
+            o.bulk("send-buffer-allocated")
+            o.len(x.tx.cap())
+            o.bulk("send-buffer-used")
+            o.len(x.tx.len())
+        }
+    }
+    o.wrap(at, '*', n)
+}
+
+fn bad(msg: str) -> engine.Bad { engine.Bad { msg: "ERR $msg" } }
+
+/// The slot that somebody has typed.
+pub fn slot_arg(d: [u8]) -> u64 fails { engine.Bad } {
+    let n = engine.parse_int(d) ?? { fail bad("Invalid or out of range slot") }
+    if n < 0 || n >= SLOTS.to_i64() { fail bad("Invalid or out of range slot") }
+    n.to_u64()
+}
+
+fn Mesh.known_as(m: Mesh, d: [u8]) -> u64 fails { engine.Bad } { m.find(d) ?? { fail bad("Unknown node ${std.text.from_utf8_lossy(d)}") } }
+
+/// An IP address in its usual form, or nothing.
+pub fn plain_ip(d: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(d)
+    if !is_ip(d) || d.len() < 2 { return "" }
+    if !s.contains(":") {
+        let v = s.split(".")
+        if v.len() != 4 { return "" }
+        for x in v { let n = engine.parse_uint(x) ?? { return "" }; if n > 255 || x.len() > 3 || (x.len() > 1 && x.byte(0) == '0') { return "" } }
+        return s
+    }
+    // Groups on both sides of `::`, of which there is at most one.
+    let halves = s.split("::")
+    if halves.len() > 2 { return "" }
+    let groups: u64 = 0
+    for h in halves {
+        if h.len() == 0 { continue }
+        let v = h.split(":")
+        for k in 0..v.len() {
+            if k + 1 == v.len() && v[k].contains(".") { if plain_ip(v[k]).len() == 0 { return "" }; groups += 2; continue }
+            if v[k].len() == 0 || v[k].len() > 4 || v[k].contains(".") { return "" }
+            groups += 1
+        }
+    }
+    if (halves.len() == 1 && groups != 8) || groups > 8 { return "" }
+    engine.lower(d)
+}
+
+/// Whether a command changes anything. Such a one is answered when the file has been written.
+pub fn changes(sub: [u8]) -> bool {
+    for w in ["nodes", "myid", "myshardid", "slots", "shards", "info", "countkeysinslot", "getkeysinslot", "slaves", "replicas", "keyslot", "links", "count-failure-reports", "slot-stats", "help"] { if engine.ieq(sub, w) { return false } }
+    true
+}
+
+/// Answers CLUSTER. False when there is no such subcommand here.
+pub fn Mesh.ask(mut m: Mesh, a: engine.Args, f: Facts, mut o: engine.Out) -> bool fails { engine.Bad } {
+    let n = a.n()
+    if a.is(1, b"nodes") && n == 2 { o.verbatim(m.nodes_text(f)) }
+    else if a.is(1, b"info") && n == 2 { o.verbatim(m.info_text()) }
+    else if a.is(1, b"myid") && n == 2 { o.bulk(m.nodes[ME].name) }
+    else if a.is(1, b"myshardid") && n == 2 { o.bulk(m.nodes[ME].shard) }
+    else if a.is(1, b"slots") && n == 2 { m.slots_reply(f, mut o) }
+    else if a.is(1, b"shards") && n == 2 { m.shards_reply(f, mut o) }
+    else if a.is(1, b"links") && n == 2 { m.links_reply(mut o) }
+    else if (a.is(1, b"replicas") || a.is(1, b"slaves")) && n == 3 {
+        let i = m.known_as(a.get(2))?
+        if m.is(i, REPLICA) { fail bad("The specified node is not a master") }
+        let v = m.replicas(i)
+        o.arr(v.len())
+        for k in v { o.bulk(m.describe(k, f, false)) }
+    }
+    else if a.is(1, b"count-failure-reports") && n == 3 { let i = m.known_as(a.get(2))?; o.len(m.reports_on(i)) }
+    else if a.is(1, b"meet") && (n == 4 || n == 5) { m.meet(a, f)?; o.ok() }
+    else if a.is(1, b"forget") && n == 3 { m.forget(a.get(2), f)?; o.ok() }
+    else if (a.is(1, b"addslots") || a.is(1, b"delslots")) && n >= 3 {
+        for i in 2..n { let _ = slot_arg(a.get(i))? }
+        let v: Vec<(u64, u64)> = []
+        for i in 2..n { let j = slot_arg(a.get(i))?; v.push((j, j)) }
+        m.set_slots(v, a.is(1, b"delslots"))?
+        o.ok()
+    }
+    else if (a.is(1, b"addslotsrange") || a.is(1, b"delslotsrange")) && n >= 4 {
+        if n % 2 == 1 { fail bad("wrong number of arguments for '${engine.lower(a.get(0))}|${engine.lower(a.get(1))}' command") }
+        let v: Vec<(u64, u64)> = []
+        for k in 1..n / 2 {
+            let (from, to) = (slot_arg(a.get(k * 2))?, slot_arg(a.get(k * 2 + 1))?)
+            if from > to { fail bad("start slot number $from is greater than end slot number $to") }
+            v.push((from, to))
+        }
+        m.set_slots(v, a.is(1, b"delslotsrange"))?
+        o.ok()
+    }
+    else if a.is(1, b"flushslots") && n == 2 {
+        if f.keys > 0 { fail bad("DB must be empty to perform CLUSTER FLUSHSLOTS.") }
+        let _ = m.clear_slots(ME)
+        m.changed(false)
+        o.ok()
+    }
+    else if a.is(1, b"setslot") && n >= 4 { m.set_slot(a, f)?; o.ok() }
+    else if a.is(1, b"bumpepoch") && n == 2 { let word = if m.bump() { "BUMPED" } else { "STILL" }; o.simple("$word ${m.nodes[ME].epoch}") }
+    else if a.is(1, b"saveconfig") && n == 2 { m.save(true); o.ok() }
+    else if a.is(1, b"set-config-epoch") && n == 3 {
+        let e = engine.parse_int(a.get(2)) ?? { fail engine.Bad { msg: engine.NOT_INT } }
+        if e < 0 { fail bad("Invalid config epoch specified: $e") }
+        if m.known > 1 { fail bad("The user can assign a config epoch only when the node does not know any other node.") }
+        if m.nodes[ME].epoch != 0 { fail bad("Node config epoch is already non-zero") }
+        m.nodes[ME].epoch = e.to_u64()
+        m.epoch = std.num.max(m.epoch, e.to_u64())
+        m.log(NOTICE, "configEpoch set to $e via CLUSTER SET-CONFIG-EPOCH")
+        m.changed(true)
+        o.ok()
+    }
+    else if a.is(1, b"replicate") && (n == 3 || n == 4) { m.replicate(a, f)?; o.ok() }
+    else if a.is(1, b"failover") { m.failover(a, f)?; o.ok() }
+    else if a.is(1, b"reset") && (n == 2 || n == 3) {
+        let hard = a.is(2, b"hard")
+        if n == 3 && !hard && !a.is(2, b"soft") { fail engine.Bad { msg: engine.SYNTAX } }
+        if m.is(ME, PRIMARY) && f.keys > 0 { fail bad("CLUSTER RESET can't be called with master nodes containing keys") }
+        m.log(NOTICE, "Cluster reset (user request from '${f.caller}').")
+        m.reset(hard)
+        o.ok()
+    }
+    else { return false }
+    true
+}
+
+fn Mesh.changed(mut m: Mesh, sync: bool) { m.act = true; m.redraw = true; m.save(sync) }
+
+fn Mesh.meet(mut m: Mesh, a: engine.Args, f: Facts) fails { engine.Bad } {
+    let shown = std.text.from_utf8_lossy(a.get(3))
+    let port = engine.parse_int(a.get(3)) ?? { fail bad("Invalid base port specified: $shown") }
+    if port <= 0 || port > 65_535 { fail bad("Port number is out of range") }
+    let bus = port + 10_000
+    if a.n() == 5 { bus = engine.parse_int(a.get(4)) ?? { fail bad("Invalid bus port specified: ${std.text.from_utf8_lossy(a.get(4))}") } }
+    if bus <= 0 || bus > 65_535 { fail bad("Cluster bus port number is out of range") }
+    let ip = plain_ip(a.get(2))
+    if ip.len() == 0 { fail bad("Invalid node address specified: ${std.text.from_utf8_lossy(a.get(2))}:$shown") }
+    let (p, b) = (port.to_u64(), bus.to_u64())
+    let there = false
+    for i in 1..m.nodes.len() { if m.nodes[i].live && m.is(i, GREETING) && m.nodes[i].ip == ip && m.nodes[i].bus == b && m.door(i) == p { there = true } }
+    if !there {
+        let name = m.new_name()
+        let i = m.add(name, GREETING | MEET)
+        m.nodes[i].ip = ip.clone()
+        if m.t.tls { m.nodes[i].tls = p } else { m.nodes[i].port = p }
+        m.nodes[i].bus = b
+    }
+    m.log(NOTICE, "Cluster meet $ip:$port (user request from '${f.caller}').")
+}
+
+fn Mesh.forget(mut m: Mesh, d: [u8], f: Facts) fails { engine.Bad } {
+    let name = std.text.from_utf8_lossy(d)
+    let i = m.find(d) ?? { if m.is_barred(name) { return }; fail bad("Unknown node $name") }
+    if i == ME { fail bad("I tried hard but I can't forget myself...") }
+    if m.nodes[ME].boss == i { fail bad("Can't forget my master!") }
+    m.log(NOTICE, "Cluster forget $name (user request from '${f.caller}').")
+    let secs = m.t.forget
+    m.bar(name, secs)
+    m.drop_node(i)
+    m.changed(false)
+}
+
+fn Mesh.set_slots(mut m: Mesh, v: Vec<(u64, u64)>, off: bool) fails { engine.Bad } {
+    let seen = fresh_slots()
+    for x in v {
+        for j in x.0..x.1 + 1 {
+            if off && m.owner[j] == NONE { fail bad("Slot $j is already unassigned") }
+            if !off && m.owner[j] != NONE { fail bad("Slot $j is already busy") }
+            if has_bit(seen, j) { fail bad("Slot $j specified multiple times") }
+            set_bit(mut seen, j)
+        }
+    }
+    for x in v { for j in x.0..x.1 + 1 { let _ = m.coming.remove(j); if off { m.take(j) } else { m.give(ME, j) } } }
+    m.changed(false)
+}
+
+/// SETSLOT: the steps in which a slot moves to another primary.
+fn Mesh.set_slot(mut m: Mesh, a: engine.Args, f: Facts) fails { engine.Bad } {
+    let n = a.n()
+    if m.is(ME, REPLICA) && !f.boss { fail bad("Please use SETSLOT only with masters.") }
+    let j = slot_arg(a.get(2))?
+    let (leave, come, node) = (a.is(3, b"migrating") && n >= 5, a.is(3, b"importing") && n >= 5, a.is(3, b"node") && n >= 5)
+    let i = NONE
+    if leave || come {
+        if leave && m.is(ME, PRIMARY) && m.owner[j] != ME { fail bad("I'm not the owner of hash slot $j") }
+        if come && m.owner[j] == ME { fail bad("I'm already the owner of hash slot $j") }
+        i = m.find(a.get(4)) ?? { fail bad("I don't know about node ${std.text.from_utf8_lossy(a.get(4))}") }
+        if i == ME { fail bad("Target node is myself") }
+    } else if node { i = m.known_as(a.get(4))? }
+    else if !a.is(3, b"stable") { fail bad("Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP") }
+    if i != NONE && m.is(i, REPLICA) { fail bad("Target node is not a master") }
+    if node && m.owner[j] == ME && i != ME && f.held > 0 { fail bad("Can't assign hashslot $j to a different node while I still hold keys for this hash slot.") }
+    let k = if i == NONE { 4 } else { 5 }
+    while k < n {
+        if a.is(k, b"timeout") {
+            if k + 1 >= n { fail bad("Missing timeout value") }
+            let t = engine.parse_int(a.get(k + 1)) ?? { fail bad("timeout is not an integer or out of range") }
+            if t < 0 { fail bad("timeout is negative") }
+        }
+        k += 1
+    }
+    if leave { m.log(NOTICE, "Migrating slot $j to node ${m.called(i)}"); m.leaving.insert(j, i) }
+    else if come { m.log(NOTICE, "Importing slot $j from node ${m.called(i)}"); m.coming.insert(j, i) }
+    else if !node { m.log(NOTICE, "Marking slot $j stable"); let _ = m.leaving.remove(j); let _ = m.coming.remove(j) }
+    else { m.assign(j, i, f) }
+    m.changed(true)
+}
+
+fn Mesh.assign(mut m: Mesh, j: u64, i: u64, f: Facts) {
+    m.log(NOTICE, "Assigning slot $j to node ${m.called(i)} in shard ${m.nodes[i].shard}")
+    if f.held == 0 { let _ = m.leaving.remove(j) }
+    let lead = m.lead_of(ME)
+    let was = m.owner[j] == lead
+    m.take(j)
+    m.give(i, j)
+    if was && i != lead && m.nodes[lead].count == 0 {
+        if m.t.migrate {
+            m.log(NOTICE, "Lost my last slot during slot migration. Reconfiguring myself as a replica of ${m.called(i)} in shard ${m.nodes[i].shard}")
+            m.set_boss(i, true, true)
+            m.all = true
+        } else if m.is(ME, PRIMARY) { m.log(NOTICE, "My last slot was migrated to node ${m.called(i)} in shard ${m.nodes[i].shard}. I am now an empty primary.") }
+    }
+    if i == m.lead_of(ME) && m.coming.contains(j) {
+        let _ = m.coming.remove(j)
+        // Without a higher epoch the old owner could take it back.
+        if i == ME {
+            if m.bump() { m.log(NOTICE, "ConfigEpoch updated after importing slot $j") }
+            m.all = true
+        }
+    }
+}
+
+fn Mesh.replicate(mut m: Mesh, a: engine.Args, f: Facts) fails { engine.Bad } {
+    if a.n() == 4 {
+        if !a.is(2, b"no") || !a.is(3, b"one") { fail engine.Bad { msg: engine.SYNTAX } }
+        if m.is(ME, PRIMARY) { return }
+        m.log(NOTICE, "Stop replication and turning myself into empty primary (request from '${f.caller}').")
+        m.raise(ME)
+        m.deeds.push(.Flush)
+        m.leaving.clear()
+        m.coming.clear()
+        m.reset_handover()
+        m.new_shard()
+        m.all = true
+        m.changed(true)
+        return
+    }
+    let i = m.known_as(a.get(2))?
+    if i == ME { fail bad("Can't replicate myself") }
+    if m.is(i, REPLICA) { fail bad("I can only replicate a master, not a replica.") }
+    if m.is(ME, PRIMARY) && (m.nodes[ME].count > 0 || f.keys > 0) { fail bad("To set a master the node must be empty and without assigned slots.") }
+    if m.nodes[ME].boss == i { return }
+    m.set_boss(i, true, true)
+    m.all = true
+}
+
+fn Mesh.new_shard(mut m: Mesh) {
+    let shard = m.new_name()
+    m.nodes[ME].shard = shard
+    m.log(NOTICE, "Moving myself to a new shard ${m.nodes[ME].shard}.")
+}
+
+fn Mesh.failover(mut m: Mesh, a: engine.Args, f: Facts) fails { engine.Bad } {
+    let (force, over, whom) = (false, false, "")
+    let k: u64 = 2
+    while k < a.n() {
+        if a.is(k, b"force") { force = true } else if a.is(k, b"takeover") { force = true; over = true }
+        else if f.boss && a.is(k, b"replicaid") && k + 1 < a.n() { k += 1; whom = std.text.from_utf8_lossy(a.get(k)) }
+        else { fail engine.Bad { msg: engine.SYNTAX } }
+        k += 1
+    }
+    if whom.len() > 0 && whom != m.nodes[ME].name { return }
+    if m.is(ME, PRIMARY) { fail bad("You should send CLUSTER FAILOVER to a replica") }
+    let boss = m.nodes[ME].boss
+    if boss == NONE { fail bad("I'm a replica but my master is unknown to me") }
+    let l = m.nodes[boss].out
+    if !force && (m.is(boss, FAILED) || l == NONE || !m.links[l].open) { fail bad("Master is down or failed, please use CLUSTER FAILOVER FORCE") }
+    m.reset_handover()
+    m.mf_end = m.now + m.t.handover
+    if over {
+        m.log(NOTICE, "Taking over the primary (user request from '${f.caller}').")
+        let _ = m.bump()
+        m.replace_boss()
+    } else if force {
+        m.log(NOTICE, "Forced failover ${if f.boss { "primary" } else { "user" }} request accepted (${if f.boss { "primary" } else { "user" }} request from '${f.caller}').")
+        m.may_begin()
+        m.haste = true
+    } else {
+        m.log(NOTICE, "Manual failover user request accepted (user request from '${f.caller}').")
+        let b = m.head(K_HANDOVER)
+        m.post(l, mut b)
+    }
+}
+
+/// Forgets everybody. `hard` also who we are.
+pub fn Mesh.reset(mut m: Mesh, hard: bool) {
+    m.leaving.clear()
+    m.coming.clear()
+    m.reset_handover()
+    for j in 0..SLOTS { m.take(j) }
+    for i in 1..m.nodes.len() { if m.nodes[i].live { m.drop_node(i) } }
+    m.barred.clear()
+    if hard {
+        m.epoch = 0
+        m.voted = 0
+        m.nodes[ME].epoch = 0
+        m.log(NOTICE, "configEpoch set to 0 via CLUSTER RESET HARD")
+        let name = m.new_name()
+        m.rename(ME, name)
+        m.log(NOTICE, "Node hard reset, now I'm ${m.nodes[ME].name}")
+    }
+    m.new_shard()
+    if m.is(ME, REPLICA) { m.raise(ME); m.deeds.push(.Flush) }
+    m.changed(true)
+}
