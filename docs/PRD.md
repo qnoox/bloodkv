@@ -57,6 +57,7 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 - ✓ P0 strings, bitmaps, counters, lists, hashes (with per-field expiry), sets, sorted sets, streams with consumer groups, HyperLogLog, geo.
 - ✓ P1 JSON documents, vector sets.
 - ✓ P1 Bloom and cuckoo filters, count-min sketches, top-k lists, t-digests, compatible with RedisBloom.
+- ✓ P1 Time series with labels and compaction rules, compatible with RedisTimeSeries.
 
 ### 6.3 Built-in primitives
 - ✓ P0 `THROTTLE` (GCRA rate limit), `LOCK` / `UNLOCK` / `RENEW` with fencing tokens, compare-and-set as `SET ... IFEQ` and `DELIFEQ`, the names Valkey chose meanwhile.

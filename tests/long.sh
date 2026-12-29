@@ -2,7 +2,7 @@
 # Everything here that rolls dice, over and over with new dice, until something breaks or the time is up.
 #   tests/long.sh path/to/bloodkv [minutes, 60 unless said otherwise]
 # Each round begins with its number. `SEED=that number tests/long.sh path/to/bloodkv 0` plays it again, and only it.
-# REFERENCE and BLOOM are those of run.sh.
+# REFERENCE and MODULES are those of run.sh.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; end=$((SECONDS + ${2:-60} * 60)); n=0

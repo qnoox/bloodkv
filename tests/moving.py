@@ -130,13 +130,23 @@ def command():
     # When this fails, Redis 7 creates the key all the same, and does not tell its replicas.
     if c[0] == "BITFIELD": c = [x for x in c if x not in ("OVERFLOW", "WRAP", "SAT", "FAIL", "X")]
     # Ours are in other places, and a server that is being written to all the time should not wait.
-    return ["PING"] if str(c[0]).upper() in ("BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "BRPOPLPUSH", "XREAD", "SELECT", "FLUSHALL", "DEBUG") else c
+    return ["PING"] if str(c[0]).upper() in ("BLPOP", "BRPOP", "BLMOVE", "BLMPOP", "BZPOPMIN", "BZPOPMAX", "BZMPOP", "BRPOPLPUSH", "XREAD", "SELECT", "FLUSHALL", "DEBUG", "CONFIG") else c
+
+
+def only_first(batch, db):
+    """Rules between time series work in the first database only, there."""
+    out = []
+    for x in batch:
+        if x[0] == "SELECT": db = int(x[1])
+        if db == 0 or not str(x[0]).startswith("TS."): out.append(x)
+    return out
 
 
 def writer(a, stop, count):
     c = a.conn()
     db = 0
     while not stop.is_set():
+        was = db
         batch = [command() for _ in range(R.randint(1, 30))]
         x = R.random()
         if x < 0.2: batch = [["MULTI"]] + batch[:9] + [["SELECT", (db + 1) % DBS]] + batch[9:12] + [["EXEC"]]; db = (db + 1) % DBS
@@ -144,9 +154,10 @@ def writer(a, stop, count):
         elif x < 0.4: batch.append(["FUNCTION", "LOAD", "REPLACE", "#!lua name=lib%d\nredis.register_function('f%d', function(keys) return redis.call('incr', keys[1]) end)" % ((R.randint(0, 3),) * 2)])
         elif x < 0.45: batch.append(["FCALL", "f%d" % R.randint(0, 3), 1, "s4"])
         elif x < 0.55: db = R.randrange(DBS); batch.append(["SELECT", db])
-        elif x < 0.57: batch.append(R.choice([["FLUSHDB"], ["SWAPDB", 0, 1], ["FLUSHALL"], ["SELECT", db]]))
+        elif x < 0.57: batch.append(R.choice([["FLUSHDB"], ["PING"] if fuzz.SERIES in FAMILIES else ["SWAPDB", 0, 1], ["FLUSHALL"], ["SELECT", db]]))
         elif x < 0.6: batch.append(["SET", "big%d" % R.randint(0, 3), "z" * R.randint(1, 300000)])
         elif x < 0.65: batch.append(["PUBLISH", "news", count[0]])
+        batch = only_first(batch, was)
         c.many(batch)
         count[0] += len(batch)
         if R.random() < 0.3: time.sleep(R.random() * 0.01)
@@ -158,6 +169,7 @@ ITEMS = ["i%d" % i for i in range(400)]
 ESTIMATES = {
     "MBbloom--": [["BF.DEBUG"], ["BF.MEXISTS", *ITEMS]], "MBbloomCF": [["CF.INFO"], ["CF.MEXISTS", *ITEMS]], "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY", *ITEMS]],
     "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT", *ITEMS]], "TDIS-TYPE": [["TDIGEST.MIN"], ["TDIGEST.MAX"], ["TDIGEST.RANK", 1e308]],
+    "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"]],
 }
 
 
@@ -205,6 +217,7 @@ def same(a, b, kinds):
                 # It may just have run out.
                 time.sleep(0.02)
                 x, y = look(a, k, kinds), look(b, k, kinds)
+            if x != y and x[0] == "TSDB-TYPE" and fuzz.spoilt(a, k): continue
             if x != y: bad.append("db %d %r:\n  theirs %.900r\n  ours   %.900r" % (db, k, x, y))
     x, y = sorted(str(l[1]) for l in a.call("FUNCTION", "LIST")), sorted(str(l[1]) for l in b.call("FUNCTION", "LIST"))
     if x != y: bad.append("functions: %s, %s" % (x, y))
@@ -239,6 +252,7 @@ for x in "json", "vectors":
 if "xnack" in kinds: FAMILIES.append([newest] * 3)
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
 if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
+if [x for x in ca.call("COMMAND", "INFO", "TS.ADD") if x]: FAMILIES += [fuzz.SERIES]
 stop, count = threading.Event(), [0]
 ws = [threading.Thread(target=writer, args=(a, stop, count), daemon=True) for _ in range(3)]
 for w in ws: w.start()

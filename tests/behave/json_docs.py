@@ -330,6 +330,17 @@ def test_paths_that_lead_nowhere(r):
     eq(r.call("JSON.GET", "d"), b'{"a":1,"b":[1]}')
 
 
+def test_filters_within_filters(r):
+    """As deep as in Redis, and an error beyond that instead of the end of the stack."""
+    r.call("JSON.SET", "deep", "$", '[1,[2]]')
+    for a, b, most in ("(", ")", 126), ("!(", ")", 126), ("!", "", 126), ("@[?(", ")]", 63):
+        for how in ["JSON.GET", "deep"], ["EVAL", "return redis.call('JSON.GET', 'deep', ARGV[1])", 0]:
+            path = lambda n: "$[?(%s@%s)]" % (a * n, b * n)
+            assert isinstance(r.call(*how, path(most)), bytes), (a, how)
+            assert "Invalid JSONPath" in r.call(*how, path(most + 1)), (a, how)
+            assert "Invalid JSONPath" in r.call(*how, path(100_000)), (a, how)
+
+
 def test_copy_dump_expire(r):
     r.call("JSON.SET", "d", "$", j(STORE), )
     eq(r.call("COPY", "d", "e"), 1)

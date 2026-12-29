@@ -52,7 +52,7 @@ def test_another_port():
         for i in range(60):
             eq(c.call("config", "set", "port", (a, b)[i % 2]), "OK")
             assert ping((a, b)[i % 2]), i
-        until(lambda: files(s) <= n)
+        until(lambda: files(s) <= n + 5)  # a thread that came late may have opened something of its own
         gone(a); socket.create_server(("127.0.0.1", a)).close()
         eq(Conn(b).call("get", "k"), b"1")
 

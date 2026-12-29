@@ -30,6 +30,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `shutdown-on-sigterm`, `shutdown-on-sigint` | `default` | `force` stops even if something cannot be written, `nosave` skips the last snapshot, `now` does not wait for replicas. See [below](#when-the-disk-is-full) |
 | `hash-max-listpack-entries`, `hash-max-listpack-value` | `128`, `64` | Hashes with no more fields, and no longer ones, are kept in one piece, which takes much less memory. The same for `set-` and `zset-` |
 | `set-max-intset-entries` | `512` | The limit for sets of whole numbers |
+| `ts-retention-policy`, `ts-chunk-size-bytes`, `ts-duplicate-policy`, `ts-compaction-policy` and others | `0`, `4096`, `block`, none | What new [time series](time-series.md) are like when the command does not say it, as in Redis |
 | `replicaof`, `masterauth`, `min-replicas-to-write` and others | none | See [replicas](replication.md#settings), and [moving](moving.md) if the other one is Redis or Valkey |
 | `history-hours`, `history-bytes` | `24`, `1gb` | How much of the past is kept, and how long a replica may be away before it needs a new copy |
 | `backup`, `backup-interval`, `backup-keep`, `s3-endpoint` and others | none | A copy of everything somewhere else, all the time. See [backups](backup.md#settings) |

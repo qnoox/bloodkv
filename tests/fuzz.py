@@ -890,6 +890,120 @@ def lua_reply(r):
     return r.replace(b"Redis command", b"command")
 
 
+# ---- time series ----
+#
+# What the module does not do well is kept out, so that all other differences show:
+# - A sample can spoil a chunk if the series has got one from a rule that is newer than what TS.GET says. So each
+#   source has targets of its own, with fixed spans, that nothing else writes to, and goes together with them.
+# - An upsert into a chunk with one sample that once was larger loses that sample. So where samples are deleted
+#   (a4, a5 and their targets), no small chunks.
+# - RENAME over a series that is there: it goes on finding the new one by the labels of the old.
+# - A rule to a series that is gone still stands in the way of TS.DEL, until TS.INFO cleans up.
+# - The mean of a bucket with nothing but NaN, while it is open, is some number or other.
+# - Backwards with LATEST, and no bucket open: AGGREGATION and FILTER_BY_TS find nothing at all.
+NOW = [0]
+SPANS = 1, 10, 5, 20, 10, 25, 50, 7, 100, 1000, 20, 100
+
+
+def tick():
+    """Mostly times that go on, so that rules have something to do."""
+    if R.random() < 0.75:
+        NOW[0] += pick(0, 1, 2, 5, 10, 10, 30, 100)
+        return NOW[0]
+    return past()
+
+
+def past(): return max(0, NOW[0] - R.randint(0, pick(5, 50, 500, 5000)))
+def tkey(): return "a%d" % R.randint(0, 5) if R.random() < 0.97 else ekey("s")
+def tkey_of(n): return "r%d" % (n + pick(0, 6))
+def akey(): return pick(tkey, tkey, lambda: "r%d" % R.randint(0, 11), lambda: "c%d" % R.randint(0, 1))()
+def reading(k): return pick("%.1f" % R.uniform(-50, 50), "%.3f" % R.gauss(20, 3), R.randint(-5, 5), R.randint(0, 1000), 0, 5 if k in ("a0", "a1") else "nan", "1e300", "0.1", "x" if R.random() < 0.1 else 7)
+def sample(k=None): k = k or tkey(); return [k, tick(), reading(k)]
+def how(): return pick("avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa", "countnan", "countall", "AVG", "foo" if R.random() < 0.1 else "twa")
+def hows(): return ",".join(rep(how, 1, pick(1, 1, 1, 3)))
+def span(): return pick(1, 2, 5, 10, 10, 25, 50, 100, 1000, 0 if R.random() < 0.1 else 20, "x" if R.random() < 0.1 else 20)
+def label(): return pick("room", "kind", "unit")
+def labels(): return pick(["LABELS"] + pairs(label, lambda: pick("a", "b", "c", "1"), 0, 3), ["LABELS", "room", pick("a", "b"), "kind", pick("a", "b")], [])
+def twice(): return pick("block", "FIRST", "last", "MIN", "max", "sum", "foo" if R.random() < 0.1 else "last")
+
+
+def making(k):
+    size = opt("CHUNK_SIZE", pick(48, 64, 128, 4096, 50 if R.random() < 0.1 else 48)) if k in ("a0", "a1", "a2", "a3", "r0", "r1", "r2", "r3") else []
+    return (opt("RETENTION", pick(0, 100, 1000, 5000, -1 if R.random() < 0.1 else 300), p=0.2) + size + opt("ENCODING", pick("COMPRESSED", "uncompressed", "x" if R.random() < 0.1 else "UNCOMPRESSED"), p=0.3)
+            + opt("DUPLICATE_POLICY", twice()) + opt("IGNORE", pick(0, 5, 20), pick(0, 1, 2.5), p=0.1) + labels())
+
+
+def a_rule():
+    n = R.randint(0, 5)
+    k = tkey_of(n)
+    return ["TS.CREATERULE", "a%d" % n, k, "AGGREGATION", how() if n < 2 else pick("sum", "min", "MAX", "range", "count", "first", "last", "std.s", "var.p", "twa", "twa", "countnan", "countall"), SPANS[int(k[1:])]] + ([3] if n % 3 == 1 else [])
+
+
+def reach(): return [pick("-", past(), past(), past(), 0), pick("+", "+", past(), NOW[0], NOW[0] + 50)] if R.random() < 0.97 else [pick("x", -1, "+", "(5"), pick("x", -1, "-", "*")]
+
+
+def sums(many=1):
+    if R.random() < 0.35: return []
+    return (opt("ALIGN", pick("-", "+", "start", "end", 0, 3, 7, "x" if R.random() < 0.1 else 1000)) + ["AGGREGATION"] + rep(hows, many, many) + [span()] + opt("BUCKETTIMESTAMP", pick("-", "+", "~", "start", "mid", "end", "x" if R.random() < 0.1 else "~"))
+            + opt("EMPTY", p=0.4))
+
+
+def wants():
+    return (opt("LATEST") + opt("FILTER_BY_TS", *rep(past, 1, 6), p=0.1) + opt("FILTER_BY_VALUE", pick(-10, 0, "x" if R.random() < 0.1 else 0), pick(5, 100, 1000), p=0.1)
+            + opt("COUNT", pick(1, 2, 5, 100, 0 if R.random() < 0.1 else 3, "x" if R.random() < 0.1 else 3), p=0.2))
+
+
+def which(): return label() + pick("=", "=", "=", "!=") + pick("a", "b", "c", "(a,b)", "(a,b,c)", "", "(", "()") if R.random() < 0.97 else pick("room", "=", "room=(a", "", "=a")
+def filt(): return ["FILTER"] + pick([], [pick("room=a", "room=(a,b)", "kind=(a,b,c)")], [pick("room=(a,b)", "room=b")]) + rep(which, pick(0, 1), 1)
+def shown(): return pick([], ["WITHLABELS"], ["SELECTED_LABELS"] + rep(lambda: pick("room", "kind", "ROOM", "none"), 1, 2))
+def grouped(): return opt("GROUPBY", pick("room", "kind", "none"), "REDUCE", how())
+
+
+def ranges(name, *q):
+    """A range command, forwards or backwards."""
+    c = [pick(name, name.replace("RANGE", "REVRANGE"))] + sum(q, [])
+    if "REV" in c[0] and "LATEST" in c and ("AGGREGATION" in c or "FILTER_BY_TS" in c): c.remove("LATEST")
+    return c
+
+
+def columns():
+    n = R.randint(1, 3)
+    return ranges("TS.NRANGE", [n if R.random() < 0.9 else pick(0, "x", 9)] + rep(akey, n, n), reach(), wants(), sums(n))
+
+
+SERIES = [
+    lambda: (lambda k: ["TS.CREATE", k] + making(k))(akey()),
+    lambda: ["TS.ALTER", akey()] + making("") + opt("CHUNK_SIZE", 4096, p=0.1),
+    lambda: (lambda k: ["TS.ADD"] + sample(k) + opt("ON_DUPLICATE", twice(), p=0.4) + making(k))(tkey()),
+    lambda: ["TS.ADD"] + sample() + opt("ON_DUPLICATE", twice(), p=0.4),
+    lambda: ["TS.ADD"] + sample(),
+    lambda: ["TS.ADD"] + sample(),
+    lambda: ["TS.ADD", tkey(), pick("x", "-1", "1.5", "", tick()), 1],
+    lambda: ["TS.MADD"] + sum(rep(sample, 1, 5), []),
+    lambda: ["TS.MADD"] + sum(rep(lambda k=tkey(): sample(k), 2, 30), []) + opt("x", p=0.02),
+    lambda: (lambda k: [pick("TS.INCRBY", "TS.DECRBY"), k, pick(1, 2.5, -3, "x" if R.random() < 0.1 else 5), "TIMESTAMP", tick()] + pick([], [], making(k)))(tkey()),
+    lambda: ["TS.DEL", pick("a4", "a5", "a5", "r4", "r5", "r10", "r11", "none"), *(lambda x: pick([x, x + R.randint(0, 300)], [x, x], reach()))(past())],
+    a_rule, a_rule,
+    lambda: ["TS.CREATERULE", *pick(["a0", "a0"], ["a0", "none"], ["none", "r0"], ["r0", "r1"], ["s0", "r1"]), "AGGREGATION", how(), span()] + opt(pick(0, "x")),
+    lambda: (lambda n: ["TS.DELETERULE", "a%d" % n, tkey_of(n)])(R.randint(0, 5)) if R.random() < 0.5 else ["TS.DELETERULE", tkey(), tkey()],
+    lambda: ["TS.GET", akey()] + opt("LATEST"),
+    lambda: ["TS.INFO", akey()] + opt("DEBUG"),
+    lambda: ranges("TS.RANGE", [akey()], reach(), wants(), sums()),
+    lambda: ranges("TS.RANGE", [akey(), "-", "+"], wants(), sums()),
+    lambda: ranges("TS.MRANGE", reach(), wants(), shown(), opt("EXCLUDEEMPTY", p=0.2), sums(), filt(), grouped()),
+    lambda: ranges("TS.MRANGE", ["-", "+"], wants(), shown(), sums(), ["FILTER", pick("room=(a,b)", "kind=(a,b)")], grouped()),
+    columns,
+    lambda: ["TS.MGET"] + opt("LATEST") + shown() + filt(),
+    lambda: ["TS.QUERYINDEX"] + filt()[1:],
+    lambda: ["TS.QUERYLABELS"] + pick(["LABELS"], ["VALUES", label()], ["values"], ["x"]) + pick([], filt(), ["x"]),
+    lambda: ["TS.READ", akey(), pick(past(), past(), "-", "+", "$", "x")] + opt("MAX_COUNT", pick(1, 5, 0, "x"), p=0.4),
+    lambda: pick(["RENAMENX", pick("a0", "a1", "a2", "a3", "r0", "r1"), "c%d" % R.randint(0, 1)], ["COPY", akey(), "c%d" % R.randint(0, 1)], ["TYPE", akey()], ["OBJECT", "ENCODING", akey()], ["EXISTS", akey()]),
+    lambda: pick(["DEL", "c%d" % R.randint(0, 1)], ["SET", ekey("s"), "x"], (lambda n: ["DEL", "a%d" % n, "r%d" % n, "r%d" % (n + 6)])(R.randint(0, 5))),
+    lambda: ["CONFIG", "SET", *pick(["ts-duplicate-policy", pick("block", "last", "max")], ["ts-retention-policy", pick(0, 0, 1000)], ["ts-ignore-max-time-diff", pick(0, 5)], ["ts-ignore-max-val-diff", pick(0, 1)],
+                                    ["ts-compaction-policy", pick("", "", "", "sum:10m:0m", "max:50m:1s:5m;twa:20m:0m", "x")])] if R.random() < 0.2 else ["FLUSHDB"] if R.random() < 0.05 else ["TS.GET", akey()],
+]
+
+
 def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
@@ -1226,7 +1340,8 @@ def bind(src, inner, keys, args):
 FAMILY["scripts"] = [script]
 FAMILY["acl"] = ACL  # by itself only: it has no keys
 FAMILY["filters"], FAMILY["sketches"], FAMILY["digests"] = FILTERS, SKETCHES, DIGESTS  # only next to a server that has the RedisBloom module
-ESTIMATES = ("filters", "sketches", "digests")
+FAMILY["series"] = SERIES  # the same with RedisTimeSeries
+ESTIMATES = ("filters", "sketches", "digests", "series")
 FAMILY["patterns"] = PATTERNS  # regular expressions in JSON paths, next to a server that has the RedisJSON module
 FAMILY["lua"] = LUA  # by itself only: more programs that way
 
@@ -1253,6 +1368,8 @@ def norm(c, r):
         r = [y for x in r for y in x]
     if name.startswith("TDIGEST."):
         return nearly(r)
+    if name.startswith("TS."):
+        return without(r)
     if isinstance(r, list):
         if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
             return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
@@ -1265,6 +1382,16 @@ def norm(c, r):
         if name in UNORDERED:
             return sorted(map(rough, r), key=repr)
     return deep(r)
+
+
+def without(r):
+    """What commands on time series say, but for the memory in TS.INFO: each server counts its own."""
+    if isinstance(r, dict): return {k: without(v) for k, v in r.items() if k != "memoryUsage"}
+    if isinstance(r, list): return [b"" if i and r[i - 1] == "memoryUsage" else without(x) for i, x in enumerate(r)]
+    if r != r: return "nan"
+    # Where the sum for a mean is too large, the module goes on with ten bytes for a number.
+    if isinstance(r, float) and abs(r) > 1e300 or isinstance(r, str) and re.fullmatch(r"-?[\d.]+E30\d", r): return ("f", "%.13g" % float(r))
+    return rough(r)
 
 
 def nearly(r):
@@ -1464,10 +1591,14 @@ def worker(db, a, out):
     if a.only == "acl":
         learn(ours, theirs, db, a.loose)
     if a.only in ESTIMATES:
-        if theirs.call("COMMAND", "INFO", "BF.ADD") in ([None], [[]]):
-            print("left out: no RedisBloom next door")
+        need = "TS.ADD" if a.only == "series" else "BF.ADD"
+        if theirs.call("COMMAND", "INFO", need) in ([None], [[]]):
+            print("left out: the server next door has no %s" % need)
             out.put((seed, 0, None, None, None, None))
             return
+        for c in (ours, theirs) if a.only == "series" else ():
+            for x in ("ts-duplicate-policy", "block"), ("ts-retention-policy", 0), ("ts-ignore-max-time-diff", 0), ("ts-ignore-max-val-diff", 0), ("ts-compaction-policy", ""):
+                c.call("CONFIG", "SET", *x)
         # How TOPK tells its replicas where chance starts. Only replicas may say so, and tests.
         if theirs.call("DEBUG", "MARK-INTERNAL-CLIENT") != "OK":
             fams = [[f for f in fams[0] if "_SEEDED" not in str(f.__code__.co_consts)]]
@@ -1502,6 +1633,13 @@ def worker(db, a, out):
                 break
         if told and not bad: bad.append((*told, log + batch))
         log = (log + batch)[-4000:]
+        if bad and a.only == "series" and spoilt(theirs):
+            theirs = Typed(a.theirs)
+            theirs.call("SELECT", db), theirs.call("HELLO", speak)
+            for c in (ours, theirs):
+                c.call("FLUSHDB")
+            bad, log = [], []
+            continue
         if bad:
             c, x, y, hist = bad.pop()
             kind = (str(c[0]).upper(), str(x)[:30] if isinstance(x, Err) else type(x).__name__, str(y)[:30] if isinstance(y, Err) else type(y).__name__)
@@ -1517,7 +1655,7 @@ def worker(db, a, out):
             log = []
             continue
         if R.random() < a.check * 5 and a.only in ESTIMATES:
-            for k in ["%s%d" % (kind, j) for kind in "bcmkt" for j in range(4)]:
+            for k in ["%s%d" % (kind, j) for kind in "bcmkta" for j in range(4)]:
                 off = moved(ours, theirs, k)
                 if off and off[0] not in seen:
                     seen.add(off[0])
@@ -1586,6 +1724,20 @@ def listened(ours, theirs, ears, batch):
     return *r, (["what went stale after"] + [c for c in batch if set(map(str, c)) & {k.decode("latin1") for k in x ^ y}], sorted(x - y), sorted(y - x)) if x != y else None
 
 
+def spoilt(c, *keys):
+    """Whether the module is not to be believed any more. When a series refuses what a rule has for it, the
+    module says so on top of its answer, and every answer after that belongs to another question. And
+    there are ways left to have samples out of order, or lost."""
+    if c.call("ECHO", "here") != b"here": return True
+    for k in keys or c.call("KEYS", "*"):
+        if c.call("TYPE", k) != "TSDB-TYPE": continue
+        i = c.call("TS.INFO", k)
+        i = i if isinstance(i, dict) else dict(zip(i[::2], i[1::2]))
+        at = [x[0] for x in c.call("TS.RANGE", k, "-", "+")]
+        if at != sorted(set(at)) or not i["retentionTime"] and len(at) != i["totalSamples"]: return True
+    return False
+
+
 def moved(ours, theirs, k):
     """Takes a value from each server to the other, by DUMP and piece by piece, and asks both about it."""
     kind = theirs.call("TYPE", k)
@@ -1595,10 +1747,12 @@ def moved(ours, theirs, k):
         "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY"] + ["i%d" % i for i in range(400)]],
         "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT"] + ["i%d" % i for i in range(400)]],
         "TDIS-TYPE": [["TDIGEST.INFO"], ["TDIGEST.QUANTILE"] + [i / 50 for i in range(51)]],
+        "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"], ["TS.GET"]],
     }.get(kind)
     if not asks:
         return None
     a, b = ours.call("DUMP", k), theirs.call("DUMP", k)
+    for c in (ours, theirs): c.call("DEL", "to:" + k)
     x, y = ours.call("RESTORE", "to:" + k, 0, b, "REPLACE"), theirs.call("RESTORE", "to:" + k, 0, a, "REPLACE")
     if (x, y) != ("OK", "OK"):
         return "restore " + kind, x, y
@@ -1623,7 +1777,7 @@ def moved(ours, theirs, k):
             q = [q[0], to + k] + q[1:]
             x, y, z = norm(q, ours.call(*q)), norm(q, theirs.call(*q)), norm(q, theirs.call(q[0], k, *q[2:]))
             q = [q[0]] + q[2:]
-            if x != y or x != z and not (to == "by:" and q[0].endswith("INFO")):
+            if x != y or x != z and not (to == "by:" and q[0].endswith("INFO")) and q[0] != "TS.INFO":
                 return "%s %s" % (to, q[0]), x, (y, z)
     return None
 

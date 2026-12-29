@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-379 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+401 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -355,6 +355,33 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TDIGEST.TRIMMED_MEAN** key low_cut_quantile high_cut_quantile | Returns the mean of the numbers between two quantiles, about. |
 | **TDIGEST.INFO** key | Returns what is known about a t-digest. |
 | **TDIGEST._READ_ADD** key value [value ...] 🩸 | TDIGEST.ADD to a t-digest that was read before. The log says it this way, as reading sorts the numbers. |
+
+## Time series
+
+| Command | What it does |
+|---|---|
+| **TS.CREATE** key [RETENTION ms] [ENCODING &lt;COMPRESSED \| UNCOMPRESSED&gt;] [CHUNK_SIZE bytes] [DUPLICATE_POLICY &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [IGNORE max-ms max-difference] [LABELS label value [label value ...]] | Creates an empty time series. |
+| **TS.ALTER** key [RETENTION ms] [CHUNK_SIZE bytes] [DUPLICATE_POLICY &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [IGNORE max-ms max-difference] [LABELS label value [label value ...]] | Changes the settings or labels of a time series. |
+| **TS.ADD** key &lt;timestamp \| &#42;&gt; value [RETENTION ms] [ENCODING &lt;COMPRESSED \| UNCOMPRESSED&gt;] [CHUNK_SIZE bytes] [ON_DUPLICATE &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [DUPLICATE_POLICY &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [IGNORE max-ms max-difference] [LABELS label value [label value ...]] | Adds a sample to a time series, which is created if it doesn't exist. Series that it is summed up in follow. |
+| **TS.MADD** key &lt;timestamp \| &#42;&gt; value [key &lt;timestamp \| &#42;&gt; value ...] | Adds samples to one or more time series. |
+| **TS.INCRBY** key addend [TIMESTAMP &lt;timestamp \| &#42;&gt;] [RETENTION ms] [ENCODING &lt;COMPRESSED \| UNCOMPRESSED&gt;] [CHUNK_SIZE bytes] [DUPLICATE_POLICY &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [IGNORE max-ms max-difference] [LABELS label value [label value ...]] | Adds a sample that is the last value and so much more. Creates the time series if it doesn't exist. |
+| **TS.DECRBY** key subtrahend [TIMESTAMP &lt;timestamp \| &#42;&gt;] [RETENTION ms] [ENCODING &lt;COMPRESSED \| UNCOMPRESSED&gt;] [CHUNK_SIZE bytes] [DUPLICATE_POLICY &lt;BLOCK \| FIRST \| LAST \| MIN \| MAX \| SUM&gt;] [IGNORE max-ms max-difference] [LABELS label value [label value ...]] | Adds a sample that is the last value and so much less. Creates the time series if it doesn't exist. |
+| **TS.DEL** key from to | Deletes the samples of a stretch of time. |
+| **TS.CREATERULE** source destination AGGREGATION aggregator bucket-ms [align-timestamp] | Has a time series summed up in another one from now on. |
+| **TS.DELETERULE** source destination | Ends what TS.CREATERULE began. |
+| **TS.GET** key [LATEST] | Returns the last sample. |
+| **TS.RANGE** key from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] | Returns the samples of a stretch of time, or what they come to for each bucket of time. |
+| **TS.REVRANGE** key from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] | The same as TS.RANGE, the newest first. |
+| **TS.NRANGE** numkeys key [key ...] from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] [aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] | Returns several time series side by side, in one row for each time. |
+| **TS.NREVRANGE** numkeys key [key ...] from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] [aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] | The same as TS.NRANGE, the newest first. |
+| **TS.READ** key &lt;timestamp \| - \| + \| $&gt; [BLOCK ms min-count] [MAX_COUNT n] | Returns the samples from a time on. Can wait until there are enough. |
+| **TS.INFO** key [DEBUG] | Returns what is known about a time series. |
+| **TS.MGET** [LATEST] [WITHLABELS \| SELECTED_LABELS label ...] FILTER condition [condition ...] | Returns the last sample of every time series whose labels fit. |
+| **TS.MRANGE** from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [WITHLABELS \| SELECTED_LABELS label ...] [EXCLUDEEMPTY] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] FILTER condition [condition ...] [GROUPBY label REDUCE reducer] | Returns the samples of every time series whose labels fit, each on its own or put together by the value of a label. |
+| **TS.MREVRANGE** from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [WITHLABELS \| SELECTED_LABELS label ...] [EXCLUDEEMPTY] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] FILTER condition [condition ...] [GROUPBY label REDUCE reducer] | The same as TS.MRANGE, the newest first. |
+| **TS.QUERYINDEX** condition [condition ...] | Returns the names of all time series whose labels fit. |
+| **TS.QUERYLABELS** &lt;LABELS \| VALUES label&gt; [FILTER condition [condition ...]] | Returns the labels that time series have, or the values of one. |
+| **TS._WITH** settings numkeys key [key ...] command [argument ...] 🩸 | A command on time series together with all keys that it looked at. Only the log says it this way. |
 
 ## Job queues
 

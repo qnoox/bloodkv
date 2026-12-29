@@ -1,0 +1,111 @@
+/// Which series have which label. The commands that name labels instead of keys find their series here.
+///
+/// Every shard knows its own series, for each database. Series without labels are not in it, as in the
+/// module, so no condition ever finds them.
+namespace engine
+
+/// The series that have one label with one value.
+struct Tagged {
+    k: Vec<u8>    // the label, as a series has it packed
+    ids: Vec<u32> // their places in the pool, in order
+}
+
+impl Keyed for Tagged { @inline fn key(e: Self) -> [u8] { e.k } }
+
+pub struct Tags { d: Dict<Tagged>, bytes: u64 }
+
+pub fn Tags.new() -> Tags { Tags { d: Dict.new(), bytes: 0 } }
+
+fn Tags.mem(t: Tags) -> u64 { t.d.overhead() + t.bytes }
+
+fn Tagged.mem(t: Tagged) -> u64 { room(t.k) + block(t.ids.cap() * 4) }
+
+/// Where a number is in a list that is in order, or where it would go.
+fn place_in(v: Vec<u32>, x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    if hi > 0 && v[hi - 1] < x { return hi }
+    while lo < hi { let mid = (lo + hi) / 2; if v[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+fn Tags.add(mut t: Tags, sk: std.crypto.SipKey, k: [u8], id: u32) {
+    let i = t.d.find(sk, k) ?? t.d.add(sk, Tagged { k: own(k), ids: [] })
+    let was = if t.d.ents[i].ids.len() == 0 { 0 } else { t.d.ents[i].mem() }
+    let at = place_in(t.d.ents[i].ids, id)
+    // A series can say the same label twice.
+    if at < t.d.ents[i].ids.len() && t.d.ents[i].ids[at] == id { return }
+    let _ = try { t.d.ents[i].ids.insert(at, id)? }
+    t.bytes = t.bytes + t.d.ents[i].mem() - was
+}
+
+fn Tags.remove(mut t: Tags, sk: std.crypto.SipKey, k: [u8], id: u32) {
+    let .Some(i) = t.d.find(sk, k) else { return }
+    let at = place_in(t.d.ents[i].ids, id)
+    if at == t.d.ents[i].ids.len() || t.d.ents[i].ids[at] != id { return }
+    t.bytes -= t.d.ents[i].mem()
+    let _ = t.d.ents[i].ids.try_remove(at)
+    if t.d.ents[i].ids.len() == 0 { let _ = t.d.remove(sk, i) } else { t.bytes += t.d.ents[i].mem() }
+}
+
+/// Enters a series under its labels, and under the name that it has from now on.
+fn Shard.tag(mut s: Shard, db: u64, id: u32, name: [u8]) {
+    s.series.items[id].name = own(name)
+    let was = s.tags[db].mem()
+    let at: u64 = 0
+    while at < s.series.items[id].labels.len() {
+        let from = at
+        let _ = label_at(s.series.items[id].labels, mut at)
+        s.tags[db].add(s.sk, s.series.items[id].labels.view_range(from, at), id)
+    }
+    s.mem = s.mem + s.tags[db].mem() - was
+}
+
+/// Must run before the value of a series goes elsewhere, or its labels change.
+fn Shard.untag(mut s: Shard, db: u64, id: u32) {
+    let was = s.tags[db].mem()
+    let at: u64 = 0
+    while at < s.series.items[id].labels.len() {
+        let from = at
+        let _ = label_at(s.series.items[id].labels, mut at)
+        s.tags[db].remove(s.sk, s.series.items[id].labels.view_range(from, at), id)
+    }
+    if s.tags[db].d.len() == 0 { s.tags[db] = Tags.new() }
+    s.mem = s.mem + s.tags[db].mem() - was
+}
+
+fn Shard.drop_tags(mut s: Shard, db: u64) {
+    s.mem -= s.tags[db].mem()
+    s.tags[db] = Tags.new()
+}
+
+fn pack_label(k: [u8], v: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(k.len() + v.len() + 4)
+    put_bytes(mut b, k)
+    put_bytes(mut b, v)
+    own(b)
+}
+
+/// Whether the key of a series still counts. One whose time is up can lie there for a while.
+fn Shard.awake(s: Shard, db: u64, id: u32, now: i64) -> bool {
+    s.exps[db] == 0 || s.lives(db, s.series.items[id].name, now)
+}
+
+/// The series that fit all conditions.
+fn Shard.fitting(s: Shard, db: u64, who: Vec<Match>, now: i64) -> Vec<u32> {
+    // Where the fewest series fit is where to begin. One condition at least names a value.
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for i in 0..who.len() {
+        if who[i].not || who[i].any { continue }
+        let n: u64 = 0
+        for v in who[i].v { if s.tags[db].d.find(s.sk, pack_label(who[i].k, v)) is .Some(e) { n += s.tags[db].d.ents[e].ids.len() } }
+        if n < least { least = n; best = i }
+    }
+    let ids: Vec<u32> = Vec.with_capacity(least)
+    for v in who[best].v { if s.tags[db].d.find(s.sk, pack_label(who[best].k, v)) is .Some(e) { ids.append_copy(s.tags[db].d.ents[e].ids) } }
+    ids.sort()
+    ids.dedup()
+    ids.retain { id => s.awake(db, id, now) && who.all({ m => m.fits(s.series.items[id].labels) }) }
+    move ids
+}

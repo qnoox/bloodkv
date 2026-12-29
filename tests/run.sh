@@ -11,7 +11,8 @@
 #   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
 #            replica that has to end up with the same data, and moving over from that server while it is written to.
 #            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
-#            BLOOM="path/to/redis-server path/to/redisbloom.so path/to/rejson.so", all of Redis 8, compares filters, estimates, JSON and vectors, too
+#            MODULES="path/to/redis-server path/to/redisbloom.so path/to/redistimeseries.so path/to/rejson.so", all of
+#            Redis 8, compares filters, estimates, time series, JSON and vectors, too
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
@@ -64,18 +65,20 @@ fuzz() {
     done
     file crowd python3 tests/crowd.py "$bin" "$ref" "${CROWD_SECONDS:-20}" ${SEED:-} || r=1
   else echo "events and crowds left out: they need Valkey 8 or Redis 8"; fi
-  if [ -n "${BLOOM:-}" ]; then
-    local bloom d m; read -r -a bloom <<< "$BLOOM"; d=$(port)
-    local module=(--enable-debug-command local); for m in "${bloom[@]:1}"; do module+=(--loadmodule "$m"); done
-    "${bloom[0]}" --port "$d" --save '' "${module[@]}" > "$out/fuzz-bloom.txt" 2>&1 & local bloomed=$!
+  if [ -n "${MODULES:-}" ]; then
+    local mods d x; read -r -a mods <<< "$MODULES"; d=$(port)
+    local more=(--enable-debug-command local); for x in "${mods[@]:1}"; do more+=(--loadmodule "$x"); done
+    "${mods[0]}" --port "$d" --save '' "${more[@]}" > "$out/fuzz-modules.txt" 2>&1 & local others=$!
     sleep 1
-    for f in filters sketches digests vectors json patterns; do
-      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f ${SEED:+--seed $SEED} || r=1
-      grep -q " 0 kinds" "$out/fuzz-$f.txt" || r=1
+    for f in filters sketches digests vectors json patterns series; do
+      # The module for time series knows its keys by their names only, and works in the first database.
+      local how=(--workers 2 --db 12); [ $f = series ] && how=(--workers 1)
+      printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" "${how[@]}" --only $f ${SEED:+--seed $SEED} || r=1
+      grep -q " 0 kinds\|^left out" "$out/fuzz-$f.txt" || r=1
     done
-    kill $bloomed; wait $bloomed 2> /dev/null
-    file moving-bloom python3 tests/moving.py "$bin" "${bloom[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${module[@]}" || r=1
-  else echo "filters, sketches, digests, vectors and JSON left out: BLOOM does not say where a Redis 8 with those modules is"; fi
+    kill $others; wait $others 2> /dev/null
+    file moving-modules python3 tests/moving.py "$bin" "${mods[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${more[@]}" || r=1
+  else echo "filters, sketches, digests, vectors, JSON and series left out: MODULES does not say where a Redis 8 with these modules is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
   file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" ${SEED:-} || r=1

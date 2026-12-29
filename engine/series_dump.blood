@@ -1,0 +1,305 @@
+/// Time series as bytes: for the log and snapshots, and as the RedisTimeSeries module writes them into
+/// `.rdb` files and `DUMP`s, so that they can be taken over from Redis, and back.
+namespace engine
+
+fn put_exact(mut b: std.bytes.Bytes, x: f64) { b.push_u64_le(x.to_bits()) }
+
+/// A number that was written down. All that are none are the same one here.
+fn tidy(x: f64) -> f64 { if x.is_nan() { NOTHING } else { x } }
+
+fn take_real(d: [u8], mut at: u64) -> f64 { tidy(std.f64.from_bits(take_u64(d, mut at))) }
+
+fn Series.dump(s: Series, mut b: std.bytes.Bytes) {
+    s.dump_head(mut b)
+    push_varint(mut b, s.chunks.len())
+    for c in s.chunks {
+        for x in [c.size, c.n, c.at, c.first.ts] { push_varint(mut b, x) }
+        put_exact(mut b, c.first.v)
+        push_varint(mut b, c.bits.len())
+        for x in c.bits { b.push_u64_le(x) }
+    }
+}
+
+/// What it says, however its samples are spread over chunks.
+fn Series.gist(s: Series, mut b: std.bytes.Bytes) {
+    s.dump_head(mut b)
+    s.each(Ask {}, 0, std.u64.MAX, false) { x => b.push_u64_le(x.ts); put_exact(mut b, x.v); true }
+}
+
+/// Everything but the samples.
+fn Series.dump_head(s: Series, mut b: std.bytes.Bytes) {
+    let w = s.ways
+    push_varint(mut b, w.keep)
+    push_varint(mut b, w.size)
+    b.push_byte(if w.raw { 1 } else { 0 })
+    b.push_byte(w.twice)
+    push_varint(mut b, w.near_ts)
+    put_exact(mut b, w.near_v)
+    put_bytes(mut b, s.labels)
+    b.push_byte(if s.src.is_some() { 1 } else { 0 })
+    if s.src is .Some(x) { put_bytes(mut b, x) }
+    push_varint(mut b, s.rules.len())
+    for r in s.rules {
+        put_bytes(mut b, r.to)
+        for x in [r.span, r.align, r.from] { push_varint(mut b, x) }
+        b.push_byte(if r.any { 1 } else { 0 })
+        r.sum.dump(mut b)
+    }
+    push_varint(mut b, s.last.ts)
+    put_exact(mut b, s.last.v)
+}
+
+/// Samples come to a rule in order, so `last` and the like need not know when theirs was.
+fn Tally.dump(t: Tally, mut b: std.bytes.Bytes) {
+    b.push_byte(t.how)
+    put_exact(mut b, t.a)
+    put_exact(mut b, t.b)
+    b.push_byte(if t.odd && t.how != SUM_LAST { 1 } else { 0 })
+    for x in [t.n, if t.how == SUM_TWA { t.ts } else { 0 }, t.from, t.to, t.low, t.high] { push_varint(mut b, x) }
+}
+
+fn load_tally(d: [u8], mut at: u64) -> Option<Tally> {
+    if at >= d.len() || d[at] == 0 || d[at].to_u64() >= SUMS.len() { return .None }
+    let t = Tally.new(d[at], false)
+    at += 1
+    t.a = take_real(d, mut at)
+    t.b = take_real(d, mut at)
+    if at >= d.len() { return .None }
+    t.odd = d[at] == 1
+    at += 1
+    t.n = read_varint(d, mut at)
+    t.ts = read_varint(d, mut at)
+    t.from = read_varint(d, mut at)
+    t.to = read_varint(d, mut at)
+    t.low = read_varint(d, mut at)
+    t.high = read_varint(d, mut at)
+    if at == std.u64.MAX { .None } else { .Some(t) }
+}
+
+fn load_series(d: [u8], mut at: u64) -> Option<Series> {
+    let s = Series.new()
+    s.ways.keep = read_varint(d, mut at)
+    s.ways.size = read_varint(d, mut at)
+    if at == std.u64.MAX || at + 2 > d.len() { return .None }
+    s.ways.raw = d[at] == 1
+    s.ways.twice = d[at + 1]
+    at += 2
+    s.ways.near_ts = read_varint(d, mut at)
+    s.ways.near_v = take_real(d, mut at)
+    s.labels = own(take_bytes(d, mut at))
+    if at >= d.len() { return .None }
+    at += 1
+    if d[at - 1] == 1 { s.src = .Some(own(take_bytes(d, mut at))) }
+    let n = read_varint(d, mut at)
+    if n > d.len() { return .None }
+    for _ in 0..n {
+        let to = own(take_bytes(d, mut at))
+        let span = read_varint(d, mut at)
+        let align = read_varint(d, mut at)
+        let from = read_varint(d, mut at)
+        if at >= d.len() { return .None }
+        at += 1
+        let any = d[at - 1] == 1
+        let .Some(sum) = load_tally(d, mut at) else { return .None }
+        s.rules.push(Rollup { to: move to, span, align, from, any, sum })
+    }
+    let last = read_varint(d, mut at)
+    s.last = Sample { ts: last, v: take_real(d, mut at) }
+    let count = read_varint(d, mut at)
+    if at == std.u64.MAX || count > d.len() { return .None }
+    for _ in 0..count {
+        let size = read_varint(d, mut at)
+        let many = read_varint(d, mut at)
+        let end = read_varint(d, mut at)
+        let ts = read_varint(d, mut at)
+        let first = Sample { ts, v: take_real(d, mut at) }
+        let words = read_varint(d, mut at)
+        if at == std.u64.MAX || words > (d.len() - at) / 8 { return .None }
+        let v: Vec<u64> = Vec.with_capacity(words)
+        for i in 0..words { v.push(std.bytes.load_u64_le(d, at + i * 8)) }
+        at += words * 8
+        let .Some(c) = chunk_from(move v, s.ways.raw, size, many, first, end) else { return .None }
+        s.chunks.push(move c)
+    }
+    if s.sound() { .Some(move s) } else { .None }
+}
+
+/// Counts what was read, and says whether it can be a series.
+fn Series.sound(mut s: Series) -> bool {
+    let w = s.ways
+    if w.size < 48 || w.size % 8 != 0 || w.size > MOST_ROOM || w.twice > TWICE_SUM || w.near_v < 0.0 || w.near_v.is_nan() || s.last.ts > MOST_TIME { return false }
+    let at: u64 = 0
+    while at < s.labels.len() { let l = label_at(s.labels, mut at); if at == std.u64.MAX || l.k.len() == 0 { return false } }
+    for r in s.rules { if r.span == 0 || r.span > MOST_TIME || (r.from > MOST_TIME && r.from != std.u64.MAX) { return false } }
+    s.n = 0
+    s.bytes = 0
+    for i in 0..s.chunks.len() {
+        s.n += s.chunks[i].n
+        s.bytes += s.chunks[i].mem()
+        if s.chunks[i].n == 0 && s.chunks.len() > 1 { return false }
+        if i > 0 && s.chunks[i].first.ts <= s.chunks[i - 1].last.ts { return false }
+    }
+    s.chunks.len() > 0
+}
+
+// ---- as the module writes them ----
+
+const SERIES_VERSION: u64 = 9
+
+/// Appends the value with the number of its module in front, as it follows the byte for the type.
+/// `links` are the rules on both sides of it: a file that holds all keys has them, a single value has not.
+fn Series.write_rdb(s: Series, links: bool, mut b: std.bytes.Bytes) {
+    put_rdb_len(mut b, module_id("TSDB-TYPE", SERIES_VERSION))
+    let w = s.ways
+    put_bit_text(mut b, s.name)
+    for x in [w.keep, w.size, if w.raw { 1 } else { 2 }, s.last.ts] { put_bit_num(mut b, x) }
+    put_bit_real(mut b, s.last.v)
+    put_bit_num(mut b, s.n)
+    put_bit_num(mut b, w.twice.to_u64())
+    if links && s.src.is_some() { put_bit_num(mut b, 1); put_bit_text(mut b, s.src ?? []) } else { put_bit_num(mut b, 0) }
+    put_bit_num(mut b, w.near_ts)
+    put_bit_real(mut b, w.near_v)
+    put_bit_num(mut b, count_labels(s.labels))
+    let at: u64 = 0
+    while at < s.labels.len() { let l = label_at(s.labels, mut at); put_bit_text(mut b, l.k); put_bit_text(mut b, l.v) }
+    put_bit_num(mut b, if links { s.rules.len() } else { 0 })
+    // They are put in front of one another when they are read.
+    if links { for i in 0..s.rules.len() { s.rules[s.rules.len() - 1 - i].write_rdb(mut b) } }
+    put_bit_num(mut b, s.chunks.len())
+    for c in s.chunks {
+        if c.raw { for x in [c.first.ts, c.n, c.size] { put_bit_num(mut b, x) } } else {
+            for x in [c.size, c.n, c.at, c.first.v.to_bits(), c.first.ts, c.last.ts, c.step, c.last.v.to_bits(), c.lead, c.tail] { put_bit_num(mut b, x) }
+        }
+        let v = std.bytes.Bytes.with_capacity(c.size)
+        for x in c.bits { v.push_u64_le(x) }
+        while v.len() < c.size { v.push_byte(0) }
+        put_bit_text(mut b, v)
+    }
+    b.push_byte(0)
+}
+
+fn Rollup.write_rdb(r: Rollup, mut b: std.bytes.Bytes) {
+    let t = r.sum
+    put_bit_text(mut b, r.to)
+    for x in [r.span, r.align, t.how.to_u64(), r.from, if r.any { 1 } else { 0 }] { put_bit_num(mut b, x) }
+    let odd: u64 = if t.odd { 1 } else { 0 }
+    put_bit_real(mut b, t.a)
+    match t.how {
+        SUM_MIN | SUM_MAX | SUM_RANGE => put_bit_real(mut b, t.b)
+        SUM_FIRST => put_bit_num(mut b, odd)
+        SUM_AVG => { put_bit_real(mut b, t.n.to_f64()); put_bit_num(mut b, odd) }
+        SUM_STD_P | SUM_STD_S | SUM_VAR_P | SUM_VAR_S => { put_bit_real(mut b, t.b); put_bit_num(mut b, t.n) }
+        SUM_TWA => {
+            put_bit_num(mut b, t.ts)
+            put_bit_real(mut b, t.b)
+            for x in [t.from, t.to, t.low, t.high, odd, t.n, 0] { put_bit_num(mut b, x) }
+        }
+        _ => {}
+    }
+}
+
+fn read_series(d: [u8], ver: u64) -> Option<Series> { (try { read_tsdb(d, ver)? }).ok() ?? .None }
+
+/// Reads a value whose end was found already, in the version `ver`.
+fn read_tsdb(d: [u8], ver: u64) -> Option<Series> fails { Cut } {
+    if ver > SERIES_VERSION { return .None }
+    let at: u64 = 0
+    let s = Series.new()
+    let _ = bit_text(d, mut at)?
+    s.ways.keep = bit_num(d, mut at)?
+    s.ways.size = bit_num(d, mut at)?
+    if ver < 2 { s.ways.size = s.ways.size.saturating_mul(16) }
+    s.ways.raw = ver < 1 || bit_num(d, mut at)? & 1 == 1
+    let n: u64 = 0
+    if ver >= 2 {
+        let ts = bit_num(d, mut at)?
+        s.last = Sample { ts, v: tidy(bit_real(d, mut at)?) }
+        n = bit_num(d, mut at)?
+        s.ways.twice = if ver >= 3 { std.num.min(bit_num(d, mut at)?, 7).to_u8() } else { 0 }
+        if bit_num(d, mut at)? != 0 { s.src = .Some(bit_text(d, mut at)?) }
+    }
+    if ver >= 8 { s.ways.near_ts = bit_num(d, mut at)?; s.ways.near_v = bit_real(d, mut at)? }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..bit_num(d, mut at)? { for _ in 0..2 { put_bytes(mut b, bit_text(d, mut at)?) } }
+    s.labels = own(b)
+    for _ in 0..bit_num(d, mut at)? { s.rules.push(read_rollup(d, mut at, ver)?) }
+    s.rules.reverse()
+    s.ways.size = std.num.max(s.ways.size, 48)
+    let count = bit_num(d, mut at)?
+    if ver < 2 {
+        if s.ways.size > MOST_ROOM { return .None }
+        s.chunks.push(chunk_of(s.ways.size, true))
+        for _ in 0..count {
+            let ts = bit_num(d, mut at)?
+            let v = bit_real(d, mut at)?
+            if ts > MOST_TIME || (s.n > 0 && ts <= s.last.ts) { return .None }
+            s.append(ts, v)
+        }
+        return if s.sound() { .Some(move s) } else { .None }
+    }
+    for _ in 0..count {
+        let first = Sample { ts: 0, v: 0.0 }
+        let end = std.u64.MAX
+        let size: u64 = 0
+        let many: u64 = 0
+        if s.ways.raw {
+            first.ts = bit_num(d, mut at)?
+            many = bit_num(d, mut at)?
+            size = bit_num(d, mut at)?
+        } else {
+            size = bit_num(d, mut at)?
+            many = bit_num(d, mut at)?
+            end = bit_num(d, mut at)?
+            first.v = std.f64.from_bits(bit_num(d, mut at)?)
+            first.ts = bit_num(d, mut at)?
+            // Where it stands at its end shows when it is read.
+            for _ in 0..5 { let _ = bit_num(d, mut at)? }
+        }
+        let data = bit_text(d, mut at)?
+        if data.len() != size || end > size * 8 && end != std.u64.MAX || many > size * 8 { return .None }
+        let words = if s.ways.raw { many * 2 } else { (end + 63) / 64 }
+        if words * 8 > size { return .None }
+        let v: Vec<u64> = Vec.with_capacity(words)
+        for i in 0..words { v.push(std.bytes.load_u64_le(data, i * 8)) }
+        s.chunks.push(chunk_from(move v, s.ways.raw, size, many, first, end) ?? return .None)
+    }
+    if s.sound() && s.n == n { .Some(move s) } else { .None }
+}
+
+fn read_rollup(d: [u8], mut at: u64, ver: u64) -> Rollup fails { Cut } {
+    let r = Rollup { to: bit_text(d, mut at)?, span: bit_num(d, mut at)?, align: 0, from: 0, any: true, sum: Tally.new(SUM_SUM, false) }
+    if ver >= 6 { r.align = bit_num(d, mut at)? }
+    let how = bit_num(d, mut at)?
+    if how == 0 || how >= SUMS.len() { fail Cut {} }
+    r.from = bit_num(d, mut at)?
+    if ver >= 9 { r.any = bit_num(d, mut at)? != 0 }
+    let t = Tally.new(how.to_u8(), false)
+    t.a = tidy(bit_real(d, mut at)?)
+    match t.how {
+        SUM_MIN | SUM_MAX | SUM_RANGE => { t.b = tidy(bit_real(d, mut at)?); if ver < 6 { let _ = bit_text(d, mut at)? } }
+        SUM_FIRST => t.odd = ver >= 3 && bit_num(d, mut at)? != 0
+        SUM_AVG => { t.n = bit_count(d, mut at)?; t.odd = ver >= 4 && bit_num(d, mut at)? != 0 }
+        SUM_STD_P | SUM_STD_S | SUM_VAR_P | SUM_VAR_S => { t.b = tidy(bit_real(d, mut at)?); t.n = bit_num(d, mut at)? }
+        SUM_TWA => {
+            t.ts = bit_num(d, mut at)?
+            t.b = tidy(bit_real(d, mut at)?)
+            t.from = bit_num(d, mut at)?
+            t.to = bit_num(d, mut at)?
+            t.low = bit_num(d, mut at)?
+            t.high = bit_num(d, mut at)?
+            t.odd = bit_num(d, mut at)? != 0
+            t.n = bit_num(d, mut at)?
+            let _ = bit_num(d, mut at)?
+        }
+        _ => { t.odd = false; if ver >= 3 && ver < 7 { let _ = bit_num(d, mut at)? } }
+    }
+    r.sum = t
+    r
+}
+
+/// How many samples a mean is of, which is there as a number with a point.
+fn bit_count(d: [u8], mut at: u64) -> u64 fails { Cut } {
+    let x = bit_real(d, mut at)?
+    if !(x >= 0.0 && x < 1e15) { fail Cut {} }
+    x.to_u64()
+}

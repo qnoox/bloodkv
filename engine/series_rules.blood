@@ -1,0 +1,446 @@
+/// Rules: how a series is kept summed up in other ones.
+///
+/// Most samples change nothing but their own series, the rules in it included. One that brings a
+/// bucket to its end has a result for another key, and that is mostly in another shard. The command
+/// then notes in `Call.need` what it lacks and does nothing, and is run again with those shards held
+/// as well: see `Db.run_wide`. It is logged together with the names of all keys it looked at, so that
+/// whoever replays it holds them from the start.
+///
+/// Both ends of a rule know of each other, and it counts only while they do. So nothing has to be
+/// done when one of them is deleted. What is left at the other end goes when a change comes across it.
+namespace engine
+
+/// What the `ts-*` settings say about new series.
+pub struct Custom {
+    ways: Habits = Habits {}
+    autos: Vec<Auto> = []
+    text: Vec<u8> = [] // all of it as it goes into the log, or nothing if it is as usual
+}
+
+pub fn Custom.new(ways: Habits, autos: Vec<Auto>) -> Custom {
+    let c = Custom { ways, autos: autos.clone() }
+    let usual = ways.keep == 0 && ways.size == 4096 && !ways.raw && ways.twice == TWICE_BLOCK && ways.near_ts == 0 && ways.near_v == 0.0
+    let raw = if ways.raw { "1" } else { "0" }
+    if !usual || autos.len() > 0 { c.text = own("${ways.keep} ${ways.size} $raw ${ways.twice} ${ways.near_ts} ${ways.near_v} ${show_policy(autos)}") }
+    move c
+}
+
+fn read_custom(d: [u8]) -> Option<Custom> {
+    if d.len() == 0 { return .Some(Custom {}) }
+    let at: u64 = 0
+    let w = Habits {}
+    w.keep = parse_uint(piece(d, mut at, b" ")) ?? return .None
+    w.size = parse_uint(piece(d, mut at, b" ")) ?? return .None
+    w.raw = piece(d, mut at, b" ").eq(b"1")
+    w.twice = policy_named(POLICIES[(parse_uint(piece(d, mut at, b" ")) ?? 0) % 7]) ?? return .None
+    w.near_ts = parse_uint(piece(d, mut at, b" ")) ?? return .None
+    w.near_v = parse_float(piece(d, mut at, b" ")) ?? return .None
+    .Some(Custom.new(w, read_policy(piece(d, mut at, b" ")) ?? return .None))
+}
+
+/// The settings that hold for a call. What is replayed goes by those that it was logged with.
+fn Shard.habits(s: Shard, c: Call) -> Habits { if c.custom is .Some(x) { x.ways } else if c.replay { Habits {} } else { s.custom.ways } }
+
+fn Shard.autos(s: Shard, c: Call) -> Vec<Auto> { if c.custom is .Some(x) { x.autos.clone() } else if c.replay { [] } else { s.custom.autos.clone() } }
+
+fn Shard.custom_text(s: Shard, c: Call) -> Vec<u8> { if c.custom is .Some(x) { x.text.clone() } else if c.replay { [] } else { s.custom.text.clone() } }
+
+/// What a rule has for the series that it leads to.
+struct Due {
+    to: Vec<u8>
+    at: Sample
+    mend: bool // a bucket that was there before has changed
+}
+
+/// Goes through a bucket again. `any` says whether there is a sample in it.
+@overflow(wrap)
+fn Series.recount(s: Series, how: u8, from: u64, to: u64, mut any: bool) -> Tally {
+    let t = Tally.new(how, false)
+    let all = Ask {}
+    let seen = false
+    if how == SUM_TWA {
+        t.bound(from, to + 1)
+        if from > 0 { s.each(all, 0, from - 1, true) { x => t.reach(x); false } }
+    }
+    s.each(all, from, to, false) { x => t.add(x.ts, x.v); seen = true; true }
+    if how == SUM_TWA { s.each(all, to + 1, std.u64.MAX, false) { x => t.leave(x); false } }
+    any = seen
+    t
+}
+
+/// Takes a sample that came last into the rules. What a bucket comes to that is over then is due.
+@overflow(wrap)
+fn Series.feed(mut s: Series, x: Sample, mut due: Vec<Due>) {
+    for r in mut s.rules {
+        let at = bucket_of(x.ts, r.span, r.align)
+        let now = whole(at)
+        let twa = r.sum.how == SUM_TWA
+        if r.from == std.u64.MAX { r.from = now; if twa { r.sum.bound(now, at + r.span) } }
+        if now > r.from {
+            if twa && !x.v.is_nan() { r.sum.leave(x) }
+            if r.any && !r.sum.hollow() { due.push(Due { to: r.to.clone(), at: Sample { ts: r.from, v: r.sum.value() }, mend: false }) }
+            let last = Sample { ts: r.sum.ts, v: r.sum.b }
+            r.sum.clear()
+            if twa {
+                r.sum.bound(now, at + r.span)
+                if r.any && !last.v.is_nan() { r.sum.reach(last) }
+            }
+            r.any = false
+            r.from = now
+        }
+        if r.sum.takes(x.v) { r.sum.add(x.ts, x.v); r.any = true }
+    }
+}
+
+/// The same for a sample that was put in between others, or changed.
+@overflow(wrap)
+fn Series.refeed(mut s: Series, ts: u64, mut due: Vec<Due>) {
+    for k in 0..s.rules.len() {
+        let how = s.rules[k].sum.how
+        let span = s.rules[k].span
+        let any = false
+        let cur = bucket_of(s.last.ts, span, s.rules[k].align)
+        if ts >= whole(cur) { s.rules[k].sum = s.recount(how, whole(cur), cur + span - 1, mut any); continue }
+        let at = bucket_of(ts, span, s.rules[k].align)
+        let t = s.recount(how, whole(at), at + span - 1, mut any)
+        due.push(Due { to: s.rules[k].to.clone(), at: Sample { ts: whole(at), v: if any { t.value() } else { 0.0 } }, mend: true })
+    }
+}
+
+/// Whether a sample at this time could have a result for another series.
+fn Series.spills(s: Series, ts: u64) -> bool {
+    for r in s.rules {
+        let now = whole(bucket_of(ts, r.span, r.align))
+        if s.n > 0 && ts <= s.last.ts { if now < whole(bucket_of(s.last.ts, r.span, r.align)) { return true } }
+        else if r.any && now > r.from { return true }
+    }
+    false
+}
+
+/// Adds a sample. False if it is left out, as it is too much like the last one.
+fn Series.put(mut s: Series, x: Sample, twice: u8, mut due: Vec<Due>) -> bool fails { Bad } {
+    let w = s.ways
+    if w.keep > 0 && x.ts < s.last.ts && s.last.ts - x.ts > w.keep { fail ts_bad("Timestamp is older than retention") }
+    if twice == TWICE_LAST && s.n > 0 && x.ts >= s.last.ts && x.ts - s.last.ts <= w.near_ts && (x.v - s.last.v).abs() <= w.near_v { return false }
+    if s.n > 0 && x.ts <= s.last.ts {
+        if !s.upsert(x.ts, x.v, twice) { fail ts_bad("Error at upsert, update is not supported when DUPLICATE_POLICY is set to BLOCK mode, or either current or new value is NaN and DUPLICATE_POLICY is MAX/MIN/SUM") }
+        s.refeed(x.ts, mut due)
+    } else {
+        s.append(x.ts, x.v)
+        s.feed(x, mut due)
+    }
+    true
+}
+
+/// Makes a new series.
+fn Shard.new_series(mut s: Shard, mut c: Call, k: K, m: Making) -> u64 {
+    let x = series_of(m.ways)
+    x.labels = m.labels.clone()
+    let id = s.series.put(move x)
+    s.make(mut c, k, .Series, b"", id)
+}
+
+/// What a command does that names one series, if nobody else is concerned: see `Call.need`.
+fn Shard.lacks(s: Shard, mut c: Call) { c.need.push(c.h) }
+
+// ---- across shards ----
+
+/// Where a series is.
+@derive(Copy) struct Site { j: u64, i: u64, id: u64 }
+
+/// Whether a command can come to need keys that it does not name.
+pub fn may_need_more(sp: Spec) -> bool { sp.topic == .Timeseries || sp.id == .Rename || sp.id == .Renamenx }
+
+/// Whether what is held will do for such a command, whatever happens before it runs.
+pub fn World.enough(w: World, sp: Spec, a: Args) -> bool {
+    if !may_need_more(sp) { return true }
+    if w.held[0][0].custom.autos.len() > 0 && (sp.id == .TsAdd || sp.id == .TsIncrby || sp.id == .TsDecrby) { return false }
+    let at: Vec<u64> = []
+    let _ = try keys_of(sp, a, mut at)
+    for i in at {
+        let k = hashed(w.sk, a.get(i))
+        let j = w.pick(k.h)
+        for d in w.held[j][0].ks {
+            let .Some(e) = d.find_h(k.k, k.h) else { continue }
+            if d.ents[e].kind != .Series { continue }
+            let id = d.ents[e].id
+            if w.held[j][0].series.items[id].src.is_some() || w.held[j][0].series.items[id].rules.len() > 0 { return false }
+        }
+    }
+    true
+}
+
+/// Whether all these keys are at hand. If not, the command has to stop there.
+fn World.reaches(w: World, mut c: Call, names: Vec<Vec<u8>>) -> bool {
+    for x in names { if !w.covers(x) { c.need.push(w.sk.hash13(x)) } }
+    c.need.len() == 0
+}
+
+fn World.site(mut w: World, mut c: Call, name: [u8]) -> Option<Site> {
+    let k = hashed(w.sk, name)
+    let j = w.pick(k.h)
+    let .Some(i) = w.held[j][0].find(mut c, k) else { return .None }
+    if w.held[j][0].ks[c.db].ents[i].kind != .Series { return .None }
+    .Some(Site { j, i, id: w.held[j][0].ks[c.db].ents[i].id.to_u64() })
+}
+
+/// A series that has to be there.
+fn World.need_site(mut w: World, mut c: Call, name: [u8]) -> Site fails { Bad } {
+    let k = hashed(w.sk, name)
+    let j = w.pick(k.h)
+    let i = w.held[j][0].find(mut c, k) ?? fail ts_bad("the key does not exist")
+    if w.held[j][0].ks[c.db].ents[i].kind != .Series { fail ts_wrong() }
+    Site { j, i, id: w.held[j][0].ks[c.db].ents[i].id.to_u64() }
+}
+
+/// The keys at the other ends of a series' rules.
+fn Series.links(s: Series) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    if s.src is .Some(x) { v.push(x.clone()) }
+    for r in s.rules { v.push(r.to.clone()) }
+    move v
+}
+
+fn World.others(mut w: World, mut c: Call, name: [u8]) -> Vec<Vec<u8>> {
+    let .Some(t) = w.site(mut c, name) else { return [] }
+    w.held[t.j][0].series.items[t.id].links()
+}
+
+/// All keys that the series in a database are linked to, with the number of the database in front.
+pub fn Db.partners(db: Db) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for j in 0..db.shards() {
+        db.on(j) { mut s =>
+            for n in 0..s.ks.len() { for e in s.ks[n].ents { if e.kind == .Series { for x in s.series.items[e.id].links() { v.push(scoped(n, x)) } } } }
+        }
+    }
+    move v
+}
+
+/// Where a rule leads to, if that knows of it.
+fn World.target(mut w: World, mut c: Call, from: [u8], to: [u8]) -> Option<Site> {
+    let .Some(t) = w.site(mut c, to) else { return .None }
+    if w.held[t.j][0].series.items[t.id].src is .Some(x) { if x.view_of() == from { return .Some(t) } }
+    .None
+}
+
+/// Where a series gets its samples from, if that knows of it.
+fn World.origin(mut w: World, mut c: Call, name: [u8]) -> Option<Site> {
+    let .Some(t) = w.site(mut c, name) else { return .None }
+    let from = w.held[t.j][0].series.items[t.id].src.clone() ?? return .None
+    let .Some(o) = w.site(mut c, from) else { return .None }
+    for r in w.held[o.j][0].series.items[o.id].rules { if r.to.view_of() == name { return .Some(o) } }
+    .None
+}
+
+/// The bucket that the rule which fills this series is still at.
+fn World.fresh(mut w: World, mut c: Call, name: [u8]) -> Option<Sample> {
+    let .Some(o) = w.origin(mut c, name) else { return .None }
+    if w.held[o.j][0].series.items[o.id].n == 0 { return .None }
+    for r in w.held[o.j][0].series.items[o.id].rules {
+        if r.to.view_of() == name { return if r.from == std.u64.MAX { .None } else { .Some(Sample { ts: r.from, v: tidy(r.sum.value()) }) } }
+    }
+    .None
+}
+
+/// Forgets the rules of a series that lead nowhere, and a source that is gone.
+fn World.prune(mut w: World, mut c: Call, name: [u8]) {
+    let lost: Vec<Vec<u8>> = []
+    for x in w.others(mut c, name) { if w.target(mut c, name, x).is_none() { lost.push(x.clone()) } }
+    let free = w.origin(mut c, name).is_none()
+    let .Some(t) = w.site(mut c, name) else { return }
+    w.held[t.j][0].before(c.db, t.i)
+    if free { w.held[t.j][0].series.items[t.id].src = .None }
+    w.held[t.j][0].series.items[t.id].rules.retain { r => !lost.contains(r.to) }
+    w.held[t.j][0].reweigh(c.db, t.i)
+}
+
+/// Brings results to the series that they are for.
+fn World.pay(mut w: World, mut c: Call, from: [u8], due: Vec<Due>) {
+    let lost = false
+    for d in due {
+        let .Some(t) = w.target(mut c, from, d.to) else { lost = true; continue }
+        w.held[t.j][0].before(c.db, t.i)
+        let none: Vec<Due> = []
+        if !d.mend { let _ = try { w.held[t.j][0].series.items[t.id].put(d.at, TWICE_LAST, mut none)? } }
+        else if w.held[t.j][0].series.items[t.id].n == 0 { w.held[t.j][0].series.items[t.id].append(d.at.ts, d.at.v) }
+        else { let _ = w.held[t.j][0].series.items[t.id].upsert(d.at.ts, d.at.v, TWICE_LAST) }
+        w.held[t.j][0].changed(mut c, t.i, if d.mend { 0 } else { N_MODULE }, "ts.add:dest")
+    }
+    if lost { w.prune(mut c, from) }
+}
+
+/// Adds a sample to one series.
+fn Shard.put_sample(mut s: Shard, mut c: Call, i: u64, x: Sample, twice: u8, mut due: Vec<Due>) -> bool fails { Bad } {
+    let id = s.ks[c.db].ents[i].id
+    let n = s.series.items[id].chunks.len()
+    s.before(c.db, i)
+    try { s.series.items[id].put(x, twice, mut due)? } catch { Bad { msg } => {
+        // Room can have been made for one that is refused then. The log has to know.
+        if s.series.items[id].chunks.len() != n { c.dirty += 1; s.reweigh(c.db, i) }
+        fail Bad { msg }
+    } }
+}
+
+/// Adds a sample to a series that is there, and to those that it is summed up in. `twice` is what the
+/// command says about a second sample of one time, or 0.
+fn World.add_sample(mut w: World, mut c: Call, name: [u8], x: Sample, twice: u8, class: u32, event: str) -> bool fails { Bad } {
+    let t = w.need_site(mut c, name)?
+    let due: Vec<Due> = []
+    let how = w.held[t.j][0].series.items[t.id].twice(twice, w.held[t.j][0].habits(c).twice)
+    if !w.held[t.j][0].put_sample(mut c, t.i, x, how, mut due)? { return false }
+    if due.len() > 0 { w.pay(mut c, name, due); t = w.need_site(mut c, name)? }
+    w.held[t.j][0].changed(mut c, t.i, class, event)
+    true
+}
+
+/// The names that a new series gets rules to, by the settings.
+fn auto_names(name: [u8], autos: Vec<Auto>) -> Vec<Vec<u8>> {
+    let v: Vec<Vec<u8>> = []
+    for x in autos {
+        let k = own(name)
+        k.push_bytes(if x.align > 0 { "_${sum_shown(x.how)}_${x.span}_${x.align}" } else { "_${sum_shown(x.how)}_${x.span}" })
+        v.push(move k)
+    }
+    move v
+}
+
+/// Makes a series and those that the settings want it summed up in.
+fn World.grow(mut w: World, mut c: Call, k: K, m: Making) {
+    let j = w.pick(k.h)
+    let autos = w.held[j][0].autos(c)
+    let ways = w.held[j][0].habits(c)
+    let names = auto_names(k.k, autos)
+    let _ = w.held[j][0].new_series(mut c, k, m)
+    ways.twice = 0
+    ways.near_ts = 0
+    ways.near_v = 0.0
+    for n in 0..autos.len() {
+        let q = hashed(w.sk, names[n])
+        let p = w.pick(q.h)
+        // A key that is there stays as it is, whatever it holds.
+        if w.held[p][0].find(mut c, q).is_some() { continue }
+        let x = Making { ways, labels: m.labels.clone() }
+        x.ways.keep = autos[n].keep
+        x.labels.push_bytes(pack_label(b"aggregation", sum_shown(autos[n].how)))
+        x.labels.push_bytes(pack_label(b"time_bucket", "${autos[n].span}"))
+        let _ = w.held[p][0].new_series(mut c, q, x)
+        w.join(mut c, k.k, names[n], autos[n].how, autos[n].span, autos[n].align)
+    }
+}
+
+/// Adds a rule between two series that are there.
+fn World.join(mut w: World, mut c: Call, from: [u8], to: [u8], how: u8, span: u64, align: u64) {
+    if w.site(mut c, to) is .Some(t) {
+        w.held[t.j][0].before(c.db, t.i)
+        w.held[t.j][0].series.items[t.id].src = .Some(own(from))
+        w.held[t.j][0].changed(mut c, t.i, 0, "")
+    }
+    if w.site(mut c, from) is .Some(t) {
+        w.held[t.j][0].before(c.db, t.i)
+        w.held[t.j][0].series.items[t.id].rules.push(Rollup { to: own(to), span, align, from: std.u64.MAX, any: false, sum: Tally.new(how, false) })
+        w.held[t.j][0].changed(mut c, t.i, 0, "")
+    }
+}
+
+/// Deletes a stretch of time from a series, and brings the ones that it is summed up in up to date.
+fn World.cut_samples(mut w: World, mut c: Call, name: [u8], from: u64, to: u64) -> u64 fails { Bad } {
+    w.prune(mut c, name)
+    let t = w.need_site(mut c, name)?
+    w.held[t.j][0].before(c.db, t.i)
+    // The rules read it while others change, so it is out of its place for that time.
+    let s = std.mem.replace(mut w.held[t.j][0].series.items[t.id], Series.new())
+    let was = s.last.ts
+    let n = s.cut(from, to)
+    for k in 0..s.rules.len() { w.cut_rule(mut c, name, mut s, k, from, to, was) }
+    w.held[t.j][0].series.items[t.id] = move s
+    n
+}
+
+/// Does for one rule what the deletion from `from` to `to` asks for. `was` is the time of the newest
+/// sample before that.
+@overflow(wrap)
+fn World.cut_rule(mut w: World, mut c: Call, name: [u8], mut s: Series, k: u64, from: u64, to: u64, was: u64) {
+    let how = s.rules[k].sum.how
+    let span = s.rules[k].span
+    let align = s.rules[k].align
+    let dest = s.rules[k].to.clone()
+    let cur = bucket_of(was, span, align)
+    let now = whole(cur)
+    let any = false
+    let gone = false // the bucket that was being filled
+    if from >= now {
+        s.rules[k].sum = s.recount(how, now, cur + span - 1, mut any)
+        gone = !any
+    } else {
+        // Buckets at both ends may keep some of their samples. Those between them go.
+        let a = bucket_of(from, span, align)
+        let b = bucket_of(to, span, align)
+        let low = whole(a)
+        let high = whole(b)
+        let x = s.recount(how, low, a + span - 1, mut any)
+        if any { w.pay(mut c, name, [Due { to: dest.clone(), at: Sample { ts: low, v: x.value() }, mend: true }]); low = a + span }
+        if to >= now {
+            s.rules[k].sum = s.recount(how, now, std.u64.MAX, mut any)
+            gone = !any
+            high = whole(b - span)
+        } else {
+            let y = s.recount(how, high, b + span - 1, mut any)
+            if any { w.pay(mut c, name, [Due { to: dest.clone(), at: Sample { ts: high, v: y.value() }, mend: true }]); high = whole(b - span) }
+        }
+        if high >= low { let _ = w.cut_target(mut c, name, dest, low, high) }
+    }
+    if !gone { return }
+    // The bucket before it is open again.
+    let last: u64 = 0
+    if w.target(mut c, name, dest) is .Some(t) {
+        if was > 0 {
+            let i = w.held[t.j][0].series.items[t.id].seek(was - 1)
+            if w.held[t.j][0].series.items[t.id].chunks[i].n > 0 && w.held[t.j][0].series.items[t.id].chunks[i].first.ts < was { last = w.held[t.j][0].series.items[t.id].chunks[i].last.ts; w.cut_target(mut c, name, dest, last, last) }
+        }
+    }
+    let at = whole(bucket_of(last, span, align))
+    s.rules[k].sum = s.recount(how, at, at + span - 1, mut any)
+    s.rules[k].from = if any { at } else { std.u64.MAX }
+}
+
+fn World.cut_target(mut w: World, mut c: Call, name: [u8], dest: [u8], from: u64, to: u64) {
+    let .Some(t) = w.target(mut c, name, dest) else { return }
+    w.held[t.j][0].before(c.db, t.i)
+    let _ = w.held[t.j][0].series.items[t.id].cut(from, to)
+    w.held[t.j][0].changed(mut c, t.i, 0, "")
+}
+
+/// Tells the other ends of a series' rules that its name has changed from `old` to `new`, where it is now.
+fn World.rename_links(mut w: World, mut c: Call, old: [u8], new: [u8]) {
+    let .Some(t) = w.site(mut c, new) else { return }
+    let src = w.held[t.j][0].series.items[t.id].src.clone()
+    let to: Vec<Vec<u8>> = []
+    for r in w.held[t.j][0].series.items[t.id].rules { to.push(r.to.clone()) }
+    if src is .Some(x) {
+        if w.site(mut c, x) is .Some(o) {
+            w.held[o.j][0].before(c.db, o.i)
+            for r in mut w.held[o.j][0].series.items[o.id].rules { if r.to.view_of() == old { r.to = own(new); break } }
+            w.held[o.j][0].reweigh(c.db, o.i)
+        }
+    }
+    for x in to {
+        let .Some(d) = w.target(mut c, old, x) else { continue }
+        w.held[d.j][0].before(c.db, d.i)
+        w.held[d.j][0].series.items[d.id].src = .Some(own(new))
+        w.held[d.j][0].reweigh(c.db, d.i)
+    }
+}
+
+// ---- the log ----
+
+/// Has a command logged with the names of the keys that it needs, and the settings that it ran under.
+fn note_with(mut c: Call, name: str, a: Args, names: Vec<Vec<u8>>, text: [u8]) {
+    c.fx_begin(3 + names.len() + a.n())
+    c.fx_arg(b"TS._WITH")
+    c.fx_arg(text)
+    c.fx_arg("${names.len()}")
+    for x in names { c.fx_arg(x) }
+    c.fx_arg(name)
+    for i in 1..a.n() { c.fx_arg(a.get(i)) }
+}

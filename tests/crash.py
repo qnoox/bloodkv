@@ -47,6 +47,8 @@ def client(i, base, acked, stop):
             else:
                 assert c.call("INCR", f"n{i}") == n
                 c.call("RPUSH", f"l{i}", n); c.call("MSET", f"a{i}", n, f"b{i}", n)
+            # A sample goes to a second key, too, which is in another shard most of the time.
+            assert c.call("TS.ADD", f"s{i}", n, 1) == n
             acked[i] = n
     except (OSError, EOFError, ConnectionError):
         pass
@@ -74,6 +76,8 @@ def main():
         for r in range(ROUNDS):
             p = start(d, mode, SLOWLY if r % 2 else [])
             c = Conn(PORT)
+            if r == 0:
+                for i in range(8): c.call("TS.CREATE", f"s{i}"); c.call("TS.CREATE", f"s{i}:sum"); c.call("TS.CREATERULE", f"s{i}", f"s{i}:sum", "AGGREGATION", "sum", 3)
             for i in range(8):
                 n = int(c.call("GET", f"n{i}") or 0)
                 a, b = int(c.call("GET", f"a{i}") or 0), int(c.call("GET", f"b{i}") or 0)
@@ -88,7 +92,11 @@ def main():
                     print(f"{mode} round {r}: somebody has seen {most} of client {i}, found {n}"); bad += 1
                 if a != b or l != list(range(1, len(l) + 1)) or not (len(l) in (n, n - 1)) or not a in (n, n - 1):
                     print(f"{mode} round {r}: torn state {n} {a} {b} {l[-3:]}"); bad += 1
+                t, sums = [x[0] for x in c.call("TS.RANGE", f"s{i}", "-", "+")], c.call("TS.RANGE", f"s{i}:sum", "-", "+", "LATEST")
+                if t != list(range(1, len(t) + 1)) or not len(t) in (n, n - 1) or sums != c.call("TS.RANGE", f"s{i}", "-", "+", "AGGREGATION", "sum", 3):
+                    print(f"{mode} round {r}: torn series {n} {t[-3:]} {sums[-3:]}"); bad += 1
                 for _ in range(n - len(l)): c.call("RPUSH", f"l{i}", len(l) + 1)
+                for _ in range(n - len(t)): c.call("TS.ADD", f"s{i}", len(t) + 1, 1)
                 acked[i] = n
                 for s in seen: s[i] = n
             if r % 2: c.call("BGSAVE")

@@ -66,6 +66,18 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 
 `used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey.
 
+## Time series
+
+Samples lie in chunks, each time as the change of its distance to the last one, and each value as the bits in which it differs from the one before, after the published paper on Gorilla (`engine/series.blood`). What an open bucket of a rule has come to is kept with the source.
+
+Queries by label name no keys. So **every shard has an index of its own** for each database, from a label with its value to the places of the series that have it (`engine/series_tags.blood`). Whatever puts a value into a shard or takes one out goes through the same few functions, and those keep the index: `DEL`, `RENAME`, expiry, eviction, loading a file. `FLUSHDB` and `SWAPDB` deal with it as with the keys. A query holds all shards while it asks each index and copies the chunks that it needs, still compressed. Once they are free again it puts the answer together, in the order of names.
+
+**A rule makes a write to one key change another one,** in another shard most of the time. A sample inside a bucket needs only its own shard, and that is what nearly all of them are. When one ends a bucket or changes an old one, the command notices before it has done anything, says which keys it needs, and runs again with their shards locked. Which keys these are can have changed meanwhile, so it looks once more. A transaction with such a series takes all shards, and so does a script.
+
+The log then names all these keys: `TS._WITH settings numkeys key ... command` stands for the command itself. So a replay holds the same shards and comes after everything that either of them did before. The settings are in there because a replica may have others. `RETENTION` counts from the newest sample and not from the clock, so replay is exact there, too.
+
+Both ends of a rule know each other by name. `RENAME` tells the other side; when a key is deleted, expires or is evicted, the other side finds out when it next looks for it, sees that nobody there knows of the rule, and drops its end.
+
 ## Tests
 
 `tests/run.sh build/bloodkv` runs all of it; name parts to run only those.

@@ -678,6 +678,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     cx.c.track = cn.notes_copies()
     if cn.caching != 0 && sp.id != .Client { cn.caching = 0 }
     if sp.scope != .Server {
+        note_reads(mut cx, cn, sp)
         if (sp.flags & engine.BLK) != 0 {
             if run_waiting(srv, mut cx.c, row, cn.now, a, mut cn.o) { cn.blocked = true }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
@@ -737,6 +738,14 @@ fn unknown(a: engine.Args) -> str {
 
 fn push_text(mut t: std.bytes.Bytes, d: [u8], max: u64) {
     for c in d[0..std.num.min(d.len(), max)] { t.push_byte(if c == '\r' || c == '\n' { ' ' } else { c }) }
+}
+
+/// Some commands find time series by their labels. Which keys these are is only known once they run.
+fn note_reads(mut cx: Cx, cn: Conn, sp: engine.Spec) {
+    if sp.topic != .Timeseries || sp.scope != .All { return }
+    cx.c.reads = .None
+    if cn.free { return }
+    if cx.user(cn.user) is .Some(i) { cx.c.reads = cx.users[i].reads() }
 }
 
 /// Whether this user may run this command; says why not.
@@ -851,6 +860,7 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
     // Which shards to hold.
     let ids: Vec<u64> = []
     let all = false
+    let tied = false
     let at: u64 = 0
     let keys: Vec<u64> = []
     for n in qn {
@@ -859,21 +869,34 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
         let sp = engine.spec(srv.db.lookup(a.get(0)) ?? 0)
         if wants_all(sp) || (sp.id == .Client && a.is(1, b"tracking")) { all = true; break }
         if sp.scope == .Server { continue }
+        if engine.may_need_more(sp) { tied = true }
         let _ = try engine.keys_of(sp, a, mut keys)
         for i in keys { engine.note_shard(mut ids, srv.db.shard_of(a.get(i))) }
     }
     for e in cn.eyes { engine.note_shard(mut ids, shard_of(srv, e.name)) }
-    if all { ids.clear(); for i in 0..srv.db.shards() { ids.push(i) } }
-    if ids.len() == 0 { ids.push(0) }
-    ids.sort()
     let eyes = std.mem.take(mut cn.eyes)
     let total = qn.len()
-    srv.db.hold(ids) { mut w =>
-        w.begin(mut cx.c)
-        let same = true
-        for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); if !w.held[j][0].same(mut cx.c, e.name, e.ver) { same = false } }
-        for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); w.held[j][0].unwatch(e.name) }
-        if !same { o.nil_arr() } else {
+    let done = false
+    while !done {
+        if all { ids.clear(); for i in 0..srv.db.shards() { ids.push(i) } }
+        if ids.len() == 0 { ids.push(0) }
+        ids.sort()
+        srv.db.hold(ids) { mut w =>
+            w.begin(mut cx.c)
+            // Rules between time series can lead to keys that nobody has named. Then it takes all shards.
+            if tied && !all {
+                let from: u64 = 0
+                for n in qn {
+                    let a = engine.Args { d: qd, v: qv[from..from + n] }
+                    from += n
+                    if !w.enough(engine.spec(srv.db.lookup(a.get(0)) ?? 0), a) { all = true; return }
+                }
+            }
+            done = true
+            let same = true
+            for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); if !w.held[j][0].same(mut cx.c, e.name, e.ver) { same = false } }
+            for e in eyes { let j = w.pick(srv.db.sk.hash13(e.name.view_of()[1..e.name.len()])); w.held[j][0].unwatch(e.name) }
+            if !same { o.nil_arr(); return }
             o.arr(total)
             w.batch_begin()
             let from: u64 = 0
@@ -916,6 +939,7 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
     if !cn.free && !allowed_held(srv, cx, cn, row, a, mut o) { return }
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 { show_monitors(srv, from, cn.db, if cx.in_script { "lua" } else { cn.now.addr }, a) }
     if sp.scope != .Server {
+        note_reads(mut cx, cn, sp)
         srv.db.run_in(mut w, mut cx.c, sp, a, mut o)
         if sp.id == .Flushall || sp.id == .Flushdb { all_stale(srv) }
     } else if w.loose && wants_all(sp) { srv.db.lend_all(mut w) { mut w => special(srv, mut cx, mut cn, sp, a, mut w, mut o) } }

@@ -7,7 +7,7 @@
 namespace engine
 
 @derive(Copy, Eq)
-pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock, Bloom, Cuckoo, Grid, Top, Digest }
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock, Bloom, Cuckoo, Grid, Top, Digest, Series }
 
 /// The value was edited in place, so `OBJECT ENCODING` says `raw`.
 const F_RAW: u8 = 1
@@ -129,10 +129,11 @@ pub struct Trash {
     vecs: Pool<VecSet>
     jobs: Pool<Jobs>
     sketches: Sketches
+    series: Pool<Series>
 }
 
 pub fn Trash.new() -> Trash {
-    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new() }
+    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new() }
 }
 
 const LARGE: u64 = 16_384 // from this size on, values are freed later
@@ -144,6 +145,7 @@ pub struct Shard {
     now: i64      // ms, never goes back
     ks: Vec<Dict<Entry>>
     exps: Vec<u64>  // keys with an expiry, per database
+    tags: Vec<Tags> // time series by their labels, per database
     lists: Pool<Ring>
     hashes: Pool<Hash>
     sets: Pool<MSet>
@@ -153,8 +155,10 @@ pub struct Shard {
     vecs: Pool<VecSet>
     jobs: Pool<Jobs>
     sketches: Sketches
+    series: Pool<Series>
     mem: u64
     cfg: Cfg
+    custom: Custom
     rng: std.rand.Rng
     // hooks: only looked at when `hooks` is set
     hooks: bool
@@ -191,12 +195,13 @@ pub struct Shard {
 
 pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
     let ks: Vec<Dict<Entry>> = Vec.with_capacity(dbs)
-    for _ in 0..dbs { ks.push(Dict.new()) }
+    let tags: Vec<Tags> = Vec.with_capacity(dbs)
+    for _ in 0..dbs { ks.push(Dict.new()); tags.push(Tags.new()) }
     Shard {
-        id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0),
+        id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0), tags: move tags,
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
-        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(),
-        mem: 0, cfg: Cfg {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
+        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(),
+        mem: 0, cfg: Cfg {}, custom: Custom {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
         trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [],
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(),
@@ -206,6 +211,9 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
 
 /// A hash as it really is, while a command sees it without the fields whose time is up.
 struct Shaded { id: u64, hash: Hash }
+
+/// Whether something has come up for a client who waits, or its time is up.
+@derive(Copy, Eq) pub enum Woken { No, Yes, Late }
 
 /// What a command carries with it while it runs.
 pub struct Call {
@@ -237,13 +245,17 @@ pub struct Call {
     grew: i64     // change in memory held, added up until someone takes it
     changes: u64  // changes made, added up in the same way
     seen: Vec<u64> // scratch for reading several keys: shards and their counts of edits
+    need: Vec<u64> // hashes of keys that the command turned out to need besides those it names
+    custom: Option<Custom> // the settings for time series that a logged command ran under
+    reads: Option<Vec<Vec<u8>>> // patterns of the only keys that this user may read
+    woken: Woken  // whether this is for a client who has waited
 }
 
 pub fn Call.new(us: i64) -> Call {
     Call {
         us, now: us / 1000, db: 0, h: 0, v3: false, nested: false, replay: false, led: false, still: false, frozen: false, block: false, wait: 0, retry: 0, dirty: 0,
         fx_on: false, fx: std.bytes.Bytes.new(), again: std.bytes.Bytes.new(), client: 0, epoch: 0, clk: 0, ready: [],
-        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: []
+        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: [], need: [], custom: .None, reads: .None, woken: .No
     }
 }
 
@@ -407,6 +419,7 @@ fn Shard.enter(mut s: Shard, mut c: Call, k: K, kind: Kind, move blob: Vec<u8>, 
         blob: move blob, exp: 0, size: 0, klen: k.k.len().to_u32(), id, used, kind, flags: 0, gen
     })
     if (s.cfg.notify & N_NEW) != 0 { s.tell(mut c, k.k, N_NEW, "new") }
+    if kind == .Series { s.tag(c.db, id, k.k) }
     i
 }
 
@@ -431,6 +444,7 @@ fn Shard.value_mem(s: Shard, kind: Kind, id: u64) -> u64 {
         .Vectors => s.vecs.items[id].mem() + std.mem.size_of<VecSet>()
         .Jobs => s.jobs.items[id].mem() + std.mem.size_of<Jobs>()
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.mem(kind, id)
+        .Series => s.series.items[id].mem() + std.mem.size_of<Series>()
     }
 }
 
@@ -514,6 +528,7 @@ pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
 fn Shard.let_go(mut s: Shard, mut c: Call, move e: Entry, class: u32, name: str) {
     s.mem -= e.size
     if e.exp != 0 { s.exps[c.db] -= 1 }
+    if e.kind == .Series { s.untag(c.db, e.id) }
     s.free(e.kind, e.id, e.size)
     c.dirty += 1
     if s.hooks { s.fire(mut c, Keyed.key(e), class, name) }
@@ -535,6 +550,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
             .Vectors => s.trash.vecs.items.push(s.vecs.take(id, VecSet.new()))
             .Jobs => s.trash.jobs.items.push(s.jobs.take(id, Jobs.new()))
             .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.drop(kind, id, true, mut s.trash.sketches)
+            .Series => s.trash.series.items.push(s.series.take(id, Series.new()))
         }
         return
     }
@@ -549,6 +565,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
         .Vectors => { let _ = s.vecs.take(id, VecSet.new()) }
         .Jobs => { let _ = s.jobs.take(id, Jobs.new()) }
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.drop(kind, id, false, mut s.trash.sketches)
+        .Series => { let _ = s.series.take(id, Series.new()) }
     }
 }
 
@@ -596,6 +613,7 @@ pub fn Shard.set_val(mut s: Shard, db: u64, i: u64, v: [u8]) {
 fn Shard.to_str(mut s: Shard, db: u64, i: u64) {
     let kind = s.ks[db].ents[i].kind
     let id = s.ks[db].ents[i].id
+    if kind == .Series { s.untag(db, id) }
     s.free(kind, id, s.ks[db].ents[i].size)
     s.ks[db].ents[i].kind = .Str
     s.ks[db].ents[i].id = 0
@@ -631,6 +649,7 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         }
         let old = std.mem.replace(mut s.ks[d], Dict.new())
         s.exps[d] = 0
+        s.drop_tags(d)
         for e in old.ents {
             s.mem -= e.size
             if db.is_some() { s.free(e.kind, e.id, e.size) }
@@ -656,6 +675,8 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         if s.trash.jobs.items.len() == 0 { s.trash.jobs = move jobs }
         let sketches = std.mem.replace(mut s.sketches, Sketches.new())
         if s.trash.sketches.held() == 0 { s.trash.sketches = move sketches }
+        let series = std.mem.replace(mut s.series, Pool.new())
+        if s.trash.series.items.len() == 0 { s.trash.series = move series }
     }
     s.bcast = bcast
     c.dirty += 1

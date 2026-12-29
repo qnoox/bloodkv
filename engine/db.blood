@@ -178,8 +178,8 @@ pub fn keys_of(sp: Spec, a: Args, mut out: Vec<u64>) fails { Bad } {
             for i in 0..k.to_u64() { out.push(3 + i) }
         }
         .JsonDebug => if n > 2 && a.is(1, b"memory") { out.push(2) }
-        .Lmpop | .Zmpop | .Sintercard | .Sdiffcard | .Sunioncard | .Zunion | .Zinter | .Zdiff | .Zintercard => counted(a, 1, mut out)
-        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore | .CmsMerge | .TdigestMerge => counted(a, 2, mut out)
+        .Lmpop | .Zmpop | .Sintercard | .Sdiffcard | .Sunioncard | .Zunion | .Zinter | .Zdiff | .Zintercard | .TsNrange | .TsNrevrange => counted(a, 1, mut out)
+        .Blmpop | .Bzmpop | .Zunionstore | .Zinterstore | .Zdiffstore | .CmsMerge | .TdigestMerge | .TsWith => counted(a, 2, mut out)
         .Xread | .Xreadgroup => {
             for i in 1..n {
                 if a.is(i, b"streams") {
@@ -230,7 +230,7 @@ pub fn Db.run(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
             if (sp.flags & R) == 0 { db.edited(i) }
             v[0].run(mut c, sp, a, mut o)
         }
-        return
+        if c.need.len() == 0 { return }
     }
     db.run_wide(mut c, sp, a, mut o)
 }
@@ -305,6 +305,7 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         c.fx_on = false
         if db.glance(mut c, sp.id, a, mut o) { return }
     }
+    if sp.id == .TsMget || sp.id == .TsMrange || sp.id == .TsMrevrange || sp.id == .TsQueryindex { db.look_around(mut c, sp.id, a, mut o); return }
     let ids: Vec<u64> = []
     if sp.scope != .All {
         let at: Vec<u64> = []
@@ -312,11 +313,23 @@ fn Db.run_wide(db: Db, mut c: Call, sp: Spec, a: Args, mut o: Out) {
         for i in at { note_shard(mut ids, (db.sk.hash13(a.get(i)) >> 48) & db.mask) }
         if ids.len() == 0 { ids.push(0) }
     } else { for i in 0..db.shards() { ids.push(i) } }
-    ids.sort()
-    db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
-        w.begin(mut c)
-        w.run(mut c, sp, a, mut o)
+    loop {
+        db.add_needed(mut c, mut ids)
+        db.hold_as(ids, (sp.flags & R) == 0) { mut w =>
+            w.wider = true
+            w.begin(mut c)
+            w.run(mut c, sp, a, mut o)
+        }
+        if c.need.len() == 0 { return }
     }
+}
+
+/// Adds the shards of keys that a command asked for as it ran. Each time it does so there are more of
+/// them, so it gets to its end.
+fn Db.add_needed(db: Db, mut c: Call, mut ids: Vec<u64>) {
+    for h in c.need { note_shard(mut ids, (h >> 48) & db.mask) }
+    c.need.clear()
+    ids.sort()
 }
 
 /// For a script. The caller has seen to it that no other thread runs commands; the log and snapshots
@@ -345,12 +358,15 @@ fn Db.run_loose(db: Db, mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out
         let at: Vec<u64> = []
         try { keys_of(sp, a, mut at)? } catch { Bad { msg } => { o.err(msg); return } }
         for i in at { note_shard(mut ids, db.shard_of(a.get(i))) }
-        ids.sort()
     }
     if ids.len() == 0 { ids.push(0) }
-    db.lend(ids, mut w) { mut w =>
-        w.begin(mut c)
-        w.run(mut c, sp, a, mut o)
+    loop {
+        db.add_needed(mut c, mut ids)
+        db.lend(ids, mut w) { mut w =>
+            w.begin(mut c)
+            w.run(mut c, sp, a, mut o)
+        }
+        if c.need.len() == 0 { return }
     }
 }
 
@@ -593,9 +609,17 @@ pub fn World.run(mut w: World, mut c: Call, sp: Spec, a: Args, mut o: Out) {
             c.h = w.sk.hash13(a.get(at))
             let j = w.pick(c.h)
             w.held[j][0].exec(mut c, sp.id, a, mut o)?
+            if c.need.len() > 0 { c.need.clear(); w.exec(mut c, sp.id, a, mut o)? }
         } else { w.exec(mut c, sp.id, a, mut o)? }
     } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
     for v in w.held { c.grew += v[0].mem.to_i64() }
+    if c.need.len() > 0 {
+        o.b.truncate(mark)
+        if w.wider || w.loose { return }
+        c.need.clear()
+        o.err("ERR this needs a key that is not held here")
+        return
+    }
     c.changes += c.dirty
     if c.dirty > 0 { if w.held[0][0].logging { w.record(mut c, a) } else { w.held[0][0].silent = true } }
     if (c.block && c.enlist) || (c.track && (sp.flags & R) != 0) {
@@ -934,6 +958,24 @@ fn Shard.exec_sketch(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fa
         .TdigestByrevrank => cmd_td_by_rank(mut s, mut c, a, mut o, true)?
         .TdigestTrimmedMean => cmd_td_mean(mut s, mut c, a, mut o)?
         .TdigestInfo => cmd_td_info(mut s, mut c, a, mut o)?
+        _ => s.exec_series(mut c, id, a, mut o)?
+    }
+}
+
+@inline(never)
+fn Shard.exec_series(mut s: Shard, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { Bad } {
+    match id {
+        .TsCreate => cmd_ts_create(mut s, mut c, a, mut o)?
+        .TsAlter => cmd_ts_alter(mut s, mut c, a, mut o)?
+        .TsAdd => cmd_ts_add(mut s, mut c, a, mut o, false, false)?
+        .TsIncrby => cmd_ts_add(mut s, mut c, a, mut o, true, true)?
+        .TsDecrby => cmd_ts_add(mut s, mut c, a, mut o, true, false)?
+        .TsDel => cmd_ts_del(mut s, mut c, a, mut o)?
+        .TsGet => cmd_ts_get(mut s, mut c, a, mut o)?
+        .TsRange => cmd_ts_range(mut s, mut c, a, mut o, false)?
+        .TsRevrange => cmd_ts_range(mut s, mut c, a, mut o, true)?
+        .TsRead => cmd_ts_read(mut s, mut c, a, mut o)?
+        .TsInfo => cmd_ts_info(mut s, mut c, a, mut o)?
         _ => fail Bad { msg: "ERR command not available here" }
     }
 }
@@ -1009,6 +1051,23 @@ fn World.exec(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) fails { B
         .Xreadgroup => cmd_xread(mut w, mut c, a, mut o, true)?
         .CmsMerge => cmd_cms_merge(mut w, mut c, a, mut o)?
         .TdigestMerge => cmd_td_merge(mut w, mut c, a, mut o)?
+        // The first of these are done by the shard of their key alone, as long as that is enough.
+        .TsAdd => cmd_ts_add_wide(mut w, mut c, a, mut o, false, false)?
+        .TsIncrby => cmd_ts_add_wide(mut w, mut c, a, mut o, true, true)?
+        .TsDecrby => cmd_ts_add_wide(mut w, mut c, a, mut o, true, false)?
+        .TsDel => cmd_ts_del_wide(mut w, mut c, a, mut o)?
+        .TsGet => cmd_ts_get_wide(mut w, mut c, a, mut o)?
+        .TsRange => cmd_ts_range_wide(mut w, mut c, a, mut o, false)?
+        .TsRevrange => cmd_ts_range_wide(mut w, mut c, a, mut o, true)?
+        .TsInfo => cmd_ts_info_wide(mut w, mut c, a, mut o)?
+        .TsMadd => cmd_ts_madd(mut w, mut c, a, mut o)?
+        .TsCreaterule => cmd_ts_createrule(mut w, mut c, a, mut o)?
+        .TsDeleterule => cmd_ts_deleterule(mut w, mut c, a, mut o)?
+        .TsNrange => cmd_ts_nrange(mut w, mut c, a, mut o, false)?
+        .TsNrevrange => cmd_ts_nrange(mut w, mut c, a, mut o, true)?
+        .TsMget | .TsMrange | .TsMrevrange | .TsQueryindex => w.look_around(mut c, id, a, mut o)?
+        .TsQuerylabels => cmd_ts_querylabels(mut w, mut c, a, mut o)?
+        .TsWith => cmd_ts_with(mut w, mut c, a, mut o)?
         _ => fail Bad { msg: "ERR command not available here" }
     }
 }
