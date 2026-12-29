@@ -839,9 +839,11 @@ def forgets(c, asked):
     """Whether it finds other documents for a query near something than for the same query alone."""
     i = asked[2].index("=>[KNN")
     more = sum((asked[asked.index(x):][:n] for x, n in (("FILTER", 4), ("PARAMS", 14), ("INKEYS", 2 + asked[asked.index("INKEYS") + 1] if "INKEYS" in asked else 0)) if x in asked), [])
-    f = re.search(r"\[KNN \S+ (@[vw] \$q[vw])", asked[2])[1]
-    found = [set(re.findall(rb"\b[de]:\d+\b", repr(c.call("FT.SEARCH", asked[1], q, *more, "NOCONTENT", "LIMIT", 0, 1000, "DIALECT", 2)).encode())) for q in (asked[2][:i], "*=>[KNN 1000 %s]" % f, asked[2][:i] + "=>[KNN 1000 %s]" % f)]
-    return found[0] & found[1] != found[2]
+    k, f = re.search(r"\[KNN (\S+) (@[vw] \$q[vw])", asked[2]).groups()
+    k = int(k) if k != "$k" else asked[asked.index("k") + 1]
+    found = [set(re.findall(rb"\b[de]:\d+\b", repr(c.call("FT.SEARCH", asked[1], q, *more, "NOCONTENT", "LIMIT", 0, 1000, "DIALECT", 2)).encode())) for q in (asked[2][:i], "*=>[KNN 1000 %s]" % f, asked[2])]
+    right = found[0] & found[1]
+    return found[2] - right or len(found[2]) < min(k, len(right))
 
 
 def close(a, b):
@@ -900,7 +902,7 @@ def vectors(ours, theirs, name, made, json, seen, out):
         if "KNN" in c[2] and a_draw(theirs, c):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
-        if "COSINE" in made and isinstance(a, list) and isinstance(b, list) and sorted(map(repr, a)) == sorted(map(repr, b)):
+        if "COSINE" in made and any(isinstance(a, t) and isinstance(b, t) and sorted(map(repr, a if t is list else a["results"])) == sorted(map(repr, b if t is list else b["results"])) for t in (list, dict)):
             continue
         kind = ("vector", str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "KNN" in c[2], c[0], "SORTBY" in c)
         if kind in seen:
