@@ -100,7 +100,7 @@ On a server, a table is a key. `CREATE TABLE` makes it, and it stays until someb
 ```sql
 CREATE TABLE sales (day DATE, land TEXT, amount DOUBLE);
 INSERT INTO sales VALUES ('2026-01-01', 'de', 12.5);
-COPY sales FROM 'sales.csv';
+COPY sales FROM 'january.csv';
 UPDATE sales SET land = upper(land) WHERE day < '2026-02-01';
 SELECT land, sum(amount) FROM sales GROUP BY land;
 ```
@@ -124,9 +124,9 @@ SELECT * FROM tables('sales', as_of = '-1h') EXCEPT SELECT * FROM sales;
 **Tables that do not stay.** `CREATE TEMP TABLE` makes one that only this question sees. On the command line and in the browser, that is what `CREATE TABLE` does without a place in front: it lasts as long as the program or the page. The tables of the server are there by their names, together with files:
 
 ```sql
-CREATE TABLE server.sales AS SELECT * FROM 'sales.xlsx';
-INSERT INTO sales SELECT * FROM 'more/*.csv';
-SELECT s.land, s.amount, p.amount AS planned FROM sales s JOIN 'plan.csv' p USING (day, land);
+CREATE TABLE server.orders AS SELECT * FROM 'orders.xlsx';
+INSERT INTO orders SELECT * FROM 'more/*.csv';
+SELECT o.land, o.amount, p.amount AS planned FROM orders o JOIN 'plan.csv' p USING (day, land);
 ```
 
 What only needs the server is done there. For the rest its table travels, packed, so a large one takes a while.
