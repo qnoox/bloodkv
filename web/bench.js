@@ -419,7 +419,7 @@ async function take_files(list) {
   await call("files", { add }); for (const [n, f] of add) { bench.files.set(n, f); bench.cols.delete(n); }
   bench.open.add("files"); show_tree();
   const [n] = add[0], folder = n.includes("/") && add.length > 1;
-  if (/\.(duckdb|db)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); add_tab("SHOW ALL TABLES;", as); return ask_all(["SHOW ALL TABLES"]); }
+  if (/\.(duckdb|db)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); const all = `SELECT schema, name, column_names, column_types\nFROM (SHOW ALL TABLES)\nWHERE database = ${quote(as)}`; add_tab(all + ";", as); return ask_all([all]); }
   const sheets = /\.(xlsx|xls|ods)$/i.test(n) ? (await sql(`SELECT * FROM sheets(${quote(n)})`).catch(() => ({ rows: [] }))).rows : [];
   if (sheets.length > 1) { const q = `-- Sheets: ${sheets.map((s) => s[0]).join(", ")}\nSELECT *\nFROM read_xlsx(${quote(n)}, sheet = ${quote(sheets[0][0])})\nLIMIT 1000;`; add_tab(/\.xlsx$/i.test(n) ? q : q.replace("read_xlsx", /\.ods$/i.test(n) ? "read_ods" : "read_xls"), n.split("/").at(-1)); return ask_all([q.replace(/;$/, "")]); }
   const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1)), q = `SELECT *\nFROM ${quote(same ? n.split("/")[0] + "/" : n)}\nLIMIT 1000;`;
