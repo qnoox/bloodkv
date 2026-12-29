@@ -1317,8 +1317,9 @@ def script():
         if R.random() < 0.15:
             a, b = call(c), call(next((d for d in (R.choice(fam)() for _ in range(30)) if d[0] == c[0] and len(d) == len(c)), c))
             lines.append("if redis.call('exists', %s) == 1 then r[%d] = %s else r[%d] = %s end" % (word("s1"), n, a, n, b))
-        elif R.random() < 0.1: lines.append("local k = %s for i = 1, 3 do r[%d] = redis.pcall('%s', k%s) end" % (word("s1"), n, c[0], "".join(", " + word(x) for x in c[2:])))
-        elif R.random() < 0.1: lines.append("for _, k in ipairs(KEYS) do r[%d] = redis.pcall('%s', k%s) end" % (n, c[0], "".join(", " + word(x) for x in c[2:])))
+        elif R.random() < 0.1 and "FLOAT" not in c[0]: lines.append("local k = %s for i = 1, 3 do r[%d] = redis.pcall('%s', k%s) end" % (word("s1"), n, c[0], "".join(", " + word(x) for x in c[2:])))
+        # What is in other keys does not add up to the letter, see `exact`.
+        elif R.random() < 0.1 and "FLOAT" not in c[0] and c[0] not in ("APPEND", "SETRANGE"): lines.append("for _, k in ipairs(KEYS) do r[%d] = redis.pcall('%s', k%s) end" % (n, c[0], "".join(", " + word(x) for x in c[2:])))
         else: lines.append("r[%d] = %s" % (n, call(c)))
         lines.append("if r[%d] == nil then r[%d] = 'nil' end" % (n, n))
         inner.append(c)
@@ -1420,7 +1421,7 @@ def rough(x):
         return x[:8] + x[16:]
     if to_the_letter and x != b"-0":
         # With this many digits, two spellings can mean the same: Redis does not always find the shortest one.
-        return ("f", float(x)) if isinstance(x, bytes) and len(x) > 16 and LONG.fullmatch(x) else x
+        return ("f", float(x)) if isinstance(x, bytes) and (len(x) > 16 and LONG.fullmatch(x) or re.fullmatch(rb"-?\d(\.\d+)?e[+-]\d\d+", x)) else x
     return number(x)
 
 
