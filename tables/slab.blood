@@ -1,0 +1,349 @@
+/// A few rows as bytes: what tables under a key are made of as long as there are not enough rows for Parquet to be worth
+/// it, or when they have types that Parquet does not have. Nothing gets lost.
+///
+/// First comes what the columns are and how many rows there are, then pieces of up to `ROWS` rows. A column of a piece
+/// says how long it is, so that nobody has to read one that he does not want.
+namespace tables
+
+const SL_HEAD: [u8; 4] = [66, 75, 83, 1]    // BKS, version 1
+/// No more rows than this in one, and no deeper than this do types go.
+const SL_ROWS: u64 = 16_777_216
+const SL_DEEP: u64 = 100
+
+fn sl_bad(what: str) -> Trouble { Trouble { msg: "this is not a part of a table: $what" } }
+
+fn sl_push(mut o: std.bytes.Bytes, v: u64) { let x = v; while x >= 128 { o.push_byte((x & 127).to_u8() | 128); x = x >> 7 }; o.push_byte(x.to_u8()) }
+fn sl_text(mut o: std.bytes.Bytes, d: [u8]) { sl_push(mut o, d.len()); o.push_bytes(d) }
+
+/// Reads such bytes, and fails where they end.
+struct SlIn { at: u64 = 0 }
+fn SlIn.num(mut r: SlIn, d: [u8]) -> u64 fails { Trouble } {
+    let v: u64 = 0
+    let up: u64 = 0
+    loop {
+        if r.at >= d.len() || up > 63 { fail sl_bad("it is cut off") }
+        let b = d[r.at].to_u64()
+        r.at += 1
+        if up == 63 && b > 1 { fail sl_bad("a number is too large") }
+        v = v | ((b & 127) << up)
+        if b < 128 { return v }
+        up += 7
+    }
+    v
+}
+fn SlIn.bytes(mut r: SlIn, d: [u8], n: u64) -> [u8] from { d } fails { Trouble } {
+    if n > d.len() - r.at { fail sl_bad("it is cut off") }
+    let from = r.at
+    r.at += n
+    d[from..from + n]
+}
+fn SlIn.text(mut r: SlIn, d: [u8]) -> str fails { Trouble } { let n = r.num(d)?; std.text.from_utf8_lossy(r.bytes(d, n)?) }
+
+// ---- types ----
+
+const SL_KINDS: [Kind; 34] = [.Nothing, .Bool, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .F32, .F64, .Decimal, .Text, .Json, .Blob, .Bits, .Uuid, .Date, .Time, .TimeNs, .TimeTz,
+    .StampS, .StampMs, .Stamp, .StampNs, .StampTz, .Interval, .Enum, .List, .Array, .Struct]
+fn sl_kind(k: Kind) -> u8 { match k { .Map => 34, .Union => 35, _ => { for i in 0..SL_KINDS.len() { if SL_KINDS[i] == k { return i.to_u8() } }; 0 } } }
+
+fn sl_put_type(mut o: std.bytes.Bytes, t: Type) {
+    o.push_byte(sl_kind(t.kind))
+    match t.kind {
+        .Decimal => { o.push_byte(t.width); o.push_byte(t.scale) }
+        .Enum => { sl_push(mut o, t.names.len()); for n in t.names { sl_text(mut o, std.bytes.of_str(n)) } }
+        .List | .Array | .Struct | .Map | .Union => {
+            if t.kind == .Array { sl_push(mut o, t.size) }
+            sl_push(mut o, t.kids.len())
+            for k in t.kids { sl_text(mut o, std.bytes.of_str(k.name)); sl_put_type(mut o, k.type) }
+        }
+        _ => {}
+    }
+}
+fn SlIn.type(mut r: SlIn, d: [u8], deep: u64) -> Type fails { Trouble } {
+    let k = r.bytes(d, 1)?[0].to_u64()
+    if k > 35 || deep > SL_DEEP { fail sl_bad("there is no such type") }
+    let t = of(if k == 34 { .Map } else if k == 35 { .Union } else { SL_KINDS[k] })
+    match t.kind {
+        .Decimal => { t.width = r.bytes(d, 1)?[0]; t.scale = r.bytes(d, 1)?[0]; if t.width == 0 || t.width > 38 || t.scale > t.width { fail sl_bad("there is no such type") } }
+        .Enum => { let n = r.num(d)?; if n == 0 || n > d.len() { fail sl_bad("there is no such type") }; for _ in 0..n { t.names.push(r.text(d)?) } }
+        .List | .Array | .Struct | .Map | .Union => {
+            if t.kind == .Array { t.size = r.num(d)? }
+            let n = r.num(d)?
+            let ok = match t.kind { .List => n == 1, .Array => n == 1 && t.size > 0 && t.size < 1_000_000, .Map => n == 2, _ => n > 0 && n < 100_000 }
+            if !ok { fail sl_bad("there is no such type") }
+            for _ in 0..n { let name = r.text(d)?; t.kids.push(Field { name, type: r.type(d, deep + 1)? }) }
+        }
+        _ => {}
+    }
+    t
+}
+
+// ---- columns ----
+
+/// Whole numbers: the smallest, how many bytes the others need above that, and then those.
+@overflow(wrap)
+fn sl_put_ints(mut o: std.bytes.Bytes, v: [i64]) {
+    if v.len() == 0 { return }
+    let (low, high) = (v[0], v[0])
+    for x in v { if x < low { low = x }; if x > high { high = x } }
+    let far = high.to_u64() - low.to_u64()
+    let w: u64 = if far == 0 { 0 } else if far < 256 { 1 } else if far < 65_536 { 2 } else if far <= 0xffff_ffff { 4 } else { 8 }
+    o.push_byte(w.to_u8())
+    sl_push(mut o, (low.to_u64() << 1) ^ (low >> 63).to_u64())
+    for x in v { let y = x.to_u64() - low.to_u64(); match w { 0 => {}, 1 => o.push_byte(y.to_u8()), 2 => o.push_u16_le(y.to_u16()), 4 => o.push_u32_le(y.to_u32()), _ => o.push_u64_le(y) } }
+}
+@overflow(wrap)
+fn SlIn.ints(mut r: SlIn, d: [u8], n: u64, mut v: Vec<i64>) fails { Trouble } {
+    if n == 0 { return }
+    let w = r.bytes(d, 1)?[0].to_u64()
+    let z = r.num(d)?
+    let low = (z >> 1) ^ (0u64 - (z & 1))
+    if w > 8 || (w & (w - 1)) != 0 { fail sl_bad("numbers cannot have $w bytes") }
+    let b = r.bytes(d, n * w)?
+    v.reserve(n)
+    match w {
+        0 => for _ in 0..n { v.push(low.to_i64()) }
+        1 => for i in 0..n { v.push((low + b[i].to_u64()).to_i64()) }
+        2 => for i in 0..n { v.push((low + std.bytes.load_u16_le(b, i * 2).to_u64()).to_i64()) }
+        4 => for i in 0..n { v.push((low + std.bytes.load_u32_le(b, i * 4).to_u64()).to_i64()) }
+        _ => for i in 0..n { v.push((low + std.bytes.load_u64_le(b, i * 8)).to_i64()) }
+    }
+}
+
+fn sl_put_col(mut o: std.bytes.Bytes, c: Col) {
+    let holes = c.any_null()
+    o.push_byte(if holes { 1 } else { 0 })
+    if holes { for i in 0..(c.n + 7) / 8 { o.push_byte(if i >> 3 < c.nulls.len() { (c.nulls[i >> 3] >> ((i & 7) * 8)).to_u8() } else { 0 }) } }
+    match c.type.store() {
+        .Ints => sl_put_ints(mut o, c.ints)
+        .Wides => for x in c.wides { o.push_u64_le(x.hi.to_u64()); o.push_u64_le(x.lo) }
+        .Reals => if c.type.kind == .F32 { for x in c.reals { o.push_u32_le(x.to_f32().to_bits()) } } else { for x in c.reals { o.push_u64_le(x.to_bits()) } }
+        .Texts => {
+            let v: Vec<i64> = Vec.with_capacity(c.n)
+            for p in c.spans { v.push(p.len.to_i64()) }
+            sl_put_ints(mut o, v)
+            for i in 0..c.n { o.push_bytes(c.text(i)) }
+        }
+        .Lists => {
+            let v: Vec<i64> = Vec.with_capacity(c.n)
+            let rows: Vec<u32> = []
+            for p in c.spans { v.push(p.len.to_i64()); for j in 0..p.len { rows.push(p.at + j) } }
+            sl_put_ints(mut o, v)
+            let k = Col.new(c.kids[0].type.clone())
+            k.take(c.kids[0], rows)
+            sl_push(mut o, k.n)
+            sl_put_col(mut o, k)
+        }
+        .Kids => { if c.type.kind == .Union { sl_put_ints(mut o, c.ints) }; for k in c.kids { sl_put_col(mut o, k) } }
+    }
+}
+
+/// The least and the greatest that a whole number of this type may be.
+fn sl_range(t: Type) -> (i64, i64) {
+    match t.kind {
+        .Nothing => (0, 0)
+        .Bool => (0, 1)
+        .I8 => (-128, 127)
+        .I16 => (-32_768, 32_767)
+        .I32 | .Date => (-2_147_483_648, 2_147_483_647)
+        .U8 => (0, 255)
+        .U16 => (0, 65_535)
+        .U32 => (0, 4_294_967_295)
+        .Decimal => { let x: i64 = 1; for _ in 0..t.width { x *= 10 }; (1 - x, x - 1) }
+        .Time => (0, 86_400_000_000)
+        .TimeNs => (0, 86_400_000_000_000)
+        .Enum => (0, t.names.len().to_i64() - 1)
+        _ => (std.i64.MIN, std.i64.MAX)
+    }
+}
+
+/// A column of `n` rows. Whatever the bytes are, it is one that all others can work with.
+fn SlIn.col(mut r: SlIn, d: [u8], move t: Type, n: u64) -> Col fails { Trouble } {
+    let c = Col.new(move t)
+    c.n = n
+    let holes = r.bytes(d, 1)?[0]
+    if holes > 1 { fail sl_bad("what is missing is not said") }
+    if holes == 1 {
+        let b = r.bytes(d, (n + 7) / 8)?
+        for _ in 0..(n + 63) / 64 { c.nulls.push(0) }
+        for i in 0..b.len() { c.nulls[i >> 3] = c.nulls[i >> 3] | (b[i].to_u64() << ((i & 7) * 8)) }
+        if (n & 63) != 0 && (c.nulls[n >> 6] >> (n & 63)) != 0 { fail sl_bad("rows are missing that there are not") }
+    }
+    match c.type.store() {
+        .Ints => { r.ints(d, n, mut c.ints)?; let (low, high) = sl_range(c.type); for x in c.ints { if x < low || x > high { fail sl_bad("$x is no ${c.type.text()}") } } }
+        .Wides => {
+            let b = r.bytes(d, n * 16)?
+            c.wides.reserve(n)
+            for i in 0..n { c.wides.push(Wide { hi: std.bytes.load_u64_le(b, i * 16).to_i64(), lo: std.bytes.load_u64_le(b, i * 16 + 8) }) }
+            if c.type.kind == .U64 { for x in c.wides { if x.hi != 0 { fail sl_bad("a number is too large") } } }
+            if c.type.kind == .Decimal { let top = ten(c.type.width.to_u64()); let low = wide(0).sub(top) ?? WIDE_MIN; for x in c.wides { if x.cmp(top) != .Less || x.cmp(low) != .Greater { fail sl_bad("a number is too large") } } }
+        }
+        .Reals => {
+            c.reals.reserve(n)
+            if c.type.kind == .F32 { let b = r.bytes(d, n * 4)?; for i in 0..n { c.reals.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)).to_f64()) } } else { let b = r.bytes(d, n * 8)?; for i in 0..n { c.reals.push(std.f64.from_bits(std.bytes.load_u64_le(b, i * 8))) } }
+        }
+        .Texts => {
+            let all = r.parts(d, n, mut c.spans)?
+            let b = r.bytes(d, all)?
+            match c.type.kind {
+                .Text | .Json => {
+                    // Every single one, as a letter may not be cut in two.
+                    if (try std.bytes.validate_utf8(b)).is_err() { fail sl_bad("text is not UTF-8") }
+                    for p in c.spans { if p.len > 0 && (b[p.at.to_u64()] & 0xc0) == 0x80 { fail sl_bad("text is not UTF-8") } }
+                }
+                .Bits => for x in b { if x != '0' && x != '1' { fail sl_bad("bits are 0 and 1") } }
+                _ => {}
+            }
+            c.data.push_bytes(b)
+        }
+        .Lists => {
+            let all = r.parts(d, n, mut c.spans)?
+            if r.num(d)? != all { fail sl_bad("lists have other lengths") }
+            if c.type.kind == .Array { for i in 0..n { if c.spans[i].len.to_u64() != c.type.size && !c.is_null(i) { fail sl_bad("lists have other lengths") } } }
+            c.kids[0] = r.col(d, c.kids[0].type.clone(), all)?
+        }
+        .Kids => {
+            if c.type.kind == .Union { r.ints(d, n, mut c.ints)?; for x in c.ints { if x < 0 || x >= c.kids.len().to_i64() { fail sl_bad("there is no such type") } } }
+            for k in mut c.kids { k = r.col(d, k.type.clone(), n)? }
+        }
+    }
+    c
+}
+/// Lengths, one behind the other. What they add up to is not more than there can be.
+fn SlIn.parts(mut r: SlIn, d: [u8], n: u64, mut v: Vec<Part>) -> u64 fails { Trouble } {
+    let len: Vec<i64> = []
+    r.ints(d, n, mut len)?
+    let at: u64 = 0
+    v.reserve(n)
+    for x in len {
+        if x < 0 || x > 0x7fff_ffff { fail sl_bad("a length is wrong") }
+        v.push(Part { at: at.to_u32(), len: x.to_u32() })
+        at += x.to_u64()
+        if at > 0x7fff_ffff { fail sl_bad("a length is wrong") }
+    }
+    at
+}
+
+/// A column with its length in front, packed if that helps.
+fn sl_seal(mut o: std.bytes.Bytes, c: Col, mut tools: PqTools) {
+    let b = std.bytes.Bytes.new()
+    sl_put_col(mut b, c)
+    if b.len() > 200 {
+        let z: Vec<u8> = []
+        pq_pack(PQ_ZSTD, 1, b, mut z, mut tools)
+        if z.len() + b.len() / 16 < b.len() { sl_push(mut o, z.len() * 2 + 1); sl_push(mut o, b.len()); o.push_bytes(z); return }
+    }
+    sl_push(mut o, b.len() * 2)
+    o.push_bytes(b)
+}
+
+// ---- reading ----
+
+pub struct SlabReader {
+    fields: Vec<Field>
+    parts: u64 = 1
+    rows: u64
+    d: std.bytes.Bytes
+    first: u64              // where the pieces begin
+    r: SlIn = SlIn {}
+    row: u64 = 0
+    number: bool            // whether the last column is the number of the row
+    tools: PqTools = PqTools {}
+}
+
+fn slab_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { let r = SlabReader.open(file, Sheet { fields: [] }, o)?; [Sheet { fields: r.fields.clone(), rows: .Some(r.rows) }] }
+
+fn SlabReader.open(file: u64, _s: Sheet, o: Options) -> SlabReader needs { Files } fails { Trouble } {
+    o.only("a part of a table", [PQ_ROW_NUMBER])?
+    let d = whole(file, 2_147_483_647)?
+    let r = SlIn {}
+    if d.len() < 4 || !d.view_range(0, 4).eq(SL_HEAD) { fail sl_bad("it begins with something else") }
+    r.at = 4
+    let n = r.num(d)?
+    if n > d.len() { fail sl_bad("it is cut off") }
+    let fields: Vec<Field> = []
+    for _ in 0..n { let name = r.text(d)?; fields.push(Field { name, type: r.type(d, 0)? }) }
+    let rows = r.num(d)?
+    if rows > SL_ROWS { fail sl_bad("it has too many rows") }
+    let number = o.flag(PQ_ROW_NUMBER)? ?? false
+    if number { fields.push(Field { name: PQ_ROW_NUMBER, type: of(.I64) }) }
+    SlabReader { fields: move fields, rows, first: r.at, d: move d, r, number }
+}
+fn SlabReader.seek(mut s: SlabReader, _part: u64) { s.r.at = s.first; s.row = 0 }
+
+fn SlabReader.next(mut s: SlabReader, want: [u64], _limits: [Limit], mut b: Batch) -> bool fails { Trouble } {
+    if s.row >= s.rows { if s.r.at != s.d.len() { fail sl_bad("something is behind it") }; return false }
+    let n = s.r.num(s.d)?
+    if n == 0 || n > ROWS || n > s.rows - s.row { fail sl_bad("it has other rows than it says") }
+    let has = s.fields.len() - (if s.number { 1u64 } else { 0 })
+    let at: Vec<(u64, u64)> = []
+    for _ in 0..has { let len = s.r.num(s.d)?; let raw = if (len & 1) != 0 { let k = s.r.num(s.d)?; if k == 0 { fail sl_bad("it cannot be unpacked") }; k } else { 0 }; let from = s.r.at; let _ = s.r.bytes(s.d, len >> 1)?; at.push((from, raw)) ; if raw == 0 { at[at.len() - 1].1 = 0 } }
+    let out: Vec<Col> = []
+    for w in want {
+        if w >= has { let c = Col.new(of(.I64)); for i in 0..n { c.push_int((s.row + i).to_i64()) }; out.push(move c); continue }
+        let (from, raw) = at[w]
+        let end = if w + 1 < has { at[w + 1].0 } else { s.r.at }
+        let r = SlIn {}
+        if raw == 0 {
+            let d = s.d.view_range(from, end)
+            out.push(r.col(d, s.fields[w].type.clone(), n)?)
+        } else {
+            // What is packed is never much larger than this, except when somebody wants to fill the memory.
+            if raw > (end - from) * 4096 + 65_536 || raw > 0x7fff_ffff { fail sl_bad("it cannot be unpacked") }
+            let v: Vec<u8> = []
+            pq_unpack(PQ_ZSTD, s.d.view_range(from, end), raw, mut v, mut s.tools)?
+            out.push(r.col(v[0..std.num.min(raw, v.len())], s.fields[w].type.clone(), n)?)
+        }
+    }
+    s.row += n
+    b.n = n
+    b.cols = move out
+    true
+}
+
+// ---- writing ----
+
+pub struct SlabWriter { file: u64, fields: Vec<Field> = [], rows: u64 = 0, o: std.bytes.Bytes = std.bytes.Bytes.new(), tools: PqTools = PqTools {}, kept: Batch = Batch {} }
+
+fn SlabWriter.open(file: u64, o: Options) -> SlabWriter fails { Trouble } { o.only("a part of a table", [])?; SlabWriter { file } }
+fn SlabWriter.sheet(mut w: SlabWriter, s: Sheet) { w.fields = s.fields.clone(); w.kept = Batch.new(s.fields) }
+fn SlabWriter.add(mut w: SlabWriter, b: Batch) {
+    // Many small batches become few large ones.
+    let from: u64 = 0
+    while from < b.n {
+        let n = std.num.min(b.n - from, ROWS - w.kept.n)
+        let rows: Vec<u32> = Vec.with_capacity(n)
+        for i in from..from + n { rows.push(i.to_u32()) }
+        for c in 0..b.cols.len() { w.kept.cols[c].take(b.cols[c], rows) }
+        w.kept.n += n
+        from += n
+        if w.kept.n == ROWS { w.piece() }
+    }
+}
+fn SlabWriter.piece(mut w: SlabWriter) {
+    if w.kept.n == 0 { return }
+    sl_push(mut w.o, w.kept.n)
+    for c in w.kept.cols { sl_seal(mut w.o, c, mut w.tools) }
+    w.rows += w.kept.n
+    w.kept.clear()
+}
+fn SlabWriter.finish(mut w: SlabWriter) needs { Files } fails { Trouble } {
+    w.piece()
+    let o = std.bytes.Bytes.with_capacity(w.o.len() + 200)
+    o.push_bytes(SL_HEAD)
+    sl_push(mut o, w.fields.len())
+    for f in w.fields { sl_text(mut o, std.bytes.of_str(f.name)); sl_put_type(mut o, f.type) }
+    sl_push(mut o, w.rows)
+    o.push_bytes(w.o)
+    Files.write(w.file, 0, o)?
+}
+
+/// Whether Parquet gives back just what was written, types and all. Where it does not, a table is made of the other form.
+pub fn in_parquet(t: Type) -> bool {
+    match t.kind {
+        .Nothing | .I128 | .U128 | .Bits | .TimeNs | .TimeTz | .StampS | .Interval | .Enum | .Array | .Union => false
+        _ => { for k in t.kids { if !in_parquet(k.type) { return false } }; true }
+    }
+}
+
+/// How these bytes have to be read: a part of a table is one or the other.
+pub fn part_format(d: [u8]) -> Format { if d.len() >= 4 && d[0..4].eq(SL_HEAD) { .Slab } else { .Parquet } }
