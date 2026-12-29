@@ -25,7 +25,7 @@
   <a href="#help-wanted"><b>Help wanted</b></a>
 </p>
 
-BloodKV is a database in one 4 MB file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+BloodKV is a database in one 5 MB file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -56,6 +56,8 @@ curl localhost:6379/set/hello/world             # and so does this
 docker build -t bloodkv .
 docker run -p 6379:6379 -v bloodkv:/data bloodkv --requirepass secret
 ```
+
+The image is 25 MB, for x86 and ARM. `make portable` and `make static` build programs that run on [old Linux systems, on Alpine, or anywhere](docs/install.md).
 
 </details>
 
@@ -274,6 +276,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
 - [Encrypted connections](docs/tls.md)
+- [Which build runs where](docs/install.md), containers and health checks
 - [Settings](docs/configuration.md)
 - [Compatibility](docs/compatibility.md)
 - [Speed](docs/speed.md)

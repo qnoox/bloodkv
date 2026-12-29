@@ -65,6 +65,22 @@ def test_one_command():
         run("cli", "--bogus", "1", code=1)
 
 
+def test_is_it_alive():
+    """What a health check asks. Any answer will do, that a password is missing, too."""
+    for args in ([], ["--requirepass", "secret"]):
+        with Server(*args) as s:
+            eq(run("cli", "-p", s.port, "--alive"), b"")
+            eq(run("cli", "-p", s.port, "-a", "wrong", "--alive"), b"")
+            os.kill(s.p.pid, 19)
+            try:
+                subprocess.run([BIN, "cli", "-p", str(s.port), "--alive"], capture_output=True, timeout=1)
+                raise AssertionError("it stands still, and was said to be alive")
+            except subprocess.TimeoutExpired: pass
+            finally: os.kill(s.p.pid, 18)
+        assert b"cannot reach" in subprocess.run([BIN, "cli", "-p", str(s.port), "--alive"], capture_output=True, timeout=20).stderr
+        run("cli", "-p", s.port, "--alive", code=1)
+
+
 def test_commands_from_a_pipe():
     with Server() as s:
         n = 50_000

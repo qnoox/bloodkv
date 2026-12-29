@@ -71,6 +71,8 @@ docker build -t bloodkv .
 docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
 ```
 
+[More about containers](install.md#container), health checks and Kubernetes included.
+
 ## With systemd
 
 ```ini

@@ -22,6 +22,18 @@ def openssl(*args, input=None):
     return r.stdout
 
 
+def static():
+    """The build that is all in one piece cannot load OpenSSL. It has to say so, and nothing else in here is for it."""
+    r = subprocess.run([rig.BIN, "cli", "--tls", "ping"], capture_output=True, text=True, timeout=20)
+    return "the static one" in r.stdout + r.stderr
+
+
+if static():
+    r = subprocess.run([rig.BIN, "--port", "0", "--tls-port", str(free_port()), "--dir", DIR, "--tls-cert-file", "x", "--tls-key-file", "x", "--tls-auth-clients", "no"], capture_output=True, text=True, timeout=20)
+    assert r.returncode == 1 and "take the one for glibc" in r.stdout + r.stderr, r
+    print("left out: a static build, it has no TLS and says so"); sys.exit(0)
+
+
 def authority(name):
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key", "-out", name + ".crt", "-days", "30", "-subj", "/CN=" + name,
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")

@@ -9,7 +9,11 @@ SRC := $(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood serv
 CPU ?= $(if $(filter Linux,$(shell uname)),$(if $(filter x86_64,$(shell uname -m)),x86-64,generic))
 FOR_CPU := $(if $(CPU),BLOOD_CPU=$(CPU))
 
-.PHONY: all lib wasm playground test install clean FORCE
+# x86_64 or arm64, for portable and static
+ARCH ?= $(if $(filter x86_64 amd64,$(shell uname -m)),x86_64,arm64)
+PLATFORM := linux-$(if $(filter x86_64,$(ARCH)),amd64,arm64)
+
+.PHONY: all lib wasm playground portable static test install clean FORCE
 all: build/bloodkv
 
 # changes when CPU does, so that everything gets built again
@@ -19,6 +23,14 @@ build/cpu: FORCE
 
 build/bloodkv: $(SRC) server/look.blood build/cpu
 	$(FOR_CPU) $(BLOOD) build server.main --lto thin -o $@
+
+# for other machines than this one, see docs/install.md
+portable: server/look.blood
+	@mkdir -p build/$(PLATFORM)
+	BLOOD=$(BLOOD) tools/portable.sh glibc $(ARCH) build/$(PLATFORM)/bloodkv
+static: server/look.blood
+	@mkdir -p build/$(PLATFORM)
+	BLOOD=$(BLOOD) tools/portable.sh static $(ARCH) build/$(PLATFORM)/bloodkv-static
 
 # the C library, build/bloodkv.h next to it
 lib: build/libbloodkv.$(SO)

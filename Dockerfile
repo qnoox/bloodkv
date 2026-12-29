@@ -1,19 +1,35 @@
 # docker build -t bloodkv .                   builds from source
-# docker build --target ready -t bloodkv .    takes build/bloodkv as it is
-FROM debian:trixie-slim AS base
-# libssl3 is only used with --tls-port.
-RUN apt-get update -q && apt-get install -qy --no-install-recommends libssl3 && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --uid 6379 --home-dir /data bloodkv && install -d -o bloodkv -m 700 /data
+# docker build --target ready -t bloodkv .    takes build/linux-amd64/bloodkv, or linux-arm64, as it is
+#
+# The image holds the program, the C library, OpenSSL for TLS, and the authorities that sign certificates.
+# There is no shell in it: `docker exec -it NAME bloodkv cli` gets you in.
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS files
+ARG TARGETARCH
+RUN dpkg --add-architecture "$TARGETARCH" && apt-get update -q && apt-get install -qy --no-install-recommends ca-certificates
+WORKDIR /packages
+RUN for p in libc6 libssl3t64 zlib1g libzstd1; do apt-get download -q "$p:$TARGETARCH"; done && for p in *.deb; do dpkg-deb -x "$p" all; done
+RUN set -eu; cd all; d=$(echo usr/lib/*-linux-gnu); mkdir -p "/out/$d" /out/etc/ssl/certs /out/usr/lib64; \
+    for x in c m dl pthread resolv nss_dns nss_files ssl crypto z zstd; do cp -P "$d/lib$x.so."* "/out/$d/"; done; \
+    cp -P "$d"/ld-linux-* "/out/$d/"; for l in usr/lib/ld-linux-* usr/lib64/ld-linux-*; do if [ -e "$l" ] || [ -h "$l" ]; then cp -P "$l" "/out/${l%/*}/"; fi; done; \
+    ln -s usr/lib /out/lib; ln -s usr/lib64 /out/lib64; \
+    cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/; \
+    echo 'bloodkv:x:6379:6379::/data:' > /out/etc/passwd; echo 'bloodkv:x:6379:' > /out/etc/group; \
+    install -d -o 6379 -g 6379 -m 700 /out/data
+
+FROM scratch AS base
+COPY --from=files /out /
+ENV PATH=/usr/local/bin SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME /data
 WORKDIR /data
 USER bloodkv
 EXPOSE 6379
 # Other machines are only let in with a password: docker run ... bloodkv --requirepass secret
 ENTRYPOINT ["bloodkv", "--bind", "0.0.0.0", "--dir", "/data"]
-HEALTHCHECK --interval=10s --timeout=3s CMD bloodkv cli ping 2>&1 | grep -qE 'PONG|NOAUTH'
+HEALTHCHECK --interval=10s --timeout=3s CMD ["bloodkv", "cli", "--alive"]
 
 FROM base AS ready
-COPY build/bloodkv /usr/local/bin/bloodkv
+ARG TARGETARCH
+COPY build/linux-$TARGETARCH/bloodkv /usr/local/bin/bloodkv
 
 FROM debian:trixie-slim AS build
 RUN apt-get update -q && apt-get install -qy --no-install-recommends clang lld make curl ca-certificates python3
