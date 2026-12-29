@@ -1,28 +1,209 @@
-/// Parquet.
+/// Parquet: a table in row groups, each of which has the values of one column after those of the other.
+///
+/// parquet_thrift: what is no value. parquet_meta: the end of the file. parquet_pack: packing. parquet_code: how values are written.
+/// parquet_page: the values of one leaf. parquet_skip: what need not be read. parquet_write: the writer. parquet_about: what a file says about itself.
 namespace tables
 
-/// The tables in a file.
-pub fn parquet_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: "Parquet cannot be read yet" } }
+const PQ_ROW_NUMBER: str = "file_row_number"
 
-pub struct ParquetReader { fields: Vec<Field> = [], parts: u64 = 0 }
+fn pq_read_options(o: Options) fails { Trouble } { o.only("Parquet", ["binary_as_string", PQ_ROW_NUMBER])? }
+
+/// The tables in a file.
+pub fn parquet_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    pq_read_options(o)?
+    let m = pq_foot(file)?
+    let (plans, _) = m.plans(o.flag("binary_as_string")? ?? false)?
+    [Sheet { fields: m.fields(plans, o.flag(PQ_ROW_NUMBER)? ?? false), rows: .Some(m.rows.to_u64()) }]
+}
+
+fn PqFoot.fields(m: PqFoot, plans: Vec<PqPlan>, numbers: bool) -> Vec<Field> {
+    let v: Vec<Field> = []
+    let at: u64 = 1
+    for p in plans {
+        v.push(Field { name: m.els[at].name.clone(), type: p.type.clone() })
+        // Past everything that belongs to it.
+        let open: i64 = 1
+        while open > 0 { open += std.num.max(m.els[at].kids, 0) - 1; at += 1 }
+    }
+    if numbers { v.push(Field { name: PQ_ROW_NUMBER, type: of(.I64) }) }
+    v
+}
+
+/// A column that is wanted: its leaves, or none for the number of the row.
+struct PqWant { plan: u64, cols: Vec<PqCol> }
+
+pub struct ParquetReader {
+    fields: Vec<Field> = []
+    parts: u64 = 0
+    file: u64
+    size: u64
+    foot: PqFoot
+    plans: Vec<PqPlan>
+    leaves: Vec<PqLeaf>
+    part: u64 = 0
+    first: Vec<u64>             // the row of the file with which each group begins
+    begun: bool = false
+    wants: Vec<PqWant> = []
+    keep: Vec<PqRange> = []     // rows of the group that may be wanted
+    row: u64 = 0
+    step: u64 = ROWS
+    tools: PqTools
+    zeros: PqZeros
+}
+
+@derive(Copy) struct PqRange { from: u64, to: u64 }
 
 /// Reads the table `sheet`, one of those from `parquet_sheets`.
-pub fn ParquetReader.open(file: u64, sheet: Sheet, o: Options) -> ParquetReader needs { Files } fails { Trouble } { fail Trouble { msg: "Parquet cannot be read yet" } }
+pub fn ParquetReader.open(file: u64, sheet: Sheet, o: Options) -> ParquetReader needs { Files } fails { Trouble } {
+    pq_read_options(o)?
+    let foot = pq_foot(file)?
+    let (plans, leaves) = foot.plans(o.flag("binary_as_string")? ?? false)?
+    let first: Vec<u64> = []
+    let at: u64 = 0
+    for g in foot.groups { first.push(at); at += g.rows.to_u64() }
+    let fields = foot.fields(plans, o.flag(PQ_ROW_NUMBER)? ?? false)
+    ParquetReader { fields: move fields, parts: foot.groups.len(), file, size: Files.size(file)?, foot: move foot, plans: move plans, leaves: move leaves, first: move first, tools: PqTools {}, zeros: pq_zeros() }
+}
 
 /// Goes to the beginning of a part.
-pub fn ParquetReader.seek(mut r: ParquetReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn ParquetReader.seek(mut r: ParquetReader, part: u64) needs { Files } fails { Trouble } { r.part = part; r.begun = false }
+
+/// How many leaves a column has.
+fn PqPlan.count(p: PqPlan) -> u64 { if p.shape == .Leaf { return 1 }; let n: u64 = 0; for k in p.kids { n += k.count() }; n }
+
+/// Begins with a row group. The first call for it says what is wanted.
+fn ParquetReader.begin(mut r: ParquetReader, want: [u64], limits: [Limit]) needs { Files } fails { Trouble } {
+    r.begun = true
+    r.keep.clear()
+    r.row = 0
+    r.step = ROWS
+    if r.part >= r.parts { return }
+    let rows = r.foot.groups[r.part].rows.to_u64()
+    if rows == 0 { return }
+    let chunks = r.foot.chunks(r.part, r.leaves.len())?
+    r.keep = pq_keep(r.file, r.size, rows, chunks, r.plans, r.leaves, limits, r.zeros)?
+    if r.keep.is_empty() { return }
+    r.row = r.keep[0].from
+    let same = r.wants.len() == want.len()
+    if same { for i in 0..want.len() { if r.wants[i].plan != want[i] { same = false } } }
+    if !same {
+        r.wants.clear()
+        for w in want {
+            let cols: Vec<PqCol> = []
+            if w < r.plans.len() { for i in 0..r.plans[w].count() { let l = r.leaves[r.plans[w].leaf + i].clone(); let scale = std.num.max(r.foot.els[l.el].scale, r.foot.els[l.el].logic.scale); cols.push(PqCol { leaf: move l, scale }) } }
+            r.wants.push(PqWant { plan: w, cols: move cols })
+        }
+    }
+    let part = r.keep.len() > 1 || r.keep[0].from > 0 || r.keep[0].to < rows
+    let near: Vec<(u64, u64, u64, u64)> = []
+    for i in 0..r.wants.len() {
+        if r.wants[i].cols.is_empty() { continue }
+        let leaf = r.plans[r.wants[i].plan].leaf
+        for j in 0..r.wants[i].cols.len() {
+            let c = chunks[leaf + j]
+            r.wants[i].cols[j].begin(c, r.size)?
+            // Rows with much in them come in smaller batches.
+            let bytes = std.num.max(c.unpacked, 0).to_u64() / rows
+            if bytes > 32_768 { r.step = std.num.min(r.step, std.num.max(67_108_864 / bytes, 1)) }
+            let many = std.num.max(c.n, 0).to_u64() / rows
+            if many > 512 { r.step = std.num.min(r.step, std.num.max(1_048_576 / many, 1)) }
+            if part { r.wants[i].cols[j].spots = pq_spots(r.file, r.size, c)? } else if c.packed.to_u64() <= 1_048_576 { near.push((r.wants[i].cols[j].at, r.wants[i].cols[j].end, i, j)) }
+        }
+    }
+    r.together(move near)?
+}
+
+/// Reads small columns that lie side by side at once.
+fn ParquetReader.together(mut r: ParquetReader, move near: Vec<(u64, u64, u64, u64)>) needs { Files } fails { Trouble } {
+    near.sort_by { a, b => a.0.cmp(b.0) }
+    let i: u64 = 0
+    let b = std.bytes.Bytes.new()
+    while i < near.len() {
+        let from = near[i].0
+        let to = near[i].1
+        let j = i + 1
+        while j < near.len() && near[j].0 <= to + 65_536 && std.num.max(to, near[j].1) - from <= PQ_PIECE { to = std.num.max(to, near[j].1); j += 1 }
+        if j > i + 1 {
+            b.clear()
+            Files.read(r.file, from, to - from, mut b)?
+            if b.len() != to - from { fail Trouble { msg: "the file has become shorter while it was read" } }
+            for k in i..j {
+                let (at, end, w, c) = near[k]
+                r.wants[w].cols[c].base = at
+                r.wants[w].cols[c].buf.clear()
+                r.wants[w].cols[c].buf.push_bytes(b.view_range(at - from, end - from))
+            }
+        }
+        i = j
+    }
+}
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn ParquetReader.next(mut r: ParquetReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn ParquetReader.next(mut r: ParquetReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if !r.begun { r.begin(want, limits)? }
+    while !r.keep.is_empty() && r.row >= r.keep[0].to { r.keep.drop_front(1); if !r.keep.is_empty() { r.row = r.keep[0].from } }
+    if r.keep.is_empty() { return false }
+    let n = std.num.min(r.step, r.keep[0].to - r.row)
+    for i in 0..want.len() {
+        if want[i] >= r.plans.len() {
+            let from = (r.first[r.part] + r.row).to_i64()
+            for k in 0..n.to_i64() { b.cols[i].ints.push(from + k) }
+            b.cols[i].n = n
+            continue
+        }
+        let plan = r.plans[want[i]]
+        try {
+            for p in mut r.wants[i].cols { p.go(r.file, r.row, mut r.tools, r.zeros)? }
+            if plan.shape == .Leaf && plan.def < 2 { r.wants[i].cols[0].rows(r.file, n, mut r.tools, r.zeros, mut b.cols[i])? } else {
+                pq_build(plan, plan.leaf, 0, 0, r.file, n, mut r.wants[i].cols, mut r.tools, r.zeros, mut b.cols[i])?
+                if b.cols[i].n != n { fail pq_bad("a column has fewer rows than there are") }
+            }
+        } catch { Trouble { msg } => fail Trouble { msg: "column ${r.fields[want[i]].name}, row group ${r.part}: $msg" } }
+    }
+    b.n = n
+    r.row += n
+    true
+}
 
-pub struct ParquetWriter { file: u64 }
-
-pub fn ParquetWriter.open(file: u64, o: Options) -> ParquetWriter needs { Files } fails { Trouble } { fail Trouble { msg: "Parquet cannot be written yet" } }
-
-/// Begins a table.
-pub fn ParquetWriter.sheet(mut w: ParquetWriter, s: Sheet) needs { Files } fails { Trouble } {}
-
-pub fn ParquetWriter.add(mut w: ParquetWriter, b: Batch) needs { Files } fails { Trouble } {}
-
-/// Without this the file is not complete.
-pub fn ParquetWriter.finish(mut w: ParquetWriter) needs { Files } fails { Trouble } {}
+/// Puts a column together. `inner` is the level from which on it has a row, and `rep` how many lists it is in.
+fn pq_build(p: PqPlan, first: u64, inner: u8, rep: u8, file: u64, n: u64, mut cols: Vec<PqCol>, mut t: PqTools, z: PqZeros, mut c: Col) needs { Files } fails { Trouble } {
+    match p.shape {
+        .Leaf => cols[p.leaf - first].deep(file, n, inner, mut t, z, mut c)?
+        .Record => {
+            for i in 0..p.kids.len() { pq_build(p.kids[i], first, inner, rep, file, n, mut cols, mut t, z, mut c.kids[i])? }
+            let k = c.kids[0].n
+            for x in c.kids { if x.n != k { fail pq_bad("the fields of a struct do not have the same number of rows") } }
+            c.n = k
+            c.nulls.clear()
+            if p.def == inner { return }
+            let i: u64 = 0
+            for j in 0..cols[p.leaf - first].dl.len() {
+                let d = cols[p.leaf - first].dl[j]
+                if d >= inner && cols[p.leaf - first].rl[j] <= rep { if d < p.def { c.mark(i) }; i += 1 }
+            }
+        }
+        .Many => {
+            pq_build(p.kids[0], first, p.inner, p.rep, file, n, mut cols, mut t, z, mut c.kids[0])?
+            c.nulls.clear()
+            let all: u64 = 0
+            let missing: Vec<u32> = []
+            let q = Part { at: 0, len: 0 }
+            let open = false
+            for i in 0..cols[p.leaf - first].dl.len() {
+                let d = cols[p.leaf - first].dl[i]
+                let r = cols[p.leaf - first].rl[i]
+                if r <= rep && d >= inner {
+                    if open { c.spans.push(q) }
+                    open = true
+                    q = Part { at: all.to_u32(), len: 0 }
+                    if d < p.def { missing.push(c.spans.len().to_u32()) }
+                }
+                if d >= p.inner && r <= p.rep { if !open { fail pq_bad("a list that belongs to no row") }; q.len += 1; all += 1 }
+            }
+            if open { c.spans.push(q) }
+            c.n = c.spans.len()
+            for i in missing { c.mark(i.to_u64()) }
+            if c.kids[0].n != all { fail pq_bad("a list has not as many elements as it says") }
+        }
+    }
+}

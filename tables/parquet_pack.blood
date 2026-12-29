@@ -1,0 +1,298 @@
+/// How pages are packed. Snappy and LZ4 are done here: copies of what came before, and pieces that are new.
+namespace tables
+
+const PQ_PLAIN: i64 = 0
+const PQ_SNAPPY: i64 = 1
+const PQ_GZIP: i64 = 2
+const PQ_BROTLI: i64 = 4
+const PQ_LZ4: i64 = 5       // what Hadoop makes of it
+const PQ_ZSTD: i64 = 6
+const PQ_LZ4_RAW: i64 = 7
+
+fn pq_codec_name(c: i64) -> str { match c { 0 => "UNCOMPRESSED", 1 => "SNAPPY", 2 => "GZIP", 3 => "LZO", 4 => "BROTLI", 5 => "LZ4", 6 => "ZSTD", 7 => "LZ4_RAW", _ => "$c" } }
+
+/// So much more room has what is unpacked, so that whole words can be copied at its end.
+const PQ_ROOM: u64 = 32
+
+/// What packing and unpacking need to remember, to be used again.
+struct PqTools {
+    zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    table: Vec<u32> = []
+}
+
+/// Unpacks `d`, which has to give `n` bytes, to the beginning of `out`. That may be longer afterwards.
+fn pq_unpack(codec: i64, d: [u8], n: u64, mut out: Vec<u8>, mut t: PqTools) fails { Trouble } {
+    // A page has 1 MB, mostly. More than this is only believed when there is something behind it.
+    if n > 268_435_456 + 64 * d.len() { fail Trouble { msg: "a page of the Parquet file would have ${n / 1_048_576} MB: that is too much" } }
+    let ok = match codec {
+        1 => { if n > 32 * d.len() { false } else { pq_make_room(mut out, n); pq_unsnappy(d, n, mut out) } }
+        5 | 7 => { if n > 256 * d.len() { false } else { pq_make_room(mut out, n); if codec == 7 { pq_unlz4(d, 0, n, mut out) } else { pq_old_lz4(d, n, mut out) } } }
+        _ => {
+            out.clear()
+            let got = match codec {
+                2 => std.compress.gzip.decompress_into(d, n, mut out) catch { _ => 0 }
+                4 => brotli.decompress_into(d, n, mut out) catch { _ => 0 }
+                6 => std.compress.zstd.decompress_with_scratch_into(d, n, mut t.zstd, mut out) catch { _ => 0 }
+                _ => fail Trouble { msg: "pages packed with ${pq_codec_name(codec)} cannot be read" }
+            }
+            got == n && out.len() == n
+        }
+    }
+    if !ok { fail pq_bad("a page cannot be unpacked") }
+}
+
+fn pq_make_room(mut out: Vec<u8>, n: u64) { if out.len() < n + PQ_ROOM { out.resize_u8(n + PQ_ROOM, 0) } }
+
+/// Copies `n` bytes from `from` to `to` within `out`, one after the other: they may be part of what is written. Up to 16 bytes more get written.
+@inline
+fn pq_again(mut out: [u8], to: u64, from: u64, n: u64) {
+    let i: u64 = 0
+    let by = to - from
+    if by >= 16 {
+        while i < n { let x = std.simd.u8x16.load(out, from + i); std.simd.u8x16.store(x, mut out, to + i); i += 16 }
+    } else if by >= 8 {
+        while i < n { let x = std.bytes.load_u64_le(out, from + i); std.bytes.store_u64_le_slice(mut out, to + i, x); i += 8 }
+    } else {
+        // What repeats every 3 bytes repeats every 9 as well: from there on, eight at a time.
+        let far = by * ((7 + by) / by)
+        while i < n && i < far { let x = out[from + i]; out[to + i] = x; i += 1 }
+        while i < n { let x = std.bytes.load_u64_le(out, to + i - far); std.bytes.store_u64_le_slice(mut out, to + i, x); i += 8 }
+    }
+}
+
+/// Copies `n` new bytes.
+@inline
+fn pq_fresh(mut out: [u8], to: u64, d: [u8], at: u64, n: u64) {
+    if n <= 16 && at + 16 <= d.len() { let x = std.simd.u8x16.load(d, at); std.simd.u8x16.store(x, mut out, to) } else { let _ = std.slice.copy_bytes(mut out[to..to + n], d[at..at + n]) }
+}
+
+fn pq_unsnappy(d: [u8], n: u64, mut out: [u8]) -> bool {
+    let at: u64 = 0
+    let size: u64 = 0
+    loop { if at >= d.len() || at > 4 { return false }; let b = d[at].to_u64(); size = size | ((b & 127) << (7 * at)); at += 1; if b < 128 { break } }
+    if size != n || out.len() < n + PQ_ROOM { return false }
+    let to: u64 = 0
+    while at < d.len() {
+        // What comes up nearly always: a tag with all that belongs to it, and few bytes.
+        while d.len() - at >= 17 {
+            let w = std.bytes.load_u64_le(d, at)
+            let kind = w & 3
+            let len = ((w & 255) >> 2) + 1
+            if kind == 0 {
+                if len > 16 || len > n - to { break }
+                let x = std.simd.u8x16.load(d, at + 1)
+                std.simd.u8x16.store(x, mut out, to)
+                at += len + 1
+                to += len
+                continue
+            }
+            if kind == 3 { break }
+            let by = (w >> 8) & 0xffff
+            let past: u64 = 3
+            if kind == 1 { len = 4 + ((w >> 2) & 7); by = ((w & 0xe0) << 3) | (by & 255); past = 2 }
+            if by < 16 || by > to || len > n - to { break }
+            let x = std.simd.u8x16.load(out, to - by)
+            std.simd.u8x16.store(x, mut out, to)
+            if len > 16 { pq_again(mut out, to + 16, to + 16 - by, len - 16) }
+            at += past
+            to += len
+        }
+        if at >= d.len() { break }
+        let tag = d[at].to_u64()
+        at += 1
+        if tag & 3 == 0 {
+            let len = (tag >> 2) + 1
+            if len > 60 {
+                let more = len - 60
+                if more > d.len() - at { return false }
+                len = 1
+                for i in 0..more { len += d[at + i].to_u64() << (8 * i) }
+                at += more
+            }
+            if len > d.len() - at || len > n - to { return false }
+            pq_fresh(mut out, to, d, at, len)
+            at += len
+            to += len
+            continue
+        }
+        let len = (tag >> 2) + 1
+        let by: u64 = 0
+        if tag & 3 == 1 {
+            if at >= d.len() { return false }
+            len = 4 + ((tag >> 2) & 7)
+            by = ((tag >> 5) << 8) | d[at].to_u64()
+            at += 1
+        } else {
+            let more = if tag & 3 == 2 { 2 } else { 4 }
+            if more > d.len() - at { return false }
+            by = if more == 2 { std.bytes.load_u16_le(d, at).to_u64() } else { std.bytes.load_u32_le(d, at).to_u64() }
+            at += more
+        }
+        if by == 0 || by > to || len > n - to { return false }
+        pq_again(mut out, to, to - by, len)
+        to += len
+    }
+    to == n
+}
+
+/// A block of LZ4, whose first byte comes to `from`.
+fn pq_unlz4(d: [u8], from: u64, n: u64, mut out: [u8]) -> bool {
+    let end = from + n
+    if out.len() < end + PQ_ROOM { return false }
+    let at: u64 = 0
+    let to = from
+    while at < d.len() {
+        let tag = d[at].to_u64()
+        at += 1
+        let len = tag >> 4
+        if len == 15 { loop { if at >= d.len() { return false }; let b = d[at].to_u64(); at += 1; len += b; if b != 255 { break } } }
+        if len > d.len() - at || len > end - to { return false }
+        if len > 0 { pq_fresh(mut out, to, d, at, len) }
+        at += len
+        to += len
+        if at == d.len() { break }
+        if d.len() - at < 2 { return false }
+        let by = std.bytes.load_u16_le(d, at).to_u64()
+        at += 2
+        len = (tag & 15) + 4
+        if len == 19 { loop { if at >= d.len() { return false }; let b = d[at].to_u64(); at += 1; len += b; if b != 255 { break } } }
+        if by == 0 || by > to - from || len > end - to { return false }
+        pq_again(mut out, to, to - by, len)
+        to += len
+    }
+    to == end
+}
+
+/// Nobody ever wrote down what this one is: blocks as Hadoop has them, a file as the program `lz4` makes it, or just a block.
+fn pq_old_lz4(d: [u8], n: u64, mut out: [u8]) -> bool {
+    let at: u64 = 0
+    let to: u64 = 0
+    while d.len() - at >= 8 {
+        let size = std.bytes.load_u32_be(d, at).to_u64()
+        let len = std.bytes.load_u32_be(d, at + 4).to_u64()
+        if len > d.len() - at - 8 || size > n - to || !pq_unlz4(d[at + 8..at + 8 + len], to, size, mut out) { break }
+        at += 8 + len
+        to += size
+    }
+    if at == d.len() && to == n { return true }
+    if d.len() > 11 && std.bytes.load_u32_le(d, 0) == 0x184d_2204 {
+        at = 7
+        let sums = d[4] & 16 != 0
+        if d[4] & 8 != 0 { at += 8 }
+        if d[4] & 1 != 0 { at += 4 }
+        to = 0
+        while at + 4 <= d.len() {
+            let len = std.bytes.load_u32_le(d, at).to_u64()
+            at += 4
+            if len == 0 { return to == n }
+            let size = len & 0x7fff_ffff
+            if size > d.len() - at { return false }
+            if len != size { if size > n - to { return false }; pq_fresh(mut out, to, d, at, size); to += size } else {
+                // Blocks do not say how long they get, so all but the last one have to be of the size that the head names.
+                let full: u64 = match (d[5] >> 4) & 7 { 4 => 65_536, 5 => 262_144, 6 => 1_048_576, 7 => 4_194_304, _ => return false }
+                let part = std.num.min(full, n - to)
+                if !pq_unlz4(d[at..at + size], to, part, mut out) { return false }
+                to += part
+            }
+            at += size + if sums { 4 } else { 0 }
+        }
+        return false
+    }
+    pq_unlz4(d, 0, n, mut out)
+}
+
+/// Adds `d`, packed, to `out`.
+fn pq_pack(codec: i64, level: i64, d: [u8], mut out: Vec<u8>, mut t: PqTools) {
+    match codec {
+        1 => pq_snappy(d, mut out, mut t.table)
+        2 => { let _ = std.compress.gzip.compress_level_into(d, level.to_u8(), mut out) }
+        4 => { let _ = brotli.compress_into(d, mut out) }
+        6 => { let _ = pq_zstd(d, level, mut out) }
+        7 => pq_lz4(d, mut out, mut t.table)
+        _ => out.push_bytes(d)
+    }
+}
+
+/// `level` only chooses how far back equal pieces are looked for: there is one way to look for them.
+fn pq_zstd(d: [u8], level: i64, mut out: Vec<u8>) {
+    let log: u64 = if level < 3 { 17 } else if level < 10 { 20 } else { 22 }
+    let e = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: log, checksum: false, content_size: .Some(d.len()) })
+    e.push(d, mut out)
+    // It fails only when the size that was announced is wrong.
+    let _ = try e.finish(mut out)
+}
+
+@inline @overflow(wrap)
+fn pq_hash4(x: u32) -> u64 { ((x * 0x9e37_79b1) >> 17).to_u64() }
+
+/// How many bytes from `a` and `b` on are the same, up to `end`, where `b` is the later one.
+@inline
+fn pq_same(d: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let i: u64 = 0
+    while b + i + 8 <= end {
+        let x = std.bytes.load_u64_le(d, a + i) ^ std.bytes.load_u64_le(d, b + i)
+        if x != 0 { return i + (x.trailing_zeros() >> 3) }
+        i += 8
+    }
+    while b + i < end && d[a + i] == d[b + i] { i += 1 }
+    i
+}
+
+fn pq_snappy_piece(d: [u8], mut out: Vec<u8>) {
+    if d.len() == 0 { return }
+    let n = d.len() - 1
+    if n < 60 { out.push_byte((n << 2).to_u8()) } else if n < 256 { out.push_byte(240); out.push_byte(n.to_u8()) } else if n < 65_536 { out.push_byte(244); out.push_u16_le(n.to_u16()) } else { out.push_byte(252); out.push_u32_le(n.to_u32()) }
+    out.push_bytes(d)
+}
+
+fn pq_snappy(d: [u8], mut out: Vec<u8>, mut table: Vec<u32>) {
+    let n = d.len()
+    while n > 127 { out.push_byte((n & 127).to_u8() | 128); n = n >> 7 }
+    out.push_byte(n.to_u8())
+    pq_find(d, 65_535, mut table) { from, at, by, len =>
+        pq_snappy_piece(d[from..at], mut out)
+        let left = len
+        while left > 0 {
+            let k = if left > 67 { 64 } else if left > 64 { 60 } else { left }
+            if k >= 4 && k < 12 && by < 2048 { out.push_byte((1 | ((k - 4) << 2) | ((by >> 8) << 5)).to_u8()); out.push_byte(by.to_u8()) } else { out.push_byte((2 | ((k - 1) << 2)).to_u8()); out.push_u16_le(by.to_u16()) }
+            left -= k
+        }
+    }
+}
+
+fn pq_lz4_more(x: u64, mut out: Vec<u8>) { let y = x; while y >= 255 { out.push_byte(255); y -= 255 }; out.push_byte(y.to_u8()) }
+
+fn pq_lz4(d: [u8], mut out: Vec<u8>, mut table: Vec<u32>) {
+    pq_find(d, 65_535, mut table) { from, at, by, len =>
+        let new = at - from
+        let old = if len == 0 { 0 } else { len - 4 }
+        out.push_byte(((std.num.min(new, 15) << 4) | std.num.min(old, 15)).to_u8())
+        if new >= 15 { pq_lz4_more(new - 15, mut out) }
+        out.push_bytes(d[from..at])
+        if len > 0 { out.push_u16_le(by.to_u16()); if old >= 15 { pq_lz4_more(old - 15, mut out) } }
+    }
+}
+
+/// Looks for pieces that were there before, not farther away than `far`. `f` gets the place where new bytes begin and end,
+/// and then how far back `len` bytes more are. The last piece has a `len` of 0.
+fn pq_find(d: [u8], far: u64, mut table: Vec<u32>, f: (u64, u64, u64, u64) -> () from { f }) {
+    if table.len() < 32_768 { table = Vec.filled(32_768, 0) } else { for x in mut table { x = 0 } }
+    let from: u64 = 0
+    let at: u64 = 1
+    // LZ4 wants the last 5 bytes to be new, and no piece to begin in the last 12.
+    let end = if d.len() > 12 { d.len() - 12 } else { 0 }
+    while at < end {
+        let x = std.bytes.load_u32_le(d, at)
+        let h = pq_hash4(x)
+        let old = table[h].to_u64()
+        table[h] = at.to_u32()
+        if at - old > far || std.bytes.load_u32_le(d, old) != x { at += 1 + ((at - from) >> 6); continue }
+        while at > from && old > 0 && d[at - 1] == d[old - 1] { at -= 1; old -= 1 }
+        let len = 4 + pq_same(d, old + 4, at + 4, d.len() - 5)
+        f(from, at, at - old, len)
+        at += len
+        from = at
+        if at < end { table[pq_hash4(std.bytes.load_u32_le(d, at - 2))] = (at - 2).to_u32() }
+    }
+    f(from, d.len(), 0, 0)
+}
