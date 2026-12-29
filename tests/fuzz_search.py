@@ -785,8 +785,8 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # the same, and how long it is as a text
         if re.search(r"(to_str|format|upper|lower)\(", str(c)) and re.search(r"log2?\(|% |/ |\^ |sqrt\(", str(c)) and "nan" in repr(a) + repr(b):
             continue  # the same, where a step before has made it
-        if re.search(r"(hour|day|dayofweek|dayofmonth|dayofyear|month|monthofyear|minute|year|timefmt)\(", str(c)) and any(float(x) > 1e11 for x in re.findall(r"\d{12,}", repr(a) + repr(b))):
-            continue  # it reckons days of years with more than four digits wrong
+        if re.search(r"(hour|day|dayofweek|dayofmonth|dayofyear|month|monthofyear|minute|year|timefmt)\(", str(c)) and any(float(x) > 4.1e9 for x in re.findall(r"\d{10,}", repr(a) + repr(b))):
+            continue  # it takes 2100 for a leap year, and years with more than four digits are wrong
         broken = isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes))
         if odd_order(theirs, c) or odd_groups(ours, c) or two_zeros(theirs, c):
             continue
