@@ -1,0 +1,223 @@
+/// What DuckDB calls its types, and how it keeps their values.
+namespace tables
+
+/// How the values of a type lie in a file.
+@derive(Copy, Eq) enum DkKeep {
+    Bits                            // whether there is a value
+    Bool, I8, I16, I32, I64, I128
+    U8, U16, U32, U64, U128
+    F32, F64
+    Span                            // months and days in 4 bytes, µs in 8
+    Bytes
+    List, Array, Kids
+    Never                           // these are not read
+}
+
+/// A type and what is known of how it is kept.
+struct DkPlan { type: Type, keep: DkKeep, id: u64, kids: Vec<DkPlan> = [] }
+
+const DK_VARIANT: u64 = 109
+const DK_GEOMETRY: u64 = 60
+const DK_BIGNUM: u64 = 39
+const DK_ZONE_NS: u64 = 33
+
+/// The simple types: number, kind and how they are kept.
+fn dk_simple(id: u64) -> Option<(Kind, DkKeep)> {
+    .Some(match id {
+        1 => (.Nothing, .Never), 10 => (.Bool, .Bool), 11 => (.I8, .I8), 12 => (.I16, .I16), 13 => (.I32, .I32), 14 => (.I64, .I64)
+        15 => (.Date, .I32), 16 => (.Time, .I64), 17 => (.StampS, .I64), 18 => (.StampMs, .I64), 19 => (.Stamp, .I64), 20 => (.StampNs, .I64)
+        22 => (.F32, .F32), 23 => (.F64, .F64), 24 | 25 => (.Text, .Bytes), 26 => (.Blob, .Bytes), 27 => (.Interval, .Span)
+        28 => (.U8, .U8), 29 => (.U16, .U16), 30 => (.U32, .U32), 31 => (.U64, .U64), 32 => (.StampTz, .I64), DK_ZONE_NS => (.Text, .I64)
+        34 => (.TimeTz, .U64), 35 => (.TimeNs, .I64), 36 => (.Bits, .Bytes), DK_BIGNUM => (.Text, .Bytes)
+        49 => (.U128, .U128), 50 => (.I128, .I128), 54 => (.Uuid, .I128), DK_GEOMETRY => (.Text, .Bytes)
+        _ => return .None
+    })
+}
+
+fn dk_plan(id: u64, kind: Kind, keep: DkKeep) -> DkPlan { DkPlan { type: of(kind), keep, id } }
+
+fn dk_type(mut r: DkIn, deep: u64) -> DkPlan fails { Trouble } {
+    if deep > DK_DEEP { fail dk_bad("a type goes too deep") }
+    r.must(100)?
+    let id = r.num()?
+    let alias = ""
+    let info: u64 = 0
+    let width: u64 = 18
+    let scale: u64 = 3
+    let size: u64 = 0
+    let names: Vec<str> = []
+    let kids: Vec<DkPlan> = []
+    if r.has(101)? && r.flag()? {
+        r.must(100)?
+        info = r.num()?
+        if r.has(101)? { alias = r.text()? }
+        match info {
+            2 => { if r.has(200)? { width = r.num()? }; if r.has(201)? { scale = r.num()? } else { scale = 0 } }
+            3 => if r.has(200)? { let _ = r.text()? }
+            4 => { r.must(200)?; kids.push(dk_type(mut r, deep + 1)?) }
+            5 => {
+                r.must(200)?
+                for _ in 0..r.count()? {
+                    r.must(0)?
+                    names.push(r.text()?)
+                    r.must(1)?
+                    kids.push(dk_type(mut r, deep + 1)?)
+                    r.end()?
+                }
+            }
+            6 => {
+                r.must(200)?
+                let n = r.num()?
+                if r.has(201)? { for _ in 0..r.count()? { names.push(r.text()?) } }
+                if n != names.len() { fail dk_bad("an ENUM would have $n values and has ${names.len()}") }
+            }
+            9 => { r.must(200)?; kids.push(dk_type(mut r, deep + 1)?); if r.has(201)? { size = r.num()? } }
+            _ => {}
+        }
+        r.end()?
+    }
+    r.end()?
+    match id {
+        21 => {
+            if width == 0 || width > 38 || scale > width { fail dk_bad("there is no DECIMAL($width,$scale)") }
+            let keep: DkKeep = if width <= 4 { .I16 } else if width <= 9 { .I32 } else if width <= 18 { .I64 } else { .I128 }
+            return DkPlan { type: decimal(width.to_u8(), scale.to_u8()), keep, id }
+        }
+        101 if kids.len() == 1 => return DkPlan { type: list(kids[0].type.clone()), keep: .List, id, kids: move kids }
+        108 if kids.len() == 1 && size > 0 => return DkPlan { type: Type { kind: .Array, size, kids: [Field { name: "", type: kids[0].type.clone() }] }, keep: .Array, id, kids: move kids }
+        102 if kids.len() == 1 && kids[0].type.kind == .Struct && kids[0].type.kids.len() == 2 => return DkPlan { type: map(kids[0].type.kids[0].type.clone(), kids[0].type.kids[1].type.clone()), keep: .List, id, kids: move kids }
+        100 | 107 | 110 if kids.len() > 0 => {
+            let v: Vec<Field> = []
+            for i in (if id == 107 { 1u64 } else { 0 })..kids.len() { v.push(Field { name: names[i].clone(), type: kids[i].type.clone() }) }
+            if id == 107 && kids[0].keep != .U8 { fail dk_bad("a UNION has no tag") }
+            return DkPlan { type: Type { kind: if id == 107 { .Union } else { .Struct }, kids: move v }, keep: .Kids, id, kids: move kids }
+        }
+        104 if info == 6 => {
+            let keep: DkKeep = if names.len() <= 255 { .U8 } else if names.len() <= 65535 { .U16 } else { .U32 }
+            return DkPlan { type: Type { kind: .Enum, names: move names }, keep, id }
+        }
+        _ => {}
+    }
+    // Before 1.5 a GEOMETRY was a BLOB with another name.
+    if id == 26 && alias == "GEOMETRY" { return dk_plan(DK_GEOMETRY, .Text, .Bytes) }
+    let (kind, keep) = dk_simple(id) ?? return dk_plan(id, .Text, .Never)
+    dk_plan(id, if kind == .Text && alias == "JSON" { .Json } else { kind }, keep)
+}
+
+/// The type that keeps a column from being read, if there is one.
+fn DkPlan.closed(p: DkPlan) -> Option<str> { if p.keep == .Never { return .Some(p.name()) }; for k in p.kids { if k.closed() is .Some(x) { return .Some(x) } }; .None }
+fn DkPlan.name(p: DkPlan) -> str { match p.id { DK_VARIANT => "VARIANT", DK_GEOMETRY => "GEOMETRY", 1 => "\"NULL\"", _ => "number ${p.id}" } }
+
+/// What is known of the values in one segment, or in all of a column.
+struct DkStat {
+    nulls: bool = true
+    some: bool = true
+    low: Value = .Null
+    high: Value = .Null
+    one: Wide = Wide { hi: 0, lo: 0 }       // the bits of the smallest value: all are the same where nothing else is kept
+}
+
+fn dk_fixed(k: DkKeep) -> u64 { match k { .Bool | .I8 | .U8 => 1, .I16 | .U16 => 2, .I32 | .U32 | .F32 => 4, .I64 | .U64 | .F64 => 8, .I128 | .U128 | .Span => 16, _ => 0 } }
+
+/// Reads one number as statistics have it: its value, and its bits.
+fn dk_stat_value(mut r: DkIn, p: DkPlan) -> (Value, Wide) fails { Trouble } {
+    match p.keep {
+        .Bool => { let x = if r.flag()? { 1 } else { 0 }; (.Int { v: x }, wide(x)) }
+        .I8 | .I16 | .I32 | .I64 => { let x = r.int()?; (if p.type.store() == .Ints { .Int { v: x } } else { .Null }, wide(x)) }
+        .U8 | .U16 | .U32 => { let x = r.num()?; (.Int { v: x.to_i64() }, wide_of(x)) }
+        .U64 => { let x = r.num()?; (if p.type.kind == .U64 { .Wide { v: wide_of(x) } } else { .Null }, wide_of(x)) }
+        .I128 => { let hi = r.int()?; let x = Wide { hi, lo: r.num()? }; (if p.type.kind == .Uuid { .Null } else { .Wide { v: x } }, x) }
+        // The highest bit of these is taken for a sign, also in what they are held against.
+        .U128 => { let hi = r.num()?; (.Null, Wide { hi: hi.to_i64(), lo: r.num()? }) }
+        .F32 => { let at = r.pass(4)?; let x = std.bytes.load_u32_le(r.d.view_of(), at); (.Real { v: std.f32.from_bits(x).to_f64() }, wide_of(x.to_u64())) }
+        .F64 => { let x = r.word()?; (.Real { v: std.f64.from_bits(x) }, wide_of(x)) }
+        .Span => {
+            let months: i64 = 0
+            let days: i64 = 0
+            let us: i64 = 0
+            if r.has(1)? { months = r.int()? }
+            if r.has(2)? { days = r.int()? }
+            if r.has(3)? { us = r.int()? }
+            r.end()?
+            (.Null, Wide { hi: us, lo: (months.to_u64() & 0xffff_ffff) | (days.to_u64() << 32) })
+        }
+        _ => fail dk_bad("there are bounds where none can be")
+    }
+}
+
+/// `min` and `max` of texts have their beginnings only.
+fn dk_stat_text(mut r: DkIn, p: DkPlan, mut s: DkStat) fails { Trouble } {
+    let low: Vec<u8> = []
+    let high: Vec<u8> = []
+    let known = true
+    let exact = false
+    if r.has(200)? {
+        low = r.blob()?
+        r.must(201)?
+        high = r.blob()?
+        r.must(202)?
+        let _ = r.flag()?
+        r.must(203)?
+        let sized = r.flag()?
+        r.must(204)?
+        let long = r.num()?
+        exact = sized && long <= 8
+        // Zeros at the end only fill it up. That a text may end with some makes no difference for the lower bound.
+        while low.len() > 0 && low[low.len() - 1] == 0 { low.truncate(low.len() - 1) }
+        while !exact && high.len() > 0 && high[high.len() - 1] == 0xff { known = false; break }
+        if std.slice.cmp(low, high) == .Greater { known = false }
+    } else {
+        if r.has(204)? { let _ = r.num()? }
+        let both: Vec<u8> = []
+        if r.has(205)? { both = r.blob()? }
+        r.must(206)?
+        let bits = r.num()?
+        if r.has(207)? { let _ = r.num()? }
+        let (n, m) = ((bits >> 3) & 15, (bits >> 7) & 15)
+        if both.len() == 24 && n <= 12 && m <= 12 { low = std.slice.to_vec(both[0..n]); high = std.slice.to_vec(both[12..12 + m]); exact = bits & 4 != 0 } else { known = false }
+    }
+    if p.type.kind == .Text || p.type.kind == .Json || p.type.kind == .Blob {} else { return }
+    if p.id == DK_BIGNUM || p.id == DK_GEOMETRY || !known { return }
+    // Whatever comes after the beginning is below this in UTF-8, though not in any bytes.
+    if !exact { if p.type.kind == .Blob { return }; high.push(0xff) }
+    s.low = .Text { v: move low }
+    s.high = .Text { v: move high }
+}
+
+/// Of a GEOMETRY the outermost points are told, and which kinds there are.
+fn dk_stat_shape(mut r: DkIn) fails { Trouble } {
+    r.must(300)?
+    for i in 101..109u64 { if r.has(i)? { let _ = r.pass(8)? } }
+    r.end()?
+    if r.has(301)? { for i in 101..105u64 { if r.has(i)? { let _ = r.num()? } }; r.end()? }
+    if r.has(302)? { let _ = r.num()? }
+}
+
+/// Reads statistics, which are kept in a different way for each type.
+fn dk_stat(mut r: DkIn, p: DkPlan, deep: u64) -> DkStat fails { Trouble } {
+    if deep > DK_DEEP { fail dk_bad("statistics go too deep") }
+    let s = DkStat {}
+    s.nulls = r.has(100)? && r.flag()?
+    s.some = r.has(101)? && r.flag()?
+    if r.has(102)? { let _ = r.num()? }
+    r.must(103)?
+    match p.keep {
+        .List | .Array => { r.must(200)?; let _ = dk_stat(mut r, p.kids[0], deep + 1)? }
+        .Kids => { r.must(200)?; if r.count()? != p.kids.len() { fail dk_bad("statistics have another number of fields") }; for k in p.kids { let _ = dk_stat(mut r, k, deep + 1)? } }
+        .Bytes => if p.id == DK_GEOMETRY && r.peek()? == 300 { dk_stat_shape(mut r)? } else { dk_stat_text(mut r, p, mut s)? }
+        .Bits | .Never => {}
+        _ => for i in 0..2u64 {
+            if !r.has(200 + i)? { continue }
+            r.must(100)?
+            if r.flag()? {
+                r.must(101)?
+                let (x, raw) = dk_stat_value(mut r, p)?
+                if i == 0 { s.low = move x; s.one = raw } else { s.high = move x }
+            }
+            r.end()?
+        }
+    }
+    r.end()?
+    r.end()?
+    s
+}

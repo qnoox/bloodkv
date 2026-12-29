@@ -1,28 +1,384 @@
 /// DuckDB.
 namespace tables
 
-/// The tables in a file.
-pub fn duck_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: "DuckDB cannot be read yet" } }
+/// The tables in a file. Columns that DuckDB computes from others are not among them: the file does not have their values.
+pub fn duck_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    o.only("DuckDB", [])?
+    let f = dk_open(file)?
+    let v: Vec<Sheet> = []
+    for t in dk_tables(mut f)? {
+        let s = t.sheet.clone()
+        if s.sql.is_empty() { s.rows = dk_left(mut f, t) catch { Trouble { msg: _ } => .None } }
+        v.push(move s)
+    }
+    v
+}
 
-pub struct DuckReader { fields: Vec<Field> = [], parts: u64 = 0 }
+/// The number of rows that are not deleted.
+fn dk_left(mut f: DkFile, t: DkTable) -> Option<u64> needs { Files } fails { Trouble } {
+    let spots: Vec<DkSpot> = []
+    let n: u64 = 0
+    for g in dk_groups(mut f, t, mut spots)? { n += g.rows - dk_count(dk_gone(mut f, g)?, g.rows) }
+    .Some(n)
+}
+
+pub struct DuckReader {
+    fields: Vec<Field> = []
+    parts: u64 = 0
+    f: DkFile
+    plans: Vec<DkPlan>
+    groups: Vec<DkGroup>
+    spots: Vec<DkSpot>
+    part: u64 = 0
+    at: u64 = 0                 // the row in it that comes next
+    ready: u64 = DK_NONE        // the part that the following belongs to
+    cols: Vec<DkCol> = []
+    gone: Vec<u64> = []         // a bit for each deleted row
+    out: Vec<bool> = []         // whether nobody wants any of 2048 rows
+}
 
 /// Reads the table `sheet`, one of those from `duck_sheets`.
-pub fn DuckReader.open(file: u64, sheet: Sheet, o: Options) -> DuckReader needs { Files } fails { Trouble } { fail Trouble { msg: "DuckDB cannot be read yet" } }
+pub fn DuckReader.open(file: u64, sheet: Sheet, o: Options) -> DuckReader needs { Files } fails { Trouble } {
+    o.only("DuckDB", [])?
+    let f = dk_open(file)?
+    let all = dk_tables(mut f)?
+    for i in 0..all.len() {
+        if all[i].sheet.name != sheet.name || all[i].sheet.schema != sheet.schema { continue }
+        if !all[i].sheet.sql.is_empty() { fail Trouble { msg: "${sheet.name} is a view: it has no rows of its own" } }
+        let spots: Vec<DkSpot> = []
+        let groups = dk_groups(mut f, all[i], mut spots)?
+        return DuckReader { fields: all[i].sheet.fields.clone(), parts: groups.len(), f: move f, plans: std.mem.take(mut all[i].plans), groups: move groups, spots: move spots }
+    }
+    fail Trouble { msg: "the DuckDB file has no table ${sheet.name} in schema ${sheet.schema}" }
+}
 
 /// Goes to the beginning of a part.
-pub fn DuckReader.seek(mut r: DuckReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn DuckReader.seek(mut r: DuckReader, part: u64) needs { Files } fails { Trouble } { r.part = part; r.at = 0; r.ready = DK_NONE }
+
+/// Reads what is told about the columns that are wanted, and finds what can be left out.
+fn DuckReader.begin(mut r: DuckReader, want: [u64], limits: [Limit]) needs { Files } fails { Trouble } {
+    let g = r.groups[r.part]
+    let (rows, first) = (g.rows, g.first)
+    r.gone = dk_gone(mut r.f, g)?
+    r.cols.clear()
+    for i in want {
+        if r.plans[i].closed() is .Some(x) { fail Trouble { msg: "column ${r.fields[i].name} has type $x: that cannot be read" } }
+        let c = dk_col(mut r.f, r.plans[i], r.spots[first + i], rows)?
+        r.cols.push(move c)
+    }
+    let leaves: u64 = 0
+    for c in r.cols { leaves += c.leaves() }
+    r.f.keep = 8 + leaves + leaves / 2
+    r.out = Vec.filled((rows + ROWS - 1) / ROWS, false)
+    for l in limits {
+        if r.plans[l.col].closed().is_some() { continue }
+        let known = false
+        for i in 0..want.len() { if want[i] == l.col { known = true; dk_outside(r.cols[i], l, mut r.out); break } }
+        if !known { dk_outside(dk_col(mut r.f, r.plans[l.col], r.spots[first + l.col], rows)?, l, mut r.out) }
+    }
+    r.ready = r.part
+}
+
+fn DkCol.leaves(c: DkCol) -> u64 { let n: u64 = 1; for k in c.kids { n += k.leaves() }; n }
+
+/// Notes which 2048 rows of a column cannot have a value that is wanted.
+fn dk_outside(c: DkCol, l: Limit, mut out: Vec<bool>) {
+    if c.keep == .Kids || c.keep == .Array || c.shape > 0 { return }
+    let all: Vec<bool> = Vec.filled(out.len(), true)
+    for s in c.segs {
+        if !s.stat.some || l.misses(s.stat.low, s.stat.high) { continue }
+        for i in s.first / ROWS..(s.first + s.n - 1) / ROWS + 1 { if i < all.len() { all[i] = false } }
+    }
+    for i in 0..out.len() { if all[i] { out[i] = true } }
+}
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn DuckReader.next(mut r: DuckReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn DuckReader.next(mut r: DuckReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.part >= r.parts { return false }
+    if r.ready != r.part { r.begin(want, limits)? }
+    let rows = r.groups[r.part].rows
+    while r.at < rows {
+        let at = r.at
+        let i = at / ROWS
+        let n = std.num.min(ROWS, rows - at)
+        r.at += n
+        if r.out[i] { continue }
+        let dead = i * 32 < r.gone.len()
+        let left: Vec<u32> = []
+        if dead {
+            for j in 0..n { if (r.gone[i * 32 + j / 64] >> (j & 63).to_u32()) & 1 == 0 { left.push(j.to_u32()) } }
+            if left.len() == 0 { continue }
+            dead = left.len() < n
+        }
+        for j in 0..r.cols.len() { r.cols[j].at = at; dk_read(mut r.f, mut r.cols[j], n, mut b.cols[j])? }
+        b.n = n
+        if dead { b = b.pick(left) }
+        return true
+    }
+    false
+}
 
-pub struct DuckWriter { file: u64 }
+/// Writes files of version 64, which all versions of DuckDB since 0.9 open.
+pub struct DuckWriter {
+    file: u64
+    pen: DkPen
+    done: Vec<DkMade> = []
+    hold: Vec<DkHold> = []          // the columns of the table that is being written
+    rows: u64 = 0                   // of it that are in the file
+    held: u64 = 0
+    sums: Vec<DkSum> = []
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+}
 
-pub fn DuckWriter.open(file: u64, o: Options) -> DuckWriter needs { Files } fails { Trouble } { fail Trouble { msg: "DuckDB cannot be written yet" } }
+/// A table that is complete, or a view.
+struct DkMade { sheet: Sheet, plans: Vec<DkPlan> = [], spot: DkSpot = DkSpot { piece: 0, skip: 0 }, rows: u64 = 0 }
 
-/// Begins a table.
-pub fn DuckWriter.sheet(mut w: DuckWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn DuckWriter.open(file: u64, o: Options) -> DuckWriter needs { Files } fails { Trouble } {
+    o.only("DuckDB", [])?
+    // Nobody takes this for a database before its headers are written, at the end.
+    Files.write(file, 0, std.bytes.Bytes.zeroed(DK_HEAD).view_of())?
+    let pen = DkPen { file }
+    let _ = pen.chain()?
+    DuckWriter { file, pen: move pen }
+}
 
-pub fn DuckWriter.add(mut w: DuckWriter, b: Batch) needs { Files } fails { Trouble } {}
+/// Begins a table. One with `sql` is a view: it has no rows.
+pub fn DuckWriter.sheet(mut w: DuckWriter, s: Sheet) needs { Files } fails { Trouble } {
+    w.end()?
+    let t = s.clone()
+    if t.schema.is_empty() { t.schema = "main" }
+    if t.name.is_empty() { t.name = "data" }
+    let there: Set<str> = Set.new()
+    for x in w.done { if x.sheet.schema.lower() == t.schema.lower() { there.insert(x.sheet.name.lower()) } }
+    t.name = dk_fresh_name(t.name, mut there)
+    let names: Set<str> = Set.new()
+    for i in 0..t.fields.len() {
+        let name = if t.fields[i].name.is_empty() { "column$i" } else { t.fields[i].name.clone() }
+        t.fields[i].name = dk_fresh_name(name, mut names)
+    }
+    if t.sql.is_empty() && t.fields.len() == 0 { fail Trouble { msg: "table ${t.name} has no columns: DuckDB does not take that" } }
+    let m = DkMade { sheet: move t }
+    for f in m.sheet.fields { m.plans.push(dk_plan_of(f.type)) }
+    w.hold.clear()
+    w.sums.clear()
+    if m.sheet.sql.is_empty() { for p in m.plans { w.hold.push(dk_hold(p.clone())); w.sums.push(DkSum {}) } }
+    w.rows = 0
+    w.held = 0
+    w.groups.clear()
+    w.count = 0
+    w.done.push(move m)
+}
+
+/// DuckDB does not tell upper from lower case in names.
+fn dk_fresh_name(name: str, mut taken: Set<str>) -> str {
+    let x = name.clone()
+    let i: u64 = 0
+    while !taken.insert(x.lower()) { i += 1; x = "${name}_$i" }
+    x
+}
+
+/// A group is written before it has all its rows when they take this much memory.
+const DK_MUCH: u64 = 1 << 28
+
+pub fn DuckWriter.add(mut w: DuckWriter, b: Batch) needs { Files } fails { Trouble } {
+    if b.cols.len() != w.hold.len() { fail Trouble { msg: "a table with ${w.hold.len()} columns gets rows with ${b.cols.len()}" } }
+    let at: u64 = 0
+    while at < b.n {
+        let n = std.num.min(b.n - at, DK_ROWS - w.held)
+        for i in 0..b.cols.len() { w.hold[i].add(b.cols[i], at, n)? }
+        w.held += n
+        at += n
+        let size: u64 = 0
+        for h in w.hold { size += h.size() }
+        if w.held == DK_ROWS || size > DK_MUCH { w.group()? }
+    }
+}
+
+/// Writes the rows that are held as a group.
+fn DuckWriter.group(mut w: DuckWriter) needs { Files } fails { Trouble } {
+    if w.held == 0 { return }
+    dk_id(mut w.groups, 100)
+    dk_num(mut w.groups, w.rows)
+    dk_id(mut w.groups, 101)
+    dk_num(mut w.groups, w.held)
+    dk_id(mut w.groups, 102)
+    dk_num(mut w.groups, w.hold.len())
+    for i in 0..w.hold.len() {
+        let o = std.bytes.Bytes.new()
+        let s = dk_column(mut w.pen, mut w.hold[i], w.rows, mut o)?
+        w.sums[i].join(s, w.hold[i].plan.keep)
+        w.pen.spot()?.push(mut w.groups)
+        w.pen.tell(o.view_of())?
+        w.hold[i].clear()
+    }
+    dk_id(mut w.groups, 103)
+    dk_num(mut w.groups, 0)
+    dk_end(mut w.groups)
+    w.rows += w.held
+    w.held = 0
+    w.count += 1
+}
+
+/// Ends the table that is being written.
+fn DuckWriter.end(mut w: DuckWriter) needs { Files } fails { Trouble } {
+    if w.hold.len() == 0 { return }
+    w.group()?
+    let spot = w.pen.spot()?
+    let o = std.bytes.Bytes.new()
+    dk_id(mut o, 100)
+    dk_num(mut o, w.hold.len())
+    for i in 0..w.hold.len() { o.push_byte(1); dk_id(mut o, 100); dk_push_stat(w.hold[i].plan, w.sums[i], true, mut o); dk_end(mut o) }
+    dk_end(mut o)
+    o.push_u64_le(w.count)
+    w.pen.tell(o.view_of())?
+    w.pen.tell(w.groups.view_of())?
+    let i = w.done.len() - 1
+    w.done[i].spot = spot
+    w.done[i].rows = w.rows
+    w.hold.clear()
+}
 
 /// Without this the file is not complete.
-pub fn DuckWriter.finish(mut w: DuckWriter) needs { Files } fails { Trouble } {}
+pub fn DuckWriter.finish(mut w: DuckWriter) needs { Files } fails { Trouble } {
+    w.end()?
+    let schemas: Vec<str> = ["main"]
+    let there: Set<str> = Set.new()
+    there.insert("main")
+    for m in w.done { if there.insert(m.sheet.schema.lower()) { schemas.push(m.sheet.schema.clone()) } }
+    let root = w.pen.chain()?
+    let o = std.bytes.Bytes.new()
+    dk_id(mut o, 100)
+    dk_num(mut o, schemas.len() + w.done.len())
+    for x in schemas { dk_begin(mut o, DK_SCHEMA, x, ""); dk_end(mut o); dk_end(mut o) }
+    // Views may need tables, so they come last.
+    for m in w.done { if m.sheet.sql.is_empty() { dk_push_table(mut o, m) } }
+    for m in w.done { if !m.sheet.sql.is_empty() { dk_push_view(mut o, m) } }
+    dk_end(mut o)
+    w.pen.tell(o.view_of())?
+    w.pen.close(root)?
+}
+
+/// What all entries in the list of tables begin with.
+fn dk_begin(mut o: std.bytes.Bytes, kind: u64, schema: str, sql: str) {
+    dk_id(mut o, 99)
+    dk_num(mut o, kind)
+    dk_id(mut o, 100)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, kind)
+    // The name of the database. DuckDB takes the one that it has when the file is opened, but wants some.
+    if kind != DK_SCHEMA { dk_id(mut o, 101); dk_text(mut o, b"db") }
+    dk_id(mut o, 102)
+    dk_text(mut o, std.bytes.of_str(schema))
+    dk_id(mut o, 105)
+    dk_num(mut o, 0)
+    if !sql.is_empty() { dk_id(mut o, 106); dk_text(mut o, std.bytes.of_str(sql)) }
+}
+
+fn dk_push_table(mut o: std.bytes.Bytes, m: DkMade) {
+    dk_begin(mut o, DK_TABLE, m.sheet.schema, "")
+    dk_id(mut o, 200)
+    dk_text(mut o, std.bytes.of_str(m.sheet.name))
+    dk_id(mut o, 201)
+    dk_id(mut o, 100)
+    dk_num(mut o, m.plans.len())
+    for i in 0..m.plans.len() {
+        dk_id(mut o, 100)
+        dk_text(mut o, std.bytes.of_str(m.sheet.fields[i].name))
+        dk_id(mut o, 101)
+        m.plans[i].push(mut o)
+        dk_id(mut o, 103)
+        dk_num(mut o, 0)
+        dk_id(mut o, 104)
+        dk_num(mut o, 0)
+        dk_end(mut o)
+    }
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_id(mut o, 101)
+    m.spot.push(mut o)
+    dk_id(mut o, 102)
+    dk_num(mut o, m.rows)
+    dk_id(mut o, 103)
+    dk_num(mut o, 0)
+    dk_id(mut o, 104)
+    dk_num(mut o, 0)
+    dk_end(mut o)
+}
+
+/// DuckDB keeps a query taken apart. Here it is told as `SELECT * FROM query('...')`, which takes it as a text.
+fn dk_push_view(mut o: std.bytes.Bytes, m: DkMade) {
+    dk_begin(mut o, DK_VIEW, m.sheet.schema, "CREATE VIEW ${quoted(m.sheet.name)} AS ${m.sheet.sql}")
+    dk_id(mut o, 200)
+    dk_text(mut o, std.bytes.of_str(m.sheet.name))
+    if m.plans.len() > 0 {
+        dk_id(mut o, 201)
+        dk_num(mut o, m.plans.len())
+        for f in m.sheet.fields { dk_text(mut o, std.bytes.of_str(f.name)) }
+        dk_id(mut o, 202)
+        dk_num(mut o, m.plans.len())
+        for p in m.plans { p.push(mut o) }
+    }
+    dk_id(mut o, 203)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 1)                // SELECT
+    dk_id(mut o, 102)
+    dk_end(mut o)
+    dk_id(mut o, 200)
+    dk_num(mut o, 1)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 11)               // *
+    dk_id(mut o, 101)
+    dk_num(mut o, 200)
+    dk_id(mut o, 201)
+    dk_num(mut o, 0)
+    dk_end(mut o)
+    dk_id(mut o, 201)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 5)                // FROM a function
+    dk_id(mut o, 200)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 9)
+    dk_id(mut o, 101)
+    dk_num(mut o, 140)
+    dk_id(mut o, 200)
+    dk_text(mut o, b"query")
+    dk_id(mut o, 202)
+    dk_num(mut o, 1)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 7)                // with a text
+    dk_id(mut o, 101)
+    dk_num(mut o, 75)
+    dk_id(mut o, 200)
+    dk_id(mut o, 100)
+    dk_id(mut o, 100)
+    dk_num(mut o, 25)
+    dk_end(mut o)
+    dk_id(mut o, 101)
+    o.push_byte(0)
+    dk_id(mut o, 102)
+    dk_text(mut o, std.bytes.of_str(m.sheet.sql))
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_id(mut o, 204)
+    o.push_byte(1)
+    dk_id(mut o, 100)
+    dk_num(mut o, 2)                // in no order
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_id(mut o, 205)
+    dk_num(mut o, 0)
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_end(mut o)
+    dk_end(mut o)
+}

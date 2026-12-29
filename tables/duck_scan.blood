@@ -1,0 +1,562 @@
+/// The values of a DuckDB file: segments of a column, each packed in its own way, and how rows come out of them.
+namespace tables
+
+const DK_PLAIN: u64 = 1
+const DK_SAME: u64 = 2
+const DK_RUNS: u64 = 3
+const DK_DICT: u64 = 4
+const DK_PACKED: u64 = 6
+const DK_FSST: u64 = 7
+const DK_CHIMP: u64 = 8
+const DK_PATAS: u64 = 9
+const DK_ALP: u64 = 10
+const DK_ALP_RD: u64 = 11
+const DK_ZSTD: u64 = 12
+const DK_ROARING: u64 = 13
+const DK_INSIDE: u64 = 14       // the values tell themselves which of them are NULL
+const DK_DICT_FSST: u64 = 15
+
+/// So much of what lies after a block may be loaded with its last bytes.
+const DK_PAD: u64 = 16
+
+/// Some rows of a column that lie together in a block.
+struct DkSeg { first: u64, n: u64, block: u64, at: u64, codec: u64, stat: DkStat }
+
+/// What was unpacked last from the segments of a column.
+struct DkRun {
+    seg: u64 = 0                // where the last row was
+    ready: u64 = DK_NONE        // the segment that all of the following belongs to
+    piece: u64 = DK_NONE        // 2048 rows of it, which are in `raw`
+    raw: Vec<u64> = []
+    top: Vec<u64> = []          // the upper half of what has 16 bytes
+    next: u64 = 0               // the piece that `a` and `b` stand before
+    a: u64 = 0
+    b: u64 = 0
+    head: [u64; 6] = [0; 6]
+    ends: Vec<u64> = []
+    sym: Vec<u64> = []          // what a code of FSST stands for, up to 8 bytes
+    long: Vec<u8> = []
+    seen: Vec<u32> = []         // for each text of a dictionary the last call that needed it, and where it put it
+    put: Vec<Part> = []
+    call: u32 = 0
+    text: Vec<u8> = []
+}
+
+/// A column of one group of rows, or what is in the lists of one.
+struct DkCol {
+    keep: DkKeep
+    id: u64
+    n: u64 = 0
+    size: u64 = 0
+    at: u64 = 0                 // the row that comes next
+    segs: Vec<DkSeg> = []
+    bits: Vec<DkSeg> = []
+    run: DkRun = DkRun {}
+    mask: DkRun = DkRun {}
+    end_at: u64 = 0             // the row before which `end` was the end of the last list
+    end: u64 = 0
+    kids: Vec<DkCol> = []
+    shape: u64 = 0              // how a GEOMETRY is taken apart: `kids[0]` has it as lists of numbers
+}
+
+/// Reads what is told about a column of a group.
+fn dk_col(mut f: DkFile, p: DkPlan, s: DkSpot, rows: u64) -> DkCol needs { Files } fails { Trouble } {
+    let r = f.chain(s.piece, s.skip)
+    let n: u64 = 1
+    r.want(mut f, n)?
+    loop {
+        r.at = 0
+        r.short = false
+        match try dk_told(mut r, p, .Some(rows), 0) {
+            .Ok(c) => return c
+            .Err(e) => {
+                if !r.short || r.next == DK_NONE { fail e }
+                n = r.d.len() * 2
+                r.want(mut f, n)?
+            }
+        }
+    }
+}
+
+fn dk_told(mut r: DkIn, p: DkPlan, rows: Option<u64>, deep: u64) -> DkCol fails { Trouble } {
+    if deep > DK_DEEP { fail dk_bad("a column goes too deep") }
+    let c = DkCol { keep: p.keep, id: p.id, size: p.type.size }
+    if r.has(99)? && r.flag()? {
+        // A GEOMETRY of which all rows are of one kind lies in lists of points.
+        let what = if r.has(100)? { r.num()? } else { 0 }
+        let shape = if r.has(101)? { r.num()? } else { 1 }
+        r.end()?
+        if p.id != DK_GEOMETRY || what != 2 { fail dk_bad("a column has more to it than is known") }
+        if shape > 1 {
+            let x = dk_told(mut r, dk_shape_plan(shape)?, rows, deep + 1)?
+            return DkCol { keep: .Bytes, id: p.id, n: x.n, shape, kids: [move x] }
+        }
+    }
+    if r.has(100)? { let v = dk_segs(mut r, p)?; c.segs = move v }
+    if r.has(101)? {
+        if r.has(100)? { let v = dk_segs(mut r, DkPlan { type: of(.Bool), keep: .Bits, id: 53 })?; c.bits = move v }
+        r.end()?
+    }
+    c.n = rows ?? dk_sum_rows(if p.keep == .Kids || p.keep == .Array { c.bits } else { c.segs })
+    match p.keep {
+        .Kids => {
+            r.must(102)?
+            if r.count()? != p.kids.len() { fail dk_bad("a column has another number of fields") }
+            for k in p.kids { let x = dk_told(mut r, k, .Some(c.n), deep + 1)?; c.kids.push(move x) }
+        }
+        .List | .Array => {
+            r.must(102)?
+            let n: Option<u64> = .None
+            if p.keep == .Array { if c.n > 0 && p.type.size > DK_MANY / c.n { fail dk_bad("arrays would have too many values") }; n = .Some(c.n * p.type.size) }
+            let x = dk_told(mut r, p.kids[0], n, deep + 1)?
+            c.kids.push(move x)
+        }
+        _ => {}
+    }
+    r.end()?
+    if dk_sum_rows(c.bits) != c.n || (p.keep != .Kids && p.keep != .Array && dk_sum_rows(c.segs) != c.n) { fail dk_bad("the segments of a column have another number of rows than its group") }
+    c
+}
+
+/// No column of a group has more values, in all its lists.
+const DK_MANY: u64 = 1 << 40
+
+fn dk_sum_rows(v: [DkSeg]) -> u64 { if v.len() == 0 { 0 } else { v[v.len() - 1].first + v[v.len() - 1].n } }
+
+fn dk_segs(mut r: DkIn, p: DkPlan) -> Vec<DkSeg> fails { Trouble } {
+    let v: Vec<DkSeg> = []
+    let first: u64 = 0
+    for _ in 0..r.count()? {
+        if r.has(100)? { let _ = r.num()? }
+        let n = if r.has(101)? { r.num()? } else { 0 }
+        if n > DK_MANY || first > DK_MANY { fail dk_bad("a segment would have $n rows") }
+        r.must(102)?
+        let block = DK_NONE
+        let at: u64 = 0
+        if r.has(100)? { block = r.int()?.to_u64() }
+        if r.has(101)? { at = r.num()? }
+        r.end()?
+        r.must(103)?
+        let codec = r.num()?
+        r.must(104)?
+        let stat = dk_stat(mut r, p, 0)?
+        // The blocks of long texts are listed here, but each of them tells the next one as well.
+        if r.has(105)? && r.flag()? { if r.has(1)? { for _ in 0..r.count()? { let _ = r.num()? } }; r.end()? }
+        if r.has(106)? && r.flag()? { let _ = r.num()? }
+        r.end()?
+        if n > 0 { v.push(DkSeg { first, n, block, at, codec, stat: move stat }) }
+        first += n
+    }
+    v
+}
+
+fn dk_find(v: [DkSeg], mut u: DkRun, at: u64) -> u64 fails { Trouble } {
+    if u.seg >= v.len() || at < v[u.seg].first { u.seg = 0 }
+    while u.seg < v.len() { if at < v[u.seg].first + v[u.seg].n { return u.seg }; u.seg += 1 }
+    fail dk_bad("row $at of a column is not there")
+}
+
+/// Forgets what belongs to another segment.
+fn dk_fresh(mut u: DkRun, i: u64) -> bool {
+    if u.ready == i { return false }
+    u.ready = i
+    u.piece = DK_NONE
+    u.next = 0
+    u.a = 0
+    u.b = 0
+    u.seen.clear()
+    u.put.clear()
+    if u.raw.len() < ROWS { u.raw = Vec.filled(ROWS, 0) }
+    true
+}
+
+/// The bytes of a segment, up to the end of its block. `DK_PAD` more of them can be loaded, which mean nothing.
+fn DkFile.bytes_of(mut f: DkFile, s: DkSeg) -> (u64, u64) needs { Files } fails { Trouble } {
+    if s.block == DK_NONE { fail dk_bad("a segment has no block") }
+    let b = f.block(s.block)?
+    if s.at >= f.alloc - 8 { fail dk_bad("a segment begins after its block") }
+    (b, 8 + s.at)
+}
+
+/// Unpacks the 2048 rows `piece` of segment `i` into `u.raw`.
+fn dk_fill(mut f: DkFile, v: [DkSeg], i: u64, piece: u64, mut u: DkRun, keep: DkKeep) needs { Files } fails { Trouble } {
+    let _ = dk_fresh(mut u, i)
+    if u.piece == piece { return }
+    let s = v[i]
+    let n = std.num.min(ROWS, s.n - piece * ROWS)
+    let from = piece * ROWS
+    let size = dk_fixed(keep)
+    if size == 16 && u.top.len() < ROWS { u.top = Vec.filled(ROWS, 0) }
+    if s.codec == DK_SAME {
+        if u.piece == DK_NONE { for j in 0..ROWS { u.raw[j] = s.stat.one.lo }; if size == 16 { for j in 0..ROWS { u.top[j] = s.stat.one.hi.to_u64() } } }
+        u.piece = piece
+        return
+    }
+    let (b, at) = f.bytes_of(s)?
+    let whole = f.v[b].d.view_of()
+    let d = whole[at..whole.len()]
+    let end = d.len() - DK_PAD
+    match s.codec {
+        DK_PLAIN => {
+            if size == 0 || (from + n) * size > end { fail dk_bad("a segment is longer than its block") }
+            dk_plain(d[from * size..d.len()], size, n, mut u)
+        }
+        DK_RUNS => dk_runs(d, end, piece, n, size, mut u)?
+        DK_PACKED => dk_packed(d, end, piece, n, size, mut u)?
+        DK_ROARING if keep == .Bool => {
+            dk_roaring(d, end, s.n, piece, mut u)?
+            let bits: [u64; 32] = [0; 32]
+            for j in 0..32u64 { bits[j] = u.raw[j] }
+            for j in 0..ROWS { u.raw[j] = (bits[j >> 6] >> (j & 63).to_u32()) & 1 }
+        }
+        DK_CHIMP | DK_PATAS | DK_ALP | DK_ALP_RD if keep == .F64 || keep == .F32 => dk_real(d, end, s.codec, s.n, piece, keep == .F32, mut u)?
+        _ => fail Trouble { msg: "the DuckDB file has numbers packed in way ${s.codec}, which is not known here" }
+    }
+    u.piece = piece
+}
+
+fn dk_plain(d: [u8], size: u64, n: u64, mut u: DkRun) {
+    match size {
+        1 => for i in 0..n { u.raw[i] = d[i].to_u64() }
+        2 => for i in 0..n { u.raw[i] = std.bytes.load_u16_le(d, i * 2).to_u64() }
+        4 => for i in 0..n { u.raw[i] = std.bytes.load_u32_le(d, i * 4).to_u64() }
+        8 => for i in 0..n { u.raw[i] = std.bytes.load_u64_le(d, i * 8) }
+        _ => for i in 0..n { u.raw[i] = std.bytes.load_u64_le(d, i * 16); u.top[i] = std.bytes.load_u64_le(d, i * 16 + 8) }
+    }
+}
+
+/// One number of `size` bytes: its lower and its upper half.
+fn dk_load(d: [u8], at: u64, size: u64) -> (u64, u64) {
+    match size { 1 => (d[at].to_u64(), 0), 2 => (std.bytes.load_u16_le(d, at).to_u64(), 0), 4 => (std.bytes.load_u32_le(d, at).to_u64(), 0), 8 => (std.bytes.load_u64_le(d, at), 0), _ => (std.bytes.load_u64_le(d, at), std.bytes.load_u64_le(d, at + 8)) }
+}
+
+/// Values, and behind them how often each comes. `u.a` is the value and `u.b` how often it was taken.
+fn dk_runs(d: [u8], end: u64, piece: u64, n: u64, size: u64, mut u: DkRun) fails { Trouble } {
+    let counts = std.bytes.load_u64_le(d, 0)
+    if size == 0 || counts > end { fail dk_bad("the runs of a segment are not there") }
+    if piece < u.next { u.next = 0; u.a = 0; u.b = 0 }
+    while u.next <= piece {
+        let want = if u.next < piece { ROWS } else { n }
+        let i: u64 = 0
+        while i < want {
+            if 8 + (u.a + 1) * size > counts || counts + (u.a + 1) * 2 > end { fail dk_bad("the runs of a segment end too early") }
+            let left = std.bytes.load_u16_le(d, counts + u.a * 2).to_u64() - u.b
+            let k = std.num.min(left, want - i)
+            if u.next == piece {
+                let (lo, hi) = dk_load(d, 8 + u.a * size, size)
+                for j in i..i + k { u.raw[j] = lo }
+                if size == 16 { for j in i..i + k { u.top[j] = hi } }
+            }
+            i += k
+            if k == left { u.a += 1; u.b = 0 } else { u.b += k }
+        }
+        u.next += 1
+    }
+}
+
+/// `n` numbers of `width` bits, at most 64, the lowest bit first.
+fn dk_unpack(d: [u8], width: u64, n: u64, mut out: Vec<u64>, to: u64) {
+    if width == 0 { for i in 0..n { out[to + i] = 0 }; return }
+    if width == 8 { for i in 0..n { out[to + i] = d[i].to_u64() }; return }
+    if width == 16 { for i in 0..n { out[to + i] = std.bytes.load_u16_le(d, i * 2).to_u64() }; return }
+    if width == 32 { for i in 0..n { out[to + i] = std.bytes.load_u32_le(d, i * 4).to_u64() }; return }
+    if width == 64 { for i in 0..n { out[to + i] = std.bytes.load_u64_le(d, i * 8) }; return }
+    let mask = (1u64 << width.to_u32()) - 1
+    let bit: u64 = 0
+    if width <= 57 {
+        for i in 0..n { out[to + i] = (std.bytes.load_u64_le(d, bit >> 3) >> (bit & 7).to_u32()) & mask; bit += width }
+        return
+    }
+    for i in 0..n { out[to + i] = dk_bits(d, bit, width); bit += width }
+}
+
+/// `width` bits from bit `at` on.
+fn dk_bits(d: [u8], at: u64, width: u64) -> u64 {
+    if width == 0 { return 0 }
+    let s = (at & 7).to_u32()
+    let x = std.bytes.load_u64_le(d, at >> 3) >> s
+    if s > 0 { x = x | (d[(at >> 3) + 8].to_u64() << (64 - s)) }
+    if width >= 64 { x } else { x & ((1u64 << width.to_u32()) - 1) }
+}
+
+/// What `n` numbers of `width` bits take: they come in groups of 32.
+fn dk_pack_size(n: u64, width: u64) -> u64 { ((n + 31) >> 5) * 4 * width }
+
+/// Numbers with only as many bits as the largest needs, less the smallest, or as steps from one to the next.
+@overflow(wrap)
+fn dk_packed(d: [u8], end: u64, piece: u64, n: u64, size: u64, mut u: DkRun) fails { Trouble } {
+    let last = std.bytes.load_u64_le(d, 0)
+    if size == 0 || last > end || last < 8 + (piece + 1) * 4 { fail dk_bad("a packed segment is longer than its block") }
+    let x = std.bytes.load_u32_le(d, last - (piece + 1) * 4).to_u64()
+    let mode = x >> 24
+    let at = x & 0xff_ffff
+    if mode < 2 || mode > 5 || at + 3 * size > end { fail dk_bad("a packed segment is wrong") }
+    let (lo, hi) = dk_load(d, at, size)
+    if mode == 2 { for i in 0..n { u.raw[i] = lo }; if size == 16 { for i in 0..n { u.top[i] = hi } }; return }
+    let (step, step_hi) = dk_load(d, at + size, size)
+    if mode == 3 {
+        if size < 16 { for i in 0..n { u.raw[i] = lo + i * step }; return }
+        let (a, b) = (uint.U128.from_halves(hi, lo), uint.U128.from_halves(step_hi, step))
+        for i in 0..n { let (h, l) = a.split(); u.raw[i] = l; u.top[i] = h; a = a.wrapping_add(b) }
+        return
+    }
+    let from = at + (if mode == 4 { 3 } else { 2 }) * size
+    if step_hi != 0 || step > size * 8 || from + dk_pack_size(n, step) > end { fail dk_bad("a packed segment is longer than its block") }
+    let p = d[from..d.len()]
+    let (sum, sum_hi) = if mode == 4 { dk_load(d, at + 2 * size, size) } else { (0u64, 0u64) }
+    if size < 16 {
+        dk_unpack(p, step, n, mut u.raw, 0)
+        if mode == 5 { for i in 0..n { u.raw[i] += lo } } else { for i in 0..n { sum += u.raw[i] + lo; u.raw[i] = sum } }
+        return
+    }
+    let a = uint.U128.from_halves(sum_hi, sum)
+    let by = uint.U128.from_halves(hi, lo)
+    let (low, high) = if step > 64 { (64u64, step - 64) } else { (step, 0u64) }
+    for i in 0..n {
+        let one = uint.U128.from_halves(dk_bits(p, i * step + low, high), dk_bits(p, i * step, low)).wrapping_add(by)
+        if mode == 4 { a = a.wrapping_add(one); one = a }
+        let (h, l) = one.split()
+        u.raw[i] = l
+        u.top[i] = h
+    }
+}
+
+/// Which rows have a value, in containers of 2048 rows: a bit for each row, or only the positions, or runs of those
+/// without a value.
+fn dk_roaring(d: [u8], end: u64, rows: u64, piece: u64, mut u: DkRun) fails { Trouble } {
+    let told = std.bytes.load_u64_le(d, 0)
+    let n = (rows + ROWS - 1) / ROWS
+    let bad = dk_bad("a mask of a column is wrong")
+    if told > end { fail bad }
+    told += 8
+    if told + dk_pack_size(n, 2) > end { fail bad }
+    // How much each container takes is known only from the ones before.
+    if piece < u.next || u.next == 0 { u.next = 0; u.a = 8; u.b = 0; u.head[0] = 0 }
+    let kinds = d[told..d.len()]
+    let runs: u64 = 0
+    if u.head[1] != u.ready + 1 { u.head[1] = u.ready + 1; for i in 0..n { runs += (dk_bits(kinds, i * 2, 2) >> 1) }; u.head[2] = runs }
+    let lens = told + dk_pack_size(n, 2)
+    let cards = lens + dk_pack_size(u.head[2], 7)
+    if cards + (n - u.head[2]) > end { fail bad }
+    loop {
+        let i = u.next
+        let kind = dk_bits(kinds, i * 2, 2)
+        let runny = kind & 2 != 0
+        let invert = kind & 1 != 0
+        let k = if runny { dk_bits(d[lens..d.len()], u.head[0] * 7, 7) } else { d[cards + (i - u.head[0])].to_u64() }
+        let bits = !runny && k == 249
+        let short = if runny { k < 4 } else { k < 8 }
+        let align: u64 = if bits { 8 } else if runny { if short { 4 } else { 8 } } else if short { 2 } else { 8 }
+        if !bits && !short { align = 1 }
+        let at = (u.a + align - 1) / align * align
+        let one: u64 = if runny { if short { 4 } else { 2 } } else if short { 2 } else { 1 }
+        let size = if bits { std.num.min(256, (rows - i * ROWS + 63) / 64 * 8) } else { (if short { 0u64 } else { 8 }) + k * one }
+        if at + size > told { fail bad }
+        u.a = at + size
+        if runny { u.head[0] += 1 }
+        u.next += 1
+        if i < piece { continue }
+        if bits { for j in 0..32u64 { u.raw[j] = if j * 8 < size { std.bytes.load_u64_le(d, at + j * 8) } else { 0 } }; return }
+        // Runs tell what has no value; positions do so when they are inverted.
+        for j in 0..32u64 { u.raw[j] = if runny || invert { std.u64.MAX } else { 0 } }
+        let from = at + 8
+        let seg: u64 = 0
+        let left: u64 = if short { 0 } else { d[at].to_u64() }
+        let start: u64 = 0
+        for j in 0..(if runny { k * 2 } else { k }) {
+            // Many positions have a byte each, and before them how many lie in every 256 rows. The end of all is in none.
+            let x: u64 = 0
+            if short { x = std.bytes.load_u16_le(d, at + j * 2).to_u64() } else { while left == 0 { seg += 1; left = if seg < 8 { d[at + seg].to_u64() } else { DK_NONE } }; left -= 1; x = seg * 256 + d[from + j].to_u64() }
+            if !runny { x = x & (ROWS - 1); u.raw[x >> 6] = u.raw[x >> 6] ^ (1u64 << (x & 63).to_u32()); continue }
+            if j & 1 == 0 { start = x; continue }
+            for y in start..std.num.min(if short { start + x + 1 } else { x }, ROWS) { u.raw[y >> 6] = u.raw[y >> 6] & ~(1u64 << (y & 63).to_u32()) }
+        }
+        return
+    }
+}
+
+/// Marks those of the `n` rows from `at` on that have no value. They are at the end of `o`.
+fn dk_marks(mut f: DkFile, v: [DkSeg], mut u: DkRun, at: u64, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    let to = o.n - n
+    let done: u64 = 0
+    while done < n {
+        let i = dk_find(v, mut u, at + done)?
+        let s = v[i]
+        let p = at + done - s.first
+        let m = std.num.min(n - done, s.n - p)
+        if s.codec == DK_INSIDE { done += m; continue }
+        if s.codec == DK_SAME { if s.stat.nulls { for j in 0..m { o.mark(to + done + j) } }; done += m; continue }
+        let piece = p / ROWS
+        m = std.num.min(m, (piece + 1) * ROWS - p)
+        let _ = dk_fresh(mut u, i)
+        if u.piece != piece {
+            let (b, from) = f.bytes_of(s)?
+            let whole = f.v[b].d.view_of()
+            let d = whole[from..whole.len()]
+            let end = d.len() - DK_PAD
+            if s.codec == DK_PLAIN {
+                let words = (std.num.min(ROWS, s.n - piece * ROWS) + 63) / 64
+                if piece * 256 + words * 8 > end { fail dk_bad("a mask is longer than its block") }
+                for j in 0..words { u.raw[j] = std.bytes.load_u64_le(d, piece * 256 + j * 8) }
+            } else if s.codec == DK_ROARING { dk_roaring(d, end, s.n, piece, mut u)? } else { fail Trouble { msg: "the DuckDB file has a mask packed in way ${s.codec}, which is not known here" } }
+            u.piece = piece
+        }
+        dk_mark_words(u.raw, p - piece * ROWS, m, mut o, to + done)
+        done += m
+    }
+}
+
+/// Marks rows from `to` on where `d` has no bit, from its bit `from` on.
+fn dk_mark_words(d: [u64], from: u64, n: u64, mut o: Col, to: u64) {
+    let i: u64 = 0
+    while i < n {
+        let a = from + i
+        let b = to + i
+        let k = std.num.min(n - i, std.num.min(64 - (a & 63), 64 - (b & 63)))
+        let x = ~(d[a >> 6] >> (a & 63).to_u32())
+        if k < 64 { x = x & ((1u64 << k.to_u32()) - 1) }
+        if x != 0 {
+            while o.nulls.len() * 64 < o.n { o.nulls.push(0) }
+            o.nulls[b >> 6] = o.nulls[b >> 6] | (x << (b & 63).to_u32())
+        }
+        i += k
+    }
+}
+
+/// Adds the next `n` rows of `c` to `o`.
+fn dk_read(mut f: DkFile, mut c: DkCol, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    if n == 0 { return }
+    if c.at + n > c.n { fail dk_bad("a column has only ${c.n} rows") }
+    let bytes = o.data.len()
+    let spans = o.spans.len()
+    match c.keep {
+        .Kids => {
+            if c.id == 107 {
+                let tag = Col.new(of(.U8))
+                dk_read(mut f, mut c.kids[0], n, mut tag)?
+                for x in tag.ints { o.ints.push(x) }
+                for i in 1..c.kids.len() { dk_read(mut f, mut c.kids[i], n, mut o.kids[i - 1])? }
+            } else { for i in 0..c.kids.len() { dk_read(mut f, mut c.kids[i], n, mut o.kids[i])? } }
+        }
+        .Array => {
+            let from = o.kids[0].n
+            if n * c.size > DK_BATCH { fail dk_too_many() }
+            for i in 0..n { o.spans.push(Part { at: (from + i * c.size).to_u32(), len: c.size.to_u32() }) }
+            c.kids[0].at = c.at * c.size
+            dk_read(mut f, mut c.kids[0], n * c.size, mut o.kids[0])?
+        }
+        .List => dk_lists(mut f, mut c, n, mut o)?
+        .Bytes => if c.id == 36 || c.id == DK_BIGNUM || c.id == DK_GEOMETRY {
+            let raw = Col.new(of(.Blob))
+            if c.shape > 0 { dk_shapes(mut f, mut c, n, mut raw)? } else { dk_texts(mut f, c.segs, mut c.run, c.at, n, mut raw)? }
+            raw.n = n
+            if raw.nulls.len() > 0 { while raw.nulls.len() * 64 < n { raw.nulls.push(0) } }
+            let old = c.id == DK_GEOMETRY && f.version < 68
+            for i in 0..n { let x = std.slice.to_vec(raw.text(i)); let at = o.data.len(); dk_shown(c.id, x, old, mut o.data)?; o.spans.push(Part { at: at.to_u32(), len: (o.data.len() - at).to_u32() }); if raw.is_null(i) { dk_mark_late(mut o, o.n + i) } }
+        } else { dk_texts(mut f, c.segs, mut c.run, c.at, n, mut o)? }
+        .Never => fail dk_bad("a column cannot be read")
+        _ => {
+            let done: u64 = 0
+            while done < n {
+                let i = dk_find(c.segs, mut c.run, c.at + done)?
+                let p = c.at + done - c.segs[i].first
+                dk_fill(mut f, c.segs, i, p / ROWS, mut c.run, c.keep)?
+                let from = p & (ROWS - 1)
+                let m = std.num.min(std.num.min(n - done, c.segs[i].n - p), ROWS - from)
+                let wide = dk_fixed(c.keep) == 16
+                dk_give(c.run.raw[from..from + m], c.run.top[(if wide { from } else { 0 })..(if wide { from + m } else { 0 })], c.keep, c.id, mut o)
+                done += m
+            }
+        }
+    }
+    o.n += n
+    if o.nulls.len() > 0 { while o.nulls.len() * 64 < o.n { o.nulls.push(0) } }
+    if c.shape == 0 { dk_marks(mut f, c.bits, mut c.mask, c.at, n, mut o)? }
+    c.at += n
+    if o.type.kind == .Text || o.type.kind == .Json { dk_check(o, bytes, spans)? }
+    if o.type.kind == .Enum { dk_within(mut o, n, o.type.names.len())? }
+    if o.type.kind == .Union { dk_within(mut o, n, o.kids.len())? }
+}
+
+/// Numbers that stand for one of `many` things.
+fn dk_within(mut o: Col, n: u64, many: u64) fails { Trouble } {
+    for i in o.n - n..o.n {
+        if o.ints[i].to_u64() < many { continue }
+        // Where there is no value there may be anything.
+        if !o.is_null(i) { fail dk_bad("a value is number ${o.ints[i]} of $many of its type") }
+        o.ints[i] = 0
+    }
+}
+
+/// So many values may be in the lists of the rows that are read together.
+const DK_BATCH: u64 = 1 << 28
+
+fn dk_too_many() -> Trouble { Trouble { msg: "$ROWS rows of the DuckDB file have more than $DK_BATCH values in their lists" } }
+
+/// Lists have only their ends, within all values of the column.
+fn dk_lists(mut f: DkFile, mut c: DkCol, n: u64, mut o: Col) needs { Files } fails { Trouble } {
+    let ends: Vec<u64> = []
+    if c.at == 0 { c.end = 0 } else if c.end_at != c.at { dk_ends(mut f, c.segs, mut c.run, c.at - 1, 1, mut ends)?; c.end = ends[0]; ends.clear() }
+    dk_ends(mut f, c.segs, mut c.run, c.at, n, mut ends)?
+    let was = c.end
+    let first = was
+    let to = o.kids[0].n
+    if ends[n - 1] < first || ends[n - 1] > c.kids[0].n { fail dk_bad("a list ends after all values") }
+    if ends[n - 1] - first + to > DK_BATCH { fail dk_too_many() }
+    for e in ends {
+        if e < was || e > ends[n - 1] { fail dk_bad("a list ends before it begins") }
+        o.spans.push(Part { at: (to + was - first).to_u32(), len: (e - was).to_u32() })
+        was = e
+    }
+    c.end = was
+    c.end_at = c.at + n
+    c.kids[0].at = first
+    dk_read(mut f, mut c.kids[0], was - first, mut o.kids[0])?
+}
+
+fn dk_ends(mut f: DkFile, v: [DkSeg], mut u: DkRun, at: u64, n: u64, mut out: Vec<u64>) needs { Files } fails { Trouble } {
+    let done: u64 = 0
+    while done < n {
+        let i = dk_find(v, mut u, at + done)?
+        let p = at + done - v[i].first
+        dk_fill(mut f, v, i, p / ROWS, mut u, .U64)?
+        let from = p & (ROWS - 1)
+        let m = std.num.min(std.num.min(n - done, v[i].n - p), ROWS - from)
+        for j in from..from + m { out.push(u.raw[j]) }
+        done += m
+    }
+}
+
+/// Texts have to be UTF-8, each for itself.
+fn dk_check(o: Col, bytes: u64, spans: u64) fails { Trouble } {
+    let d = o.data.view_of()
+    let ok = std.bytes.is_valid_utf8_range(d, bytes, d.len())
+    for i in spans..o.spans.len() {
+        let p = o.spans[i]
+        let (a, b) = (p.at.to_u64(), p.at.to_u64() + p.len.to_u64())
+        if p.len > 0 && (d[a] & 0xc0 == 0x80 || (b < d.len() && d[b] & 0xc0 == 0x80)) { ok = false }
+    }
+    if !ok { fail dk_bad("a text is not UTF-8") }
+}
+
+/// Adds numbers as they lie in a file to a column.
+fn dk_give(d: [u64], top: [u64], keep: DkKeep, id: u64, mut o: Col) {
+    let n = d.len()
+    match keep {
+        .Bool => for x in d { o.ints.push(if x & 0xff != 0 { 1 } else { 0 }) }
+        .U8 => for x in d { o.ints.push((x & 0xff).to_i64()) }
+        .U16 => for x in d { o.ints.push((x & 0xffff).to_i64()) }
+        .U32 => for x in d { o.ints.push((x & 0xffff_ffff).to_i64()) }
+        .I8 => for x in d { o.ints.push((x << 56).to_i64() >> 56) }
+        .I16 => for x in d { o.ints.push((x << 48).to_i64() >> 48) }
+        .I32 => for x in d { o.ints.push((x << 32).to_i64() >> 32) }
+        .I64 => if id == DK_ZONE_NS { for x in d { let at = o.data.len(); push_stamp(mut o.data, x.to_i64(), 9); o.data.push_bytes(b"+00"); o.spans.push(Part { at: at.to_u32(), len: (o.data.len() - at).to_u32() }) } } else { for x in d { o.ints.push(x.to_i64()) } }
+        .U64 => if o.type.kind == .TimeTz { for x in d { o.ints.push(x.to_i64()) } } else { for x in d { o.wides.push(wide_of(x)) } }
+        .F32 => for x in d { o.reals.push(std.f32.from_bits((x & 0xffff_ffff).to_u32()).to_f64()) }
+        .F64 => for x in d { o.reals.push(std.f64.from_bits(x)) }
+        .Span => for i in 0..n { o.wides.push(span3(d[i].to_i32(), (d[i] >> 32).to_i32(), top[i].to_i64())) }
+        // The highest bit of a UUID is turned, so that they are in order.
+        .I128 | .U128 => { let turn: u64 = if o.type.kind == .Uuid { 1 << 63 } else { 0 }; for i in 0..n { o.wides.push(Wide { hi: (top[i] ^ turn).to_i64(), lo: d[i] }) } }
+        _ => {}
+    }
+}

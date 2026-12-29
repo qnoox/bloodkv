@@ -1,0 +1,380 @@
+/// Packs the rows of a group into segments, each in the way that takes least room of those that DuckDB 0.9 knows.
+namespace tables
+
+/// Where segments are told, and what is known of all rows.
+struct DkTold { n: u64 = 0, d: std.bytes.Bytes = std.bytes.Bytes.new(), sum: DkSum = DkSum {} }
+
+/// Tells a segment of `n` rows from `from` on.
+fn DkTold.push(mut t: DkTold, start: u64, n: u64, spot: Option<(u64, u64)>, codec: u64, p: DkPlan, s: DkSum, long: [u64]) {
+    t.n += 1
+    if start > 0 { dk_id(mut t.d, 100); dk_num(mut t.d, start) }
+    dk_id(mut t.d, 101)
+    dk_num(mut t.d, n)
+    dk_id(mut t.d, 102)
+    dk_id(mut t.d, 100)
+    match spot { .Some(x) => { dk_int(mut t.d, x.0.to_i64()); if x.1 > 0 { dk_id(mut t.d, 101); dk_num(mut t.d, x.1) } }, .None => dk_int(mut t.d, -1) }
+    dk_end(mut t.d)
+    dk_id(mut t.d, 103)
+    dk_num(mut t.d, codec)
+    dk_id(mut t.d, 104)
+    dk_push_stat(p, s, true, mut t.d)
+    if long.len() > 0 { dk_id(mut t.d, 105); t.d.push_byte(1); dk_id(mut t.d, 1); dk_num(mut t.d, long.len()); for x in long { dk_int(mut t.d, x.to_i64()) }; dk_end(mut t.d) }
+    dk_end(mut t.d)
+}
+
+/// Writes a column of a group that begins with row `start` of the table. What tells about it is added to `o`.
+fn dk_column(mut w: DkPen, mut h: DkHold, start: u64, mut o: std.bytes.Bytes) -> DkSum needs { Files } fails { Trouble } {
+    let t = DkTold {}
+    match h.plan.keep {
+        .Kids | .Array => { t.sum.nulls = h.holes > 0; t.sum.some = h.holes < h.n }
+        .Bytes => dk_put_texts(mut w, h, start, mut t)?
+        _ => { h.fill(); dk_put_numbers(mut w, h, start, mut t)? }
+    }
+    if t.n > 0 { dk_id(mut o, 100); dk_num(mut o, t.n); o.push_bytes(t.d.view_of()) }
+    dk_id(mut o, 101)
+    let v = DkTold {}
+    dk_put_mask(mut w, h, start, mut v)?
+    if v.n > 0 { dk_id(mut o, 100); dk_num(mut o, v.n); o.push_bytes(v.d.view_of()) }
+    dk_end(mut o)
+    if h.kids.len() > 0 {
+        dk_id(mut o, 102)
+        if h.plan.keep == .Kids { dk_num(mut o, h.kids.len()) }
+        for k in mut h.kids { let _ = dk_column(mut w, mut k, start, mut o)? }
+    }
+    dk_end(mut o)
+    t.sum
+}
+
+/// Rows without a value get that of the row before: so runs and small steps stay what they are.
+fn DkHold.fill(mut h: DkHold) {
+    if h.holes == 0 || h.holes == h.n || h.plan.keep == .List { return }
+    let was: u64 = 0
+    while h.empty(was) { was += 1 }
+    for i in 0..h.n {
+        if h.empty(i) { h.raw[i] = h.raw[was]; if h.top.len() > 0 { h.top[i] = h.top[was] } } else { was = i }
+    }
+}
+
+/// Which rows have a value: a bit for each, unless all are the same.
+fn dk_put_mask(mut w: DkPen, h: DkHold, start: u64, mut t: DkTold) needs { Files } fails { Trouble } {
+    if h.n == 0 { return }
+    let p = DkPlan { type: of(.Bool), keep: .Bits, id: 53 }
+    if h.holes == 0 || h.holes == h.n { t.push(start, h.n, .None, DK_SAME, p, DkSum { nulls: h.holes > 0, some: h.holes == 0 }, []); return }
+    let most = DK_ROOM / 256 * ROWS
+    let at: u64 = 0
+    while at < h.n {
+        let n = std.num.min(most, h.n - at)
+        let d = std.bytes.Bytes.with_capacity(n / 8 + 24)
+        d.push_u64_le(0)
+        for i in 0..(n + 63) / 64 { let j = at / 64 + i; d.push_u64_le(if j < h.nulls.len() { ~h.nulls[j] } else { std.u64.MAX }) }
+        let spot = w.segment(mut d)?
+        t.push(start + at, n, .Some(spot), DK_PLAIN, p, DkSum { nulls: true, some: true }, [])
+        at += n
+    }
+}
+
+/// How 2048 numbers are packed.
+@derive(Copy) struct DkWay { mode: u64, width: u64 = 0, lo: u64 = 0, hi: u64 = 0, step: u64 = 0, size: u64 = 0 }
+
+fn dk_width(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+/// The best way for rows `from` to `to`.
+@overflow(wrap)
+fn dk_way(h: DkHold, from: u64, to: u64, size: u64) -> DkWay {
+    let n = to - from
+    let raw = h.raw[from..to]
+    if size == 16 {
+        let s = h.sum_all(from, to)
+        let (low, high) = (s.low, s.high)
+        if low == high { return DkWay { mode: 2, lo: low.lo, hi: low.hi.to_u64(), size: 16 } }
+        let x = high.raw().wrapping_sub(low.raw())
+        let (hi, lo) = x.split()
+        if hi != 0 { return DkWay { mode: 5, width: 128, size: 32 + dk_pack_size(n, 128) } }
+        let width = dk_width(lo)
+        return DkWay { mode: 5, width, lo: low.lo, hi: low.hi.to_u64(), size: 32 + dk_pack_size(n, width) }
+    }
+    // With the sign turned, all types are in order.
+    let turn: u64 = if h.plan.keep == .U64 || h.plan.keep == .List { 0 } else { 1 << 63 }
+    let (low, high) = (std.u64.MAX, 0u64)
+    let (down, up) = (std.i64.MAX, std.i64.MIN)
+    let was = raw[0]
+    for x in raw {
+        let y = x ^ turn
+        if y < low { low = y }
+        if y > high { high = y }
+    }
+    for i in 1..n { let d = (raw[i] - raw[i - 1]).to_i64(); if d < down { down = d }; if d > up { up = d } }
+    let bits = size * 8
+    if low == high { return DkWay { mode: 2, lo: was, size } }
+    let steady = high - low < (1u64 << 62) && (turn != 0 || high < (1u64 << 62))
+    if steady && down == up { return DkWay { mode: 3, lo: was, step: down.to_u64(), size: 2 * size } }
+    // DuckDB takes all bits when only a few would be saved.
+    let width = dk_width(high - low)
+    if width + size > bits { width = bits }
+    let way = DkWay { mode: 5, width, lo: if width == bits { 0 } else { low ^ turn }, size: 2 * size + dk_pack_size(n, width) }
+    if steady {
+        let less = dk_width((up - down).to_u64())
+        if less + size <= bits && 3 * size + dk_pack_size(n, less) < way.size { return DkWay { mode: 4, width: less, lo: down.to_u64(), step: was - down.to_u64(), size: 3 * size + dk_pack_size(n, less) } }
+    }
+    way
+}
+
+/// The bounds with NULL rows as well, which have the value of another.
+fn DkHold.sum_all(h: DkHold, from: u64, to: u64) -> DkSum {
+    let s = DkSum { some: true }
+    let (low, high) = (from, from)
+    for i in from + 1..to {
+        let x = dk_order(h.plan.keep, h.raw[i], h.top[i])
+        if x.cmp(dk_order(h.plan.keep, h.raw[low], h.top[low])) == .Less { low = i }
+        if x.cmp(dk_order(h.plan.keep, h.raw[high], h.top[high])) == .Greater { high = i }
+    }
+    s.low = Wide { hi: h.top[low].to_i64(), lo: h.raw[low] }
+    s.high = Wide { hi: h.top[high].to_i64(), lo: h.raw[high] }
+    s
+}
+
+fn dk_push_fixed(mut o: std.bytes.Bytes, size: u64, lo: u64, hi: u64) {
+    match size { 1 => o.push_byte((lo & 0xff).to_u8()), 2 => o.push_u16_le((lo & 0xffff).to_u16()), 4 => o.push_u32_le((lo & 0xffff_ffff).to_u32()), 8 => o.push_u64_le(lo), _ => { o.push_u64_le(lo); o.push_u64_le(hi) } }
+}
+
+/// Bits one after the other, the lowest first.
+@derive(Copy) struct DkFill { x: u64 = 0, n: u64 = 0 }
+fn DkFill.push(mut f: DkFill, mut o: std.bytes.Bytes, v: u64, width: u64) {
+    if width == 0 { return }
+    f.x = f.x | (v << f.n.to_u32())
+    if f.n + width >= 64 { o.push_u64_le(f.x); f.x = if f.n == 0 { 0 } else { v >> (64 - f.n).to_u32() }; f.n = f.n + width - 64 } else { f.n += width }
+}
+/// Fills up so that `size` bytes were added since `at`.
+fn DkFill.end(mut f: DkFill, mut o: std.bytes.Bytes, at: u64, size: u64) { if f.n > 0 { o.push_u64_le(f.x) }; o.resize(at + size, 0); f = DkFill {} }
+
+@overflow(wrap)
+fn dk_put_way(mut o: std.bytes.Bytes, h: DkHold, from: u64, to: u64, w: DkWay, size: u64) {
+    dk_push_fixed(mut o, size, w.lo, w.hi)
+    if w.mode == 2 { return }
+    if w.mode == 3 { dk_push_fixed(mut o, size, w.step, 0); return }
+    dk_push_fixed(mut o, size, w.width, 0)
+    if w.mode == 4 { dk_push_fixed(mut o, size, w.step, 0) }
+    let at = o.len()
+    let f = DkFill {}
+    if w.width == 128 { for i in from..to { o.push_u64_le(h.raw[i]); o.push_u64_le(h.top[i]) } } else if w.mode == 4 {
+        // The first step is told as the smallest one.
+        f.push(mut o, 0, w.width)
+        for i in from + 1..to { f.push(mut o, h.raw[i] - h.raw[i - 1] - w.lo, w.width) }
+    } else {
+        let mask = if w.width >= 64 { std.u64.MAX } else { (1u64 << w.width.to_u32()) - 1 }
+        for i in from..to { f.push(mut o, (h.raw[i] - w.lo) & mask, w.width) }
+    }
+    f.end(mut o, at, dk_pack_size(to - from, w.width))
+}
+
+fn dk_put_numbers(mut w: DkPen, h: DkHold, start: u64, mut t: DkTold) needs { Files } fails { Trouble } {
+    let n = h.n
+    if n == 0 { return }
+    let keep = h.plan.keep
+    let size = if keep == .List { 8u64 } else { dk_fixed(keep) }
+    let all = h.sum(0, n)
+    let known = keep != .List && keep != .Span
+    if known && all.some && all.low == all.high { t.push(start, n, .None, DK_SAME, h.plan, all, []); t.sum = move all; return }
+    let runs: u64 = 1
+    if keep != .Span { let wide = h.top.len() > 0; for i in 1..n { if h.raw[i] != h.raw[i - 1] || (wide && h.top[i] != h.top[i - 1]) { runs += 1 } } }
+    let best = n * size
+    let codec = DK_PLAIN
+    if keep != .Span && runs * (size + 2) < best { best = runs * (size + 2); codec = DK_RUNS }
+    let ways: Vec<DkWay> = []
+    if known || keep == .List {
+        if keep != .F32 && keep != .F64 {
+            let sum: u64 = 0
+            let at: u64 = 0
+            while at < n { let y = dk_way(h, at, std.num.min(n, at + ROWS), size); sum += y.size + 4; ways.push(y); at += ROWS }
+            if sum < best { codec = DK_PACKED }
+        }
+    }
+    let at: u64 = 0
+    while at < n {
+        let d = std.bytes.Bytes.with_capacity(DK_ALLOC)
+        d.push_u64_le(0)
+        let to = at
+        match codec {
+            DK_PLAIN => {
+                to = std.num.min(n, at + DK_ROOM / size)
+                for i in at..to { dk_push_fixed(mut d, size, h.raw[i], if size == 16 { h.top[i] } else { 0 }) }
+            }
+            DK_RUNS => {
+                d.push_u64_le(0)
+                let most = (DK_ROOM - 16) / (size + 2)
+                let counts: Vec<u16> = []
+                while to < n && counts.len() < most {
+                    let from = to
+                    to += 1
+                    while to < n && to - from < 65535 && h.raw[to] == h.raw[from] && (size < 16 || h.top[to] == h.top[from]) { to += 1 }
+                    dk_push_fixed(mut d, size, h.raw[from], if size == 16 { h.top[from] } else { 0 })
+                    counts.push((to - from).to_u16())
+                }
+                while d.len() & 7 != 0 { d.push_byte(0) }
+                d.put_u64_le(8, d.len() - 8)
+                for x in counts { d.push_u16_le(x) }
+            }
+            _ => {
+                d.push_u64_le(0)
+                let marks: Vec<u32> = []
+                while to < n {
+                    let y = ways[to / ROWS]
+                    if d.len() + y.size + marks.len() * 4 + 12 > DK_ROOM { break }
+                    marks.push(((d.len() - 8) | (y.mode << 24)).to_u32())
+                    let next = std.num.min(n, to + ROWS)
+                    dk_put_way(mut d, h, to, next, y, size)
+                    to = next
+                }
+                while d.len() & 7 != 0 { d.push_byte(0) }
+                for i in 0..marks.len() { d.push_u32_le(marks[marks.len() - 1 - i]) }
+                d.put_u64_le(8, d.len() - 8)
+            }
+        }
+        let spot = w.segment(mut d)?
+        let s = if at == 0 && to == n { all.clone() } else { h.sum(at, to) }
+        t.push(start + at, to - at, .Some(spot), codec, h.plan, s, [])
+        at = to
+    }
+    t.sum = move all
+}
+
+/// Texts of this many bytes and more get blocks of their own.
+const DK_LONG: u64 = 4096
+
+/// The texts of a segment that comes up often, by number.
+struct DkWords { slots: Vec<u32>, ends: Vec<u64>, from: Vec<u64>, bytes: u64 }
+
+/// The number of the text `d[a..b]`, new or not. Number 0 is NULL.
+fn DkWords.number(mut w: DkWords, d: [u8], a: u64, b: u64) -> u64 {
+    let mask = w.slots.len() - 1
+    let i = std.hash.wyhash(d[a..b], 0) & mask
+    loop {
+        let x = w.slots[i].to_u64()
+        if x == 0 { break }
+        if w.ends[x] - w.from[x] == b - a && std.bytes.eq(d[w.from[x]..w.ends[x]], d[a..b]) { return x }
+        i = (i + 1) & mask
+    }
+    w.slots[i] = w.ends.len().to_u32()
+    w.from.push(a)
+    w.ends.push(b)
+    w.bytes += b - a
+    w.ends.len() - 1
+}
+
+fn dk_put_texts(mut w: DkPen, h: DkHold, start: u64, mut t: DkTold) needs { Files } fails { Trouble } {
+    let n = h.n
+    let d = h.text.view_of()
+    let at: u64 = 0
+    let words = DkWords { slots: [], ends: [], from: [], bytes: 0 }
+    let often = for i in 0..n { let a = if i == 0 { 0u64 } else { h.raw[i - 1] }; if h.raw[i] - a >= DK_LONG { break false } } else { true }
+    let nums: Vec<u64> = []
+    while at < n {
+        let to = at
+        let o = std.bytes.Bytes.with_capacity(DK_ALLOC)
+        o.push_u64_le(0)
+        let codec = DK_PLAIN
+        let long: Vec<u64> = []
+        if often {
+            words.slots = Vec.filled(131_072, 0)
+            words.ends.clear()
+            words.ends.push(0)
+            words.from.clear()
+            words.from.push(0)
+            words.bytes = 0
+            nums.clear()
+            // The number of rows that a segment has is where its block is full.
+            while to < n {
+                let a = if to == 0 { 0u64 } else { h.raw[to - 1] }
+                let count = words.ends.len()
+                if 20 + dk_pack_size(to - at + 1, dk_width(count)) + 4 * (count + 1) + words.bytes + h.raw[to] - a > DK_ROOM || count > 65_000 { break }
+                nums.push(if h.empty(to) { 0 } else { words.number(d, a, h.raw[to]) })
+                to += 1
+                // Where most texts are new, the first of them show it.
+                if to - at == 8192 && 4 * words.ends.len() + words.bytes > (4 * 8192 + h.raw[to - 1] - (if at == 0 { 0 } else { h.raw[at - 1] })) / 5 * 4 { break }
+            }
+            let count = words.ends.len()
+            let width = dk_width(count - 1)
+            let index = 20 + dk_pack_size(to - at, width)
+            let size = index + 4 * count + words.bytes
+            let plain = 8 + 4 * (to - at) + h.raw[to - 1] - (if at == 0 { 0 } else { h.raw[at - 1] })
+            if size * 5 < plain * 4 {
+                codec = DK_DICT
+                for x in [words.bytes, size, index, count, width] { o.push_u32_le(x.to_u32()) }
+                let f = DkFill {}
+                for x in nums { f.push(mut o, x, width) }
+                f.end(mut o, 28, index - 20)
+                let sum: u64 = 0
+                for i in 0..count { sum += words.ends[i] - words.from[i]; o.push_u32_le(sum.to_u32()) }
+                for i in 0..count { let j = count - 1 - i; o.push_bytes(d[words.from[j]..words.ends[j]]) }
+            } else { often = false }
+        }
+        if codec == DK_PLAIN { to = dk_put_plain(mut w, h, at, mut o, mut long)? }
+        let spot = w.segment(mut o)?
+        let s = h.sum_text(at, to)
+        t.push(start + at, to - at, .Some(spot), codec, h.plan, s, long)
+        t.sum.join(s, .Bytes)
+        at = to
+    }
+}
+
+/// Texts as they are, backwards from the end. Gives the row after the last one that had room.
+fn dk_put_plain(mut w: DkPen, h: DkHold, at: u64, mut o: std.bytes.Bytes, mut long: Vec<u64>) -> u64 needs { Files } fails { Trouble } {
+    let d = h.text.view_of()
+    let to = at
+    let size: u64 = 0
+    while to < h.n {
+        let len = h.raw[to] - (if to == 0 { 0 } else { h.raw[to - 1] })
+        if len >= DK_LONG { len = 12 }
+        if 8 + 4 * (to - at + 1) + size + len > DK_ROOM { break }
+        size += len
+        to += 1
+    }
+    let whole = 8 + 4 * (to - at) + size
+    o.push_u32_le(size.to_u32())
+    o.push_u32_le(whole.to_u32())
+    let marks: Vec<(u64, u64)> = []
+    let far = std.bytes.Bytes.new()
+    let sum: i64 = 0
+    for i in at..to {
+        let a = if i == 0 { 0u64 } else { h.raw[i - 1] }
+        let len = h.raw[i] - a
+        if len >= DK_LONG {
+            marks.push(dk_put_long(mut w, d[a..h.raw[i]], mut far, mut long)?)
+            sum += 12
+            o.push_u32_le((-sum).to_u32())
+        } else { sum += len.to_i64(); o.push_u32_le(sum.to_u32()) }
+    }
+    if long.len() > 0 { w.write(long[long.len() - 1], mut far)? }
+    let left = marks.len()
+    for j in 0..to - at {
+        let i = to - 1 - j
+        let a = if i == 0 { 0u64 } else { h.raw[i - 1] }
+        if h.raw[i] - a >= DK_LONG { left -= 1; o.push_u64_le(marks[left].0); o.push_u32_le(marks[left].1.to_u32()) } else { o.push_bytes(d[a..h.raw[i]]) }
+    }
+    to
+}
+
+/// Puts a long text into blocks of its own. `far` is the last of `ids`, which is not written yet.
+fn dk_put_long(mut w: DkPen, d: [u8], mut far: std.bytes.Bytes, mut ids: Vec<u64>) -> (u64, u64) needs { Files } fails { Trouble } {
+    let most = DK_ROOM - 8
+    if ids.len() == 0 || far.len() - 8 + 8 >= most { dk_next_far(mut w, mut far, mut ids)? }
+    let spot = (ids[ids.len() - 1], far.len() - 8)
+    if d.len() >= 1 << 31 { fail Trouble { msg: "a text has ${d.len()} bytes: DuckDB cannot keep more than 2 GB" } }
+    far.push_u32_le(d.len().to_u32())
+    let i: u64 = 0
+    while i < d.len() {
+        if far.len() - 8 == most { dk_next_far(mut w, mut far, mut ids)? }
+        let k = std.num.min(most + 8 - far.len(), d.len() - i)
+        far.push_bytes(d[i..i + k])
+        i += k
+    }
+    spot
+}
+
+fn dk_next_far(mut w: DkPen, mut far: std.bytes.Bytes, mut ids: Vec<u64>) needs { Files } fails { Trouble } {
+    let id = w.take(false)?
+    if ids.len() > 0 { far.resize(DK_ROOM, 0); far.push_u64_le(id); w.write(ids[ids.len() - 1], mut far)? }
+    ids.push(id)
+    far.clear()
+    far.push_u64_le(0)
+}
