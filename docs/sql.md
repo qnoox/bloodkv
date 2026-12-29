@@ -121,6 +121,7 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - **Rows.** Any number of them. Click a name to sort, type below it to filter (`>5`, `=x`, `null`), pull over cells and copy them for a spreadsheet, as CSV, Markdown or `INSERT`.
 - **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
 - **Overview.** What is in each column: how many are empty, how many different, from where to where, and which are the most frequent.
+- **Plan.** What the engine does for the question, step by step, with the rows and the time of each.
 - **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read.
 - **Notebooks.** Text, questions and charts one below the other, each with its answer. Shift and Enter runs a cell and goes on to the next. A notebook is a plain `.sql` file, so it can be compared and committed like code, and still runs as a whole anywhere else:
 

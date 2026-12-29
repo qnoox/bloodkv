@@ -9,7 +9,8 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   page = p;
   p.setDefaultTimeout(8000);
   // WEB=web tries the files of a folder without building the server again.
-  if (process.env.WEB) await p.route((u) => /\.(js|css|lz)$/.test(u.pathname) || u.pathname === "/", (r) => { const n = new URL(r.request().url()).pathname.slice(1) || "index.html"; return r.fulfill({ body: readFileSync(n === "sql.lz" ? "build/sql.lz" : process.env.WEB + "/" + n), contentType: { js: "text/javascript", css: "text/css", html: "text/html", lz: "application/octet-stream" }[n.split(".").at(-1)] }); });
+  const rules = (await fetch(at + "/")).headers.get("content-security-policy");
+  if (process.env.WEB) await p.route((u) => /\.(js|css|lz)$/.test(u.pathname) || u.pathname === "/", (r) => { const n = new URL(r.request().url()).pathname.slice(1) || "index.html"; return r.fulfill({ headers: { "Content-Security-Policy": rules }, body: readFileSync(n === "sql.lz" ? "build/sql.lz" : process.env.WEB + "/" + n), contentType: { js: "text/javascript", css: "text/css", html: "text/html", lz: "application/octet-stream" }[n.split(".").at(-1)] }); });
   p.on("pageerror", (e) => wrong.push(e.message));
   p.on("console", (m) => { if (m.type() === "error" && !/status of 40[01]/.test(m.text())) wrong.push(m.text()); });
   p.on("request", (r) => { if (!r.url().startsWith("blob:")) sent.push([r.url(), r.postData() || ""]); });
@@ -75,6 +76,10 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT count(*) FROM range(100000000) a(i), range(1000) b(j) WHERE (i * j) % 7 = 3"); await p.waitForTimeout(300); await p.click("#b-stop"); await p.locator("#b-run").waitFor({ timeout: 6000 }); checks.push("a question can be stopped");
   await run("SELECT 41 + 1 AS x", "1 row"); await shows( [["42"]], "and the next one works");
 
+  await run("SELECT i % 10 AS k, count(*) AS n FROM range(300000) t(i) JOIN range(1000) u(j) ON i = j GROUP BY k ORDER BY k", "10 rows"); await p.click('#b-looks button[value="plan"]'); await p.locator(".plan .most").waitFor();
+  const steps = (await p.locator(".plan tbody b").allInnerTexts()); eq([steps[0], steps.includes("Hash join"), steps.filter((x) => x === "Generate series").length], ["Order by", true, 2], "a plan shows where the time goes");
+  await run("EXPLAIN SELECT 1 AS a"); await p.locator(".plan .note", { hasText: "without doing it" }).waitFor(); checks.push("and EXPLAIN looks like one");
+  await run("SELECT 41 + 1 AS x", "1 row");
   await p.selectOption("#b-pin", "new"); await p.locator("#b-board .figure", { hasText: "42" }).waitFor(); checks.push("an answer can be pinned to a board");
   await p.click('#b-tabs button[aria-label="New query"]'); await run("SELECT land, count(*) AS n FROM hashes('user:*') GROUP BY ALL ORDER BY land", "3 rows");
   await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); await p.selectOption("#b-pin", { index: 1 }); await p.locator("#b-board svg.chart").waitFor(); checks.push("and a chart of live keys next to it");

@@ -182,7 +182,7 @@ async function ask_all(list) {
     for (const query of list) {
       const start = performance.now(), then = $("b-then").value, r = await sql(query, then ? { as_of: then } : {});
       const ms = performance.now() - start;
-      if (r.columns) mine.got = { ...r, query, ms, then, look: mine.got?.look === "plot" ? "plot" : "rows", plot: null, sort: null, only: {} };
+      if (r.columns) mine.got = { ...r, query, ms, then, look: is_plan(r) ? "plan" : mine.got?.look === "plot" ? "plot" : "rows", plot: null, sort: null, only: {} };
       else mine.got = { columns: [], types: [], rows: [], count: 0, query, ms, done: true, look: "rows", only: {} };
       remember({ query, ms: Math.round(ms), rows: r.count ?? 0, when: Date.now() });
     }
@@ -261,7 +261,7 @@ function show_got() {
   if (g.error) return fill(box, el("pre", { class: "bad", role: "alert" }, g.error));
   if (!g.columns.length) { $("b-state").textContent = took(g.ms); return fill(box, el("p", { class: "empty" }, "Done.")); }
   for (const b of $("b-looks").children) b.setAttribute("aria-pressed", String(b.value === g.look));
-  if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else safe(overview)(g, box);
+  if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else if (g.look === "plan") safe(plan_view)(g, box); else safe(overview)(g, box);
   tell(g);
 }
 const tell = (g, more = "") => { if (g.peek) return void ($("b-state").textContent = g.count < 200 ? `Preview · ${took(g.ms)}` : `Preview · the first ${g.count} rows`); const n = g.shown ?? g.count; $("b-state").textContent = `${n.toLocaleString("en-US")}${n !== g.count ? ` of ${g.count.toLocaleString("en-US")}` : ""} row${n === 1 ? "" : "s"} · ${took(g.ms)}${g.there ? " · from the server" : ""}${more}`; };
@@ -497,7 +497,7 @@ function begin_bench() {
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview" && g.look !== "plan") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }

@@ -8,6 +8,7 @@ function el(tag, props, ...kids) {
     if (v === undefined || v === null || v === false) continue;
     if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (k === "value") e.value = v;
+    else if (k === "style") Object.assign(e.style, v);      // the page may not use the attribute
     else e.setAttribute(k, v === true ? "" : v);
   }
   for (const x of kids.flat(Infinity)) if (x !== null && x !== undefined && x !== false) e.append(x);

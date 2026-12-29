@@ -125,7 +125,7 @@ What [DuckLocal](https://ducklocal.app) does well on one desk, in the dashboard 
 | Sharing | One HTML file without a server, or a link that only shows this | P1 ✓ |
 | Metrics | A name and one definition for "revenue", for people and agents alike | P2 |
 | Agents | Propose a query, a chart or a dashboard, which a person looks at first | P1 |
-| Plans | Where the time of a query went | P1 |
+| Plans | Where the time of a query went | P1 ✓ |
 
 Where it goes further: past states with one slider (`AS OF`), live data, several people at once with rights, and no limit of 100,000 rows. What a page in a browser cannot do is previews in the file manager and double clicks on files. `bloodkv open FILE` starts the server, and opens the page with that file.
 
