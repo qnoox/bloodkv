@@ -32,7 +32,7 @@ def ours(desk, texts, limit=60, threads=1):
         elif line.startswith("# "):
             if a.count is not None:
                 a = Answer()
-            m = re.match(r'# ("(?:[^"]|"")*"|\S+) (.*)', line)
+            m = re.match(r'# ("(?:[^"]|"")*"|\S+) (.*)', line) or re.match(r"# (.*)()", line)
             a.names.append(m.group(1)[1:-1].replace('""', '"') if m.group(1).startswith('"') else m.group(1))
             a.types.append(m.group(2))
         elif line.startswith("["):
