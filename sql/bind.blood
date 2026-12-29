@@ -1,0 +1,210 @@
+/// From names to columns.
+///
+/// Whatever can be named is in a `Scope`: the tables of FROM, and what the SELECT list calls its columns. Scopes lie on top of each other, one for
+/// each query that is being read. A name that belongs to a query further out is a column like any other: that a query has such columns is what
+/// makes it a correlated one, and only the place that joins the two cares about it (see bind_sub.blood).
+namespace sql
+
+/// A column that can be named.
+pub struct Seen { name: str, x: X, own: Vec<X> = [], hide: bool = false }      // `own`: what `t.a` is when `a` alone is something else, after USING
+/// A table, or what stands for one.
+pub struct Sight { name: str, path: Vec<str> = [], cols: Vec<Seen> = [], extra: Vec<Seen> = [] }    // `extra`: rowid
+pub struct Scope {
+    sights: Vec<Sight> = []
+    low: u64 = 0                    // names are looked for from here on first: what an ON can see
+    aliases: Vec<(str, X)> = []
+    alias_first: bool = false
+    clause: str = ""                // what cannot have aggregates in it
+    no_wins: str = ""
+    in_total: bool = false
+    in_win: bool = false
+    params: bool = false            // of a macro or a lambda: not a query
+}
+/// A query with a name.
+pub struct Seat { name: str, id: u64, cols: Vec<Slot>, whole: bool = false, stale: bool = false, back: Vec<Statement> = [] }
+
+/// What is known while a query is read.
+pub struct Weave {
+    next: u32 = 1
+    scopes: Vec<Scope> = []
+    seats: Vec<Seat> = []
+    params: Vec<(str, tables.Value, tables.Type)> = []
+    text: str = ""
+    deep: u64 = 0
+    joined: Ids = Ids {}            // queries that are part of a plan already
+    stars: Vec<(u32, Vec<Seen>)> = []   // what each COLUMNS(...) of this item stands for
+    star_at: u64 = 0
+    star_n: Option<u64> = .None
+    macros: u64 = 0
+}
+
+pub fn Base.id(mut b: Base) -> u32 { b.w.next += 1; b.w.next - 1 }
+pub fn Base.slot(mut b: Base, name: str, t: tables.Type) -> Slot { Slot { id: b.id(), name: name.clone(), type: t.clone() } }
+
+/// A complaint about what stands at `at`.
+pub fn Base.wrong(b: Base, m: str, at: u32) -> tables.Trouble {
+    if b.w.text.is_empty() || at.to_u64() >= b.w.text.len() { return no(m) }
+    no(point_at(m, b.w.text, at.to_u64(), span_at(b.w.text, at.to_u64())))
+}
+/// Adds the place to a complaint that has none.
+pub fn Base.placed<T>(b: Base, at: u32, move r: Result<T, tables.Trouble>) -> T fails { tables.Trouble } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => { if e.msg.contains("\nLINE ") || e.msg.starts_with("Out of Memory") || e.msg.starts_with("INTERNAL") { fail move e }; fail b.wrong(e.msg, at) }
+    }
+}
+/// How long the name, call or constant is that begins here.
+fn span_at(text: str, at: u64) -> u64 {
+    let d: [u8] = text
+    let i = at
+    if d[i] == '\'' { i += 1; while i < d.len() && d[i] != '\'' { i += 1 }; return i + 1 - at }
+    while i < d.len() && (is_word(d[i]) || d[i] == '.' || d[i] == '"') { i += 1 }
+    if i < d.len() && d[i] == '(' && i > at {
+        let deep: u64 = 0
+        while i < d.len() { if d[i] == '(' { deep += 1 }; if d[i] == ')' { deep -= 1; if deep == 0 { return i + 1 - at } }; i += 1 }
+    }
+    std.num.max(i - at, 1)
+}
+fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128 }
+
+fn Base.push_scope(mut b: Base, move s: Scope) { b.w.scopes.push(move s) }
+fn Base.pop_scope(mut b: Base) -> Scope { b.w.scopes.pop() catch { _ => Scope {} } }
+fn Weave.here(mut w: Weave) -> u64 { w.scopes.len() - 1 }
+
+/// Looks for a name, from the innermost query outwards.
+fn Base.name(mut b: Base, parts: [str], at: u32) -> X fails { tables.Trouble } {
+    let i = b.w.scopes.len()
+    while i > 0 {
+        i -= 1
+        if b.look_in(i, parts, at)? is .Some(x) { return move x }
+    }
+    if parts.len() == 1 { if special_name(parts[0]) is .Some(f) { return b.call(Call { name: [move f], bare: true }, at)? } }
+    fail b.nobody(parts, at)
+}
+
+/// Words that are functions without brackets when there is no such column.
+fn special_name(n: str) -> Option<str> { let l = std.text.ascii_lower_str(n); for x in ["current_date", "current_time", "current_timestamp", "localtime", "localtimestamp", "current_user", "user", "session_user", "current_role", "current_schema", "current_catalog"] { if x == l { return .Some(if l == "current_role" || l == "user" || l == "session_user" { "current_user" } else { move l }) } }; .None }
+
+fn Base.look_in(mut b: Base, i: u64, parts: [str], at: u32) -> Option<X> fails { tables.Trouble } {
+    if b.w.scopes[i].alias_first && parts.len() == 1 { if b.alias(i, parts[0], at)? is .Some(x) { return .Some(move x) } }
+    // t.a, s.t.a, d.s.t.a
+    if parts.len() >= 2 {
+        for k in 1..std.num.min(parts.len(), 4) {
+            if b.in_table(i, parts[0..k], parts[k]) is .Some(x) { return .Some(b.fields(move x, parts[k + 1..], at)?) }
+        }
+    }
+    let low = b.w.scopes[i].low
+    let n = b.w.scopes[i].sights.len()
+    let (found, more) = b.only(i, low, n, parts[0])
+    if found.is_none() && low > 0 { let r = b.only(i, 0, low, parts[0]); let (f, m) = move r; found = move f; more = move m }
+    if more.len() > 1 && !b.w.scopes[i].params { fail b.wrong("Binder Error: Ambiguous reference to column name \"${parts[0]}\" (use: ${two_or(more, parts[0])})", at) }
+    if move found is .Some(x) { return .Some(b.fields(move x, parts[1..], at)?) }
+    if parts.len() == 1 && !b.w.scopes[i].alias_first { if b.alias(i, parts[0], at)? is .Some(x) { return .Some(move x) } }
+    // rowid, and the table itself as a struct
+    if parts.len() == 1 {
+        for s in b.w.scopes[i].sights { for c in s.extra { if same_name(c.name, parts[0]) { return .Some(c.x.clone()) } } }
+        for k in 0..n {
+            if b.w.scopes[i].sights[k].name.is_empty() || !same_name(b.w.scopes[i].sights[k].name, parts[0]) { continue }
+            let kids: Vec<tables.Field> = []
+            let xs: Vec<X> = []
+            for c in b.w.scopes[i].sights[k].cols { kids.push(tables.Field { name: c.name.clone(), type: c.x.type.clone() }); xs.push(if c.own.len() > 0 { c.own[0].clone() } else { c.x.clone() }) }
+            return .Some(X.of(.Record, move xs, tables.record(move kids)))
+        }
+    }
+    .None
+}
+fn two_or(more: [str], col: str) -> str { let o = ""; for i in 0..more.len() { if i > 0 { o = "$o or " }; o = "$o'${more[i]}.$col'" }; o }
+
+/// The columns with this name among some tables.
+fn Base.only(b: Base, i: u64, from: u64, to: u64, name: str) -> (Option<X>, Vec<str>) {
+    let found: Option<X> = .None
+    let more: Vec<str> = []
+    for s in b.w.scopes[i].sights[from..to] { for c in s.cols { if !c.hide && same_name(c.name, name) { if found.is_none() { found = .Some(c.x.clone()) }; more.push(s.name.clone()) } } }
+    (move found, move more)
+}
+fn Base.in_table(b: Base, i: u64, path: [str], col: str) -> Option<X> {
+    let k = b.w.scopes[i].sights.len()
+    while k > 0 {
+        k -= 1
+        let s = b.w.scopes[i].sights[k]
+        if !s.called(path) { continue }
+        for c in s.cols { if same_name(c.name, col) { return .Some(if c.own.len() > 0 { c.own[0].clone() } else { c.x.clone() }) } }
+        for c in s.extra { if same_name(c.name, col) { return .Some(c.x.clone()) } }
+    }
+    .None
+}
+/// `t`, `s.t` or `d.s.t`; or `d.t` for a table in the main schema.
+fn Sight.called(s: Sight, path: [str]) -> bool {
+    if s.name.is_empty() || path.is_empty() || !same_name(s.name, path[path.len() - 1]) { return false }
+    if path.len() == 1 { return true }
+    let n = s.path.len()
+    if path.len() == 2 { return (n > 0 && same_name(s.path[n - 1], path[0])) || (n > 1 && same_name(s.path[0], path[0])) }
+    n > 1 && same_name(s.path[n - 1], path[1]) && same_name(s.path[0], path[0])
+}
+fn Base.alias(b: Base, i: u64, name: str, at: u32) -> Option<X> fails { tables.Trouble } {
+    for a in b.w.scopes[i].aliases {
+        if !same_name(a.0, name) { continue }
+        if a.1.any({ k => k.op == .Next || (k.f.len() > 0 && !k.f[0].fixed) }) { fail no("Binder Error: Alias \"${a.0}\" referenced - but the expression has side effects. This is not yet supported.") }
+        if a.1.any({ k => k.op == .Win }) && b.w.scopes[i].no_wins.len() > 0 { fail b.wrong("Binder Error: Alias \"${a.0}\" referenced in a ${b.w.scopes[i].no_wins} - but the expression contains a window function. This is not possible.", at) }
+        if a.1.any({ k => k.op == .Total }) && b.w.scopes[i].clause.len() > 0 { fail b.wrong("Binder Error: ${b.w.scopes[i].clause} cannot contain aggregates!", at) }
+        return .Some(a.1.clone())
+    }
+    .None
+}
+/// The fields `path` of a struct.
+fn Base.fields(mut b: Base, move x: X, path: [str], at: u32) -> X fails { tables.Trouble } {
+    for i in 0..path.len() {
+        let k = x.type.kind
+        if k != .Struct && k != .Union && k != .Map && k != .Json { fail no("Binder Error: Cannot extract field '${path[i]}' from expression \"${x.name}\" because it is not a struct, union, map, json or geometry") }
+        x = b.field(move x, path[i], at)?
+    }
+    x
+}
+fn Base.field(mut b: Base, move x: X, name: str, at: u32) -> X fails { tables.Trouble } {
+    let was = name.clone()
+    let key = X.lit(.Text { v: name.as_bytes().to_owned() }, tables.of(.Text))
+    let f = match x.type.kind { .Json => "->", .Map => "map_extract_value", .Union => "union_extract", _ => "struct_extract" }
+    let r = b.placed(at, X.call(f, [move x, move key]))?
+    r.name = move was
+    r
+}
+
+fn Base.nobody(b: Base, parts: [str], at: u32) -> tables.Trouble {
+    let names: Vec<str> = []
+    let all: Vec<str> = []
+    for s in b.w.scopes { if s.params { continue }; for t in s.sights { if t.name.len() > 0 && !all.contains(t.name) { all.push(t.name.clone()) }; for c in t.cols { if !c.hide && !names.contains(c.name) { names.push(c.name.clone()) } } } }
+    if parts.len() >= 2 {
+        for s in b.w.scopes { for t in s.sights { if t.called(parts[0..parts.len() - 1]) {
+            let own: Vec<str> = []
+            for c in t.cols { own.push(c.name.clone()) }
+            return b.wrong("Binder Error: Table \"${t.name}\" does not have a column named \"${parts[parts.len() - 1]}\"\n\nCandidate bindings: : ${quoted_list(like_best(own, parts[parts.len() - 1]))}", at)
+        } } }
+        return b.wrong("Binder Error: Referenced table \"${parts[parts.len() - 2]}\" not found!${if all.is_empty() { "" } else { "\nCandidate tables: ${quoted_list(like_best(all, parts[parts.len() - 2]))}" }}", at)
+    }
+    if all.is_empty() && names.is_empty() { return b.wrong("Binder Error: Referenced column \"${parts[0]}\" was not found because the FROM clause is missing", at) }
+    b.wrong("Binder Error: Referenced column \"${parts[0]}\" not found in FROM clause!\nCandidate bindings: ${quoted_list(like_best(names, parts[0]))}", at)
+}
+fn quoted_list(v: [str]) -> str { let o = ""; for i in 0..v.len() { if i > 0 { o = "$o, " }; o = "$o\"${v[i]}\"" }; o }
+/// Up to five names, those that look most like `x` first.
+pub fn like_best(v: [str], x: str) -> Vec<str> {
+    let r: Vec<(u64, str)> = []
+    let want = std.text.ascii_lower_str(x)
+    for n in v { r.push((apart(std.text.ascii_lower_str(n), want), n.clone())) }
+    r.sort_by { a, b => a.0.cmp(b.0) }
+    let o: Vec<str> = []
+    for p in r { if o.len() < 5 { o.push(p.1.clone()) } }
+    o
+}
+/// How many letters have to be changed to get from one to the other.
+fn apart(a: str, b: str) -> u64 {
+    let (x, y): ([u8], [u8]) = (a, b)
+    if x.len() > 200 || y.len() > 200 { return 1000 }
+    let row: Vec<u64> = []
+    for j in 0..y.len() + 1 { row.push(j) }
+    for i in 0..x.len() {
+        let was = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() { let up = row[j + 1]; row[j + 1] = std.num.min(std.num.min(up, row[j]) + 1, was + if x[i] == y[j] { 0 } else { 1 }); was = up }
+    }
+    row[y.len()]
+}
