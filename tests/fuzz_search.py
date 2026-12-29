@@ -301,7 +301,7 @@ def a_set(conn, c):
 def as_far(ours, theirs, c):
     """Whether both find the same with the same distances, but for the last digits, when nothing is left out."""
     i = c.index("LIMIT")
-    a, b = ({d["id"]: d.get("extra_attributes") for d in r["results"]} if isinstance(r, dict) else dict(zip(r[1::2], r[2::2])) if isinstance(r, list) and "NOCONTENT" not in c else None
+    a, b = ({d["id"]: d.get("extra_attributes") for d in r["results"]} if isinstance(r, dict) else dict(zip(r[1::2], r[2::2])) if isinstance(r, list) and isinstance((r[2:] or [0])[0], (list, dict)) else None
             for r in (roughly(sorted_fields(c, flat(x.call(*c[:i], "LIMIT", 0, 1000, *c[i + 3:])))) for x in (ours, theirs)))
     return bool(a) and same_text(a) == same_text(b)
 
@@ -629,8 +629,9 @@ def odd_order(conn, c):
         return True  # what the groups were told apart by is gone, and which come first is chance
     if len(groups) > 1 and many & set(map(str, c[groups[1]:])):
         return True
-    if len(groups) > 1 and {"MIN", "MAX", "QUANTILE"} & set(map(str, c[groups[1]:])) and "nan" in repr(conn.call(*c[:groups[1]], "TIMEOUT", 10000)):
-        return True
+    for i in groups[1:]:
+        if {"MIN", "MAX", "QUANTILE"} & set(map(str, c[i:])) and "nan" in repr(conn.call(*c[:i], "TIMEOUT", 10000)):
+            return True
     made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and ("REDUCE" in c[max(0, i - 4):i] or c[i - 1] == "APPLY")}
     for i in range(3, len(c) - 1):
         if c[i] == "SORTBY" and many & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
@@ -752,6 +753,10 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
         if "-nan" in repr(b) and "APPLY" in c:
             continue  # the same, and how long it is as a text
+        if re.search(r"(to_str|format|upper|lower)\(", str(c)) and re.search(r"log2?\(|% |/ |\^ |sqrt\(", str(c)) and "nan" in repr(a) + repr(b):
+            continue  # the same, where a step before has made it
+        if re.search(r"(hour|day|dayofweek|dayofmonth|dayofyear|month|monthofyear|minute|year|timefmt)\(", str(c)) and any(float(x) > 1e11 for x in re.findall(r"\d{12,}", repr(a) + repr(b))):
+            continue  # it reckons days of years with more than four digits wrong
         if odd_order(theirs, c) or odd_groups(ours, c) or two_zeros(theirs, c):
             continue
         if re.search(r"'LIMIT'.*'LOAD'.*@", str(c)):
@@ -905,6 +910,13 @@ def lost_words(c, asked):
     return False
 
 
+def cut_off(ours, theirs, asked, f, made):
+    """Whether its graph no longer leads to every document, not even when a thousand are asked for, and does when it is made anew."""
+    q = ["FT.SEARCH", asked[1], "*=>[KNN 1000 @%s $q%s]" % (f, f), *(asked[asked.index("PARAMS"):][:14] if "PARAMS" in asked else []), "DIALECT", 2]
+    a, b = a_set(ours, q), a_set(theirs, q)
+    return bool(a) and b is not None and b < a and mended(ours, theirs, q, made)
+
+
 def forgets(c, asked):
     """Whether it finds other documents for a query near something than for the same query alone."""
     i = asked[2].index("=>[KNN")
@@ -980,9 +992,13 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
         if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
             continue  # documents that had an empty text count on
-        if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and set(no_scores(c, b)) < set(no_scores(c, a)):
+        if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and (set(no_scores(c, b)) < set(no_scores(c, a)) or (a_set(theirs, c) or set()) < (a_set(ours, c) or set())):
             continue  # looking further than asked for is a factor there, which does not help with what is less than nothing
         if lost_words(theirs, c) and not lost_words(ours, c):
+            continue
+        if re.search(PATTERN, c[2]) and mended(ours, theirs, c, made):
+            continue
+        if any(cut_off(ours, theirs, c, f, made) for f in sorted(GRAPHS) if re.search(r"(KNN \S+ @%s|@%s:\[VECTOR)" % (f, f), c[2])):
             continue
         if "KNN" in c[2] and forgets(theirs, c) and not forgets(ours, c):
             continue
