@@ -21,7 +21,7 @@ def load():
         title, _, rest = part.partition("\n")
         asks = []
         for t in re.split(r"^;;$", rest, flags=re.M):
-            q, line, a = t.strip("\n").partition("\n--\n")
+            q, line, a = (t.strip("\n") + "\n").partition("\n--\n")
             if q.strip():
                 asks.append((q, sqlkit.read(a + "\n;;\n")[0] if line else None))
         parts.append((title, asks))
