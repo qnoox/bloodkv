@@ -67,6 +67,32 @@ WHERE now.plan <> was.plan;
 
 `as_of` takes `'-10m'`, `'-1h'` or `'2026-01-31T12:00:00Z'`. The server builds the old state next to the current one, which takes a moment and as much memory as the keys need. How far back it goes depends on [how much history is kept](time-travel.md).
 
+## Rows that become keys
+
+The other way round, a file or an answer becomes keys in one line:
+
+```sql
+COPY 'users.csv' TO hashes('user:{id}');
+COPY (SELECT id, name, city FROM 'users.csv' WHERE city = 'Paris') TO json('paris:{id}') (EX 3600);
+```
+
+`{id}` is the column whose value goes there, and there may be several; `{{` stands for a `{`. The other columns become the fields. What is empty is left out.
+
+| | A row becomes | Columns |
+|---|---|---|
+| `hashes('user:{id}')` | the fields of a hash | any |
+| `json('order:{id}')` | a document | any, with lists and structs inside |
+| `strings('page:{id}')` | a string | one |
+| `zset('scores')` | a member | `score` and `member` |
+| `list('jobs')` | an element at the end | one |
+| `set('tags')` | a member | one |
+| `stream('events')` | an entry | `id` if you like, and any others |
+| `series('temp:{room}')` | a sample | `time` if you like, and `value` |
+
+`EX` lets the keys run out after so many seconds. A hash that is there already keeps its other fields, as with `HSET`.
+
+The rows are written once all of them have been read, as commands of whoever asks: with their rights, in the log and on every replica. It is no transaction: others see the first keys before the last ones are there. When a command is refused, for instance because the key is a list, it ends there, and what was written before stays.
+
 ## Tables
 
 `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page. `COPY orders TO 'shop.duckdb'` keeps one, in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
