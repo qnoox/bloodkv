@@ -710,7 +710,7 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue
         if no_rows(a) and no_rows(b) and re.search(r"'LIMIT', 0, 0,", str(c)):
             continue  # how many there are is a guess there
-        if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |sqrt\()", str(c)):
+        if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |\^ |sqrt\()", str(c)):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
         if odd_order(theirs, c):
             continue
@@ -876,6 +876,10 @@ def forgets(c, asked):
     return found[2] - right or len(found[2]) < min(k, len(right))
 
 
+def same_text(x):
+    return "{%s}" % sorted((repr(k), same_text(v)) for k, v in x.items()) if isinstance(x, dict) else repr(x)
+
+
 def close(a, b):
     """The same, apart from half a percent."""
     if isinstance(a, (list, dict)) and type(a) is type(b) and len(a) == len(b):
@@ -917,8 +921,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # it keeps vectors with the length 1 in 16 bits
         if "COSINE" in made and "GROUPBY" in c and not isinstance(a, Err) and not isinstance(b, Err):
             continue  # which of the distances are the same number
-        if "COSINE" in made and re.search(r"VECTOR_RANGE (\d|\$r) ", c[2]):
-            continue  # whether 0.99999994 is 1
+        if "COSINE" in made and (re.search(r"VECTOR_RANGE (\d|\$r) ", c[2]) or "VECTOR_RANGE" in c[2] and "LIMIT" in c and "SORTBY" in c):
+            continue  # whether 0.99999994 is 1, and which of two distances that differ in the last digit is less
         if "KNN" in c[2] and "WITHSCORES" in c and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and no_scores(c, a) == no_scores(c, b):
             continue  # it leaves out what the filter counted when it takes it for useless
         if c[0] == "FT.SEARCH" and ("KNN" in c[2] and "SORTBY" not in c or re.search(PATTERN, c[2])) and not isinstance(a, Err) and not isinstance(b, Err) and a_set(ours, c) == a_set(theirs, c):
@@ -936,7 +940,7 @@ def vectors(ours, theirs, name, made, json, seen, out):
         if "KNN" in c[2] and a_draw(theirs, c, "COSINE" in made):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
-        if "COSINE" in made and any(isinstance(a, t) and isinstance(b, t) and sorted(map(repr, a if t is list else a["results"])) == sorted(map(repr, b if t is list else b["results"])) for t in (list, dict)):
+        if "COSINE" in made and any(isinstance(a, t) and isinstance(b, t) and sorted(map(same_text, a if t is list else a["results"])) == sorted(map(same_text, b if t is list else b["results"])) for t in (list, dict)):
             continue
         kind = ("vector", str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "KNN" in c[2], c[0], "SORTBY" in c)
         if kind in seen:
