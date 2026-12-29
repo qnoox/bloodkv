@@ -16,7 +16,8 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   p.on("request", (r) => { if (!r.url().startsWith("blob:")) sent.push([r.url(), r.postData() || ""]); });
   const cmd = async (...c) => (await (await fetch(at, { method: "POST", body: JSON.stringify(c), headers: { Authorization: `Bearer ${password}` } })).json()).result;
   const state = (t) => p.locator("#b-state", { hasText: t }).waitFor();
-  const cells = async () => (await p.locator(".sheet .line").allInnerTexts()).map((x) => x.split(/\n/).slice(1));
+  // In one step: allInnerTexts() looks for the rows first, and reads them when they may have been drawn anew.
+  const cells = () => p.evaluate(() => [...document.querySelectorAll(".sheet .line")].map((l) => [...l.querySelectorAll('[role="cell"]')].map((c) => c.textContent)));
   // Rows are drawn a little later than they are counted.
   const shows = async (want, name, part = (x) => x) => { const now = async () => part(await cells()); for (let i = 0; i < 60 && JSON.stringify(await now()) !== JSON.stringify(want); i++) await p.waitForTimeout(50); eq(await now(), want, name); };
   const wipe = () => p.evaluate(() => { document.querySelector("#b-state").textContent = ""; });     // what was said before does not count
