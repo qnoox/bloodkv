@@ -1,0 +1,233 @@
+/// Sorting.
+///
+/// The keys of a row are put into one number as far as they fit, so that the order of the numbers is that of the rows.
+/// Those are sorted by their digits, and only rows with the same number are looked at once more.
+namespace sql
+
+/// A column of the batches to sort by.
+@derive(Copy) pub struct Sorter { col: u64, down: bool = false, null_first: bool = false }
+@derive(Copy) struct Coded { code: u64, id: u32 }
+
+/// Rows are known by the number of their batch and their place in it.
+const ROW_BITS: u32 = 11
+
+fn row_ids(heap: [tables.Batch]) -> Vec<u32> { let v: Vec<u32> = Vec.with_capacity(count_rows(heap)); for b in 0..heap.len() { let base = b.to_u32() << ROW_BITS; for i in 0..heap[b].n.to_u32() { v.push(base | i) } }; v }
+
+/// The rows `ids` of column `c` of the batches.
+pub fn gather(heap: [tables.Batch], c: u64, ids: [u32], t: tables.Type) -> tables.Col {
+    let n = ids.len()
+    let r = tables.Col { type: t.clone(), n }
+    let nulls = false
+    match t.store() {
+        .Ints => { let v: Vec<i64> = Vec.filled(n, 0); for i in 0..n { let k = heap[(ids[i] >> ROW_BITS).to_u64()].cols[c]; if k.nulls.len() > 0 { nulls = true }; v[i] = k.ints[(ids[i] & 2047).to_u64()] }; r.ints = move v }
+        .Reals => { let v: Vec<f64> = Vec.filled(n, 0.0); for i in 0..n { let k = heap[(ids[i] >> ROW_BITS).to_u64()].cols[c]; if k.nulls.len() > 0 { nulls = true }; v[i] = k.reals[(ids[i] & 2047).to_u64()] }; r.reals = move v }
+        .Texts => {
+            r.spans = Vec.with_capacity(n)
+            for id in ids {
+                let k = heap[(id >> ROW_BITS).to_u64()].cols[c]
+                if k.nulls.len() > 0 { nulls = true }
+                let p = k.spans[(id & 2047).to_u64()]
+                let at = r.data.len().to_u32()
+                r.data.push_bytes(k.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()))
+                r.spans.push(tables.Part { at, len: p.len })
+            }
+        }
+        _ => {
+            // Runs from the same batch at a time.
+            r = tables.Col.new(t.clone())
+            let i: u64 = 0
+            while i < n {
+                let b = ids[i] >> ROW_BITS
+                let rows: Vec<u32> = []
+                while i < n && ids[i] >> ROW_BITS == b { rows.push(ids[i] & 2047); i += 1 }
+                r.take(heap[b.to_u64()].cols[c], rows)
+            }
+            return move r
+        }
+    }
+    if nulls { for i in 0..n { if heap[(ids[i] >> ROW_BITS).to_u64()].cols[c].is_null((ids[i] & 2047).to_u64()) { r.mark(i) } } }
+    r
+}
+
+/// Meet a key goes into the number: `bits` wide, from `low` on. `whole` if two rows with the same have the same key.
+@derive(Copy) struct Shape { s: Sorter, bits: u32, low: i64 = 0, drop: u32 = 0, whole: bool = false, null: bool = true }
+
+const TOP: u64 = 0x8000_0000_0000_0000
+
+/// A value as a number without a sign that sorts the same.
+fn rank(c: tables.Col, i: u64) -> u64 {
+    match c.type.store() {
+        .Ints => c.ints[i].to_u64() ^ TOP
+        .Reals => { let x = c.reals[i]; if x.is_nan() { return std.u64.MAX }; if x == 0.0 { return TOP }; let b = x.to_bits(); if b & TOP != 0 { ~b } else { b | TOP } }
+        .Wides => {
+            let x = c.wides[i]
+            match c.type.kind {
+                .U64 => x.lo
+                .Interval => 0
+                .Uuid | .U128 => x.hi.to_u64()
+                _ => if x.small() is .Some(v) { v.to_u64() ^ TOP } else if x.hi < 0 { 0 } else { std.u64.MAX }
+            }
+        }
+        .Texts => { let p = c.spans[i]; let at = p.at.to_u64(); let r: u64 = 0; let n = std.num.min(p.len.to_u64(), 8); let d = c.data.view_range(at, at + n); for k in 0..n { r = (r << 8) | d[k].to_u64() }; if n < 8 { if n == 0 { 0 } else { r << ((8 - n) * 8) } } else { r } }
+        _ => 0
+    }
+}
+
+fn shapes(heap: [tables.Batch], by: [Sorter]) -> (Vec<Shape>, u64) {
+    let v: Vec<Shape> = []
+    let left: u32 = 64
+    let whole: u64 = 0
+    for s in by {
+        if left == 0 { break }
+        let null = false
+        let store = tables.Store.Ints
+        let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+        let kind = tables.Kind.Nothing
+        for b in heap {
+            let c = b.cols[s.col]
+            store = c.type.store()
+            kind = c.type.kind
+            if c.nulls.len() > 0 { null = true }
+            if store == .Ints { for x in c.ints { if x < lo { lo = x }; if x > hi { hi = x } } }
+        }
+        if kind == .Nothing { whole += 1; continue }
+        if store == .Lists || store == .Kids || kind == .Interval { break }
+        if store == .Ints {
+            let range = if lo > hi { 0 } else { hi.to_u64().wrapping_sub(lo.to_u64()) }
+            let bits = 64 - range.leading_zeros().to_u32() + if null { 1 } else { 0 }
+            if bits <= left { v.push(Shape { s, bits, low: lo, whole: true, null }); left -= bits; whole += 1; continue }
+        }
+        // As much of it as there is room for.
+        v.push(Shape { s, bits: left, drop: 64 - left + if null { 1 } else { 0 }, null })
+        break
+    }
+    (v, whole)
+}
+
+/// The numbers of the rows of one batch.
+fn code_rows(b: tables.Batch, sh: [Shape], mut o: Vec<u64>) {
+    o = Vec.filled(b.n, 0)
+    for x in sh {
+        let c = b.cols[x.s.col]
+        let field: u64 = if x.bits == 64 { std.u64.MAX } else { (1u64 << x.bits) - 1 }
+        let half: u64 = if x.null { (field >> 1) + 1 } else { 0 }          // set for values when NULL comes first, and for NULL when it comes last
+        let body = if x.null { field >> 1 } else { field }
+        for i in 0..b.n {
+            let r: u64 = 0
+            if x.null && c.is_null(i) { if !x.s.null_first { r = half } } else {
+                r = if x.whole { c.ints[i].to_u64().wrapping_sub(x.low.to_u64()) } else if x.drop == 64 { 0 } else { rank(c, i) >> x.drop }
+                if x.s.down { r = body - (r & body) }
+                if x.null && x.s.null_first { r = r | half }
+            }
+            o[i] = if x.bits == 64 { r } else { (o[i] << x.bits) | r }
+        }
+    }
+}
+
+/// Which of two rows comes first, by the keys from `from` on.
+fn by_keys(heap: [tables.Batch], by: [Sorter], a: u32, b: u32) -> Ordering {
+    let (x, y) = ((a >> ROW_BITS).to_u64(), (b >> ROW_BITS).to_u64())
+    let (i, k) = ((a & 2047).to_u64(), (b & 2047).to_u64())
+    for s in by {
+        let o = order_two(heap[x].cols[s.col], i, heap[y].cols[s.col], k, s.down, s.null_first)
+        if o != .Equal { return o }
+    }
+    a.cmp(b)
+}
+pub fn order_two(a: tables.Col, i: u64, b: tables.Col, k: u64, down: bool, null_first: bool) -> Ordering {
+    let (p, q) = (a.is_null(i), b.is_null(k))
+    if p || q { return if p && q { .Equal } else if p == null_first { .Less } else { .Greater } }
+    if a.type.kind == .Nothing { return .Equal }
+    let o = if a.type.store() == .Ints { a.ints[i].cmp(b.ints[k]) } else if a.type.store() == .Texts { std.slice.cmp(a.text(i), b.text(k)) } else { compare(a, i, b, k) }
+    if down { match o { .Less => .Greater, .Greater => .Less, _ => .Equal } } else { o }
+}
+
+/// Sorts by the digits of the code, the lowest first. Rows with the same code stay as they were.
+fn by_digits(move v: Vec<Coded>) -> Vec<Coded> {
+    let n = v.len()
+    if n < 2 { return move v }
+    if n <= 64 { v.sort_by { a, b => if a.code != b.code { a.code.cmp(b.code) } else { a.id.cmp(b.id) } }; return move v }
+    let all: u64 = 0
+    let first = v[0].code
+    for x in v { all = all | (x.code ^ first) }
+    let o: Vec<Coded> = Vec.filled(n, Coded { code: 0, id: 0 })
+    let count: Vec<u32> = Vec.filled(2048, 0)
+    let sh: u32 = 0
+    while sh < 64 {
+        if (all >> sh) & 2047 != 0 {
+            for x in mut count { x = 0 }
+            for x in v { let d = (x.code >> sh) & 2047; count[d] = count[d] + 1 }
+            let at: u32 = 0
+            for x in mut count { let k = x; x = at; at += k }
+            for x in v { let d = (x.code >> sh) & 2047; let p = count[d]; count[d] = p + 1; o[p.to_u64()] = x }
+            std.mem.swap(mut v, mut o)
+        }
+        sh += 11
+    }
+    v
+}
+
+/// Sorts `ids` on this thread.
+fn sort_alone(heap: [tables.Batch], by: [Sorter], move ids: Vec<u32>) -> Vec<u32> {
+    let (sh, whole) = shapes(heap, by)
+    let v: Vec<Coded> = Vec.with_capacity(ids.len())
+    let o: Vec<u64> = []
+    for b in 0..heap.len() { code_rows(heap[b], sh, mut o); let base = b.to_u32() << ROW_BITS; for i in 0..o.len() { v.push(Coded { code: o[i], id: base | i.to_u32() }) } }
+    v = by_digits(move v)
+    if whole < by.len() { settle(heap, by[whole..], mut v) }
+    ids.clear()
+    for x in v { ids.push(x.id) }
+    ids
+}
+
+/// Rows that the number does not tell apart.
+fn settle(heap: [tables.Batch], by: [Sorter], mut v: Vec<Coded>) {
+    let at: u64 = 0
+    while at < v.len() {
+        let to = at + 1
+        while to < v.len() && v[to].code == v[at].code { to += 1 }
+        if to - at > 1 {
+            let part: Vec<u32> = []
+            for x in v[at..to] { part.push(x.id) }
+            part.sort_by { a, b => by_keys(heap, by, a, b) }
+            for i in 0..part.len() { v[at + i] = Coded { code: v[at + i].code, id: part[i] } }
+        }
+        at = to
+    }
+}
+
+/// All rows of the batches in order, as numbers for `gather`.
+pub fn sorted(heap: [tables.Batch], by: [Sorter], j: Job) -> Vec<u32> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let n = count_rows(heap)
+    if by.len() == 0 || n < 2 { return row_ids(heap) }
+    j.hold(n * 36)?
+    let (sh, whole) = shapes(heap, by)
+    let rest = whole < by.len()
+    let codes: Vec<Vec<u64>> = std.tasks.par_map_dynamic(heap, 16) { b => let o: Vec<u64> = []; code_rows(b, sh, mut o); o }
+    alive()?
+    let ranges: Vec<(u64, u64)> = [(0, std.u64.MAX)]
+    if j.width > 1 && n > 100_000 {
+        // Each thread sorts the rows between two values.
+        let some: Vec<u64> = []
+        for i in 0..1024u64 { let c = codes[i * codes.len() / 1024]; if c.len() > 0 { some.push(c[i * 7919 % c.len()]) } }
+        some.sort()
+        ranges = []
+        let low: u64 = 0
+        let k = j.width * 4
+        for i in 1..k { let x = some[i * some.len() / k]; if x > low { ranges.push((low, x - 1)); low = x } }
+        ranges.push((low, std.u64.MAX))
+    }
+    let done = std.tasks.par_map_dynamic(ranges, 1) { r =>
+        let v: Vec<Coded> = Vec.with_capacity(n / ranges.len() + 1024)
+        for b in 0..codes.len() { let base = b.to_u32() << ROW_BITS; let c = codes[b]; for i in 0..c.len() { let x = c[i]; if x >= r.0 && x <= r.1 { v.push(Coded { code: x, id: base | i.to_u32() }) } } }
+        v = by_digits(move v)
+        if rest { settle(heap, by[whole..], mut v) }
+        let ids: Vec<u32> = Vec.with_capacity(v.len())
+        for x in v { ids.push(x.id) }
+        ids
+    }
+    j.let_go(n * 36)
+    let r: Vec<u32> = []
+    for x in move done { r.append_move(move x) }
+    r
+}

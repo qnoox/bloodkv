@@ -1,0 +1,265 @@
+/// The text of JSON: values are checked, passed over and written again.
+namespace tables
+
+/// More levels of lists and objects within each other are refused, as each one takes room on the stack.
+const JSON_DEEP: u64 = 128
+
+/// What is wrong with a text, and where.
+struct JsonWrong {
+    what: str = ""
+    at: u64 = 0
+    cut: bool = false       // the text ended too early
+    value: bool = false     // it is JSON, but not what the column can hold
+    places: u64 = 0         // names that came up so far
+}
+
+/// Remembers the first thing that is wrong. Answers false, so that it can be returned.
+fn JsonWrong.is(mut e: JsonWrong, at: u64, what: str) -> bool { if e.what.is_empty() { e.what = what.clone(); e.at = at }; false }
+fn JsonWrong.early(mut e: JsonWrong, at: u64) -> bool { if e.what.is_empty() { e.cut = true }; e.is(at, "the text ends in the middle of a value") }
+fn JsonWrong.unfit(mut e: JsonWrong, at: u64, what: str) -> bool { if e.what.is_empty() { e.value = true }; e.is(at, what) }
+
+@inline
+fn json_gap(d: [u8], mut at: u64) { while at < d.len() && (d[at] == ' ' || d[at] == '\n' || d[at] == '\r' || d[at] == '\t') { at += 1 } }
+
+/// The first place from `at` with a quote, a backslash or a control character.
+@inline
+/// Whether nothing comes from `from` on.
+fn json_end(d: [u8], from: u64) -> bool { let at = from; json_gap(d, mut at); at >= d.len() }
+
+fn json_plain(d: [u8], at: u64) -> u64 {
+    let i = at
+    let quote = std.simd.u8x16.splat('"')
+    let back = std.simd.u8x16.splat('\\')
+    let low = std.simd.u8x16.splat(31)
+    while i + 16 <= d.len() {
+        let v = std.simd.u8x16.load(d, i)
+        let m = std.simd.boolx16.bitmask((v == quote) | (v == back) | (std.simd.u8x16.min(v, low) == v))
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < d.len() && d[i] != '"' && d[i] != '\\' && d[i] >= 32 { i += 1 }
+    i
+}
+
+fn hex4(d: [u8], at: u64) -> Option<u32> {
+    if at + 4 > d.len() { return .None }
+    let x: u32 = 0
+    for i in at..at + 4 { let c = d[i]; x = x * 16 + (if digit(c) { c - '0' } else if c | 32 >= 'a' && c | 32 <= 'f' { (c | 32) - 'a' + 10 } else { return .None }).to_u32() }
+    .Some(x)
+}
+
+/// Passes over a text; `at` is behind its first quote, and afterwards behind its last. With `keep`, what it says is added to `o`.
+fn json_text(d: [u8], mut at: u64, keep: bool, mut o: std.bytes.Bytes, mut e: JsonWrong) -> bool {
+    loop {
+        let i = json_plain(d, at)
+        if keep { o.push_bytes(d[at..i]) }
+        at = i
+        if i >= d.len() { return e.early(i) }
+        let c = d[i]
+        if c == '"' { at = i + 1; return true }
+        if c != '\\' { return e.is(i, "a text has a control character in it, which has to be written as \\u00XX") }
+        if i + 1 >= d.len() { return e.early(i) }
+        let x = d[i + 1]
+        at = i + 2
+        let y: u8 = if x == 'n' { 10 } else if x == 't' { 9 } else if x == 'r' { 13 } else if x == 'b' { 8 } else if x == 'f' { 12 } else if x == '"' || x == '\\' || x == '/' { x } else { 0 }
+        if y != 0 { if keep { o.push_byte(y) }; continue }
+        if x != 'u' { return e.is(i, "a backslash stands in front of something that it does not go with") }
+        let cp = hex4(d, at) ?? { return if at + 4 > d.len() { e.early(i) } else { e.is(i, "\\u needs four hexadecimal digits") } }
+        at += 4
+        if cp >= 0xdc00 && cp < 0xe000 { return e.is(i, "the second half of a pair of \\u stands alone") }
+        if cp >= 0xd800 && cp < 0xdc00 {
+            if at + 6 > d.len() { return e.early(i) }
+            let low = if d[at] == '\\' && d[at + 1] == 'u' { hex4(d, at + 2) ?? 0 } else { 0 }
+            if low < 0xdc00 || low >= 0xe000 { return e.is(i, "the first half of a pair of \\u stands alone") }
+            at += 6
+            cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
+        }
+        if keep { let _ = o.push_scalar(cp) }
+    }
+}
+
+/// A number as it stands there.
+@derive(Copy) struct JsonNum {
+    from: u64
+    to: u64
+    whole: bool             // no point and no power of ten
+    neg: bool
+    x: u64 = 0              // its digits, if there are no more than 19 of them
+    digits: u64 = 0
+    after: u64 = 0          // how many of them stand behind the point
+    power: i64 = 0
+    word: bool = false      // NaN and Infinity
+}
+
+fn json_num(d: [u8], mut at: u64, mut e: JsonWrong) -> Option<JsonNum> {
+    let from = at
+    let i = at
+    let neg = d[i] == '-'
+    if neg { i += 1 }
+    if i >= d.len() { let _ = e.early(from); return .None }
+    if !digit(d[i]) {
+        for w in ["infinity", "inf", "nan"] { if i + w.len() <= d.len() && same_word(d[i..i + w.len()], w) { at = i + w.len(); return .Some(JsonNum { from, to: at, whole: false, neg, word: true }) } }
+        let _ = if d.len() - i < 8 && d[i] | 32 == 'i' || d.len() - i < 3 { e.early(from) } else { e.is(i, "this is no value") }
+        return .None
+    }
+    let n = JsonNum { from, to: 0, whole: true, neg }
+    let head = i
+    while i < d.len() && digit(d[i]) { if n.digits < 19 { n.x = n.x * 10 + (d[i] - '0').to_u64() }; if n.x != 0 || n.digits > 0 { n.digits += 1 }; i += 1 }
+    if d[head] == '0' && i > head + 1 { let _ = e.is(head, "a number begins with 0"); return .None }
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        n.whole = false
+        let begin = i
+        while i < d.len() && digit(d[i]) { if n.digits < 19 { n.x = n.x * 10 + (d[i] - '0').to_u64(); n.after += 1 }; if n.x != 0 || n.digits > 0 { n.digits += 1 }; i += 1 }
+        if i == begin { let _ = if i == d.len() { e.early(from) } else { e.is(i, "a number has no digit behind its point") }; return .None }
+    }
+    if i < d.len() && d[i] | 32 == 'e' {
+        i += 1
+        n.whole = false
+        let less = i < d.len() && d[i] == '-'
+        if i < d.len() && (d[i] == '-' || d[i] == '+') { i += 1 }
+        let begin = i
+        while i < d.len() && digit(d[i]) { if n.power < 100_000 { n.power = n.power * 10 + (d[i] - '0').to_i64() }; i += 1 }
+        if i == begin { let _ = if i == d.len() { e.early(from) } else { e.is(i, "a number has no digit behind its e") }; return .None }
+        if less { n.power = -n.power }
+    }
+    at = i
+    n.to = i
+    .Some(n)
+}
+
+/// Its value as a whole number, when it is one that fits into 64 bits with a sign.
+@inline
+fn JsonNum.int(n: JsonNum) -> Option<i64> { if !n.whole || n.digits > 18 { .None } else if n.neg { .Some(-n.x.to_i64()) } else { .Some(n.x.to_i64()) } }
+
+fn JsonNum.real(n: JsonNum, d: [u8]) -> f64 {
+    if n.word { return if d[n.to - 1] | 32 == 'n' { std.f64.NAN } else if n.neg { -std.f64.INFINITY } else { std.f64.INFINITY } }
+    let p = n.power - n.after.to_i64()
+    // Digits and power of ten are exact, so one operation gives what is nearest.
+    if n.digits <= 15 && p >= -22 && p <= 22 { let r = if p < 0 { n.x.to_f64() / TENS[(-p).to_u64()] } else { n.x.to_f64() * TENS[p.to_u64()] }; return if n.neg { -r } else { r } }
+    read_real(d[n.from..n.to]) ?? 0.0
+}
+
+/// Passes over the rest of `true`, `false` or `null`.
+@inline
+fn json_word(d: [u8], mut at: u64, w: str, mut e: JsonWrong) -> bool {
+    let n = std.num.min(w.len(), d.len() - at)
+    let b: [u8] = w
+    for i in 0..n { if d[at + i] != b[i] { return e.is(at, "this is no value") } }
+    if n < w.len() { return e.early(at) }
+    at += n
+    true
+}
+
+/// Passes over a value, blanks in front of it included. With `keep`, it is added to `o` without blanks, and all numbers and
+/// texts in one way of writing them.
+fn json_pass(d: [u8], mut at: u64, deep: u64, keep: bool, mut o: std.bytes.Bytes, mut e: JsonWrong) -> bool {
+    json_gap(d, mut at)
+    if at >= d.len() { return e.early(at) }
+    let c = d[at]
+    if c == '"' {
+        at += 1
+        if !keep { return json_text(d, mut at, false, mut o, mut e) }
+        let i = json_plain(d, at)
+        if i < d.len() && d[i] == '"' { o.push_bytes(d[at - 1..i + 1]); at = i + 1; return true }
+        let t = std.bytes.Bytes.new()
+        if !json_text(d, mut at, true, mut t, mut e) { return false }
+        push_json(mut o, t)
+        return true
+    }
+    if c == '{' || c == '[' {
+        if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+        let object = c == '{'
+        let end: u8 = if object { '}' } else { ']' }
+        at += 1
+        if keep { o.push_byte(c) }
+        let first = true
+        loop {
+            json_gap(d, mut at)
+            if at >= d.len() { return e.early(at) }
+            if d[at] == end { at += 1; if keep { o.push_byte(end) }; return true }
+            if keep && !first { o.push_byte(',') }
+            first = false
+            if object {
+                if d[at] != '"' { return e.is(at, "a name has to begin with a quote") }
+                if !json_pass(d, mut at, deep, keep, mut o, mut e) || !json_colon(d, mut at, mut e) { return false }
+                if keep { o.push_byte(':') }
+            }
+            if !json_pass(d, mut at, deep + 1, keep, mut o, mut e) || !json_comma(d, mut at, end, mut e) { return false }
+        }
+    }
+    if c == 't' || c == 'f' || (c == 'n' && !(at + 1 < d.len() && d[at + 1] | 32 == 'a')) {
+        let w = if c == 't' { "true" } else if c == 'f' { "false" } else { "null" }
+        if !json_word(d, mut at, w, mut e) { return false }
+        if keep { o.push_str(w) }
+        return true
+    }
+    let n = json_num(d, mut at, mut e) ?? return false
+    if keep { n.tidy(d, mut o) }
+    true
+}
+
+@inline
+fn json_colon(d: [u8], mut at: u64, mut e: JsonWrong) -> bool {
+    if at < d.len() && d[at] == ':' { at += 1; return true }
+    json_gap(d, mut at)
+    if at >= d.len() { return e.early(at) }
+    if d[at] != ':' { return e.is(at, "a : is missing behind a name") }
+    at += 1
+    true
+}
+
+/// Behind a value: a comma, or `end`, which stays.
+@inline
+fn json_comma(d: [u8], mut at: u64, end: u8, mut e: JsonWrong) -> bool {
+    json_gap(d, mut at)
+    if at >= d.len() { return e.early(at) }
+    if d[at] == ',' { at += 1; return true }
+    d[at] == end || e.is(at, "a comma is missing between two values")
+}
+
+fn JsonNum.tidy(n: JsonNum, d: [u8], mut o: std.bytes.Bytes) {
+    if n.whole && n.digits > 0 { o.push_bytes(d[n.from..n.to]); return }
+    if n.whole { o.push_byte('0'); return }
+    let x = n.real(d)
+    if n.word || x.is_infinite() { o.push_bytes(d[n.from..n.to]) } else { push_json_real(mut o, x) }
+}
+
+/// A number the way most programs write it in JSON: 1.0, 0.000001, 1e-7, 1e21.
+fn push_json_real(mut o: std.bytes.Bytes, x: f64) {
+    if x.is_nan() { o.push_bytes(b"NaN"); return }
+    if x.is_infinite() { o.push_bytes(if x > 0.0 { b"Infinity"[..] } else { b"-Infinity"[..] }); return }
+    if x == 0.0 { o.push_bytes(if x.to_bits() != 0 { b"-0.0"[..] } else { b"0.0"[..] }); return }
+    let (n, exp, v) = real_digits(x, false)
+    if x < 0.0 { o.push_byte('-') }
+    if exp >= -6 && exp < 21 {
+        if exp < 0 { o.push_bytes(b"0."); for _ in 0..-exp - 1 { o.push_byte('0') }; o.push_bytes(v[0..n]); return }
+        let head = exp.to_u64() + 1
+        if n <= head { o.push_bytes(v[0..n]); for _ in n..head { o.push_byte('0') }; o.push_bytes(b".0"); return }
+        o.push_bytes(v[0..head])
+        o.push_byte('.')
+        o.push_bytes(v[head..n])
+        return
+    }
+    o.push_byte(v[0])
+    if n > 1 { o.push_byte('.'); o.push_bytes(v[1..n]) }
+    o.push_byte('e')
+    o.push_i64(exp)
+}
+
+/// A text with its quotes.
+pub fn push_json(mut o: std.bytes.Bytes, d: [u8]) {
+    o.push_byte('"')
+    let at: u64 = 0
+    loop {
+        let i = json_plain(d, at)
+        o.push_bytes(d[at..i])
+        if i >= d.len() { break }
+        let c = d[i]
+        at = i + 1
+        let y: u8 = if c == 10 { 'n' } else if c == 9 { 't' } else if c == 13 { 'r' } else if c == 8 { 'b' } else if c == 12 { 'f' } else if c == '"' || c == '\\' { c } else { 0 }
+        o.push_byte('\\')
+        if y != 0 { o.push_byte(y) } else { o.push_bytes(b"u00"); o.push_byte(HEX[(c >> 4).to_u64()]); o.push_byte(HEX[(c & 15).to_u64()]) }
+    }
+    o.push_byte('"')
+}

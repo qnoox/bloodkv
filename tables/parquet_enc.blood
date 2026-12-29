@@ -1,0 +1,186 @@
+/// The other direction: values as Parquet wants them in its pages.
+namespace tables
+
+fn pq_push_uint(mut o: Vec<u8>, x: u64) { let y = x; while y > 127 { o.push_byte((y & 127).to_u8() | 128); y = y >> 7 }; o.push_byte(y.to_u8()) }
+
+/// Adds numbers of `width` bits, packed.
+@overflow(wrap)
+fn pq_push_bits(v: [u32], width: u64, mut o: Vec<u8>) {
+    let x: u64 = 0
+    let n: u64 = 0
+    for y in v {
+        x = x | (y.to_u64() << n)
+        n += width
+        if n >= 32 { o.push_u32_le(x.to_u32()); x = x >> 32; n -= 32 }
+    }
+    while n > 0 { o.push_byte(x.to_u8()); x = x >> 8; n -= std.num.min(n, 8) }
+}
+
+/// Adds numbers of `width` bits as runs of the same one, and packed where there are none.
+fn pq_push_runs(v: [u32], width: u64, mut o: Vec<u8>) {
+    let n = v.len()
+    let from: u64 = 0       // of those that are to be packed
+    let i: u64 = 0
+    while i < n {
+        let x = v[i]
+        let j = i + 1
+        while j < n && v[j] == x { j += 1 }
+        // Packed ones come in eights.
+        let pad = (8 - (i - from) % 8) % 8
+        if j - i >= pad + 8 {
+            pq_push_packed(v[from..i + pad], width, mut o)
+            pq_push_uint(mut o, (j - i - pad) << 1)
+            let y = x
+            for _ in 0..(width + 7) / 8 { o.push_byte(y.to_u8()); y = y >> 8 }
+            from = j
+        }
+        i = j
+    }
+    pq_push_packed(v[from..n], width, mut o)
+}
+fn pq_push_packed(v: [u32], width: u64, mut o: Vec<u8>) {
+    if v.len() == 0 { return }
+    let eights = (v.len() + 7) / 8
+    pq_push_uint(mut o, (eights << 1) | 1)
+    let to = o.len() + eights * width
+    pq_push_bits(v, width, mut o)
+    while o.len() < to { o.push_byte(0) }
+}
+
+/// Adds numbers of `bits` bits as differences of as many, in blocks of 128 with four parts each.
+@overflow(wrap)
+fn pq_push_delta(v: [i64], bits: u32, mut o: Vec<u8>) {
+    let up = 64 - bits
+    let cut = up.to_i64()
+    pq_push_uint(mut o, 128)
+    pq_push_uint(mut o, 4)
+    pq_push_uint(mut o, v.len())
+    pq_push_uint(mut o, pq_zig(if v.len() > 0 { (v[0] << cut) >> cut } else { 0 }))
+    let i: u64 = 1
+    let d: [i64; 128] = [0; 128]
+    while i < v.len() {
+        let k = std.num.min(128, v.len() - i)
+        let low = ((v[i] - v[i - 1]) << cut) >> cut
+        for j in 0..128 { d[j] = if j < k { ((v[i + j] - v[i + j - 1]) << cut) >> cut } else { low }; if d[j] < low { low = d[j] } }
+        pq_push_uint(mut o, pq_zig(low))
+        let widths = o.len()
+        o.push_u32_le(0)
+        for m in 0..4 {
+            if m * 32 >= k { break }
+            let all: u64 = 0
+            // What fills up the last part must not make it wider.
+            for j in m * 32..(m + 1) * 32 { let x = if j < k { ((d[j] - low).to_u64() << up) >> up } else { 0 }; d[j] = x.to_i64(); all = all | x }
+            let w = pq_width(all)
+            o[widths + m] = w.to_u8()
+            let x: u64 = 0
+            let n: u64 = 0
+            for j in m * 32..(m + 1) * 32 {
+                let y = d[j].to_u64()
+                x = x | (y << n)
+                if n + w >= 64 { o.push_u64_le(x); x = if n == 0 { 0 } else { y >> (64 - n) }; n = n + w - 64 } else { n += w }
+            }
+            while n > 0 { o.push_byte(x.to_u8()); x = x >> 8; n -= std.num.min(n, 8) }
+        }
+        i += k
+    }
+}
+
+/// Puts all first bytes first, then all second ones, and so on.
+fn pq_push_split(d: [u8], size: u64, mut o: Vec<u8>) { let n = d.len() / size; for k in 0..size { for i in 0..n { o.push_byte(d[i * size + k]) } } }
+
+/// The different values of a column, in the order in which they came, and for each value which one it is.
+struct PqWords { codes: Vec<u32> = [], first: Vec<u32> = [], table: Vec<u32> = [] }
+
+@inline @overflow(wrap)
+fn pq_mix(x: u64) -> u64 { let y = (x ^ (x >> 32)) * 0x9e37_79b9_7f4a_7c15; y ^ (y >> 29) }
+
+@overflow(wrap)
+fn pq_hash_text(d: [u8]) -> u64 {
+    let h = d.len() * 0x9e37_79b9_7f4a_7c15
+    let i: u64 = 0
+    while i + 8 <= d.len() { h = (h ^ std.bytes.load_u64_le(d, i)) * 0xff51_afd7_ed55_8ccd; h = h ^ (h >> 32); i += 8 }
+    if i < d.len() {
+        if d.len() >= 8 { h = h ^ std.bytes.load_u64_le(d, d.len() - 8) } else { let x: u64 = 0; while i < d.len() { x = (x << 8) | d[i].to_u64(); i += 1 }; h = h ^ x }
+        h = h * 0xff51_afd7_ed55_8ccd
+    }
+    h ^ (h >> 29)
+}
+
+fn PqWords.clear(mut w: PqWords, most: u64) -> u64 {
+    w.codes.clear()
+    w.first.clear()
+    let size: u64 = 1024
+    while size < 2 * most { size = size * 2 }
+    if w.table.len() != size { w.table = Vec.filled(size, 0) } else { for x in mut w.table { x = 0 } }
+    size - 1
+}
+
+/// False when there are more than `most`.
+fn PqWords.ints(mut w: PqWords, v: Vec<i64>, most: u64, min: i64, max: i64) -> bool {
+    let mask = w.clear(most)
+    let some = max.wrapping_sub(min)
+    if min <= max && some >= 0 && some.to_u64() < w.table.len() {
+        for i in 0..v.len() {
+            let k = (v[i] - min).to_u64()
+            let c = w.table[k]
+            if c == 0 { if w.first.len() >= most { return false }; w.first.push(i.to_u32()); c = w.first.len().to_u32(); w.table[k] = c }
+            w.codes.push(c - 1)
+        }
+        return true
+    }
+    for i in 0..v.len() {
+        let x = v[i]
+        let k = pq_mix(x.to_u64()) & mask
+        loop {
+            let c = w.table[k]
+            if c == 0 { if w.first.len() >= most { return false }; w.first.push(i.to_u32()); w.table[k] = w.first.len().to_u32(); w.codes.push(w.first.len().to_u32() - 1); break }
+            if v[w.first[(c - 1).to_u64()].to_u64()] == x { w.codes.push(c - 1); break }
+            k = (k + 1) & mask
+        }
+    }
+    true
+}
+fn PqWords.reals(mut w: PqWords, v: Vec<f64>, most: u64) -> bool {
+    let mask = w.clear(most)
+    for i in 0..v.len() {
+        let x = v[i].to_bits()
+        let k = pq_mix(x) & mask
+        loop {
+            let c = w.table[k]
+            if c == 0 { if w.first.len() >= most { return false }; w.first.push(i.to_u32()); w.table[k] = w.first.len().to_u32(); w.codes.push(w.first.len().to_u32() - 1); break }
+            if v[w.first[(c - 1).to_u64()].to_u64()].to_bits() == x { w.codes.push(c - 1); break }
+            k = (k + 1) & mask
+        }
+    }
+    true
+}
+fn PqWords.wides(mut w: PqWords, v: Vec<Wide>, most: u64) -> bool {
+    let mask = w.clear(most)
+    for i in 0..v.len() {
+        let x = v[i]
+        let k = pq_mix(x.lo ^ pq_mix(x.hi.to_u64())) & mask
+        loop {
+            let c = w.table[k]
+            if c == 0 { if w.first.len() >= most { return false }; w.first.push(i.to_u32()); w.table[k] = w.first.len().to_u32(); w.codes.push(w.first.len().to_u32() - 1); break }
+            if v[w.first[(c - 1).to_u64()].to_u64()] == x { w.codes.push(c - 1); break }
+            k = (k + 1) & mask
+        }
+    }
+    true
+}
+fn PqWords.texts(mut w: PqWords, v: Vec<Part>, d: [u8], most: u64) -> bool {
+    let mask = w.clear(most)
+    for i in 0..v.len() {
+        let p = v[i]
+        let x = d[p.at.to_u64()..p.at.to_u64() + p.len.to_u64()]
+        let k = pq_hash_text(x) & mask
+        loop {
+            let c = w.table[k]
+            if c == 0 { if w.first.len() >= most { return false }; w.first.push(i.to_u32()); w.table[k] = w.first.len().to_u32(); w.codes.push(w.first.len().to_u32() - 1); break }
+            let q = v[w.first[(c - 1).to_u64()].to_u64()]
+            if q.len == p.len && x.eq(d[q.at.to_u64()..q.at.to_u64() + q.len.to_u64()]) { w.codes.push(c - 1); break }
+            k = (k + 1) & mask
+        }
+    }
+    true
+}

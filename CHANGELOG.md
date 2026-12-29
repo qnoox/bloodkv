@@ -2,6 +2,9 @@
 
 ## Next
 
+- **SQL over files and live keys.** `bloodkv sql "SELECT * FROM 'sales.xlsx'"` on the command line, `SQL` for every client, `POST /sql` over HTTP, a tool for agents. It is [an engine of its own](docs/sql.md) that speaks DuckDB's dialect. Keys are tables, as they are now or [as they were](docs/sql.md#keys-as-tables), and can be joined with files.
+- **[Files as tables.](docs/formats.md)** CSV, TSV, JSON, NDJSON, Parquet, Excel, OpenDocument and DuckDB's own files are read and written, plain or packed, one by one or as whole folders, on the disk or in an S3 bucket.
+- **A workbench in the dashboard,** with an editor that knows your files and keys, a grid for millions of rows, charts, an overview of every column, and boards that refresh themselves. Files that you drop there are read in the page and stay on your computer.
 - **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
 - **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.
 - When `port` and `tls-port` change places while the server runs, whoever connected at that very moment could be taken for an unencrypted client.

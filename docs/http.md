@@ -28,13 +28,34 @@ live.onmessage = (e) => console.log(e.data);     // message,news,hello
 
 `/psubscribe/PATTERN` works too. With `notify-keyspace-events` set, `/psubscribe/__keyspace@0__:*` streams what happens to keys.
 
+## SQL
+
+`POST /sql` answers [questions in SQL](sql.md):
+
+```sh
+curl localhost:6379/sql -d '{"query": "SELECT type, count(*) AS n FROM keys() GROUP BY ALL"}'
+```
+
+```json
+{"result": {"columns": ["type", "n"], "types": ["VARCHAR", "BIGINT"], "rows": [["hash", 1200], ["string", 34]]}}
+```
+
+| | |
+|---|---|
+| `query` | One statement |
+| `params` | For `$1`, `$2`: a list. For `$name`: an object |
+| `as_of` | Shows keys as they were: `"-1h"`, `"2026-01-31T12:00:00Z"` |
+| `readonly` | `true` refuses everything that writes |
+
+`X-DB: 3` chooses the database, as everywhere. Something wrong gives `{"error": "..."}`.
+
 ## Numbers
 
 `/metrics` has everything `INFO` has, for Prometheus. `/health` says whether the server is up, without a password.
 
 ## The dashboard
 
-Open `http://localhost:6379` in a browser: keys of every type, a timeline for each, a console, and what the server is up to. It is part of the binary and fetches nothing from anywhere else.
+Open `http://localhost:6379` in a browser: keys of every type, a timeline for each, [SQL for files and keys](sql.md#the-workbench), a console, and what the server is up to. It is part of the binary and fetches nothing from anywhere else.
 
 ![The dashboard](images/keys-light.png)
 
@@ -54,6 +75,7 @@ Most agents read a file like that; others ask for the address only.
 |---|---|
 | `get`, `set`, `delete`, `find_keys` | Memory that outlives a conversation |
 | `key_history`, `undo` | What a key used to be, and a way back when the agent gets it wrong |
+| `sql` | [Questions in SQL](sql.md) about keys, and about files where the server allows them. It can only read |
 | `run_command` | Everything else, vector search and JSON documents included |
 
 When there is a password, add `"headers": { "Authorization": "Bearer PASSWORD" }`. To keep an agent to its own keys, give it a user: `ACL SETUSER agent on >secret ~agent:* +@all -@admin`, and `Bearer agent:secret`.

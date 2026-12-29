@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-402 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+403 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -416,6 +416,12 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **HISTORY** key [COUNT n] [SINCE time] 🩸 | Returns the changes made to a key, newest first. |
 | **ASOF** time command key [argument ...] 🩸 | Answers a reading command as it would have been answered back then. A time is -5m, -2h, 2026-01-31T12:00:00Z or Unix seconds. |
 | **REVERT** key time 🩸 | Puts a key back to what it was at a time. The change is part of its history like any other. |
+
+## Questions in SQL
+
+| Command | What it does |
+|---|---|
+| **SQL** query [value ...] 🩸 | Answers a question in SQL about keys, like SELECT * FROM hashes('user:*') WHERE age &gt; $1, and about files that the owner of the server allows. |
 
 ## Keys
 

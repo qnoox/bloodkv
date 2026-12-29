@@ -34,6 +34,8 @@ export -f file; export out
 unit() {
   export PATH="$HOME/.blood/bin:$PATH"
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
+  # what SQL in the dashboard is made of: not in the repository, and the server does not compile without it
+  [ -f server/page.blood ] || python3 tools/gen_web.py --without
   local r=0; for p in engine store lua sentinel tables sql desk server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }

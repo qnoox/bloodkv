@@ -1,0 +1,282 @@
+/// `bloodkv sql`: questions to files on this computer, to buckets, and to the keys of a server, also all at once.
+///
+/// The work is done here, as in any program that opens files. What only concerns the keys of a server is asked there, so that
+/// no more than the answer has to travel.
+namespace server
+
+const SQL_HELP: str = "questions in SQL about files, buckets and the keys of a server
+
+  bloodkv sql \"SELECT * FROM 'sales.csv'\"
+  bloodkv sql \"SELECT country, avg(age) FROM hashes('user:*') GROUP BY ALL\"
+  bloodkv sql \"COPY (SELECT * FROM 'logs/**/*.json') TO 'all.parquet'\"
+  bloodkv sql --csv \"SELECT * FROM hashes('user:*') WHERE age > \\$1\" 30
+  bloodkv sql --open shop.duckdb          asks for one question after the other
+  bloodkv sql < questions.sql
+
+What an answer looks like: --table (for people), --csv, --tsv, --json, --ndjson, --markdown, --line
+  --open FILE     a database file; its tables need no name in front
+  --all           every row, also on a screen
+  -h -p -a -n --user --url --tls ...      the server with the keys, as for `bloodkv cli`
+
+A file is a table: .csv .tsv .json .ndjson .parquet .xlsx .xls .ods .duckdb, .gz and .zst too, folder/ and patterns
+like 'logs/2026-*.csv', and s3://bucket/path. Keys are tables with keys('user:*'), hashes(), strings(), json(),
+zset(), list(), set(), stream(), series() and fields()."
+
+/// Everything that lasts from one question to the next.
+struct Shell { base: sql.Base, room: desk.Room, r: Remote, out: Printer, style: Style, all: bool, screen: bool, told: bool }
+
+pub fn run_sql(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, Crypt } fails { engine.Bad } {
+    let style: Option<Style> = .None
+    let open: Vec<str> = []
+    let all = false
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    // Options for us can stand before or after those for the server.
+    while i < a.len() {
+        if a[i] == "--help" { say("bloodkv sql — $SQL_HELP"); return 0 }
+        if a[i] == "--open" { if i + 1 == a.len() { fail engine.Bad { msg: "--open needs a file" } }; open.push(a[i + 1].clone()); i += 2; continue }
+        if a[i] == "--all" { all = true; i += 1; continue }
+        if a[i].starts_with("--") { if style_of(a[i][2..a[i].len()].clone()) is .Some(s) { style = .Some(s); i += 1; continue } }
+        rest.push(a[i].clone())
+        i += 1
+    }
+    let r = read_remote(rest, "sql")?
+    let conf = S3Conf {}.with(s3_env())
+    let far = Buckets.new(conf)
+    let screen = std.sys.Stdio.is_tty(1)
+    let s = Shell { base: sql.Base.new(), room: desk.Room.new(desk.Gate { spare: std.sys.temp_dir() }, true), r, out: Printer.new(.Table, 0, 0), style: style ?? .Table, all, screen, told: false }
+    let code: u8 = 0
+    provide { desk.Far.Buckets(far) } { provide { tables.Files.Disk(s.room.d) } {
+        try {
+            for f in open { s.room.attach(f, "", tables.Options {})?; if open[0] == f { s.room.use_base(desk.base_name(f)) } }
+            if s.r.rest.len() > 0 {
+                let params: Vec<(str, tables.Value, tables.Type)> = []
+                for j in 1..s.r.rest.len() { params.push(("$j", .Text { v: engine.own(s.r.rest[j]) }, tables.of(.Text))) }
+                s.run(s.r.rest[0].clone(), params)?
+            } else if std.sys.Stdio.is_tty(0) { s.talk() } else {
+                let d = try { std.sys.Stdio.read_all_bytes(1_073_741_824)? } catch { std.sys.IoError { .. } => fail wrong("cannot read what should be asked") }
+                if !std.bytes.is_valid_utf8(d) { fail wrong("what should be asked is not UTF-8") }
+                s.run(std.text.from_utf8_lossy(d), [])?
+            }
+        } catch { tables.Trouble { msg } => { let _ = try std.sys.Stdio.write_err_bytes("$msg\n"); code = 1 } }
+    } }
+    let Shell { room, .. } = move s
+    room.close()
+    far.close()
+    code
+}
+
+fn Shell.printer(s: Shell) -> Printer needs { std.sys.Host } {
+    if s.style != .Table || !s.screen { return Printer.new(s.style, 0, 0) }
+    let tty = std.os.from_raw(1)
+    let cols: u64 = try { std.sys.Tty.winsize(tty)?.cols.to_u64() } catch { std.sys.IoError { .. } => 80 }
+    let _ = std.os.into_raw(move tty)
+    Printer.new(.Table, if cols < 20 { 80 } else { cols }, if s.all { 0 } else { 40 })
+}
+
+fn Shell.run(mut s: Shell, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
+    for one in desk.split_sql(text).0 { s.ask(one, params)? }
+}
+
+/// One statement.
+fn Shell.ask(mut s: Shell, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
+    let wishes: Vec<desk.Wish> = []
+    let asked = false
+    loop {
+        let cell = std.sync.Mutex.new(s.printer())
+        let r = try { provide { sql.Data.Room(s.room), sql.Answer.Print(cell) } { s.base.run(text, params)? } }
+        let p = std.sync.Mutex.into_inner(move cell)
+        let new = s.room.wishes()
+        if new.len() == 0 { if r.is_ok() { p.end(); say_bytes(p.o) }; s.room.tidy(); r?; return }
+        s.room.tidy()
+        for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
+        // Maybe the server can answer all of it.
+        if !asked {
+            asked = true
+            if s.forward(text, params)? is .Some(g) { let q = s.printer(); q.begin(g.fields); for b in g.b { q.rows(b) }; q.end(); say_bytes(q.o); return }
+        }
+        let got = s.fetch(desk.request_for(wishes), true)?
+        if got.len() != wishes.len() { fail wrong("${s.r.name()} gives an answer that makes no sense") }
+        for j in 0..got.len() { s.room.grant(wishes[j], got[j].fields.clone(), got[j].b.clone()) }
+    }
+}
+
+fn say_bytes(b: std.bytes.Bytes) needs { std.sys.Stdio } { if b.len() > 0 { let _ = try std.sys.Stdio.write_out(b) } }
+
+/// Rows go to the screen when the statement is done; for other programs also before that.
+layer sql.Answer.Print(c: view std.sync.Mutex<Printer>): sql.Answer needs { std.sys.Stdio } {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut p => p.begin(fields) } }
+    fn rows(b: tables.Batch) fails { tables.Trouble } {
+        let full = std.sync.Mutex.with(c) { mut p =>
+            p.rows(b)
+            if p.o.len() < 65_536 { return std.bytes.Bytes.new() }
+            std.mem.take(mut p.o)
+        }
+        if full.len() > 0 { try { std.sys.Stdio.write_out(full)? } catch { std.sys.IoError { .. } => fail wrong("nobody reads the answer any more") } }
+    }
+    fn done(n: Option<u64>) fails { tables.Trouble } {
+        if n is .Some(k) { std.sync.Mutex.with(c) { mut p => if p.shape == .Table { p.end(); p.o.push_bytes("$k row${if k == 1 { "" } else { "s" }}\n") } } }
+    }
+}
+
+// ---- asking a server ----
+
+/// Asks the server the whole question. Nothing when it is not only about keys.
+fn Shell.forward(s: Shell, text: str, params: [(str, tables.Value, tables.Type)]) -> Option<Gathered> needs { std.sys.Host, Crypt } fails { tables.Trouble } {
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(b"{\"files\":false,\"query\":")
+    std.json.push_str(mut o, text)
+    o.push_bytes(b",\"params\":{")
+    for j in 0..params.len() { if j > 0 { o.push_byte(',') }; std.json.push_str(mut o, params[j].0); o.push_byte(':'); desk.json_of(params[j].1, mut o) }
+    o.push_bytes(b"}}")
+    let r = try { s.fetch(o, false)? } catch { tables.Trouble { msg } => {
+        // A table that only exists here, or a file.
+        for x in ["Permission Error", "Catalog Error", "Binder Error"] { if msg.starts_with(x) { return .None } }
+        fail wrong(msg)
+    } }
+    if r.len() != 1 { return .None }
+    .Some(r[0].clone())
+}
+
+/// With `many`, the answer is a list of tables.
+fn Shell.fetch(s: Shell, q: std.bytes.Bytes, many: bool) -> Vec<Gathered> needs { std.sys.Host, Crypt } fails { tables.Trouble } {
+    let d: Vec<u8> = []
+    try {
+        let l = link(s.r)?
+        let got = try { l.ask([engine.own(b"SQL"), engine.own(q)])? }
+        l.close()
+        d = got?
+    } catch { engine.Bad { msg } => fail wrong(msg) }
+    if d.len() > 0 && (d[0] == '-' || d[0] == '!') { let t = line_of(d); fail wrong(if t.starts_with("ERR ") { t[4..t.len()].clone() } else { t }) }
+    let at: u64 = 0
+    let out: Vec<Gathered> = []
+    let n: u64 = if many { count_at(d, mut at)? } else { 1 }
+    for _ in 0..n { out.push(read_answer(d, mut at)?) }
+    out
+}
+
+fn senseless() -> tables.Trouble { wrong("the server gives an answer that makes no sense") }
+
+/// The first line of a value in a reply.
+fn reply_line(d: [u8], mut at: u64) -> [u8] from { d } fails { tables.Trouble } {
+    let end = std.bytes.find(d, at, d.len(), b"\r\n")
+    if end >= d.len() { fail senseless() }
+    let l = d[at..end]
+    at = end + 2
+    l
+}
+
+/// How many values a list or a map has; a map counts both sides.
+fn count_at(d: [u8], mut at: u64) -> u64 fails { tables.Trouble } {
+    let l = reply_line(d, mut at)?
+    let n = if l.len() > 1 { engine.parse_uint(l[1..l.len()]) ?? fail senseless() } else { fail senseless() }
+    if l[0] == '%' { n * 2 } else if l[0] == '*' || l[0] == '~' { n } else { fail senseless() }
+}
+
+fn text_here(d: [u8], mut at: u64) -> [u8] from { d } fails { tables.Trouble } {
+    let l = reply_line(d, mut at)?
+    if l.len() < 2 { fail senseless() }
+    if l[0] != '$' { return l[1..l.len()] }
+    let n = engine.parse_uint(l[1..l.len()]) ?? fail senseless()
+    if at + n + 2 > d.len() { fail senseless() }
+    let t = d[at..at + n]
+    at += n + 2
+    t
+}
+
+fn read_answer(d: [u8], mut at: u64) -> Gathered fails { tables.Trouble } {
+    let g = Gathered { fields: [], b: [], n: 0, most: 0, said: true }
+    let names: Vec<str> = []
+    for _ in 0..count_at(d, mut at)? / 2 {
+        let what = std.text.from_utf8_lossy(text_here(d, mut at)?)
+        let n = count_at(d, mut at)?
+        if what == "columns" { for _ in 0..n { names.push(std.text.from_utf8_lossy(text_here(d, mut at)?)) } }
+        else if what == "types" { for j in 0..n { let t = std.text.from_utf8_lossy(text_here(d, mut at)?); g.fields.push(tables.Field { name: if j < names.len() { names[j].clone() } else { "" }, type: sql.parse_type(t)? }) } }
+        else if what == "rows" {
+            let b = tables.Batch.new(g.fields)
+            for _ in 0..n {
+                if count_at(d, mut at)? != g.fields.len() { fail senseless() }
+                for j in 0..g.fields.len() { b.cols[j].put(cell_value(d, mut at, g.fields[j].type)?) }
+                b.n += 1
+                if b.n == tables.ROWS { g.b.push(b.clone()); b.clear() }
+            }
+            g.n = n
+            if b.n > 0 { g.b.push(move b) }
+        } else { fail senseless() }
+    }
+    g
+}
+
+/// The opposite of `put_cell`.
+fn cell_value(d: [u8], mut at: u64, t: tables.Type) -> tables.Value fails { tables.Trouble } {
+    if at >= d.len() { fail senseless() }
+    let c = d[at]
+    if c == '_' || (c == '$' || c == '*') && at + 1 < d.len() && d[at + 1] == '-' { let _ = reply_line(d, mut at)?; return .Null }
+    match t.kind {
+        .List | .Array => { let v: Vec<tables.Value> = []; for _ in 0..count_at(d, mut at)? { v.push(cell_value(d, mut at, t.kids[0].type)?) }; return .Many { v: move v } }
+        .Map => {
+            let v: Vec<tables.Value> = []
+            for _ in 0..count_at(d, mut at)? / 2 { let k = cell_value(d, mut at, t.kids[0].type)?; let x = cell_value(d, mut at, t.kids[1].type)?; v.push(.Many { v: [move k, move x] }) }
+            return .Many { v: move v }
+        }
+        .Struct => {
+            let v: Vec<tables.Value> = []
+            let n = count_at(d, mut at)? / 2
+            if n != t.kids.len() { fail senseless() }
+            for j in 0..n { let _ = text_here(d, mut at)?; v.push(cell_value(d, mut at, t.kids[j].type)?) }
+            return .Many { v: move v }
+        }
+        _ => {}
+    }
+    let x = text_here(d, mut at)?
+    if c == '#' { return .Int { v: if x[0] == 't' { 1 } else { 0 } } }
+    if t.kind == .Text || t.kind == .Json || t.kind == .Blob { return .Text { v: engine.own(x) } }
+    let one = tables.Col.new(t.clone())
+    if !one.read(x) { fail senseless() }
+    one.get(0)
+}
+
+/// One question after the other, from the keyboard.
+fn Shell.talk(mut s: Shell) needs { std.sys.Host, std.tasks.Tasks, Crypt, desk.Far, tables.Files } {
+    let past: Vec<Vec<u8>> = []
+    let ahead = std.bytes.Bytes.new()
+    let t = Screen { mode: .None, raw: false }
+    t.grab()
+    let color = s.screen && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    let look = Look { color, raw: false }
+    let o = std.bytes.Bytes.new()
+    look.dye(mut o, "2", "files, buckets and the keys of ${s.r.name()} are tables here. A question ends with `;`, `.help` shows more, `.exit` leaves.")
+    o.push_byte('\n')
+    t.print(o)
+    let sofar = ""
+    loop {
+        let .Some(line) = read_line(if sofar.is_empty() { "sql> " } else { "...> " }, past, mut ahead, color) else { break }
+        let l = std.text.from_utf8_lossy(line)
+        if l.trim().is_empty() && sofar.is_empty() { continue }
+        if past.len() == 0 || past[past.len() - 1] != line { past.push(line.clone()) }
+        if sofar.is_empty() && (l.starts_with(".") || l.trim() == "exit" || l.trim() == "quit") {
+            let w = l.trim().split(" ")
+            match w[0] {
+                ".exit" | ".quit" | "exit" | "quit" => break
+                ".mode" => if w.len() > 1 && style_of(w[1]).is_some() { s.style = style_of(w[1]) ?? .Table } else { t.print("table, csv, tsv, json, ndjson, markdown or line\n") }
+                ".all" => { s.all = !s.all; t.print(if s.all { "every row is shown\n" } else { "40 rows are shown\n" }) }
+                ".tables" => { t.let_go(); s.safely("SHOW ALL TABLES"); t.grab() }
+                ".read" => { t.let_go(); if w.len() > 1 { let x: Option<str> = try std.sys.Fs.read_text(w[1]); if x is .Some(y) { s.safely(y) } else { say("cannot read ${w[1]}") } }; t.grab() }
+                _ => t.print(".mode NAME   table, csv, tsv, json, ndjson, markdown or line\n.all         every row, or only 40\n.tables      what is there\n.read FILE   does what is in a file\n.exit        leaves\n")
+            }
+            continue
+        }
+        sofar = if sofar.is_empty() { l } else { "$sofar\n$l" }
+        if !desk.split_sql(sofar).1 { continue }
+        t.let_go()
+        let from = std.sys.Clock.now()
+        s.safely(sofar)
+        let ms = (std.sys.Clock.now() - from) / 1_000_000
+        if ms >= 500 && s.screen { say("(${ms / 1000}.${(ms % 1000) / 100} s)") }
+        sofar = ""
+        t.grab()
+    }
+    t.let_go()
+}
+
+fn Shell.safely(mut s: Shell, text: str) needs { std.sys.Host, std.tasks.Tasks, Crypt, desk.Far, tables.Files } { try { s.run(text, [])? } catch { tables.Trouble { msg } => say(msg) } }

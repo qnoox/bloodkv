@@ -1,0 +1,491 @@
+/// Trees as text.
+namespace sql
+
+/// The tree as text again, for the names of columns without one and for views. DuckDB's own way of writing it: `(a + 1)`, `count_star()`.
+pub fn Expr.text(x: Expr) -> str { let o = std.bytes.Bytes.new(); x.push(mut o); std.text.from_utf8_lossy(o) }
+/// The same for a query.
+pub fn Query.text(q: Query) -> str { let o = std.bytes.Bytes.new(); q.push(mut o); std.text.from_utf8_lossy(o) }
+
+/// A name with quotes, if it needs them: when it is a word of the language, or not made of plain letters and digits.
+fn name_text(name: str) -> str {
+    let d: [u8] = name
+    let plain = d.len() > 0 && !is_digit(d[0]) && word_class(d) == 0
+    for c in d { if c >= 0x80 || c == '$' || !name_char(c) { plain = false } }
+    if tables.same_word("user", std.text.ascii_lower_str(name)) { plain = false }
+    if d.len() > 1 && d[0] == '_' && is_digit(d[1]) { plain = false }
+    if plain { name.clone() } else { "\"${name.replace("\"", "\"\"")}\"" }
+}
+/// A column, where the words that are functions without brackets need their quotes too.
+fn column_text(v: Vec<str>) -> str {
+    if v.len() == 1 && bare_word(std.text.ascii_lower_str(v[0])) { return "\"${v[0]}\"" }
+    names_text(v)
+}
+fn bare_word(w: str) -> bool {
+    match w {
+        "current_date" | "current_time" | "current_timestamp" | "localtime" | "localtimestamp" | "current_user" | "current_role" | "current_catalog" | "current_schema" | "session_user" | "user" => true
+        _ => false
+    }
+}
+fn names_text(v: Vec<str>) -> str { let o = ""; for i in 0..v.len() { if i > 0 { o.push(".") }; o.push(name_text(v[i])) }; o }
+/// Some words are types as well, and need none there.
+fn type_name_text(name: str) -> str { match std.text.ascii_lower_str(name) { "text" | "double" | "enum" | "type" | "binary" | "array" | "varchar" | "int" | "integer" | "bigint" | "smallint" | "boolean" | "bit" | "char" | "dec" | "decimal" | "numeric" | "float" | "real" | "time" | "timestamp" | "interval" => name.clone(), _ => name_text(name) } }
+
+fn push_quoted(mut o: std.bytes.Bytes, d: [u8]) { o.push_byte('\''); for c in d { if c == '\'' { o.push_byte(c) }; o.push_byte(c) }; o.push_byte('\'') }
+
+fn push_all(mut o: std.bytes.Bytes, v: Vec<Expr>) { for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; v[i].push(mut o) } }
+fn push_items(mut o: std.bytes.Bytes, v: Vec<Item>) { for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; v[i].x.push(mut o); if !v[i].name.is_empty() { o.push_str(" AS ${name_text(v[i].name)}") } } }
+fn push_names(mut o: std.bytes.Bytes, v: Vec<str>) { for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; o.push_str(name_text(v[i])) } }
+
+/// `name(a, b)`
+/// A name that only stands for `sum(a) EXPORT_STATE`.
+fn is_state(c: Call) -> bool { c.name.len() == 1 && c.name[0] == "export_state" && c.args.len() == 1 && c.args[0].x is .Call { .. } }
+fn push_call(mut o: std.bytes.Bytes, name: str, v: Vec<Expr>) { o.push_str(name); o.push_byte('('); push_all(mut o, v); o.push_byte(')') }
+
+/// Every kind has a function of its own, so that a deep tree needs little stack.
+fn Expr.push(x: Expr, mut o: std.bytes.Bytes) {
+    match x {
+        .Const { v, type, said } => push_const(mut o, v, type, said)
+        .Name { parts, .. } => o.push_str(column_text(parts))
+        .Star { .. } => push_star(mut o, x)
+        .Columns { of, spread, .. } => push_columns(mut o, of, spread)
+        .Param { name, .. } => o.push_str("$$$name")
+        .Place { n, .. } => o.push_str("#$n")
+        .Call { call, .. } => call.push(mut o)
+        .Op { at, op, args } => if op == "not" { push_not(mut o, at, args) } else if args.len() == 2 && sign_of(op) != "" { push_two(mut o, op, args) } else { push_op(mut o, at, op, args) }
+        .Each { op, all, x, of, .. } => push_each(mut o, op, all, x, of)
+        .Cast { x, to, soft, said, .. } => push_cast(mut o, x, to, soft, said)
+        .Case { .. } => push_case(mut o, x)
+        .Sub { q, .. } => push_query(mut o, "(", q, ")")
+        .Exists { q, .. } => push_query(mut o, "EXISTS(", q, ")")
+        .AnyOf { op, all, x, q, .. } => push_any_of(mut o, op, all, x, q)
+        .ListOf { q, .. } => push_query(mut o, "(SELECT CASE  WHEN ((array_agg(#1) IS NULL)) THEN (list_value()) ELSE array_agg(#1) END FROM (", q, "))")
+        .List { v, long, .. } => push_list(mut o, v, long)
+        .Record { v, .. } => push_record(mut o, v)
+        .Map { v, .. } => push_map(mut o, v)
+        .Row { v, .. } => push_call(mut o, "\"row\"", v)
+        .At { x, i, .. } => { x.push(mut o); push_index(mut o, i) }
+        .Slice { x, from, to, step, .. } => { x.push(mut o); push_slice(mut o, from, to, step) }
+        .Field { x, name, .. } => push_field(mut o, x, name)
+        .Lambda { names, body, .. } => push_lambda(mut o, names, body)
+        .Default { .. } => o.push_bytes(b"DEFAULT")
+    }
+}
+fn push_star(mut o: std.bytes.Bytes, x: Expr) {
+    if x is .Star { of, except, replace, rename, like, .. } {
+            if like.len() > 0 {
+                let plain = Expr.Star { at: 0, of: of.clone(), except: except.clone(), replace: replace.clone(), rename: rename.clone(), like: [] }
+                let (how, not) = if like[0] is .Op { op, args, .. } && op == "not" { (args[0].clone(), true) } else { (like[0].clone(), false) }
+                if how is .Op { op, args, .. } {
+                    let y: Expr = .Op { at: 0, op: op.clone(), args: [move plain, args[0].clone()] }
+                    if not { (Expr.Op { at: 0, op: "not", args: [move y] }).push(mut o) } else { y.push(mut o) }
+                }
+                return
+            }
+            if of.len() > 0 { o.push_str("${names_text(of)}.") }
+            o.push_byte('*')
+            if except.len() > 0 { o.push_bytes(b" EXCLUDE ("); for i in 0..except.len() { if i > 0 { o.push_bytes(b", ") }; o.push_str(names_text(except[i])) }; o.push_byte(')') }
+            if replace.len() > 0 { o.push_bytes(b" REPLACE ("); push_items(mut o, replace); o.push_byte(')') }
+            if rename.len() > 0 { o.push_bytes(b" RENAME ("); for i in 0..rename.len() { if i > 0 { o.push_bytes(b", ") }; o.push_str("${names_text(rename[i].0)} AS ${name_text(rename[i].1)}") }; o.push_byte(')') }
+    }
+}
+fn push_columns(mut o: std.bytes.Bytes, of: Expr, spread: bool) {
+    if spread { o.push_bytes(b"UNPACK(") }
+    o.push_bytes(b"COLUMNS(")
+    if of is .Lambda { .. } { o.push_bytes(b"list_filter(*, "); of.push(mut o); o.push_byte(')') } else { of.push(mut o) }
+    o.push_byte(')')
+    if spread { o.push_byte(')') }
+}
+fn push_query(mut o: std.bytes.Bytes, before: str, q: Query, after: str) { o.push_str(before); q.push(mut o); o.push_str(after) }
+fn push_each(mut o: std.bytes.Bytes, op: str, all: bool, x: Expr, of: Expr) { push_any(mut o, op, all, x) { mut o => o.push_bytes(b"SELECT unnest("); of.push(mut o); o.push_byte(')') } }
+fn push_any_of(mut o: std.bytes.Bytes, op: str, all: bool, x: Expr, q: Query) { push_any(mut o, op, all, x) { mut o => q.push(mut o) } }
+fn push_list(mut o: std.bytes.Bytes, v: Vec<Expr>, long: bool) { if long { o.push_bytes(b"(ARRAY["); push_all(mut o, v); o.push_bytes(b"])") } else { push_call(mut o, "list_value", v) } }
+fn push_index(mut o: std.bytes.Bytes, i: Expr) { o.push_byte('['); i.push(mut o); o.push_byte(']') }
+fn push_field(mut o: std.bytes.Bytes, x: Expr, name: str) { o.push_byte('('); x.push(mut o); o.push_bytes(b")."); o.push_str(name_text(name)) }
+fn push_lambda(mut o: std.bytes.Bytes, names: Vec<str>, body: Expr) { o.push_bytes(b"(lambda "); push_names(mut o, names); o.push_bytes(b": "); body.push(mut o); o.push_byte(')') }
+fn push_cast(mut o: std.bytes.Bytes, x: Expr, to: tables.Type, soft: bool, said: str) { o.push_str(if soft { "TRY_CAST(" } else { "CAST(" }); x.push(mut o); push_as(mut o, to, said) }
+fn push_as(mut o: std.bytes.Bytes, to: tables.Type, said: str) { o.push_str(" AS ${if said.is_empty() { type_text(to) } else { said.clone() }})") }
+fn push_case(mut o: std.bytes.Bytes, x: Expr) {
+    if x is .Case { of, when, other, .. } {
+        o.push_bytes(b"CASE ")
+        for w in when {
+            o.push_bytes(b" WHEN (")
+            if of is .Some(y) { o.push_byte('('); y.push(mut o); o.push_bytes(b" = "); w.0.push(mut o); o.push_byte(')') } else { w.0.push(mut o) }
+            o.push_bytes(b") THEN (")
+            w.1.push(mut o)
+            o.push_byte(')')
+        }
+        o.push_bytes(b" ELSE ")
+        if other is .Some(y) { y.push(mut o) } else { o.push_bytes(b"NULL") }
+        o.push_bytes(b" END")
+    }
+}
+fn push_record(mut o: std.bytes.Bytes, v: Vec<(str, Expr)>) {
+    o.push_bytes(b"struct_pack(")
+    for i in 0..v.len() {
+        if i > 0 { o.push_bytes(b", ") }
+        if !v[i].0.is_empty() { o.push_str(name_text(v[i].0)); o.push_bytes(b" := ") }
+        v[i].1.push(mut o)
+    }
+    o.push_byte(')')
+}
+fn push_map(mut o: std.bytes.Bytes, v: Vec<(Expr, Expr)>) {
+    o.push_bytes(b"\"map\"(list_value(")
+    for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; v[i].0.push(mut o) }
+    o.push_bytes(b"), list_value(")
+    for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; v[i].1.push(mut o) }
+    o.push_bytes(b"))")
+}
+fn push_slice(mut o: std.bytes.Bytes, from: Option<Expr>, to: Option<Expr>, step: Option<Expr>) {
+    o.push_byte('[')
+    if from is .Some(y) { y.push(mut o) }
+    o.push_byte(':')
+    if to is .Some(y) { y.push(mut o) } else if step is .Some(_) { o.push_byte('-') }
+    if step is .Some(y) { o.push_byte(':'); y.push(mut o) }
+    o.push_byte(']')
+}
+/// How DuckDB writes a sign between two values, or nothing if `op` is none.
+fn sign_of(op: str) -> str {
+    match op {
+        "<>" => "!=", "like" => "~~", "ilike" => "~~*", "glob" => "~~~"
+        "and" | "or" | "not" | "in" | "regex" | "similar to" | "escape" | "collate" | "at time zone" | "between" | "factorial" | "is distinct from" | "is not distinct from" => ""
+        s => s.clone()
+    }
+}
+fn push_two(mut o: std.bytes.Bytes, op: str, args: Vec<Expr>) {
+    o.push_byte('(')
+    args[0].push(mut o)
+    push_sign(mut o, op)
+    args[1].push(mut o)
+    o.push_byte(')')
+}
+fn push_sign(mut o: std.bytes.Bytes, op: str) { o.push_byte(' '); o.push_str(sign_of(op)); o.push_byte(' ') }
+
+/// DuckDB writes the parts of a DECIMAL with a blank between them, and a name instead of a type that is not its own.
+fn type_text(t: tables.Type) -> str { if t.kind == .Decimal { "DECIMAL(${t.width}, ${t.scale})" } else if t.kind == .Json { "\"JSON\"" } else if t.kind == .Nothing && t.names.len() > 0 { names_text(t.names) } else { t.text() } }
+
+/// A constant as it would have to be written, so that it is read as the same one.
+fn push_const(mut o: std.bytes.Bytes, v: tables.Value, type: tables.Type, said: str) {
+    if !said.is_empty() { o.push_str(said); return }
+    if v is .Text { v } {
+        match type.kind {
+            .Text => push_quoted(mut o, v)
+            .Blob => { o.push_bytes(b"X'"); for c in v { o.push_byte(HEX_DIGITS[(c >> 4).to_u64()]); o.push_byte(HEX_DIGITS[(c & 15).to_u64()]) }; o.push_byte('\'') }
+            .Bits => { o.push_bytes(b"B'"); o.push_bytes(v); o.push_byte('\'') }
+            _ => { o.push_bytes(b"CAST("); push_quoted(mut o, v); o.push_str(" AS ${type_text(type)})") }
+        }
+        return
+    }
+    let c = tables.Col.new(type.clone())
+    c.put(v)
+    match type.kind {
+        .Nothing => o.push_bytes(b"NULL")
+        _ => if c.is_null(0) { o.push_bytes(b"NULL") } else {
+            match type.kind {
+                .Bool | .I8 | .I16 | .I32 | .I64 | .I128 | .U8 | .U16 | .U32 | .U64 | .U128 | .F32 | .F64 | .Decimal => c.show(0, mut o)
+                _ => { let b = std.bytes.Bytes.new(); c.show(0, mut b); o.push_bytes(b"CAST("); push_quoted(mut o, b); o.push_str(" AS ${type_text(type)})") }
+            }
+        }
+    }
+}
+const HEX_DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70]
+
+/// `x op ANY(..)`. DuckDB has no ALL of its own: it is NOT ANY of the opposite.
+fn push_any(mut o: std.bytes.Bytes, op: str, all: bool, x: Expr, of: (mut std.bytes.Bytes) -> ()) {
+    let turned = if !all { op.clone() } else { match op { "=" => "!=", "<>" => "=", "<" => ">=", "<=" => ">", ">" => "<=", ">=" => "<", _ => op.clone() } }
+    o.push_bytes(if all { b"(NOT ("[..] } else { b"("[..] })
+    x.push(mut o)
+    o.push_str(" ${if turned == "<>" { "!=" } else { turned }} ANY(")
+    of(mut o)
+    o.push_bytes(if all { b")))"[..] } else { b"))"[..] })
+}
+
+/// All that is held together by `op`: (a AND (b AND c)) is written as (a AND b AND c).
+fn push_not(mut o: std.bytes.Bytes, at: u32, args: Vec<Expr>) {
+    // NOT LIKE has a sign of its own.
+    if args[0] is .Op { at: inner, op: what, args: of } && inner == at && (what == "like" || what == "ilike") {
+        o.push_byte('(')
+        of[0].push(mut o)
+        o.push_str(if what == "like" { " !~~ " } else { " !~~* " })
+        of[1].push(mut o)
+        o.push_byte(')')
+        return
+    }
+    o.push_bytes(b"(NOT ")
+    args[0].push(mut o)
+    o.push_byte(')')
+}
+fn push_chain(mut o: std.bytes.Bytes, x: Expr, op: str, between: str, first: bool) {
+    if x is .Op { op: same_op, args, .. } && same_op == op && args.len() > 1 { for i in 0..args.len() { push_chain(mut o, args[i], op, between, first && i == 0) }; return }
+    if !first { o.push_str(between) }
+    x.push(mut o)
+}
+
+fn push_op(mut o: std.bytes.Bytes, at: u32, op: str, args: Vec<Expr>) {
+    match op {
+        "and" | "or" => {
+            o.push_byte('(')
+            for i in 0..args.len() { push_chain(mut o, args[i], op, if op == "and" { " AND " } else { " OR " }, i == 0) }
+            o.push_byte(')')
+        }
+        "neg" | "!" | "~" | "@" => { o.push_str("(${if op == "neg" { "-" } else { op }}("); args[0].push(mut o); o.push_bytes(b"))") }
+        "is null" | "is not null" => { o.push_byte('('); args[0].push(mut o); o.push_str(if op == "is null" { " IS NULL)" } else { " IS NOT NULL)" }) }
+        "is true" | "is not true" | "is false" | "is not false" => {
+            o.push_bytes(b"(CAST(")
+            args[0].push(mut o)
+            o.push_str(" AS BOOLEAN) IS ${if op.starts_with("is not") { "" } else { "NOT " }}DISTINCT FROM ${if op.ends_with("true") { "true" } else { "false" }})")
+        }
+        "is distinct from" | "is not distinct from" => { o.push_byte('('); args[0].push(mut o); o.push_str(if op == "is distinct from" { " IS DISTINCT FROM " } else { " IS NOT DISTINCT FROM " }); args[1].push(mut o); o.push_byte(')') }
+        "between" => { o.push_byte('('); args[0].push(mut o); o.push_bytes(b" BETWEEN "); args[1].push(mut o); o.push_bytes(b" AND "); args[2].push(mut o); o.push_byte(')') }
+        "in" => { o.push_byte('('); args[0].push(mut o); o.push_bytes(b" IN ("); for i in 1..args.len() { if i > 1 { o.push_bytes(b", ") }; args[i].push(mut o) }; o.push_bytes(b"))") }
+        "similar to" => push_call(mut o, "regexp_full_match", args)
+        "regex" => push_call(mut o, "regexp_matches", args)
+        "escape" => push_call(mut o, "like_escape", args)
+        "factorial" => push_call(mut o, op, args)
+        "at time zone" => { o.push_bytes(b"timezone("); args[1].push(mut o); o.push_bytes(b", "); args[0].push(mut o); o.push_byte(')') }
+        "collate" => { args[0].push(mut o); o.push_str(" COLLATE ${if args[1] is .Const { v, .. } && v is .Text { v } { name_text(std.text.from_utf8_lossy(v)) } else { "" }}") }
+        _ => { o.push_str("($op("); push_all(mut o, args); o.push_bytes(b"))") }
+    }
+}
+
+fn push_orders(mut o: std.bytes.Bytes, v: Vec<Order>) {
+    for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; v[i].x.push(mut o); push_way(mut o, v[i]) }
+}
+fn push_way(mut o: std.bytes.Bytes, v: Order) {
+    if v.down is .Some(d) { o.push_str(if d { " DESC" } else { " ASC" }) }
+    if v.null_first is .Some(f) { o.push_str(if f { " NULLS FIRST" } else { " NULLS LAST" }) }
+}
+
+fn Call.push(c: Call, mut o: std.bytes.Bytes) {
+    let last = c.name[c.name.len() - 1].clone()
+    if c.bare { o.push_str(last); return }
+    if is_state(c) { c.args[0].x.push(mut o); o.push_bytes(b" EXPORT_STATE"); return }
+    let over = c.over is .Some(_)
+    let one = c.name.len() == 1
+    // Those with a syntax of their own are written in capitals.
+    if one && !over && (last == "coalesce" || last == "grouping" || last == "try" || last == "unpack") { o.push_str(std.text.ascii_upper_str(last)) }
+    else if over && last == "count_star" { o.push_bytes(b"count") }
+    else if over && one && last == "mode" { o.push_str(last) }
+    else { o.push_str(names_text(c.name)) }
+    let within = one && last == "mode" && c.args.len() == 0 && c.order.len() > 0
+    o.push_byte('(')
+    if c.distinct { o.push_bytes(b"DISTINCT ") }
+    for i in 0..c.args.len() {
+        if i > 0 { o.push_bytes(b", ") }
+        if !c.args[i].name.is_empty() { o.push_str("${name_text(c.args[i].name)} := ") }
+        c.args[i].x.push(mut o)
+    }
+    if within { o.push_bytes(b") WITHIN GROUP (") }
+    if c.order.len() > 0 { o.push_bytes(b" ORDER BY "); push_orders(mut o, c.order) }
+    if c.skip_null is .Some(y) && y { o.push_bytes(b" IGNORE NULLS") }
+    o.push_byte(')')
+    if c.filter is .Some(f) { o.push_bytes(b" FILTER (WHERE "); f.push(mut o); o.push_byte(')') }
+    if c.over is .Some(w) { o.push_bytes(b" OVER "); w.push(mut o) }
+}
+
+fn Window.push(w: Window, mut o: std.bytes.Bytes) {
+    if !w.base.is_empty() && w.split.len() == 0 && w.order.len() == 0 && w.frame is .None { o.push_str(name_text(w.base)); return }
+    o.push_byte('(')
+    let gap = ""
+    if !w.base.is_empty() { o.push_str(name_text(w.base)); gap = " " }
+    if w.split.len() > 0 { o.push_str("${gap}PARTITION BY "); push_all(mut o, w.split); gap = " " }
+    if w.order.len() > 0 { o.push_str("${gap}ORDER BY "); push_orders(mut o, w.order); gap = " " }
+    if w.frame is .Some(f) {
+        // What is meant without a frame is not written.
+        let usual = f.unit == .Range && f.from is .First && f.to is .Here
+        if !usual || f.leave != .Nobody {
+            let ends = f.from is .First && f.to is .Last
+            o.push_str("$gap${match f.unit { .Rows => "ROWS", .Range => if ends { "ROWS" } else { "RANGE" }, .Groups => if ends { "ROWS" } else { "GROUPS" } }} BETWEEN ")
+            f.from.push(mut o)
+            o.push_bytes(b" AND ")
+            f.to.push(mut o)
+            o.push_str(match f.leave { .Nobody => "", .Current => " EXCLUDE CURRENT ROW", .Group => " EXCLUDE GROUP", .Ties => " EXCLUDE TIES" })
+        }
+    }
+    o.push_byte(')')
+}
+/// What a query says before its ORDER BY.
+fn Body.push(b: Body, mut o: std.bytes.Bytes) {
+    match b {
+        .Pick { s } => s.push(mut o)
+        .Rows { v } => { o.push_bytes(b"SELECT * FROM "); push_rows(mut o, v); o.push_bytes(b" AS valueslist") }
+        .Both { mix, all, by_name, a, b: other } => {
+            // UNIONs of one kind in a row need no brackets around what they have in common.
+            let flat = mix == .Union && bare_query(a) && a.body is .Both { mix: m, all: l, by_name: n, .. } && m == mix && l == all && n == by_name
+            if flat { a.push(mut o) } else { o.push_byte('('); a.push(mut o); o.push_bytes(b") ") }
+            let sign = "${match mix { .Union => "UNION", .Except => "EXCEPT", .Intersect => "INTERSECT" }}${if all { " ALL" } else { "" }}${if by_name { " BY NAME" } else { "" }}"
+            push_part(mut o, other, sign, (mix, all, by_name))
+        }
+    }
+}
+fn bare_query(q: Query) -> bool { q.with.len() == 0 && q.order.len() == 0 && q.order_all is .None && q.limit is .None && q.offset is .None }
+fn push_part(mut o: std.bytes.Bytes, q: Query, sign: str, how: (Mix, bool, bool)) {
+    if how.0 == .Union && bare_query(q) && q.body is .Both { mix, all, by_name, a, b } && (mix, all, by_name) == how { push_part(mut o, a, sign, how); push_part(mut o, b, sign, how); return }
+    o.push_str("$sign (")
+    q.push(mut o)
+    o.push_byte(')')
+}
+fn push_rows(mut o: std.bytes.Bytes, v: Vec<Vec<Expr>>) { o.push_bytes(b"(VALUES "); for i in 0..v.len() { if i > 0 { o.push_bytes(b", ") }; o.push_byte('('); push_all(mut o, v[i]); o.push_byte(')') }; o.push_byte(')') }
+
+fn Query.push(q: Query, mut o: std.bytes.Bytes) {
+    if q.with.len() > 0 {
+        o.push_str(if q.recursive { "WITH RECURSIVE " } else { "WITH " })
+        for i in 0..q.with.len() {
+            let c = q.with[i]
+            if i > 0 { o.push_bytes(b", ") }
+            o.push_str(name_text(c.name))
+            if c.cols.len() > 0 { o.push_bytes(b" ("); push_names(mut o, c.cols); o.push_byte(')') }
+            if c.key.len() + c.folds.len() > 0 { o.push_bytes(b" USING KEY ("); push_names(mut o, c.key); if c.key.len() > 0 && c.folds.len() > 0 { o.push_bytes(b", ") }; push_items(mut o, c.folds); o.push_bytes(b") ") }
+            o.push_str(if c.keep is .Some(k) { if k { " AS MATERIALIZED (" } else { " AS NOT MATERIALIZED (" } } else { " AS (" })
+            c.q.push(mut o)
+            o.push_byte(')')
+        }
+        o.push_byte(' ')
+    }
+    q.body.push(mut o)
+    if q.order_all is .Some(a) { o.push_bytes(b" ORDER BY COLUMNS(*)"); push_way(mut o, a) }
+    if q.order.len() > 0 { o.push_bytes(b" ORDER BY "); push_orders(mut o, q.order) }
+    if q.limit is .Some(x) { o.push_str(if q.percent { " LIMIT (" } else { " LIMIT " }); x.push(mut o); if q.percent { o.push_bytes(b") %") } }
+    if q.offset is .Some(x) { o.push_bytes(b" OFFSET "); x.push(mut o) }
+}
+
+fn Select.push(s: Select, mut o: std.bytes.Bytes) {
+    o.push_bytes(b"SELECT ")
+    if s.distinct { o.push_bytes(b"DISTINCT ") }
+    if s.distinct_on.len() > 0 { o.push_bytes(b"ON ("); push_all(mut o, s.distinct_on); o.push_bytes(b") ") }
+    push_items(mut o, s.items)
+    if s.from is .Some(f) { o.push_bytes(b" FROM "); push_from(mut o, f) }
+    if s.where is .Some(x) { o.push_bytes(b" WHERE "); x.push(mut o) }
+    if s.group_all { o.push_bytes(b" GROUP BY ALL") }
+    if s.groups.len() > 0 {
+        o.push_bytes(b" GROUP BY ")
+        for i in 0..s.groups.len() {
+            if i > 0 { o.push_bytes(b", ") }
+            match s.groups[i] {
+                .One(x) => x.push(mut o)
+                .Sets(v) => if v.len() == 1 && v[0].len() == 0 { o.push_bytes(b"()") } else { o.push_bytes(b"GROUPING SETS "); push_sets(mut o, v) }
+                .Rollup(v) => { o.push_bytes(b"ROLLUP "); push_sets(mut o, v) }
+                .Cube(v) => { o.push_bytes(b"CUBE "); push_sets(mut o, v) }
+            }
+        }
+    }
+    if s.having is .Some(x) { o.push_bytes(b" HAVING "); x.push(mut o) }
+    if s.qualify is .Some(x) { o.push_bytes(b" QUALIFY "); x.push(mut o) }
+    if s.sample is .Some(x) { o.push_bytes(b" USING SAMPLE "); push_much(mut o, x); o.push_str("${if x.percent { "%" } else { "" }} (${way_of(x)}${if x.seed is .Some(n) { ", $n" } else { "" }})") }
+}
+fn push_sets(mut o: std.bytes.Bytes, v: Vec<Vec<Expr>>) { o.push_byte('('); for i in 0..v.len() { if i > 0 { o.push_byte(',') }; o.push_byte('('); push_all(mut o, v[i]); o.push_byte(')') }; o.push_byte(')') }
+fn way_of(s: Sample) -> str { match s.way { "system" => "System", "bernoulli" => "Bernoulli", "reservoir" => "Reservoir", "" => if s.percent { "System" } else { "Reservoir" }, w => w.clone() } }
+fn push_much(mut o: std.bytes.Bytes, s: Sample) { s.x.push(mut o); if s.percent && s.x is .Const { v, said, type } && v is .Int { .. } && type.kind != .Decimal && said.is_empty() { o.push_bytes(b".0") } }
+fn push_tablesample(mut o: std.bytes.Bytes, s: Option<Sample>) {
+    if s is .Some(x) {
+        o.push_str(" TABLESAMPLE ${way_of(x)}(")
+        push_much(mut o, x)
+        o.push_str(if x.percent { " PERCENT)" } else { " ROWS)" })
+        if x.seed is .Some(n) { o.push_str("REPEATABLE ($n)") }
+    }
+}
+fn Alias.push(a: Alias, mut o: std.bytes.Bytes) {
+    if !a.name.is_empty() { o.push_str(" AS ${name_text(a.name)}") }
+    if a.cols.len() > 0 { o.push_byte('('); push_names(mut o, a.cols); o.push_byte(')') }
+}
+
+fn From.push(f: From, mut o: std.bytes.Bytes) {
+    match f {
+        .Table { .. } => push_from_table(mut o, f)
+        .Call { .. } => push_from_call(mut o, f)
+        .Sub { .. } => push_from_sub(mut o, f)
+        .Join { .. } => push_from_join(mut o, f)
+        .Pivot { .. } => push_from_pivot(mut o, f)
+        .Unpivot { .. } => push_from_unpivot(mut o, f)
+    }
+}
+fn push_from_table(mut o: std.bytes.Bytes, f: From) {
+    if f is .Table { name, as, sample, past, .. } {
+        o.push_str(names_text(name))
+        as.push(mut o)
+        if past is .Some(p) { o.push_str(" AT (${std.text.ascii_upper_str(p.name)} => "); p.x.push(mut o); o.push_byte(')') }
+        push_tablesample(mut o, sample)
+    }
+}
+fn push_from_call(mut o: std.bytes.Bytes, f: From) {
+    if f is .Call { call, as, counted, sample, .. } {
+        let name = call.name[0].clone()
+        if name == "describe" || name == "summarize" || name == "show" { o.push_str("(${std.text.ascii_upper_str(name)} "); if call.args.len() > 0 { if call.args[0].x is .Const { v, .. } && v is .Text { v } { o.push_str(std.text.ascii_upper_str(std.text.from_utf8_lossy(v))) } else { call.args[0].x.push(mut o) } }
+            for i in 1..call.args.len() { if call.args[i].x is .Const { v, .. } && v is .Text { v } { o.push_str(if i == 1 { " FROM " } else { "." }); o.push_str(name_text(std.text.from_utf8_lossy(v))) } }
+            o.push_byte(')')
+        }
+        else { call.push(mut o) }
+        if counted { o.push_bytes(b" WITH ORDINALITY") }
+        as.push(mut o)
+        push_tablesample(mut o, sample)
+    }
+}
+fn push_from_sub(mut o: std.bytes.Bytes, f: From) {
+    if f is .Sub { q, as, sample } { o.push_byte('('); q.push(mut o); o.push_byte(')'); as.push(mut o); push_tablesample(mut o, sample) }
+}
+fn push_from_join(mut o: std.bytes.Bytes, f: From) {
+    if f is .Join { how, natural, using, on, a, b, .. } {
+        o.push_byte('(')
+        a.push(mut o)
+        let name = match how { .Inner => "INNER", .Left => "LEFT", .Right => "RIGHT", .Full => "FULL", .Cross => "CROSS", .Semi => "SEMI", .Anti => "ANTI", .Asof => "ASOF INNER", .AsofLeft => "ASOF LEFT", .AsofRight => "ASOF RIGHT", .AsofFull => "ASOF FULL", .Beside => "POSITIONAL" }
+        o.push_str(" ${if natural { "NATURAL " } else { "" }}$name JOIN ")
+        b.push(mut o)
+        if on is .Some(x) { o.push_bytes(b" ON ("); x.push(mut o); o.push_byte(')') }
+        if using.len() > 0 { o.push_bytes(b" USING ("); push_names(mut o, using); o.push_byte(')') }
+        o.push_byte(')')
+    }
+}
+fn push_from_pivot(mut o: std.bytes.Bytes, f: From) {
+    if f is .Pivot { of, on, using, groups, as, .. } {
+        of.push(mut o)
+        o.push_bytes(b" PIVOT (")
+        if using.len() > 0 { push_items(mut o, using) } else { o.push_bytes(b"count_star()") }
+        o.push_bytes(b" FOR")
+        for x in on {
+            o.push_bytes(b" (")
+            if x.0 is .Row { v, .. } { push_all(mut o, v) } else { x.0.push(mut o) }
+            o.push_bytes(b") IN ")
+            if x.1.len() == 1 && x.1[0].x is .Name { parts, .. } { o.push_str(names_text(parts)) } else { o.push_byte('('); push_items(mut o, x.1); o.push_byte(')') }
+        }
+        if groups.len() > 0 { o.push_bytes(b" GROUP BY "); push_all(mut o, groups) }
+        o.push_byte(')')
+        as.push(mut o)
+    }
+}
+fn push_from_unpivot(mut o: std.bytes.Bytes, f: From) {
+    if f is .Unpivot { of, on, name, values, null_too, as, .. } {
+        of.push(mut o)
+        o.push_str(if null_too { " UNPIVOT INCLUDE NULLS (" } else { " UNPIVOT (" })
+        if values.len() == 1 { push_names(mut o, values) } else { o.push_byte('('); push_names(mut o, values); o.push_byte(')') }
+        o.push_str(" FOR ${name_text(name)} IN (")
+        for i in 0..on.len() {
+            if i > 0 { o.push_bytes(b", ") }
+            if on[i].0.len() == 1 { on[i].0[0].push(mut o) } else { push_call(mut o, "\"row\"", on[i].0) }
+            if !on[i].1.is_empty() { o.push_str(" AS ${name_text(on[i].1)}") }
+        }
+        o.push_bytes(b"))")
+        as.push(mut o)
+    }
+}
+/// Behind FROM, a comma stands for CROSS JOIN.
+fn push_from(mut o: std.bytes.Bytes, f: From) { if f is .Join { how, a, b, .. } && how == .Cross { push_from(mut o, a); o.push_bytes(b" , "); b.push(mut o) } else { f.push(mut o) } }
+
+fn Edge.push(e: Edge, mut o: std.bytes.Bytes) {
+    match e {
+        .First => o.push_bytes(b"UNBOUNDED PRECEDING")
+        .Before { x } => { x.push(mut o); o.push_bytes(b" PRECEDING") }
+        .Here => o.push_bytes(b"CURRENT ROW")
+        .After { x } => { x.push(mut o); o.push_bytes(b" FOLLOWING") }
+        .Last => o.push_bytes(b"UNBOUNDED FOLLOWING")
+    }
+}
+
+/// `a.f(b)` as `f(a, b)`: what a call with a point in its name means when there is no function `f` in a place called `a`. `at` is where it stands.
+pub fn Call.turned(c: Call, at: u32) -> Call {
+    let n = c.name.len()
+    if n < 2 { return c.clone() }
+    let d = c.clone()
+    d.name = [c.name[n - 1].clone()]
+    d.args = [Arg { x: .Name { at, parts: std.slice.to_vec(c.name.view_of()[0..n - 1]) } }]
+    d.args.append_cloned(c.args)
+    d
+}

@@ -1,0 +1,107 @@
+# SQL
+
+One question over files, buckets and the keys of a running server:
+
+```sql
+SELECT u.plan, sum(s.amount) AS sold
+FROM 'sales/2026-*.parquet' s
+JOIN hashes('user:*') u ON u.key = 'user:' || s.customer
+GROUP BY ALL
+ORDER BY sold DESC;
+```
+
+The language is that of [DuckDB](https://duckdb.org/docs/2.0/sql/introduction), and the tests ask DuckDB what is right. Which files can be read and written, and how, is in [Files as tables](formats.md).
+
+## Four ways to ask
+
+**On the command line.** `bloodkv sql` reads the files where you are. It needs a server only when a question is about keys, and finds one with the same options as `bloodkv cli`.
+
+```sh
+bloodkv sql "SELECT * FROM 'sales.csv' LIMIT 10"
+bloodkv sql "COPY (SELECT * FROM 'logs/**/*.json') TO 'all.parquet'"
+bloodkv sql --csv "SELECT * FROM hashes('user:*') WHERE age > \$1" 30 > grown-up.csv
+bloodkv sql --open shop.duckdb          # asks for one question after the other
+bloodkv sql < questions.sql
+```
+
+Answers come as a table for people, or as `--csv`, `--tsv`, `--json`, `--ndjson`, `--markdown` or `--line`.
+
+**In the browser.** Open `http://localhost:6379/#sql` and drop files on the page. They are read there and never leave your computer. See [below](#the-workbench).
+
+**From a program.** The command `SQL` answers over any Redis client, `POST /sql` over [HTTP](http.md#sql):
+
+```sh
+bloodkv cli SQL "SELECT type, count(*) FROM keys() GROUP BY ALL"
+curl localhost:6379/sql -d '{"query": "SELECT * FROM hashes($1)", "params": ["user:*"]}'
+```
+
+**By an agent.** The [MCP server](http.md#for-ai-agents) has a tool `sql`, which can only read.
+
+## Keys as tables
+
+| | One row for each | Columns |
+|---|---|---|
+| `keys('user:*')` | key | `key`, `type`, `expires`, `bytes`, `items` |
+| `hashes('user:*')` | hash | `key`, and one for each field, with the type its values have |
+| `fields('user:*')` | field of a hash | `key`, `field`, `value` |
+| `json('order:*')` | document | `key`, and one for each name at the top |
+| `strings('page:*')` | string | `key`, `value` |
+| `zset('scores')` | member | `key`, `member`, `score` |
+| `list('jobs')` | element | `key`, `index`, `value` |
+| `set('tags')` | member | `key`, `member` |
+| `stream('events')` | entry | `key`, `id`, `time`, and one for each field |
+| `series('temp:*')` | sample | `key`, `time`, `value` |
+
+Without a pattern they show all keys of their type. Further options: `db = 3`, `all_varchar = true` when the types should not be found out, and `as_of`.
+
+**One moment.** Whatever a statement asks about keys is looked at once, before it runs. Two tables in one question belong to the same moment, however long the question takes.
+
+**The past.** With `appendonly yes`, keys can be asked as they were:
+
+```sql
+SELECT now.key, was.plan AS before, now.plan
+FROM hashes('user:*') now
+JOIN hashes('user:*', as_of = '-1h') was USING (key)
+WHERE now.plan <> was.plan;
+```
+
+`as_of` takes `'-10m'`, `'-1h'` or `'2026-01-31T12:00:00Z'`. The server builds the old state next to the current one, which takes a moment and as much memory as the keys need. How far back it goes depends on [how much history is kept](time-travel.md).
+
+## Tables
+
+`CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page, unless they are in a file: `ATTACH 'shop.duckdb'` opens one that DuckDB can read as well.
+
+## What a server allows
+
+By default a server answers questions about keys, and nothing else: no files, no buckets. Its owner decides.
+
+| Setting | Default | |
+|---|---|---|
+| `sql-dir` | none | The folder whose files can be read. Nothing outside of it, not through links either |
+| `sql-buckets` | `no` | Whether `s3://` can be read, with the keys of the [backup settings](backup.md) |
+| `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets |
+| `sql-timeout` | 30000 | Milliseconds until a question is stopped |
+| `sql-memory` | 1 GB | What a question may take |
+| `sql-rows` | 1000000 | The longest answer |
+
+A user sees the keys that their [ACL](https://valkey.io/topics/acl/) lets them read, and a question about others is refused. Without the right to run `SQL` there are no answers at all.
+
+## The workbench
+
+The page is part of the binary, and so is the SQL that runs in it. It fetches nothing from anywhere else.
+
+- **Files.** Drop files or a folder, or press *Open*. A file of any size is read piece by piece. The files of the server show up as well if it [may show them](#what-a-server-allows): `bloodkv --sql-dir .` is a quick way to look at the folder you are in.
+- **Editor.** Ctrl or ⌘ and Enter runs the statement at the cursor, with Shift all of them. The first rows show up while you type. *Format* lays the text out.
+- **Rows.** Any number of them. Click a name to sort, type below it to filter (`>5`, `=x`, `null`), pull over cells and copy them for a spreadsheet, as CSV, Markdown or `INSERT`.
+- **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
+- **Overview.** What is in each column: how many are empty, how many different, from where to where, and which are the most frequent.
+- **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read.
+- **Save.** The whole answer as CSV, Excel, Parquet or any other format that can be written.
+- **Keys as of.** The same question, about the keys as they were.
+
+## Differences from DuckDB
+
+- An expression or a query can be nested 500 deep, in DuckDB 1000.
+- `0xFF` and `0b101` are numbers.
+- Both ways to write a lambda work: `lambda x: x + 1` and `x -> x + 1`.
+- Not there, and said so: triggers, secure views, extensions, `PARTITIONED BY` and `SORTED BY` for tables, `ALTER SEQUENCE`, `ALTER SCHEMA`, `DROP CONSTRAINT`, `ASOF SEMI` and `ASOF ANTI` joins.

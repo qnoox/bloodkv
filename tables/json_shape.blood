@@ -1,0 +1,310 @@
+/// Finds out what a JSON file holds: how its values are laid out and which types they have.
+namespace tables
+
+const JSON_READS: [str; 26] = ["format", "records", "array", "columns", "auto_detect", "sample_size", "maximum_depth", "maximum_object_size", "ignore_errors", "dateformat", "date_format", "timestampformat", "timestamp_format", "compression", "encoding", "map_inference_threshold", "field_appearance_threshold", "convert_strings_to_integers", "case_insensitive_keys", "filename", "hive_partitioning", "hive_types", "hive_types_autocast", "union_by_name", "maximum_sample_files", "allow_empty"]
+
+/// How values follow each other in a file: found out, one to a line, one after the other, or in one list.
+@derive(Copy, Eq) enum JsonForm { Auto, Lines, Row, Array }
+
+/// What was asked for.
+struct JsonAsk {
+    form: JsonForm = .Auto
+    records: Option<bool> = .None   // whether each value is a row with its columns
+    cols: Vec<Field> = []
+    detect: bool = true
+    sample: u64 = 20_480
+    levels: u64 = std.u64.MAX       // deeper than this all is JSON
+    largest: u64 = 16_777_216
+    pass: bool = false
+    date: Option<Pattern> = .None
+    stamp: Option<Pattern> = .None
+    many: Option<u64> = .Some(200)  // as many names in objects make them maps
+    rare: f64 = 0.1                 // and so do names that on average only so many of them have
+    numbers: bool = false           // take texts for numbers when they are
+    fold: bool = false              // A and a are the same name
+}
+
+fn json_ask(o: Options) -> JsonAsk fails { Trouble } {
+    o.only("JSON", JSON_READS)?
+    let a = JsonAsk {}
+    if o.text("format")? is .Some(t) { a.form = if t == "auto" { .Auto } else if t == "newline_delimited" || t == "nd" { .Lines } else if t == "unstructured" { .Row } else if t == "array" { .Array } else { fail Trouble { msg: "format is auto, newline_delimited, array or unstructured, not $t" } } }
+    if o.flag("array")? is .Some(x) { if x { a.form = .Array } }
+    if o.get("records") is .Some(x) { if !(x is .Text { v } && std.text.from_utf8_lossy(v) == "auto") { a.records = o.flag("records")? } }
+    let types: Vec<Type> = []
+    a.cols = o.fields("columns", mut types)?
+    if a.cols.is_empty() && o.get("columns").is_some() { fail Trouble { msg: "columns takes names with types, at least one, like {'id': 'BIGINT'}" } }
+    if o.flag("auto_detect")? is .Some(x) { a.detect = x; if !x && a.cols.is_empty() { fail Trouble { msg: "with auto_detect=false, columns has to name the columns and their types" } } }
+    if o.count("sample_size")? is .Some(x) { if x < -1 || x == 0 { fail Trouble { msg: "sample_size is a number of rows, or -1 for all of them" } }; a.sample = if x == -1 { std.u64.MAX } else { x.to_u64() } }
+    if o.count("maximum_depth")? is .Some(x) { if x >= 0 { a.levels = x.to_u64() } }
+    if o.count("maximum_object_size")? is .Some(x) { if x < 1 || x > 1_000_000_000 { fail Trouble { msg: "maximum_object_size goes from 1 to 1000000000 bytes" } }; a.largest = std.num.max(x.to_u64(), a.largest) }
+    if o.flag("ignore_errors")? is .Some(x) { a.pass = x }
+    if o.one(["dateformat", "date_format"])? is .Some(t) { a.date = json_form(t)? }
+    if o.one(["timestampformat", "timestamp_format"])? is .Some(t) { a.stamp = json_form(t)? }
+    if o.count("map_inference_threshold")? is .Some(x) { a.many = if x < 0 { .None } else { .Some(x.to_u64()) } }
+    if o.get("field_appearance_threshold") is .Some(x) { let r = match x { .Real { v } => v, .Int { v } => v.to_f64(), .Text { v } => read_real(v) ?? -1.0, _ => -1.0 }; if !(r >= 0.0 && r <= 1.0) { fail Trouble { msg: "field_appearance_threshold goes from 0 to 1" } }; a.rare = r }
+    if o.flag("convert_strings_to_integers")? is .Some(x) { a.numbers = x }
+    if o.flag("case_insensitive_keys")? is .Some(x) { a.fold = x }
+    a
+}
+
+/// `iso` and `auto` stand for what is tried without the option.
+fn json_form(t: str) -> Option<Pattern> fails { Trouble } { if std.text.lower(t) == "iso" || std.text.lower(t) == "auto" { .None } else { .Some(pattern_of(t)?) } }
+
+/// What a text looks like.
+@derive(Copy, Eq) enum JsonWord { Nothing, Plain, Date, Time, Stamp, StampTz, Uuid, Int, Ever }
+
+/// What texts of both kinds are. A date without an end is a moment as well.
+fn both_words(a: JsonWord, b: JsonWord) -> JsonWord {
+    if a == b || b == .Nothing || (b == .Ever && (a == .Date || a == .Stamp || a == .StampTz)) { return a }
+    if a == .Nothing || (a == .Ever && (b == .Date || b == .Stamp || b == .StampTz)) { b } else { .Plain }
+}
+
+fn json_look(v: [u8], a: JsonAsk) -> JsonWord {
+    let t = trimmed(v)
+    if t.len() < 1 { return .Plain }
+    if a.numbers { if read_int(t) is .Some(_) { return .Int } }
+    if a.date is .Some(p) { if p.read(t) is .Some(_) { return .Date } }
+    if a.stamp is .Some(p) { if p.read(t) is .Some(_) { return .Stamp } }
+    let c = t[0]
+    if !(digit(c) || c | 32 == 'i' || c == '-' || c | 32 == 'e' || (v.len() == 36 && c | 32 >= 'a' && c | 32 <= 'f')) { return .Plain }
+    if v.len() == 36 && v[8] == '-' && v[13] == '-' && v[18] == '-' && v[23] == '-' && read_uuid(v) is .Some(_) { return .Uuid }
+    if same_word(t, "infinity") || same_word(t, "-infinity") || same_word(t, "epoch") { return .Ever }
+    if !digit(c) || t.len() < 4 { return .Plain }
+    if t[1] == ':' || t[2] == ':' { return if v[v.len() - 1] != ' ' && read_time(t, 6) is .Some(_) && !(t.len() < 5 && t[t.len() - 2] == ':') { .Time } else { .Plain } }
+    // A day comes first, and then perhaps the time.
+    let i: u64 = 0
+    while i < t.len() && digit(t[i]) { i += 1 }
+    if i > 4 || i == t.len() { return .Plain }
+    let sep = t[i]
+    let dash = sep == '-'
+    let at: u64 = 0
+    if date_at(t, mut at) is .None { return .Plain }
+    if at == t.len() { return if dash && a.date.is_none() { .Date } else { .Plain } }
+    if a.stamp.is_some() || (t[at] != ' ' && t[at] != 'T') { return .Plain }
+    let mark = t[at]
+    let from = at + 1
+    while mark == ' ' && from < t.len() && t[from] == ' ' { from += 1 }
+    let end = from
+    while end < t.len() && (digit(t[end]) || t[end] == ':' || t[end] == '.') { end += 1 }
+    if end == from || t[end - 1] == '.' { return .Plain }
+    if end < t.len() { return if (t[end] == 'Z' && end + 1 == t.len()) || ((t[end] == '+' || t[end] == '-') && t.len() - end > 2) { if read_stamp(t, 6, true) is .Some(_) { .StampTz } else { .Plain } } else { .Plain } }
+    let colons: u64 = 0
+    let point = end
+    for j in from..end { if t[j] == ':' { colons += 1 } else if t[j] == '.' { point = j } }
+    if colons != 2 || !dash || end - point > 7 || (mark == 'T' && point < end) || read_stamp(t, 6, false).is_none() || two_or_one(t[from..end]) >= 24 { return .Plain }
+    .Stamp
+}
+
+fn two_or_one(d: [u8]) -> u64 { if d.len() > 1 && digit(d[1]) { (d[0] - '0').to_u64() * 10 + (d[1] - '0').to_u64() } else { (d[0] - '0').to_u64() } }
+
+const NULLS: u16 = 1
+const BOOLS: u16 = 2
+const INTS: u16 = 4
+const WIDES: u16 = 8                // too large for 64 bits with a sign
+const REALS: u16 = 16
+const WORDS: u16 = 32
+const LISTS: u16 = 64
+const OBJECTS: u16 = 128
+const MINUS: u16 = 256               // whole numbers with a minus
+const DEEP: u16 = 512                // deeper than maximum_depth
+
+/// So many names are found one after the other.
+const JSON_FEW: u64 = 8
+/// After so many names in all, no new ones are taken: they take room, and objects like these are maps.
+const JSON_PLACES: u64 = 100_000
+
+/// What was seen at one place of the values.
+struct JsonLook {
+    kinds: u16 = 0
+    word: JsonWord = .Nothing
+    kids: Vec<JsonLook> = []        // of the names, or the one of the elements of lists
+    names: Vec<str> = []
+    index: Map<str, u64> = Map.new()        // of the names, once there are more than a few
+    over: bool = false              // some names were left out, as there are too many
+    objects: u64 = 0                // how many there were
+    times: u64 = 0                  // in how many objects this name was
+    last: u64 = 0                   // the last one of them
+}
+
+/// Which one has this name.
+fn JsonLook.place(l: JsonLook, name: str, fold: bool) -> Option<u64> {
+    if l.names.len() > JSON_FEW { return if fold { l.index.get_cloned(std.text.lower(name)) } else { l.index.get_cloned(name) } }
+    for i in 0..l.names.len() { if l.names[i] == name || (fold && std.text.lower(l.names[i]) == std.text.lower(name)) { return .Some(i) } }
+    .None
+}
+
+/// Adds a name that is new.
+fn JsonLook.name(mut l: JsonLook, name: str, fold: bool) -> u64 {
+    l.names.push(name.clone())
+    l.kids.push(JsonLook {})
+    let n = l.names.len()
+    let from = if n == JSON_FEW + 1 { 0 } else { n - 1 }
+    if n > JSON_FEW { for i in from..n { l.index.insert(if fold { std.text.lower(l.names[i]) } else { l.names[i].clone() }, i) } }
+    n - 1
+}
+
+/// Learns from the value at `at`.
+fn JsonLook.see(mut l: JsonLook, d: [u8], mut at: u64, deep: u64, a: JsonAsk, mut spare: std.bytes.Bytes, mut e: JsonWrong) -> bool {
+    json_gap(d, mut at)
+    if at >= d.len() { return e.early(at) }
+    let c = d[at]
+    if deep >= a.levels {
+        l.kinds = l.kinds | (if c == 'n' && !(at + 1 < d.len() && d[at + 1] | 32 == 'a') { NULLS } else { DEEP })
+        return json_pass(d, mut at, deep, false, mut spare, mut e)
+    }
+    if c == '"' {
+        at += 1
+        l.kinds = l.kinds | WORDS
+        if l.word == .Plain { return json_text(d, mut at, false, mut spare, mut e) }
+        spare.clear()
+        if !json_text(d, mut at, true, mut spare, mut e) { return false }
+        let w = json_look(spare, a)
+        l.word = both_words(l.word, w)
+        return true
+    }
+    if c == '[' {
+        if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+        at += 1
+        l.kinds = l.kinds | LISTS
+        loop {
+            json_gap(d, mut at)
+            if at >= d.len() { return e.early(at) }
+            if d[at] == ']' { at += 1; return true }
+            if l.names.len() == 0 && l.kids.len() == 0 { l.kids.push(JsonLook {}); l.names.push("") }
+            // Objects at the same place: then all of it is JSON anyway.
+            if l.kinds & OBJECTS != 0 { if !json_pass(d, mut at, deep + 1, false, mut spare, mut e) { return false } } else if !l.kids[0].see(d, mut at, deep + 1, a, mut spare, mut e) { return false }
+            if !json_comma(d, mut at, ']', mut e) { return false }
+        }
+    }
+    if c == '{' {
+        if deep >= JSON_DEEP { return e.is(at, "there are more than $JSON_DEEP levels within each other") }
+        if l.kinds & LISTS != 0 { l.kinds = l.kinds | OBJECTS; return json_pass(d, mut at, deep, false, mut spare, mut e) }
+        at += 1
+        l.kinds = l.kinds | OBJECTS
+        l.objects += 1
+        let next: u64 = 0
+        loop {
+            json_gap(d, mut at)
+            if at >= d.len() { return e.early(at) }
+            if d[at] == '}' { at += 1; return true }
+            if d[at] != '"' { return e.is(at, "a name has to begin with a quote") }
+            let begin = at
+            at += 1
+            spare.clear()
+            if !json_text(d, mut at, true, mut spare, mut e) { return false }
+            let k = next
+            if k >= l.names.len() || !std.bytes.of_str(l.names[k]).view_of().eq(spare.view_of()) {
+                let name = std.text.from_utf8_lossy(spare)
+                k = l.place(name, a.fold) ?? {
+                    if e.places >= JSON_PLACES {
+                        l.over = true
+                        if !json_colon(d, mut at, mut e) || !json_pass(d, mut at, deep + 1, false, mut spare, mut e) || !json_comma(d, mut at, '}', mut e) { return false }
+                        continue
+                    }
+                    e.places += 1
+                    l.name(name, a.fold)
+                }
+            }
+            next = k + 1
+            if l.kids[k].last == l.objects { return e.is(begin, "the name ${l.names[k]} is there twice in one object") }
+            l.kids[k].last = l.objects
+            l.kids[k].times += 1
+            if !json_colon(d, mut at, mut e) || !l.kids[k].see(d, mut at, deep + 1, a, mut spare, mut e) || !json_comma(d, mut at, '}', mut e) { return false }
+        }
+    }
+    if c == 't' || c == 'f' { l.kinds = l.kinds | BOOLS; return json_word(d, mut at, if c == 't' { "true" } else { "false" }, mut e) }
+    if c == 'n' && !(at + 1 < d.len() && d[at + 1] | 32 == 'a') { l.kinds = l.kinds | NULLS; return json_word(d, mut at, "null", mut e) }
+    let n = json_num(d, mut at, mut e) ?? return false
+    l.kinds = l.kinds | (if !n.whole { REALS } else if n.digits < 19 { if n.neg { MINUS } else { INTS } } else {
+        let w = read_wide(d[n.from..n.to])
+        if w is .Some(x) { if x.small() is .Some(_) { if n.neg { MINUS } else { INTS } } else if x.hi == 0 { WIDES } else { REALS } } else { REALS }
+    })
+    true
+}
+
+/// Adds what was seen at another place.
+fn JsonLook.join(mut l: JsonLook, b: JsonLook) {
+    if (l.kinds & LISTS != 0 && b.kinds & OBJECTS != 0) || (l.kinds & OBJECTS != 0 && b.kinds & LISTS != 0) { l.kinds = l.kinds | b.kinds; return }
+    l.kinds = l.kinds | b.kinds
+    l.word = both_words(l.word, b.word)
+    l.objects += b.objects
+    l.over = l.over || b.over
+    for i in 0..b.kids.len() {
+        let k: u64 = 0
+        if b.kinds & LISTS != 0 { if l.kids.is_empty() { l.kids.push(JsonLook {}); l.names.push("") } } else { k = l.place(b.names[i], false) ?? l.name(b.names[i], false) }
+        l.kids[k].times += b.kids[i].times
+        l.kids[k].join(b.kids[i])
+    }
+}
+
+/// Of the groups numbers, texts, true and false, lists and objects: 0 for none, 9 for several.
+fn json_group(kinds: u16) -> u8 {
+    let k = kinds & (0x3ff - NULLS)
+    if k == 0 { 0 } else if k & (0x3ff - INTS - WIDES - REALS - MINUS) == 0 { 1 } else if k == BOOLS { 2 } else if k == WORDS { 3 } else if k == LISTS { 4 } else if k == OBJECTS { 5 } else if k == DEEP { 6 } else { 9 }
+}
+
+/// How much `b` is like all of it: 1 for the same, less when names are missing, below 0 when it is something else.
+fn JsonLook.like(l: JsonLook, b: JsonLook) -> f64 {
+    let g = json_group(l.kinds)
+    let h = json_group(b.kinds)
+    if h == 0 { return 1.0 }
+    if g == 9 || g != h { return -1.0 }
+    if (g != 4 && g != 5) || b.kids.is_empty() { return 1.0 }
+    if g == 4 { return l.kids[0].like(b.kids[0]) }
+    let sum = 0.0
+    for i in 0..b.kids.len() { let x = l.kids[l.place(b.names[i], false) ?? continue].like(b.kids[i]); if x < 0.0 { return x }; sum += x }
+    sum / l.kids.len().to_f64()
+}
+
+/// The type of all of these values, which are `level` levels deep.
+/// What was seen is gone afterwards, so that not all levels of it take room at the same time.
+fn JsonLook.type(mut l: JsonLook, a: JsonAsk, level: u64) -> Type {
+    if level >= a.levels { return of(.Json) }
+    match json_group(l.kinds) {
+        0 => of(.Nothing)
+        1 => of(if l.kinds & REALS != 0 { .F64 } else if l.kinds & WIDES != 0 || (l.kinds & INTS != 0 && l.kinds & MINUS != 0) { .I128 } else { .I64 })
+        2 => of(.Bool)
+        3 => of(match l.word { .Date | .Ever => .Date, .Time => .Time, .Stamp => .Stamp, .StampTz => .StampTz, .Uuid => .Uuid, .Int => .I64, _ => .Text })
+        4 => list(if l.kids.is_empty() { of(.Json) } else { l.kids[0].type(a, level + 1) })
+        5 => {
+            if l.kids.is_empty() && a.many.is_none() { return of(.Json) }
+            if l.map(a, true) {
+                let all = JsonLook {}
+                for k in l.kids { all.join(k) }
+                let none = l.kids.is_empty()
+                l.kids.clear()
+                return map(of(.Text), if none { of(.Json) } else { all.type(a, level + 1) })
+            }
+            let v: Vec<Field> = []
+            for i in 0..l.kids.len() { v.push(Field { name: l.names[i].clone(), type: l.kids[i].type(a, level + 1) }); l.kids[i].kids.clear() }
+            record(move v)
+        }
+        _ => of(.Json)
+    }
+}
+
+
+/// Whether objects are maps: when their names are values rather than names of columns. With `twins`, also when two names only
+/// differ in upper and lower case, as they do not go into a STRUCT.
+fn JsonLook.map(l: JsonLook, a: JsonAsk, twins: bool) -> bool {
+    if l.kids.is_empty() { return true }
+    for n in l.names { if n.is_empty() { return true } }
+    if twins && l.twins() { return true }
+    let many = a.many ?? return false
+    if l.over { return true }
+    let sum = 0.0
+    for k in l.kids { sum += k.times.to_f64() / l.objects.to_f64() }
+    if sum / l.kids.len().to_f64() < a.rare { return true }
+    if l.kids.len() < many { return false }
+    let all = JsonLook {}
+    for k in l.kids { all.join(k) }
+    let like = 0.0
+    for k in l.kids { let x = all.like(k); if x < 0.0 { return false }; like += x }
+    like / l.kids.len().to_f64() >= 0.8
+}
+
+fn JsonLook.twins(l: JsonLook) -> bool {
+    let seen: Map<str, u64> = Map.new()
+    for n in l.names { let k = std.text.lower(n); if seen.get_cloned(k) is .Some(_) { return true }; seen.insert(move k, 1) }
+    false
+}

@@ -1,0 +1,193 @@
+/// Macros, PIVOT and UNPIVOT.
+namespace sql
+
+/// Which way of a macro fits, and what its parameters are.
+fn Base.macro_args(mut b: Base, k: u64, c: Call, at: u32) -> (MacroBody, Vec<Seen>) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let m = b.macros[k].clone()
+    let given: Vec<(str, X)> = []
+    for a in c.args { let x = b.expr(a.x)?; given.push((a.name.clone(), move x)) }
+    let plain: u64 = 0
+    for g in given { if g.0.is_empty() { plain += 1 } }
+    for w in m.ways {
+        // Names may be given for any of them, but the rest goes by order.
+        if plain > w.0.len() { continue }
+        let v: Vec<Seen> = []
+        let ok = true
+        let i: u64 = 0
+        for p in w.0 {
+            let x: Option<X> = .None
+            if i < plain { let n: u64 = 0; for g in given { if g.0.is_empty() { if n == i { x = .Some(g.1.clone()) }; n += 1 } } }
+            for g in given { if g.0.len() > 0 && same_name(g.0, p.name) { if x.is_some() { fail no("Binder Error: Macro \"${m.name}\" has multiple values for parameter \"${p.name}\"") }; x = .Some(g.1.clone()) } }
+            if x.is_none() { if p.default is .Some(d) { x = .Some(b.expr(d)?) } }
+            if move x is .Some(y) { if p.type is .Some(t) { let to = b.type_of(t, at)?; y = b.fold(y.to(to)) }; v.push(Seen { name: p.name.clone(), x: move y }) } else { ok = false; break }
+            i += 1
+        }
+        for g in given { if g.0.len() > 0 && !w.0.any({ p => same_name(p.name, g.0) }) { ok = false } }
+        if ok { return (w.1.clone(), move v) }
+    }
+    let ways: Vec<str> = []
+    for w in m.ways { let n: Vec<str> = []; for p in w.0 { n.push(if p.default is .Some(d) { "${p.name} := ${d.text()}" } else { p.name.clone() }) }; ways.push("\t${m.name}(${join_with(n, ", ")})") }
+    fail b.wrong("Binder Error: Macro ${m.name}() does not support the supplied arguments. You might need to add explicit type casts.\nCandidate macros:\n${join_with(ways, "\n")}", at)
+}
+fn Base.use_macro(mut b: Base, c: Call, at: u32) -> X needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let k = b.macro_named(c.name) ?? fail b.no_function(c.name[c.name.len() - 1], at)
+    let (body, v) = b.macro_args(k, c, at)?
+    let e = match body { .One { x } => x.clone(), .Table { .. } => fail b.wrong("Binder Error: ${c.name[c.name.len() - 1]} gives a table", at) }
+    if b.w.macros >= 60 { fail no("Binder Error: Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.") }
+    b.w.macros += 1
+    let text = std.mem.replace(mut b.w.text, "")
+    b.push_scope(Scope { params: true, sights: [Sight { name: b.macros[k].name.clone(), cols: move v }] })
+    let r = try { b.expr(e)? }
+    let _ = b.pop_scope()
+    b.w.text = move text
+    b.w.macros -= 1
+    let x = r?
+    x.name = ""
+    x
+}
+fn Base.use_table_macro(mut b: Base, k: u64, c: Call, at: u32) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (body, v) = b.macro_args(k, c, at)?
+    let q = match body { .Table { q } => q.clone(), .One { .. } => fail b.wrong("Binder Error: ${c.name[c.name.len() - 1]} does not give a table", at) }
+    if b.w.macros >= 60 { fail no("Binder Error: Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.") }
+    b.w.macros += 1
+    let text = std.mem.replace(mut b.w.text, "")
+    let seats = std.mem.replace(mut b.w.seats, [])
+    b.push_scope(Scope { params: true, sights: [Sight { name: b.macros[k].name.clone(), cols: move v }] })
+    let r = try { b.sub_query(q)? }
+    let _ = b.pop_scope()
+    b.w.text = move text
+    b.w.seats = move seats
+    b.w.macros -= 1
+    r?
+}
+
+/// The text of a value, as it is the name of a column.
+fn value_name(v: tables.Value, t: tables.Type) -> str { if v is .Null { return "NULL" }; let c = tables.Col.new(t.clone()); c.put(v); std.text.from_utf8_lossy(to_text(c).text(0)) }
+
+/// PIVOT: an aggregate with a FILTER for each of the values.
+fn Base.pivot(mut b: Base, f: From, at: u32) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (of, on, using, groups, alias, order) = match f { .Pivot { of, on, using, groups, as: a, order, .. } => (of.clone(), on.clone(), using.clone(), groups.clone(), a.clone(), order.clone()), _ => fail no("INTERNAL Error: PIVOT") }
+    b.push_scope(Scope {})
+    let here = b.w.scopes.len() - 1
+    let p = b.from(of)?
+    let mine = b.w.scopes[here].ids()
+    // For each entry of ON: its expressions, and the values with their names.
+    let what: Vec<(X, Vec<(tables.Value, str)>)> = []
+    let used = Ids {}
+    for o in on {
+        let x = b.expr(o.0)?
+        x.uses(mut used)
+        let v: Vec<(tables.Value, str)> = []
+        let listed = o.1.len() > 0
+        if o.1.len() == 1 && (o.1[0].x is .Name { .. } || o.1[0].x is .Sub { .. }) {
+            listed = false
+            if o.1[0].x is .Name { parts, .. } { let t = b.named_type(parts, at)?; for n in t.names { v.push((.Text { v: std.bytes.of_str(n) }, n.clone())) }; x = b.fold(x.to(tables.of(.Text))) }
+            if o.1[0].x is .Sub { q, .. } { let s = b.sub_query(q)?; let t = s.out[0].type.clone(); if t.kind != x.type.kind { x = b.fold(x.to(t)) }; for r in b.rows_of(move s)? { for i in 0..r.n { let y: tables.Value = if r.cols[0].is_null(i) { .Null } else { r.cols[0].get(i) }; let n = value_name(y, t); v.push((move y, move n)) } } }
+            what.push((move x, move v))
+            continue
+        }
+        for i in o.1 {
+            let y = b.expr(i.x)?
+            let c = b.fold(y.clone().to(x.type))
+            if c.op != .Const { fail b.wrong("Binder Error: PIVOT IN list must contain columns or lists of columns", at) }
+            v.push((c.v.clone(), if i.name.len() > 0 { i.name.clone() } else { value_name(c.v, x.type) }))
+        }
+        if !listed {
+            // All the values there are, in order.
+            let q = p.clone()
+            b.renew(mut q)
+            let made: Vec<(u32, X)> = []
+            for i in 0..p.out.len() { made.push((p.out[i].id, X.col(q.out[i]))) }
+            let y = x.clone()
+            y.put(made)
+            let s = b.slot("", x.type)
+            let d = b.distinct(Plan.project(Plan.filter(move q, [X.of(.NotNull, [y.clone()], yes_no())]), [move y], [move s]))
+            let k = X.col(d.out[0])
+            let out = d.out.clone()
+            let all = b.rows_of(Plan { op: .Sort, kids: [move d], keys: [Key { x: move k }], out: move out })?
+            if count_rows(all) > 100_000 { fail no("Binder Error: PIVOT column limit of 100000 exceeded. Use SET pivot_limit=X to increase the limit.") }
+            for r in all { for i in 0..r.n { let g = r.cols[0].get(i); let n = value_name(g, x.type); v.push((move g, move n)) } }
+        }
+        what.push((move x, move v))
+    }
+    let many = using.len() > 1
+    let calls: Vec<(X, str)> = []
+    for u in using { let x = b.expr(u.x)?; x.uses(mut used); if x.op != .Total && !x.any({ k => k.op == .Total }) { fail b.wrong("Binder Error: PIVOT expression must contain an aggregate function", at) }; calls.push((move x, if u.name.len() > 0 { u.name.clone() } else { u.x.text() })) }
+    if calls.is_empty() { let t = b.count_like("count_star", [])?; let type = t.f.gives.clone(); calls.push((X { op: .Total, type: move type, totals: [move t] }, "count_star()")) }
+    // What is not used is what to group by.
+    let keys: Vec<X> = []
+    let names: Vec<str> = []
+    if groups.len() > 0 { for g in groups { for y in b.each_of(g)? { names.push(if y.1.len() > 0 { y.1.clone() } else { item_name(g, y.0) }); keys.push(y.0.clone()) } } } else {
+        for s in b.w.scopes[here].sights { for c in s.cols { if !c.hide && !c.x.used().meets(used) { keys.push(c.x.clone()); names.push(c.name.clone()) } } }
+    }
+    let _ = b.pop_scope()
+    let xs = keys.clone()
+    let pick: Vec<(Vec<X>, str)> = [([], "")]
+    for w in what {
+        let next: Vec<(Vec<X>, str)> = []
+        for a in pick { for v in w.1 { let c = a.0.clone(); let t = w.0.type.clone(); c.push(b.function("is_not_distinct_from", [w.0.clone(), X.lit(v.0.clone(), move t)], at)?); next.push((move c, if a.1.is_empty() { v.1.clone() } else { "${a.1}_${v.1}" })) } }
+        if next.len() * calls.len() > 100_000 { fail no("Binder Error: PIVOT column limit of 100000 exceeded. Use SET pivot_limit=X to increase the limit.") }
+        pick = move next
+    }
+    for a in pick { for c in calls {
+        let x = c.0.clone()
+        let cond = X.and(a.0.clone())
+        filter_totals(mut x, cond)
+        xs.push(move x)
+        names.push(if many || (using.len() == 1 && using[0].name.len() > 0) { "${a.1}_${c.1}" } else { a.1.clone() })
+    } }
+    let r = b.group(move p, move keys, [], mine, mut xs)?
+    let out: Vec<Slot> = []
+    for i in 0..xs.len() { out.push(b.slot(names[i], xs[i].type)) }
+    r = Plan.project(move r, move xs, move out)
+    b.sight(if alias.name.len() > 0 { alias.name.clone() } else { "" }, [], alias.cols, r.out)?
+    if order.len() > 0 { r = b.around(move r, Query { body: .Rows { v: [] }, order: move order })? }
+    r
+}
+fn filter_totals(mut x: X, cond: X) { if x.op == .Total { let t = x.totals[0].clone(); if t.filter.len() > 0 { t.filter = [X.of(.And, [t.filter[0].clone(), cond.clone()], yes_no())] } else { t.filter = [cond.clone()] }; x.totals = [move t]; return }; for k in mut x.kids { filter_totals(mut k, cond) }; for k in mut x.body { filter_totals(mut k, cond) } }
+
+/// UNPIVOT: a row for each of the columns.
+fn Base.unpivot(mut b: Base, f: From, at: u32) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let (of, on, name, values, null_too, alias) = match f { .Unpivot { of, on, name, values, null_too, as: a, .. } => (of.clone(), on.clone(), name.clone(), values.clone(), null_too, a.clone()), _ => fail no("INTERNAL Error: UNPIVOT") }
+    b.push_scope(Scope {})
+    let here = b.w.scopes.len() - 1
+    let p = b.from(of)?
+    let rows: Vec<(Vec<X>, str)> = []
+    let used = Ids {}
+    for o in on {
+        if o.0.len() == 1 {
+            let more: Vec<(X, str)> = []
+            if o.0[0] is .Star { .. } { for c in b.star(o.0[0])? { more.push((c.x.clone(), c.name.clone())) } } else { for y in b.each_of(o.0[0])? { more.push((y.0.clone(), if y.1.len() > 0 { y.1.clone() } else { item_name(o.0[0], y.0) })) } }
+            for y in more { y.0.uses(mut used); rows.push(([y.0.clone()], if o.1.len() > 0 { o.1.clone() } else { y.1.clone() })) }
+        } else {
+            let v = b.many(o.0)?
+            let n: Vec<str> = []
+            for i in 0..v.len() { v[i].uses(mut used); n.push(item_name(o.0[i], v[i])) }
+            rows.push((move v, if o.1.len() > 0 { o.1.clone() } else { join_with(n, "_") }))
+        }
+    }
+    if rows.is_empty() { fail b.wrong("Binder Error: UNPIVOT clause must unpivot on at least one column", at) }
+    let wide = rows[0].0.len()
+    if values.len() != wide { fail b.wrong("Binder Error: UNPIVOT value count mismatch - the UNPIVOT has ${values.len()} values but the ON clause has $wide", at) }
+    let keep: Vec<Slot> = []
+    let xs: Vec<X> = []
+    for s in b.w.scopes[here].sights { for c in s.cols { if !c.hide && !c.x.used().meets(used) { xs.push(c.x.clone()); keep.push(Slot { id: 0, name: c.name.clone(), type: c.x.type.clone() }) } } }
+    let _ = b.pop_scope()
+    let types: Vec<tables.Type> = []
+    for k in 0..wide { let v: Vec<X> = []; for r in rows { if r.0.len() != wide { fail b.wrong("Binder Error: UNPIVOT value count mismatch", at) }; v.push(X { literal: false, ..r.0[k].clone() }) }; types.push(b.common_type(v, at)?) }
+    let made: Vec<Vec<X>> = []
+    for r in rows { let v: Vec<X> = [X.text(r.1)]; for k in 0..wide { v.push(b.fold(r.0[k].clone().to(types[k]))) }; made.push(move v) }
+    let news: Vec<Slot> = [b.slot(name, tables.of(.Text))]
+    let shape: Vec<X> = [null_of(tables.of(.Text))]
+    for k in 0..wide { news.push(b.slot(values[k], types[k])); shape.push(null_of(types[k])) }
+    let out = p.out.clone()
+    for s in news { out.push(s.clone()) }
+    let r = Plan { op: .Values, kids: [move p], xs: move shape, rows: move made, out: move out }
+    if !null_too { let any: Vec<X> = []; for s in news[1..] { any.push(X.of(.NotNull, [X.col(s)], yes_no())) }; r = Plan.filter(move r, [if any.len() == 1 { any[0].clone() } else { X.of(.Or, move any, yes_no()) }]) }
+    let o: Vec<Slot> = []
+    for s in keep { o.push(b.slot(s.name, s.type)) }
+    for s in news { xs.push(X.col(s)); o.push(b.slot(s.name, s.type)) }
+    r = Plan.project(move r, move xs, move o)
+    b.sight(alias.name, [], alias.cols, r.out)?
+    r
+}

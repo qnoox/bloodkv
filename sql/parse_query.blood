@@ -1,0 +1,744 @@
+/// Queries: SELECT and all that belongs to it.
+namespace sql
+
+/// Whether a query begins here. An open bracket may begin one as well, but that shows only later.
+fn Parser.begins_query(p: Parser) -> bool { p.begins_query_at(0) }
+fn Parser.begins_query_at(p: Parser, k: u64) -> bool {
+    if p.kind_at(k) != .Word { return false }
+    p.is_at(k, "select") || p.is_at(k, "from") || p.is_at(k, "with") || (p.is_at(k, "values") && p.sign_at(k + 1, "(")) || p.is_at(k, "table") || p.is_at(k, "pivot") || p.is_at(k, "unpivot")
+        || p.is_at(k, "pivot_wider") || p.is_at(k, "pivot_longer") || p.is_at(k, "describe") || p.is_at(k, "desc") || p.is_at(k, "show") || p.is_at(k, "summarize")
+}
+/// Whether what is here can go on a query that seemed to have ended.
+fn Parser.goes_on(p: Parser) -> bool { p.is("union") || p.is("except") || p.is("intersect") || p.is("order") || p.is("limit") || p.is("offset") || p.is("fetch") }
+
+fn plain_query(move body: Body) -> Query { Query { body: move body } }
+/// `SELECT * FROM f`
+fn all_of(at: u32, move f: From) -> Query { plain_query(.Pick { s: Select { items: [every(at)], from: .Some(move f) } }) }
+fn star_at(at: u32) -> Expr { .Star { at, of: [], except: [], replace: [], rename: [], like: [] } }
+fn every(at: u32) -> Item { Item { x: star_at(at) } }
+fn bare_table(at: u32, move name: Vec<str>) -> From { .Table { at, name: move name, as: Alias {}, sample: .None } }
+
+pub fn Parser.query(mut p: Parser) -> Query fails { Stuck } {
+    let was = p.enter()?
+    let recursive = false
+    let with = p.with(mut recursive)?
+    let q = p.mixed(1)?
+    let q2 = p.ends(move q)?
+    if with.len() > 0 {
+        // WITH in brackets behind WITH: the outer ones are seen inside, so they go in front.
+        with.append_move(std.mem.take(mut q2.with))
+        q2.with = move with
+        q2.recursive = q2.recursive || recursive
+    }
+    p.grow()?
+    p.leave(was)
+    q2
+}
+/// The same, where the first part has been read already.
+fn Parser.query_on(mut p: Parser, move first: Query) -> Query fails { Stuck } {
+    let q = p.mixed_on(move first, 1)?
+    p.ends(move q)?
+}
+
+/// WITH a AS (...), b AS (...)
+fn Parser.with(mut p: Parser, mut recursive: bool) -> Vec<Cte> fails { Stuck } {
+    let v: Vec<Cte> = []
+    if !p.take("with") { return v }
+    recursive = p.take("recursive")
+    loop {
+        let name = p.any_name()?
+        for c in v { if tables.same_word(std.text.ascii_lower_str(c.name), std.text.ascii_lower_str(name)) { fail nay("Duplicate CTE name \"$name\"") } }
+        let cols = p.alias_cols()?
+        let key: Vec<str> = []
+        let folds: Vec<Item> = []
+        if p.take("using key") {
+            p.need_sign("(")?
+            loop {
+                let i = p.item()?
+                if i.x is .Name { parts, .. } && parts.len() == 1 { key.push(parts[0].clone()) } else { folds.push(move i) }
+                if !p.more(")") { break }
+            }
+            p.need_sign(")")?
+        }
+        p.need("as")?
+        let keep: Option<bool> = if p.take("materialized") { .Some(true) } else if p.take("not materialized") { .Some(false) } else { .None }
+        p.need_sign("(")?
+        if p.is("insert") || p.is("update") || p.is("delete") || p.is("merge") || p.is("copy") {
+            if recursive { fail nay("Recursive CTEs with ${if p.is("copy") { "COPY" } else { "DML" }} statements are not supported") }
+            let s = p.statement()?
+            if s is .CopyFrom { .. } { fail nay("COPY FROM cannot be used as a CTE body") }
+            v.push(Cte { name: move name, cols: move cols, q: plain_query(.Rows { v: [] }), keep, key: move key, folds: move folds, does: [move s] })
+        } else {
+            let q = p.query()?
+            if recursive && q.body is .Both { mix, .. } && mix == .Union {
+                if q.order.len() > 0 || q.order_all is .Some(_) { fail nay("ORDER BY in a recursive query is not allowed") }
+                if q.limit is .Some(_) || q.offset is .Some(_) { fail nay("LIMIT or OFFSET in a recursive query is not allowed") }
+            }
+            v.push(Cte { name: move name, cols: move cols, q: move q, keep, key: move key, folds: move folds })
+        }
+        p.need_sign(")")?
+        if !p.take_sign(",") { break }
+    }
+    v
+}
+
+/// ORDER BY, LIMIT and OFFSET.
+fn Parser.ends(mut p: Parser, move first: Query) -> Query fails { Stuck } {
+    if !(p.is("order") || p.is("limit") || p.is("offset") || p.is("fetch")) { return first }
+    // (SELECT 1 LIMIT 2) LIMIT 1: what is in brackets already has an end of its own.
+    let q = if first.order.len() > 0 || first.order_all is .Some(_) || first.limit is .Some(_) || first.offset is .Some(_) { all_of(p.here(), .Sub { q: move first, as: Alias {}, sample: .None }) } else { first }
+    if p.take("order by") {
+        let at = p.here()
+        if (p.is("all") || p.sign("*")) && !(p.sign_at(1, "+")) {
+            p.skip()
+            let o = p.order_of(star_at(at))
+            q.order_all = .Some(move o)
+        } else { q.order = p.orders()? }
+    }
+    let (limit, offset) = (false, false)
+    loop {
+        if !limit && p.take("limit") {
+            limit = true
+            if p.take("all") { continue }
+            let x = p.climb(BY_POWER)?
+            if p.sign("%") && !p.begins_value(1) { p.skip(); q.percent = true } else { x = p.climb_on(move x, BY_OR, false)?; if p.take("percent") { q.percent = true } }
+            q.limit = .Some(move x)
+        } else if !offset && p.take("offset") {
+            offset = true
+            q.offset = .Some(p.expr()?)
+            let _ = p.take("rows") || p.take("row")
+        } else if !limit && p.take("fetch") {
+            limit = true
+            if !p.take("first") { p.need("next")? }
+            q.limit = .Some(if p.is("row") || p.is("rows") { number(b"1") } else { p.expr()? })
+            if !p.take("rows") { p.need("row")? }
+            p.need("only")?
+        } else { break }
+    }
+    q
+}
+/// Whether a value can begin `k` pieces from here.
+fn Parser.begins_value(p: Parser, k: u64) -> bool {
+    match p.kind_at(k) {
+        .End | .Comment | .Bad => false
+        .Sign => p.sign_at(k, "(") || p.sign_at(k, "[") || p.sign_at(k, "{") || p.sign_at(k, "-") || p.sign_at(k, "+") || p.sign_at(k, "~") || p.sign_at(k, "#")
+        .Word => !(p.is_at(k, "offset") || p.is_at(k, "limit") || p.is_at(k, "union") || p.is_at(k, "except") || p.is_at(k, "intersect") || p.is_at(k, "on") || p.is_at(k, "using") || p.is_at(k, "returning"))
+        _ => true
+    }
+}
+
+/// Queries with UNION, EXCEPT and INTERSECT between them. INTERSECT binds more tightly than the others.
+fn Parser.mixed(mut p: Parser, min: u64) -> Query fails { Stuck } { let q = p.part()?; p.mixed_on(move q, min)? }
+fn Parser.mixed_on(mut p: Parser, move a: Query, min: u64) -> Query fails { Stuck } {
+    // UNIONs of the same kind in a row, which are put together in the end so that a thousand of them are no deep tree.
+    let row: Vec<Query> = [move a]
+    let same: (bool, bool) = (false, false)
+    loop {
+        let mix: Mix = if p.is("intersect") { .Intersect } else if min > 1 { break } else if p.is("union") { .Union } else if p.is("except") { .Except } else { break }
+        p.skip()
+        let all = p.take("all")
+        if !all { let _ = p.take("distinct") }
+        let by_name = p.take("by name")
+        let b = if mix == .Intersect { p.part()? } else { p.mixed(2)? }
+        if mix == .Union {
+            if row.len() > 1 && same != (all, by_name) { row = [p.together(move row, same)?] }
+            same = (all, by_name)
+            row.push(move b)
+            continue
+        }
+        let left = p.together(move row, same)?
+        row = [plain_query(.Both { mix, all, by_name, a: move left, b: move b })]
+        p.grow()?
+    }
+    p.together(move row, same)?
+}
+fn Parser.together(mut p: Parser, move row: Vec<Query>, how: (bool, bool)) -> Query fails { Stuck } {
+    let left = move row
+    while left.len() > 1 {
+        let next: Vec<Query> = Vec.with_capacity(left.len() / 2 + 1)
+        let half: Vec<Query> = []
+        for q in move left {
+            if half.len() == 0 { half.push(move q); continue }
+            let a = half.pop() ?? fail p.stuck()
+            next.push(plain_query(.Both { mix: .Union, all: how.0, by_name: how.1, a: move a, b: move q }))
+        }
+        for q in move half { next.push(move q) }
+        left = move next
+        p.grow()?
+    }
+    left.pop() ?? fail p.stuck()
+}
+
+/// One SELECT, or something that stands for one.
+fn Parser.part(mut p: Parser) -> Query fails { Stuck } {
+    let at = p.here()
+    if p.take_sign("(") {
+        if !p.begins_query() && !p.sign("(") { fail p.stuck() }
+        let q = p.query()?
+        p.need_sign(")")?
+        return q
+    }
+    if p.is("select") || p.is("from") { let s = p.select()?; return only_values(move s) }
+    if p.is("values") { return plain_query(.Rows { v: p.values()? }) }
+    if p.take("table") { let name = p.names()?; return all_of(at, bare_table(at, move name)) }
+    if p.is("pivot") || p.is("pivot_wider") || p.is("unpivot") || p.is("pivot_longer") {
+        let f = p.pivot_statement()?
+        // Without columns to pivot it is a plain GROUP BY.
+        if f is .Pivot { on, of, using, groups, .. } && on.len() == 0 {
+            let s = Select { items: [], from: .Some(of.clone()) }
+            for g in groups { s.items.push(Item { x: g.clone() }); s.groups.push(.One { x: g.clone() }) }
+            s.items.append_cloned(using)
+            return plain_query(.Pick { s: move s })
+        }
+        return all_of(at, move f)
+    }
+    if p.is("describe") || p.is("desc") || p.is("show") || p.is("summarize") { let f = p.about()?; return all_of(at, move f) }
+    fail p.stuck()
+}
+
+/// `SELECT * FROM (VALUES ..) AS valueslist` is how `text` writes VALUES.
+fn only_values(move s: Select) -> Query {
+    if s.items.len() == 1 && s.items[0].name.is_empty() && !s.distinct && s.where is .None && s.groups.len() == 0 && !s.group_all && s.having is .None && s.qualify is .None && s.sample is .None {
+        if s.items[0].x is .Star { of, except, replace, rename, like, .. } && of.len() + except.len() + replace.len() + rename.len() + like.len() == 0 && s.from is .Some(f) && f is .Sub { q, as, sample } {
+            if as.name == "valueslist" && as.cols.len() == 0 && sample is .None && q.body is .Rows { v } && q.with.len() + q.order.len() == 0 && q.order_all is .None && q.limit is .None && q.offset is .None { return plain_query(.Rows { v: v.clone() }) }
+        }
+    }
+    plain_query(.Pick { s: move s })
+}
+
+/// (DESCRIBE t), (SHOW TABLES) and (SUMMARIZE t) as tables.
+fn Parser.about(mut p: Parser) -> From fails { Stuck } {
+    let at = p.here()
+    match p.statement()? {
+        .Describe(q) => about_call(at, "describe", .Sub { at, q: q.clone() })
+        .Summarize(q) => about_call(at, "summarize", .Sub { at, q: q.clone() })
+        .Show { what, from, .. } => {
+            let f = about_call(at, "show", text_const(what))
+            if f is .Call { call, .. } { let c = call.clone(); for n in from { c.args.push(Arg { x: text_const(n) }) }; return .Call { at, call: move c, as: Alias {}, counted: false, sample: .None } }
+            f
+        }
+        _ => fail p.stuck()
+    }
+}
+fn about_call(at: u32, name: str, move x: Expr) -> From { .Call { at, call: Call { name: [name.clone()], args: [Arg { x: move x }] }, as: Alias {}, counted: false, sample: .None } }
+
+fn Parser.unlike(mut p: Parser, first: u64, wide: u64, got: u64) -> Stuck {
+    p.i = first
+    p.wrong("VALUES lists must all be the same length, expected ${counted(wide)} but found a list with ${counted(got)}")
+}
+/// VALUES (1, 2), (3, 4)
+fn Parser.values(mut p: Parser) -> Vec<Vec<Expr>> fails { Stuck } {
+    p.need("values")?
+    let rows: Vec<Vec<Expr>> = []
+    let wide: u64 = 0
+    loop {
+        p.need_sign("(")?
+        let v: Vec<Expr> = Vec.with_capacity(wide)
+        let first = p.i
+        loop { v.push(p.expr()?); if !p.more(")") { break } }
+        p.need_sign(")")?
+        if rows.len() > 0 && v.len() != wide { fail p.unlike(first, wide, v.len()) }
+        wide = v.len()
+        rows.push(move v)
+        if !p.sign(",") || !p.sign_at(1, "(") { let _ = p.take_sign(","); break }
+        p.skip()
+    }
+    rows
+}
+
+fn counted(n: u64) -> str { if n == 1 { "1 entry" } else { "$n entries" } }
+
+fn Parser.select(mut p: Parser) -> Select fails { Stuck } {
+    let (from, params) = (p.i, p.params)
+    let (open, lost) = (p.open, std.mem.take(mut p.lost))
+    let clause = std.mem.take(mut p.clause)
+    p.open = from
+    let s = p.select_once()?
+    if p.lost is .Some(_) && s.windows.len() > 0 {
+        // Now it is known what the names behind OVER mean, so they are read once more.
+        if !p.windows.contains(from) {
+            let _ = p.windows.insert(from, s.windows.clone())
+            p.i = from
+            p.params = params
+            p.lost = .None
+            s = p.select_once()?
+        }
+    }
+    if p.lost is .Some(name) { fail Stuck { msg: "window \"$name\" does not exist", alone: true } }
+    p.open = open
+    p.lost = move lost
+    p.clause = move clause
+    s
+}
+
+fn Parser.select_once(mut p: Parser) -> Select fails { Stuck } {
+    let at = p.here()
+    let s = Select { items: [] }
+    if p.take("from") {
+        s.from = .Some(p.from_list()?)
+        if p.is("select") { p.skip(); p.picked(mut s)? } else { s.items = [every(at)] }
+    } else {
+        p.need("select")?
+        p.picked(mut s)?
+        if p.take("from") { s.from = .Some(p.from_list()?) }
+    }
+    if p.take("where") { s.where = .Some(p.expr()?) }
+    if p.take("group by") {
+        if (p.is("all") || p.sign("*")) && !p.sign_at(1, "(") { p.skip(); s.group_all = true } else { s.groups = p.groups()? }
+    }
+    if p.take("having") { s.having = .Some(p.expr()?) }
+    if p.take("window") {
+        loop {
+            let name = p.name()?
+            p.need("as")?
+            // One of them may begin with one in front of it.
+            let before = std.mem.take(mut p.lost)
+            let w = p.window()?
+            if p.lost is .Some(n) { fail nay("window \"$n\" does not exist") }
+            p.lost = move before
+            for x in s.windows { if tables.same_word(x.0, std.text.ascii_lower_str(name)) { fail Stuck { msg: "window \"$name\" is already defined", alone: true } } }
+            s.windows.push((name.clone(), w.clone()))
+            p.clause.push((move name, move w))
+            if !p.more("") { break }
+        }
+        p.clause.clear()
+    }
+    if p.take("qualify") { s.qualify = .Some(p.expr()?) }
+    if p.take("using sample") { s.sample = .Some(p.sample()?) }
+    s
+}
+
+/// What is between SELECT and FROM.
+fn Parser.picked(mut p: Parser, mut s: Select) fails { Stuck } {
+    if p.take("distinct") {
+        s.distinct = true
+        if p.take("on") { p.need_sign("(")?; loop { s.distinct_on.push(p.expr()?); if !p.more(")") { break } }; p.need_sign(")")? }
+    } else { let _ = p.take("all") }
+    s.items = p.items()?
+}
+
+fn Parser.items(mut p: Parser) -> Vec<Item> fails { Stuck } {
+    let v: Vec<Item> = []
+    if p.kind() == .End || p.sign(";") || p.is("from") { fail Stuck { msg: "SELECT clause without selection list", alone: true } }
+    loop {
+        v.push(p.item()?)
+        if !p.take_sign(",") || p.is("from") || p.ends_list() || p.kind() == .Word && p.v[p.i].class & 7 == TAKEN && !p.begins_item() { break }
+    }
+    v
+}
+/// Whether a word that is taken can begin a value all the same.
+fn Parser.begins_item(p: Parser) -> bool { p.is("case") || p.is("not") || p.is("null") || p.is("true") || p.is("false") || p.is("cast") || p.is("array") || p.is("lambda") || p.is("default") }
+
+/// `x`, `x AS name`, `x name` or `name: x`
+fn Parser.item(mut p: Parser) -> Item fails { Stuck } {
+    if p.is_name() && p.sign_at(1, ":") { let name = p.name()?; p.skip(); return Item { x: p.expr()?, name: move name } }
+    let x = p.expr()?
+    if p.take("as") { return Item { x: move x, name: if p.kind() == .Text { p.text()? } else { p.label()? } } }
+    if p.is_label() { p.i += 1; return Item { x: move x, name: p.name_of(p.i - 1) } }
+    Item { x: move x }
+}
+
+fn Parser.groups(mut p: Parser) -> Vec<Group> fails { Stuck } {
+    let v: Vec<Group> = []
+    loop {
+        if p.is("rollup") && p.sign_at(1, "(") { p.skip(); v.push(.Rollup { v: p.sets()? }) }
+        else if p.is("cube") && p.sign_at(1, "(") { p.skip(); v.push(.Cube { v: p.sets()? }) }
+        else if p.take("grouping sets") { v.push(.Sets { v: p.grouping_sets()? }) }
+        else if p.sign("(") && p.sign_at(1, ")") { p.i += 2; v.push(.Sets { v: [[]] }) }
+        else { let x = p.expr()?; if x is .Row { v: many, .. } { for y in many { v.push(.One { x: y.clone() }) } } else { v.push(.One { x: move x }) } }
+        if !p.take_sign(",") || p.ends_list() { break }
+    }
+    // What they stand for together must stay a sensible number.
+    let all: u64 = 1
+    for g in v {
+        all *= match g { .One(_) => 1, .Sets(v) => std.num.max(v.len(), 1), .Rollup(v) => v.len() + 1, .Cube(v) => 1u64 << std.num.min(v.len(), 40).to_u32() }
+        if all > 65535 { fail nay("Maximum grouping set count of 65535 exceeded") }
+    }
+    v
+}
+/// `(a, (b, c), ())`: a list of what goes together.
+fn Parser.sets(mut p: Parser) -> Vec<Vec<Expr>> fails { Stuck } {
+    let v: Vec<Vec<Expr>> = []
+    p.need_sign("(")?
+    if p.sign(")") { fail nay("CUBE or ROLLUP column list cannot be empty") }
+    while !p.sign(")") {
+        if p.sign("(") && p.sign_at(1, ")") { p.i += 2; v.push([]) } else { let x = p.expr()?; v.push(if x is .Row { v: many, .. } { many.clone() } else { [move x] }) }
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign(")")?
+    v
+}
+/// The same, where ROLLUP, CUBE and other sets may be inside. They are written out.
+fn Parser.grouping_sets(mut p: Parser) -> Vec<Vec<Expr>> fails { Stuck } {
+    let was = p.enter()?
+    let v: Vec<Vec<Expr>> = []
+    p.need_sign("(")?
+    while !p.sign(")") {
+        if p.is("rollup") && p.sign_at(1, "(") {
+            p.skip()
+            let parts = p.sets()?
+            for n in 0..parts.len() + 1 { v.push(first_of(parts, n)) }
+        } else if p.is("cube") && p.sign_at(1, "(") {
+            p.skip()
+            let parts = p.sets()?
+            if parts.len() > 15 { fail nay("Maximum grouping set count of 65535 exceeded") }
+            for bits in 0u64..1u64 << parts.len().to_u32() { let s: Vec<Expr> = []; for j in 0..parts.len() { if (bits >> j.to_u32()) & 1 == 1 { s.append_cloned(parts[j]) } }; v.push(move s) }
+        } else if p.take("grouping sets") { v.append_move(p.grouping_sets()?) }
+        else if p.sign("(") && p.sign_at(1, ")") { p.i += 2; v.push([]) }
+        else { let x = p.expr()?; v.push(if x is .Row { v: many, .. } { many.clone() } else { [move x] }) }
+        if v.len() > 100_000 { fail p.wrong("there are too many grouping sets") }
+        if !p.take_sign(",") { break }
+    }
+    p.need_sign(")")?
+    p.leave(was)
+    v
+}
+fn first_of(parts: Vec<Vec<Expr>>, n: u64) -> Vec<Expr> { let s: Vec<Expr> = []; for j in 0..n { s.append_cloned(parts[j]) }; s }
+
+/// `10%`, `10 PERCENT (bernoulli, 42)`, `5 ROWS`, `reservoir(5 ROWS) REPEATABLE (42)`
+fn Parser.way_to_choose(mut p: Parser) -> str fails { Stuck } {
+    let way = p.name()?
+    let small = std.text.ascii_lower_str(way)
+    if small != "system" && small != "bernoulli" && small != "reservoir" { fail nay("Enum value: unrecognized value \"$way\" for enum \"SampleMethod\"") }
+    small
+}
+fn Parser.sample(mut p: Parser) -> Sample fails { Stuck } {
+    let s = Sample { x: .Default { at: p.here() }, percent: false }
+    let bare = p.is_name() && p.sign_at(1, "(")
+    if bare { s.way = p.way_to_choose()? }
+    let closed = p.take_sign("(")
+    if p.sign("-") || p.kind() == .Text { fail p.stuck() }
+    s.x = p.climb(BY_POWER)?
+    if p.take_sign("%") || p.take("percent") { s.percent = true } else { let _ = p.take("rows") }
+    if !s.percent && s.x is .Const { v, type, .. } && type.kind != .Decimal && v is .Int { v: n } && n > 1_000_000_000 { fail nay("Sample rows $n out of range, must be between 0 and 1000000000") }
+    if s.percent && s.x is .Const { v, type, .. } && type.kind != .Decimal && v is .Int { v: n } && n > 100 { fail nay("Sample sample_size $n.000000 out of range, must be between 0 and 100") }
+    if closed { p.need_sign(")")? }
+    if !bare && p.take_sign("(") {
+        s.way = p.way_to_choose()?
+        if p.take_sign(",") { s.seed = .Some(p.count()?.to_i64()) }
+        p.need_sign(")")?
+    }
+    if p.take("repeatable") { p.need_sign("(")?; s.seed = .Some(p.count()?.to_i64()); p.need_sign(")")? }
+    s
+}
+
+/// What stands behind FROM: tables with commas between them.
+fn Parser.from_list(mut p: Parser) -> From fails { Stuck } {
+    let a = p.joined()?
+    while p.sign(",") {
+        let at = p.here()
+        p.skip()
+        if p.ends_list() || p.kind() == .Word && !p.is_name() && !p.is("lateral") && !p.is_at(1, "(") && p.v[p.i].class & 7 == TAKEN { break }
+        let b = p.joined()?
+        a = From.Join { at, how: .Cross, natural: false, using: [], on: .None, a: move a, b: move b }
+        p.grow()?
+    }
+    a
+}
+
+fn Parser.joined(mut p: Parser) -> From fails { Stuck } { let a = p.table()?; p.joined_on(move a)? }
+
+/// JOIN BY (TYPE left): the same as LEFT JOIN.
+fn Parser.join_by(mut p: Parser) -> Joint fails { Stuck } {
+    p.i += 4
+    let w = std.text.ascii_lower_str(p.raw(p.i))
+    let how: Joint = match w {
+        "inner" => .Inner
+        "left" => .Left
+        "right" => .Right
+        "full" => .Full
+        "semi" => .Semi
+        "anti" => .Anti
+        "mark" | "single" | "right_semi" | "right_anti" => fail p.never("JOIN BY (TYPE $w)")
+        _ => fail nay("Enum value: unrecognized value \"${p.raw(p.i)}\" for enum \"JoinType\"")
+    }
+    p.i += 1
+    p.need_sign(")")?
+    how
+}
+/// The kind of join that is here, which is read then.
+fn Parser.joint(mut p: Parser, mut natural: bool) -> Option<Joint> fails { Stuck } {
+    if p.kind() != .Word || p.v[p.i].class & 7 != AS_CALL && !p.is("join") { return .None }
+    let from = p.i
+    natural = p.take("natural")
+    let how: Joint = .Inner
+    if p.take("cross") { how = .Cross } else if p.take("positional") { how = .Beside } else {
+        let near = p.take("asof")
+        if near && (p.is("semi") || p.is("anti")) { fail p.never("ASOF ${std.text.ascii_upper_str(p.raw(p.i))} JOIN") }
+        if p.take("inner") {} else if p.take("left") { how = if near { .AsofLeft } else { .Left } } else if p.take("right") { how = if near { .AsofRight } else { .Right } }
+        else if p.take("full") { how = if near { .AsofFull } else { .Full } } else if !near && p.take("semi") { how = .Semi } else if !near && p.take("anti") { how = .Anti }
+        if near && how == .Inner { how = .Asof }
+        if how != .Inner && how != .Asof && how != .Semi && how != .Anti { let _ = p.take("outer") }
+    }
+    if p.i == from && p.is("join") && p.is_at(1, "by") && p.sign_at(2, "(") && p.is_at(3, "type") && p.kind_at(4) == .Word { return .Some(p.join_by()?) }
+    if !p.take("join") { if p.i == from { return .None }; if p.sign_at_from(from, "(") { return .None }; fail p.stuck() }
+    .Some(how)
+}
+
+fn Parser.joined_on(mut p: Parser, move a: From) -> From fails { Stuck } {
+    let left = move a
+    loop {
+        if p.is("pivot") || p.is("pivot_wider") || p.is("unpivot") || p.is("pivot_longer") { left = p.pivot(move left)?; p.grow()?; continue }
+        let at = p.here()
+        let natural = false
+        let how = p.joint(mut natural)? ?? break
+        let b = p.table()?
+        if natural || how == .Cross || how == .Beside {
+            left = From.Join { at, how, natural, using: [], on: .None, a: move left, b: move b }
+            p.grow()?
+            continue
+        }
+        if p.is("nearest") || ((p.is("exact") || p.is("approx")) && p.is_at(1, "nearest")) {
+            if how != .Inner && how != .Left { fail p.wrong("NEAREST works only with INNER and LEFT joins") }
+            let near = p.nearest(at, move b)?
+            left = From.Join { at, how, natural, using: [], on: .Some(yes()), a: move left, b: move near }
+            p.grow()?
+            continue
+        }
+        // a JOIN b JOIN c ON .. ON ..: the condition of the first comes last.
+        while !p.is("on") && !p.is("using") {
+            let i = p.i
+            let was = p.enter()?
+            b = p.join_inner(move b)?
+            p.leave(was)
+            if p.i == i { fail p.stuck() }
+        }
+        if p.take("on") { left = From.Join { at, how, natural, using: [], on: .Some(p.expr()?), a: move left, b: move b } }
+        else { p.skip(); left = From.Join { at, how, natural, using: p.name_list()?, on: .None, a: move left, b: move b } }
+        p.grow()?
+    }
+    left
+}
+/// a JOIN b NEAREST 3 BY DISTANCE x: for each row of a the three of b with the smallest x. That is a query of its own for each row.
+fn Parser.nearest(mut p: Parser, at: u32, move b: From) -> From fails { Stuck } {
+    let _ = p.take("exact") || p.take("approx")
+    p.need("nearest")?
+    let n = if p.is("by") { number(b"1") } else { p.climb(BY_COLLATE)? }
+    if !(n is .Const { v, .. } && v is .Int { v: i } && i > 0) { fail nay("NEAREST expects a positive integer literal, got \"${n.text()}\"") }
+    p.need("by")?
+    let down = p.take("similarity")
+    if !down { p.need("distance")? }
+    let x = p.expr()?
+    let name = match b { .Table { name, as, .. } => if as.name.is_empty() { name[name.len() - 1].clone() } else { as.name.clone() }, .Sub { as, .. } => as.name.clone(), .Call { as, call, .. } => if as.name.is_empty() { call.name[call.name.len() - 1].clone() } else { as.name.clone() }, _ => "" }
+    let q = plain_query(.Pick { s: Select { items: [every(at)], from: .Some(move b), where: .Some(.Op { at, op: "is not null", args: [x.clone()] }) } })
+    q.order = [Order { x: move x, down: .Some(down) }]
+    q.limit = .Some(move n)
+    .Sub { q: move q, as: Alias { name: move name }, sample: .None }
+}
+/// One join of the inner ones.
+fn Parser.join_inner(mut p: Parser, move a: From) -> From fails { Stuck } {
+    let at = p.here()
+    let natural = false
+    let how = p.joint(mut natural)? ?? return a
+    let b = p.table()?
+    if natural || how == .Cross || how == .Beside { p.grow()?; return .Join { at, how, natural, using: [], on: .None, a: move a, b: move b } }
+    while !p.is("on") && !p.is("using") {
+        let i = p.i
+        let was = p.enter()?
+        b = p.join_inner(move b)?
+        p.leave(was)
+        if p.i == i { fail p.stuck() }
+    }
+    p.grow()?
+    if p.take("on") { return .Join { at, how, natural, using: [], on: .Some(p.expr()?), a: move a, b: move b } }
+    p.skip()
+    .Join { at, how, natural, using: p.name_list()?, on: .None, a: move a, b: move b }
+}
+
+/// `AS name(cols)`, `name(cols)`, or nothing.
+fn Parser.alias(mut p: Parser) -> Alias fails { Stuck } {
+    let a = Alias {}
+    if p.take("as") { a.name = if p.kind() == .Text { p.text()? } else { p.name()? } } else if p.is_name() && !p.is_at(1, "(") && !(p.is("window") || p.is("set") || p.is("nearest") && !p.sign_at(1, ".") || p.is_at(1, "nearest") && (p.is("exact") || p.is("approx"))) { a.name = p.name()? } else { return a }
+    a.cols = p.alias_cols()?
+    a
+}
+fn Parser.alias_cols(mut p: Parser) -> Vec<str> fails { Stuck } {
+    let v: Vec<str> = []
+    if p.take_sign("(") {
+        loop { v.push(p.any_name()?); if !p.more(")") { break } }
+        p.need_sign(")")?
+    }
+    v
+}
+fn no_alias(a: Alias) -> bool { a.name.is_empty() && a.cols.len() == 0 }
+
+fn Parser.tablesample(mut p: Parser) -> Option<Sample> fails { Stuck } { if p.take("tablesample") { .Some(p.sample()?) } else { .None } }
+
+/// A table, a function, a query in brackets, or a join in brackets.
+fn Parser.table(mut p: Parser) -> From fails { Stuck } {
+    let at = p.here()
+    if p.is_name() && p.sign_at(1, ":") {
+        // name: x
+        let name = p.name()?
+        p.skip()
+        let f = p.table()?
+        return renamed(at, move f, Alias { name: move name })
+    }
+    let _ = p.take("lateral")
+    if p.take_sign("(") {
+        let was = p.enter()?
+        if p.is("describe") || p.is("desc") || p.is("show") || p.is("summarize") {
+            let f = p.about()?
+            if p.sign(")") {
+                p.skip()
+                p.grow()?
+                p.leave(was)
+                return renamed(at, move f, p.alias()?)
+            }
+            fail p.stuck()
+        }
+        let f = if p.begins_query() { let q = p.query()?; From.Sub { q: move q, as: Alias {}, sample: .None } } else {
+            let deep = p.sign("(")
+            let f = p.joined()?
+            if deep && f is .Sub { as, sample, .. } && no_alias(as) && sample is .None && !p.sign(")") {
+                match move f { .Sub { q, as, sample } => { let all = p.query_on(move q)?; From.Sub { q: move all, as: Alias {}, sample: .None } }, _ => fail p.stuck() }
+            } else if !(f is .Join { .. } | .Sub { .. } | .Pivot { .. } | .Unpivot { .. }) { fail p.stuck() } else { f }
+        }
+        p.need_sign(")")?
+        p.grow()?
+        p.leave(was)
+        let a = p.alias()?
+        let s = p.tablesample()?
+        if f is .Sub { q, as, sample } && no_alias(as) && sample is .None { match move f { .Sub { q, as, sample } => return .Sub { q: move q, as: move a, sample: move s }, _ => fail p.stuck() } }
+        if no_alias(a) && s is .None { return f }
+        return .Sub { q: all_of(at, move f), as: move a, sample: move s }
+    }
+    if p.is("values") && p.sign_at(1, "(") { let q = plain_query(.Rows { v: p.values()? }); let a = p.alias()?; return .Sub { q: move q, as: move a, sample: p.tablesample()? } }
+    if p.kind() == .Text { let name: Vec<str> = [p.text()?]; let a = p.alias()?; return .Table { at, name: move name, as: move a, sample: p.tablesample()? } }
+    // Some words are functions here that cannot be tables: left('abc', 1).
+    let t = p.v[p.i]
+    if !p.is_name() && !(t.kind == .Word && t.class & 7 == AS_CALL && p.sign_at(1, "(")) { fail p.stuck() }
+    p.i += 1
+    let name: Vec<str> = [p.name_of(p.i - 1)]
+    while p.take_sign(".") { name.push(p.label()?) }
+    if p.take_sign("(") {
+        let call = p.call(at, move name, [])?
+        let counted = p.take("with ordinality")
+        let a = p.alias()?
+        let s = p.tablesample()?
+        return match move call { .Call { at, call } => From.Call { at, call: move call, as: move a, counted, sample: move s }, _ => fail p.stuck() }
+    }
+    let a = p.alias()?
+    let past: Option<Arg> = .None
+    if p.is("at") && p.sign_at(1, "(") {
+        p.i += 2
+        let what = std.text.ascii_lower_str(p.label()?)
+        if what != "version" && what != "timestamp" { p.i -= 1; fail p.stuck() }
+        p.need_sign("=>")?
+        past = .Some(Arg { name: move what, x: p.expr()? })
+        p.need_sign(")")?
+        if no_alias(a) { a = p.alias()? }
+    }
+    .Table { at, name: move name, as: move a, sample: p.tablesample()?, past: move past }
+}
+
+/// `f` under another name.
+fn renamed(at: u32, move f: From, move a: Alias) -> From {
+    match move f {
+        .Table { at, name, as, sample, past } => .Table { at, name: move name, as: move a, sample: move sample, past: move past }
+        .Call { at, call, as, counted, sample } => .Call { at, call: move call, as: move a, counted, sample: move sample }
+        .Sub { q, as, sample } => .Sub { q: move q, as: move a, sample: move sample }
+        g => .Sub { q: all_of(at, move g), as: move a, sample: .None }
+    }
+}
+
+/// What stands behind a table: PIVOT (sum(x) FOR y IN (1, 2) GROUP BY z), UNPIVOT (v FOR n IN (a, b)).
+fn Parser.pivot(mut p: Parser, move of: From) -> From fails { Stuck } {
+    let at = p.here()
+    let un = p.is("unpivot") || p.is("pivot_longer")
+    p.skip()
+    let null_too = false
+    if un { if p.take("include nulls") { null_too = true } else { let _ = p.take("exclude nulls") } }
+    p.need_sign("(")?
+    if un {
+        let values: Vec<str> = if p.sign("(") { p.name_list()? } else { [p.name()?] }
+        p.need("for")?
+        let name = p.name()?
+        p.need("in")?
+        p.need_sign("(")?
+        let on = p.unpivoted(true)?
+        p.need_sign(")")?
+        p.need_sign(")")?
+        return .Unpivot { at, of: move of, on: move on, name: move name, values: move values, null_too, as: p.alias()? }
+    }
+    let using = p.items()?
+    p.need("for")?
+    let on: Vec<(Expr, Vec<Item>)> = []
+    while !p.is("group") && !p.sign(")") {
+        let x = p.climb(BY_ANY)?
+        p.need("in")?
+        on.push((move x, p.pivot_values()?))
+    }
+    if on.len() == 0 { fail p.stuck() }
+    let groups: Vec<Expr> = []
+    if p.take("group by") { loop { groups.push(p.expr()?); if !p.more(")") { break } } }
+    p.need_sign(")")?
+    .Pivot { at, of: move of, on: move on, using: move using, groups: move groups, as: p.alias()?, order: [] }
+}
+
+/// IN ('a', 'b' AS x), IN (SELECT ..) or IN a_type. Names stand for themselves there.
+fn Parser.pivot_values(mut p: Parser) -> Vec<Item> fails { Stuck } {
+    let at = p.here()
+    if !p.take_sign("(") { return [Item { x: .Name { at, parts: p.names()? } }] }
+    if p.begins_query() { let q = p.query()?; p.need_sign(")")?; return [Item { x: .Sub { at, q: move q } }] }
+    let v: Vec<Item> = []
+    if p.sign(")") { fail p.stuck() }
+    while !p.sign(")") { let i = p.item()?; i.x = names_as_text(move i.x); v.push(move i); if !p.take_sign(",") { break } }
+    p.need_sign(")")?
+    v
+}
+fn names_as_text(move x: Expr) -> Expr {
+    match move x {
+        .Name { at, parts } => text_const(parts[parts.len() - 1])
+        .Row { at, v } => { let w: Vec<Expr> = []; for y in move v { w.push(names_as_text(move y)) }; .Row { at, v: move w } }
+        y => y
+    }
+}
+
+/// The columns of UNPIVOT: `a, b AS x, (c, d) AS y`.
+fn Parser.unpivoted(mut p: Parser, closed: bool) -> Vec<(Vec<Expr>, str)> fails { Stuck } {
+    let v: Vec<(Vec<Expr>, str)> = []
+    loop {
+        let i = p.item()?
+        let name = i.name.clone()
+        match move i.x { .Row { at, v: many } => v.push((move many, move name)), x => v.push(([move x], move name)) }
+        if !p.take_sign(",") || (closed && p.sign(")")) || p.ends_list() { break }
+    }
+    v
+}
+
+/// PIVOT t ON a USING sum(b) GROUP BY c, and UNPIVOT t ON a, b INTO NAME n VALUE v
+fn Parser.pivot_statement(mut p: Parser) -> From fails { Stuck } {
+    let at = p.here()
+    let un = p.is("unpivot") || p.is("pivot_longer")
+    p.skip()
+    let of = p.joined()?
+    if un {
+        p.need("on")?
+        let on = p.unpivoted(false)?
+        let name = "name"
+        let values: Vec<str> = ["value"]
+        if p.take("into") {
+            p.need("name")?
+            name = p.name()?
+            p.need("value")?
+            values = [p.name()?]
+            while p.take_sign(",") { values.push(p.name()?) }
+        }
+        return .Unpivot { at, of: move of, on: move on, name: move name, values: move values, null_too: false, as: Alias {} }
+    }
+    let on: Vec<(Expr, Vec<Item>)> = []
+    if p.take("on") {
+        loop {
+            // The IN belongs to PIVOT here.
+            let x = p.climb(BY_ANY)?
+            if p.take("in") { on.push((move x, p.pivot_values()?)) } else { on.push((p.climb_on(move x, BY_OR, false)?, [])) }
+            if !p.take_sign(",") || p.is("using") || p.is("group") || p.ends_list() { break }
+        }
+    }
+    let using: Vec<Item> = if p.take("using") { p.items()? } else { [] }
+    let groups: Vec<Expr> = []
+    if p.take("group by") { loop { let x = p.expr()?; if x is .Row { v, .. } { groups.append_cloned(v) } else { groups.push(move x) }; if !p.take_sign(",") || p.ends_list() { break } } }
+    if on.len() == 0 && using.len() == 0 && groups.len() == 0 { fail nay("PIVOT requires an ON, USING or GROUP BY clause") }
+    .Pivot { at, of: move of, on: move on, using: move using, groups: move groups, as: Alias {}, order: [] }
+}

@@ -1,0 +1,329 @@
+/// Working out expressions for a batch of rows.
+///
+/// A result with one row stands for the same value in all of them. Columns of the batch are lent to the functions and put
+/// back afterwards, so nothing is copied on the way.
+namespace sql
+
+/// Says where in `seats` each column is, instead of its number.
+pub fn X.place(mut x: X, seats: [u32]) fails { tables.Trouble } {
+    if x.op == .Col {
+        for i in 0..seats.len() { if seats[i] == x.id { x.id = i.to_u32(); return } }
+        fail no("INTERNAL Error: column ${x.name} (${x.id}) is not there")
+    }
+    if x.op == .Lambda {
+        let s = Ids {}
+        for k in x.body { k.uses(mut s) }
+        for i in x.ids { s.remove(i) }
+        let inner = x.ids.clone()
+        for i in s.list() { inner.push(i); x.kids.push(X { op: .Col, id: i, type: tables.of(.Nothing) }) }
+        for k in mut x.body { k.place(inner)? }
+        for k in mut x.kids { k.place(seats)? }
+        return
+    }
+    for k in mut x.kids { k.place(seats)? }
+    if x.op == .In { x.set = [Among.new(x.kids[1..], x.kids[0].type)] }
+    if x.op == .And || x.op == .Or || x.op == .Case || x.op == .Coalesce { let r = false; for k in x.kids { if k.risky() { r = true } }; x.soft = r }
+}
+pub fn place_all(mut v: Vec<X>, seats: [u32]) fails { tables.Trouble } { for x in mut v { x.place(seats)? } }
+
+/// Lends the columns that `xs` name, and works out the others.
+fn lend(xs: [X], mut b: tables.Batch, j: Job, mut m: Moment) -> Vec<tables.Col> fails { tables.Trouble } {
+    let v: Vec<tables.Col> = Vec.with_capacity(xs.len())
+    for x in xs { v.push(if x.op == .Col { tables.Col { type: tables.of(.Nothing) } } else { eval(x, mut b, j, mut m)? }) }
+    for i in 0..xs.len() { if xs[i].op == .Col { let k = first_same(xs, i); if k < i { v[i] = v[k].clone() } else { std.mem.swap(mut v[i], mut b.cols[xs[i].id.to_u64()]) } } }
+    v
+}
+fn first_same(xs: [X], i: u64) -> u64 { for k in 0..i { if xs[k].op == .Col && xs[k].id == xs[i].id { return k } }; i }
+fn back(xs: [X], mut v: Vec<tables.Col>, mut b: tables.Batch) { for i in 0..xs.len() { if xs[i].op == .Col && first_same(xs, i) == i { std.mem.swap(mut v[i], mut b.cols[xs[i].id.to_u64()]) } } }
+
+/// Calls `f` with the values of `xs`.
+pub fn with_values<R>(xs: [X], mut b: tables.Batch, j: Job, mut m: Moment, f: ([tables.Col], mut Moment) -> R fails E) -> R fails { tables.Trouble, E } {
+    let v = lend(xs, mut b, j, mut m)?
+    let r = f(v, mut m)?        // when that fails, nobody looks at the batch any more
+    back(xs, mut v, mut b)
+    r
+}
+
+/// The value of `x` for each row of `b`, or a single one if it is the same for all.
+pub fn eval(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    match x.op {
+        .Col => b.cols[x.id.to_u64()].clone()
+        .Const => one_value(x.v, x.type.clone())
+        .Call => {
+            let n = b.n
+            let r = with_values(x.kids, mut b, j, mut m) { v, m => run(x.f[0], v, n, mut m)? }?
+            if r.n != n && r.n != 1 { fail no("INTERNAL Error: ${x.name} gave ${r.n} rows for $n") }
+            r
+        }
+        .Cast => { let to = x.type.clone(); let soft = x.soft; with_values(x.kids, mut b, j, mut m) { v, _ => cast(v[0], to, soft)? }? }
+        .IsNull | .NotNull => { let is = x.op == .IsNull; with_values(x.kids, mut b, j, mut m) { v, _ => null_test(v[0], is) }? }
+        .Not => { let c = eval(x.kids[0], mut b, j, mut m)?; for i in 0..c.n { c.ints[i] = c.ints[i] ^ 1 }; if c.type.kind == .Bool { c } else { no_values(tables.of(.Bool), c.n) } }
+        .And | .Or => both(x, mut b, j, mut m)?
+        .Case => cases(x, mut b, j, mut m)?
+        .Coalesce => coalesced(x, mut b, j, mut m)?
+        .In => with_values(x.kids[0..1], mut b, j, mut m) { v, _ => among(x, v[0])? }?
+        .List => listed(x, mut b, j, mut m)?
+        .Record => {
+            let v: Vec<tables.Col> = []
+            let n: u64 = 1
+            for k in x.kids { let c = eval(k, mut b, j, mut m)?; if c.n != 1 { n = b.n }; v.push(move c) }
+            let r = tables.Col { type: x.type.clone(), n }
+            for c in move v { r.kids.push(spread(move c, n)) }
+            r
+        }
+        .Lambda => lambda(x, mut b, j, mut m)?
+        .Next => j.store.next(x, b.n)?
+        _ => fail no("INTERNAL Error: an expression that cannot be worked out here")
+    }
+}
+/// The same with an entry for every row.
+pub fn eval_full(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } { let n = b.n; spread(eval(x, mut b, j, mut m)?, n) }
+
+fn null_test(c: tables.Col, is: bool) -> tables.Col {
+    let v: Vec<i64> = Vec.filled(c.n, if is { 0 } else { 1 })
+    if c.type.kind == .Nothing { v = Vec.filled(c.n, if is { 1 } else { 0 }) } else if c.nulls.len() > 0 { for i in 0..c.n { if c.is_null(i) { v[i] = if is { 1 } else { 0 } } } }
+    tables.Col { type: tables.of(.Bool), n: c.n, ints: move v }
+}
+
+/// Which columns of a batch `x` looks at.
+fn seats_of(x: X, mut s: Ids) {
+    if x.op == .Col { s.add(x.id); return }
+    for k in x.kids { seats_of(k, mut s) }
+}
+/// `x` for some of the rows.
+fn eval_some(x: X, b: tables.Batch, rows: [u32], j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let s = Ids {}
+    seats_of(x, mut s)
+    let v: Vec<tables.Col> = Vec.with_capacity(b.cols.len())
+    for i in 0..b.cols.len() { v.push(if s.has(i.to_u32()) { some_rows(b.cols[i], rows) } else { tables.Col { type: tables.of(.Nothing) } }) }
+    let part = tables.Batch { n: rows.len(), cols: move v }
+    eval(x, mut part, j, mut m)?
+}
+
+fn truth(c: tables.Col, i: u64) -> i64 { let k: u64 = if c.n == 1 { 0 } else { i }; if c.is_null(k) || c.type.kind == .Nothing { 2 } else { c.ints[k] } }
+
+fn both(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let end: i64 = if x.op == .And { 0 } else { 1 }     // what decides it
+    let n = b.n
+    let r = eval(x.kids[0], mut b, j, mut m)?
+    if r.type.kind == .Nothing { r = no_values(tables.of(.Bool), 1) }
+    for i in 1..x.kids.len() {
+        let k = x.kids[i]
+        if x.soft && k.risky() {
+            let rows: Vec<u32> = []
+            for i in 0..n { if truth(r, i) != end { rows.push(i.to_u32()) } }
+            if rows.is_empty() { break }
+            if rows.len() < n {
+                let o = eval_some(k, b, rows, j, mut m)?
+                r = spread(move r, n)
+                for i in 0..rows.len() { join_truth(mut r, rows[i].to_u64(), truth(o, i), end) }
+                continue
+            }
+        }
+        let o = eval(k, mut b, j, mut m)?
+        if o.n > r.n { r = spread(move r, o.n) }
+        if r.nulls.len() == 0 && o.nulls.len() == 0 && o.n == r.n && o.type.kind == .Bool {
+            if end == 0 { for i in 0..r.n { r.ints[i] = r.ints[i] & o.ints[i] } } else { for i in 0..r.n { r.ints[i] = r.ints[i] | o.ints[i] } }
+        } else { for i in 0..r.n { join_truth(mut r, i, truth(o, i), end) } }
+    }
+    r
+}
+fn join_truth(mut r: tables.Col, i: u64, t: i64, end: i64) {
+    let was = truth_at(r, i)
+    if was == end { return }
+    if t == end { r.ints[i] = end; if r.nulls.len() > 0 { r.nulls[i >> 6] = r.nulls[i >> 6] & ~(1u64 << (i & 63)) } } else if t == 2 && was != 2 { r.ints[i] = 0; r.mark(i) }
+}
+fn truth_at(c: tables.Col, i: u64) -> i64 { if c.is_null(i) { 2 } else { c.ints[i] } }
+
+/// Puts together a column from pieces that were worked out for some rows each.
+struct Pieces { all: tables.Col, map: Vec<u32> }
+fn Pieces.new(t: tables.Type, n: u64) -> Pieces { Pieces { all: tables.Col.new(t.clone()), map: Vec.filled(n, 0) } }
+fn Pieces.add(mut p: Pieces, c: tables.Col, rows: [u32]) fails { tables.Trouble } {
+    let at = p.all.n.to_u32()
+    if p.all.data.len() + c.data.len() > TEXT_MAX { fail too_much_text() }
+    if c.type.kind == .Nothing && p.all.type.kind != .Nothing { p.all.push_null(); for r in rows { p.map[r.to_u64()] = at }; return }
+    append_col(mut p.all, c)
+    if c.n == 1 { for r in rows { p.map[r.to_u64()] = at } } else { for i in 0..rows.len() { p.map[rows[i].to_u64()] = at + i.to_u32() } }
+}
+fn Pieces.done(move p: Pieces) -> tables.Col { let Pieces { all, map } = move p; pick_rows(move all, map) }
+pub fn too_much_text() -> tables.Trouble { no("Out of Range Error: more than 4 GB of text in one column of one step") }
+
+fn cases(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let n = b.n
+    let left: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n { left[i] = i.to_u32() }
+    let p = Pieces.new(x.type, n)
+    let i: u64 = 0
+    while i + 1 < x.kids.len() && left.len() > 0 {
+        let c = if left.len() == n || !x.soft { eval(x.kids[i], mut b, j, mut m)? } else { eval_some(x.kids[i], b, left, j, mut m)? }
+        let direct = left.len() == n || !x.soft     // `c` has an entry for all rows, not only for those that are left
+        let hit: Vec<u32> = []
+        let rest: Vec<u32> = []
+        for k in 0..left.len() { let r = left[k]; if truth(c, if direct { r.to_u64() } else { k }) == 1 { hit.push(r) } else { rest.push(r) } }
+        if hit.len() > 0 { p.piece(x.kids[i + 1], mut b, hit, j, mut m)? }
+        left = move rest
+        i += 2
+    }
+    if left.len() > 0 { p.piece(x.kids[x.kids.len() - 1], mut b, left, j, mut m)? }
+    p.done()
+}
+fn Pieces.piece(mut p: Pieces, x: X, mut b: tables.Batch, rows: [u32], j: Job, mut m: Moment) fails { tables.Trouble } {
+    let c = if x.op == .Const { one_value(x.v, x.type.clone()) } else if rows.len() == b.n { eval(x, mut b, j, mut m)? } else { eval_some(x, b, rows, j, mut m)? }
+    p.add(c, rows)?
+}
+
+fn coalesced(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let n = b.n
+    let first = eval(x.kids[0], mut b, j, mut m)?
+    if first.nulls.len() == 0 && first.type.kind != .Nothing { return move first }
+    let p = Pieces.new(x.type, n)
+    let left: Vec<u32> = []
+    let hit: Vec<u32> = []
+    for i in 0..n { if truth_null(first, i) { left.push(i.to_u32()) } else { hit.push(i.to_u32()) } }
+    if hit.len() > 0 { p.add(if first.n == 1 { first.clone() } else { some_rows(first, hit) }, hit)? }
+    for i in 1..x.kids.len() {
+        if left.is_empty() { break }
+        let c = eval_some(x.kids[i], b, left, j, mut m)?
+        if i + 1 == x.kids.len() { p.add(c, left)?; break }
+        let rest: Vec<u32> = []
+        let hit: Vec<u32> = []
+        let at: Vec<u32> = []
+        for k in 0..left.len() { if truth_null(c, k) { rest.push(left[k]) } else { hit.push(left[k]); at.push(k.to_u32()) } }
+        if hit.len() > 0 { p.add(if c.n == 1 { c.clone() } else { some_rows(c, at) }, hit)? }
+        left = move rest
+    }
+    p.done()
+}
+fn truth_null(c: tables.Col, i: u64) -> bool { c.type.kind == .Nothing || c.is_null(if c.n == 1 { 0 } else { i }) }
+
+/// `x IN (constants)`, with the constants in a set.
+fn among(x: X, c: tables.Col) -> tables.Col fails { tables.Trouble } {
+    let r = tables.Col { type: tables.of(.Bool), n: c.n, ints: Vec.filled(c.n, 0) }
+    let s = x.set[0]
+    let hits: Vec<u32> = []
+    s.g.find([c.clone()], c.n, mut hits)
+    for i in 0..c.n { if hits[i] != NOWHERE { r.ints[i] = 1 } }
+    if c.nulls.len() > 0 || s.null { for i in 0..c.n { if c.is_null(i) || (s.null && r.ints[i] == 0) { r.ints[i] = 0; r.mark(i) } } }
+    r
+}
+
+fn listed(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let k = x.kids.len()
+    let r = tables.Col.new(x.type.clone())
+    let all = tables.Col.new(x.type.kids[0].type.clone())
+    let from: Vec<(u32, bool)> = []
+    let n: u64 = 1
+    for y in x.kids {
+        let c = eval(y, mut b, j, mut m)?
+        if c.n != 1 { n = b.n }
+        from.push((all.n.to_u32(), c.n != 1))
+        if c.type.kind == .Nothing && all.type.kind != .Nothing { c = no_values(all.type.clone(), c.n) }
+        if all.data.len() + c.data.len() > TEXT_MAX { fail too_much_text() }
+        append_col(mut all, c)
+    }
+    let map: Vec<u32> = Vec.with_capacity(n * k)
+    for i in 0..n { for f in from { map.push(if f.1 { f.0 + i.to_u32() } else { f.0 }) } }
+    r.kids[0] = pick_rows(move all, map)
+    for i in 0..n { r.push_part(i * k, k) }
+    r
+}
+
+/// The functions that take a function: list_transform, list_filter and list_reduce.
+fn lambda(x: X, mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let n = b.n
+    let l = eval_full(x.kids[0], mut b, j, mut m)?
+    let start: u64 = if x.name == "list_reduce" && x.soft { 2 } else { 1 }      // `soft`: there is a value to begin with
+    let along: Vec<tables.Col> = []
+    for k in x.kids[start..] { along.push(eval_full(k, mut b, j, mut m)?) }
+    if x.name == "list_reduce" { return reduced(x, l, if start == 2 { .Some(eval_full(x.kids[1], mut b, j, mut m)?) } else { .None }, along, n, j, mut m)? }
+    let elems: Vec<u32> = []
+    let owner: Vec<u32> = []
+    let index: Vec<i64> = []
+    for i in 0..n {
+        if l.is_null(i) { continue }
+        let p = l.spans[i]
+        for k in 0..p.len { elems.push(p.at + k); owner.push(i.to_u32()); index.push(k.to_i64() + 1) }
+    }
+    let r = tables.Col { type: x.type.clone(), n, nulls: l.nulls.clone(), spans: Vec.with_capacity(n) }
+    let cols: Vec<tables.Col> = [some_rows(l.kids[0], elems)]
+    if x.ids.len() > 1 { cols.push(tables.Col { type: tables.of(.I64), n: index.len(), ints: move index }) }
+    for c in along { cols.push(some_rows(c, owner)) }
+    let inner = tables.Batch { n: elems.len(), cols: move cols }
+    if x.name == "list_transform" {
+        let v = if elems.len() == 0 { tables.Col.new(x.type.kids[0].type.clone()) } else { eval_full(x.body[0], mut inner, j, mut m)? }
+        let at: u32 = 0
+        for i in 0..n { let len: u32 = if l.is_null(i) { 0 } else { l.spans[i].len }; r.spans.push(tables.Part { at, len }); at += len }
+        r.kids.push(move v)
+        return move r
+    }
+    let rows: Vec<u32> = []
+    if elems.len() > 0 { let c = eval(x.body[0], mut inner, j, mut m)?; if c.type.kind != .Nothing { yes_rows(c, elems.len(), mut rows) } }
+    let lens: Vec<u32> = Vec.filled(n, 0)
+    for k in rows { let o = owner[k.to_u64()].to_u64(); lens[o] = lens[o] + 1 }
+    let at: u32 = 0
+    for i in 0..n { r.spans.push(tables.Part { at, len: lens[i] }); at += lens[i] }
+    r.kids.push(some_rows(inner.cols[0], rows))
+    r
+}
+
+/// Rows whose list is done leave one after the other.
+fn reduced(x: X, l: tables.Col, first: Option<tables.Col>, along: [tables.Col], n: u64, j: Job, mut m: Moment) -> tables.Col fails { tables.Trouble } {
+    let p = Pieces.new(x.type, n)
+    let null = no_values(x.type.clone(), 1)
+    let live: Vec<u32> = []
+    let gone: Vec<u32> = []
+    for i in 0..n {
+        if l.is_null(i) { gone.push(i.to_u32()) } else if l.spans[i].len == 0 && first.is_none() { fail no("Invalid Input Error: Cannot perform list_reduce on an empty input list") } else { live.push(i.to_u32()) }
+    }
+    if gone.len() > 0 { p.add(null, gone)? }
+    let k: u32 = 0
+    let acc = if first is .Some(c) { some_rows(c, live) } else {
+        k = 1
+        let at: Vec<u32> = []
+        for i in live { at.push(l.spans[i.to_u64()].at) }
+        let c = some_rows(l.kids[0], at)
+        if c.type == x.type { move c } else { cast(c, x.type, false)? }
+    }
+    while live.len() > 0 {
+        let on: Vec<u32> = []
+        let off: Vec<u32> = []
+        let next: Vec<u32> = []
+        let done: Vec<u32> = []
+        for i in 0..live.len() { if l.spans[live[i].to_u64()].len > k { on.push(i.to_u32()); next.push(live[i]) } else { off.push(i.to_u32()); done.push(live[i]) } }
+        if done.len() > 0 { p.add(some_rows(acc, off), done)? }
+        if next.len() == 0 { break }
+        let at: Vec<u32> = []
+        for i in next { at.push(l.spans[i.to_u64()].at + k) }
+        let cols: Vec<tables.Col> = [some_rows(acc, on), some_rows(l.kids[0], at)]
+        if x.ids.len() > 2 { cols.push(tables.Col { type: tables.of(.I64), n: next.len(), ints: Vec.filled(next.len(), k.to_i64() + 1) }) }
+        for c in along { cols.push(some_rows(c, next)) }
+        let inner = tables.Batch { n: next.len(), cols: move cols }
+        acc = eval_full(x.body[0], mut inner, j, mut m)?
+        live = move next
+        k += 1
+    }
+    p.done()
+}
+
+/// Leaves only the rows for which all of `xs` are true. `keep` says which columns are still wanted afterwards; the others may be left empty.
+pub fn filter(xs: [X], mut b: tables.Batch, keep: [u32], j: Job, mut m: Moment) fails { tables.Trouble } {
+    let rows: Vec<u32> = []
+    let sel: Vec<u32> = []
+    let part = false        // `sel` says which rows are still in
+    for i in 0..xs.len() {
+        if b.n == 0 { return }
+        if part && (sel.len() < b.n / 4 || xs[i].risky()) { keep_batch(mut b, sel); part = false; if b.n == 0 { return } }
+        let c = eval(xs[i], mut b, j, mut m)?
+        if c.type.kind == .Nothing { b.n = 0; for k in mut b.cols { k.clear() }; return }
+        if part { let k: u64 = 0; for r in 0..sel.len() { let q = sel[r]; if truth(c, q.to_u64()) == 1 { sel[k] = q; k += 1 } }; sel.truncate(k) } else {
+            yes_rows(c, b.n, mut rows)
+            if rows.len() < b.n { std.mem.swap(mut sel, mut rows); part = true }
+        }
+    }
+    if part {
+        let s = Ids {}
+        for k in keep { s.add(k) }
+        for i in 0..b.cols.len() { if !s.has(i.to_u32()) { b.cols[i].clear() } else if b.cols[i].n == b.n { keep_rows(mut b.cols[i], sel) } }
+        b.n = sel.len()
+    }
+}

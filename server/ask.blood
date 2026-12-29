@@ -1,0 +1,265 @@
+/// `SQL query [value ...]`: questions to the keys, and to files that the owner allows.
+namespace server
+
+/// One that waits for its answer.
+/// With `v3` the answer tells apart what only the newer protocol does, and JSON: numbers, yes and no, what has names.
+pub struct Query { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>>, reads: Option<Vec<Vec<u8>>> }
+
+/// How many can be answered at the same time. Each uses several threads if that makes it faster.
+pub const ANALYSTS: u64 = 4
+
+/// The questions that are not answered yet: whose they are, and how to stop them when nobody waits for the answer any more.
+pub linear struct Asking { waiting: Vec<(u64, bool)>, running: Vec<InWork> }
+linear struct InWork { to: u64, brake: desk.Brake }
+
+pub fn Asking.new() -> Asking { Asking { waiting: [], running: Vec.new_linear() } }
+pub fn Asking.close(move a: Asking) { let Asking { running, .. } = move a; running.drain_with { move x => x.close() } }
+fn InWork.close(move r: InWork) { let InWork { brake, .. } = move r; brake.close() }
+
+/// Its client has left.
+pub fn client_gone(srv: Server, to: u64) {
+    std.sync.Mutex.with(srv.disk.asking) { mut a =>
+        for i in 0..a.waiting.len() { if a.waiting[i].0 == to { a.waiting[i].1 = true } }
+        for i in 0..a.running.len() { if a.running[i].to == to { a.running[i].brake.pull() } }
+    }
+}
+
+/// Whether there is still somebody who waits for the answer to a question whose turn it is.
+fn set_out(srv: Server, to: u64, r: desk.Room) -> bool {
+    std.sync.Mutex.with(srv.disk.asking) { mut a =>
+        let gone = false
+        a.waiting.retain { x => if x.0 == to { gone = x.1; false } else { true } }
+        if !gone { a.running.push_linear(InWork { to, brake: r.brake() }) }
+        !gone
+    }
+}
+
+fn arrived(srv: Server, to: u64) {
+    let old: Vec<InWork> = Vec.new_linear()
+    std.sync.Mutex.with(srv.disk.asking) { mut a =>
+        std.mem.swap(mut old, mut a.running)
+        old.drain_with { move x => if x.to == to { x.close() } else { a.running.push_linear(move x) } }
+    }
+}
+
+/// Hands a question to the threads for it. The reply comes by mail.
+fn send_query(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) {
+    let v: Vec<Vec<u8>> = []
+    for i in 1..a.n() { v.push(engine.own(a.get(i))) }
+    let reads: Option<Vec<Vec<u8>>> = if cn.free { .None } else if cx.user(cn.user) is .Some(i) { cx.users[i].reads() } else { .Some([]) }
+    cn.blocked = true
+    let to = cn.to
+    std.sync.Mutex.with(srv.disk.asking) { mut a => a.waiting.push((to, false)) }
+    let _ = std.sync.Channel.send(srv.disk.queries, Query { to: cn.to, v3: cn.o.v3 || cn.web.len() > 0, db: cn.db, args: move v, reads })
+}
+
+/// Answers questions in SQL until the server stops.
+pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks } {
+    let cx = Cx.new(srv, id)
+    let far = Buckets.new(cx.conf.s3)
+    loop {
+        let .Ok(q) = (try std.sync.Channel.recv(srv.disk.queries)) else { break }
+        cx.tick()
+        cx.refresh(srv)
+        let o = engine.Out.new(q.v3)
+        let gate = desk.Gate { root: .Some(cx.conf.sql.dir.clone()), far: cx.conf.sql.buckets, write: cx.conf.sql.write, spare: cx.conf.dir.clone() }
+        provide { desk.Far.Buckets(far) } { ask_sql(srv, cx, q, move gate, mut o) }
+        far.rest()
+        post_done(srv, q.to, 0, std.bytes.Bytes.into_vec(move o.b))
+    }
+    far.close()
+}
+
+/// What is asked: a text in SQL and the values that belong to it, or just some tables.
+struct Asked { text: str = "", params: Vec<(str, tables.Value, tables.Type)> = [], files: bool = true, write: bool = true, then: str = "", tables: Vec<desk.Wish> = [] }
+
+/// Reads a question. Instead of a text and its values, there can be one JSON object with "query" and "params".
+///
+/// For `bloodkv sql` it can also say that files here do not count ("files": false), that nothing may be written ("readonly": true), or which time to show where a call does not say ("as_of": "-1h"), or ask for "tables" with all keys that
+/// some calls would show, seen at one moment.
+fn read_query(v: [Vec<u8>]) -> Asked fails { tables.Trouble } {
+    let r = Asked {}
+    let d: [u8] = v[0]
+    let i: u64 = 0
+    while i < d.len() && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t') { i += 1 }
+    if !std.bytes.is_valid_utf8(d) { fail wrong("Parser Error: the query is not UTF-8") }
+    if i == d.len() || d[i] != '{' {
+        for j in 1..v.len() { r.params.push(("$j", .Text { v: v[j].clone() }, tables.of(.Text))) }
+        r.text = std.text.from_utf8_lossy(d)
+        return r
+    }
+    if v.len() > 1 { fail wrong("Parser Error: values belong into \"params\" of the JSON object") }
+    let doc = try { std.json.decode_value_bytes(d, 100)? } catch { std.json.Bad { .. } => fail wrong("Parser Error: this begins like a JSON object, but is none") }
+    if doc is .Object { keys, values } { for j in 0..keys.len() {
+        if keys[j] == "query" { if values[j] is .Str { value } { r.text = value.clone() } }
+        else if keys[j] == "params" {
+            if values[j] is .List { items } { for k in 0..items.len() { let x = desk.value_of(items[k]); r.params.push(("${k + 1}", x.0, x.1)) } }
+            else if values[j] is .Object { keys: names, values: of } { for k in 0..names.len() { let x = desk.value_of(of[k]); r.params.push((names[k].clone(), x.0, x.1)) } }
+            else { fail wrong("Parser Error: \"params\" is a list, or an object with names") }
+        }
+        else if keys[j] == "files" { if values[j] is .Bool { value } { r.files = value } }
+        else if keys[j] == "as_of" { if values[j] is .Str { value } { r.then = value.clone() } }
+        else if keys[j] == "readonly" { if values[j] is .Bool { value } { r.write = !value } }
+        else if keys[j] == "tables" { if values[j] is .List { items } { for k in 0..items.len() { r.tables.push(read_wish(items[k])?) } } }
+        else { fail wrong("Parser Error: \"${keys[j]}\" is unknown here. There are \"query\" and \"params\"") }
+    } }
+    if r.text.is_empty() && r.tables.len() == 0 { fail wrong("Parser Error: the JSON object has no \"query\"") }
+    r
+}
+
+/// {"name": "hashes", "args": ["user:*"], "with": {"db": 1}}
+fn read_wish(x: std.json.Value) -> desk.Wish fails { tables.Trouble } {
+    let w = desk.Wish { key: "", name: "", args: [], with: tables.Options {} }
+    if x is .Object { keys, values } { for j in 0..keys.len() {
+        if keys[j] == "name" { if values[j] is .Str { value } { w.name = value.clone() } }
+        if keys[j] == "args" { if values[j] is .List { items } { for k in 0..items.len() { w.args.push(desk.value_of(items[k]).0.clone()) } } }
+        if keys[j] == "with" { if values[j] is .Object { keys: names, values: of } { for k in 0..names.len() { w.with.v.push((names[k].clone(), desk.value_of(of[k]).0.clone())) } } }
+    } }
+    if w.name.is_empty() { fail wrong("Parser Error: a table needs a \"name\"") }
+    w
+}
+
+/// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which.
+fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Out) needs { store.Files, std.sys.Clock, std.tasks.Tasks, desk.Far } {
+    let until = if cx.conf.sql.ms == 0 { 0 } else { std.sys.Clock.wall().ns / 1000 + cx.conf.sql.ms * 1000 }
+    let room = desk.Room.new(move gate, true)
+    room.limit(until)
+    if !set_out(srv, q.to, room) { room.close(); return }
+    let got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
+    let parts: u64 = 0
+    let done = try {
+        let a = read_query(q.args)?
+        let wishes: Vec<desk.Wish> = []
+        if !a.files { room.no_files() }
+        if !a.write { room.no_writes() }
+        if a.tables.len() > 0 {
+            grant_all(srv, cx, q, a.tables, a.then, until, { w, f, b =>
+                let n: u64 = 0
+                for x in b { n += x.n }
+                if parts == 0 { o.arr(a.tables.len()) }
+                parts += 1
+                Gathered { fields: std.slice.to_vec(f), b: std.slice.to_vec(b), n, most: 0, said: true }.tell(mut o)
+            })?
+        }
+        while parts == 0 {
+            got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
+            let base = sql.Base.new()
+            let cell = std.sync.Mutex.new(move got)
+            let r = try { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Gather(cell) } { base.run(a.text, a.params)? } } }
+            got = std.sync.Mutex.into_inner(move cell)
+            let new = room.wishes()
+            if new.len() == 0 { r?; break }
+            // Now it is known that these are needed, too. Looking at all of them again makes it one moment.
+            for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
+            room.tidy()
+            grant_all(srv, cx, q, wishes, a.then, until, { w, f, b => room.grant(w, std.slice.to_vec(f), std.slice.to_vec(b)) })?
+        }
+    }
+    if done.is_ok() { if parts == 0 { got.tell(mut o) } } else if done is .Err(tables.Trouble { msg }) { o.b.clear(); o.err(if msg.starts_with("ERR ") { msg.clone() } else { "ERR $msg" }) }
+    arrived(srv, q.to)
+    room.tidy()
+    room.close()
+}
+
+
+/// The time that a call wants to see, as it was written, or else `or`; empty for now.
+fn time_wanted(w: desk.Wish, or: str) -> str { for x in w.with.v { if tables.same_word(x.0, "as_of") { if x.1 is .Text { v } { return std.text.from_utf8_lossy(v) } } }; or.clone() }
+
+/// Looks at the keys for these calls and hands on what they show. All that is about now is one moment, and so is
+/// everything with the same `as_of`.
+fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], or: str, until: i64, f: (desk.Wish, [tables.Field], [tables.Batch]) -> ()) needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
+    let wants: Vec<engine.Want> = []
+    for w in wishes { wants.push(want_of(w, q.db)?) }
+    let done: Vec<bool> = Vec.filled(wishes.len(), false)
+    let left = wishes.len()
+    let us = std.sys.Clock.wall().ns / 1000
+    while left > 0 {
+        let first: u64 = 0
+        while done[first] { first += 1 }
+        let then = time_wanted(wishes[first], or)
+        let some: Vec<engine.Want> = []
+        let which: Vec<u64> = []
+        for j in first..wishes.len() { if !done[j] && time_wanted(wishes[j], or) == then { some.push(wants[j].clone()); which.push(j); done[j] = true; left -= 1 } }
+        let s = Sight {}
+        if then.is_empty() {
+            let bad = ""
+            std.sync.Mutex.with(srv.disk.eye) { mut _x => try { s = look_at(srv.db, some, us / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? } catch { tables.Trouble { msg } => bad = msg.clone() } }
+            if bad.len() > 0 { fail wrong(bad) }
+        } else {
+            let t = try { store.moment(then, us)? } catch { engine.Bad { msg } => fail wrong(msg) }
+            if t > us { fail wrong("Binder Error: as_of: that time is still to come") }
+            let twin = past_of(srv, cx, t)?
+            let r = try { look_at(twin, some, t / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? }
+            twin.close()
+            s = r?
+        }
+        for k in 0..which.len() { let (a, b) = s.table(wishes[which[k]], k, q.reads)?; f(wishes[which[k]], a, b) }
+    }
+}
+
+/// Everything as it was at time `t`. It takes as much memory as it did then.
+fn past_of(srv: Server, cx: Cx, t: i64) -> engine.Db needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
+    if std.sync.Atomic.load(srv.disk.on, .Acquire) == 0 { fail wrong("the past is only kept with appendonly yes") }
+    if std.sync.Atomic.load(srv.used, .Relaxed) > cx.conf.sql.memory.to_i64() { fail wrong("Out of Memory Error: looking at the past needs a copy of everything, and that takes more than ${cx.conf.sql.memory / 1_048_576} MB (sql-memory)") }
+    settle(srv)
+    let twin = engine.Db.new(srv.db.shards(), srv.db.databases(), srv.db.sk, 1)
+    let why = ""
+    try { if store.earliest(cx.conf.dir)? > t { why = "history does not go back that far" } else { let _ = store.recover(cx.conf.dir, twin, .Some(t), false)? } } catch {
+        store.Damaged { msg } => why = msg.clone()
+        std.sys.IoError { path, .. } => why = "cannot read $path"
+    }
+    if why.len() > 0 { twin.close(); fail wrong(why) }
+    twin
+}
+
+/// The rows of the last statement that had some.
+struct Gathered { fields: Vec<tables.Field>, b: Vec<tables.Batch>, n: u64, most: u64, said: bool }
+
+layer sql.Answer.Gather(c: view std.sync.Mutex<Gathered>): sql.Answer {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut g => g.fields = std.slice.to_vec(fields); g.b.clear(); g.n = 0; g.said = true } }
+    fn rows(b: tables.Batch) fails { tables.Trouble } {
+        let much = std.sync.Mutex.with(c) { mut g => g.n += b.n; if g.n > g.most { g.most } else { g.b.push(b.clone()); 0 } }
+        if much > 0 { fail wrong("Out of Memory Error: the answer has more than $much rows (sql-rows). LIMIT makes it shorter, COPY ... TO writes it to a file") }
+    }
+    fn done(n: Option<u64>) fails { tables.Trouble } {
+        if n is .Some(k) { std.sync.Mutex.with(c) { mut g =>
+            g.fields = [tables.Field { name: "Count", type: tables.of(.I64) }]
+            let b = tables.Batch.new(g.fields)
+            b.cols[0].push_int(k.to_i64())
+            b.n = 1
+            g.b = [move b]
+            g.n = 1
+            g.said = true
+        } }
+    }
+}
+
+/// The reply: a map with the names of the columns, their types, and the rows.
+fn Gathered.tell(g: Gathered, mut o: engine.Out) {
+    o.map(3)
+    o.bulk(b"columns")
+    o.arr(g.fields.len())
+    for f in g.fields { o.bulk(f.name) }
+    o.bulk(b"types")
+    o.arr(g.fields.len())
+    for f in g.fields { o.bulk(f.type.text()) }
+    o.bulk(b"rows")
+    o.arr(g.n)
+    let t = std.bytes.Bytes.new()
+    for b in g.b { for i in 0..b.n { o.arr(b.cols.len()); for c in b.cols { put_cell(mut o, c, i, mut t) } } }
+}
+
+/// Numbers and lists as such, everything else as text.
+fn put_cell(mut o: engine.Out, c: tables.Col, i: u64, mut t: std.bytes.Bytes) {
+    if c.is_null(i) { o.nil(); return }
+    match c.type.kind {
+        .Bool => o.flag(c.ints[i] != 0)
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => o.int(c.ints[i])
+        .F32 | .F64 => if c.reals[i].is_finite() { o.float(c.reals[i]) } else { o.bulk(if c.reals[i].is_nan() { b"nan"[..] } else if c.reals[i] > 0.0 { b"inf"[..] } else { b"-inf"[..] }) }
+        .Text | .Json | .Blob => o.bulk(c.text(i))
+        .List | .Array => { let p = c.spans[i]; o.arr(p.len.to_u64()); for j in 0..p.len.to_u64() { put_cell(mut o, c.kids[0], p.at.to_u64() + j, mut t) } }
+        .Map => { let p = c.spans[i]; o.map(p.len.to_u64()); for j in 0..p.len.to_u64() { put_cell(mut o, c.kids[0].kids[0], p.at.to_u64() + j, mut t); put_cell(mut o, c.kids[0].kids[1], p.at.to_u64() + j, mut t) } }
+        .Struct => { o.map(c.kids.len()); for j in 0..c.kids.len() { o.bulk(c.type.kids[j].name); put_cell(mut o, c.kids[j], i, mut t) } }
+        _ => { t.clear(); c.show(i, mut t); o.bulk(t) }
+    }
+}

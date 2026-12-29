@@ -1,0 +1,214 @@
+/// What a DuckDB file is made of: headers, blocks with a sum each, and chains of small pieces that hold all but the values.
+namespace tables
+
+/// Three headers of 4 KB come before the first block.
+const DK_HEAD: u64 = 12288
+const DK_NONE: u64 = std.u64.MAX
+/// So many pieces has a block that is split.
+const DK_PIECES: u64 = 64
+/// No type has more in it than this, one inside the other.
+const DK_DEEP: u64 = 100
+
+fn dk_bad(what: str) -> Trouble { Trouble { msg: "the DuckDB file is damaged: $what" } }
+
+struct DkBlock { id: u64, used: u64, d: std.bytes.Bytes }
+
+/// An open file and the blocks of it that were read last.
+struct DkFile {
+    file: u64
+    size: u64
+    alloc: u64 = 262_144
+    blocks: u64 = 0
+    version: u64 = 0
+    root: u64 = DK_NONE         // where the list of tables begins
+    turn: u64 = 0
+    keep: u64 = 8
+    clock: u64 = 0
+    v: Vec<DkBlock> = []
+}
+
+/// The sum that every header and every block begins with.
+@overflow(wrap)
+fn dk_sum(d: [u8]) -> u64 {
+    let r: u64 = 5381
+    let at: u64 = 0
+    while at + 8 <= d.len() { r = r ^ (std.bytes.load_u64_le(d, at) * 0xbf58_476d_1ce4_e5b9); at += 8 }
+    r
+}
+
+fn dk_open(file: u64) -> DkFile needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    let d = std.bytes.Bytes.new()
+    if size >= DK_HEAD { Files.read(file, 0, DK_HEAD, mut d)? }
+    let h = d.view_of()
+    if h.len() < DK_HEAD || !std.bytes.eq(h[8..12], b"DUCK") { fail Trouble { msg: "this is not a DuckDB file" } }
+    let main = std.bytes.load_u64_le(h, 12)
+    if main != 999 && (main < 64 || main > 68) { fail dk_version(main) }
+    if std.bytes.load_u64_le(h, 20) & 1 != 0 { fail Trouble { msg: "the DuckDB file is encrypted: only DuckDB can read it, with the key" } }
+    let f = DkFile { file, size }
+    let found = false
+    for i in 1..=2u64 {
+        let x = h[i * 4096..i * 4096 + 4096]
+        if std.bytes.load_u64_le(x, 0) != dk_sum(x[8..4096]) { continue }
+        let turn = std.bytes.load_u64_le(x, 8)
+        if found && turn <= f.turn { continue }
+        found = true
+        f.turn = turn
+        f.root = std.bytes.load_u64_le(x, 16)
+        f.blocks = std.bytes.load_u64_le(x, 32)
+        f.alloc = std.bytes.load_u64_le(x, 40)
+        // Files made before 1.1 have zeros here.
+        if f.alloc == 0 { f.alloc = 262_144 }
+        let rows = std.bytes.load_u64_le(x, 48)
+        if rows != 0 && rows != ROWS { fail Trouble { msg: "the DuckDB file is for vectors of $rows rows: only those of $ROWS can be read" } }
+        f.version = if main == 999 { std.bytes.load_u64_le(x, 56) } else { main }
+    }
+    if !found { fail dk_bad("neither of its headers has the right sum") }
+    if f.version < 64 || f.version > 69 { fail dk_version(f.version) }
+    if f.alloc < 16_384 || f.alloc > 262_144 || f.alloc & (f.alloc - 1) != 0 { fail dk_bad("its blocks would have ${f.alloc} bytes") }
+    if f.blocks > (size - DK_HEAD) / f.alloc { f.blocks = (size - DK_HEAD) / f.alloc }
+    f
+}
+
+fn dk_version(v: u64) -> Trouble { Trouble { msg: "the DuckDB file has version $v: only 64 to 69 can be read, which DuckDB 0.9 to 2.0 write" } }
+
+/// Where block `id` is in `f.v`. It is read when it is not there.
+fn DkFile.block(mut f: DkFile, id: u64) -> u64 needs { Files } fails { Trouble } {
+    f.clock += 1
+    let old: u64 = 0
+    for i in 0..f.v.len() {
+        if f.v[i].id == id { f.v[i].used = f.clock; return i }
+        if f.v[i].used < f.v[old].used { old = i }
+    }
+    if id >= f.blocks { fail dk_bad("block $id is not there") }
+    let d = std.bytes.Bytes.new()
+    if f.v.len() < f.keep { old = f.v.len(); f.v.push(DkBlock { id: DK_NONE, used: 0, d: std.bytes.Bytes.with_capacity(f.alloc + DK_PAD) }) }
+    d = std.mem.take(mut f.v[old].d)
+    d.clear()
+    f.v[old].id = DK_NONE
+    Files.read(f.file, DK_HEAD + id * f.alloc, f.alloc, mut d)?
+    if d.len() != f.alloc || std.bytes.load_u64_le(d.view_of(), 0) != dk_sum(d.view_range(8, f.alloc)) { fail dk_bad("block $id has the wrong sum") }
+    for _ in 0..DK_PAD { d.push_byte(0) }
+    f.v[old].d = move d
+    f.v[old].id = id
+    f.v[old].used = f.clock
+    old
+}
+
+/// Reads what is in a chain of pieces, as far as it was needed.
+struct DkIn {
+    d: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    next: u64 = DK_NONE     // the piece that comes after `d`
+    skip: u64 = 0           // of that piece
+    left: u64 = 0           // no chain has more pieces than the file
+    short: bool = false     // whether it failed because more was needed
+}
+
+fn DkFile.chain(f: DkFile, piece: u64, skip: u64) -> DkIn { DkIn { next: piece, skip, left: f.blocks * DK_PIECES } }
+
+/// Adds the next piece. False when there is none.
+fn DkIn.more(mut r: DkIn, mut f: DkFile) -> bool needs { Files } fails { Trouble } {
+    if r.next == DK_NONE { return false }
+    if r.left == 0 { fail dk_bad("a chain of pieces goes round in circles") }
+    let size = ((f.alloc - 8) / DK_PIECES) & 0xffff_fff8
+    let i = r.next >> 56
+    if i >= DK_PIECES || r.skip > size { fail dk_bad("there is no piece ${r.next}") }
+    let b = f.block(r.next & 0xff_ffff_ffff_ffff)?
+    let from = 8 + i * size
+    let d = f.v[b].d.view_range(from, from + size)
+    r.left -= 1
+    r.next = std.bytes.load_u64_le(d, 0)
+    r.d.push_bytes(d[(if r.skip > 8 { r.skip } else { 8 })..size])
+    r.skip = 0
+    true
+}
+
+/// Makes sure that `n` bytes are there, or all that the chain has.
+fn DkIn.want(mut r: DkIn, mut f: DkFile, n: u64) needs { Files } fails { Trouble } { while r.d.len() - r.at < n { if !r.more(mut f)? { break } } }
+
+fn DkIn.need(mut r: DkIn, n: u64) fails { Trouble } { if r.d.len() - r.at < n { r.short = true; fail dk_bad("something ends too early") } }
+fn DkIn.byte(mut r: DkIn) -> u8 fails { Trouble } { r.need(1)?; r.at += 1; r.d.byte(r.at - 1) }
+fn DkIn.flag(mut r: DkIn) -> bool fails { Trouble } { r.byte()? != 0 }
+fn DkIn.word(mut r: DkIn) -> u64 fails { Trouble } { r.need(8)?; r.at += 8; std.bytes.load_u64_le(r.d.view_of(), r.at - 8) }
+fn DkIn.half(mut r: DkIn) -> u64 fails { Trouble } { r.need(4)?; r.at += 4; std.bytes.load_u32_le(r.d.view_of(), r.at - 4).to_u64() }
+
+/// A number in groups of 7 bits, the lowest first.
+@overflow(wrap)
+fn DkIn.num(mut r: DkIn) -> u64 fails { Trouble } {
+    let x: u64 = 0
+    let by: u32 = 0
+    loop {
+        let b = r.byte()?
+        if by < 64 { x = x | ((b & 0x7f).to_u64() << by) }
+        if b < 0x80 { return x }
+        by += 7
+        if by > 70 { fail dk_bad("a number has too many bytes") }
+    }
+}
+
+/// The same, where the highest bit of the last group is the sign.
+@overflow(wrap)
+fn DkIn.int(mut r: DkIn) -> i64 fails { Trouble } {
+    let x: u64 = 0
+    let by: u32 = 0
+    loop {
+        let b = r.byte()?
+        if by < 64 { x = x | ((b & 0x7f).to_u64() << by) }
+        by += 7
+        if b < 0x80 { if by < 64 && b & 0x40 != 0 { x = x | (std.u64.MAX << by) }; return x.to_i64() }
+        if by > 70 { fail dk_bad("a number has too many bytes") }
+    }
+}
+
+/// Goes past `n` bytes and gives where they began.
+fn DkIn.pass(mut r: DkIn, n: u64) -> u64 fails { Trouble } { r.need(n)?; r.at += n; r.at - n }
+fn DkIn.blob(mut r: DkIn) -> Vec<u8> fails { Trouble } { let n = r.num()?; let at = r.pass(n)?; std.slice.to_vec(r.d.view_range(at, at + n)) }
+fn DkIn.text(mut r: DkIn) -> str fails { Trouble } { let n = r.num()?; let at = r.pass(n)?; r.d.to_str_range(at, at + n) catch { _ => fail dk_bad("a name is not UTF-8") } }
+
+/// The number of things in a list. Each needs a byte at least, or it is not believed.
+fn DkIn.count(mut r: DkIn) -> u64 fails { Trouble } { let n = r.num()?; if n > r.d.len() - r.at { r.short = true; fail dk_bad("a list would have $n parts") }; n }
+
+/// The field that comes next in an object, 0xffff at its end.
+fn DkIn.peek(mut r: DkIn) -> u64 fails { Trouble } { r.need(2)?; std.bytes.load_u16_le(r.d.view_of(), r.at).to_u64() }
+/// Goes past the mark of field `id` when that is what comes next.
+fn DkIn.has(mut r: DkIn, id: u64) -> bool fails { Trouble } { if r.peek()? == id { r.at += 2; true } else { false } }
+fn DkIn.must(mut r: DkIn, id: u64) fails { Trouble } { if !r.has(id)? { fail dk_bad("field $id is missing, there is ${r.peek()?}") } }
+fn DkIn.end(mut r: DkIn) fails { Trouble } { if !r.has(0xffff)? { fail dk_bad("there is a field ${r.peek()?} that is not known") } }
+
+/// Whether the bytes at `at` are these.
+fn DkIn.is_at(r: DkIn, at: u64, d: [u8]) -> bool { at + d.len() <= r.d.len() && std.bytes.eq(r.d.view_range(at, at + d.len()), d) }
+
+/// Whether the log beside a DuckDB file, whose bytes `d` are, has changes in it that may be missing in the file. What was
+/// begun and never finished does not count.
+pub fn duck_wal(d: [u8]) -> bool {
+    if d.is_empty() { return false }
+    let r = DkIn {}
+    r.d.push_bytes(d[0..(if d.len() < 256 { d.len() } else { 256 })])
+    let version = dk_wal_head(mut r) catch { Trouble { msg: _ } => 1 }
+    // Without a version there are no sizes to go by, and what is encrypted tells nothing.
+    if version != 2 { return if version == 1 { r.d.byte(0) != 0 } else { d.len() > r.at } }
+    let at = r.at
+    let some = false
+    while at + 16 <= d.len() {
+        let n = std.bytes.load_u64_le(d, at)
+        if n < 5 || n > d.len() - at - 16 { return false }
+        let x = d[at + 16..at + 16 + n]
+        if x[0] != 100 || x[1] != 0 { return false }
+        match x[2] { 100 => if some { return true }, 98 | 99 => {}, _ => some = true }
+        at += 16 + n
+    }
+    false
+}
+
+/// The version of a log, 1 when it has none. Leaves `r` where the changes begin.
+fn dk_wal_head(mut r: DkIn) -> u64 fails { Trouble } {
+    r.must(100)?
+    if r.num()? != 98 { return 1 }
+    r.must(101)?
+    let version = r.num()?
+    if r.has(102)? { for _ in 0..r.count()? { let _ = r.num()? } }
+    if r.has(103)? { let _ = r.num()? }
+    r.end()?
+    version
+}

@@ -1,28 +1,384 @@
-/// .ods.
+/// .ods, the spreadsheets of LibreOffice and others (OpenDocument): all sheets are in one XML document in a zip archive.
 namespace tables
 
-/// The tables in a file.
-pub fn ods_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: ".ods cannot be read yet" } }
+/// The document with the sheets, from its beginning.
+fn ods_open(file: u64) -> OdsRows needs { Files } fails { Trouble } {
+    check_zip(file, ".ods")?
+    let z = Zip.open(file)?
+    let i = z.find("content.xml")
+    if z.find("META-INF/manifest.xml") is .Some(m) {
+        let x = Xml.new(z.unzip(m)?)
+        loop { match x.next()? { .End => break, .Open if x.is(b"encryption-data") => fail Trouble { msg: "the file is encrypted with a password, so it cannot be read" }, _ => {} } }
+    }
+    let at = i ?? fail Trouble { msg: if z.find("[Content_Types].xml").is_some() { "this is not .ods but .xlsx, whatever its name says" } else { "there is no spreadsheet in this archive" } }
+    OdsRows { x: Xml.new(z.unzip(at)?) }
+}
 
-pub struct OdsReader { fields: Vec<Field> = [], parts: u64 = 0 }
+struct OdsRows { x: Xml, in_table: bool = false, row: u64 = 0 }
+
+/// Goes to the next sheet and answers its name.
+fn OdsRows.table(mut s: OdsRows) -> Option<str> needs { Files } fails { Trouble } {
+    let deep: u64 = 0
+    while s.in_table {
+        match s.x.next()? {
+            .Open => if s.x.is(b"table") { deep += 1 }
+            .Close => if s.x.is(b"table") { if deep == 0 { s.in_table = false } else { deep -= 1 } }
+            .Text => {}
+            .End => fail Trouble { msg: "a sheet ends in the middle" }
+        }
+    }
+    loop {
+        match s.x.next()? {
+            .End => return .None
+            .Open => if s.x.is(b"table") { s.in_table = true; s.row = 0; return .Some(s.x.attr("name") ?? "") } else if s.x.is(b"tracked-changes") || s.x.is(b"automatic-styles") || s.x.is(b"named-expressions") || s.x.is(b"database-ranges") { s.x.skip()? }
+            _ => {}
+        }
+    }
+}
+
+/// How often something is repeated. Whatever the file says, no more than there is room for.
+fn ods_times(t: [u8], max: u64) -> u64 { std.num.min(std.num.max(read_int(t) ?? 1, 1).to_u64(), max) }
+
+/// The next row of this sheet.
+fn OdsRows.next(mut s: OdsRows, mut l: SheetLine) -> bool needs { Files } fails { Trouble } {
+    if !s.in_table { return false }
+    loop {
+        match s.x.next()? {
+            .Open => if s.x.is(b"table-row") { break } else if !s.x.is(b"table-row-group") && !s.x.is(b"table-header-rows") && !s.x.is(b"table-rows") { s.x.skip()? }
+            .Close => if s.x.is(b"table") { s.in_table = false; return false }
+            .Text => {}
+            .End => fail Trouble { msg: "a sheet ends in the middle" }
+        }
+    }
+    if s.row >= SHEET_ROWS { fail Trouble { msg: "a sheet has more than $SHEET_ROWS rows" } }
+    l.row = s.row
+    l.times = ods_times(s.x.attr("number-rows-repeated") ?? "", SHEET_ROWS - s.row)
+    s.row += l.times
+    let col: u32 = 0
+    loop {
+        match s.x.next()? {
+            .Close => return true
+            .Text => {}
+            .End => fail Trouble { msg: "a sheet ends in the middle of row ${l.row + 1}" }
+            .Open => if s.x.is(b"table-cell") { col = s.cell(col, mut l)? } else if s.x.is(b"covered-table-cell") { col += ods_times(s.x.attr("number-columns-repeated") ?? "", (SHEET_COLS - col).to_u64()).to_u32(); s.x.skip()? } else { s.x.skip()? }
+        }
+    }
+}
+
+/// A cell that has just begun, in column `col`. Answers the column behind it.
+fn OdsRows.cell(mut s: OdsRows, col: u32, mut l: SheetLine) -> u32 needs { Files } fails { Trouble } {
+    let d = s.x.buf.view_of()
+    let (kind, value) = ((0u64, 0u64), (0u64, 0u64))
+    let (times, style, wrong, given) = (1u64, false, false, false)
+    let p = s.x.c
+    while xml_attr(d, mut p, s.x.d) is .Some(t) {
+        let name = d[t.a..t.b]
+        let v = d[t.from..t.to]
+        if name.eq(b"value-type") {
+            // LibreOffice says more in a second attribute of the same name with another prefix.
+            if v.eq(b"error") { wrong = true } else if kind.1 == 0 { kind = (t.from, t.to) }
+        } else if name.eq(b"value") || name.eq(b"date-value") || name.eq(b"time-value") || name.eq(b"boolean-value") || name.eq(b"string-value") { value = (t.from, t.to); given = true
+        } else if name.eq(b"number-columns-repeated") { times = ods_times(v, (std.num.max(SHEET_COLS, col) - col).to_u64()) } else if name.eq(b"style-name") { style = true }
+    }
+    let next = col + times.to_u32()
+    let at = l.text.len()
+    let k = d[kind.0..kind.1]
+    let v = d[value.0..value.1]
+    let c = SheetCell { col, is: .Wrong }
+    let (empty, text) = (k.is_empty(), k.eq(b"string"))
+    if wrong || empty {} else if text { if given { xml_text(v, mut l.text) } } else if k.eq(b"date") {
+        if read_date(v) is .Some(x) { c.is = .Day; c.x = x } else if read_stamp(v, 6, true) is .Some(x) { c.is = .Moment; c.x = x }
+    } else if k.eq(b"time") {
+        if read_duration(v) is .Some(x) { c.is = if x >= 0 && x < SHEET_DAY { .Clock } else { .Span }; c.x = x }
+    } else if k.eq(b"boolean") { c.is = .Bool; c.x = if v.eq(b"true") { 1 } else { 0 } } else if cell_number(col, v, .Number, false) is .Some(x) { c = x } else { c.is = .Blank }
+    s.text(text && !given, mut l.text)?
+    if times == 0 { return col }
+    if empty {
+        // Many formatted cells without a value are one here: that they are there is all that counts.
+        if style { l.cells.push(SheetCell { col, is: .Blank }) }
+        return next
+    }
+    if text && !wrong { l.words(col, at); c = l.cells.pop() ?? c }
+    if (l.text.len() - at) * times > 8 * SHEET_BYTES || l.text.len() > 32 * SHEET_BYTES { fail Trouble { msg: "row ${l.row + 1} has more than 256 MB of text" } }
+    for k in col..next { c.col = k; l.cells.push(c) }
+    next
+}
+
+/// Goes to the end of a cell. With `keep`, adds its paragraphs as lines, with the blanks that have elements of their own.
+fn OdsRows.text(mut s: OdsRows, keep: bool, mut out: std.bytes.Bytes) needs { Files } fails { Trouble } {
+    let deep: u64 = 0
+    let in_p: u64 = 0
+    let any = false
+    loop {
+        match s.x.next()? {
+            .End => fail Trouble { msg: "a sheet ends in the middle of row ${s.row}" }
+            .Close => { if deep == 0 { return }; deep -= 1; if in_p > deep { in_p = 0 } }
+            .Text => if keep && in_p > 0 { ods_words(s.x, mut out) }
+            .Open => {
+                if !keep || s.x.is(b"annotation") || s.x.is(b"frame") || s.x.is(b"table") || s.x.is(b"custom-shape") { s.x.skip()?; continue }
+                deep += 1
+                if in_p == 0 { if s.x.is(b"p") || s.x.is(b"h") { if any { out.push_byte('\n') }; any = true; in_p = deep } }
+                else if s.x.is(b"s") { let n = ods_times(s.x.attr("c") ?? "", 1_048_576); for _ in 0..n { out.push_byte(' ') }; if out.len() > 32 * SHEET_BYTES { fail Trouble { msg: "row ${s.row} has more than 1 GB of text" } } }
+                else if s.x.is(b"tab") { out.push_byte('\t') } else if s.x.is(b"line-break") { out.push_byte('\n') }
+            }
+        }
+    }
+}
+
+/// Blanks that follow each other count as one; for more there are elements.
+fn ods_words(x: Xml, mut out: std.bytes.Bytes) {
+    let was = out.len()
+    x.text(mut out)
+    let d = out.view_range(was, out.len())
+    let same = true
+    for i in 0..d.len() { if d[i] < ' ' || (d[i] == ' ' && i + 1 < d.len() && d[i + 1] == ' ') { same = false; break } }
+    if same { return }
+    let v: Vec<u8> = []
+    for c in d { if c == ' ' || c == '\n' || c == '\t' { if v.len() == 0 || v[v.len() - 1] != ' ' { v.push(' ') } } else { v.push(c) } }
+    out.truncate(was)
+    out.push_bytes(v)
+}
+
+/// A length of time like `PT12H30M05.5S`, in µs.
+fn read_duration(d: [u8]) -> Option<i64> {
+    let neg = d.len() > 0 && d[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i >= d.len() || d[i] != 'P' { return .None }
+    i += 1
+    let sum = wide(0)
+    let time = false
+    while i < d.len() {
+        if d[i] == 'T' { time = true; i += 1; continue }
+        let from = i
+        while i < d.len() && (digit(d[i]) || d[i] == '.' || d[i] == ',') { i += 1 }
+        if i == from || i >= d.len() { return .None }
+        let n = (read_decimal(d[from..i], 30, 6) ?? return .None)
+        let unit: i64 = match d[i] { 'D' if !time => 86_400, 'H' if time => 3600, 'M' if time => 60, 'S' if time => 1, _ => return .None }
+        sum = sum.add(n.mul(wide(unit)) ?? return .None) ?? return .None
+        i += 1
+    }
+    let x = sum.small() ?? return .None
+    .Some(if neg { -x } else { x })
+}
+
+/// The tables in a file.
+pub fn ods_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".ods")?
+    let s = ods_open(file)?
+    let v: Vec<Sheet> = []
+    let names: Vec<str> = []
+    while s.table()? is .Some(name) {
+        names.push(name.clone())
+        if (w.sheet ?? name) != name { continue }
+        let a = sheet_look(w, { mut l => s.next(mut l)? })?.area(w, SheetTexts {})
+        v.push(Sheet { name, fields: a.fields.clone(), rows: a.rows() })
+        if w.sheet.is_some() { return v }
+    }
+    if v.is_empty() {
+        let which = sheets_wanted(names, w)?
+        for i in which { return ods_sheets(file, Options { v: [(if x.0 == "sheet" { (x.0.clone(), Value.Text { v: std.bytes.of_str(names[i]) }) } else { x.clone() }) for x in o.v] })? }
+    }
+    v
+}
+
+pub struct OdsReader { fields: Vec<Field> = [], parts: u64 = 1, file: u64, name: str, area: SheetArea, going: SheetGoing, rows: Vec<OdsRows> = [] }
+
+/// The rows of the sheet `name`.
+fn ods_sheet(file: u64, name: str) -> OdsRows needs { Files } fails { Trouble } {
+    let s = ods_open(file)?
+    while s.table()? is .Some(x) { if x == name { return s } }
+    fail Trouble { msg: "there is no sheet ${quoted(name)}" }
+}
 
 /// Reads the table `sheet`, one of those from `ods_sheets`.
-pub fn OdsReader.open(file: u64, sheet: Sheet, o: Options) -> OdsReader needs { Files } fails { Trouble } { fail Trouble { msg: ".ods cannot be read yet" } }
+pub fn OdsReader.open(file: u64, sheet: Sheet, o: Options) -> OdsReader needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".ods")?
+    let s = ods_sheet(file, sheet.name)?
+    let a = sheet_look(w, { mut l => s.next(mut l)? })?.area(w, SheetTexts {})
+    OdsReader { fields: a.fields.clone(), file, name: sheet.name.clone(), going: SheetGoing.start(a), area: move a }
+}
 
 /// Goes to the beginning of a part.
-pub fn OdsReader.seek(mut r: OdsReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn OdsReader.seek(mut r: OdsReader, part: u64) needs { Files } fails { Trouble } { r.going = SheetGoing.start(r.area); r.rows.clear() }
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn OdsReader.next(mut r: OdsReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn OdsReader.next(mut r: OdsReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.rows.is_empty() { r.rows.push(ods_sheet(r.file, r.name)?) }
+    for x in mut r.rows { return sheet_fill(mut r.going, r.area, SheetTexts {}, want, mut b, { mut l => x.next(mut l)? })? }
+    false
+}
 
-pub struct OdsWriter { file: u64 }
+// ---- Writing
 
-pub fn OdsWriter.open(file: u64, o: Options) -> OdsWriter needs { Files } fails { Trouble } { fail Trouble { msg: ".ods cannot be written yet" } }
+const ODS_NS: str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:number=\"urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:config=\"urn:oasis:names:tc:opendocument:xmlns:config:1.0\" xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\""
+const ODS_KIND: str = "application/vnd.oasis.opendocument.spreadsheet"
+const ODS_LOW: i64 = -719_162       // the first day of the year 1
+
+pub struct OdsWriter { z: ZipOut, m: SheetMake, names: Vec<str> = [], fields: Vec<Field> = [], wish: str = "", waits: bool = false, open: bool = false, row: u64 = 0, wide: Vec<u64> = [], o: Vec<u8> = [] }
+
+pub fn OdsWriter.open(file: u64, o: Options) -> OdsWriter needs { Files } fails { Trouble } {
+    let w = OdsWriter { m: sheet_make(o, ".ods", SHEET_ROWS, SHEET_COLS.to_u64())?, z: ZipOut.open(file) }
+    // The first entry says what the file is, at a place where everybody can see it.
+    w.z.plain("mimetype", std.bytes.of_str(ODS_KIND))?
+    w.z.entry("META-INF/manifest.xml", "$XML_HEAD<manifest:manifest $ODS_NS manifest:version=\"1.2\"><manifest:file-entry manifest:full-path=\"/\" manifest:version=\"1.2\" manifest:media-type=\"$ODS_KIND\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/><manifest:file-entry manifest:full-path=\"settings.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>")?
+    w.z.begin("content.xml")
+    let day = "<number:year number:style=\"long\"/><number:text>-</number:text><number:month number:style=\"long\"/><number:text>-</number:text><number:day number:style=\"long\"/>"
+    let styles = ""
+    for i in 0u64..4 {
+        let time = "<number:hours number:style=\"long\"/><number:text>:</number:text><number:minutes number:style=\"long\"/><number:text>:</number:text><number:seconds number:style=\"long\"${if i % 2 == 1 { " number:decimal-places=\"3\"" } else { "" }}/>"
+        styles.push(if i < 2 { "<number:date-style style:name=\"N${i + 1}\">$day<number:text> </number:text>$time</number:date-style>" } else { "<number:time-style style:name=\"N${i + 1}\">$time</number:time-style>" })
+    }
+    for k in 0u64..39 { styles.push("<number:number-style style:name=\"D$k\"><number:number number:decimal-places=\"$k\" number:min-decimal-places=\"$k\" number:min-integer-digits=\"1\"/></number:number-style><style:style style:name=\"d$k\" style:family=\"table-cell\" style:data-style-name=\"D$k\"/>") }
+    for k in 0u64..5 { styles.push("<style:style style:name=\"n$k\" style:family=\"table-cell\" style:data-style-name=\"N$k\"/>") }
+    for k in 8u64..61 { styles.push("<style:style style:name=\"w$k\" style:family=\"table-column\"><style:table-column-properties style:column-width=\"${k * 21 / 100}.${k * 21 / 10 % 10}${k * 21 % 10}cm\"/></style:style>") }
+    w.o.push_str("$XML_HEAD<office:document-content $ODS_NS office:version=\"1.2\"><office:automatic-styles><number:date-style style:name=\"N0\">$day</number:date-style>$styles<style:style style:name=\"head\" style:family=\"table-cell\"><style:text-properties fo:font-weight=\"bold\"/></style:style><style:style style:name=\"none\" style:family=\"table-cell\"/></office:automatic-styles><office:body><office:spreadsheet>")
+    w
+}
 
 /// Begins a table.
-pub fn OdsWriter.sheet(mut w: OdsWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn OdsWriter.sheet(mut w: OdsWriter, s: Sheet) needs { Files } fails { Trouble } {
+    w.close()?
+    w.m.check_cols(s.fields.len())?
+    w.fields = s.fields.clone()
+    w.wish = s.name.clone()
+    w.waits = true
+}
 
-pub fn OdsWriter.add(mut w: OdsWriter, b: Batch) needs { Files } fails { Trouble } {}
+fn OdsWriter.begin(mut w: OdsWriter) {
+    w.names.push(w.m.next_name(w.wish))
+    w.o.push_str("<table:table table:name=\"")
+    push_xml(mut w.o, w.names[w.names.len() - 1], false)
+    w.o.push_str("\">")
+    for k in w.wide { w.o.push_str("<table:table-column table:style-name=\"w$k\"/>") }
+    if w.wide.is_empty() { w.o.push_str("<table:table-column/>") }
+    w.row = 0
+    if w.m.header && !w.fields.is_empty() {
+        w.o.push_str("<table:table-row>")
+        for f in w.fields { w.o.push_str("<table:table-cell table:style-name=\"head\" office:value-type=\"string\">"); push_paragraphs(mut w.o, f.name); w.o.push_str("</table:table-cell>") }
+        w.o.push_str("</table:table-row>")
+        w.row = 1
+    }
+    w.open = true
+}
+
+/// Text as paragraphs, with an element for whatever blanks would not be kept.
+fn push_paragraphs(mut o: Vec<u8>, d: [u8]) {
+    o.push_bytes(b"<text:p>")
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c != '\n' && c != '\t' && c != '\r' && (c != ' ' || (i > from && i + 1 < d.len() && d[i + 1] != ' ' && d[i + 1] != '\n')) { i += 1; continue }
+        push_xml(mut o, d[from..i], false)
+        i += 1
+        if c == ' ' {
+            let n: u64 = 1
+            while i < d.len() && d[i] == ' ' { i += 1; n += 1 }
+            o.push_str(if n == 1 { "<text:s/>" } else { "<text:s text:c=\"$n\"/>" })
+        } else if c == '\t' { o.push_bytes(b"<text:tab/>") } else {
+            if c == '\r' && i < d.len() && d[i] == '\n' { i += 1 }
+            o.push_bytes(b"</text:p><text:p>")
+        }
+        from = i
+    }
+    push_xml(mut o, d[from..d.len()], false)
+    o.push_bytes(b"</text:p>")
+}
+
+fn OdsWriter.close(mut w: OdsWriter) needs { Files } fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .None, w.m.header); w.begin(); w.waits = false }
+    if !w.open { return }
+    if w.row == 0 { w.o.push_str("<table:table-row><table:table-cell/></table:table-row>") }
+    w.o.push_str("</table:table>")
+    w.z.add(w.o)?
+    w.o.clear()
+    w.open = false
+}
+
+pub fn OdsWriter.add(mut w: OdsWriter, b: Batch) needs { Files } fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .Some(b), w.m.header); w.begin(); w.waits = false }
+    if b.n > 0 && w.fields.is_empty() { fail Trouble { msg: "a table without columns cannot be written" } }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..b.n {
+        if w.row == w.m.limit { if !w.m.split { fail w.m.full() }; w.close()?; w.begin() }
+        w.row += 1
+        w.o.push_bytes(b"<table:table-row>")
+        let none: u64 = 0       // so many cells without a value are waiting
+        for j in 0..b.cols.len() {
+            let p = b.cols[j].sheet_cell(i, ODS_LOW)
+            if p.is == .None { none += 1; continue }
+            if none > 0 { w.empty(none, false); none = 0 }
+            match p.is {
+                .Int | .Real | .Decimal => {
+                    if p.is == .Decimal { w.o.push_str("<table:table-cell table:style-name=\"d${b.cols[j].type.scale}\"") } else { w.o.push_bytes(b"<table:table-cell") }
+                    w.o.push_bytes(b" office:value-type=\"float\" office:value=\"")
+                    let at = w.o.len()
+                    if p.is == .Int { w.o.push_i64(p.x) } else if p.is == .Real { push_sheet_number(mut w.o, p.r) } else { w.o.push_bytes(b.cols[j].sheet_text(i, mut buf)) }
+                    // Some only look at what is shown.
+                    buf.clear()
+                    buf.push_bytes(w.o.view_range(at, w.o.len()))
+                    w.o.push_bytes(b"\"><text:p>")
+                    w.o.push_bytes(buf)
+                }
+                .Bool => w.o.push_bytes(if p.x != 0 { b"<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"><text:p>TRUE"[..] } else { b"<table:table-cell office:value-type=\"boolean\" office:boolean-value=\"false\"><text:p>FALSE"[..] })
+                .Day | .Moment => {
+                    w.o.push_str(if p.is == .Day { "<table:table-cell table:style-name=\"n0\"" } else if p.x % 1_000_000 == 0 { "<table:table-cell table:style-name=\"n1\"" } else { "<table:table-cell table:style-name=\"n2\"" })
+                    w.o.push_bytes(b" office:value-type=\"date\" office:date-value=\"")
+                    buf.clear()
+                    if p.is == .Day { push_date(mut buf, p.x) } else { push_stamp(mut buf, p.x, 6) }
+                    let at = w.o.len()
+                    w.o.push_bytes(buf)
+                    if p.is == .Moment { let t = w.o.slice_mut(at, w.o.len()); t[10] = 'T' }
+                    w.o.push_bytes(b"\"><text:p>")
+                    w.o.push_bytes(buf)
+                }
+                .Clock => {
+                    let s = p.x / 1_000_000
+                    w.o.push_str("<table:table-cell table:style-name=\"${if p.x % 1_000_000 == 0 { "n3" } else { "n4" }}\" office:value-type=\"time\" office:time-value=\"PT${s / 3600}H${s / 60 % 60}M")
+                    buf.clear()
+                    push_time(mut buf, p.x, 6)
+                    w.o.push_bytes(buf.view_range(6, buf.len()))
+                    w.o.push_bytes(b"S\"><text:p>")
+                    w.o.push_bytes(buf)
+                }
+                _ => {
+                    w.o.push_bytes(b"<table:table-cell office:value-type=\"string\">")
+                    push_paragraphs(mut w.o, b.cols[j].sheet_text(i, mut buf))
+                    w.o.push_bytes(b"</table:table-cell>")
+                    continue
+                }
+            }
+            w.o.push_bytes(b"</text:p></table:table-cell>")
+        }
+        if none > 0 { w.empty(none, none == b.cols.len()) }
+        w.o.push_bytes(b"</table:table-row>")
+        if w.o.len() >= SHEET_PIECE { w.z.add(w.o)?; w.o.clear() }
+    }
+}
+
+/// `n` cells without a value. In a row that has nothing else they get a style, so that the row is not taken for the end of the table.
+fn OdsWriter.empty(mut w: OdsWriter, n: u64, all: bool) {
+    w.o.push_bytes(b"<table:table-cell")
+    if all { w.o.push_bytes(b" table:style-name=\"none\"") }
+    if n > 1 { w.o.push_str(" table:number-columns-repeated=\"$n\"") }
+    w.o.push_bytes(b"/>")
+}
 
 /// Without this the file is not complete.
-pub fn OdsWriter.finish(mut w: OdsWriter) needs { Files } fails { Trouble } {}
+pub fn OdsWriter.finish(mut w: OdsWriter) needs { Files } fails { Trouble } {
+    if w.names.is_empty() && !w.waits { w.waits = true }
+    w.close()?
+    w.z.add(b"</office:spreadsheet></office:body></office:document-content>")?
+    w.z.end()?
+    w.o.push_str("$XML_HEAD<office:document-settings $ODS_NS office:version=\"1.2\"><office:settings><config:config-item-set config:name=\"ooo:view-settings\"><config:config-item-map-indexed config:name=\"Views\"><config:config-item-map-entry><config:config-item config:name=\"ViewId\" config:type=\"string\">view1</config:config-item><config:config-item-map-named config:name=\"Tables\">")
+    for n in w.names {
+        w.o.push_str("<config:config-item-map-entry config:name=\"")
+        push_xml(mut w.o, n, false)
+        w.o.push_str("\">")
+        if w.m.header { for x in [("VerticalSplitMode", "short", 2u64), ("VerticalSplitPosition", "int", 1), ("ActiveSplitRange", "short", 2), ("PositionTop", "int", 0), ("PositionBottom", "int", 1)] { w.o.push_str("<config:config-item config:name=\"${x.0}\" config:type=\"${x.1}\">${x.2}</config:config-item>") } }
+        w.o.push_str("</config:config-item-map-entry>")
+    }
+    w.o.push_str("</config:config-item-map-named></config:config-item-map-entry></config:config-item-map-indexed></config:config-item-set></office:settings></office:document-settings>")
+    w.z.entry("settings.xml", w.o)?
+    w.z.finish()?
+}

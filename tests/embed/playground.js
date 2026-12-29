@@ -38,6 +38,14 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await ask("SET mine 1", /^OK$/);
     await ask("NONSENSE", /unknown command/);
 
+    // Files are asked by the engine in the page.
+    await page.click('a[href="#sql"]');
+    await page.setInputFiles("#b-file", { name: "people.csv", mimeType: "text/csv", buffer: Buffer.from("name,age\nAna,41\nBo,1\n") });
+    await page.locator("#b-tree", { hasText: "people.csv" }).waitFor();
+    await page.click('#b-tabs button[aria-label="New query"]');
+    await page.fill("#b-text", "SELECT sum(age) AS years FROM 'people.csv'"); await page.press("#b-text", "Control+Enter");
+    await page.locator("#b-got", { hasText: "42" }).waitFor();
+
     await page.click('a[href="#activity"]');
     await page.locator("#commands td", { hasText: "PTTL" }).waitFor();
     eq(await page.locator("#trouble").isVisible(), false);

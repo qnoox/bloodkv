@@ -1,0 +1,313 @@
+/// Writes a table as Parquet: one row group after the other, and what is in them at the end.
+namespace tables
+
+/// How a column is taken apart. The same as `PqPlan`, for the other direction.
+struct PqCut { shape: PqShape, leaf: u64 = 0, def: u8 = 0, rep: u8 = 0, must: bool = false, kids: Vec<PqCut> = [] }
+
+pub struct ParquetWriter {
+    file: u64
+    way: PqWay
+    size: u64               // rows in a group
+    bytes: u64              // or so much memory
+    meta: Vec<(Vec<u8>, Vec<u8>)>
+    schema: PqOut = PqOut {}
+    names: u64 = 0          // entries of the schema
+    cuts: Vec<PqCut> = []
+    sinks: Vec<PqSink> = []
+    at: u64 = 0
+    rows: u64 = 0
+    all: u64 = 0
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    count: u64 = 0
+    desk: PqDesk = PqDesk {}
+    open: bool = false
+}
+
+/// The value of an option as bytes: text as it is, everything else as it is shown.
+fn pq_option_bytes(v: Value) -> Vec<u8> fails { Trouble } {
+    match v {
+        .Text { v: x } => x.clone()
+        .Int { v: x } => std.bytes.of_str("$x")
+        .Real { v: x } => { let o = std.bytes.Bytes.new(); push_real(mut o, x, false); o.into_vec() }
+        .Wide { v: x } => { let o = std.bytes.Bytes.new(); x.push(mut o); o.into_vec() }
+        _ => fail Trouble { msg: "kv_metadata takes names and texts" }
+    }
+}
+
+/// `file` is empty.
+pub fn ParquetWriter.open(file: u64, o: Options) -> ParquetWriter needs { Files } fails { Trouble } {
+    o.only("Parquet", ["compression", "codec", "compression_level", "row_group_size", "chunk_size", "row_group_size_bytes", "parquet_version", "dictionary_size_limit", "string_dictionary_page_size_limit", "write_bloom_filter", "bloom_filter_false_positive_ratio", "kv_metadata"])?
+    let way = PqWay {}
+    for name in ["compression", "codec"] {
+        if o.text(name)? is .Some(x) {
+            let found = false
+            for c in [("uncompressed", PQ_PLAIN), ("none", PQ_PLAIN), ("snappy", PQ_SNAPPY), ("gzip", PQ_GZIP), ("brotli", PQ_BROTLI), ("zstd", PQ_ZSTD), ("lz4", PQ_LZ4_RAW), ("lz4_raw", PQ_LZ4_RAW)] { if same_word(x, c.0) { way.codec = c.1; found = true } }
+            if !found { fail Trouble { msg: "$name is one of uncompressed, brotli, gzip, snappy, lz4, lz4_raw and zstd, not $x" } }
+        }
+    }
+    if o.count("compression_level")? is .Some(x) {
+        if way.codec != PQ_ZSTD { fail Trouble { msg: "compression_level is only for zstd" } }
+        if x < -131_072 || x > 22 { fail Trouble { msg: "compression_level goes from -131072 to 22" } }
+        way.level = x
+    }
+    if way.codec == PQ_GZIP { way.level = 6 }
+    if o.text("parquet_version")? is .Some(x) { if same_word(x, "v2") { way.two = true } else if !same_word(x, "v1") { fail Trouble { msg: "parquet_version is v1 or v2" } } }
+    let size: i64 = o.count("row_group_size")? ?? o.count("chunk_size")? ?? 122_880
+    if size < 0 { fail Trouble { msg: "row_group_size is a number of rows" } }
+    if o.count("dictionary_size_limit")? is .Some(x) { way.words = .Some(std.num.min(std.num.max(x, 0), 16_777_216).to_u64()) }
+    if o.count("string_dictionary_page_size_limit")? is .Some(x) { if x < 1 || x > 2_000_000_000 { fail Trouble { msg: "string_dictionary_page_size_limit goes from 1 to 2000000000" } }; way.word_bytes = x.to_u64() }
+    way.bloom = o.flag("write_bloom_filter")? ?? true
+    if o.get("bloom_filter_false_positive_ratio") is .Some(x) {
+        way.bloom_miss = match x { .Real { v } => v, .Text { v } => read_real(v) ?? 0.0, _ => 0.0 }
+        if !(way.bloom_miss > 0.0 && way.bloom_miss < 1.0) { fail Trouble { msg: "bloom_filter_false_positive_ratio is a number between 0 and 1" } }
+    }
+    let bytes: u64 = 536_870_912
+    if o.get("row_group_size_bytes") is .Some(x) { bytes = match x { .Int { v } => std.num.max(v, 1).to_u64(), .Text { v } => pq_size(v) ?? fail Trouble { msg: "row_group_size_bytes is a size like 128MB" }, _ => fail Trouble { msg: "row_group_size_bytes is a size like 128MB" } } }
+    let meta: Vec<(Vec<u8>, Vec<u8>)> = []
+    if o.get("kv_metadata") is .Some(x) {
+        if x is .Many { v } {
+            for p in v { if p is .Many { v: q } { if q.len() == 2 { meta.push((pq_option_bytes(q[0])?, pq_option_bytes(q[1])?)); continue } }; fail Trouble { msg: "kv_metadata takes names and texts" } }
+        } else { fail Trouble { msg: "kv_metadata takes names and texts" } }
+    }
+    ParquetWriter { file, way, size: std.num.max(size, 1).to_u64(), bytes, meta: move meta }
+}
+
+/// `128MB`, `1 GiB`.
+fn pq_size(d: [u8]) -> Option<u64> {
+    let t = trimmed(d)
+    let n: u64 = 0
+    while n < t.len() && ((t[n] >= '0' && t[n] <= '9') || t[n] == '.') { n += 1 }
+    let x = read_real(t[0..n]) ?? return .None
+    let unit = trimmed(t[n..t.len()])
+    let units: [(str, f64); 8] = [("", 1.0), ("b", 1.0), ("kb", 1e3), ("mb", 1e6), ("gb", 1e9), ("kib", 1024.0), ("mib", 1_048_576.0), ("gib", 1_073_741_824.0)]
+    for u in units { if same_word(unit, u.0) { return .Some(std.num.max((x * u.1).to_u64(), 1)) } }
+    .None
+}
+
+/// Begins a table.
+pub fn ParquetWriter.sheet(mut w: ParquetWriter, s: Sheet) needs { Files } fails { Trouble } {
+    if w.open { fail Trouble { msg: "a Parquet file holds only one table" } }
+    if s.fields.is_empty() { fail Trouble { msg: "a table without columns cannot be written to Parquet" } }
+    w.open = true
+    Files.write(w.file, 0, b"PAR1")?
+    w.at = 4
+    let kids = s.fields.len().to_i64()
+    w.element(PqNode { name: "schema", rep: -1, kids })
+    for f in s.fields { let c = w.cut(f.name, f.type, [], 0, 0, false)?; w.cuts.push(move c) }
+}
+
+/// An entry of the schema. What is below zero is not there.
+struct PqNode { name: str, rep: i64 = 1, kids: i64 = 0, phys: i64 = -1, size: i64 = -1, old: i64 = -1, scale: i64 = -1, width: i64 = -1, logic: i64 = -1, utc: bool = false, unit: i64 = 0 }
+
+fn ParquetWriter.element(mut w: ParquetWriter, e: PqNode) {
+    w.names += 1
+    w.schema.next()
+    if e.phys >= 0 { w.schema.i32(1, e.phys) }
+    if e.size >= 0 { w.schema.i32(2, e.size) }
+    if e.rep >= 0 { w.schema.i32(3, e.rep) }
+    w.schema.text(4, e.name)
+    if e.kids > 0 { w.schema.i32(5, e.kids) }
+    if e.old >= 0 { w.schema.i32(6, e.old) }
+    if e.scale >= 0 { w.schema.i32(7, e.scale); w.schema.i32(8, e.width) }
+    if e.logic >= 0 {
+        w.schema.open(10)
+        w.schema.open(e.logic)
+        if e.logic == 5 { w.schema.i32(1, e.scale); w.schema.i32(2, e.width) }
+        if e.logic == 7 || e.logic == 8 { w.schema.flag(1, e.utc); w.schema.open(2); w.schema.open(e.unit); w.schema.end(); w.schema.end() }
+        w.schema.end()
+        w.schema.end()
+    }
+    w.schema.end()
+}
+
+/// Writes the schema of a column, and makes the sinks for its leaves. `def` and `rep` are the levels around it.
+fn ParquetWriter.cut(mut w: ParquetWriter, name: str, t: Type, path: [str], def: u8, rep: u8, must: bool) -> PqCut fails { Trouble } {
+    if path.len() > 60 { fail Trouble { msg: "$name is nested deeper than 60 levels" } }
+    let here: Vec<str> = std.slice.to_vec(path)
+    here.push(name.clone())
+    let d = if must { def } else { def + 1 }
+    let r: i64 = if must { 0 } else { 1 }
+    match t.kind {
+        .Struct | .Union => {
+            let c = PqCut { shape: .Record, def: d, rep, must }
+            if t.kids.is_empty() { fail Trouble { msg: "$name is a struct without fields, which Parquet cannot hold" } }
+            w.element(PqNode { name: name.clone(), rep: r, kids: t.kids.len().to_i64() + (if t.kind == .Union { 1 } else { 0 }) })
+            if t.kind == .Union { let k = w.cut("", of(.U8), here, d, rep, false)?; c.kids.push(move k) }
+            for f in t.kids { let k = w.cut(f.name, f.type, here, d, rep, false)?; c.kids.push(move k) }
+            c
+        }
+        .List | .Array => {
+            w.element(PqNode { name: name.clone(), rep: r, kids: 1, old: 3, logic: 3 })
+            w.element(PqNode { name: "list", rep: 2, kids: 1 })
+            here.push("list")
+            let k = w.cut("element", t.kids[0].type, here, d + 1, rep + 1, false)?
+            PqCut { shape: .Many, def: d, rep: rep + 1, must, kids: [move k] }
+        }
+        .Map => {
+            w.element(PqNode { name: name.clone(), rep: r, kids: 1, old: 1, logic: 2 })
+            w.element(PqNode { name: "key_value", rep: 2, kids: 2 })
+            here.push("key_value")
+            let k = w.cut("key", t.kids[0].type, here, d + 1, rep + 1, true)?
+            let v = w.cut("value", t.kids[1].type, here, d + 1, rep + 1, false)?
+            PqCut { shape: .Many, def: d, rep: rep + 1, must, kids: [PqCut { shape: .Record, def: d + 1, rep: rep + 1, must: true, kids: [move k, move v] }] }
+        }
+        _ => {
+            let s = pq_sink(t, move here, d, rep, must)
+            let e = PqNode { name: name.clone(), rep: r, phys: s.phys, size: if s.phys == PQ_FIXED { s.size.to_i64() } else { -1 } }
+            match t.kind {
+                .Nothing => { e.logic = 11 }
+                .I8 => { e.old = 15 }
+                .I16 => { e.old = 16 }
+                .I32 => { e.old = 17 }
+                .I64 => { e.old = 18 }
+                .U8 => { e.old = 11 }
+                .U16 => { e.old = 12 }
+                .U32 => { e.old = 13 }
+                .U64 => { e.old = 14 }
+                .Decimal => { e.old = 5; e.scale = t.scale.to_i64(); e.width = t.width.to_i64(); e.logic = 5 }
+                .Text | .Bits | .Enum => { e.old = 0; e.logic = 1 }
+                .Json => { e.old = 19; e.logic = 12 }
+                .Uuid => { e.logic = 14 }
+                .Date => { e.old = 6; e.logic = 6 }
+                .Time => { e.old = 8; e.logic = 7; e.unit = 2 }
+                .TimeTz => { e.old = 8; e.logic = 7; e.unit = 2; e.utc = true }
+                .TimeNs => { e.logic = 7; e.unit = 3 }
+                .StampS | .Stamp => { e.old = 10; e.logic = 8; e.unit = 2 }
+                .StampMs => { e.old = 9; e.logic = 8; e.unit = 1 }
+                .StampNs => { e.logic = 8; e.unit = 3 }
+                .StampTz => { e.old = 10; e.logic = 8; e.unit = 2; e.utc = true }
+                .Interval => { e.old = 21 }
+                _ => {}
+            }
+            w.element(e)
+            w.sinks.push(move s)
+            PqCut { shape: .Leaf, leaf: w.sinks.len() - 1, def: d, rep, must }
+        }
+    }
+}
+
+/// Takes a column apart. Beyond the leaves the levels are put together on the way down.
+fn pq_cut_up(p: PqCut, c: Col, r: PqRows, mut sinks: Vec<PqSink>) fails { Trouble } {
+    match p.shape {
+        .Leaf => sinks[p.leaf].rows(c, r)?
+        .Record => {
+            let q = PqRows { rep: r.rep.clone() }
+            q.at.reserve(r.at.len())
+            for i in 0..r.at.len() {
+                let k = r.at[i]
+                if k == PQ_NONE { q.at.push(k); q.def.push(r.def[i]) } else if !p.must && c.is_null(k.to_u64()) { q.at.push(PQ_NONE); q.def.push(p.def - 1) } else { q.at.push(k); q.def.push(p.def) }
+            }
+            if c.type.kind != .Union { for i in 0..p.kids.len() { pq_cut_up(p.kids[i], c.kids[i], q, mut sinks)? }; return }
+            // Of a union only the member that counts is there.
+            let tags = Col.new(of(.U8))
+            for i in 0..c.n { tags.push_int(if c.is_null(i) { 0 } else { c.ints[i] }) }
+            pq_cut_up(p.kids[0], tags, q, mut sinks)?
+            for m in 0..c.kids.len() {
+                let some = PqRows { rep: r.rep.clone() }
+                for i in 0..q.at.len() {
+                    let k = q.at[i]
+                    if k != PQ_NONE && c.ints[k.to_u64()] == m.to_i64() { some.at.push(k); some.def.push(p.def) } else { some.at.push(PQ_NONE); some.def.push(if k == PQ_NONE { q.def[i] } else { p.def }) }
+                }
+                pq_cut_up(p.kids[m + 1], c.kids[m], some, mut sinks)?
+            }
+        }
+        .Many => {
+            let q = PqRows {}
+            for i in 0..r.at.len() {
+                let k = r.at[i]
+                if k == PQ_NONE { q.at.push(k); q.def.push(r.def[i]); q.rep.push(r.rep[i]); continue }
+                if !p.must && c.is_null(k.to_u64()) { q.at.push(PQ_NONE); q.def.push(p.def - 1); q.rep.push(r.rep[i]); continue }
+                let s = c.spans[k.to_u64()]
+                if s.len == 0 { q.at.push(PQ_NONE); q.def.push(p.def); q.rep.push(r.rep[i]) }
+                for j in 0..s.len { q.at.push(s.at + j); q.def.push(p.def + 1); q.rep.push(if j == 0 { r.rep[i] } else { p.rep }) }
+            }
+            pq_cut_up(p.kids[0], c.kids[0], q, mut sinks)?
+        }
+    }
+}
+
+pub fn ParquetWriter.add(mut w: ParquetWriter, b: Batch) needs { Files } fails { Trouble } {
+    if b.n == 0 { return }
+    let r = PqRows {}
+    for i in 0..w.cuts.len() {
+        if w.cuts[i].shape == .Leaf { w.sinks[w.cuts[i].leaf].flat(b.cols[i])?; continue }
+        if r.at.is_empty() { for k in 0..b.n { r.at.push(k.to_u32()) }; r.def = Vec.filled(b.n, 0); r.rep = Vec.filled(b.n, 0) }
+        pq_cut_up(w.cuts[i], b.cols[i], r, mut w.sinks)?
+    }
+    w.rows += b.n
+    let much: u64 = 0
+    for s in w.sinks { much += s.weight() }
+    if w.rows >= w.size || much >= w.bytes { w.flush()? }
+}
+
+fn ParquetWriter.put(mut w: ParquetWriter, d: [u8]) needs { Files } fails { Trouble } { Files.write(w.file, w.at, d)?; w.at += d.len() }
+
+/// Writes the rows that are there as a row group.
+fn ParquetWriter.flush(mut w: ParquetWriter) needs { Files } fails { Trouble } {
+    if w.rows == 0 { return }
+    let made: Vec<PqMade> = []
+    let begin = w.at
+    let packed: u64 = 0
+    let unpacked: u64 = 0
+    let out: Vec<u8> = []
+    for i in 0..w.sinks.len() {
+        out.clear()
+        let m = w.sinks[i].write(w.way, w.at, mut w.desk, mut out)?
+        w.put(out)?
+        packed += m.packed
+        unpacked += m.unpacked
+        made.push(move m)
+        w.sinks[i].clear()
+    }
+    let g = PqOut {}
+    g.list(1, made.len(), 12)
+    for m in mut made {
+        if m.bloom.len() > 0 { m.meta.i64(14, w.at.to_i64()); m.meta.i32(15, m.bloom.len().to_i64()); w.put(m.bloom)? }
+        g.next()
+        g.i64(2, 0)
+        g.open(3)
+        g.o.push_bytes(m.meta.o)
+        g.end()
+        g.i64(4, w.at.to_i64())
+        g.i32(5, m.offsets.len().to_i64())
+        w.put(m.offsets)?
+        if m.limits.len() > 0 { g.i64(6, w.at.to_i64()); g.i32(7, m.limits.len().to_i64()); w.put(m.limits)? }
+        g.end()
+    }
+    g.i64(2, unpacked.to_i64())
+    g.i64(3, w.rows.to_i64())
+    g.i64(5, begin.to_i64())
+    g.i64(6, packed.to_i64())
+    if w.count < 32_768 { g.head(7, 4); g.uint(pq_zig(w.count.to_i64())) }
+    g.end()
+    w.groups.push_bytes(g.o)
+    w.count += 1
+    w.all += w.rows
+    w.rows = 0
+}
+
+/// Without this the file is not complete.
+pub fn ParquetWriter.finish(mut w: ParquetWriter) needs { Files } fails { Trouble } {
+    if !w.open { fail Trouble { msg: "there is no table to write to the Parquet file" } }
+    w.flush()?
+    let f = PqOut {}
+    f.i32(1, if w.way.two { 2 } else { 1 })
+    f.list(2, w.names, 12)
+    f.o.push_bytes(w.schema.o)
+    f.i64(3, w.all.to_i64())
+    f.list(4, w.count, 12)
+    f.o.push_bytes(w.groups)
+    if w.meta.len() > 0 {
+        f.list(5, w.meta.len(), 12)
+        for m in w.meta { f.next(); f.text(1, m.0); f.text(2, m.1); f.end() }
+    }
+    f.text(6, "BloodKV")
+    f.list(7, w.sinks.len(), 12)
+    for _ in 0..w.sinks.len() { f.next(); f.open(1); f.end(); f.end() }
+    f.end()
+    if f.o.len() > 2_000_000_000 { fail Trouble { msg: "the Parquet file has too many row groups" } }
+    let n = f.o.len()
+    f.o.push_u32_le(n.to_u32())
+    f.o.push_bytes(b"PAR1")
+    w.put(f.o)?
+}

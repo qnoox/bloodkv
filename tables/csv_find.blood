@@ -1,0 +1,343 @@
+/// Finds out how a CSV file is written: what separates its values, what they are quoted with, whether the first line has
+/// the names of the columns, and what types they have.
+///
+/// Every way to read it that is common is tried on the first rows. The best one gives rows of the same length, as many
+/// and as long as possible, and leaves out as little as possible at the top. What is right in the end is what DuckDB answers.
+namespace tables
+
+/// What was found out.
+struct CsvFound {
+    way: CsvWay
+    ends: u8 = 0            // how lines end, like CsvRows.ends
+    begin: u64 = 0          // where the first row of values is in the text
+    skip: u64 = 0           // lines above the names
+    header: bool = false
+    fields: Vec<Field> = []
+    date: str = ""          // the form of the dates, if it is not the usual one
+    stamp: str = ""
+}
+
+/// How well a way to read the file fits.
+struct CsvTry { way: CsvWay, rows: CsvRows, cols: u64, good: u64, pad: u64, head: u64 }
+
+/// The text that is looked at: its beginning, and the reader for more.
+struct CsvSample { d: std.bytes.Bytes, all: bool, t: TextIn }
+
+fn csv_sample(file: u64, o: Options, a: CsvAsk) -> CsvSample needs { Files } fails { Trouble } {
+    let t = TextIn.open(file, o)?
+    let d = std.bytes.Bytes.new()
+    let want = std.num.min(a.sample, 20_480) + 1 + (a.skip ?? 0)
+    let lines: u64 = 0
+    let all = false
+    while lines <= want && d.len() < 67_108_864 {
+        let was = d.len()
+        if !t.more(mut d)? { all = true; break }
+        for c in d.view_range(was, d.len()) { if c == '\n' || c == '\r' { lines += 1 } }
+    }
+    CsvSample { d: move d, all, t: move t }
+}
+
+/// Where line `n` begins.
+fn after_lines(d: [u8], n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 0..n {
+        while at < d.len() && d[at] != '\n' && d[at] != '\r' { at += 1 }
+        if at >= d.len() { return at }
+        if d[at] == '\r' && at + 1 < d.len() && d[at + 1] == '\n' { at += 1 }
+        at += 1
+    }
+    at
+}
+
+fn has(d: [u8], c: u8) -> bool { for x in d { if x == c { return true } }; false }
+
+/// The ways to try, in the order of what is preferred.
+fn CsvAsk.ways(a: CsvAsk, d: [u8]) -> Vec<CsvWay> {
+    let quotes: Vec<(u8, u8)> = []
+    for q in [0u8, '"', '\''] {
+        for e in [0u8, q, if q == '"' { '\'' } else { '"' }, '\\'] {
+            if q == 0 && e != 0 { continue }
+            if a.quote is .Some(x) { if x != q { continue } } else if q != 0 && !has(d, q) { continue }
+            if a.escape is .Some(x) { if x != e && !(q == 0 && a.quote.is_none()) { continue } } else if e != 0 && e != q && !has(d, e) { continue }
+            quotes.push((q, e))
+        }
+    }
+    // Something else than what is common was asked for.
+    if quotes.is_empty() { let q = a.quote ?? '"'; quotes.push((q, a.escape ?? 0)); if a.escape.is_none() { quotes.push((q, q)); quotes.push((q, '\\')) } }
+    let r: Vec<CsvWay> = []
+    let delims: Vec<str> = []
+    if a.delim is .Some(t) { delims.push(t.clone()) } else { for t in [",", "|", ";", "\t"] { if has(d, t.byte(0)) || t == "," || a.quote.is_some() { delims.push(t.clone()) } }; for t in [",", "|", ";", "\t"] { if !has(d, t.byte(0)) && t != "," { delims.push(t.clone()); break } } }
+    for q in quotes {
+        for t in delims {
+            for mark in [0u8, '#'] {
+                if (a.comment.is_some() && mark != 0) || (mark != 0 && !has(d, mark)) { continue }
+                let c = a.comment ?? mark
+                let b: [u8] = t
+                if b[0] == q.0 || (q.1 != 0 && b[0] == q.1) || (c != 0 && (c == q.0 || c == q.1 || c == b[0])) { continue }
+                r.push(CsvWay { delim: b[0], more: std.slice.to_vec(b[1..b.len()]), quote: q.0, escape: q.1, comment: c, strict: a.strict, max_line: a.max_line })
+            }
+        }
+    }
+    r
+}
+
+/// The number of values in row `i`; an empty line has 1 as well.
+@inline
+fn CsvRows.width(r: CsvRows, i: u64) -> u64 { (r.first[i + 1] - r.first[i]).to_u64() }
+/// Whether a line has nothing in it.
+fn CsvRows.hollow(r: CsvRows, i: u64) -> bool { r.width(i) == 1 && cell_len(r.cells[r.first[i].to_u64()]) == 0 && r.cells[r.first[i].to_u64()] & QUOTED == 0 }
+/// Whether its last value is empty: some programs write a delimiter at the end of each line.
+fn CsvRows.loose_end(r: CsvRows, i: u64) -> bool { let k = r.first[i + 1].to_u64(); r.width(i) > 1 && cell_len(r.cells[k - 1]) == 0 && r.cells[k - 1] & QUOTED == 0 }
+
+/// Looks at the rows of one way to read it. Nothing when they do not fit together.
+fn CsvAsk.judge(a: CsvAsk, move way: CsvWay, move r: CsvRows) -> Option<CsvTry> {
+    if r.fault != .Fine && (r.fault != .Long || !a.pass) { return .None }
+    if r.open { return .None }
+    if a.strict && r.ends != 0 && r.ends & (r.ends - 1) != 0 { return .None }
+    if a.strict && a.ends != 0 && r.ends != a.ends { return .None }
+    let want = a.cols.len()
+    let cols: u64 = 0
+    let good: u64 = 0
+    let pad: u64 = 0
+    let head: u64 = 0
+    let notes: u64 = 0      // lines with a comment
+    let empty: u64 = 0
+    let odd = false
+    let run: u64 = 0        // since where all lines end with a delimiter
+    if a.pass && !a.pad {
+        // With rows left out, the length that most of them have is right.
+        let seen: Map<u64, u64> = Map.new()
+        for i in 0..r.len() { let w = r.width(i); if w > 0 && !r.hollow(i) { seen.insert(w, (seen.get_cloned(w) ?? 0) + 1) } }
+        let most: u64 = 0
+        seen.for_each { w, n => if n > most || (n == most && w > cols) { most = n; cols = w } }
+        if want > 0 { cols = want }
+        let begun = false
+        for i in 0..r.len() { if r.width(i) == cols { if !begun { begun = true; head = i }; good += 1 } }
+        good = r.len() - head
+    } else {
+        for i in 0..r.len() {
+            let w = r.width(i)
+            if w == 0 { notes += 1; if good > 0 { good += 1 }; continue }
+            if r.hollow(i) { empty += 1; if cols > 1 || good == 0 || !a.gap_null() { continue } }
+            let loose = r.loose_end(i)
+            if want > 0 { if !(w == want || (loose && w == want + 1) || (a.pad && w < want)) { return .None } }
+            if cols > 0 && loose && w == cols + 1 { good += 1; if run == 0 { run = i }; continue }
+            if w > cols && (cols == 0 || ((a.skip.is_none() || notes > 0) && (want == 0 || a.pad))) { good = if run > 0 && w == cols + 1 { i - run + 1 } else { 1 }; head = if good > 1 { run } else { i }; cols = w; pad = 0; run = 0; continue }
+            if cols == 1 && run > 0 { odd = true }
+            run = 0
+            if w == cols { good += 1; continue }
+            if w < cols { pad += 1 } else { odd = true }
+        }
+    }
+    if odd || (pad > 0 && !a.pad) { return .None }
+    if cols == 0 { cols = 1 }
+    if way.comment != 0 && a.comment.is_none() && (cols == 1 || notes == 0 || r.mid * 3 > notes * 2) { return .None }
+    .Some(CsvTry { way: move way, rows: move r, cols, good: good + pad, pad, head })
+}
+
+/// The ways that fit best, all of them equally good.
+fn CsvAsk.dialects(a: CsvAsk, d: [u8], at: u64, eof: bool) -> Vec<CsvTry> {
+    let best: Vec<CsvTry> = []
+    for w in a.ways(d) {
+        let r = CsvRows {}
+        let _ = w.scan(d, at, eof, std.num.min(a.sample, 20_480) + 1, mut r)
+        if a.judge(w.clone(), move r) is .Some(t) {
+            if best.is_empty() { best.push(t.clone()); continue }
+            let b = best[0].way.quote
+            let better = if t.rows.quoted != best[0].rows.quoted { t.rows.quoted } else if (t.cols > 1) != (best[0].cols > 1) { t.cols > 1 } else if t.good != best[0].good { t.good > best[0].good } else { t.cols > best[0].cols }
+            if better { best.clear(); best.push(t.clone()) } else if t.rows.quoted == best[0].rows.quoted && t.good == best[0].good && t.cols == best[0].cols && t.way.quote == b && t.way.escape == best[0].way.escape { best.push(t.clone()) }
+        }
+    }
+    best
+}
+
+/// The text of a value.
+fn CsvWay.value(w: CsvWay, d: [u8], cell: u64, mut spare: std.bytes.Bytes) -> [u8] from { d, spare } {
+    let v = d[cell_at(cell)..cell_at(cell) + cell_len(cell)]
+    if cell & ESCAPED == 0 { return v }
+    spare.clear()
+    w.plain_text(v, mut spare)
+    spare.view_of()
+}
+
+fn CsvAsk.null(a: CsvAsk, v: [u8], quoted: bool) -> bool {
+    if quoted && !a.quoted_nulls { return false }
+    for x in a.nulls { if x.view_of().eq(v) { return true } }
+    false
+}
+
+/// Whether an empty value is NULL.
+fn CsvAsk.gap_null(a: CsvAsk) -> bool { for x in a.nulls { if x.is_empty() { return true } }; false }
+
+struct CsvLooks { cols: Vec<Guess>, text: std.bytes.Bytes = std.bytes.Bytes.new(), spare: Vec<u8> = [] }
+
+/// Learns from row `i`.
+fn CsvLooks.see(mut l: CsvLooks, t: CsvWay, a: CsvAsk, r: CsvRows, d: [u8], i: u64) {
+    if r.hollow(i) && !a.gap_null() { return }
+    let from = r.first[i].to_u64()
+    for j in 0..std.num.min(r.width(i), l.cols.len()) {
+        if l.cols[j].kind == .Text { continue }
+        let x = r.cells[from + j]
+        let v = t.value(d, x, mut l.text)
+        if a.null(v, x & QUOTED != 0) { continue }
+        if (try std.bytes.validate_utf8(v)).is_err() { l.cols[j].kind = .Text; continue }
+        l.cols[j].see(v, a, mut l.spare)
+    }
+}
+
+fn CsvAsk.found(a: CsvAsk, mut s: CsvSample) -> CsvFound needs { Files } fails { Trouble } {
+    let at = after_lines(s.d, a.skip ?? 0)
+    if at >= s.d.len() && s.all {
+        let f = CsvFound { way: a.ways([])[0].clone(), begin: at }
+        f.fields = if a.cols.len() > 0 { a.cols.clone() } else if a.names.len() > 0 { a.names.map { n => Field { name: n.clone(), type: of(.Text) } } } else { [Field { name: "column0", type: of(.Text) }] }
+        return f
+    }
+    let tries = a.dialects(s.d, at, s.all)
+    if tries.is_empty() { fail Trouble { msg: a.lost(s.d, at, s.all) } }
+    // Of those that are equally good, the one where most columns are more than text.
+    let best: u64 = 0
+    let found: Vec<CsvLooks> = []
+    let least = std.u64.MAX
+    for k in 0..tries.len() {
+        let l = CsvLooks { cols: Vec.filled(tries[k].cols, Guess {}) }
+        let r = tries[k].rows
+        let begin = a.body(tries[k])
+        for i in begin..std.num.min(r.len(), std.num.max(a.sample, begin)) { l.see(tries[k].way, a, r, s.d, i) }
+        let texts: u64 = 0
+        for g in l.cols { if g.kind == .Text { texts += 1 } }
+        if texts < least { least = texts; best = k; found = [l.clone()] }
+    }
+    let t = tries[best]
+    let l = found[0].clone()
+    // The header is judged by what the first rows are, the types by more of them.
+    let f = CsvFound { way: t.way.clone(), ends: t.rows.ends }
+    let r = t.rows
+    let head = t.head
+    while head < r.len() && (r.width(head) == 0 || r.hollow(head)) { head += 1 }
+    let names: Vec<(str, bool)> = []
+    if head < r.len() { for j in 0..std.num.min(r.width(head), t.cols) { let x = r.cells[r.first[head].to_u64() + j]; let v = t.way.value(s.d, x, mut l.text); names.push((std.text.from_utf8_lossy(v), a.null(v, x & QUOTED != 0))) } }
+    let whole = l.clone()
+    l.settle(a, mut f)
+    f.header = a.header ?? a.headed(names, l, head + 1 >= r.len(), mut l.spare)
+    f.skip = (a.skip ?? 0) + (if head < r.len() { lines_to(s.d, at, r.starts[head].to_u64()) } else { 0 })
+    let one = if head < r.len() { r.starts[head].to_u64() } else { s.d.len() }
+    f.begin = if !f.header { one } else if head + 1 < r.len() { r.starts[head + 1].to_u64() } else { let x = CsvRows {}; t.way.scan(s.d, one, s.all, 1, mut x) }
+    l = move whole
+    if f.header && f.begin >= s.d.len() && s.all { for g in mut l.cols { g.kind = .Text } }
+    if !f.header && head + 1 < r.len() { l.see(t.way, a, r, s.d, head) }
+    a.rest(t.way, mut s, r, mut l)?
+    l.settle(a, mut f)
+    a.name(mut f, names, l, t.cols)?
+    f
+}
+
+/// The first row that counts for the types: behind what may be the header.
+fn CsvAsk.body(a: CsvAsk, t: CsvTry) -> u64 {
+    let i = t.head
+    while i < t.rows.len() && (t.rows.width(i) == 0 || t.rows.hollow(i)) { i += 1 }
+    if a.header == .Some(false) { return i }
+    let j = i + 1
+    while j < t.rows.len() && (t.rows.width(j) == 0 || (t.cols > 1 && t.rows.hollow(j))) { j += 1 }
+    if j < t.rows.len() || a.header == .Some(true) { j } else { i }
+}
+
+fn lines_to(d: [u8], from: u64, to: u64) -> u64 { let n: u64 = 0; let at = from; while at < to { at += after_lines(d[at..d.len()], 1); n += 1 }; n }
+
+/// Whether the first row has names: when a value there does not have the type of its column.
+fn CsvAsk.headed(a: CsvAsk, names: [(str, bool)], l: CsvLooks, alone: bool, mut spare: Vec<u8>) -> bool {
+    let texts = true
+    let same = true
+    let none = true
+    if a.cols.len() > 0 { let all = names.len() == a.cols.len(); for j in 0..names.len() { if all && !std.text.lower(names[j].0.trim()).eq(std.text.lower(a.cols[j].name)) { all = false } }; if all { return true } }
+    for j in 0..names.len() {
+        if !names[j].1 { none = false }
+        let k = if a.cols.len() > j { a.cols[j].type.kind } else { l.cols[j].kind }
+        if k == .Text { continue }
+        texts = false
+        if names[j].1 { continue }
+        let g = l.cols[j]
+        if a.cols.len() > j { let c = Col.new(a.cols[j].type.clone()); if !c.read(names[j].0) { same = false }; continue }
+        if !g.fits(names[j].0, a, mut spare) { same = false }
+    }
+    if a.cols.len() > 0 && texts { return false }
+    texts || !same || none
+}
+
+/// Learns from the rows of the sample that are not in memory yet.
+fn CsvAsk.rest(a: CsvAsk, w: CsvWay, mut s: CsvSample, r: CsvRows, mut l: CsvLooks) needs { Files } fails { Trouble } {
+    if r.len() < std.num.min(a.sample, 20_480) || a.sample <= 20_480 || r.len() == 0 { return }
+    let n = r.len()
+    let from = r.starts[n - 1].to_u64()
+    let x = CsvRows {}
+    n -= 1
+    loop {
+        x.clear()
+        let to = w.scan(s.d, from, s.all, 4096, mut x)
+        for i in 0..x.len() { if n < a.sample { l.see(w, a, x, s.d, i); n += 1 } }
+        if n >= a.sample || x.fault != .Fine || (x.len() == 0 && s.all) { return }
+        from = to
+        if x.len() < 4096 && !s.all { s.d.consume(from); from = 0; if !s.t.more(mut s.d)? { s.all = true } }
+        if s.d.len() > a.max_line + 4 * PIECE { return }
+    }
+}
+
+/// Gives the columns their names and types.
+fn CsvAsk.name(a: CsvAsk, mut f: CsvFound, names: [(str, bool)], l: CsvLooks, cols: u64) fails { Trouble } {
+    if a.cols.len() > 0 { f.fields = a.cols.clone() } else {
+        if a.names.len() > cols && !a.pad { fail Trouble { msg: "there are ${a.names.len()} names for the $cols columns of the file" } }
+        let taken: Map<str, u64> = Map.new()
+        let width = "${cols - 1}".len()
+        for j in 0..cols {
+            let name = if f.header && j < names.len() && !names[j].1 { if a.normal { normal_name(names[j].0) } else { std.text.from_utf8_lossy(no_blanks(names[j].0)) } } else { "" }
+            if name.is_empty() { name = "$j"; while name.len() < width { name = "0$name" }; name = "column$name" }
+            loop { let k = std.text.lower(name); let n = taken.get_cloned(k) ?? { taken.insert(k, 0); break }; taken.insert(k, n + 1); name = "${name}_${n + 1}" }
+            f.fields.push(Field { name: move name, type: of(if a.all_text { .Text } else { match l.cols[j].kind { .Nothing | .U128 => .Text, k => k } }) })
+        }
+        for j in 0..std.num.min(a.names.len(), cols) { f.fields[j].name = a.names[j].clone(); for k in 0..cols { if k != j && std.text.lower(f.fields[k].name) == std.text.lower(a.names[j]) && (k < j || k >= a.names.len()) { fail Trouble { msg: "two columns have the name ${a.names[j]}" } } } }
+        for j in 0..a.types.len() { if j >= cols { fail Trouble { msg: "there are ${a.types.len()} types for the $cols columns of the file" } }; f.fields[j].type = a.types[j].clone() }
+        for x in a.typed { let ok = false; for y in mut f.fields { if std.text.lower(x.name) == std.text.lower(y.name) { y.type = x.type.clone(); ok = true } }; if !ok { fail Trouble { msg: "types has a column ${x.name}, which the file does not have" } } }
+    }
+}
+
+/// One form for all dates of a file, and one for all times: that of the first column decides. What does not have it is text,
+/// or something that needs no form.
+fn CsvLooks.settle(mut l: CsvLooks, a: CsvAsk, mut f: CsvFound) {
+    let date: u8 = 0
+    let stamp: u8 = 0
+    let seps: [u8; 2] = [0, 0]
+    for g in mut l.cols {
+        // What turned out to be text has a say as well, as long as it looked like dates. (So it is in DuckDB.)
+        if g.kind == .Text && a.date.is_none() && date == 0 && g.dates != 0 && g.sep != 0 && g.stamps == 0 { date = g.dates & (0 - g.dates.to_i64()).to_u8(); seps[0] = g.sep }
+        if g.kind == .Date && a.date.is_none() && g.sep == 0 {
+            // Only words like `infinity`. (What DuckDB makes of them.)
+            if date == 0 { date = 1; seps[0] = '-' } else if date != 1 { g.kind = .StampTz }
+        } else if g.kind == .Date && a.date.is_none() {
+            if date == 0 { date = g.dates & (0 - g.dates.to_i64()).to_u8(); seps[0] = g.sep; f.date = form_of(DATE_FORMS, date, g.sep) }
+            if g.dates & date != 0 && g.sep == seps[0] { g.dates = date } else if g.dates & 1 != 0 && (g.sep == '-' || g.sep == '/') { g.kind = .Stamp; g.stamps = 1 } else { g.kind = .Text }
+        }
+        if g.kind == .Stamp && a.stamp.is_none() {
+            if stamp == 0 { stamp = g.stamps & (0 - g.stamps.to_i64()).to_u8(); seps[1] = g.sep; f.stamp = form_of(STAMP_FORMS, stamp, g.sep) }
+            if g.stamps & stamp != 0 && (stamp == 1 || g.sep == seps[1]) { g.stamps = stamp } else { g.kind = if g.stamps & 1 != 0 { .StampTz } else { .Text } }
+        }
+    }
+    if a.date is .Some(p) { f.date = p.text.clone() }
+    if a.stamp is .Some(p) { f.stamp = p.text.clone() }
+    if f.date == "%Y-%m-%d" && a.date.is_none() { f.date = "" }
+}
+
+fn no_blanks(d: [u8]) -> [u8] from { d } { let a: u64 = 0; let b = d.len(); while a < b && d[a] == ' ' { a += 1 }; while b > a && d[b - 1] == ' ' { b -= 1 }; d[a..b] }
+
+/// Why no way to read it fits.
+fn CsvAsk.lost(a: CsvAsk, d: [u8], at: u64, eof: bool) -> str {
+    let w = a.ways(d)[0]
+    let r = CsvRows {}
+    let row = w.scan(d, at, eof, 20_480, mut r)
+    if r.fault == .Long { return "line ${lines_to(d, 0, row) + 1}: a line has more than max_line_size=${a.max_line} bytes. A larger max_line_size helps, if that is no mistake" }
+    let hints: Vec<str> = []
+    if a.strict { hints.push("strict_mode=false for files that break the rules for quotes and ends of lines") }
+    if !a.pad { hints.push("null_padding=true for rows that have fewer values than others") }
+    if !a.pass { hints.push("ignore_errors=true to leave out such rows") }
+    hints.push("skip=N to leave out lines at the top")
+    hints.push("delim, quote, escape or comment, if they are unusual")
+    "the rows of the file do not have the same number of values, whatever separates and quotes them${if a.cols.len() > 0 { ", or not the ${a.cols.len()} that columns names" } else { "" }}. What helps is one of these: ${std.text.join(hints, "; ")}"
+}

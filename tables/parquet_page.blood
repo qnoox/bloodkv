@@ -1,0 +1,502 @@
+/// The values of one leaf in one row group, page after page.
+namespace tables
+
+struct PqHead {
+    kind: i64 = -1          // 0 values, 1 an index that nobody writes, 2 a dictionary, 3 values, the newer way
+    unpacked: i64 = -1
+    packed: i64 = -1
+    n: i64 = -1
+    code: i64 = 0
+    rows: i64 = -1
+    defs: i64 = 3           // how the levels are written, or how long they are
+    reps: i64 = 3
+    plain: bool = false     // not packed, whatever the column says
+}
+
+fn pq_head(mut r: PqIn) -> PqHead fails { Trouble } {
+    let h = PqHead {}
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => h.kind = r.int(f)?
+            2 => h.unpacked = r.int(f)?
+            3 => h.packed = r.int(f)?
+            5 | 7 | 8 => {
+                if f != 12 { fail pq_bad("something else where a struct belongs") }
+                let k: i64 = 0
+                loop {
+                    let g = r.field(mut k)?
+                    match (id, k) {
+                        _ if g == 0 => break
+                        (_, 1) => h.n = r.int(g)?
+                        (5, 2) | (7, 2) | (8, 4) => h.code = r.int(g)?
+                        (5, 3) | (8, 5) => h.defs = r.int(g)?
+                        (5, 4) | (8, 6) => h.reps = r.int(g)?
+                        (8, 3) => h.rows = r.int(g)?
+                        (8, 7) => h.plain = !(r.flag(g)?)
+                        _ => r.skip(g, 0)?
+                    }
+                }
+            }
+            _ => r.skip(f, 0)?
+        }
+    }
+    if h.unpacked < 0 || h.packed < 0 || (h.n < 0 && h.kind != 1) { fail pq_bad("a page without a size") }
+    h
+}
+
+/// Where a page is, and its first row.
+@derive(Copy) struct PqSpot { at: u64, row: u64 }
+
+struct PqCol {
+    leaf: PqLeaf
+    scale: i64
+    codec: i64 = 0
+    at: u64 = 0             // of the next page in the file
+    end: u64 = 0            // where the pages of this column should end
+    size: u64 = 0           // of the file
+    todo: u64 = 0           // values in the pages that come
+    far: bool = false       // pages were left out, so that `todo` is not known
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()    // a piece of the file, from `base` on
+    base: u64 = 0
+    page: Vec<u8> = []
+    pos: u64 = 0
+    to: u64 = 0             // where the page ends within `page`
+    left: u64 = 0           // values in this page
+    code: i64 = 0
+    defs: PqRuns = PqRuns {}
+    reps: PqRuns = PqRuns {}
+    runs: PqRuns = PqRuns {}
+    delta: PqDelta = PqDelta {}     // lengths, or numbers
+    heads: PqDelta = PqDelta {}     // how much of the text before is there again
+    last: Vec<u8> = []
+    dict: Vec<Col> = []     // one or none
+    turn: u64 = 1           // counts batches and dictionaries
+    whole_turn: u64 = 0     // when the dictionary was copied as it is, and to where
+    whole_at: u64 = 0
+    places: Vec<u64> = []   // the same for each text in it: the turn above, the place below
+    idx: Vec<u32> = []
+    nums: Vec<i64> = []
+    flat: Vec<u8> = []
+    ld: Vec<u8> = []        // levels in this page that have been read, but not used
+    lr: Vec<u8> = []
+    lat: u64 = 0
+    dl: Vec<u8> = []        // levels of the rows that were read last
+    rl: Vec<u8> = []
+    row: u64 = 0
+    spots: Vec<PqSpot> = []
+    cap: u64 = 0            // the most values that a batch may have
+    waste: Vec<Col> = []
+}
+
+/// So much is read from the file at once.
+const PQ_PIECE: u64 = 4_194_304
+
+/// Begins with a chunk.
+fn PqCol.begin(mut p: PqCol, c: PqChunk, size: u64) fails { Trouble } {
+    if c.phys != p.leaf.phys { fail pq_bad("a row group has another type for a column than the schema") }
+    let at = c.data_at
+    if c.dict_at is .Some(x) { if x >= 4 && x < at { at = x } }
+    if at < 4 || at.to_u64() >= size || c.packed < 0 || c.packed.to_u64() > size - at.to_u64() || c.n < 0 { fail pq_bad("a column that lies outside of the file") }
+    p.codec = c.codec
+    p.at = at.to_u64()
+    p.end = p.at + c.packed.to_u64()
+    p.size = size - 8
+    p.todo = c.n.to_u64()
+    p.far = false
+    p.left = 0
+    p.dict.clear()
+    p.ld.clear()
+    p.lr.clear()
+    p.lat = 0
+    p.row = 0
+    p.turn += 1
+    p.spots.clear()
+    p.cap = 16_777_216 + 64 * c.packed.to_u64()
+}
+
+/// Makes sure that `n` bytes from `at` on are in `buf`, and answers where.
+fn PqCol.fetch(mut p: PqCol, file: u64, n: u64) -> u64 needs { Files } fails { Trouble } {
+    if n > p.size - p.at { fail pq_bad("a page that is longer than the file") }
+    let have = p.base + p.buf.len()
+    if p.at >= p.base && p.at + n <= have { return p.at - p.base }
+    if p.at >= p.base && p.at < have { p.buf.consume(p.at - p.base) } else { p.buf.clear() }
+    p.base = p.at
+    let more = std.num.max(n, std.num.min(PQ_PIECE, std.num.max(p.end, p.at) - p.at)) - p.buf.len()
+    Files.read(file, p.at + p.buf.len(), more, mut p.buf)?
+    if p.buf.len() < n { fail Trouble { msg: "the file has become shorter while it was read" } }
+    0
+}
+
+fn PqCol.head(mut p: PqCol, file: u64) -> PqHead needs { Files } fails { Trouble } {
+    if p.at >= p.size { fail pq_bad("a page that begins after the end") }
+    // Nobody knows how long a head is. It is short, unless there are long texts for the least and greatest value in it.
+    let tries: [u64; 3] = [1024, 65_536, 16_777_216]
+    for i in 0..3 {
+        let n = std.num.min(tries[i], p.size - p.at)
+        let from = p.fetch(file, n)?
+        let r = PqIn { d: p.buf.view_range(from, from + n) }
+        let h = pq_head(mut r) catch { Trouble { msg } => { if i == 2 || n < tries[i] { fail Trouble { msg } }; continue } }
+        p.at += r.at
+        return h
+    }
+    fail pq_bad("a page without a head")
+}
+
+/// Opens the next page with values. False when there is none.
+fn PqCol.open(mut p: PqCol, file: u64, mut t: PqTools, z: PqZeros) -> bool needs { Files } fails { Trouble } {
+    loop {
+        if if p.far { p.at >= p.end } else { p.todo == 0 } { return false }
+        let h = p.head(file)?
+        let size = h.packed.to_u64()
+        if h.kind == 1 || (h.n == 0 && h.kind != 2) { if size > p.size - p.at { fail pq_bad("a page that is longer than the file") }; p.at += size; continue }
+        if h.kind != 0 && h.kind != 2 && h.kind != 3 { fail pq_bad("a page of the unknown kind ${h.kind}") }
+        let from = p.fetch(file, size)?
+        // With the newer pages, the levels come first and are not packed.
+        let lead: u64 = 0
+        if h.kind == 3 {
+            if h.defs < 0 || h.reps < 0 || h.defs + h.reps > h.packed || h.defs + h.reps > h.unpacked { fail pq_bad("the levels of a page are longer than the page") }
+            lead = (h.defs + h.reps).to_u64()
+        }
+        let n = h.unpacked.to_u64() - lead
+        let d = p.buf.view_range(from + lead, from + size)
+        if p.codec == PQ_PLAIN || h.plain || (h.kind == 3 && d.len() == 0) {
+            if n != d.len() { fail pq_bad("a page is not as long as it says") }
+            p.page.clear()
+            p.page.push_bytes(d)
+            p.page.push_bytes([0; 32])
+        } else { pq_unpack(p.codec, d, n, mut p.page, mut t)?; if p.page.len() < n + 8 { p.page.push_bytes([0; 32]) } }
+        p.at += size
+        p.pos = 0
+        p.to = n
+        if h.code == 9 { p.page.truncate(n + PQ_ROOM) }
+        if h.kind == 2 {
+            if p.dict.len() > 0 { fail pq_bad("a column with two dictionaries") }
+            if h.code != 0 && h.code != 2 { fail pq_bad("a dictionary that is written in the way ${h.code}") }
+            let c = Col.new(p.leaf.type.clone())
+            pq_plain(p.leaf, p.scale, p.page, mut p.pos, n, h.n.to_u64(), z, mut c)?
+            c.n = h.n.to_u64()
+            p.dict.push(move c)
+            p.places.clear()
+            p.turn += 1
+            continue
+        }
+        if !p.far { if h.n.to_u64() > p.todo { fail pq_bad("the pages of a column have more values than it has") }; p.todo -= h.n.to_u64() }
+        p.left = h.n.to_u64()
+        p.code = h.code
+        if h.kind == 3 {
+            // Their levels go behind the values: then everything is in one place.
+            let at = n + PQ_ROOM
+            p.page.truncate(at)
+            p.page.push_bytes(p.buf.view_range(from, from + lead))
+            p.page.push_bytes([0; 8])
+            let reps = h.reps.to_u64()
+            p.reps = PqRuns { at, end: at + reps, width: pq_width(p.leaf.rep.to_u64()) }
+            p.defs = PqRuns { at: at + reps, end: at + lead, width: pq_width(p.leaf.def.to_u64()) }
+        } else {
+            if p.leaf.rep > 0 { p.reps = p.levels(p.leaf.rep, h.reps)? }
+            if p.leaf.def > 0 { p.defs = p.levels(p.leaf.def, h.defs)? }
+        }
+        p.start()?
+        return true
+    }
+    false
+}
+
+/// How many bits a number up to `x` needs.
+fn pq_width(x: u64) -> u64 { 64 - x.leading_zeros() }
+
+fn PqCol.levels(mut p: PqCol, top: u8, code: i64) -> PqRuns fails { Trouble } {
+    if code != 3 { fail Trouble { msg: "levels that are written in the way $code: nobody has done that since 2014" } }
+    if p.to - p.pos < 4 { fail pq_bad("a page ends too early") }
+    let n = std.bytes.load_u32_le(p.page, p.pos).to_u64()
+    p.pos += 4
+    if n > p.to - p.pos { fail pq_bad("the levels of a page are longer than the page") }
+    p.pos += n
+    PqRuns { at: p.pos - n, end: p.pos, width: pq_width(top.to_u64()) }
+}
+
+/// Makes ready for the values.
+fn PqCol.start(mut p: PqCol) fails { Trouble } {
+    p.runs = PqRuns {}
+    p.delta = PqDelta {}
+    p.heads = PqDelta {}
+    if p.pos == p.to { return }     // no value at all
+    match p.code {
+        0 => if p.leaf.phys == PQ_BOOL { p.runs = PqRuns { at: p.to, end: p.to, width: 1, left: (p.to - p.pos) * 8, packed: true, bit: p.pos * 8 } }
+        2 | 8 => {
+            if p.dict.is_empty() { fail pq_bad("places in a dictionary that is not there") }
+            let w = p.page[p.pos].to_u64()
+            if w > 32 { fail pq_bad("places of $w bits") }
+            p.code = 8
+            p.runs = PqRuns { at: p.pos + 1, end: p.to, width: w }
+        }
+        3 => {
+            if p.leaf.phys != PQ_BOOL { fail pq_bad("runs of something else than true and false") }
+            p.runs = p.levels(1, 3)?
+        }
+        5 => { if p.leaf.phys != PQ_I32 && p.leaf.phys != PQ_I64 { fail pq_bad("differences of something else than whole numbers") }; p.delta = pq_delta(p.page, p.pos, p.to)? }
+        6 => { if p.leaf.phys != PQ_BYTES { fail pq_bad("lengths of something else than text") }; p.delta = pq_delta(p.page, p.pos, p.to)?; p.pos = p.delta.after(p.page)? }
+        7 => {
+            if p.leaf.phys != PQ_BYTES && p.leaf.phys != PQ_FIXED { fail pq_bad("lengths of something else than text") }
+            p.heads = pq_delta(p.page, p.pos, p.to)?
+            p.delta = pq_delta(p.page, p.heads.after(p.page)?, p.to)?
+            p.pos = p.delta.after(p.page)?
+            p.last.clear()
+        }
+        9 => {
+            // Every value in one piece again: the first bytes of all come first, then the second ones.
+            let size: u64 = match p.leaf.phys { 1 | 4 => 4, 2 | 5 => 8, 7 => p.leaf.size, _ => fail pq_bad("split bytes of something that is no number") }
+            let n = (p.to - p.pos) / size
+            p.flat.clear()
+            p.flat.resize_u8(n * size + PQ_ROOM, 0)
+            pq_unsplit(p.page.view_of()[p.pos..p.to], n, size, mut p.flat)
+            // Behind everything else: there may be levels in this page that are still needed.
+            p.pos = std.num.max(p.page.len(), p.to + PQ_ROOM)
+            p.to = p.pos + n * size
+            p.page.push_bytes(p.flat)
+            p.code = 0
+        }
+        _ => fail Trouble { msg: "values that are written in the way ${p.code}: that cannot be read" }
+    }
+}
+
+fn pq_unsplit(d: [u8], n: u64, size: u64, mut out: [u8]) {
+    if size == 4 {
+        for i in 0..n { std.bytes.store_u32_le_slice(mut out, i * 4, d[i].to_u32() | (d[n + i].to_u32() << 8) | (d[2 * n + i].to_u32() << 16) | (d[3 * n + i].to_u32() << 24)) }
+    } else if size == 8 {
+        for i in 0..n {
+            let a = d[i].to_u32() | (d[n + i].to_u32() << 8) | (d[2 * n + i].to_u32() << 16) | (d[3 * n + i].to_u32() << 24)
+            let b = d[4 * n + i].to_u32() | (d[5 * n + i].to_u32() << 8) | (d[6 * n + i].to_u32() << 16) | (d[7 * n + i].to_u32() << 24)
+            std.bytes.store_u64_le_slice(mut out, i * 8, a.to_u64() | (b.to_u64() << 32))
+        }
+    } else { for k in 0..size { for i in 0..n { out[i * size + k] = d[k * n + i] } } }
+}
+
+/// Adds the next `n` values, without those that are missing.
+fn PqCol.values(mut p: PqCol, n: u64, z: PqZeros, mut c: Col) fails { Trouble } {
+    if n == 0 { return }
+    match p.code {
+        0 if p.leaf.phys != PQ_BOOL => pq_plain(p.leaf, p.scale, p.page, mut p.pos, p.to, n, z, mut c)?
+        0 | 3 => {
+            p.places_of(n)?
+            let from = c.ints.len()
+            pq_longer(mut c.ints, n, z.ints)
+            for i in 0..n { c.ints[from + i] = p.idx[i].to_i64() }
+        }
+        5 => {
+            let from = c.ints.len()
+            pq_longer(mut c.ints, n, z.ints)
+            p.delta.fill(p.page, mut c.ints.slice_mut(from, from + n))?
+            if p.leaf.phys == PQ_I32 { for i in from..from + n { c.ints[i] = c.ints[i].to_i32().to_i64() } }
+            pq_settle(p.leaf, from, mut c)?
+        }
+        6 => {
+            p.nums = Vec.filled(n, 0)
+            p.delta.fill(p.page, mut p.nums)?
+            let base = c.data.len()
+            let at = p.pos
+            for x in p.nums {
+                if x < 0 || x > (p.to - at).to_i64() { fail pq_bad("a text that is longer than its page") }
+                c.spans.push(Part { at: (base + at - p.pos).to_u32(), len: x.to_u32() })
+                at += x.to_u64()
+            }
+            c.data.push_bytes(p.page.view_range(p.pos, at))
+            p.pos = at
+            if c.data.len() > PQ_TEXT { fail Trouble { msg: "a few rows have more than 2 GB of text" } }
+            p.finish(n, z, mut c)?
+        }
+        7 => {
+            p.nums = Vec.filled(2 * n, 0)
+            p.heads.fill(p.page, mut p.nums.slice_mut(0, n))?
+            p.delta.fill(p.page, mut p.nums.slice_mut(n, 2 * n))?
+            for i in 0..n {
+                let old = p.nums[i]
+                let new = p.nums[n + i]
+                if old < 0 || old > p.last.len().to_i64() || new < 0 || new > (p.to - p.pos).to_i64() { fail pq_bad("a text that is longer than its page") }
+                let at = c.data.len()
+                p.last.truncate(old.to_u64())
+                p.last.push_bytes(p.page.view_range(p.pos, p.pos + new.to_u64()))
+                p.pos += new.to_u64()
+                if at + p.last.len() > PQ_TEXT { fail Trouble { msg: "a few rows have more than 2 GB of text" } }
+                c.data.push_bytes(p.last)
+                c.spans.push(Part { at: at.to_u32(), len: p.last.len().to_u32() })
+            }
+            p.finish(n, z, mut c)?
+        }
+        _ => {
+            if p.dict.is_empty() { fail pq_bad("places in a dictionary that is not there") }
+            p.places_of(n)?
+            let size = p.dict[0].n
+            let top: u32 = 0
+            for x in p.idx.view_of()[0..n] { top = if x > top { x } else { top } }
+            if top.to_u64() >= size { fail pq_bad("a place that is not in the dictionary") }
+            match p.leaf.type.store() {
+                .Ints => { let from = c.ints.len(); pq_longer(mut c.ints, n, z.ints); pq_pick(p.dict[0].ints, p.idx, mut c.ints.slice_mut(from, from + n)) }
+                .Reals => { let from = c.reals.len(); pq_longer(mut c.reals, n, z.reals); pq_pick(p.dict[0].reals, p.idx, mut c.reals.slice_mut(from, from + n)) }
+                .Wides => { let from = c.wides.len(); pq_longer(mut c.wides, n, z.wides); pq_pick(p.dict[0].wides, p.idx, mut c.wides.slice_mut(from, from + n)) }
+                _ => p.texts(n, z, mut c)?
+            }
+        }
+    }
+}
+
+fn PqCol.places_of(mut p: PqCol, n: u64) fails { Trouble } {
+    if p.idx.len() < n { p.idx = Vec.filled(n, 0) }
+    if !p.runs.fill(p.page, mut p.idx.slice_mut(0, n)) { fail pq_bad("a page has fewer values than it says") }
+}
+
+fn pq_pick<T: std.Copy>(from: [T], idx: [u32], mut out: [T]) { let i: u64 = 0; for x in mut out { x = from[idx[i].to_u64()]; i += 1 } }
+
+/// Texts from the dictionary. Each comes into the batch only once, or all of them if they are small.
+fn PqCol.texts(mut p: PqCol, n: u64, z: PqZeros, mut c: Col) fails { Trouble } {
+    let from = c.spans.len()
+    pq_longer(mut c.spans, n, z.spans)
+    if p.whole_turn != p.turn && p.dict[0].data.len() <= 16 * n { p.whole_turn = p.turn; p.whole_at = c.data.len(); c.data.push_bytes(p.dict[0].data) }
+    if p.whole_turn == p.turn { pq_pick_parts(p.dict[0].spans, p.idx, p.whole_at.to_u32(), mut c.spans.slice_mut(from, from + n)); return }
+    if p.places.len() < p.dict[0].n { p.places = Vec.filled(p.dict[0].n, 0) }
+    for i in 0..n {
+        let k = p.idx[i].to_u64()
+        let q = p.dict[0].spans[k]
+        let there = p.places[k]
+        if there >> 32 != p.turn {
+            let at = c.data.len()
+            if at + q.len.to_u64() > PQ_TEXT { fail Trouble { msg: "a few rows have more than 2 GB of text" } }
+            c.data.push_bytes(p.dict[0].data.view_range(q.at.to_u64(), q.at.to_u64() + q.len.to_u64()))
+            there = (p.turn << 32) | at
+            p.places[k] = there
+        }
+        c.spans[from + i] = Part { at: (there & 0xffff_ffff).to_u32(), len: q.len }
+    }
+}
+fn pq_pick_parts(from: [Part], idx: [u32], base: u32, mut out: [Part]) { let i: u64 = 0; for x in mut out { let q = from[idx[i].to_u64()]; x = Part { at: q.at + base, len: q.len }; i += 1 } }
+
+/// Makes values of the last `n` pieces of text, if that is not what they are.
+fn PqCol.finish(mut p: PqCol, n: u64, z: PqZeros, mut c: Col) fails { Trouble } {
+    let from = c.spans.len() - n
+    if p.leaf.phys == PQ_FIXED { for q in c.spans.view_of()[from..from + n] { if q.len.to_u64() != p.leaf.size { fail pq_bad("a value of ${q.len} bytes, where there should be ${p.leaf.size}") } } }
+    if p.leaf.how == .Text { for q in c.spans.view_of()[from..from + n] { if !c.data.view_range(q.at.to_u64(), q.at.to_u64() + q.len.to_u64()).is_valid_utf8() { fail Trouble { msg: "there is text that is not UTF-8" } } } }
+    if p.leaf.how == .Text || p.leaf.how == .Bytes { return }
+    let at = c.reals.len()
+    let d = std.mem.take(mut c.data)
+    for i in from..from + n { let q = c.spans[i]; pq_push_fixed(p.leaf, d.view_range(q.at.to_u64(), q.at.to_u64() + q.len.to_u64()), mut c)? }
+    c.spans.truncate(from)
+    pq_point(p.leaf, p.scale, at, mut c)
+}
+
+/// Makes room for values that are missing among the last `have`, `all` rows in total, the first of which is row `from`.
+fn pq_gaps(mut c: Col, have: u64, all: u64, from: u64, z: PqZeros) {
+    match c.type.store() {
+        .Ints => pq_spread(mut c.ints, have, all, z.ints, c.nulls, from)
+        .Reals => pq_spread(mut c.reals, have, all, z.reals, c.nulls, from)
+        .Wides => pq_spread(mut c.wides, have, all, z.wides, c.nulls, from)
+        _ => pq_spread(mut c.spans, have, all, z.spans, c.nulls, from)
+    }
+}
+
+/// Fills `c` with the next `n` rows of a column that has one value for each, or none.
+fn PqCol.rows(mut p: PqCol, file: u64, n: u64, mut t: PqTools, z: PqZeros, mut c: Col) needs { Files } fails { Trouble } {
+    p.turn += 1
+    let got: u64 = 0
+    let gaps = false
+    c.nulls.clear()
+    if p.leaf.def > 0 || p.leaf.how == .Nothing { for _ in 0..(n + 63) / 64 { c.nulls.push(0) } }
+    while got < n {
+        if p.left == 0 { if !p.open(file, mut t, z)? { fail pq_bad("a column has fewer values than there are rows") } }
+        let k = std.num.min(n - got, p.left)
+        let there = if p.leaf.def == 0 { k } else { p.defs.nulls(p.page, mut c.nulls, got, k) ?? fail pq_bad("a page has fewer levels than it says") }
+        if p.leaf.how == .Nothing { there = 0; for i in got..got + k { c.nulls[i >> 6] = c.nulls[i >> 6] | (1u64 << (i & 63)) } } else { p.values(there, z, mut c)? }
+        if there < k { gaps = true; pq_gaps(mut c, there, k, got, z) }
+        p.left -= k
+        got += k
+    }
+    if !gaps { c.nulls.clear() }
+    c.n = n
+    p.row += n
+}
+
+/// Reads the next `n` rows of a leaf within lists and structs. Their levels stay in `dl` and `rl`. `inner` is the level from
+/// which on there is a row in `c`.
+fn PqCol.deep(mut p: PqCol, file: u64, n: u64, inner: u8, mut t: PqTools, z: PqZeros, mut c: Col) needs { Files } fails { Trouble } {
+    p.turn += 1
+    p.dl.clear()
+    p.rl.clear()
+    let rows: u64 = 0
+    let have: u64 = 0
+    let all: u64 = 0
+    let def = p.leaf.def
+    let rep = p.leaf.rep
+    loop {
+        if p.lat == p.ld.len() {
+            if rep == 0 && rows == n { break }
+            if p.left == 0 { if !p.open(file, mut t, z)? { break } }
+            let k = std.num.min(p.left, 4096)
+            if p.idx.len() < k { p.idx = Vec.filled(k, 0) }
+            p.ld.clear()
+            p.lr.clear()
+            p.lat = 0
+            if rep > 0 {
+                if !p.reps.fill(p.page, mut p.idx.slice_mut(0, k)) { fail pq_bad("a page has fewer levels than it says") }
+                for x in p.idx.view_of()[0..k] { if x > rep { fail pq_bad("a level that there is not") }; p.lr.push(x.to_u8()) }
+            } else { p.lr.resize_u8(k, 0) }
+            if def > 0 {
+                if !p.defs.fill(p.page, mut p.idx.slice_mut(0, k)) { fail pq_bad("a page has fewer levels than it says") }
+                for x in p.idx.view_of()[0..k] { if x > def { fail pq_bad("a level that there is not") }; p.ld.push(x.to_u8()) }
+            } else { p.ld.resize_u8(k, 0) }
+            p.left -= k
+        }
+        let i = p.lat
+        let there: u64 = 0
+        while i < p.ld.len() {
+            if p.lr[i] == 0 { if rows == n { break }; rows += 1 } else if rows == 0 { fail pq_bad("a list that belongs to no row") }
+            if p.ld[i] == def { there += 1 }
+            if p.ld[i] >= inner { all += 1 }
+            i += 1
+        }
+        if i == p.lat { break }
+        p.dl.push_bytes(p.ld.view_range(p.lat, i))
+        p.rl.push_bytes(p.lr.view_range(p.lat, i))
+        p.lat = i
+        if p.dl.len() > p.cap { fail Trouble { msg: "a few rows have more than ${p.cap} values in lists" } }
+        if p.leaf.how != .Nothing { p.values(there, z, mut c)?; have += there }
+    }
+    if rows != n { fail pq_bad("a column has fewer rows than there are") }
+    c.nulls.clear()
+    if have < all {
+        c.nulls = Vec.filled((all + 63) / 64, 0)
+        let i: u64 = 0
+        for x in p.dl { if x >= inner { if x < def || p.leaf.how == .Nothing { c.nulls[i >> 6] = c.nulls[i >> 6] | (1u64 << (i & 63)) }; i += 1 } }
+        pq_gaps(mut c, have, all, 0, z)
+    }
+    c.n = all
+    p.row += n
+}
+
+/// Goes on to row `row` of the group. Pages before it are not even unpacked, if that can be known.
+fn PqCol.go(mut p: PqCol, file: u64, row: u64, mut t: PqTools, z: PqZeros) needs { Files } fails { Trouble } {
+    if p.row >= row { return }
+    if p.spots.len() > 0 {
+        let k: u64 = 0
+        while k + 1 < p.spots.len() && p.spots[k + 1].row <= row { k += 1 }
+        if p.spots[k].row > p.row {
+            // The dictionary comes before all pages.
+            if p.row == 0 && p.left == 0 && p.dict.is_empty() && p.at < p.spots[0].at { if !p.open(file, mut t, z)? { fail pq_bad("a column without pages") } }
+            p.at = p.spots[k].at
+            p.row = p.spots[k].row
+            p.left = 0
+            p.ld.clear()
+            p.lat = 0
+            p.far = true
+        }
+    }
+    if p.waste.is_empty() { p.waste.push(Col.new(p.leaf.type.clone())) }
+    let w = std.mem.take(mut p.waste)
+    while p.row < row {
+        let k = std.num.min(row - p.row, ROWS)
+        w[0].clear()
+        if p.leaf.rep == 0 && p.leaf.def < 2 { p.rows(file, k, mut t, z, mut w[0])? } else { p.deep(file, k, 0, mut t, z, mut w[0])? }
+    }
+    p.waste = move w
+}

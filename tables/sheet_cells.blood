@@ -1,0 +1,536 @@
+/// Cells of a sheet as columns of a table: which part of a sheet is the table, whether its first row holds names, and what
+/// type each column has. Every format that has sheets only hands over its rows.
+namespace tables
+
+/// What a cell holds.
+@derive(Copy, Eq) enum CellIs {
+    Blank       // nothing, but it is there
+    Int, Real, Bool
+    Day         // days since 1970
+    Moment      // µs since 1970
+    Clock       // µs since midnight
+    Span        // µs
+    Text        // a piece of `text` of the row
+    Shared      // one of the texts that the whole file shares
+    Wrong       // #N/A, #DIV/0! and the like
+}
+
+@derive(Copy) struct SheetCell { col: u32, is: CellIs, x: i64 = 0, r: f64 = 0.0 }
+
+/// A row as it comes from the file. Rows come in order, and those without any cell need not come at all.
+struct SheetLine { row: u64 = 0, times: u64 = 1, cells: Vec<SheetCell> = [], text: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn SheetLine.clear(mut l: SheetLine) { l.times = 1; l.cells.clear(); l.text.clear() }
+/// The text from `at` on belongs to a cell.
+@inline
+fn SheetLine.words(mut l: SheetLine, col: u32, at: u64) { l.cells.push(SheetCell { col, is: .Text, x: ((at << 32) | (l.text.len() - at)).to_i64() }) }
+
+/// Texts by number.
+struct SheetTexts { data: std.bytes.Bytes = std.bytes.Bytes.new(), ends: Vec<u64> = [] }
+fn SheetTexts.get(t: SheetTexts, i: u64) -> [u8] from { t } { if i >= t.ends.len() { t.data.view_range(0, 0) } else { t.data.view_range(if i == 0 { 0 } else { t.ends[i - 1] }, t.ends[i]) } }
+
+fn cell_text(l: SheetLine, c: SheetCell, t: SheetTexts) -> [u8] from { l, t } {
+    if c.is == .Shared { return t.get(c.x.to_u64()) }
+    let at = c.x.to_u64() >> 32
+    l.text.view_range(at, at + (c.x.to_u64() & 0xffff_ffff))
+}
+
+const SHEET_COLS: u32 = 16_384
+const SHEET_ROWS: u64 = 1_048_576
+const SHEET_DAY: i64 = 86_400_000_000
+
+// ---- Numbers that stand for a date
+
+/// What a number means by its format.
+@derive(Copy, Eq) enum SheetMeans { Number, Date, Stamp, Time, Span }
+
+/// Finds that out from a format like `yyyy\-mm\-dd`.
+fn sheet_means(code: str) -> SheetMeans {
+    let d: [u8] = code
+    if same_word(d, "general") || same_word(d, "standard") { return .Number }
+    let (date, time, month, i) = (false, false, false, 0u64)
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == ';' { break }
+        if c == '\\' || c == '_' || c == '*' { i += 1; continue }
+        if c == '"' { i = std.bytes.find_byte(d, i, d.len(), '"') + 1; continue }
+        if c == '[' {
+            let j = std.bytes.find_byte(d, i, d.len(), ']')
+            let w = d[i..j]
+            let same = w.len() > 0
+            for x in w { if x | 32 != w[0] | 32 { same = false } }
+            if same && (w[0] | 32 == 'h' || w[0] | 32 == 'm' || w[0] | 32 == 's') { return .Span }
+            i = j + 1
+            continue
+        }
+        // AM/PM and A/P
+        if c | 32 == 'a' && i < d.len() && (d[i] == '/' || d[i] | 32 == 'm') { time = true; while i < d.len() && (d[i] == '/' || d[i] | 32 == 'm' || d[i] | 32 == 'p') { i += 1 }; continue }
+        match c | 32 { 'y' | 'd' => date = true, 'h' | 's' => time = true, 'm' => month = true, _ => {} }
+    }
+    if month && !time { date = true }
+    if date && time { .Stamp } else if date { .Date } else if time { .Time } else { .Number }
+}
+
+/// The formats that have only a number.
+fn sheet_means_of(id: u64) -> SheetMeans {
+    if (id >= 14 && id <= 17) || (id >= 27 && id <= 31) || (id >= 34 && id <= 36) || (id >= 50 && id <= 58) { .Date }
+    else if (id >= 18 && id <= 21) || id == 32 || id == 33 || id == 45 || id == 47 { .Time } else if id == 22 { .Stamp } else if id == 46 { .Span } else { .Number }
+}
+
+/// Days since the first day of the calendar in the file, as days since 1970. That there was a 29th of February in 1900 is an old mistake which all have kept.
+fn sheet_day(x: i64, since_1904: bool) -> i64 { if since_1904 { x - 24_107 } else { x - 25_569 + (if x > 0 && x < 60 { 1 } else { 0 }) } }
+
+/// Days and a part of a day as µs. A number has room for little more than that, and programs that add up the parts of a time
+/// miss full seconds by a few µs: what is that close to a full second or millisecond is meant to be that.
+fn sheet_parts(v: f64) -> (i64, i64) {
+    let day = v.floor()
+    let part = v - day
+    let us = (part * 86_400_000_000.0).round().to_i64()
+    let (off, late) = (us % 1000, us % 1_000_000)
+    let near: i64 = if v.abs() >= 65_536.0 { 5 } else { 1 } // from 2079 on there is no room for single µs
+    if late <= 5 { us -= late } else if late >= 999_995 { us += 1_000_000 - late } else if off <= near { us -= off } else if off >= 1000 - near { us += 1000 - off }
+    (day.to_i64(), us)
+}
+
+/// A number and its format as a cell.
+fn cell_real(col: u32, v: f64, m: SheetMeans, since_1904: bool) -> SheetCell {
+    if m != .Number && v > -1.0e7 && v < 1.0e7 {
+        let (day, us) = sheet_parts(v)
+        match m {
+            .Span => return SheetCell { col, is: .Span, x: day * SHEET_DAY + us }
+            .Time => if day == 0 && us < SHEET_DAY { return SheetCell { col, is: .Clock, x: us } }
+            .Date => if us == 0 { return SheetCell { col, is: .Day, x: sheet_day(day, since_1904) } }
+            _ => {}
+        }
+        return SheetCell { col, is: .Moment, x: sheet_day(day, since_1904) * SHEET_DAY + us }
+    }
+    if v.floor() == v && v < 9.007199254740992e15 && v > -9.007199254740992e15 { SheetCell { col, is: .Int, x: v.to_i64() } } else { SheetCell { col, is: .Real, r: v } }
+}
+
+/// The same for a number that is written as text. Whole ones keep all their digits, up to 64 bits.
+@inline
+fn cell_number(col: u32, d: [u8], m: SheetMeans, since_1904: bool) -> Option<SheetCell> {
+    if m == .Number && d.len() > 0 && d.len() < 19 {
+        let i: u64 = if d[0] == '-' { 1 } else { 0 }
+        let x: i64 = 0
+        while i < d.len() { let c = d[i].wrapping_sub('0'); if c > 9 { break }; x = x * 10 + c.to_i64(); i += 1 }
+        if i == d.len() && d[i - 1] != '-' { return .Some(SheetCell { col, is: .Int, x: if d[0] == '-' { -x } else { x } }) }
+    }
+    let t = trimmed(d)
+    if m == .Number && t.len() > 17 && t.len() < 21 { if read_int(t) is .Some(x) { return .Some(SheetCell { col, is: .Int, x }) } }
+    let v = read_real(t) ?? return .None
+    if v.is_nan() || v.is_infinite() { return .None }
+    .Some(cell_real(col, v, m, since_1904))
+}
+
+// ---- Places
+
+/// `AB12` as column and row, both from 0 on. 0 for what is not there: `AB` is (28, 0), and `12` is (0, 12), so one is added to each.
+fn read_place(d: [u8]) -> Option<(u32, u64)> {
+    let i: u64 = 0
+    let col: u32 = 0
+    let row: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '$' { i += 1; continue }
+        if (c | 32) < 'a' || (c | 32) > 'z' { break }
+        col = col * 26 + ((c | 32) - 'a').to_u32() + 1
+        if col > SHEET_COLS { return .None }
+        i += 1
+    }
+    if i < d.len() && d[i] == '$' { i += 1 }
+    while i < d.len() { let c = d[i]; if !digit(c) { return .None }; row = row * 10 + (c - '0').to_u64(); if row > 16_777_216 { return .None }; i += 1 }
+    .Some((col, row))
+}
+
+fn push_letters(mut o: Vec<u8>, col: u32) { if col >= 26 { push_letters(mut o, col / 26 - 1) }; o.push((col % 26).to_u8() + 65) }
+fn cell_place(col: u32, row: u64) -> str { let v: Vec<u8> = []; push_letters(mut v, col); v.push_u64(row + 1); std.text.from_utf8_lossy(v) }
+
+/// A part of a sheet; what is 0 has no limit. Both ends belong to it, and are counted from 1 on.
+@derive(Copy, Eq) struct SheetRange { left: u32 = 0, top: u64 = 0, right: u32 = 0, bottom: u64 = 0 }
+
+fn read_range(t: str) -> SheetRange fails { Trouble } {
+    let v = t.trim().split(":")
+    let wrong = Trouble { msg: "range is something like A1:C10, A:C or 1:10, not $t" }
+    if v.len() > 2 || v[0].is_empty() { fail wrong }
+    let (left, top) = read_place(v[0]) ?? fail wrong
+    let (right, bottom) = if v.len() == 2 { read_place(v[1]) ?? fail wrong } else { (0u32, 0u64) }
+    if (right > 0 && right < left) || (bottom > 0 && bottom < top) { fail wrong }
+    SheetRange { left, top, right, bottom }
+}
+
+// ---- What somebody wants
+
+struct SheetWish { header: Option<bool>, sheet: Option<str>, range: Option<SheetRange>, all_text: bool, ignore: bool, stop: bool, empty_text: Option<bool>, normal: bool, sample: u64 }
+
+fn sheet_wish(o: Options, format: str) -> SheetWish fails { Trouble } {
+    o.only(format, ["header", "sheet", "range", "all_varchar", "ignore_errors", "stop_at_empty", "empty_as_varchar", "normalize_names", "sample_size"])?
+    let range: Option<SheetRange> = if o.text("range")? is .Some(t) { .Some(read_range(t)?) } else { .None }
+    let n = o.count("sample_size")? ?? 10_000
+    if n < 1 && n != -1 { fail Trouble { msg: "sample_size is how many rows are looked at, or -1 for all" } }
+    SheetWish {
+        header: o.flag("header")?
+        sheet: o.text("sheet")?
+        range
+        all_text: o.flag("all_varchar")? ?? false
+        ignore: o.flag("ignore_errors")? ?? false
+        stop: o.flag("stop_at_empty")? ?? range.is_none()
+        empty_text: o.flag("empty_as_varchar")?
+        normal: o.flag("normalize_names")? ?? false
+        sample: if n < 0 { std.u64.MAX } else { n.to_u64() }
+    }
+}
+
+/// The table in a sheet.
+struct SheetArea {
+    fields: Vec<Field> = []
+    left: u32 = 0               // its first column
+    from: u64 = 0               // its first row with values, from 0 on
+    last: Option<u64> = .None   // its last one, when all of it has been seen
+    bottom: u64 = std.u64.MAX   // rows from there on do not belong to it
+    stop: bool = false          // a row without cells is its end
+    ignore: bool = false
+    cut_left: bool = false      // columns further to the left are not wanted, and neither those to the right
+    cut_right: bool = false
+    known: u64 = 0              // so many rows have told the types
+}
+
+fn SheetArea.rows(a: SheetArea) -> Option<u64> { if a.bottom <= a.from { return .Some(0) }; if a.last is .Some(x) { .Some(if x + 1 > a.from { x + 1 - a.from } else { 0 }) } else { .None } }
+
+// ---- Finding the table
+
+/// What a column holds.
+@derive(Copy) struct SheetHeld { mask: u32 = 0, one: i64 = -1, again: bool = false }
+
+const HAS_INT: u32 = 1
+const HAS_REAL: u32 = 2
+const HAS_BOOL: u32 = 4
+const HAS_DAY: u32 = 8
+const HAS_MOMENT: u32 = 16
+const HAS_CLOCK: u32 = 32
+const HAS_SPAN: u32 = 64
+const HAS_TEXT: u32 = 128
+const HAS_SHARED: u32 = 256
+const HAS_EMPTY: u32 = 512
+
+fn cell_has(c: SheetCell) -> u32 {
+    match c.is { .Blank | .Wrong => 0, .Int => HAS_INT, .Real => HAS_REAL, .Bool => HAS_BOOL, .Day => HAS_DAY, .Moment => HAS_MOMENT, .Clock => HAS_CLOCK, .Span => HAS_SPAN, .Text => if c.x & 0xffff_ffff == 0 { HAS_EMPTY } else { HAS_TEXT }, .Shared => HAS_SHARED }
+}
+
+/// What is known of a sheet after some of its rows.
+struct SheetSeen {
+    first: SheetLine = SheetLine {}
+    cols: Vec<SheetHeld> = []        // of the rows below the first
+    lines: u64 = 0              // what has been looked at
+    rows: u64 = 0               // rows of the table so far
+    most: u64 = 0               // the most cells that a row had
+    left: u32 = SHEET_COLS
+    right: u32 = 0
+    next: u64 = 0               // the row behind the last one
+    last: u64 = 0               // the last one that had a value
+    ended: bool = false         // an empty row has come. What stands above it may be a title
+    all: bool = false           // nothing is missing
+}
+
+fn SheetSeen.begin(mut s: SheetSeen, l: SheetLine, w: SheetWish) {
+    let r = w.range ?? SheetRange {}
+    s.first.clear()
+    s.first.row = l.row
+    s.cols.clear()
+    s.rows = 0
+    s.most = 0
+    s.left = SHEET_COLS
+    s.right = 0
+    s.ended = false
+    // Rows that are asked for by number are there, whether the file has them or not.
+    if r.top > 0 { s.first.row = r.top - 1; s.rows = 1; if l.row >= r.top { return } }
+    for c in l.cells { if cell_in(c, r) { s.first.cells.push(c) } }
+    s.first.text.push_bytes(l.text)
+    s.rows = 1
+}
+
+@inline
+fn cell_in(c: SheetCell, r: SheetRange) -> bool { c.col + 1 >= r.left && (r.right == 0 || c.col < r.right) }
+
+/// Takes a row into account. False when the table has ended.
+fn SheetSeen.add(mut s: SheetSeen, l: SheetLine, w: SheetWish) -> bool {
+    let r = w.range ?? SheetRange {}
+    if l.row + l.times < r.top { return true }
+    if r.bottom > 0 && l.row >= r.bottom { return false }
+    let (cells, filled, words) = (0u64, 0u64, 0u64)
+    for c in l.cells { if cell_in(c, r) { cells += 1; let h = cell_has(c); if c.is != .Blank && h != HAS_EMPTY { filled += 1; if h >= HAS_TEXT { words += 1 } } } }
+    if cells == 0 { return true }
+    let times = l.times
+    if s.rows == 0 {
+        if filled == 0 { return true }
+        s.begin(l, w)
+        s.next = s.first.row
+        if s.first.row == l.row { times -= 1 }
+        s.note(s.first.cells.clone(), l, false)
+    } else {
+        let gap = l.row > s.next
+        let title = s.rows <= 5 && s.most <= 1 && w.range.is_none()
+        if filled > 0 && title && ((w.stop && (gap || s.ended) && filled > 1) || (!gap && !s.ended && filled >= 3 && words == filled && (w.header ?? true))) {
+            s.begin(l, w)
+            s.note(s.first.cells.clone(), l, false)
+            times -= 1
+        } else {
+            if gap && w.stop { s.ended = true; if !title { return false } }
+            if s.ended { s.next = l.row + l.times; return true }
+        }
+    }
+    s.next = l.row + l.times
+    if filled > 0 { s.last = s.next - 1; s.most = std.num.max(s.most, filled) }
+    if times == 0 { return true }
+    s.rows += times
+    s.note(l.cells, l, true)
+    true
+}
+
+/// Remembers what is in the columns, and with `below`, that it is not in the first row.
+fn SheetSeen.note(mut s: SheetSeen, cells: [SheetCell], l: SheetLine, below: bool) {
+    for c in cells {
+        if c.is == .Blank || c.col >= SHEET_COLS { continue }
+        let h = cell_has(c)
+        if h != HAS_EMPTY { s.left = std.num.min(s.left, c.col); s.right = std.num.max(s.right, c.col) }
+        if !below { continue }
+        while s.cols.len() <= c.col { s.cols.push(SheetHeld {}) }
+        let q = s.cols[c.col.to_u64()]
+        q.mask = q.mask | h
+        if c.is == .Shared { q.one = if q.one == -1 || q.one == c.x { c.x } else { -2 } }
+        if h == HAS_TEXT || h == HAS_SHARED {
+            for f in s.first.cells { if f.col == c.col && f.is == c.is && !q.again { q.again = if f.is == .Shared { f.x == c.x } else { cell_text(s.first, f, SheetTexts {}).eq(cell_text(l, c, SheetTexts {})) } } }
+        }
+        s.cols[c.col.to_u64()] = q
+    }
+}
+
+/// Looks at the first rows of a sheet. `row` gives the next one, and false when there are no more.
+fn sheet_look(w: SheetWish, row: (mut SheetLine) -> bool fails E) -> SheetSeen fails E {
+    let s = SheetSeen {}
+    let l = SheetLine {}
+    loop {
+        l.clear()
+        if s.lines > w.sample { break }
+        s.lines += 1
+        if !row(mut l)? || !s.add(l, w) { s.all = true; break }
+    }
+    s
+}
+
+/// The highest number of a shared text that is needed to tell what the table is. One is added, so that 0 is none.
+fn SheetSeen.needs_texts(s: SheetSeen) -> u64 { let n: u64 = 0; for c in s.first.cells { if c.is == .Shared { n = std.num.max(n, c.x.to_u64() + 1) } }; for q in s.cols { if q.one >= 0 { n = std.num.max(n, q.one.to_u64() + 1) } }; n }
+
+fn sheet_type(mask: u32, w: SheetWish) -> Type {
+    let m = mask & (HAS_EMPTY - 1)
+    if w.all_text { return of(.Text) }
+    if m == 0 { return of(if mask == 0 && w.empty_text is .Some(false) { .F64 } else { .Text }) }
+    of(if m == HAS_INT { .I64 } else if m | HAS_INT == HAS_INT | HAS_REAL { .F64 } else if m == HAS_BOOL { .Bool } else if m == HAS_DAY { .Date } else if m | HAS_DAY == HAS_DAY | HAS_MOMENT { .Stamp } else if m == HAS_CLOCK { .Time } else if m | HAS_CLOCK == HAS_CLOCK | HAS_SPAN { .Interval } else { .Text })
+}
+
+/// Decides what the table is.
+fn SheetSeen.area(s: SheetSeen, w: SheetWish, t: SheetTexts) -> SheetArea {
+    let r = w.range ?? SheetRange {}
+    let a = SheetArea { stop: w.stop, ignore: w.ignore, known: s.lines - 1, cut_left: r.left > 0, cut_right: r.right > 0, bottom: if r.bottom > 0 { r.bottom } else { std.u64.MAX }, last: .Some(0), from: 1 }
+    if s.rows == 0 || (s.left > s.right && r.left == 0) { return a }
+    let left = if r.left > 0 { r.left - 1 } else { s.left }
+    let right = if r.right > 0 { r.right - 1 } else { std.num.max(s.right, left) }
+    let masks: Vec<u32> = []
+    for i in left..right + 1 {
+        let q = s.cols.get_cloned(i.to_u64()) ?? SheetHeld {}
+        if q.mask & HAS_SHARED != 0 { q.mask = q.mask ^ HAS_SHARED | (if q.one >= 0 && t.get(q.one.to_u64()).len() == 0 { HAS_EMPTY } else { HAS_TEXT }) }
+        masks.push(q.mask)
+    }
+    // The first row is one of names when it is all text and what is below is not, or when it is all text and no name comes up again below it.
+    let (words, others, typed, again) = (0u64, 0u64, false, false)
+    for c in s.first.cells {
+        let h = cell_has(c)
+        if c.is == .Blank || h == HAS_EMPTY || (c.is == .Shared && t.get(c.x.to_u64()).len() == 0) || c.col < left || c.col > right { continue }
+        if h != HAS_TEXT && h != HAS_SHARED { others += 1; continue }
+        words += 1
+        let m = masks[(c.col - left).to_u64()] & (HAS_EMPTY - 1)
+        if m != 0 && m & HAS_TEXT == 0 { typed = true }
+        if (s.cols.get_cloned(c.col.to_u64()) ?? SheetHeld {}).again { again = true }
+    }
+    let header = w.header ?? (words > 0 && others == 0 && (typed || !again))
+    let names: Vec<str> = []
+    for i in left..right + 1 { names.push("") }
+    for c in s.first.cells {
+        if c.col < left || c.col > right { continue }
+        let at = (c.col - left).to_u64()
+        if !header { let h = cell_has(c); masks[at] = masks[at] | (if h == HAS_SHARED { if t.get(c.x.to_u64()).len() == 0 { HAS_EMPTY } else { HAS_TEXT } } else { h }); continue }
+        let k = Col.new(of(.Text))
+        k.sheet_ready(1)
+        let _ = k.sheet_fit(0, c, s.first, t)
+        names[at] = std.text.from_utf8_lossy(k.text(0))
+        if w.normal { names[at] = normal_name(names[at]) }
+    }
+    for i in 0..names.len() { if names[i].is_empty() { names[i] = cell_place(left + i.to_u32(), s.first.row) } }
+    a.left = left
+    a.from = s.first.row + (if header { 1 } else { 0 })
+    a.last = if s.all { .Some(s.last) } else { .None }
+    if s.most == 0 { a.last = .None; a.bottom = a.from }
+    sheet_unique(mut names)
+    for i in 0..names.len() { a.fields.push(Field { name: names[i].clone(), type: sheet_type(masks[i], w) }) }
+    a
+}
+
+/// Puts `_1`, `_2` behind names that are there already.
+fn sheet_unique(mut names: Vec<str>) {
+    let known: Map<str, u64> = Map.new()
+    for i in 0..names.len() {
+        let low = names[i].lower()
+        if known.lookup(low) is .Some(k) {
+            let n = k
+            loop { let t = "${low}_$n"; if known.lookup(t).is_none() { break }; n += 1 }
+            known.insert(low.clone(), n + 1)
+            names[i] = "${names[i]}_$n"
+            low = names[i].lower()
+        }
+        known.insert(move low, 1)
+    }
+}
+
+// ---- Filling columns
+
+/// Makes room for `n` rows, all without a value.
+fn Col.sheet_ready(mut c: Col, n: u64) {
+    c.clear()
+    match c.type.store() { .Reals => { c.reals.reserve(n); for _ in 0..n { c.reals.push(0.0) } }, .Texts => { c.spans.reserve(n); for _ in 0..n { c.spans.push(Part { at: 0, len: 0 }) } }, .Wides => { c.wides.reserve(n); for _ in 0..n { c.wides.push(Wide { hi: 0, lo: 0 }) } }, _ => { c.ints.reserve(n); for _ in 0..n { c.ints.push(0) } } }
+    for _ in 0..(n + 63) / 64 { c.nulls.push(std.u64.MAX) }
+    c.n = n
+}
+
+/// Drops the rows from `n` on.
+fn Col.sheet_close(mut c: Col, n: u64) {
+    c.ints.truncate(n)
+    c.reals.truncate(n)
+    c.spans.truncate(n)
+    c.wides.truncate(n)
+    c.nulls.truncate((n + 63) / 64)
+    if n % 64 != 0 { let i = c.nulls.len() - 1; c.nulls[i] = c.nulls[i] & ((1u64 << (n % 64)) - 1) }
+    c.n = n
+    if !c.any_null() { c.nulls.clear() }
+}
+
+/// Puts a cell into row `i`, which has no value yet. False when it is nothing of that type.
+fn Col.sheet_fit(mut c: Col, i: u64, x: SheetCell, l: SheetLine, t: SheetTexts) -> bool {
+    match c.type.kind {
+        .I64 => match x.is {
+            .Int => c.ints[i] = x.x
+            .Text | .Shared => { let d = cell_text(l, x, t); if d.len() == 0 { return true }; c.ints[i] = read_int(d) ?? return false }
+            .Blank | .Wrong => return true
+            _ => return false
+        }
+        .F64 => match x.is {
+            .Real => c.reals[i] = x.r
+            .Int => c.reals[i] = x.x.to_f64()
+            .Text | .Shared => { let d = cell_text(l, x, t); if d.len() == 0 { return true }; c.reals[i] = read_real(d) ?? return false }
+            .Blank | .Wrong => return true
+            _ => return false
+        }
+        .Text => {
+            let at = c.data.len()
+            match x.is {
+                .Text | .Shared => c.data.push_bytes(cell_text(l, x, t))
+                .Int => c.data.push_i64(x.x)
+                .Real => push_real(mut c.data, x.r, false)
+                .Bool => c.data.push_bytes(if x.x != 0 { b"true"[..] } else { b"false"[..] })
+                .Day => push_date(mut c.data, x.x)
+                .Moment => push_stamp(mut c.data, x.x, 6)
+                .Clock => push_time(mut c.data, x.x, 6)
+                .Span => push_interval(mut c.data, span3(0, 0, x.x))
+                .Blank | .Wrong => return true
+            }
+            c.spans[i] = Part { at: at.to_u32(), len: (c.data.len() - at).to_u32() }
+        }
+        .Interval => match x.is { .Span | .Clock => c.wides[i] = span3(0, 0, x.x), .Blank | .Wrong => return true, .Text | .Shared => return cell_text(l, x, t).len() == 0, _ => return false }
+        _ => {
+            let k = c.type.kind
+            match x.is {
+                .Blank | .Wrong => return true
+                .Bool if k == .Bool => c.ints[i] = x.x
+                .Day if k == .Date => c.ints[i] = x.x
+                .Day if k == .Stamp => c.ints[i] = x.x * SHEET_DAY
+                .Moment if k == .Stamp => c.ints[i] = x.x
+                .Clock if k == .Time => c.ints[i] = x.x
+                .Text | .Shared => {
+                    let d = cell_text(l, x, t)
+                    if d.len() == 0 { return true }
+                    c.ints[i] = match k { .Bool => if read_bool(d) ?? return false { 1 } else { 0 }, .Date => read_date(d) ?? return false, .Stamp => read_stamp(d, 6, false) ?? return false, _ => read_time(d, 6) ?? return false }
+                }
+                _ => return false
+            }
+        }
+    }
+    c.nulls[i >> 6] = c.nulls[i >> 6] & ~(1u64 << (i & 63))
+    true
+}
+
+/// Where a reader is in its table.
+struct SheetGoing { line: SheetLine = SheetLine {}, have: bool = false, row: u64 = 0, next: u64 = 0, done: bool = false }
+
+fn SheetGoing.start(a: SheetArea) -> SheetGoing { SheetGoing { row: a.from, next: a.from, done: a.fields.is_empty() || a.bottom <= a.from } }
+
+const SHEET_BYTES: u64 = 33_554_432
+
+/// Fills `b` with the next rows. False when there are none left.
+fn sheet_fill(mut g: SheetGoing, a: SheetArea, t: SheetTexts, want: [u64], mut b: Batch, row: (mut SheetLine) -> bool fails E) -> bool fails { Trouble, E } {
+    let cap = if want.len() > 512 { std.num.max(1_048_576 / want.len(), 16) } else { ROWS }
+    let width = a.fields.len()
+    let slot: Vec<u32> = Vec.filled(width, 0)
+    let twice: Vec<(u64, u64)> = []
+    for j in 0..want.len() {
+        if want[j] >= width { fail Trouble { msg: "there is no column ${want[j]}" } }
+        if b.cols[j].type.kind != a.fields[want[j]].type.kind { b.cols[j] = Col.new(a.fields[want[j]].type.clone()) }
+        if slot[want[j]] > 0 { twice.push((j, slot[want[j]].to_u64() - 1)) } else { slot[want[j]] = j.to_u32() + 1; b.cols[j].sheet_ready(cap) }
+    }
+    let i: u64 = 0
+    let bytes: u64 = 0
+    while i < cap && !g.done {
+        if !g.have {
+            if a.last is .Some(x) { if g.row > x { g.done = true; break } }
+            g.line.clear()
+            if !row(mut g.line)? || g.line.row >= a.bottom { g.done = true; break }
+            if g.line.row + g.line.times <= a.from || g.line.cells.is_empty() { continue }
+            if g.line.row > g.next && a.stop { g.done = true; break }
+            g.next = g.line.row + g.line.times
+            let filled = false
+            for c in g.line.cells {
+                if c.col < a.left || c.col - a.left >= width {
+                    if c.is == .Blank || c.is == .Wrong || c.x & 0xffff_ffff == 0 && c.is == .Text || a.ignore || (if c.col < a.left { a.cut_left } else { a.cut_right }) { continue }
+                    fail Trouble { msg: "cell ${cell_place(c.col, g.line.row)} is outside of the columns that the first ${a.known} rows have: sample_size = -1 looks at all rows, range says which cells to take, and ignore_errors = true leaves such cells out" }
+                }
+                if c.is != .Blank { filled = true }
+            }
+            if !filled { continue }
+            g.have = true
+        }
+        // Rows in between that have no value.
+        if g.line.row > g.row { let n = std.num.min(g.line.row - g.row, cap - i); i += n; g.row += n; continue }
+        let was = bytes
+        for c in g.line.cells {
+            if c.col < a.left || c.col - a.left >= width { continue }
+            let k = slot[(c.col - a.left).to_u64()].to_u64()
+            if k == 0 { continue }
+            if c.is == .Text || c.is == .Shared { bytes += cell_text(g.line, c, t).len(); if bytes - was > 8 * SHEET_BYTES { fail Trouble { msg: "row ${g.row + 1} has more than 256 MB of text" } } }
+            if !b.cols[k - 1].sheet_fit(i, c, g.line, t) && !a.ignore {
+                let v = Col.new(of(.Text))
+                v.sheet_ready(1)
+                let _ = v.sheet_fit(0, c, g.line, t)
+                let word = std.text.from_utf8_lossy(v.text(0))
+                fail Trouble { msg: "cell ${cell_place(c.col, g.row)} is ${if word.len() > 40 { "a longer text" } else { "'$word'" }}, but the first ${a.known} rows of the column ${quoted(a.fields[(c.col - a.left).to_u64()].name)} are ${b.cols[k - 1].type.text()}: sample_size = -1 looks at all rows, all_varchar = true takes everything as text, and ignore_errors = true puts NULL there" }
+            }
+        }
+        i += 1
+        g.row += 1
+        if g.row >= g.line.row + g.line.times { g.have = false }
+        if bytes > SHEET_BYTES { break }
+    }
+    if want.is_empty() { b.n = i; return i > 0 }
+    for j in 0..want.len() { if slot[want[j]].to_u64() == j + 1 { b.cols[j].sheet_close(i) } }
+    for p in twice { b.cols[p.0] = b.cols[p.1].clone() }
+    b.n = i
+    i > 0
+}

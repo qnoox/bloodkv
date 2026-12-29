@@ -1,0 +1,119 @@
+/// Thrift's compact protocol, in which Parquet keeps everything that is not a value.
+namespace tables
+
+fn pq_bad(what: str) -> Trouble { Trouble { msg: "the Parquet file is damaged: $what" } }
+
+/// What is left to read. Numbers in there are not to be trusted.
+struct PqIn { d: [u8], at: u64 = 0 }
+
+fn PqIn.byte(mut r: PqIn) -> u8 fails { Trouble } {
+    if r.at >= r.d.len() { fail pq_bad("something ends too early") }
+    r.at += 1
+    r.d[r.at - 1]
+}
+
+fn PqIn.uint(mut r: PqIn) -> u64 fails { Trouble } {
+    let x: u64 = 0
+    let shift: u32 = 0
+    loop {
+        let b = r.byte()?
+        x = x | ((b & 127).to_u64() << shift)
+        if b < 128 { return x }
+        shift += 7
+        if shift > 63 { fail pq_bad("a number without an end") }
+    }
+}
+
+@inline
+fn pq_unzig(x: u64) -> i64 { (x >> 1).to_i64() ^ -((x & 1).to_i64()) }
+@inline
+fn pq_zig(x: i64) -> u64 { ((x << 1) ^ (x >> 63)).to_u64() }
+
+/// The type of the next field of a struct, and its number in `id`. Type 0 is the end.
+fn PqIn.field(mut r: PqIn, mut id: i64) -> u8 fails { Trouble } {
+    let b = r.byte()?
+    if b & 15 == 0 { return 0 }
+    id = if b >> 4 == 0 { pq_unzig(r.uint()?) } else { id + (b >> 4).to_i64() }
+    if id < 0 || id > 32_767 { fail pq_bad("a field with the number $id") }
+    b & 15
+}
+
+/// A whole number, as a field or an element of type `t`.
+fn PqIn.int(mut r: PqIn, t: u8) -> i64 fails { Trouble } {
+    if t == 3 { return (r.byte()?).to_i8().to_i64() }
+    if t < 4 || t > 6 { fail pq_bad("something else where a number belongs") }
+    pq_unzig(r.uint()?)
+}
+fn PqIn.flag(r: PqIn, t: u8) -> bool fails { Trouble } { if t != 1 && t != 2 { fail pq_bad("something else where true or false belongs") }; t == 1 }
+
+/// Where the bytes of a text are.
+fn PqIn.part(mut r: PqIn, t: u8) -> (u64, u64) fails { Trouble } {
+    if t != 8 { fail pq_bad("something else where text belongs") }
+    let n = r.uint()?
+    if n > r.d.len() - r.at { fail pq_bad("a text that is longer than the rest") }
+    r.at += n
+    (r.at - n, r.at)
+}
+fn PqIn.bytes(mut r: PqIn, t: u8) -> Vec<u8> fails { Trouble } { let (a, b) = r.part(t)?; std.slice.to_vec(r.d[a..b]) }
+fn PqIn.text(mut r: PqIn, t: u8) -> str fails { Trouble } { let (a, b) = r.part(t)?; std.text.from_utf8_lossy(r.d[a..b]) }
+
+/// How many elements a list has, and their type. Each takes a byte at least.
+fn PqIn.list(mut r: PqIn, t: u8) -> (u64, u8) fails { Trouble } {
+    if t != 9 && t != 10 { fail pq_bad("something else where a list belongs") }
+    let b = r.byte()?
+    let n = if b >> 4 == 15 { r.uint()? } else { (b >> 4).to_u64() }
+    if n > r.d.len() - r.at { fail pq_bad("a list that is longer than the rest") }
+    (n, b & 15)
+}
+/// The same for a list of structs.
+fn PqIn.structs(mut r: PqIn, t: u8) -> u64 fails { Trouble } { let (n, e) = r.list(t)?; if n > 0 && e != 12 { fail pq_bad("something else where a struct belongs") }; n }
+
+fn PqIn.skip(mut r: PqIn, t: u8, deep: u64) fails { Trouble } {
+    if deep > 32 { fail pq_bad("structs within structs without an end") }
+    match t {
+        1 | 2 => {}
+        3 => { let _ = r.byte()? }
+        4 | 5 | 6 => { let _ = r.uint()? }
+        7 => { if r.d.len() - r.at < 8 { fail pq_bad("something ends too early") }; r.at += 8 }
+        8 => { let _ = r.part(t)? }
+        9 | 10 => { let (n, e) = r.list(t)?; for _ in 0..n { if e == 1 || e == 2 { let _ = r.byte()? } else { r.skip(e, deep + 1)? } } }
+        11 => {
+            let n = r.uint()?
+            if n > 0 { let e = r.byte()?; if n > r.d.len() - r.at { fail pq_bad("a map that is longer than the rest") }; for _ in 0..n { r.skip(e >> 4, deep + 1)?; r.skip(e & 15, deep + 1)? } }
+        }
+        12 => { let id: i64 = 0; loop { let f = r.field(mut id)?; if f == 0 { break }; r.skip(f, deep + 1)? } }
+        _ => fail pq_bad("a field of the unknown type $t")
+    }
+}
+
+/// Goes through a struct that has just one field: a union. Its number, and its type; what is in it comes next, and then `pop`.
+fn PqIn.union(mut r: PqIn, t: u8) -> (i64, u8) fails { Trouble } {
+    if t != 12 { fail pq_bad("something else where a struct belongs") }
+    let id: i64 = 0
+    let f = r.field(mut id)?
+    (id, f)
+}
+fn PqIn.pop(mut r: PqIn) fails { Trouble } { let id: i64 = 0; loop { let f = r.field(mut id)?; if f == 0 { break }; r.skip(f, 0)? } }
+
+/// Writes the same. `last` has the number of the last field for each struct that is open.
+struct PqOut { o: std.bytes.Bytes = std.bytes.Bytes.new(), last: Vec<i64> = [0] }
+
+fn PqOut.uint(mut w: PqOut, x: u64) { let y = x; while y > 127 { w.o.push_byte((y & 127).to_u8() | 128); y = y >> 7 }; w.o.push_byte(y.to_u8()) }
+
+fn PqOut.head(mut w: PqOut, id: i64, t: u8) {
+    let k = w.last.len() - 1
+    let by = id - w.last[k]
+    if by > 0 && by < 16 { w.o.push_byte((by.to_u8() << 4) | t) } else { w.o.push_byte(t); w.uint(pq_zig(id)) }
+    w.last[k] = id
+}
+fn PqOut.byte(mut w: PqOut, id: i64, x: i64) { w.head(id, 3); w.o.push_byte(x.to_u8()) }
+fn PqOut.i32(mut w: PqOut, id: i64, x: i64) { w.head(id, 5); w.uint(pq_zig(x)) }
+fn PqOut.i64(mut w: PqOut, id: i64, x: i64) { w.head(id, 6); w.uint(pq_zig(x)) }
+fn PqOut.flag(mut w: PqOut, id: i64, x: bool) { w.head(id, if x { 1 } else { 2 }) }
+fn PqOut.raw(mut w: PqOut, d: [u8]) { w.uint(d.len()); w.o.push_bytes(d) }
+fn PqOut.text(mut w: PqOut, id: i64, d: [u8]) { w.head(id, 8); w.raw(d) }
+fn PqOut.list(mut w: PqOut, id: i64, n: u64, t: u8) { w.head(id, 9); if n < 15 { w.o.push_byte((n.to_u8() << 4) | t) } else { w.o.push_byte(240 | t); w.uint(n) } }
+/// Begins a struct as a field, or as the next element of a list; `end` ends both.
+fn PqOut.open(mut w: PqOut, id: i64) { w.head(id, 12); w.last.push(0) }
+fn PqOut.next(mut w: PqOut) { w.last.push(0) }
+fn PqOut.end(mut w: PqOut) { w.o.push_byte(0); let _ = w.last.try_pop() }

@@ -1,0 +1,208 @@
+/// What need not be read, because nothing in it can be wanted.
+namespace tables
+
+/// A value from the statistics, written as in a page of its own.
+fn pq_edge(l: PqLeaf, scale: i64, d: [u8], z: PqZeros) -> Value {
+    if l.how == .Text || l.how == .Bytes { return .Text { v: std.slice.to_vec(d) } }
+    if l.phys == PQ_BOOL { return if d.len() == 1 { .Int { v: (d[0] & 1).to_i64() } } else { .Null } }
+    if l.how == .Digits && l.phys == PQ_BYTES && l.type.kind != .F64 { let x = pq_digits(d) ?? return .Null; return if l.type.width > 18 { .Wide { v: x } } else { .Int { v: x.small() ?? return .Null } } }
+    let size: u64 = match l.phys { 1 | 4 => 4, 2 | 5 => 8, 7 => l.size, _ => 0 }
+    if size != d.len() || l.how == .Nothing { return .Null }
+    let page = std.slice.to_vec(d)
+    page.push_bytes([0; 32])
+    let c = Col.new(l.type.clone())
+    let pos: u64 = 0
+    pq_plain(l, scale, page, mut pos, size, 1, z, mut c) catch { _ => return .Null }
+    c.n = 1
+    let v = c.get(0)
+    match v { .Real { v } => if v.is_nan() { .Null } else { .Real { v } }, x => x.clone() }
+}
+
+/// The least and the greatest value, where they can be relied on.
+fn pq_edges(l: PqLeaf, scale: i64, s: PqStats, z: PqZeros) -> (Value, Value) {
+    // The old fields never said in which order. For these types everybody took the same.
+    let old = l.phys <= PQ_F64 && l.phys != PQ_I96 && l.type.kind != .U64 && l.type.kind != .U32 && l.type.kind != .U16 && l.type.kind != .U8
+    let min: Value = if s.min is .Some(d) { pq_edge(l, scale, d, z) } else if old { if s.old_min is .Some(d) { pq_edge(l, scale, d, z) } else { .Null } } else { .Null }
+    let max: Value = if s.max is .Some(d) { pq_edge(l, scale, d, z) } else if old { if s.old_max is .Some(d) { pq_edge(l, scale, d, z) } else { .Null } } else { .Null }
+    (move min, move max)
+}
+
+/// Whether statistics can say something about a limit at all.
+fn pq_usable(l: PqLeaf, x: Limit, nans: Option<i64>) -> bool {
+    match l.type.kind {
+        .TimeTz | .Interval | .Nothing => false
+        // NaN counts as more than everything, and is not in the least and greatest value.
+        .F32 | .F64 => if x.high is .Real { v } { !(v.is_nan()) } else { nans == .Some(0) }
+        _ => l.phys != PQ_I96
+    }
+}
+
+/// UUIDs are compared without a sign.
+fn pq_flip(k: Kind, v: Value) -> Value { if k == .Uuid { if v is .Wide { v: w } { return .Wide { v: Wide { hi: w.hi ^ std.i64.MIN, lo: w.lo } } } }; v.clone() }
+fn pq_misses(l: PqLeaf, x: Limit, min: Value, max: Value) -> bool {
+    let k = l.type.kind
+    if k != .Uuid { return x.misses(min, max) }
+    let y = Limit { col: x.col, low: pq_flip(k, x.low), high: pq_flip(k, x.high) }
+    y.misses(pq_flip(k, min), pq_flip(k, max))
+}
+
+/// The rows of a group that are not certainly outside of the limits.
+fn pq_keep(file: u64, size: u64, rows: u64, chunks: Vec<PqChunk>, plans: Vec<PqPlan>, leaves: Vec<PqLeaf>, limits: [Limit], z: PqZeros) -> Vec<PqRange> needs { Files } fails { Trouble } {
+    let keep: Vec<PqRange> = [PqRange { from: 0, to: rows }]
+    for x in limits {
+        if x.col >= plans.len() || plans[x.col].shape != .Leaf { continue }
+        let l = leaves[plans[x.col].leaf]
+        let c = chunks[plans[x.col].leaf]
+        if c.stats.nulls is .Some(k) { if k == c.n && k.to_u64() == rows { return [] } }
+        if !pq_usable(l, x, c.stats.nans) { continue }
+        let scale: i64 = l.type.scale.to_i64()
+        let (min, max) = pq_edges(l, scale, c.stats, z)
+        if pq_misses(l, x, min, max) { return [] }
+    }
+    // It costs a read or two to know more, so this comes after everything that costs nothing.
+    for x in limits {
+        if x.col >= plans.len() || plans[x.col].shape != .Leaf { continue }
+        let l = leaves[plans[x.col].leaf]
+        let c = chunks[plans[x.col].leaf]
+        if c.bloom_at is .Some(at) { if pq_not_there(file, size, at, l, x)? { return [] } }
+        if !pq_usable(l, x, c.stats.nans) { continue }
+        let pages = pq_page_edges(file, size, c, l, z)?
+        let spots = pq_spots(file, size, c)?
+        if pages.len() == 0 || pages.len() != spots.len() { continue }
+        let some: Vec<PqRange> = []
+        for i in 0..pages.len() {
+            let to = if i + 1 < spots.len() { spots[i + 1].row } else { rows }
+            if to > rows || to < spots[i].row { some = [PqRange { from: 0, to: rows }]; break }
+            if to == spots[i].row || pages[i].0 || pq_misses(l, x, pages[i].1, pages[i].2) { continue }
+            let n = some.len()
+            if n > 0 && some[n - 1].to == spots[i].row { some[n - 1].to = to } else { some.push(PqRange { from: spots[i].row, to }) }
+        }
+        keep = pq_both(keep, some)
+        if keep.is_empty() { return keep }
+    }
+    keep
+}
+
+fn pq_both(a: Vec<PqRange>, b: Vec<PqRange>) -> Vec<PqRange> {
+    let v: Vec<PqRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let from = std.num.max(a[i].from, b[j].from)
+        let to = std.num.min(a[i].to, b[j].to)
+        if from < to { v.push(PqRange { from, to }) }
+        if a[i].to < b[j].to { i += 1 } else { j += 1 }
+    }
+    v
+}
+
+/// A piece of the file that the description refers to. Empty when it is not there.
+fn pq_piece(file: u64, size: u64, p: PqPlace) -> std.bytes.Bytes needs { Files } fails { Trouble } {
+    let b = std.bytes.Bytes.new()
+    if p.len <= 0 || p.at < 4 || p.len.to_u64() > size || p.at.to_u64() > size - p.len.to_u64() { return b }
+    Files.read(file, p.at.to_u64(), p.len.to_u64(), mut b)?
+    b
+}
+
+/// Where the pages of a column are. Empty when that is not known, or makes no sense.
+fn pq_spots(file: u64, size: u64, c: PqChunk) -> Vec<PqSpot> needs { Files } fails { Trouble } {
+    let b = pq_piece(file, size, c.offsets)?
+    if b.len() == 0 || c.data_at < 0 || c.packed < 0 || c.data_at.to_u64() > size || c.packed.to_u64() > size { return [] }
+    let r = PqIn { d: b.view_of() }
+    let v: Vec<PqSpot> = []
+    let end = (c.data_at + c.packed).to_u64()
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        if f == 0 { break }
+        if id != 1 { r.skip(f, 0)?; continue }
+        for _ in 0..r.structs(f)? {
+            let s = PqSpot { at: 0, row: 0 }
+            let k: i64 = 0
+            loop { let g = r.field(mut k)?; if g == 0 { break }; match k { 1 => s.at = r.int(g)?.to_u64(), 3 => s.row = r.int(g)?.to_u64(), _ => r.skip(g, 0)? } }
+            v.push(s)
+        }
+    }
+    for i in 0..v.len() { if v[i].at < 4 || v[i].at >= end || (i == 0 && v[0].row != 0) || (i > 0 && (v[i].at <= v[i - 1].at || v[i].row < v[i - 1].row)) { return [] } }
+    v
+}
+
+/// For each page, whether it has no value at all, and its least and greatest one.
+fn pq_page_edges(file: u64, size: u64, c: PqChunk, l: PqLeaf, z: PqZeros) -> Vec<(bool, Value, Value)> needs { Files } fails { Trouble } {
+    if c.offsets.len <= 0 { return [] }
+    let b = pq_piece(file, size, c.limits)?
+    if b.len() == 0 { return [] }
+    let r = PqIn { d: b.view_of() }
+    let none: Vec<bool> = []
+    let min: Vec<Value> = []
+    let max: Vec<Value> = []
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => { let (n, e) = r.list(f)?; for _ in 0..n { if e != 1 && e != 2 { fail pq_bad("something else where true or false belongs") }; none.push(r.byte()? == 1) } }
+            2 | 3 => {
+                let (n, e) = r.list(f)?
+                for _ in 0..n { let (from, to) = r.part(e)?; let v = pq_edge(l, l.type.scale.to_i64(), r.d[from..to], z); if id == 2 { min.push(move v) } else { max.push(move v) } }
+            }
+            _ => r.skip(f, 0)?
+        }
+    }
+    if min.len() != none.len() || max.len() != none.len() { return [] }
+    let v: Vec<(bool, Value, Value)> = []
+    for i in 0..none.len() { v.push((none[i], min[i].clone(), max[i].clone())) }
+    v
+}
+
+const PQ_SALT: [u32; 8] = [0x47b6_137b, 0x4497_4d91, 0x8824_ad5b, 0xa2b7_289d, 0x7054_95c7, 0x2df1_424b, 0x9efc_4947, 0x5c6b_fb31]
+
+/// Whether a filter says that the one value that is wanted is not in the group.
+fn pq_not_there(file: u64, size: u64, at: i64, l: PqLeaf, x: Limit) -> bool needs { Files } fails { Trouble } {
+    let d: Vec<u8> = []
+    match (x.low, x.high) {
+        (.Int { v }, .Int { v: w }) => {
+            if v != w || (l.how != .Same && l.how != .Cut) { return false }
+            match l.phys { 1 => d.push_u32_le(v.to_u32()), 2 => d.push_u64_le(v.to_u64()), _ => return false }
+        }
+        (.Wide { v }, .Wide { v: w }) => {
+            if v != w { return false }
+            if l.how == .Uuid { d.push_u64_be(v.hi.to_u64()); d.push_u64_be(v.lo) } else if l.phys == PQ_I64 { d.push_u64_le(v.lo) } else { return false }
+        }
+        (.Real { v }, .Real { v: w }) => {
+            // There are two zeros, and many NaN.
+            if v != w || v == 0.0 { return false }
+            match l.phys { 4 => d.push_u32_le(v.to_f32().to_bits()), 5 => d.push_u64_le(v.to_bits()), _ => return false }
+        }
+        (.Text { v }, .Text { v: w }) => { if !v.view_of().eq(w) || l.phys != PQ_BYTES { return false }; d = v.clone() }
+        _ => return false
+    }
+    if at < 4 || at.to_u64() + 32 > size { return false }
+    let b = std.bytes.Bytes.new()
+    Files.read(file, at.to_u64(), std.num.min(64, size - at.to_u64()), mut b)?
+    let r = PqIn { d: b.view_of() }
+    let n: u64 = 0
+    let kinds: u64 = 0
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => n = r.int(f)?.to_u64()
+            2 | 3 | 4 => { let (k, g) = r.union(f)?; if k == 1 { kinds += 1 }; r.skip(g, 0)?; r.pop()? }
+            _ => r.skip(f, 0)?
+        }
+    }
+    let from = at.to_u64() + r.at
+    if kinds != 3 || n < 32 || n > size || from > size - n { return false }
+    let h = std.hash.xxh64(d, 0)
+    let block = ((h >> 32) * (n / 32)) >> 32
+    let q = std.bytes.Bytes.new()
+    Files.read(file, from + block * 32, 32, mut q)?
+    if q.len() != 32 { return false }
+    for i in 0..8 { if (std.bytes.load_u32_le(q, i * 4) >> pq_salted(h.to_u32(), i)) & 1 == 0 { return true } }
+    false
+}
+
+@overflow(wrap)
+fn pq_salted(x: u32, i: u64) -> u32 { (x * PQ_SALT[i]) >> 27 }

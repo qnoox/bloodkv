@@ -1,0 +1,536 @@
+/// The values of one leaf until a row group is full, and the pages that become of them.
+namespace tables
+
+/// The rows of a column that come next: for each its place, or none where it ends at the level `def`.
+struct PqRows { at: Vec<u32> = [], def: Vec<u8> = [], rep: Vec<u8> = [] }
+const PQ_NONE: u32 = 0xffff_ffff
+
+struct PqSink {
+    type: Type
+    path: Vec<str>
+    phys: i64
+    size: u64               // of a value; 0 for text
+    must: bool              // there is always a value
+    def: u8
+    rep: u8
+    n: u64 = 0              // with those that are missing
+    gaps: u64 = 0
+    defs: Vec<u8> = []      // empty as long as nothing is missing and there are no lists
+    reps: Vec<u8> = []
+    ints: Vec<i64> = []
+    reals: Vec<f64> = []
+    wides: Vec<Wide> = []
+    spans: Vec<Part> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn pq_sink(t: Type, move path: Vec<str>, def: u8, rep: u8, must: bool) -> PqSink {
+    let (phys, size): (i64, u64) = match t.kind {
+        .Nothing | .I8 | .I16 | .I32 | .U8 | .U16 | .U32 | .Date => (PQ_I32, 4)
+        .Bool => (PQ_BOOL, 1)
+        .I64 | .U64 | .Time | .TimeNs | .TimeTz | .StampS | .StampMs | .Stamp | .StampNs | .StampTz => (PQ_I64, 8)
+        .F32 => (PQ_F32, 4)
+        .F64 | .I128 | .U128 => (PQ_F64, 8)
+        .Decimal => if t.width < 10 { (PQ_I32, 4) } else if t.width < 19 { (PQ_I64, 8) } else { (PQ_FIXED, 16) }
+        .Uuid => (PQ_FIXED, 16)
+        .Interval => (PQ_FIXED, 12)
+        _ => (PQ_BYTES, 0)
+    }
+    PqSink { type: t.clone(), path: move path, phys, size, must, def, rep }
+}
+
+fn PqSink.clear(mut s: PqSink) {
+    s.n = 0
+    s.gaps = 0
+    s.defs.clear()
+    s.reps.clear()
+    s.ints.clear()
+    s.reals.clear()
+    s.wides.clear()
+    s.spans.clear()
+    s.data.clear()
+}
+
+/// About how much memory it takes.
+fn PqSink.weight(s: PqSink) -> u64 { s.defs.len() + s.reps.len() + (s.ints.len() + s.reals.len() + s.spans.len()) * 8 + s.wides.len() * 16 + s.data.len() }
+
+fn PqSink.level(mut s: PqSink, def: u8, rep: u8) {
+    s.n += 1
+    if s.rep > 0 { s.reps.push(rep) }
+    if def < s.def { s.gaps += 1 }
+    if s.defs.len() > 0 || s.rep > 0 || def < s.def { while s.defs.len() + 1 < s.n { s.defs.push(s.def) }; s.defs.push(def) }
+}
+
+/// Adds the values of a column that is in no list or struct.
+fn PqSink.flat(mut s: PqSink, c: Col) fails { Trouble } {
+    let at: Vec<u32> = []
+    if !c.any_null() {
+        if s.defs.len() > 0 { for _ in 0..c.n { s.defs.push(s.def) } }
+        s.n += c.n
+        if s.type.kind != .Nothing && s.type.kind != .Enum && s.type.kind != .U64 {
+            match c.type.store() { .Ints => { let from = s.ints.len(); s.ints.append_copy(c.ints); return s.settle(from)? }, .Reals => { s.reals.append_copy(c.reals); return }, _ => {} }
+        }
+        for i in 0..c.n { at.push(i.to_u32()) }
+    } else { for i in 0..c.n { if c.is_null(i) { s.level(s.def - 1, 0) } else { s.level(s.def, 0); at.push(i.to_u32()) } } }
+    s.pick(c, at)?
+}
+
+fn PqSink.rows(mut s: PqSink, c: Col, r: PqRows) fails { Trouble } {
+    let at: Vec<u32> = []
+    for i in 0..r.at.len() {
+        let k = r.at[i]
+        if k == PQ_NONE { s.level(r.def[i], r.rep[i]); continue }
+        let none = c.is_null(k.to_u64())
+        if none && s.must { fail Trouble { msg: "a map has NULL as a key, which Parquet cannot hold" } }
+        s.level(if none { s.def - 1 } else { s.def }, r.rep[i])
+        if !none { at.push(k) }
+    }
+    s.pick(c, at)?
+}
+
+fn PqSink.text(mut s: PqSink, d: [u8]) fails { Trouble } {
+    let to = s.data.len()
+    if to + d.len() > 0xffff_ffff { fail Trouble { msg: "more than 4 GB of text in a row group; row_group_size should be smaller" } }
+    s.data.push_bytes(d)
+    s.spans.push(Part { at: to.to_u32(), len: d.len().to_u32() })
+}
+
+/// Puts pieces of `d` one behind the other, each with its length before it if there should be one.
+fn pq_gather(d: [u8], v: [Part], lens: bool, mut out: [u8]) {
+    let to: u64 = 0
+    for p in v {
+        if lens { std.bytes.store_u32_le_slice(mut out, to, p.len); to += 4 }
+        pq_fresh(mut out, to, d, p.at.to_u64(), p.len.to_u64())
+        to += p.len.to_u64()
+    }
+}
+
+/// Adds the values of the rows `at`.
+fn PqSink.pick(mut s: PqSink, c: Col, at: Vec<u32>) fails { Trouble } {
+    match s.type.kind {
+        .Nothing => return
+        .Enum => { for i in at { let d: [u8] = s.type.names[c.ints[i.to_u64()].to_u64()]; s.text(d)? }; return }
+        .U64 => { for i in at { s.ints.push(c.wides[i.to_u64()].lo.to_i64()) }; return }
+        .I128 => { for i in at { s.reals.push(c.wides[i.to_u64()].real()) }; return }
+        .U128 => { for i in at { let x = c.wides[i.to_u64()]; s.reals.push(x.hi.to_u64().to_f64() * 18_446_744_073_709_551_616.0 + x.lo.to_f64()) }; return }
+        .Interval => {
+            for i in at {
+                let (months, days, us) = c.wides[i.to_u64()].span3()
+                if months < 0 || days < 0 || us < 0 { fail Trouble { msg: "an interval below zero cannot be written to Parquet" } }
+                if us / 1000 > 0xffff_ffff { fail Trouble { msg: "an interval with more than 49 days in hours and minutes cannot be written to Parquet" } }
+                s.wides.push(c.wides[i.to_u64()])
+            }
+            return
+        }
+        _ => {}
+    }
+    match c.type.store() {
+        .Ints => { let from = s.ints.len(); for i in at { s.ints.push(c.ints[i.to_u64()]) }; s.settle(from)? }
+        .Reals => for i in at { s.reals.push(c.reals[i.to_u64()]) }
+        .Wides => for i in at { s.wides.push(c.wides[i.to_u64()]) }
+        _ => {
+            let from = s.spans.len()
+            let base = s.data.len()
+            let all: u64 = 0
+            s.spans.reserve(at.len())
+            for i in at { let p = c.spans[i.to_u64()]; s.spans.push(p); all += p.len.to_u64() }
+            if base + all > 0xffff_ffff { fail Trouble { msg: "more than 4 GB of text in a row group; row_group_size should be smaller" } }
+            s.data.resize(base + all + PQ_ROOM, 0)
+            pq_gather(c.data, s.spans.view_of()[from..s.spans.len()], false, mut s.data.slice_mut(base, base + all + PQ_ROOM))
+            s.data.truncate(base + all)
+            let to = base
+            for i in from..s.spans.len() { s.spans[i].at = to.to_u32(); to += s.spans[i].len.to_u64() }
+        }
+    }
+}
+
+/// Makes of the values from `from` on what the file has for them.
+fn PqSink.settle(mut s: PqSink, from: u64) fails { Trouble } {
+    match s.type.kind {
+        .StampS => for i in from..s.ints.len() { let x = s.ints[i]; if x != FOREVER && x != -FOREVER { s.ints[i] = x.checked_mul(1_000_000) catch { _ => fail Trouble { msg: "a moment that is too far away for Parquet" } } } }
+        .TimeTz => for i in from..s.ints.len() { let (us, east) = time_tz_parts(s.ints[i]); s.ints[i] = floor_div(us - east * 1_000_000, 86_400_000_000).1 }
+        _ => {}
+    }
+}
+
+/// How the pages are made.
+@derive(Copy) struct PqWay { codec: i64 = 1, level: i64 = 3, two: bool = false, words: Option<u64> = .None, word_bytes: u64 = 1_048_576, bloom: bool = true, bloom_miss: f64 = 0.01 }
+
+/// The least and greatest value of some, as text of bytes in the order that counts, and how many are NaN.
+struct PqSpan { min: Option<Vec<u8>> = .None, max: Option<Vec<u8>> = .None, exact: (bool, bool), nans: u64 = 0, low: Value = .Null, high: Value = .Null }
+
+const PQ_EDGE: u64 = 64
+
+/// The beginning of `d`, which is not above it.
+fn pq_below(d: [u8], text: bool) -> Vec<u8> { let n = PQ_EDGE; if text { while n > 0 && d[n] & 0xc0 == 0x80 { n -= 1 } }; std.slice.to_vec(d[0..n]) }
+/// Something short that is above `d`.
+fn pq_above(d: [u8], text: bool) -> Option<Vec<u8>> {
+    let v = pq_below(d, text)
+    while v.len() > 0 {
+        let x = v[v.len() - 1]
+        // The last byte of a letter can go up to 0xbf, and that of ASCII up to 0x7f.
+        if x < 255 && !(text && (x == 127 || x == 0xbf)) { v[v.len() - 1] = x + 1; return .Some(move v) }
+        if text { while v.len() > 1 && v[v.len() - 1] & 0xc0 == 0x80 { v.truncate(v.len() - 1) } }
+        v.truncate(v.len() - 1)
+    }
+    .None
+}
+
+/// The first eight bytes of a text as a number, the first one highest, with zeros for what it has not.
+@inline
+fn pq_first(d: [u8], p: Part) -> u64 {
+    let at = p.at.to_u64()
+    let n = p.len.to_u64()
+    if n >= 8 { return std.bytes.load_u64_be(d, at) }
+    if n == 0 { return 0 }
+    if at + 8 <= d.len() { return (std.bytes.load_u64_be(d, at) >> (64 - 8 * n)) << (64 - 8 * n) }
+    let x: u64 = 0
+    for i in 0..n { x = (x << 8) | d[at + i].to_u64() }
+    x << (64 - 8 * n)
+}
+/// Whether `a` is less than `b`, for two whose first eight bytes are the same.
+@inline
+fn pq_less(d: [u8], a: Part, b: Part) -> bool {
+    if a.len <= 8 || b.len <= 8 { return a.len < b.len }
+    std.slice.cmp(d[a.at.to_u64()..a.at.to_u64() + a.len.to_u64()], d[b.at.to_u64()..b.at.to_u64() + b.len.to_u64()]) == .Less
+}
+
+/// Looks at the values from `a` to `b`.
+fn PqSink.span(s: PqSink, a: u64, b: u64) -> PqSpan {
+    let r = PqSpan { exact: (true, true) }
+    if a == b || s.type.kind == .Nothing || s.type.kind == .Interval { return r }
+    if s.phys == PQ_BYTES {
+        let lo = s.spans[a]
+        let hi = lo
+        let d = s.data.view_of()
+        // The first eight bytes nearly always tell.
+        let least = pq_first(d, lo)
+        let most = least
+        for p in s.spans.view_of()[a..b] {
+            let x = pq_first(d, p)
+            if x > least && x < most { continue }
+            if x < least || (x == least && pq_less(d, p, lo)) { lo = p; least = x }
+            if x > most || (x == most && pq_less(d, hi, p)) { hi = p; most = x }
+        }
+        let text = s.type.kind != .Blob
+        let l = d[lo.at.to_u64()..lo.at.to_u64() + lo.len.to_u64()]
+        let h = d[hi.at.to_u64()..hi.at.to_u64() + hi.len.to_u64()]
+        r.exact = (l.len() <= PQ_EDGE, h.len() <= PQ_EDGE)
+        r.min = .Some(if r.exact.0 { std.slice.to_vec(l) } else { pq_below(l, text) })
+        r.max = if r.exact.1 { .Some(std.slice.to_vec(h)) } else { pq_above(h, text) }
+        r.low = .Text { v: std.slice.to_vec(l) }
+        r.high = .Text { v: std.slice.to_vec(h) }
+        return r
+    }
+    if s.reals.len() > 0 {
+        let lo = std.f64.INFINITY
+        let hi = std.f64.NEG_INFINITY
+        for x in s.reals.view_of()[a..b] { if x < lo { lo = x }; if x > hi { hi = x }; if x != x { r.nans += 1 } }
+        if r.nans == b - a { return r }
+        // Nobody knows which zero it is.
+        if lo == 0.0 { lo = -0.0 }
+        if hi == 0.0 { hi = 0.0 }
+        r.low = .Real { v: lo }
+        r.high = .Real { v: hi }
+        let one: Vec<u8> = []
+        let two: Vec<u8> = []
+        if s.phys == PQ_F32 { one.push_u32_le(lo.to_f32().to_bits()); two.push_u32_le(hi.to_f32().to_bits()) } else { one.push_u64_le(lo.to_bits()); two.push_u64_le(hi.to_bits()) }
+        r.min = .Some(move one)
+        r.max = .Some(move two)
+        return r
+    }
+    if s.wides.len() > 0 {
+        let flip: i64 = if s.type.kind == .Uuid { std.i64.MIN } else { 0 }
+        let lo = s.wides[a]
+        let hi = lo
+        for x in s.wides.view_of()[a..b] {
+            let y = Wide { hi: x.hi ^ flip, lo: x.lo }
+            if y.cmp(Wide { hi: lo.hi ^ flip, lo: lo.lo }) == .Less { lo = x }
+            if y.cmp(Wide { hi: hi.hi ^ flip, lo: hi.lo }) == .Greater { hi = x }
+        }
+        let one: Vec<u8> = []
+        let two: Vec<u8> = []
+        pq_put_wide(s.type.kind, lo, mut one)
+        pq_put_wide(s.type.kind, hi, mut two)
+        r.min = .Some(move one)
+        r.max = .Some(move two)
+        r.low = .Wide { v: Wide { hi: lo.hi ^ flip, lo: lo.lo } }
+        r.high = .Wide { v: Wide { hi: hi.hi ^ flip, lo: hi.lo } }
+        return r
+    }
+    // Large numbers without a sign come after all others.
+    let flip: i64 = if s.type.kind == .U64 { std.i64.MIN } else { 0 }
+    let lo = std.i64.MAX
+    let hi = std.i64.MIN
+    for x in s.ints.view_of()[a..b] { let y = x ^ flip; if y < lo { lo = y }; if y > hi { hi = y } }
+    let one: Vec<u8> = []
+    let two: Vec<u8> = []
+    pq_put_int(s.phys, lo ^ flip, mut one)
+    pq_put_int(s.phys, hi ^ flip, mut two)
+    r.min = .Some(move one)
+    r.max = .Some(move two)
+    r.low = .Int { v: lo }
+    r.high = .Int { v: hi }
+    r
+}
+
+@inline
+fn pq_put_int(phys: i64, x: i64, mut o: Vec<u8>) { match phys { 0 => o.push_byte(x.to_u8()), 1 => o.push_u32_le(x.to_u32()), _ => o.push_u64_le(x.to_u64()) } }
+fn pq_put_wide(k: Kind, x: Wide, mut o: Vec<u8>) {
+    if k == .Interval {
+        let (months, days, us) = x.span3()
+        o.push_u32_le(months.to_u32())
+        o.push_u32_le(days.to_u32())
+        o.push_u32_le((us / 1000).to_u32())
+    } else { o.push_u64_be(x.hi.to_u64()); o.push_u64_be(x.lo) }
+}
+
+fn PqSink.texts(s: PqSink, a: u64, b: u64, lens: bool, mut o: Vec<u8>) {
+    let v = s.spans.view_of()[a..b]
+    let at = o.len()
+    let all: u64 = if lens { v.len() * 4 } else { 0 }
+    for p in v { all += p.len.to_u64() }
+    o.resize_u8(at + all + PQ_ROOM, 0)
+    pq_gather(s.data, v, lens, mut o.slice_mut(at, at + all + PQ_ROOM))
+    o.truncate(at + all)
+}
+
+/// Adds the values from `a` to `b` as they are.
+fn PqSink.plain(s: PqSink, a: u64, b: u64, mut o: Vec<u8>) {
+    match s.phys {
+        0 => { let v: Vec<u32> = []; for i in a..b { v.push((s.ints[i] & 1).to_u32()) }; pq_push_bits(v, 1, mut o) }
+        1 => { let i = o.len(); o.resize_u8(i + (b - a) * 4, 0); for x in s.ints.view_of()[a..b] { std.bytes.store_u32_le_slice(mut o, i, x.to_u32()); i += 4 } }
+        2 => { let i = o.len(); o.resize_u8(i + (b - a) * 8, 0); for x in s.ints.view_of()[a..b] { std.bytes.store_u64_le_slice(mut o, i, x.to_u64()); i += 8 } }
+        4 => { let i = o.len(); o.resize_u8(i + (b - a) * 4, 0); for x in s.reals.view_of()[a..b] { std.bytes.store_u32_le_slice(mut o, i, x.to_f32().to_bits()); i += 4 } }
+        5 => { let i = o.len(); o.resize_u8(i + (b - a) * 8, 0); for x in s.reals.view_of()[a..b] { std.bytes.store_u64_le_slice(mut o, i, x.to_bits()); i += 8 } }
+        7 => for x in s.wides.view_of()[a..b] { pq_put_wide(s.type.kind, x, mut o) }
+        _ => s.texts(a, b, true, mut o)
+    }
+}
+
+/// How many values there are, without those that are missing.
+fn PqSink.have(s: PqSink) -> u64 { s.n - s.gaps }
+
+/// Tries a dictionary: how many bytes its values take, or nothing when it does not pay.
+fn PqSink.words(s: PqSink, way: PqWay, whole: PqSpan, mut w: PqWords) -> Option<u64> {
+    let n = s.have()
+    let most = way.words ?? std.num.max(n / 5, 16)
+    if n == 0 || most == 0 || s.phys == PQ_BOOL || s.type.kind == .Nothing { return .None }
+    let ok = if s.phys == PQ_BYTES { w.texts(s.spans, s.data, most) } else if s.wides.len() > 0 { w.wides(s.wides, most) } else if s.reals.len() > 0 { w.reals(s.reals, most) } else {
+        let (min, max): (i64, i64) = match (whole.low, whole.high) { (.Int { v }, .Int { v: u }) if s.type.kind != .U64 => (v, u), _ => (1, 0) }
+        w.ints(s.ints, most, min, max)
+    }
+    if !ok { return .None }
+    let bytes: u64 = 0
+    let plain: u64 = 0
+    if s.phys == PQ_BYTES {
+        for i in w.first { bytes += 4 + s.spans[i.to_u64()].len.to_u64() }
+        plain = n * 4 + s.data.len()
+        if bytes > way.word_bytes { return .None }
+    } else { bytes = w.first.len() * s.size; plain = n * s.size }
+    if bytes + n * pq_width(w.first.len() - 1) / 8 < plain { .Some(bytes) } else { .None }
+}
+
+/// What the end of the file has to say about a chunk.
+struct PqMade { meta: PqOut, limits: Vec<u8>, offsets: Vec<u8>, bloom: Vec<u8>, bloom_at: u64 = 0, packed: u64, unpacked: u64 }
+
+/// What is used again for each page.
+struct PqDesk { words: PqWords = PqWords {}, body: Vec<u8> = [], levels: Vec<u32> = [], nums: Vec<i64> = [], tools: PqTools = PqTools {} }
+
+const PQ_PAGE_ROWS: u64 = 20_480
+const PQ_PAGE_BYTES: u64 = 1_048_576
+
+fn pq_put_head(kind: i64, unpacked: u64, packed: u64, n: u64, code: i64, mut o: Vec<u8>) {
+    let h = PqOut {}
+    h.i32(1, kind)
+    h.i32(2, unpacked.to_i64())
+    h.i32(3, packed.to_i64())
+    h.open(if kind == 2 { 7 } else { 5 })
+    h.i32(1, n.to_i64())
+    h.i32(2, code)
+    if kind == 0 { h.i32(3, 3); h.i32(4, 3) }
+    h.end()
+    h.end()
+    o.push_bytes(h.o)
+}
+
+/// Adds the pages to `out`, whose first byte is the byte `base` of the file.
+fn PqSink.write(s: PqSink, way: PqWay, base: u64, mut k: PqDesk, mut out: Vec<u8>) -> PqMade fails { Trouble } {
+    let have = s.have()
+    let whole = s.span(0, have)
+    let words = s.words(way, whole, mut k.words)
+    let begin = out.len()
+    let unpacked: u64 = 0
+    let dict_at: Option<u64> = .None
+    let bloom: Vec<u8> = []
+    if words is .Some(bytes) {
+        k.body.clear()
+        let one = PqSink { type: s.type.clone(), path: [], phys: s.phys, size: s.size, must: true, def: 0, rep: 0 }
+        for i in k.words.first {
+            let j = i.to_u64()
+            if s.phys == PQ_BYTES { let p = s.spans[j]; let to = one.data.len(); one.data.push_bytes(s.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64())); one.spans.push(Part { at: to.to_u32(), len: p.len }) } else if s.wides.len() > 0 { one.wides.push(s.wides[j]) } else if s.reals.len() > 0 { one.reals.push(s.reals[j]) } else { one.ints.push(s.ints[j]) }
+        }
+        let n = k.words.first.len()
+        one.plain(0, n, mut k.body)
+        if way.bloom && s.type.kind != .Interval { bloom = one.bloom(n, way.bloom_miss) }
+        let packed: Vec<u8> = []
+        pq_pack(way.codec, way.level, k.body, mut packed, mut k.tools)
+        dict_at = .Some(base + out.len())
+        pq_put_head(2, k.body.len(), packed.len(), n, 0, mut out)
+        out.push_bytes(packed)
+        unpacked += bytes
+    }
+    let data_at = base + out.len()
+    let width = if words.is_some() { pq_width(k.words.first.len() - 1) } else { 0 }
+    let code: i64 = if words.is_some() { if way.two { 8 } else { 2 } } else if !way.two || have == 0 { 0 } else { match s.phys { 1 | 2 => 5, 4 | 5 => 9, 6 => 6, _ => 0 } }
+    // Rows are not cut up, so a page ends where one does.
+    let each = if s.phys == PQ_BYTES && have > 0 && words.is_none() { std.num.min(PQ_PAGE_ROWS, std.num.max(PQ_PAGE_BYTES / (s.data.len() / have + 4), 1)) } else { PQ_PAGE_ROWS }
+    let from: u64 = 0
+    let value: u64 = 0
+    let row: u64 = 0
+    let pages: u64 = 0
+    let none: Vec<bool> = []
+    let gaps: Vec<u64> = []
+    let mins: Vec<PqSpan> = []
+    let places: Vec<(u64, u64, u64)> = []
+    while from < s.n {
+        let to = std.num.min(from + each, s.n)
+        if s.rep > 0 { while to < s.n && s.reps[to] != 0 { to += 1 } }
+        let there = to - from
+        let rows = there
+        if s.defs.len() > 0 { there = 0; for x in s.defs.view_of()[from..to] { if x == s.def { there += 1 } } }
+        if s.rep > 0 { rows = 0; for x in s.reps.view_of()[from..to] { if x == 0 { rows += 1 } } }
+        k.body.clear()
+        if s.rep > 0 { pq_put_levels(s.reps.view_of()[from..to], s.rep, mut k.levels, mut k.body) }
+        if s.def > 0 { if s.defs.len() == 0 { k.body.push_bytes(pq_same_levels(s.def, to - from)) } else { pq_put_levels(s.defs.view_of()[from..to], s.def, mut k.levels, mut k.body) } }
+        let last = value + there
+        match code {
+            2 | 8 => { k.body.push_byte(width.to_u8()); pq_push_runs(k.words.codes.view_of()[value..last], width, mut k.body) }
+            5 => pq_push_delta(s.ints.view_of()[value..last], if s.phys == PQ_I32 { 32 } else { 64 }, mut k.body)
+            6 => {
+                k.nums.clear()
+                for p in s.spans.view_of()[value..last] { k.nums.push(p.len.to_i64()) }
+                pq_push_delta(k.nums, 32, mut k.body)
+                s.texts(value, last, false, mut k.body)
+            }
+            9 => { let d: Vec<u8> = []; s.plain(value, last, mut d); pq_push_split(d, s.size, mut k.body) }
+            _ => s.plain(value, last, mut k.body)
+        }
+        if k.body.len() > 2_000_000_000 { fail Trouble { msg: "a row of ${std.text.join(s.path, ".")} has more than 2 GB, which Parquet cannot hold" } }
+        let packed: Vec<u8> = []
+        pq_pack(way.codec, way.level, k.body, mut packed, mut k.tools)
+        let at = base + out.len()
+        pq_put_head(0, k.body.len(), packed.len(), to - from, code, mut out)
+        let head = base + out.len() - at
+        out.push_bytes(packed)
+        unpacked += k.body.len() + head
+        places.push((at, base + out.len() - at, row))
+        none.push(there == 0)
+        gaps.push(to - from - there)
+        mins.push(s.span(value, last))
+        pages += 1
+        from = to
+        value = last
+        row += rows
+    }
+    let packed = out.len() - begin
+    let w = PqOut {}
+    w.i32(1, s.phys)
+    let codes: Vec<i64> = if words.is_some() { [0, 3, code] } else if code == 0 { [0, 3] } else { [3, code] }
+    w.list(2, codes.len(), 5)
+    for c in codes { w.uint(pq_zig(c)) }
+    w.list(3, s.path.len(), 8)
+    for p in s.path { w.raw(p) }
+    w.i32(4, way.codec)
+    w.i64(5, s.n.to_i64())
+    w.i64(6, unpacked.to_i64())
+    w.i64(7, packed.to_i64())
+    w.i64(9, data_at.to_i64())
+    if dict_at is .Some(at) { w.i64(11, at.to_i64()) }
+    w.open(12)
+    w.i64(3, s.gaps.to_i64())
+    if words.is_some() { w.i64(4, k.words.first.len().to_i64()) }
+    if whole.max is .Some(d) { w.text(5, d) }
+    if whole.min is .Some(d) { w.text(6, d) }
+    if whole.max.is_some() { w.flag(7, whole.exact.1) }
+    if whole.min.is_some() { w.flag(8, whole.exact.0) }
+    if s.phys == PQ_F32 || s.phys == PQ_F64 { w.i64(9, whole.nans.to_i64()) }
+    w.end()
+    w.list(13, if words.is_some() { 2 } else { 1 }, 12)
+    if words.is_some() { w.next(); w.i32(1, 2); w.i32(2, 0); w.i32(3, 1); w.end() }
+    w.next()
+    w.i32(1, 0)
+    w.i32(2, code)
+    w.i32(3, pages.to_i64())
+    w.end()
+    // The end of this struct comes with the place of the bloom filter.
+    let places_out = PqOut {}
+    places_out.list(1, places.len(), 12)
+    for p in places { places_out.next(); places_out.i64(1, p.0.to_i64()); places_out.i32(2, p.1.to_i64()); places_out.i64(3, p.2.to_i64()); places_out.end() }
+    places_out.end()
+    PqMade { meta: move w, limits: pq_put_limits(none, gaps, mins), offsets: places_out.o.into_vec(), bloom: move bloom, packed, unpacked }
+}
+
+/// Levels that are all the same.
+fn pq_same_levels(x: u8, n: u64) -> Vec<u8> { let v: Vec<u8> = [0, 0, 0, 0]; pq_push_uint(mut v, n << 1); v.push_byte(x); v[0] = (v.len() - 4).to_u8(); v }
+
+fn pq_put_levels(d: [u8], top: u8, mut v: Vec<u32>, mut o: Vec<u8>) {
+    v.clear()
+    v.reserve(d.len())
+    for x in d { v.push(x.to_u32()) }
+    let at = o.len()
+    o.push_u32_le(0)
+    pq_push_runs(v, pq_width(top.to_u64()), mut o)
+    let n = o.len() - at - 4
+    o.put_u32_le(at, n.to_u32())
+}
+
+/// The least and greatest value of each page, or nothing when one of them has none to tell.
+fn pq_put_limits(none: Vec<bool>, gaps: Vec<u64>, v: Vec<PqSpan>) -> Vec<u8> {
+    for i in 0..v.len() { if !none[i] && (v[i].min.is_none() || v[i].max.is_none()) { return [] } }
+    let w = PqOut {}
+    w.list(1, v.len(), 1)
+    for x in none { w.o.push_byte(if x { 1 } else { 2 }) }
+    w.list(2, v.len(), 8)
+    for x in v { if x.min is .Some(d) { w.raw(d) } else { w.raw([]) } }
+    w.list(3, v.len(), 8)
+    for x in v { if x.max is .Some(d) { w.raw(d) } else { w.raw([]) } }
+    let up = true
+    let down = true
+    let last: Option<u64> = .None
+    for i in 0..v.len() {
+        if none[i] { continue }
+        if last is .Some(j) {
+            if above(v[j].low, v[i].low) || above(v[j].high, v[i].high) { up = false }
+            if above(v[i].low, v[j].low) || above(v[i].high, v[j].high) { down = false }
+        }
+        last = .Some(i)
+    }
+    w.i32(4, if up { 1 } else if down { 2 } else { 0 })
+    w.list(5, v.len(), 6)
+    for x in gaps { w.uint(pq_zig(x.to_i64())) }
+    w.end()
+    w.o.into_vec()
+}
+
+/// A filter that knows which values are certainly not there.
+@overflow(wrap)
+fn PqSink.bloom(s: PqSink, n: u64, miss: f64) -> Vec<u8> {
+    let bits = -8.0 * n.to_f64() / std.f64.ln(1.0 - std.f64.pow(miss, 0.125))
+    let size: u64 = 32
+    while size.to_f64() * 8.0 < bits && size < 16_777_216 { size = size * 2 }
+    let v = Vec.filled(size, 0u8)
+    let d: Vec<u8> = []
+    for i in 0..n {
+        let h: u64 = 0
+        if s.phys == PQ_BYTES { let p = s.spans[i]; h = std.hash.xxh64(s.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()), 0) } else { d.clear(); s.plain(i, i + 1, mut d); h = std.hash.xxh64(d, 0) }
+        let at = (((h >> 32) * (size / 32)) >> 32) * 32
+        for j in 0..8 { let x = std.bytes.load_u32_le(v, at + j * 4) | (1u32 << pq_salted(h.to_u32(), j)); v.put_u32_le(at + j * 4, x) }
+    }
+    let w = PqOut {}
+    w.i32(1, size.to_i64())
+    for id in 2..5i64 { w.open(id); w.open(1); w.end(); w.end() }
+    w.end()
+    w.o.push_bytes(v)
+    w.o.into_vec()
+}

@@ -1,0 +1,314 @@
+/// Tables of our own, in memory.
+///
+/// A table is cut into chunks of 2048 rows, all full but the last, and a row keeps its place for as long as the table is there:
+/// what is deleted is only marked. What a transaction changes is copied before the first time, and put back by ROLLBACK.
+namespace sql
+
+/// So many chunks are one part for a thread.
+const SHELF: u64 = 60
+
+pub struct Chunk { n: u64 = 0, cols: Vec<tables.Col>, gone: Vec<u64> = [], low: Vec<i64> = [], high: Vec<i64> = [] }
+
+/// A column with all that belongs to it. `made` is for GENERATED ALWAYS AS.
+pub struct Pillar { name: str, type: tables.Type, default: Option<Expr> = .None, made: Option<Expr> = .None, not_null: bool = false, comment: Option<str> = .None }
+pub struct Unique { cols: Vec<u64>, primary: bool = false, name: str = "", g: Groups, row: Vec<u32> = [], upto: u64 = 0, stale: bool = false }
+pub struct Ties { cols: Vec<u64>, table: Vec<str>, to: Vec<str> }
+
+pub struct Own {
+    no: u64
+    db: str
+    schema: str
+    name: str
+    temp: bool = false
+    cols: Vec<Pillar>
+    unique: Vec<Unique> = []
+    checks: Vec<(Expr, str)> = []
+    ties: Vec<Ties> = []
+    chunks: Vec<Chunk> = []
+    n: u64 = 0          // all places, also of rows that are gone
+    live: u64 = 0
+    bytes: u64 = 0
+    comment: Option<str> = .None
+    text: str = ""      // CREATE TABLE ...
+}
+
+pub struct Seq { db: str, schema: str, name: str, temp: bool = false, start: i64, step: i64, min: i64, max: i64, cycle: bool, next: std.sync.Atomic<i64>, last: std.sync.Atomic<i64>, used: std.sync.Atomic<u64>, comment: Option<str> = .None }
+
+pub struct Store { tables: Vec<Own> = [], seqs: Vec<Seq> = [], next_no: u64 = 1, undo: Vec<Undo> = [] }
+
+/// What has to be done to be where we were.
+pub enum Undo {
+    Made { no: u64 }
+    Dropped { t: Own }
+    Changed { t: Own }                                  // all of it, before ALTER
+    Rows { no: u64, n: u64, live: u64, old: Vec<(u64, Chunk)> }
+}
+
+pub fn Store.find(s: Store, no: u64) -> Option<u64> { s.tables.find_index({ t => t.no == no }) }
+pub fn Store.named(s: Store, db: str, schema: str, name: str) -> Option<u64> { s.tables.find_index({ t => same_name(t.name, name) && same_name(t.schema, schema) && same_name(t.db, db) }) }
+pub fn same_name(a: str, b: str) -> bool { tables.same_word(a, b) }
+fn Store.parts_of(s: Store, no: u64) -> u64 { match s.find(no) { .Some(i) => (s.tables[i].chunks.len() + SHELF - 1) / SHELF, .None => 0 } }
+
+pub fn Own.fields(t: Own) -> Vec<tables.Field> { let v: Vec<tables.Field> = []; for c in t.cols { v.push(tables.Field { name: c.name.clone(), type: c.type.clone() }) }; v }
+pub fn Own.col(t: Own, name: str) -> Option<u64> { t.cols.find_index({ c => same_name(c.name, name) }) }
+fn Own.fresh_chunk(t: Own) -> Chunk { let v: Vec<tables.Col> = []; for c in t.cols { v.push(tables.Col.new(c.type.clone())) }; Chunk { cols: move v } }
+
+/// Reads one part. The column behind the last is the place of the row.
+fn Pipe.scan_mine(p: Pipe, i: u64, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let _ = h.turn(j, p.plan.number)
+    let at = j.store.find(p.plan.table) ?? fail no("INTERNAL Error: a table is gone")
+    let t = j.store.tables[at]
+    for k in i * SHELF..std.num.min((i + 1) * SHELF, t.chunks.len()) {
+        if k % 4 == 0 { alive()? }
+        let c = t.chunks[k]
+        if c.misses(p.plan.limits) { continue }
+        let b = tables.Batch { n: c.n }
+        let rows: Vec<u32> = []
+        let some = c.gone.len() > 0
+        if some { for r in 0..c.n { if (c.gone[r >> 6] >> (r & 63)) & 1 == 0 { rows.push(r.to_u32()) } }; if rows.is_empty() { continue }; b.n = rows.len() }
+        for w in p.plan.want {
+            b.cols.push(if w == t.cols.len() {
+                let v: Vec<i64> = Vec.with_capacity(b.n)
+                if some { for r in rows { v.push((k * tables.ROWS).to_i64() + r.to_i64()) } } else { for r in 0..c.n { v.push((k * tables.ROWS + r).to_i64()) } }
+                tables.Col { type: tables.of(.I64), n: b.n, ints: move v }
+            } else if some { some_rows(c.cols[w], rows) } else { c.cols[w].clone() })
+        }
+        j.seen(p.plan.number, b.n)
+        if !p.pass(0, mut b, j, mut h, out)? { return false }
+    }
+    true
+}
+
+/// Whether no row can be within the limits.
+fn Chunk.misses(c: Chunk, limits: [tables.Limit]) -> bool {
+    for l in limits {
+        if l.col >= c.low.len() || c.low[l.col] > c.high[l.col] { continue }
+        if l.low is .Int { v } { if v > c.high[l.col] { return true } }
+        if l.high is .Int { v } { if v < c.low[l.col] { return true } }
+    }
+    false
+}
+/// The smallest and largest value of each column with whole numbers. Without any it is the other way round.
+fn Chunk.measure(mut c: Chunk) {
+    c.low.clear()
+    c.high.clear()
+    for x in c.cols {
+        let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+        if x.type.store() == .Ints && x.type.kind != .Enum { if x.nulls.is_empty() { for v in x.ints { if v < lo { lo = v }; if v > hi { hi = v } } } else { for i in 0..c.n { if !x.is_null(i) { let v = x.ints[i]; if v < lo { lo = v }; if v > hi { hi = v } } } } }
+        if lo > hi { lo = std.i64.MAX; hi = std.i64.MIN }
+        c.low.push(lo)
+        c.high.push(hi)
+    }
+}
+fn Chunk.bytes(c: Chunk) -> u64 { let t: u64 = 200; for x in c.cols { t += col_bytes(x) + 200 }; t }
+
+/// Remembers how a table was before the first change of a transaction.
+fn Store.remember(mut s: Store, at: u64) -> u64 {
+    let no = s.tables[at].no
+    for i in 0..s.undo.len() { let k = s.undo.len() - 1 - i; if s.undo[k] is .Rows { no: x, .. } { if x == no { return k } } }
+    s.undo.push(.Rows { no, n: s.tables[at].n, live: s.tables[at].live, old: [] })
+    s.undo.len() - 1
+}
+/// Copies a chunk before it is changed for the first time.
+fn Store.save(mut s: Store, at: u64, chunk: u64) {
+    let k = s.remember(at)
+    let old: Option<Chunk> = .None
+    if s.undo[k] is .Rows { n, old: have, .. } { if chunk * tables.ROWS < n && !have.any({ x => x.0 == chunk }) { old = .Some(s.tables[at].chunks[chunk].clone()) } }
+    if move old is .Some(c) {
+        let u = std.mem.replace(mut s.undo[k], .Made { no: 0 })
+        if move u is .Rows { no, n, live, old: have } { let v = have.clone(); v.push((chunk, c.clone())); s.undo[k] = .Rows { no, n, live, old: move v } }
+    }
+}
+
+/// Puts everything back to where the list of changes was `to` long.
+pub fn Store.back_to(mut s: Store, to: u64) {
+    while s.undo.len() > to {
+        let u = s.undo.pop() catch { _ => return }
+        match move u {
+            .Made { no } => if s.find(no) is .Some(i) { let _ = try s.tables.remove(i) }
+            .Dropped { t } => s.tables.push(move t)
+            .Changed { t } => if s.find(t.no) is .Some(i) { s.tables[i] = move t }
+            .Rows { no, n, live, old } => if s.find(no) is .Some(i) {
+                let t = std.mem.replace(mut s.tables[i], Own { no: 0, db: "", schema: "", name: "", cols: [] })
+                t.chunks.truncate((n + tables.ROWS - 1) / tables.ROWS)
+                for x in move old { let (k, c) = move x; t.chunks[k] = move c }
+                t.n = n
+                t.live = live
+                for q in mut t.unique { q.stale = true }
+                t.weigh()
+                s.tables[i] = move t
+            }
+        }
+    }
+}
+fn Own.weigh(mut t: Own) { let b: u64 = 0; for c in t.chunks { b += c.bytes() }; t.bytes = b }
+
+/// Adds rows, which have all columns of the table.
+pub fn Store.append(mut s: Store, at: u64, move v: Vec<tables.Batch>) {
+    if s.tables[at].n % tables.ROWS != 0 { let k = s.tables[at].chunks.len() - 1; s.save(at, k) } else { let _ = s.remember(at) }
+    let t = std.mem.replace(mut s.tables[at], Own { no: 0, db: "", schema: "", name: "", cols: [] })
+    for b in move v {
+        if b.n == 0 { continue }
+        t.live += b.n
+        let done: u64 = 0
+        let n = b.n
+        if t.n % tables.ROWS == 0 && n == tables.ROWS {
+            let c = Chunk { n, cols: move b.cols }
+            c.measure()
+            t.bytes += c.bytes()
+            t.chunks.push(move c)
+            t.n += n
+            continue
+        }
+        while done < n {
+            if t.n % tables.ROWS == 0 { let c = t.fresh_chunk(); t.chunks.push(move c) }
+            let k = t.chunks.len() - 1
+            let take = std.num.min(n - done, tables.ROWS - t.chunks[k].n)
+            let was = t.chunks[k].bytes()
+            if take == n { for c in 0..b.cols.len() { append_col(mut t.chunks[k].cols[c], b.cols[c]) } } else {
+                let rows: Vec<u32> = []
+                for i in done..done + take { rows.push(i.to_u32()) }
+                for c in 0..b.cols.len() { t.chunks[k].cols[c].take(b.cols[c], rows) }
+            }
+            t.chunks[k].n += take
+            if t.chunks[k].gone.len() > 0 { while t.chunks[k].gone.len() * 64 < t.chunks[k].n { t.chunks[k].gone.push(0) } }
+            t.chunks[k].low.clear()
+            t.chunks[k].high.clear()
+            if t.chunks[k].n == tables.ROWS { t.chunks[k].measure() }
+            t.bytes += t.chunks[k].bytes().saturating_sub(was)
+            t.n += take
+            done += take
+        }
+    }
+    s.tables[at] = move t
+}
+
+/// Marks rows as deleted, and answers how many of them were there.
+pub fn Store.delete(mut s: Store, at: u64, rows: [u64]) -> u64 {
+    let n: u64 = 0
+    let last = std.u64.MAX
+    for r in rows {
+        let k = r / tables.ROWS
+        let i = r % tables.ROWS
+        if k != last { s.save(at, k); last = k; if s.tables[at].chunks[k].gone.is_empty() { let words = (s.tables[at].chunks[k].n + 63) / 64; s.tables[at].chunks[k].gone = Vec.filled(words, 0) } }
+        let w = s.tables[at].chunks[k].gone[i >> 6]
+        if (w >> (i & 63)) & 1 == 0 { s.tables[at].chunks[k].gone[i >> 6] = w | (1u64 << (i & 63)); n += 1 }
+    }
+    s.tables[at].live -= n
+    // The rows find nobody any more in what keeps keys apart.
+    for u in 0..s.tables[at].unique.len() {
+        if s.tables[at].unique[u].stale { continue }
+        if rows.len() > 10_000 { s.tables[at].unique[u].stale = true; continue }
+        let keys = s.tables[at].keys_at(s.tables[at].unique[u].cols, rows)
+        let to: Vec<u32> = []
+        s.tables[at].unique[u].g.find(keys, rows.len(), mut to)
+        for i in 0..rows.len() { let g = to[i]; if g != NOWHERE && s.tables[at].unique[u].row[g.to_u64()].to_u64() == rows[i] { s.tables[at].unique[u].row[g.to_u64()] = NOWHERE } }
+    }
+    n
+}
+
+/// Values of columns at some places.
+pub fn Own.keys_at(t: Own, cols: [u64], rows: [u64]) -> Vec<tables.Col> {
+    let v: Vec<tables.Col> = []
+    for c in cols {
+        let o = tables.Col.new(t.cols[c].type.clone())
+        let i: u64 = 0
+        while i < rows.len() { let k = rows[i] / tables.ROWS; let some: Vec<u32> = []; while i < rows.len() && rows[i] / tables.ROWS == k { some.push((rows[i] % tables.ROWS).to_u32()); i += 1 }; o.take(t.chunks[k].cols[c], some) }
+        v.push(move o)
+    }
+    v
+}
+
+/// Puts new values into columns at places, which go up.
+pub fn Store.change(mut s: Store, at: u64, cols: [u64], rows: [u64], new: [tables.Col]) {
+    let i: u64 = 0
+    while i < rows.len() {
+        let k = rows[i] / tables.ROWS
+        let from = i
+        while i < rows.len() && rows[i] / tables.ROWS == k { i += 1 }
+        s.save(at, k)
+        let n = s.tables[at].chunks[k].n
+        let map: Vec<u32> = []
+        for r in 0..n { map.push(r.to_u32()) }
+        let some: Vec<u32> = []
+        for x in from..i { map[rows[x] % tables.ROWS] = (n + some.len()).to_u32(); some.push(x.to_u32()) }
+        for c in 0..cols.len() {
+            let old = std.mem.replace(mut s.tables[at].chunks[k].cols[cols[c]], tables.Col { type: tables.of(.Nothing) })
+            old.take(new[c], some)
+            let o = pick_rows(move old, map)
+            tidy(mut o)
+            s.tables[at].chunks[k].cols[cols[c]] = move o
+        }
+        s.tables[at].chunks[k].low.clear()
+        s.tables[at].chunks[k].high.clear()
+        if n == tables.ROWS { s.tables[at].chunks[k].measure() }
+    }
+    for u in mut s.tables[at].unique { for c in cols { if u.cols.contains(c) { u.stale = true } } }
+}
+
+/// Makes sure that all rows are known by their keys. Answers two rows with the same if there are any.
+pub fn Store.index(mut s: Store, at: u64, u: u64) -> Option<(u64, u64)> {
+    let q = std.mem.replace(mut s.tables[at].unique[u], Unique { cols: [], g: Groups.new([]) })
+    let t = s.tables[at]
+    if q.stale { let types: Vec<tables.Type> = []; for c in q.cols { types.push(t.cols[c].type.clone()) }; q.g = Groups.new(types); q.row = []; q.upto = 0; q.stale = false }
+    let clash: Option<(u64, u64)> = .None
+    let to: Vec<u32> = []
+    while q.upto < t.n && clash.is_none() {
+        let k = q.upto / tables.ROWS
+        let c = t.chunks[k]
+        let rows: Vec<u32> = []
+        for r in q.upto % tables.ROWS..c.n {
+            if c.gone.len() > 0 && (c.gone[r >> 6] >> (r & 63)) & 1 != 0 { continue }
+            let null = false
+            for x in q.cols { if c.cols[x].is_null(r) { null = true } }
+            if !null { rows.push(r.to_u32()) }
+        }
+        let keys: Vec<tables.Col> = []
+        for x in q.cols { keys.push(some_rows(c.cols[x], rows)) }
+        q.g.add(keys, rows.len(), mut to)
+        while q.row.len() < q.g.n { q.row.push(NOWHERE) }
+        for i in 0..rows.len() {
+            let r = k * tables.ROWS + rows[i].to_u64()
+            let had = q.row[to[i].to_u64()]
+            if had != NOWHERE { clash = .Some((had.to_u64(), r)); q.stale = true; break }
+            q.row[to[i].to_u64()] = r.to_u32()
+        }
+        q.upto = k * tables.ROWS + c.n
+    }
+    s.tables[at].unique[u] = move q
+    clash
+}
+
+pub fn Seq.path(q: Seq) -> str { "${q.db}.${q.schema}.${q.name}" }
+
+/// nextval and currval.
+pub fn Store.next(s: Store, x: X, n: u64) -> tables.Col fails { tables.Trouble } {
+    let at: u64 = 0
+    while at < s.seqs.len() && s.seqs[at].path() != x.name { at += 1 }
+    if at == s.seqs.len() { fail no("Catalog Error: Sequence with name ${x.name} does not exist!") }
+    s.seqs[at].draw(x.soft, n)?
+}
+fn Seq.draw(q: Seq, last: bool, n: u64) -> tables.Col fails { tables.Trouble } {
+    if last {
+        if q.used.load(.Relaxed) == 0 { fail no("Sequence Error: currval: sequence is not yet defined in this session") }
+        return tables.Col { type: tables.of(.I64), n, ints: Vec.filled(n, q.last.load(.Relaxed)) }
+    }
+    let c = tables.Col.new(tables.of(.I64))
+    for _ in 0..n {
+        loop {
+            let v = q.next.load(.Relaxed)
+            let used = q.used.load(.Relaxed)
+            // One step too far is where the end is noticed.
+            if used == 2 { fail no("Sequence Error: nextval: reached ${if q.step > 0 { "maximum" } else { "minimum" }} value of sequence \"${q.name}\" (${if q.step > 0 { q.max } else { q.min }})") }
+            let (next, over) = try { let x = v.checked_add(q.step)?; (x, x > q.max || x < q.min) } catch { _ => (v, true) }
+            if over && q.cycle { next = if q.step > 0 { q.min } else { q.max } }
+            let (_, ok) = q.next.compare_exchange(v, next, .Relaxed, .Relaxed)
+            if !ok { continue }
+            q.last.store(v, .Relaxed)
+            q.used.store(if over && !q.cycle { 2 } else { 1 }, .Relaxed)
+            c.push_int(v)
+            break
+        }
+    }
+    c
+}

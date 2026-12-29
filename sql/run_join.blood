@@ -1,0 +1,442 @@
+/// Joins: one side is kept with its rows found by their keys, and the rows of the other look there for theirs.
+///
+/// For each row that looks, its candidates are a stretch of `rows`: those with the same keys, and of these, if there is a
+/// comparison like `a < b` and sorting is worth it, the ones for which that holds. Whatever else has to be true is
+/// checked for each pair. Without any keys this is a cross join.
+namespace sql
+
+pub struct Fit {
+    how: Meet
+    look: Vec<X>                    // keys of the rows that look, then what is compared with `by`
+    calm: Vec<bool>                 // NULL is the same as NULL for this key
+    rest: Vec<X> = []               // over pairs: the columns `rest_of`
+    rest_of: Vec<(bool, u32)> = []  // true for the side that is kept
+    out: Vec<(bool, u32)> = []
+    naked: bool = false             // Mark: for the last key, NULL makes the answer NULL
+    near: Vec<Near> = []
+    asof: bool = false
+    n: u64 = 0
+    cols: Vec<tables.Col> = []
+    g: Groups = Groups { keys: [] }
+    start: Vec<u32> = []            // where in `rows` a group begins; empty when each has one row
+    rows: Vec<u32> = []
+    hit: Vec<std.sync.Atomic<u8>> = []
+    aside: Vec<Groups> = []         // `naked`: the other keys, and whether NULL is among those with them
+    aside_null: Vec<bool> = []
+    types: Vec<tables.Type> = []    // of what comes out
+    held: u64 = 0                   // bytes
+}
+/// `look op col`, which is sorted within each group.
+struct Near { op: str, col: u32 }
+
+/// `a = b` and its like with one side from each input.
+pub struct Pair { op: str, a: X, b: X }
+/// Takes apart a condition into what belongs to each side; nothing if that cannot be done.
+pub fn pair_of(x: X, left: Ids, right: Ids, all: bool) -> Option<Pair> {
+    if x.op != .Call || x.f.len() == 0 || x.kids.len() != 2 { return .None }
+    let op = x.f[0].name.clone()
+    let back = match op { "=" => "=", "is_not_distinct_from" => "is_not_distinct_from", "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", _ => return .None }
+    let (u, v) = (x.kids[0].used(), x.kids[1].used())
+    if (u.is_empty() || v.is_empty()) && !all { return .None }
+    if u.within(left) && v.within(right) { return .Some(Pair { op, a: x.kids[0].clone(), b: x.kids[1].clone() }) }
+    if u.within(right) && v.within(left) { return .Some(Pair { op: back.clone(), a: x.kids[1].clone(), b: x.kids[0].clone() }) }
+    .None
+}
+
+/// Runs the plan of the side that is kept, and gets everything ready.
+fn Job.fit(mut j: Job, node: Plan, left: [Slot], move side: Plan) -> Fit needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let l = Ids {}
+    for s in left { l.add(s.id) }
+    let r = side.gives()
+    let keys: Vec<Pair> = []
+    let near: Vec<Pair> = []
+    let rest: Vec<X> = []
+    for i in 0..node.on.len() {
+        let x = node.on[i]
+        match pair_of(x, l, r, node.how == .Mark && node.deep && i + 1 == node.on.len()) {
+            .Some(p) => if p.op == "=" || p.op == "is_not_distinct_from" { keys.push(p.clone()) } else if near.is_empty() && (node.op != .Asof || i + 1 == node.on.len()) { near.push(p.clone()) } else { rest.push(x.clone()) }
+            .None => rest.push(x.clone())
+        }
+    }
+    if node.op == .Asof && near.is_empty() { fail no("Binder Error: Missing ASOF JOIN inequality") }
+    // What to keep: the columns that come out, those for the rest, and the keys.
+    let want = Ids {}
+    for s in node.out { if r.has(s.id) { want.add(s.id) } }
+    for x in rest { let u = x.used(); for i in u.list() { if r.has(i) { want.add(i) } } }
+    let xs: Vec<X> = []
+    let slots: Vec<Slot> = []
+    for s in side.out { if want.has(s.id) { xs.push(X.col(s)); slots.push(s.clone()) } }
+    let seat: Vec<u32> = []
+    for p in keys { seat.push(seat_for(p.b, mut xs, mut slots)) }
+    for p in near { seat.push(seat_for(p.b, mut xs, mut slots)) }
+    let f = Fit { how: node.how, look: [], calm: [], asof: node.op == .Asof, naked: node.how == .Mark && node.deep }
+    for p in keys { f.look.push(p.a.clone()); f.calm.push(p.op == "is_not_distinct_from") }
+    for p in near { f.look.push(p.a.clone()) }
+    place_all(mut f.look, seats(left))?
+    // Places in pairs and in what comes out.
+    let used = Ids {}
+    for x in rest { x.uses(mut used) }
+    let pair_ids: Vec<u32> = []
+    for i in 0..left.len() { if used.has(left[i].id) { f.rest_of.push((false, i.to_u32())); pair_ids.push(left[i].id) } }
+    for i in 0..slots.len() { if used.has(slots[i].id) { f.rest_of.push((true, i.to_u32())); pair_ids.push(slots[i].id) } }
+    f.rest = move rest
+    place_all(mut f.rest, pair_ids)?
+    for s in node.out {
+        f.types.push(s.type.clone())
+        if left.find_index({ x => x.id == s.id }) is .Some(i) { f.out.push((false, i.to_u32())) }
+        else if slots.find_index({ x => x.id == s.id }) is .Some(i) { f.out.push((true, i.to_u32())) }
+    }
+    let kinds = types_of(slots)
+    let p = j.pipe(Plan { number: node.number, ..Plan.project(move side, move xs, move slots) })?
+    let heap = collect(p, j)?
+    f.keep(move heap, seat, keys.len(), near, j)?
+    if f.cols.is_empty() { for t in kinds { f.cols.push(tables.Col.new(t.clone())) } }
+    f
+}
+fn seat_for(x: X, mut xs: Vec<X>, mut slots: Vec<Slot>) -> u32 {
+    if x.op == .Col { if slots.find_index({ s => s.id == x.id }) is .Some(i) { return i.to_u32() } }
+    xs.push(x.clone())
+    slots.push(Slot { id: NOWHERE - slots.len().to_u32() - 1, type: x.type.clone() })
+    slots.len().to_u32() - 1
+}
+
+/// One column of all batches.
+fn whole_col(heap: [tables.Batch], c: u64) -> Result<tables.Col, tables.Trouble> {
+    let r = tables.Col.new(heap[0].cols[c].type.clone())
+    let text: u64 = 0
+    for b in heap { text += b.cols[c].data.len() }
+    if text > TEXT_MAX { return .Err(too_much_text()) }
+    for b in heap { append_col(mut r, b.cols[c]) }
+    .Ok(move r)
+}
+
+fn Fit.keep(mut f: Fit, move heap: Vec<tables.Batch>, seat: [u32], keys: u64, near: [Pair], j: Job) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let n = count_rows(heap)
+    f.n = n
+    if n == 0 { return }
+    if n >= 0xffff_0000 { fail no("Out of Range Error: more than 4 billion rows on one side of a join") }
+    let bytes: u64 = 0
+    for b in heap { bytes += batch_bytes(b) }
+    j.hold(bytes + n * 40)?
+    f.held = bytes + n * 40
+    let hashes: Vec<Vec<u64>> = std.tasks.par_map_dynamic(heap, 16) { b =>
+        let h: Vec<u64> = Vec.filled(b.n, 0x51_7c_c1_b7_27_22_0a_95)
+        for k in 0..keys { hash(b.cols[seat[k].to_u64()], mut h) }
+        h
+    }
+    let places: Vec<u64> = []
+    for c in 0..heap[0].cols.len() { places.push(c) }
+    let made = std.tasks.par_map_dynamic(places, 1) { c => whole_col(heap, c) }
+    for c in move made { f.cols.push(c?) }
+    heap = []
+    j.let_go(bytes)         // what `collect` has counted
+    let h: Vec<u64> = Vec.with_capacity(n)
+    for x in move hashes { h.append_move(move x) }
+    // Rows without a value in a key find nobody, and nobody finds them.
+    let out: Vec<bool> = []
+    let naked_null: Vec<bool> = []
+    for k in 0..seat.len() {
+        let c = f.cols[seat[k].to_u64()]
+        if (k < keys && f.calm[k]) || !c.any_null() { continue }
+        if out.is_empty() { out = Vec.filled(n, false) }
+        for i in 0..n { if c.is_null(i) { out[i] = true } }
+    }
+    if f.naked {
+        let k: Vec<tables.Col> = []
+        let types: Vec<tables.Type> = []
+        for s in seat[0..keys - 1] { k.push(f.cols[s.to_u64()].clone()); types.push(f.cols[s.to_u64()].type.clone()) }
+        let g = Groups.new(types)
+        let to: Vec<u32> = Vec.filled(n, 0)
+        if keys > 1 { g.add(k, n, mut to) }
+        f.aside_null = Vec.filled(std.num.max(g.n, 1), false)
+        let c = f.cols[seat[keys - 1].to_u64()]
+        for i in 0..n { if c.is_null(i) { f.aside_null[to[i].to_u64()] = true } }
+        f.aside = [move g]
+    }
+    if f.how == .Right || f.how == .Full || f.how == .RightSemi || f.how == .RightAnti { for _ in 0..n { f.hit.push(std.sync.Atomic.new(0u8)) } }
+    let ids: Vec<u32> = []
+    if keys > 0 { f.group_rows(seat[0..keys], h, out, mut ids, j) } else {
+        ids = Vec.filled(n, 0)
+        f.g.n = 1
+        for i in 0..out.len() { if out[i] { ids[i] = NOWHERE } }
+    }
+    alive()?
+    if (f.how == .Semi || f.how == .Anti || f.how == .Mark) && f.rest.is_empty() && near.is_empty() { if keys > 0 { f.rows = [0]; return } }
+    let counted: u64 = 0
+    for x in ids { if x != NOWHERE { counted += 1 } }
+    if counted == f.g.n && keys > 0 && near.is_empty() {
+        f.rows = Vec.filled(f.g.n, 0)
+        for i in 0..n { if ids[i] != NOWHERE { f.rows[ids[i].to_u64()] = i.to_u32() } }
+        return
+    }
+    f.start = Vec.filled(f.g.n + 1, 0)
+    for x in ids { if x != NOWHERE { f.start[x.to_u64() + 1] = f.start[x.to_u64() + 1] + 1 } }
+    for i in 0..f.g.n { f.start[i + 1] = f.start[i + 1] + f.start[i] }
+    let next = f.start.clone()
+    f.rows = Vec.filled(counted, 0)
+    for i in 0..n { let g = ids[i]; if g != NOWHERE { let at = next[g.to_u64()]; f.rows[at.to_u64()] = i.to_u32(); next[g.to_u64()] = at + 1 } }
+    if near.len() > 0 {
+        let c = seat[keys]
+        f.near = [Near { op: near[0].op.clone(), col: c }]
+        for g in 0..f.g.n {
+            let (a, z) = (f.start[g].to_u64(), f.start[g + 1].to_u64())
+            if z - a > 1 {
+                if g % 256 == 0 { alive()? }
+                let part = std.slice.to_vec(f.rows[a..z])
+                part.sort_by { x, y => let o = order_two(f.cols[c.to_u64()], x.to_u64(), f.cols[c.to_u64()], y.to_u64(), false, false); if o == .Equal { x.cmp(y) } else { o } }
+                for i in 0..part.len() { f.rows[a + i] = part[i] }
+            }
+        }
+    }
+}
+
+/// Gives every row the number of its group. Many rows are sorted into regions by their hash first, one for each thread to work on.
+fn Fit.group_rows(mut f: Fit, seat: [u32], h: [u64], out: [bool], mut ids: Vec<u32>, j: Job) needs { std.tasks.Tasks } {
+    let types: Vec<tables.Type> = []
+    for s in seat { types.push(f.cols[s.to_u64()].type.clone()) }
+    ids = Vec.filled(f.n, NOWHERE)
+    let split = j.width > 1 && f.n > 60_000
+    if !split && out.is_empty() {
+        let keys: Vec<tables.Col> = []
+        for s in seat { keys.push(std.mem.replace(mut f.cols[s.to_u64()], tables.Col { type: tables.of(.Nothing) })) }
+        // The same column may be a key twice.
+        for i in 0..seat.len() { for k in 0..i { if seat[k] == seat[i] { keys[i] = keys[k].clone() } } }
+        f.g = Groups.new(types)
+        f.g.add_hashed(keys, h, f.n, mut ids)
+        for i in 0..seat.len() { let again = false; for k in 0..i { if seat[k] == seat[i] { again = true } }; if !again { std.mem.swap(mut keys[i], mut f.cols[seat[i].to_u64()]) } }
+        return
+    }
+    let bits: u64 = if split { 4 } else { 0 }
+    let regions: Vec<u64> = []
+    for r in 0..1u64 << bits { regions.push(r) }
+    let made = std.tasks.par_map_dynamic(regions, 1) { r =>
+        let rows: Vec<u32> = []
+        let hs: Vec<u64> = []
+        for i in 0..h.len() { if (bits == 0 || h[i] >> (64 - bits) == r) && (out.is_empty() || !out[i]) { rows.push(i.to_u32()); hs.push(h[i]) } }
+        let keys: Vec<tables.Col> = []
+        for s in seat { keys.push(some_rows(f.cols[s.to_u64()], rows)) }
+        let g = Groups.new(types)
+        let to: Vec<u32> = []
+        g.add_hashed(keys, hs, rows.len(), mut to)
+        (move g, move rows, move to)
+    }
+    let size: u64 = 1024
+    for m in made { while size < m.0.n * 2 { size *= 2 } }
+    let all = Groups.new(types)
+    all.mask = size - 1
+    if bits > 0 { all.shift = 64 - bits }
+    for m in move made {
+        let (g, rows, to) = move m
+        if g.slots.len() != size { g.resize(size) }
+        let base = all.n
+        for s in g.slots { all.slots.push(if s == 0 { 0 } else { s + base }) }
+        all.hash.append_move(move g.hash)
+        for k in 0..g.keys.len() { append_col(mut all.keys[k], g.keys[k]) }
+        for i in 0..rows.len() { ids[rows[i].to_u64()] = to[i] + base.to_u32() }
+        all.n += g.n
+    }
+    f.g = move all
+}
+
+/// The rows that a row may go with: from where in `rows`, and how many.
+fn Fit.stretch(f: Fit, look: [tables.Col], group: u32, i: u64) -> (u32, u32) {
+    if group == NOWHERE { return (0, 0) }
+    if f.start.is_empty() { return (group, 1) }
+    let (a, z) = (f.start[group.to_u64()], f.start[group.to_u64() + 1])
+    if f.near.is_empty() { return (a, z - a) }
+    let near = f.near[0]
+    let c = f.cols[near.col.to_u64()]
+    let v = look[look.len() - 1]
+    if v.is_null(i) { return (0, 0) }
+    // The first row that is not below, or for `strict` the first that is above.
+    let strict = near.op == "<" || near.op == ">="
+    let (lo, hi) = (a, z)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let o = order_two(c, f.rows[mid.to_u64()].to_u64(), v, i, false, false)
+        if o == .Less || (strict && o == .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    let up = near.op == "<" || near.op == "<="      // the rows from there on
+    if f.asof { return if up { if lo < z { (lo, 1) } else { (0, 0) } } else if lo > a { (lo - 1, 1) } else { (0, 0) } }
+    if up { (lo, z - lo) } else { (a, lo - a) }
+}
+
+fn Fit.probe(f: Fit, mut b: tables.Batch, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let n = b.n
+    let keys = f.calm.len()
+    let v = lend(f.look, mut b, j, mut h.m)?
+    let wide = true
+    for x in v { if x.n != n { wide = false } }
+    let own: Vec<tables.Col> = []
+    if !wide { own = v.clone(); back(f.look, mut v, mut b); widen(mut own, keys + f.near.len(), n); v = [] }
+    let group: Vec<u32> = []
+    let look: [tables.Col] = if wide { v.view_of() } else { own.view_of() }
+    if f.rows.is_empty() { group = Vec.filled(n, NOWHERE) } else if keys == 0 { group = Vec.filled(n, 0) } else {
+        f.g.find(look[0..keys], n, mut group)
+        for k in 0..keys { if !f.calm[k] && look[k].nulls.len() > 0 { for i in 0..n { if look[k].is_null(i) { group[i] = NOWHERE } } } }
+    }
+    let null: Vec<bool> = []
+    if f.naked && f.n > 0 {
+        // Without a match the answer is NULL if a NULL was among what there is to compare, or is what is looked for.
+        let to: Vec<u32> = Vec.filled(n, 0)
+        if keys > 1 { f.aside[0].find(look[0..keys - 1], n, mut to) }
+        for i in 0..n { null.push(to[i] != NOWHERE && (f.aside_null[to[i].to_u64()] || look[keys - 1].is_null(i))) }
+    }
+    let lo: Vec<u32> = []
+    let len: Vec<u32> = []
+    let simple = f.start.is_empty() && f.rest.is_empty() && f.near.is_empty()       // at most one row for each, and no questions
+    if !simple { for i in 0..n { let s = f.stretch(look, group[i], i); lo.push(s.0); len.push(s.1) } }
+    if wide { back(f.look, mut v, mut b) }
+    match f.how {
+        .Semi | .Anti | .Mark => {
+            let found: Vec<bool> = Vec.filled(n, false)
+            if f.rest.is_empty() { if simple { for i in 0..n { found[i] = group[i] != NOWHERE } } else { for i in 0..n { found[i] = len[i] > 0 } } } else { f.pairs(mut b, lo, len, mut found, j, mut h, { _, _ => .Ok(true) })? }
+            if f.how == .Mark {
+                let c = tables.Col { type: tables.of(.Bool), n, ints: Vec.filled(n, 0) }
+                for i in 0..n { if found[i] { c.ints[i] = 1 } else if null.len() > 0 && null[i] { c.mark(i) } }
+                let o = tables.Batch { n }
+                let at: Vec<u32> = []
+                for x in f.out { at.push(x.1) }
+                choose_cols(mut b, at)
+                std.mem.swap(mut o.cols, mut b.cols)
+                o.cols.push(move c)
+                return out(mut o, mut h)?
+            }
+            let rows: Vec<u32> = []
+            let want = f.how == .Semi
+            for i in 0..n { if found[i] == want { rows.push(i.to_u32()) } }
+            if rows.is_empty() { return true }
+            f.emit(mut b, rows, [], j, mut h, out)?
+        }
+        .RightSemi | .RightAnti | .Right | .Full | .Inner | .Left | .Single => {
+            if simple {
+                let rows: Vec<u32> = []
+                let ids: Vec<u32> = []
+                let all = f.how == .Left || f.how == .Full || f.how == .Single
+                for i in 0..n { let g = group[i]; if g != NOWHERE { rows.push(i.to_u32()); ids.push(f.rows[g.to_u64()]) } else if all { rows.push(i.to_u32()); ids.push(NOWHERE) } }
+                if f.hit.len() > 0 { for r in ids { if r != NOWHERE { f.hit[r.to_u64()].store(1, .Relaxed) } } }
+                if f.how == .RightSemi || f.how == .RightAnti || rows.is_empty() { return true }
+                return f.emit(mut b, rows, ids, j, mut h, out)?
+            }
+            let found: Vec<bool> = Vec.filled(n, false)
+            f.pairs(mut b, lo, len, mut found, j, mut h, out)?
+        }
+    }
+}
+
+/// Sends out rows of `b` with the rows `ids` of the other side.
+fn Fit.emit(f: Fit, mut b: tables.Batch, rows: [u32], ids: [u32], j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let n = rows.len()
+    let whole = as_they_are(rows, b.n)
+    let o = tables.Batch { n }
+    for k in 0..f.out.len() {
+        let x = f.out[k]
+        if x.0 { o.cols.push(some_or_none(f.cols[x.1.to_u64()], ids)); continue }
+        o.cols.push(if whole { std.mem.replace(mut b.cols[x.1.to_u64()], tables.Col { type: tables.of(.Nothing) }) } else { some_rows(b.cols[x.1.to_u64()], rows) })
+    }
+    out(mut o, mut h)?
+}
+
+/// Goes through all pairs, some at a time. What they must be besides is checked here, and `found` says which rows had any.
+fn Fit.pairs(f: Fit, mut b: tables.Batch, lo: [u32], len: [u32], mut found: Vec<bool>, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let n = b.n
+    let i: u64 = 0
+    let k: u32 = 0
+    let pi: Vec<u32> = []
+    let pr: Vec<u32> = []
+    let one_side = f.how == .Semi || f.how == .Anti || f.how == .Mark
+    let all = f.how == .Left || f.how == .Full || f.how == .Single
+    let silent = one_side || f.how == .RightSemi || f.how == .RightAnti
+    let told: u64 = 0       // rows without a partner have been sent out up to here
+    let sel: Vec<u32> = []
+    while i < n {
+        alive()?
+        pi.clear()
+        pr.clear()
+        while i < n && pi.len() < tables.ROWS {
+            let take = std.num.min(len[i] - k, (tables.ROWS - pi.len()).to_u32())
+            let from = lo[i] + k
+            for q in from..from + take { pi.push(i.to_u32()); pr.push(f.rows[q.to_u64()]) }
+            k += take
+            if k >= len[i] { i += 1; k = 0 }
+        }
+        if f.rest.len() > 0 && pi.len() > 0 {
+            let p = tables.Batch { n: pi.len() }
+            for x in f.rest_of { p.cols.push(if x.0 { some_rows(f.cols[x.1.to_u64()], pr) } else { some_rows(b.cols[x.1.to_u64()], pi) }) }
+            let keep: Vec<u32> = []
+            which_way(f.rest, mut p, j, mut h.m, mut keep)?
+            for q in 0..keep.len() { pi[q] = pi[keep[q].to_u64()]; pr[q] = pr[keep[q].to_u64()] }
+            pi.truncate(keep.len())
+            pr.truncate(keep.len())
+        }
+        if f.how == .Single { let last = NOWHERE; for x in pi { if x == last || found[x.to_u64()] { fail more_than_one() }; last = x } }
+        for x in pi { found[x.to_u64()] = true }
+        if f.hit.len() > 0 { for x in pr { f.hit[x.to_u64()].store(1, .Relaxed) } }
+        if one_side && k > 0 && found[i] { i += 1; k = 0 }
+        if silent { continue }
+        if all {
+            // Rows that are through and had no partner go where they belong.
+            let miss = false
+            for x in told..i { if !found[x] { miss = true; break } }
+            if miss {
+                let qi: Vec<u32> = []
+                let qr: Vec<u32> = []
+                let q: u64 = 0
+                for x in told..i {
+                    while q < pi.len() && pi[q].to_u64() <= x { qi.push(pi[q]); qr.push(pr[q]); q += 1 }
+                    if !found[x] { qi.push(x.to_u32()); qr.push(NOWHERE) }
+                }
+                while q < pi.len() { qi.push(pi[q]); qr.push(pr[q]); q += 1 }
+                pi = move qi
+                pr = move qr
+            }
+            told = i
+        }
+        let at: u64 = 0
+        while at < pi.len() {
+            let to = std.num.min(at + tables.ROWS, pi.len())
+            let last = i >= n && to == pi.len()
+            if !f.emit_some(mut b, pi[at..to], pr[at..to], last, j, mut h, out)? { return false }
+            at = to
+        }
+    }
+    true
+}
+fn Fit.emit_some(f: Fit, mut b: tables.Batch, rows: [u32], ids: [u32], last: bool, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    if last { return f.emit(mut b, rows, ids, j, mut h, out)? }
+    let o = tables.Batch { n: rows.len() }
+    for x in f.out { o.cols.push(if x.0 { some_or_none(f.cols[x.1.to_u64()], ids) } else { some_rows(b.cols[x.1.to_u64()], rows) }) }
+    out(mut o, mut h)?
+}
+pub fn more_than_one() -> tables.Trouble { no("Invalid Input Error: More than one row returned by a subquery used as an expression - scalar subqueries can only return a single row.\n\nUse \"SET scalar_subquery_error_on_multiple_rows=false\" to revert to previous behavior of returning a random row.") }
+
+/// The rows of `b` for which all of `xs` are true. The batch may lose columns on the way.
+fn which_way(xs: [X], mut b: tables.Batch, j: Job, mut m: Moment, mut to: Vec<u32>) fails { tables.Trouble } {
+    let n = b.n
+    let v: Vec<i64> = []
+    for i in 0..n { v.push(i.to_i64()) }
+    b.cols.push(tables.Col { type: tables.of(.I64), n, ints: move v })
+    let last = b.cols.len() - 1
+    let keep: Vec<u32> = []
+    for i in 0..b.cols.len() { keep.push(i.to_u32()) }
+    filter(xs, mut b, keep, j, mut m)?
+    to.clear()
+    for i in 0..b.n { to.push(b.cols[last].ints[i].to_u32()) }
+}
+
+/// The rows of the kept side that had no partner, or for RightSemi those that had one.
+fn Fit.left_over(f: Fit) -> Vec<tables.Batch> {
+    let want: u8 = if f.how == .RightSemi { 1 } else { 0 }
+    let v: Vec<tables.Batch> = []
+    let ids: Vec<u32> = []
+    for i in 0..f.n {
+        if f.hit[i].load(.Relaxed) == want { ids.push(i.to_u32()) }
+        if ids.len() == tables.ROWS || (i + 1 == f.n && ids.len() > 0) {
+            let o = tables.Batch { n: ids.len() }
+            for k in 0..f.out.len() { let x = f.out[k]; o.cols.push(if x.0 { some_rows(f.cols[x.1.to_u64()], ids) } else { no_values(f.types[k].clone(), ids.len()) }) }
+            v.push(move o)
+            ids.clear()
+        }
+    }
+    v
+}

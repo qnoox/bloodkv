@@ -1,0 +1,213 @@
+/// Finding rows by their keys: for GROUP BY, joins, DISTINCT, IN and unique columns.
+namespace sql
+
+/// There is no such row.
+pub const NOWHERE: u32 = 0xffff_ffff
+const SALT: u64 = 0xffff_ffff_0000_0000
+
+/// Different keys, each with a number in the order they came. The keys are kept as columns, and `slots` leads to them:
+/// the upper half of a slot is that of the hash, which rules out nearly all others, and the lower half the number plus one.
+///
+/// `slots` can consist of several regions of the same size, chosen by the highest bits of the hash. They are filled
+/// by different threads and then put next to each other.
+pub struct Groups {
+    n: u64 = 0
+    keys: Vec<tables.Col>
+    hash: Vec<u64> = []
+    slots: Vec<u64> = []
+    mask: u64 = 0           // of a region
+    shift: u64 = 64         // the hash without so many bits is the region
+    h: Vec<u64> = []        // for one batch
+    check: Vec<u32> = []
+    fresh: Vec<u32> = []
+}
+
+pub fn Groups.new(types: [tables.Type]) -> Groups { let v: Vec<tables.Col> = []; for t in types { v.push(tables.Col.new(t.clone())) }; Groups { keys: move v } }
+
+/// The hashes of rows by their keys.
+pub fn hash_rows(keys: [tables.Col], n: u64, mut h: Vec<u64>) { if h.len() == n { for i in 0..n { h[i] = 0x51_7c_c1_b7_27_22_0a_95 } } else { h = Vec.filled(n, 0x51_7c_c1_b7_27_22_0a_95) }; for c in keys { hash(c, mut h) } }
+
+@inline
+fn Groups.home(g: Groups, h: u64) -> u64 { if g.shift == 64 { h & g.mask } else { (h >> g.shift) * (g.mask + 1) + (h & g.mask) } }
+
+/// Room for `more` keys. A region is at most half full.
+fn Groups.room(mut g: Groups, more: u64) {
+    let need = (g.n + more) * 2
+    if g.slots.len() >= need { return }
+    let size: u64 = if g.slots.len() == 0 { 1024 } else { g.slots.len() }
+    while size < need { size *= 2 }
+    g.resize(size)
+}
+fn Groups.resize(mut g: Groups, size: u64) {
+    let slots: Vec<u64> = Vec.filled(size, 0)
+    let mask = size - 1
+    for i in 0..g.n {
+        let h = g.hash[i]
+        let at = h & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (h & SALT) | (i + 1)
+    }
+    g.slots = move slots
+    g.mask = mask
+}
+
+/// The numbers of `n` rows; keys that are new get the next ones. Every column has `n` rows.
+pub fn Groups.add(mut g: Groups, keys: [tables.Col], n: u64, mut to: Vec<u32>) { let h = std.mem.replace(mut g.h, []); hash_rows(keys, n, mut h); g.add_hashed(keys, h, n, mut to); g.h = move h }
+pub fn Groups.add_hashed(mut g: Groups, keys: [tables.Col], h: [u64], n: u64, mut to: Vec<u32>) {
+    g.room(n)
+    if to.len() != n { to = Vec.filled(n, 0) }
+    g.check.clear()
+    g.fresh.clear()
+    let mask = g.mask
+    let count = g.n
+    if keys.len() == 1 && keys[0].type.store() == .Ints && keys[0].nulls.len() == 0 && g.keys[0].nulls.len() == 0 {
+        // The most common case: one number. It is compared at once.
+        let v = keys[0].ints
+        for i in 0..n {
+            let x = h[i]
+            let at = x & mask
+            loop {
+                let s = g.slots[at]
+                if s == 0 {
+                    g.slots[at] = (x & SALT) | (count + 1)
+                    to[i] = count.to_u32()
+                    count += 1
+                    g.hash.push(x)
+                    g.keys[0].ints.push(v[i])
+                    break
+                }
+                if (s ^ x) >> 32 == 0 { let k = (s & 0xffff_ffff) - 1; if g.keys[0].ints[k] == v[i] { to[i] = k.to_u32(); break } }
+                at = (at + 1) & mask
+            }
+        }
+        g.keys[0].n = count
+        g.n = count
+        return
+    }
+    for i in 0..n {
+        let x = h[i]
+        let at = x & mask
+        loop {
+            let s = g.slots[at]
+            if s == 0 {
+                g.slots[at] = (x & SALT) | (count + 1)
+                to[i] = count.to_u32()
+                count += 1
+                g.hash.push(x)
+                g.fresh.push(i.to_u32())
+                break
+            }
+            if (s ^ x) >> 32 == 0 { to[i] = ((s & 0xffff_ffff) - 1).to_u32(); g.check.push(i.to_u32()); break }
+            at = (at + 1) & mask
+        }
+    }
+    g.n = count
+    if g.fresh.len() > 0 { for k in 0..keys.len() { g.keys[k].take(keys[k], g.fresh) } }
+    let bad: Vec<u32> = []
+    for k in 0..keys.len() { differing(keys[k], g.keys[k], to, mut g.check, mut bad) }
+    for i in bad {
+        // Two different keys with the same upper half of the hash and nearly the same lower one.
+        let r = g.look(keys, i.to_u64(), h[i.to_u64()])
+        if r.0 == NOWHERE {
+            g.slots[r.1] = (h[i.to_u64()] & SALT) | (g.n + 1)
+            to[i.to_u64()] = g.n.to_u32()
+            g.n += 1
+            g.hash.push(h[i.to_u64()])
+            for k in 0..keys.len() { g.keys[k].take(keys[k], [i]) }
+        } else { to[i.to_u64()] = r.0 }
+    }
+}
+
+/// Looks for one row, step by step: its number, or the free slot where it belongs.
+fn Groups.look(g: Groups, keys: [tables.Col], i: u64, h: u64) -> (u32, u64) {
+    if g.slots.len() == 0 { return (NOWHERE, 0) }
+    let base = g.home(h) - (h & g.mask)
+    let at = h & g.mask
+    loop {
+        let s = g.slots[base + at]
+        if s == 0 { return (NOWHERE, base + at) }
+        if (s ^ h) >> 32 == 0 {
+            let r = (s & 0xffff_ffff) - 1
+            let same = true
+            for k in 0..keys.len() { if !same_row(keys[k], i, g.keys[k], r) { same = false; break } }
+            if same { return (r.to_u32(), base + at) }
+        }
+        at = (at + 1) & g.mask
+    }
+}
+
+/// Moves the rows of `check` for which `a` at the row and `b` at `to` of the row are not the same to `bad`.
+fn differing(a: tables.Col, b: tables.Col, to: [u32], mut check: Vec<u32>, mut bad: Vec<u32>) {
+    let k: u64 = 0
+    let plain = a.nulls.len() == 0 && b.nulls.len() == 0
+    let was = bad.len()
+    if plain && a.type.store() == .Ints { for i in check { if a.ints[i.to_u64()] != b.ints[to[i.to_u64()].to_u64()] { bad.push(i) } } }
+    else if plain && a.type.store() == .Texts {
+        for i in check {
+            let (p, q) = (a.spans[i.to_u64()], b.spans[to[i.to_u64()].to_u64()])
+            if p.len != q.len || !std.slice.eq(a.text(i.to_u64()), b.text(to[i.to_u64()].to_u64())) { bad.push(i) }
+        }
+    } else { for i in check { if !same_row(a, i.to_u64(), b, to[i.to_u64()].to_u64()) { bad.push(i) } } }
+    if bad.len() == was { return }
+    let j = was
+    for x in 0..check.len() { let i = check[x]; if j < bad.len() && bad[j] == i { j += 1 } else { check[k] = i; k += 1 } }
+    check.truncate(k)
+}
+
+/// The numbers of `n` rows, or NOWHERE. Nothing is added.
+pub fn Groups.find(g: Groups, keys: [tables.Col], n: u64, mut to: Vec<u32>) { let h: Vec<u64> = []; hash_rows(keys, n, mut h); g.find_hashed(keys, h, n, mut to) }
+pub fn Groups.find_hashed(g: Groups, keys: [tables.Col], h: [u64], n: u64, mut to: Vec<u32>) {
+    if to.len() != n { to = Vec.filled(n, NOWHERE) }
+    if g.n == 0 { for i in 0..n { to[i] = NOWHERE }; return }
+    let mask = g.mask
+    if keys.len() == 1 && keys[0].type.store() == .Ints && keys[0].nulls.len() == 0 && g.keys[0].nulls.len() == 0 {
+        let v = keys[0].ints
+        let have = g.keys[0].ints
+        for i in 0..n {
+            let x = h[i]
+            let at = x & mask
+            let base = g.home(x) - at
+            let r = NOWHERE
+            loop {
+                let s = g.slots[base + at]
+                if s == 0 { break }
+                if (s ^ x) >> 32 == 0 { let k = (s & 0xffff_ffff) - 1; if have[k] == v[i] { r = k.to_u32(); break } }
+                at = (at + 1) & mask
+            }
+            to[i] = r
+        }
+        return
+    }
+    let check: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let x = h[i]
+        let at = x & mask
+        let base = g.home(x) - at
+        let r = NOWHERE
+        loop {
+            let s = g.slots[base + at]
+            if s == 0 { break }
+            if (s ^ x) >> 32 == 0 { r = ((s & 0xffff_ffff) - 1).to_u32(); check.push(i.to_u32()); break }
+            at = (at + 1) & mask
+        }
+        to[i] = r
+    }
+    let bad: Vec<u32> = []
+    for k in 0..keys.len() { differing(keys[k], g.keys[k], to, mut check, mut bad) }
+    for i in bad { to[i.to_u64()] = g.look(keys, i.to_u64(), h[i.to_u64()]).0 }
+}
+
+pub fn Groups.bytes(g: Groups) -> u64 { let t = g.hash.len() * 8 + g.slots.len() * 8; for c in g.keys { t += col_bytes(c) }; t }
+
+/// Constants that something is compared with.
+pub struct Among { g: Groups, null: bool = false }
+pub fn Among.new(xs: [X], type: tables.Type) -> Among {
+    let c = tables.Col.new(type.clone())
+    let null = false
+    for x in xs { if x.v is .Null { null = true } else { c.put(x.v) } }
+    let g = Groups.new([type.clone()])
+    let to: Vec<u32> = []
+    let n = c.n
+    g.add([move c], n, mut to)
+    Among { g: move g, null }
+}

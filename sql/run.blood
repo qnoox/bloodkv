@@ -1,0 +1,195 @@
+/// Running a plan: rows go in batches through a pipe of steps until one that has to see all of them.
+///
+/// A pipe begins at something with parts, which several threads take one after the other. Its steps change a batch, or
+/// make several out of it. Steps that need everything first, like sorting, run what comes in to the end and begin a new pipe.
+namespace sql
+
+/// What all threads of a query have in common.
+pub struct Job {
+    width: u64 = 1                          // how many threads
+    max: u64 = std.u64.MAX                  // bytes of memory
+    used: std.sync.Atomic<u64>
+    store: Store
+    moment: Moment = Moment {}
+    kept: Vec<Laid> = []
+    watch: bool = false                     // EXPLAIN ANALYZE
+    rows: Vec<std.sync.Atomic<u64>> = []    // by the number of the step
+    time: Vec<std.sync.Atomic<i64>> = []
+}
+/// Rows that several steps read: a CTE, or the outer side of a query that has been turned into a join.
+pub struct Laid { id: u64, v: Vec<tables.Batch> }
+
+/// What each thread has for itself.
+pub struct Hand { m: Moment, step: u32 = 0, since: i64 = 0 }
+
+fn Hand.new(j: Job, seed: u64) -> Hand needs { Data } { Hand { m: Moment { seed: j.moment.seed ^ (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)), ..j.moment.clone() }, since: if j.watch { Data.now() } else { 0 } } }
+
+/// From now on the time goes to step `to`. Answers whose it was before.
+fn Hand.turn(mut h: Hand, j: Job, to: u32) -> u32 needs { Data } {
+    if !j.watch { return 0 }
+    let now = Data.now()
+    let was = h.step
+    if was.to_u64() < j.time.len() { let _ = j.time[was.to_u64()].fetch_add(now - h.since, .Relaxed) }
+    h.since = now
+    h.step = to
+    was
+}
+fn Job.seen(j: Job, step: u32, n: u64) { if j.watch && step.to_u64() < j.rows.len() { let _ = j.rows[step.to_u64()].fetch_add(n, .Relaxed) } }
+
+fn bytes_text(n: u64) -> str { let x = n.to_f64(); let i: u64 = 0; while x >= 1024.0 && i < 4 { x = x / 1024.0; i += 1 }; let t = (x * 10.0).round().to_u64(); "${t / 10}.${t % 10} ${["bytes", "KiB", "MiB", "GiB", "TiB"][i]}" }
+
+/// Says that so many bytes more are held. What does not fit would have to go to a disk from here on, by whoever asks.
+pub fn Job.hold(j: Job, n: u64) fails { tables.Trouble } {
+    let was = j.used.fetch_add(n, .Relaxed)
+    if was + n > j.max { fail no("Out of Memory Error: failed to allocate data of size ${bytes_text(n)} (${bytes_text(was)}/${bytes_text(j.max)} used)") }
+}
+pub fn Job.let_go(j: Job, n: u64) { let _ = j.used.fetch_sub(n, .Relaxed) }
+
+/// Ends the work when nobody wants it any more.
+pub fn alive() needs { Data } fails { tables.Trouble } { if Data.stop() is .Some(m) { fail no(m) } }
+
+pub struct Pipe {
+    src: Op = .Empty                // One, Known, Scan, Mine, Union
+    plan: Plan = Plan { op: .Empty }
+    heap: Vec<tables.Batch> = []
+    keep: u64 = 0                   // for Read: which of `kept`
+    pipes: Vec<Pipe> = []
+    parts: u64 = 0
+    steps: Vec<Step> = []
+}
+pub struct Step { plan: Plan, fit: Vec<Fit> = [], seats: Vec<u32> = [] }
+
+/// So many batches of rows that are there already make one part.
+const PILE: u64 = 32
+
+fn seats(out: [Slot]) -> Vec<u32> { let v: Vec<u32> = []; for s in out { v.push(s.id) }; v }
+fn types_of(out: [Slot]) -> Vec<tables.Type> { let v: Vec<tables.Type> = []; for s in out { v.push(s.type.clone()) }; v }
+/// Where the columns `out` are among `from`.
+fn seats_in(out: [Slot], from: [Slot]) -> Vec<u32> fails { tables.Trouble } {
+    let v: Vec<u32> = []
+    for s in out { let at = from.find_index({ f => f.id == s.id }) ?? fail no("INTERNAL Error: column ${s.name} (${s.id}) got lost"); v.push(at.to_u32()) }
+    v
+}
+fn as_they_are(at: [u32], n: u64) -> bool { if at.len() != n { return false }; for i in 0..n { if at[i].to_u64() != i { return false } }; true }
+
+pub fn Pipe.known(move v: Vec<tables.Batch>) -> Pipe { let parts = (v.len() + PILE - 1) / PILE; Pipe { src: .Known, heap: move v, parts } }
+
+/// One part of what comes out, batch by batch. `out` says whether it wants more.
+pub fn Pipe.part(p: Pipe, i: u64, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    match p.src {
+        .One => { if i > 0 { return true }; let b = tables.Batch { n: 1 }; p.pass(0, mut b, j, mut h, out)? }
+        .Known => {
+            for k in i * PILE..std.num.min((i + 1) * PILE, p.heap.len()) { alive()?; let b = p.heap[k].clone(); if !p.pass(0, mut b, j, mut h, out)? { return false } }
+            true
+        }
+        .Read => {
+            let v = j.kept[p.keep].v
+            for k in i * PILE..std.num.min((i + 1) * PILE, v.len()) {
+                alive()?
+                let b = tables.Batch { n: v[k].n }
+                for c in p.plan.want { b.cols.push(v[k].cols[c].clone()) }
+                if !p.pass(0, mut b, j, mut h, out)? { return false }
+            }
+            true
+        }
+        .Scan => {
+            let c = Data.open(p.plan.table, i, p.plan.want, p.plan.limits)?
+            let r = try p.pour(c, j, mut h, out)
+            Data.close(c)
+            r?
+        }
+        .Mine => p.scan_mine(i, j, mut h, out)?
+        .Union => {
+            let k: u64 = 0
+            let at = i
+            while at >= p.pipes[k].parts { at -= p.pipes[k].parts; k += 1 }
+            let inner = Hand { m: h.m.clone(), step: h.step, since: h.since }
+            let r = p.pipes[k].part(at, j, mut inner, { mut b, mut inner => try p.pass(0, mut b, j, mut h, out) })?
+            if j.watch { h.since = Data.now() }
+            r
+        }
+        _ => true
+    }
+}
+
+fn Pipe.pour(p: Pipe, c: u64, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let b = empty_batch(p.plan.out)
+    h.turn(j, p.plan.number)
+    loop {
+        alive()?
+        for i in 0..b.cols.len() { if b.cols[i].type.kind != p.plan.out[i].type.kind { b.cols[i] = tables.Col.new(p.plan.out[i].type.clone()) } else { b.cols[i].clear() } }
+        b.n = 0
+        if !Data.next(c, mut b)? { return true }
+        if b.n == 0 { continue }
+        j.seen(p.plan.number, b.n)
+        if !p.pass(0, mut b, j, mut h, out)? { return false }
+    }
+}
+
+/// Sends a batch through the steps from `i` on.
+fn Pipe.pass(p: Pipe, i: u64, mut b: tables.Batch, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    if i == p.steps.len() { return out(mut b, mut h)? }
+    let s = p.steps[i]
+    let was = h.turn(j, s.plan.number)
+    let r = match s.plan.op {
+        .Filter => {
+            filter(s.plan.xs, mut b, s.seats, j, mut h.m)?
+            if b.n == 0 { h.turn(j, was); return true }
+            if !as_they_are(s.seats, b.cols.len()) { choose_cols(mut b, s.seats) }
+            j.seen(s.plan.number, b.n)
+            p.pass(i + 1, mut b, j, mut h, out)?
+        }
+        .Project => {
+            let o = project(s.plan.xs, mut b, j, mut h.m)?
+            j.seen(s.plan.number, o.n)
+            p.pass(i + 1, mut o, j, mut h, out)?
+        }
+        .Join | .Asof => s.fit[0].probe(mut b, j, mut h, { mut o, mut h => j.seen(s.plan.number, o.n); try p.pass(i + 1, mut o, j, mut h, out) })?
+        .Unnest | .Series | .Values => expand(s.plan, s.seats, mut b, j, mut h, { mut o, mut h => j.seen(s.plan.number, o.n); try p.pass(i + 1, mut o, j, mut h, out) })?
+        .Sample => { if !thin(s.plan, mut b, mut h.m) { h.turn(j, was); return true }; p.pass(i + 1, mut b, j, mut h, out)? }
+        _ => fail no("INTERNAL Error: a step that cannot be in a pipe")
+    }
+    h.turn(j, was)
+    r
+}
+
+fn choose_cols(mut b: tables.Batch, at: [u32]) {
+    let v: Vec<tables.Col> = Vec.with_capacity(at.len())
+    for i in 0..at.len() {
+        let k = at[i].to_u64()
+        let later = false
+        for x in i + 1..at.len() { if at[x] == at[i] { later = true } }
+        v.push(if later { b.cols[k].clone() } else { std.mem.replace(mut b.cols[k], tables.Col { type: tables.of(.Nothing) }) })
+    }
+    b.cols = move v
+}
+
+/// A column for each of `xs`. Columns that are only passed on are taken out of `b`.
+fn project(xs: [X], mut b: tables.Batch, j: Job, mut m: Moment) -> tables.Batch fails { tables.Trouble } {
+    let v: Vec<tables.Col> = Vec.with_capacity(xs.len())
+    for x in xs { v.push(if x.op == .Col { tables.Col { type: tables.of(.Nothing) } } else { eval_full(x, mut b, j, mut m)? }) }
+    for i in 0..xs.len() {
+        if xs[i].op != .Col { continue }
+        let k = first_same(xs, i)
+        if k < i { v[i] = v[k].clone() } else { std.mem.swap(mut v[i], mut b.cols[xs[i].id.to_u64()]) }
+    }
+    tables.Batch { n: b.n, cols: move v }
+}
+
+/// The parts of a pipe, for the threads that take them one after the other.
+pub struct Line { parts: u64, next: std.sync.Atomic<u64>, halt: std.sync.Atomic<bool> }
+pub fn Line.new(p: Pipe) -> Line { Line { parts: p.parts, next: std.sync.Atomic.new(0u64), halt: std.sync.Atomic.new(false) } }
+pub fn Line.take(l: Line) -> Option<u64> { if l.halt.load(.Relaxed) { return .None }; let i = l.next.fetch_add(1, .Relaxed); if i < l.parts { .Some(i) } else { .None } }
+/// Whether the others are still at it.
+pub fn Line.on(l: Line) -> bool { !l.halt.load(.Relaxed) }
+/// When one thread fails, the others need not go on.
+pub fn Line.end<S>(l: Line, move r: Result<S, tables.Trouble>) -> Result<S, tables.Trouble> { if r.is_err() { l.halt.store(true, .Relaxed) }; r }
+pub fn Job.crew(j: Job, p: Pipe) -> u64 { std.num.max(std.num.min(j.width, p.parts), 1) }
+/// What all threads have got, or the first complaint.
+pub fn all_well<S>(move work: Vec<Result<S, tables.Trouble>>) -> Vec<S> fails { tables.Trouble } {
+    let v: Vec<S> = []
+    let bad: Vec<tables.Trouble> = []
+    for r in move work { match move r { .Ok(s) => v.push(move s), .Err(e) => bad.push(move e) } }
+    for e in bad { fail e.clone() }
+    v
+}
