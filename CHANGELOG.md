@@ -24,6 +24,8 @@
 - Times may have a fraction, `2026-01-31T12:00:00.25Z`, and an offset like `+02:00`, in `ASOF`, `REVERT` and all the tools. Before, both were ignored without a word.
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
 - **Move over from a running Redis or Valkey.** `REPLICAOF` follows them, too: BloodKV takes over all the data, then every change, and when you switch, writing pauses for a few milliseconds. What does not exist here is counted and named. The Sentinels of the old server cannot make BloodKV a replica again after the switch, which would cost everything written since. Tested with Redis 7.0 and 8.12, Valkey 8.0 and 9.1. [How to do it](docs/moving.md)
+- **Regular expressions in JSON paths.** `JSON.GET books '$..[?(@.title =~ "(?i)^the ")]'` finds what matches, in every JSON command that takes a path. They are those of RedisJSON, Unicode included, and no pattern can keep the server busy. [Details](docs/compatibility.md)
+- A comparison in a JSON path looks at all values that a side leads to, as in Redis 8: `$.items[?(@.tags[*] == "new")]` finds every item with that tag. Before, only the first tag counted. `!=` now also finds what has no such value at all, and `<=` and `>=` know `null`, `true` and `false`.
 - **Bloom filters and other small estimates.** `BF.*` and `CF.*` answer "have I seen this before?", `CMS.*` counts, `TOPK.*` knows what comes up most, `TDIGEST.*` what the slowest 1% are, all in very little memory. Commands, replies and errors are those of the RedisBloom module of Redis 8.12, false positives included. `--import`, `bloodkv export`, `DUMP`, `RESTORE` and following a running Redis take such values along. [How to use them](docs/building-blocks.md#have-i-seen-this-before)
 - While following a Redis with the Bloom module, `BF.ADD` to a filter that is full there, too, no longer counts as left out.
 - JSON commands answer in RESP3 as in Redis: `JSON.NUMINCRBY` and `JSON.NUMMULTBY` with a list for paths of the old style, too. `JSON.SET`, `JSON.MSET` and `JSON.MERGE` say so when a path cannot lead anywhere, such as past the end of an array, and `JSON.MSET` changes nothing then.
@@ -91,6 +93,7 @@
 - The dashboard shows job queues and locks. Before, it said `null`.
 - The dashboard says when a key has more entries than it shows, and a button shows more. Before, it stopped at 500 without a word.
 - `LOCKINFO key` tells who holds a lock, its token, and how much longer.
+- A comparison in a JSON path looks at all values that a side leads to, as in Redis 8: `$.items[?(@.tags[*] == "new")]` finds every item with that tag. Before, only the first tag counted. `!=` now also finds what has no such value at all, and `<=` and `>=` know `null`, `true` and `false`.
 - `PFCOUNT` is no longer off by one now and then.
 - `SORT` takes an empty text for 0, as Redis does, and skips blanks in front of a number.
 - `CLIENT UNBLOCK` right after `CLIENT UNPAUSE` finds the client every time.

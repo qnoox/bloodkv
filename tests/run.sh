@@ -69,7 +69,7 @@ fuzz() {
     local module=(--enable-debug-command local); for m in "${bloom[@]:1}"; do module+=(--loadmodule "$m"); done
     "${bloom[0]}" --port "$d" --save '' "${module[@]}" > "$out/fuzz-bloom.txt" 2>&1 & local bloomed=$!
     sleep 1
-    for f in filters sketches digests vectors json; do
+    for f in filters sketches digests vectors json patterns; do
       printf '%-8s ' $f; file "fuzz-$f" python3 tests/fuzz.py "$a" "$d" --seconds "${SECONDS_EACH:-10}" --workers 2 --db 12 --only $f ${SEED:+--seed $SEED} || r=1
       grep -q " 0 kinds" "$out/fuzz-$f.txt" || r=1
     done

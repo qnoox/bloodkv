@@ -659,6 +659,102 @@ DIGESTS = [
     lambda: ["DEL", ekey("t")] if R.random() < 0.2 else ["TYPE", ekey("t")],
     lambda: ["SET", ekey("s"), "x"],
 ]
+# Regular expressions: mostly right ones, some broken by a change of one character.
+LETTERS = list("abcABk1_ -.\n\r\t") + ["\u00e9", "\u00c9", "\u00df", "\u212a", "\u017f", "\u03c3", "\u03a3", "\u03c2", "\u0661", "\u6f22", "\U0001f600", "\u2028", "\u00a0", "\u0301"]
+SPECIAL = "\\.+*?()|[]{}^$#&-~"
+CLASSES = ["alnum", "alpha", "ascii", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space", "upper", "word", "xdigit"]
+ESCAPES = [r"\d", r"\D", r"\w", r"\W", r"\s", r"\S", r"\pL", r"\PL", r"\p{Lu}", r"\p{Greek}", r"\p{sc=Latin}", r"\p{gc!=Ll}", r"\pN", r"\n", r"\r", r"\t", r"\x41", r"\x{e9}", r"\u00E9", r"\-", r"\.", r"\/"]
+
+
+def letter():
+    c = R.choice(LETTERS)
+    return "\\" + c if c in SPECIAL else c
+
+
+def in_class(deep):
+    x = R.random()
+    if x < 0.45:
+        return letter()
+    if x < 0.65:
+        return R.choice(["a-c", "A-Z", "a-z", "0-9", " -~", "\u00c0-\u00ff", "b-a", "\\t-\\r"])
+    if x < 0.8:
+        return R.choice(ESCAPES)
+    if x < 0.88:
+        return "[:%s%s:]" % (opt("^", p=0.3) and "^", R.choice(CLASSES))
+    if x < 0.93:
+        return R.choice(["-", "&&", "--", "~~", "^", "&", "~", "["])
+    return a_class(deep + 1) if deep < 3 else "a"
+
+
+def a_class(deep=0):
+    v = [in_class(deep) for _ in range(R.randint(1, 4))]
+    if R.random() < 0.25:
+        v.insert(R.randint(0, len(v)), R.choice(["&&", "--", "~~"]))
+    return "[" + pick("", "", "", "^", "]", "-", "^-") + "".join(v) + "]"
+
+
+def flags():
+    f = R.sample("imsUuxR", R.randint(1, 2))
+    return "".join(f) if R.random() < 0.6 else pick("", "i") + "-" + R.choice("msuxR")
+
+
+def pattern(deep=0):
+    x = R.random()
+    if deep > 3 or x < 0.35:
+        return letter()
+    if x < 0.45:
+        return R.choice(ESCAPES)
+    if x < 0.55:
+        return a_class()
+    if x < 0.62:
+        return R.choice([r"\b", r"\B", "^", "$", ".", r"\A", r"\z", r"\<", r"\>", r"\b{start}", r"\b{end-half}", "(?m:^)", "(?mR:$)", "(?mR:^)", r"(?-u:\b)", r"(?s:.)"])
+    if x < 0.72:
+        return pattern(deep + 1) + R.choice(["*", "+", "?", "*?", "{2}", "{0,2}", "{1,}", "{2,3}?", "{0}", "{,2}", "**", "{ 1 , 2 }"])
+    if x < 0.82:
+        return "(" + pick("", "", "?:", "?P<n>", "?<m>", "?%s:" % flags()) + pattern(deep + 1) + ")"
+    if x < 0.87:
+        return "(?%s)" % flags() + pattern(deep + 1)
+    if x < 0.93:
+        return pattern(deep + 1) + "|" + pattern(deep + 1)
+    return pattern(deep + 1) + pattern(deep + 1) + pattern(deep + 1)
+
+
+def expression():
+    p = pattern()
+    if R.random() < 0.1 and p:
+        i = R.randrange(len(p))
+        p = p[:i] + R.choice(["", *SPECIAL, "\\x", "(?i)", ","]) + p[i + 1:]
+    # RedisJSON loses spaces that a string in a path begins with.
+    return '"%s"' % p.lstrip(" ").replace("\\", "\\\\").replace('"', '\\"')
+
+
+def value():
+    x = R.random()
+    if x < 0.7:
+        return "".join(R.choice(LETTERS) for _ in range(R.randint(0, 6)))
+    return R.choice([None, True, False, 0, 1, 2.5, -3, "a", "b", [], {}, [1, "a"], {"a": 1}])
+
+
+def side():
+    return R.choice(["@", "@.a", "@.b", "@[*]", "$[0]", "$[*].a", "1", "2.5", '"a"', "null", "true", "false"])
+
+
+def test():
+    x = R.random()
+    if x < 0.5:
+        return "@ =~ " + expression()
+    if x < 0.7:
+        return side() + R.choice(["==", "!=", "<", "<=", ">", ">=", "=~"]) + side()
+    if x < 0.8:
+        return "!(%s)" % test()
+    return "%s %s %s" % (test(), pick("&&", "||"), test())
+
+
+def documents():
+    return json.dumps([value() if R.random() < 0.8 else {"a": value(), "b": [value(), value()]} for _ in range(12)])
+
+
+PATTERNS = [lambda: ["JSON.SET", "j%d" % R.randint(0, 4), "$", documents()]] + [lambda: ["JSON.GET", "j%d" % R.randint(0, 4), "$[?(%s)]" % test()]] * 12
 
 
 def in_multi():
@@ -998,6 +1094,7 @@ FAMILY["scripts"] = [script]
 FAMILY["acl"] = ACL  # by itself only: it has no keys
 FAMILY["filters"], FAMILY["sketches"], FAMILY["digests"] = FILTERS, SKETCHES, DIGESTS  # only next to a server that has the RedisBloom module
 ESTIMATES = ("filters", "sketches", "digests")
+FAMILY["patterns"] = PATTERNS  # regular expressions in JSON paths, next to a server that has the RedisJSON module
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
 PAIRED = {"HGETALL"}
@@ -1156,6 +1253,9 @@ def same(c, a, b):
         return a == b or (a > 0 and b > 0 and abs(a - b) <= (1 if name == "TTL" else 1500))
     if name == "XPENDING" and isinstance(a, list) and isinstance(b, list) and len(c) > 4:
         return [[x[0], x[1], x[3]] for x in a] == [[x[0], x[1], x[3]] for x in b]
+    if name == "JSON.GET" and isinstance(b, bytes):
+        # Where we say that we do not know a property, the other finds nothing.
+        return json.loads(a) == json.loads(b) if isinstance(a, bytes) else "property of characters" in str(a)
     if name == "ACL":
         return (a == "OK") == (b == "OK")
     if name == "COMMAND":
@@ -1248,7 +1348,7 @@ def worker(db, a, out):
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
         # Valkey tells nobody of a key that BITFIELD made for a number that then did not fit.
         if ears and to_the_letter: batch = [c for c in batch if c[0] != "BITFIELD" or "FAIL" not in c]
-        if R.random() < 0.2 and a.only != "acl":
+        if R.random() < 0.2 and a.only not in ("acl", "patterns"):
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
         told = None
         if ears: ra, rb, told = listened(ours, theirs, ears, batch)
@@ -1289,7 +1389,7 @@ def worker(db, a, out):
                     out.put((seed, n, ["moved", k, off[0]], off[1], off[2], related(log, ["", k])))
             if len(seen) >= a.most:
                 break
-        elif R.random() < a.check and a.only != "acl":
+        elif R.random() < a.check and a.only not in ("acl", "patterns"):
             for kind in "shlzexgp":
                 for j in range(5):
                     k = "%s%d" % (kind, j)
@@ -1401,6 +1501,8 @@ def related(hist, c):
 def about_keys(hist, c):
     if c[0] == "ACL":
         return [x for x in hist if x[1] == "SETUSER"][-1:]
+    if c[0] == "JSON.GET":
+        return [x for x in hist if x[0] == "JSON.SET" and x[1] == c[1]][-1:]
     keys = {str(x) for x in c[1:] if isinstance(x, str) and len(x) == 2}
     h = [x for x in hist if x[0] in ("MULTI", "EXEC") and False or keys & {str(y) for y in x[1:] if isinstance(y, str)}]
     return h[-HISTORY:]
@@ -1421,7 +1523,7 @@ def main():
     p.add_argument("--told", action="store_true", help="also compare what others hear: events, and which keys changed")
     p.add_argument("--loose", action="store_true", help="compare only the first word of errors")
     a = p.parse_args()
-    rare = {"json": "json.resp", "vectors": "vsim"}.get(a.only)
+    rare = {"json": "json.resp", "patterns": "json.resp", "vectors": "vsim"}.get(a.only)
     if rare and not knows(Conn(a.theirs), rare):
         print("left out, as the other one has none of this: 0 kinds of difference")
         return

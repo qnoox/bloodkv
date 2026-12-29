@@ -1,5 +1,5 @@
 """JSON documents. Replies are those RedisJSON gives; a random run compares with a model in Python."""
-import json, random
+import json, random, time
 from rig import *
 
 
@@ -94,6 +94,60 @@ def test_paths(r):
     for bad in ["$.", "$[", "$[abc]", "$.a[", "$x", "$[1", "$[?(@.a==)]", "$[?@.a", "$[::0]", "$..", ""]:
         fails(get(bad), "ERR")
     fails(get("$" + "[?(" * 3000), "ERR")
+
+
+def test_filters_look_at_every_value(r):
+    r.call("JSON.SET", "d", "$", '{"a":[{"i":0,"s":["foo","zz"]},{"i":1,"s":[]},{"i":2,"s":"foo"},{"i":3},{"i":4,"s":null},{"i":5,"s":[false,3]}],"two":["zz",3]}')
+    get = lambda test: json.loads(r.call("JSON.GET", "d", "$.a[?(%s)].i" % test))
+    eq(get('@.s[*]=="zz"'), [0])
+    eq(get('"zz"==@.s[*]'), [0])
+    eq(get("@.s[*]==$.two[*]"), [0, 5])
+    eq(get("@.s[*]>2"), [5])
+    eq(get('@.s[*]!="zz"'), [1, 2, 3, 4, 5])
+    eq(get("@.s!=null"), [0, 1, 2, 3, 5])
+    eq(get("@.s<=null"), [4])
+    eq(get("@.s[*]<true"), [5])
+    eq(get("@.none!=@.nothing"), [0, 1, 2, 3, 4, 5])
+
+
+def test_regular_expressions(r):
+    r.call("JSON.SET", "d", "$", json.dumps({"a": [{"s": "foo"}, {"s": "Foobar"}, {"s": "x\ny"}, {"s": 5}, {"s": None}, {"t": 1}, {"s": "stra\u00dfe 42"}, {"s": ["foo", "zz"]}, {"s": ""}], "p": "^F", "ps": ["^f", "^x"]}))
+    get = lambda test: json.loads(r.call("JSON.GET", "d", "$.a[?(%s)].s" % test))
+    eq(get('@.s =~ "foo"'), ["foo"])
+    eq(get("@.s=~'(?i)^foo'"), ["foo", "Foobar"])
+    eq(get('@.s =~ ""'), ["foo", "Foobar", "x\ny", "stra\u00dfe 42", ""])
+    eq(get('@.s =~ "\\\\d{2}$"'), ["stra\u00dfe 42"])
+    eq(get('@.s =~ "(?i)STRA\u1e9eE\\\\b"'), ["stra\u00dfe 42"])
+    eq(get('@.s[*] =~ "zz"'), [["foo", "zz"]])
+    eq(get("@.s =~ $.p"), ["Foobar"])
+    eq(get("@.s =~ $.ps"), [])
+    eq(get("@.s =~ $.ps[*]"), ["foo", "x\ny"])
+    eq(get('"foobar" =~ @.s'), ["foo", ""])
+    eq(get('@.s =~ "o" && !(@.s =~ "bar$")'), ["foo"])
+    eq(json.loads(r.call("JSON.GET", "d", '.a[?(@.s =~ "^x")].s')), "x\ny")
+    # What is no regular expression, and what is no text, matches nothing.
+    for x in ['"("', '"(?=f)"', '"(f)\\\\1"', "5", "null", '["foo"]', "$.none"]:
+        eq(get("@.s =~ " + x), [])
+    # `\\d` in a path is easily written where `\\\\d` is meant.
+    for bad in ['"\\d"', "'\\d'", '"\\n"', "foo", "/foo/", '"foo', ""]:
+        fails(r.call("JSON.GET", "d", "$.a[?(@.s =~ %s)]" % bad), "ERR Invalid JSONPath")
+    fails(r.call("JSON.GET", "d", '$.a[?(@.s =~ "a{0,1000000}")]'), "ERR this regular expression is too large")
+    eq(r.call("JSON.DEL", "d", '$.a[?(@.s =~ "(?i)foo")]'), 2)
+    eq(r.call("JSON.SET", "d", '$.a[?(@.s =~ "^x")].s', '"y"'), "OK")
+    eq(get('@.s =~ "^[xy]"'), ["y"])
+
+
+def test_regular_expressions_are_quick(r):
+    text = "a" * 1000000
+    r.call("JSON.SET", "d", "$", json.dumps([text]))
+    t = time.time()
+    for p in ["(a*)*b", "(a|aa)+$b", "(.*)(.*)(.*)(.*)b", "(a?){50}a{50}b"]:
+        eq(r.call("JSON.GET", "d", '$[?(@ =~ "%s")]' % p), b"[]")
+    # A pattern that would need a million states gives up instead of keeping a thread busy.
+    rnd = random.Random(3)
+    r.call("JSON.SET", "d", "$", json.dumps(["".join(rnd.choice("ab") for _ in range(1000000))] * 3))
+    fails(r.call("JSON.GET", "d", '$[?(@ =~ "(a|b)*a(a|b){40}c")]'), "ERR this path looks at too many values")
+    assert time.time() - t < 10, time.time() - t
 
 
 def test_change_in_place(r):
