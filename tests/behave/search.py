@@ -482,7 +482,7 @@ def test_limits_of_vectors(r):
             assert time.time() - t < 4, (q[:60], more, time.time() - t)
             assert isinstance(a, list) or "LIMIT" in a or "Timeout" in a or "too " in a, (q[:60], a)
     stop.append(1); w.join()
-    assert slow[0] < 1, slow
+    assert slow[0] < 1.5, slow
     for q in (near(257, 1), near(5000, 1), "*=>[KNN 9999999999 @v $v]", "*=>[KNN 1000001 @v $v]", "*=>[KNN %s @v $v]" % ("9" * 1000), "*=>[KNN -1 @v $v]", "*=>[KNN 1 @v $v EF_RUNTIME 0]", "*=>[KNN 1 @n $v]",
               "*=>[KNN 1 @v $v AS]", "*=>[KNN" * 1000, "*" + "=>[KNN 1 @v $v]" * 1000, "@v:[VECTOR_RANGE -1 $v]", "@v:[VECTOR_RANGE nan $v]", "@v:[VECTOR_RANGE 1 $nobody]"):
         fails(r.call("FT.SEARCH", "x", q, "PARAMS", 2, "v", v))

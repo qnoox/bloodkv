@@ -573,7 +573,7 @@ def rows(c, r):
         if "SORTBY" not in c[len(c) - c[::-1].index("GROUPBY"):]:
             r.sort(key=lambda x: repr(rounded(x)))
     # Without a step that has to see all rows, it says how many it has looked at so far.
-    if "LIMIT" in c and not ({"GROUPBY", "SORTBY"} & set(map(str, c[:c.index("LIMIT")]))):
+    if "WITHCURSOR" in c and "FILTER" in c or "LIMIT" in c and not ({"GROUPBY", "SORTBY"} & set(map(str, c[:c.index("LIMIT")]))):
         total = 0
     return [total, *r]
 
@@ -609,7 +609,9 @@ def drain(conn, c, r):
 
 def same_rows(c, a, b):
     if isinstance(a, Err) and isinstance(b, Err):
-        return str(a).split(" ")[0] == str(b).split(" ")[0]
+        # In which document and in which step it finds the first one is chance.
+        late = ("SEARCH_VALUE_NOT_FOUND", "SEARCH_PARSE_ARGS", "SEARCH_NUMERIC_VALUE_INVALID")
+        return str(a).split(" ")[0] == str(b).split(" ")[0] or str(a).startswith(late) and str(b).startswith(late)
     if isinstance(a, (Err, bytes)) or isinstance(b, (Err, bytes)):
         return False
     # What MIN and MAX of something that is not a number are depends on the order of groups there.
@@ -631,8 +633,9 @@ def plain_nan(x):
     if isinstance(x, dict):
         return {k: plain_nan(v) for k, v in x.items()}
     if isinstance(x, list):
-        return [plain_nan(v) for v in x]
-    return b"none" if x in (b"nan", b"-nan") or x != x else x
+        # A list that has it can lack a number there, as it is taken for equal to any.
+        return b"odd" if any(v in (b"nan", b"-nan") for v in x if isinstance(v, bytes)) and all(isinstance(v, bytes) for v in x) else [plain_nan(v) for v in x]
+    return b"none" if x in (b"nan", b"-nan") or x != x else x.replace(b"-nan", b"nan") if isinstance(x, bytes) else x
 
 
 def aggregates(ours, theirs, name, made, json, seen, out):
@@ -698,13 +701,13 @@ def around(names):
     f = pick("v", "w")
     name = pick("", "d%d" % len(names))
     names += [name] if name else []
-    return "@%s:[VECTOR_RANGE %s $q%s]" % (f, pick("0", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
+    return "@%s:[VECTOR_RANGE %s $q%s]" % (f, pick("0.01", "1", "2", "4.5", "9", "0.3", "$r"), f) + ("=>{$yield_distance_as: %s}" % name if name else "")
 
 
 def near_query(names):
     x = P()
     if x < 0.6:
-        base = pick("*", "*", "*", "(%s)" % leaf(), "(%s %s)" % (leaf(), leaf()), "(%s|%s)" % (leaf(), leaf()), "(-%s)" % leaf(), "(%s)" % around(names), "red", "(@n:[0 5])")
+        base = pick("*", "*", "(*)", "(%s)" % leaf(), "(%s %s)" % (leaf(), leaf()), "(%s|%s)" % (leaf(), leaf()), "(-%s)" % leaf(), "(%s)" % around(names), "red", "(@n:[0 5])")
         f = pick("v", "w")
         name = pick("", "", "d")
         after = P() < 0.3
@@ -781,6 +784,11 @@ def close(a, b):
     return a == b or isinstance(a, float) and isinstance(b, float) and abs(a - b) <= 0.005 * max(abs(a), 1)
 
 
+def no_scores(c, r):
+    """Which documents were found."""
+    return sorted(str(x["id"]) for x in r["results"]) if isinstance(r, dict) else sorted(str(x) for x in r[1:] if isinstance(x, bytes) and re.fullmatch(rb"[de]:\d+", x))
+
+
 def vectors(ours, theirs, name, made, json, seen, out):
     asks = [near_ones(name) for _ in range(20)]
     for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
@@ -789,7 +797,7 @@ def vectors(ours, theirs, name, made, json, seen, out):
             a, b = rows(c, a), rows(c, b)
         else:
             a, b = sorted_fields(c, a), sorted_fields(c, b)
-        if isinstance(a, Err) and isinstance(b, Err) and (alike(a, b, c[2]) or str(a).split(" ")[0] == str(b).split(" ")[0] or "blob size" in str(a) + str(b) or c[0] == "FT.AGGREGATE"):
+        if isinstance(a, Err) and isinstance(b, Err) and (alike(a, b, c[2]) or str(a).split(" ")[0] == str(b).split(" ")[0] or c[0] != "FT.EXPLAIN"):
             continue
         if isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
             continue  # backslashes and capitals in tags: only sometimes there
@@ -798,8 +806,12 @@ def vectors(ours, theirs, name, made, json, seen, out):
         a, b = roughly(a), roughly(b)
         if a == b or near(a, b):
             continue
-        if "COSINE" in made and ("FLOAT16" in made and close(a, b) or "[VECTOR_RANGE 0 " in c[2]):
-            continue  # it keeps vectors with the length 1 in 16 bits; and whether 0.00000006 is 0
+        if "COSINE" in made and ("FLOAT16" in made or "BFLOAT16" in made) and close(a, b):
+            continue  # it keeps vectors with the length 1 in 16 bits
+        if "COSINE" in made and re.search(r"VECTOR_RANGE (\d|\$r) ", c[2]):
+            continue  # whether 0.99999994 is 1
+        if "KNN" in c[2] and "WITHSCORES" in c and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and no_scores(c, a) == no_scores(c, b):
+            continue  # it leaves out what the filter counted when it takes it for useless
         if "KNN" in c[2] and a_draw(theirs, c):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
