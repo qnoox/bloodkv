@@ -73,10 +73,12 @@ def sql_of(f, xs):
 class Case:
     """A function, its types, and rows of texts. A type that begins with `=` is a constant as it stands in SQL."""
     def __init__(s, group, f, types, rows, to=None, expr=None):
+        s.names = [t.split(" := ")[0] + " := " if " := " in t else "" for t in types]
+        types = [t.split(" := ")[-1] for t in types]
         s.group, s.f, s.types, s.rows, s.to = group, f, types, rows, to
-        xs = [t[1:] if t.startswith("=") else f"c{i}" for i, t in enumerate(types)]
+        xs = [n + (t[1:] if t.startswith("=") else f"c{i}") for i, (t, n) in enumerate(zip(types, s.names))]
         s.expr = expr or (f"{f.upper()}({xs[0]} AS {to})" if to else sql_of(f, xs))
-    def name(s): return f"{s.f}({', '.join(s.types)})" + (f" -> {s.to}" if s.to else "")
+    def name(s): return f"{s.f}({', '.join(n + t for n, t in zip(s.names, s.types))})" + (f" -> {s.to}" if s.to else "")
     def ask_duck(s, rows):
         cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
         body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
@@ -100,6 +102,7 @@ class Case:
                 elif x.startswith("['"): args.append({"t": "VARCHAR[]", "v": [x], "lit": False})
                 else: m = re.fullmatch(r"'?(.*?)'?::(.*)", x) or re.fullmatch(r"()(true|false)", x); args.append({"t": m[2] if m[1] or "::" in x else "BOOLEAN", "v": [m[1] or m[2]], "lit": False})
             else: args.append({"t": t, "v": [r[i] for r in rows], "lit": False})
+            args[-1]["t"] = s.names[i] + args[-1]["t"]
         return json.dumps({"f": s.f, "to": s.to or "", "args": args, "n": len(rows), "groups": [], "all": 0})
 
 def desk(lines):
@@ -127,7 +130,7 @@ def same(t, a, b, near=1e-13):
     return False
 
 def rows_of(types, most, extra=()):
-    lists = [[None] if t.startswith("=") else [None] + V.get(t, []) for t in types]
+    lists = [[None] if t.startswith("=") else [None] + V.get(t.split(" := ")[-1], []) for t in types]
     full = math.prod(len(l) for l in lists)
     if not most: rows = []
     elif full <= most: rows = [list(r) for r in itertools.product(*lists)]
@@ -385,6 +388,21 @@ for a, b in (("0", "10"), ("5", "5"), ("5", "1"), ("0", "100"), ("-7", "23"), ("
 for a, b in (("0", "10"), ("0", "10.5"), ("-1.5", "2.25"), ("1", "nan"), ("0.001", "0.0123")): add("lists bins", "equi_width_bins: " + " | ".join(f"DOUBLE, DOUBLE, ={n}, ={y}" for n in (1, 2, 3, 7) for y in ("true", "false")), 0, [[a, b]])
 add("lists bins", "equi_width_bins: DATE, DATE, =3, =false | TIMESTAMP, TIMESTAMP, =4, =false", 0, [["2020-01-01", "2020-02-01"]])
 
+# Structs, maps, enums, unions.
+PAIR, TWO, MAP1, MAP2, LETTERS = "STRUCT(a INTEGER, b VARCHAR)", "TUPLE(INTEGER, VARCHAR)", "MAP(VARCHAR, INTEGER)", "MAP(INTEGER, VARCHAR)", "ENUM('a', 'B', 'x y')"
+V[TWO] = ["(1, x)", "(NULL, '')", "(7, y z)"]
+add("nested", "struct_pack: a := INTEGER | a := INTEGER, b := VARCHAR | a := INTEGER[], b := " + PAIR + " | INTEGER | a := INTEGER, A := INTEGER"); add("nested", "row: ANY | INTEGER, VARCHAR | INTEGER[], " + PAIR); add("nested", "struct_pack row:")
+add("nested", f"struct_extract array_extract: {PAIR}, ='a' | {PAIR}, ='B' | {PAIR}, ='c' | {PAIR}, =1 | {PAIR}, =NULL | {TWO}, =1 | {TWO}, =2 | {TWO}, =3 | {TWO}, =0 | {TWO}, ='a' | INTEGER, ='a'"); add("nested", f"struct_extract_at: {PAIR}, =1 | {PAIR}, =2 | {PAIR}, =3 | {TWO}, =2")
+add("nested", f"struct_insert struct_update: {PAIR}, c := INTEGER | {PAIR}, a := DATE | {PAIR}, c := INTEGER, d := VARCHAR | {PAIR}, b := INTEGER, d := VARCHAR | {PAIR}, INTEGER | {PAIR} | {TWO}, a := INTEGER | INTEGER, a := INTEGER | {PAIR}, c := =NULL")
+add("nested", f"struct_concat: {PAIR}, STRUCT(c INTEGER) | {PAIR}, {PAIR} | {PAIR} | {TWO}, {TWO} | {TWO}, {PAIR} | {PAIR}, INTEGER"); add("nested", f"struct_keys struct_values: {PAIR} | {TWO} | INTEGER")
+add("nested", f"struct_contains struct_position struct_indexof: {TWO}, INTEGER | {TWO}, VARCHAR | {TWO}, DATE | {TWO}, =NULL | {PAIR}, INTEGER", rows=[["(1, x)", "1"], ["(1, 7)", "7"], ["(1, x)", "x"]])
+add("nested map", "map: INTEGER[], VARCHAR[] | VARCHAR[], INTEGER[] | =NULL, INTEGER[]", rows=[["[1, 2]", "[x, y]"], ["[1, 1]", "[x, y]"], ["[7, NULL]", "[x, y]"]]); add("nested map", "map:")
+add("nested map", f"map_entries map_keys map_values cardinality: {MAP1} | {MAP2} | =NULL"); add("nested map", "cardinality: INTEGER[] | INTEGER[3] | INTEGER"); add("nested map", f"map_from_entries: {TWO}[] | {PAIR}[] | INTEGER[]", 0, [["[(1, a), (2, b)]"], ["[(1, a), (1, b)]"], ["[(1, a), NULL]"], ["[(NULL, a)]"], ["[]"], [None]])
+add("nested map", f"map_contains map_extract element_at map_extract_value: {MAP1}, VARCHAR | {MAP2}, INTEGER | {MAP2}, =NULL | {MAP2}, =1 | {MAP2}, =1.0 | {MAP1}, INTEGER"); add("nested map", f"map_contains_value: {MAP1}, INTEGER | {MAP2}, VARCHAR | {MAP2}, =NULL"); add("nested map", f"map_contains_entry: {MAP1}, VARCHAR, INTEGER | {MAP2}, INTEGER, VARCHAR", 60, [["{1=a}", "1", "a"], ["{2=b, 1=NULL}", "1", None]])
+add("nested map", f"map_concat: {MAP1}, {MAP1} | {MAP2}, {MAP2}, {MAP2} | {MAP1}, {MAP2} | {MAP1} | {MAP1}, =NULL | {MAP1}, INTEGER", 60); add("nested map", "map_to_pg_oid: VARCHAR", 0, [[x] for x in "bool int16 int bigint date time datetime dec float double bpchar binary interval timestamptz timetz bit guid x".split()])
+add("nested enum", f"enum_first enum_last enum_range enum_code: {LETTERS} | INTEGER | VARCHAR"); add("nested enum", f"enum_range_boundary: {LETTERS}, {LETTERS} | {LETTERS}, =NULL | =NULL, {LETTERS} | INTEGER, INTEGER")
+add("nested enum", "union_value: k := INTEGER | k := VARCHAR | k := INTEGER, l := INTEGER | INTEGER"); add("nested enum", "union_extract: UNION(a INTEGER, b VARCHAR), ='a' | UNION(a INTEGER, b VARCHAR), ='b' | UNION(a INTEGER, b VARCHAR), ='c'", 0, [["1"], ["x"], [None]]); add("nested enum", "union_tag: UNION(a INTEGER, b VARCHAR)", 0, [["1"], ["x"], [None]])
+
 # Totals. Sums that are too large, and infinite dates, are errors in both.
 BASIC = "ANY"
 total("count any_value first last min max list string_agg mode histogram entropy: ANY")
@@ -412,6 +430,8 @@ def main():
 
 # What is different on purpose, or because the reference does not agree with itself.
 KNOWN = [
+    r"(struct_\w+\(STRUCT|map_from_entries\(INTEGER).*message",  # rows that are no such values
+    r"struct_pack\((INTEGER)?\)", r"row\(\)", r"union_tag\(.*\[None\]",
     r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
     r"array_to_string\(.*must be a constant", r"list_slice\(.*'0'\]: error .*zero",
     r"date_part\(='timezone(_hour)?', DATE\) .*infinity", r"timezone(_hour|_minute)?\(DATE\) .*infinity", r"date_part\(VARCHAR, DATE\) .*infinity.*error", r"age\(TIMESTAMPTZ, .*infinity", r"strptime\(VARCHAR, VARCHAR\) .*must be a constant",
