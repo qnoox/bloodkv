@@ -404,7 +404,7 @@ fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails {
     match how {
         .RenameAll { to } => { let t = b.job.store.tables[i]; if b.job.store.named(t.db, t.schema, to).is_some() { fail no("Catalog Error: Could not rename \"$title\" to \"$to\": another entry with this name already exists!") }; b.job.store.tables[i].name = to.clone() }
         .Rename { col, to } => {
-            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            if col.len() > 1 { b.job.store.tables[i].bend(col, .Rename { to: to.clone() })?; return b.retell(i) }
             let c = b.job.store.tables[i].col(col[0]) ?? fail no("Binder Error: $find \"${col[0]}\"")
             if b.job.store.tables[i].col(to).is_some() { fail no("Catalog Error: Column with name $to already exists!") }
             for x in b.job.store.tables[i].checks { if tree_names(x.0, col[0]) { fail no("Catalog Error: Cannot rename column \"${col[0]}\" because there are check constraints that depend on it") } }
@@ -423,7 +423,15 @@ fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails {
             let k = b.job.store.tables[i].unique.len() - 1
             if b.job.store.index(i, k).is_some() { fail no("Constraint Error: Data contains duplicates on indexed column(s)") }
         }
-        .Add { col, maybe: soft } => {
+        .Add { col, maybe: soft, of } => {
+            if of.len() > 0 {
+                let type = if col.type is .Some(t) { b.type_of(t, at)? } else { fail no("Binder Error: the new column needs a type") }
+                let v = if col.default is .Some(e) { let y = b.expr(e)?; b.fold(y.to(type)).v } else { tables.Value.Null }
+                let way = of.clone()
+                way.push(col.name.clone())
+                match try { b.job.store.tables[i].bend(way, .Add { type: move type, v: move v })? } { .Ok(_) => {}, .Err(e) => if !(soft && e.msg.contains("already exists")) { fail move e } }
+                return b.retell(i)
+            }
             if b.job.store.tables[i].col(col.name).is_some() { if soft { return }; fail no("Catalog Error: Column with name ${col.name} already exists!") }
             if col.primary || col.unique || col.check.len() > 0 || col.refers.is_some() { fail no("Parser Error: Adding columns with constraints not yet supported") }
             let type = if col.type is .Some(t) { b.type_of(t, at)? } else { fail no("Binder Error: the new column needs a type") }
@@ -440,7 +448,7 @@ fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails {
             r?
         }
         .Drop { col, maybe: soft } => {
-            if col.len() > 1 { fail no("Not implemented Error: ALTER of a field of a struct") }
+            if col.len() > 1 { match try { b.job.store.tables[i].bend(col, .Drop)? } { .Ok(_) => {}, .Err(e) => if !(soft && e.msg.contains("does not exist")) { fail move e } }; return b.retell(i) }
             let found = b.job.store.tables[i].col(col[0])
             if found.is_none() { if soft { return }; fail no("Binder Error: $find \"${col[0]}\"") }
             let c = found ?? 0
@@ -456,14 +464,18 @@ fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails {
             b.job.store.tables[i] = move t
             if bad.len() > 0 { fail no(bad) }
         }
-        .Type { col, to, using } => {
+        .Type { col, to, using, of } => {
+            if of.len() > 0 { fail no("Not implemented Error: Changing the type of a nested field is not yet supported") }
             let c = b.job.store.tables[i].col(col) ?? fail no("Binder Error: $find \"$col\"")
             let type = b.type_of(to, at)?
             // The new values come from a query over the table itself.
             let e = if using is .Some(u) { u.clone() } else { Expr.Name { at: 0, parts: [col.clone()] } }
             b.push_scope(Scope {})
             let p = b.table(name, Alias {}, at)?
-            let x = b.expr(e)?.to(type)
+            let x = match try { b.expr(e)? } { .Ok(x) => x.to(type), .Err(e) => { if e.msg.contains("Referenced column") && using.is_some() { fail no("Binder Error: Table does not contain column ${piece_between(e.msg, "column ", " not")} referenced in alter statement!") }; fail move e } }
+            if x.any({ k => k.op == .Total }) { fail no("Binder Error: aggregate functions are not allowed in alter statement") }
+            if x.any({ k => k.op == .Win }) { fail no("Binder Error: window functions are not allowed in alter statement") }
+            if x.has_query() { fail no("Binder Error: cannot use subquery in alter statement") }
             let _ = b.pop_scope()
             let row = p.out[p.out.len() - 1].clone()
             let v = b.rows_of(Plan.project(move p, [X.col(row), move x], [row.clone(), b.slot("", type)]))?
@@ -476,8 +488,72 @@ fn Base.alter(mut b: Base, s: Statement) needs { Data, std.tasks.Tasks } fails {
             for o in v { let rows: Vec<u64> = []; for r in o.cols[0].ints { rows.push(r.to_u64()) }; b.job.store.change(i, [c], rows, o.cols[1..2]) }
         }
     }
-    let text = b.job.store.tables[i].create_text()
-    b.job.store.tables[i].text = move text
+    b.retell(i)
+}
+fn piece_between(t: str, a: str, z: str) -> str { let k: u64 = 0; let r = ""; for p in t.split(a) { if k == 1 { let j: u64 = 0; for q in p.split(z) { if j == 0 { r = q.clone() }; j += 1 } }; k += 1 }; r }
+/// The text of CREATE TABLE as it would be now.
+fn Base.retell(mut b: Base, i: u64) { let text = b.job.store.tables[i].create_text(); b.job.store.tables[i].text = move text }
+
+// What ALTER does to a field deep inside a column. For lists the way goes through `element`, for maps through `key` and `value`.
+enum Bend { Add { type: tables.Type, v: tables.Value }, Drop, Rename { to: str } }
+fn Own.bend(mut t: Own, way: [str], how: Bend) fails { tables.Trouble } {
+    let c = t.col(way[0]) ?? fail no("Binder Error: Table \"${t.name}\" does not have a column with name \"${way[0]}\"")
+    if t.cols[c].made.is_some() { fail no("Binder Error: ALTER of a field of a generated column is not possible") }
+    let k = t.cols[c].type.clone()
+    bend_type(mut k, way, 1, how)?
+    t.cols[c].type = k.clone()
+    for x in mut t.chunks { bend_col(mut x.cols[c], k, way, 1, how) }
+    for x in mut t.chunks { x.low.clear(); x.high.clear() }
+    for u in mut t.unique { u.stale = true }
+    t.measure()
+}
+fn kid_of(t: tables.Type, step: str) -> Option<u64> { if t.kind == .List || t.kind == .Array { if same_name(step, "element") { .Some(0) } else { .None } } else { t.kids.find_index({ f => same_name(f.name, step) }) } }
+fn bend_type(mut t: tables.Type, way: [str], at: u64, how: Bend) fails { tables.Trouble } {
+    let (own, step) = (way[0].clone(), way[at].clone())
+    let nested = t.kind == .Struct || t.kind == .List || t.kind == .Array || t.kind == .Map
+    if at + 1 < way.len() {
+        if !nested { fail no("Binder Error: Column \"${way[at - 1]}\" is not a nested type, ${match how { .Add { .. } => "ADD COLUMN", .Drop => "DROP COLUMN", .Rename { .. } => "RENAME COLUMN" }} can only be used on nested types") }
+        let k = kid_of(t, step) ?? fail no("Binder Error: Column \"$step\" does not exist in \"$own\"")
+        return bend_type(mut t.kids[k].type, way, at + 1, how)?
+    }
+    match how {
+        .Add { type, .. } => {
+            if t.kind != .Struct { fail no("Binder Error: Column \"${way[at - 1]}\" is not a struct - ALTER TABLE can only add fields to structs") }
+            if kid_of(t, step).is_some() { fail no("Binder Error: Column \"${way[at]}\" cannot be added: a field already exists in struct \"${way[at - 1]}\"") }
+            t.kids.push(tables.Field { name: move step, type: type.clone() })
+        }
+        .Drop => {
+            if !nested { fail no("Catalog Error: Cannot drop field from column \"$own\" - not a nested type") }
+            let k = kid_of(t, step) ?? fail no("Binder Error: Column \"$step\" does not exist in \"$own\"")
+            if t.kind != .Struct { fail no("Catalog Error: Cannot drop field \"$step\" from column \"$own\" - it's not a struct") }
+            if t.kids.len() == 1 { fail no("Catalog Error: Cannot drop field \"$step\" from column \"$own\" - it is the last field of the struct") }
+            let _ = try t.kids.remove(k)
+        }
+        .Rename { to } => {
+            if !nested { fail no("Catalog Error: Cannot rename field from column \"$own\" - not a nested type") }
+            let k = kid_of(t, step) ?? fail no("Binder Error: Column \"$step\" does not exist in \"$own\"")
+            if t.kind != .Struct { fail no("Catalog Error: Cannot rename field \"$step\" from column \"$own\" - can only rename fields inside a struct") }
+            if t.kids.any({ f => same_name(f.name, to) }) { fail no("Binder Error: Cannot rename field \"$step\" to \"$to\": a field already exists in struct \"${way[at - 1]}\"") }
+            t.kids[k].name = to.clone()
+        }
+    }
+}
+/// The same for the values. `now` is the type afterwards.
+fn bend_col(mut c: tables.Col, now: tables.Type, way: [str], at: u64, how: Bend) {
+    let was = std.mem.replace(mut c.type, now.clone())
+    if c.kids.is_empty() { return }
+    let k = kid_of(was, way[at])
+    if at + 1 < way.len() {
+        let k = k ?? return
+        if was.kind == .Map { let pair = tables.record(now.kids.clone()); c.kids[0].type = move pair; if c.kids[0].kids.len() > k { bend_col(mut c.kids[0].kids[k], now.kids[k].type, way, at + 1, how) }; return }
+        if k < c.kids.len() { bend_col(mut c.kids[k], now.kids[k].type, way, at + 1, how) }
+        return
+    }
+    match how {
+        .Add { type, v } => { let x = one_value(v, type.clone()); c.kids.push(spread(move x, c.n)) }
+        .Drop => if k is .Some(i) { if i < c.kids.len() { let _ = try c.kids.remove(i) } }
+        .Rename { .. } => {}
+    }
 }
 fn blank_own() -> Own { Own { no: 0, db: "", schema: "", name: "", cols: [] } }
 fn Own.measure(mut t: Own) { for c in mut t.chunks { if c.n == tables.ROWS { c.measure() } }; t.weigh() }

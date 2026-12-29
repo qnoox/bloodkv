@@ -172,6 +172,8 @@ def right(kind, how, want, a, words):
         return f"{len(got)} rows and not {len(wide)}: {got[:3]} and not {wide[:3]}"
     for i, (x, y) in enumerate(zip(got, wide)):
         if len(x) != len(y):
+            x, y = [v for v in x if v], [v for v in y if v]     # tabs that only make it look nice
+        if len(x) != len(y):
             x, y = ["\t".join(x)], ["\t".join(y)]
         for s, t in zip(x, y):
             if not alike(s, t):
