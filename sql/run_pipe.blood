@@ -348,6 +348,26 @@ fn Job.empty(j: Job, move p: Pipe) -> Vec<tables.Batch> needs { Data, std.tasks.
 
 /// From a plan to a pipe. What needs all rows at once is done here already.
 fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if !j.watch || p.number.to_u64() >= j.rows.len() { return j.pipe_of(move p)? }
+    // For EXPLAIN ANALYZE. Steps in a pipe count for themselves; one that ends a pipe has all its rows here, and the time that no thread
+    // has given to a step is its own.
+    let (n, at) = (p.number, p.number.to_u64())
+    let outer = std.mem.replace(mut j.within, Within { step: n })
+    let (from, spent, had) = (Data.now(), j.spent(), j.rows[at].load(.Relaxed))
+    let r = try { j.pipe_of(move p)? }
+    let own = Data.now() - from - j.within.wall - (j.spent() - spent - j.within.spent) / std.num.max(std.num.min(j.width, j.within.parts), 1).to_i64()
+    if own > 0 { let _ = j.time[at].fetch_add(own, .Relaxed) }
+    j.within = Within { step: outer.step, wall: outer.wall + Data.now() - from, spent: outer.spent + j.spent() - spent, parts: outer.parts }
+    let q = r?
+    j.within.parts = std.num.max(outer.parts, q.parts)
+    if q.src == .One && q.steps.is_empty() { j.seen(n, 1) }
+    else if q.src == .Known && q.steps.is_empty() { let all = count_rows(q.heap); let seen = j.rows[at].load(.Relaxed) - had; if all > seen { j.seen(n, all - seen) } }
+    else if q.plan.number != n && !(q.steps.len() > 0 && q.steps[q.steps.len() - 1].plan.number == n) { q.also.push((q.steps.len(), n)) }
+    q.into = outer.step
+    q
+}
+fn Job.spent(j: Job) -> i64 { let n: i64 = 0; for i in 0..j.time.len() { n += j.time[i].load(.Relaxed) }; n }
+fn Job.pipe_of(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     alive()?
     match p.op {
         .One => Pipe { src: .One, parts: 1 }
@@ -429,6 +449,7 @@ fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fa
             Pipe.known(move v)
         }
         .With => {
+            j.enough = if p.kids[0].op == .Loop { enough_of(p.kids[1], p.table) } else { .None }
             let q = { let k = p.kid(0); j.pipe(move k)? }
             let v = j.empty(move q)?
             j.kept.push(Laid { id: p.table, v: move v })
@@ -641,6 +662,19 @@ fn Job.reservoir(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks
     Pipe.known(in_that_order(heap, ids, types))
 }
 
+/// If nothing but a LIMIT over simple steps reads the rows of a table: those steps, and how many rows of theirs are wanted.
+fn enough_of(p: Plan, table: u64) -> Option<(Plan, u64)> {
+    if count_reads(p, table, 1) != 1 || p.kids.len() != 1 { return .None }
+    if p.op == .Limit && !p.percent && p.count_x.is_empty() && p.count is .Some(c) {
+        let k = p.kids[0].clone()
+        let simple = true
+        let at = k.clone()
+        loop { if at.op == .Read { break }; if (at.op != .Filter && at.op != .Project) || at.kids.len() != 1 { simple = false; break }; at = at.kid(0) }
+        if simple { return .Some((move k, c.saturating_add(p.skip))) }
+    }
+    enough_of(p.kids[0], table)
+}
+
 /// WITH RECURSIVE: the first query, and then the second again and again with what came out the last time.
 fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     let first = p.kid(0)
@@ -655,6 +689,10 @@ fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } f
     let keyed = p.by.len() > 0
     j.kept.push(Laid { id: p.table, v: [] })
     let looked = step.reads(p.table + 1)
+    let once = !looked && !step.reads(p.table)      // then it says the same every time
+    let enough = std.mem.replace(mut j.enough, .None)
+    let wanted: u64 = 0
+    let turns: u64 = 0
     if keyed || looked { j.kept.push(Laid { id: p.table + 1, v: [] }) }
     loop {
         alive()?
@@ -669,11 +707,17 @@ fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } f
                 j.kept[at + 1].v = move now
             }
         }
-        if count_rows(new) == 0 { break }
+        if count_rows(new) == 0 || (once && keyed && turns > 0) { break }
+        turns += 1
         if !keyed { for b in new { if looked { j.kept[at + 1].v.push(b.clone()) } else { r.push(b.clone()) }; j.hold(batch_bytes(b))? } }
         for b in j.kept[at].v { j.let_go(batch_bytes(b)) }
         j.kept[at].v = move new
         let was = j.kept.len()
+        if enough is .Some(e) && !keyed {
+            let s = j.pipe(e.0.clone())?
+            wanted += count_rows(j.empty(move s)?)
+            if wanted >= e.1 { break }
+        }
         let s = j.pipe(step.clone())?
         new = j.empty(move s)?
         while j.kept.len() > was { let _ = try j.kept.pop() }
