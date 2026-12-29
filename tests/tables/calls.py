@@ -429,7 +429,38 @@ def main():
     sys.exit(1 if bad else 0)
 
 # What is different on purpose, or because the reference does not agree with itself.
+
+# JSON: texts and columns, paths of all forms, once as constants and once as columns.
+DOCS = ['{"a":1,"b":[1,2,{"c":null}]}', '{"a":{"b":{"c":[1,2,3]}},"a b":"x","é":-1.50}', '[[1,2],[3,{"a":"\\u00e9\\n\\"q\\""}],null]', '{"a":null,"a":2,"x":{"a":[{"a":1},{"a":2,"b":"z"}]}}', ' { "a" : [ 1 , "x" , true , 1e2 ] } ',
+        '18446744073709551616', '-9223372036854775809', '"text"', 'null', '[]', '{}', '', '{"a":1', 'nul', '{"a/b":1,"m~n":2,"":3,"*":4}', '[1,-1,2.5]', '[{"a":1,"b":"x"},{"a":-2,"c":[1,"a"]},{}]', '{"b":1,"a":{"z":1,"y":[]}}', '1.0', '[true,false]']
+PATHS = ["a", "b", "a b", "$", "", "/", "$.a", "$.a.b", "$.a.b.c[1]", "$.b[2].c", "$[0]", "$[0][1]", "$[-1]", "$[#-1]", "$[#-2]", "$[#]", "$[9]", "$.\"a b\"", "$.é", "/a/b/c/2", "/b/2/c", "/0/1", "/a~1b", "/m~0n", "/b/x", "/b/01", "$.\"*\"",
+         "$[*]", "$.*", "$..a", "$..*", "$..[0]", "$.b[*]", "$[*].a", "$[*][*]", "$.x.a[*].b", "$..a[0]", "$..a.b", "$.a.*", "$..\"a\"", "$..[*]", "$..*.a",
+         "$.", "$a", "$.a.", "$.a[", "$.a[x]", "$.a[1", "$.a[0:1]", "$[1,2]", "$..", "$...a", "$['a']", "$[*", "$.a[1]b", "$[-]", "$[#+1]", "$[99999999999999999999]", "$.\"a", "$ .a"]
+lit = lambda p: "='" + p.replace("'", "''") + "'"
+for path in PATHS: add("json path", "json_extract json_extract_string json_value json_type json_exists json_keys json_array_length: VARCHAR, " + lit(path), most=0, rows=[[d, path] for d in DOCS])
+add("json path", "json_extract json_extract_string json_type json_exists: VARCHAR, VARCHAR", most=0, rows=[[d, path] for d in DOCS[:6] for path in PATHS] + [[None, "a"], ["{}", None]])
+add("json path", "json_extract -> json_extract_string ->> json_value: JSON, BIGINT | VARCHAR, BIGINT | JSON, =1 | JSON, =-1 | JSON, =NULL", most=0, rows=[[d, i] for d in DOCS[:5] + DOCS[15:] for i in ("0", "1", "-1", "-4", None)])
+add("json path", "json_extract json_extract_string json_value json_type json_exists json_keys json_array_length: JSON, =['a','/b/2','/a/b'] | JSON, =['$.a','$.*'] | JSON, =['a',NULL] | JSON, VARCHAR[]", most=0, rows=[[d, p] for d in DOCS[:5] for p in ("[a, b]", "[]", "['$.a', '/b/1']", "['$..a']")] + [["{}", None]])
+add("json path", "json_extract_path json_extract_path_text: JSON, ='a'"); add("json path", "-> ->>: INTEGER, ='a' | JSON, DOUBLE")
+add("json look", "json_valid json_structure json_type json_keys json_array_length json: VARCHAR | JSON", most=0, rows=[[d] for d in DOCS + ['{"a":1,}', '[1,]', "{'a':1}", 'NaN', '[1,1]x', '[1 2]', '"\\x"', '"\\ud83e\\udd86"', '"a\tb"', '01', '1.', '.5', '-', '+1', '1e5', 'true', 'True', '[[[[]]]]', '[[],[1],["a"]]', '[{"a":[1]},{"a":[-1.5]}]', '{"a":1,"a":"x"}', '[null,null]', '[{},{}]', '[{},null]']] + [[None]])
+add("json look", "json_normalize json_pretty json_strip_nulls: JSON", most=0, rows=[[d] for d in DOCS if d not in ("", '{"a":1', "nul")] + [[None], ['{"b":1,"b":0,"a":null,"B":[null,{"x":null}]}'], ['[[],{},[{}],{"a":{}}]']])
+SOME = ['{"a":1,"b":[1,2]}', '{"a":1}', '{"b":2}', '[1,2]', '[2,1,3]', '1', '2', '"a"', '{"a":null}', 'null', '{"a":{"x":1,"y":null}}', '{"a":{"x":2,"z":[1]}}', '[[1,2],[3]]', '{}', '[]', '{"b":[1,2],"a":1}', '1.0', None]
+PAIRS = [[x, y] for x in SOME for y in SOME]
+add("json pair", "json_contains json_merge_patch json_deep_merge json_merge_patch_diff: JSON, JSON", most=0, rows=PAIRS); add("json pair", "json_contains: VARCHAR, VARCHAR | VARCHAR, JSON", most=0, rows=PAIRS[:60] + [["{", "1"], ["1", "{"]])
+add("json pair", "json_merge_patch json_deep_merge: JSON, JSON, JSON", most=0, rows=[[x, y, z] for x in SOME[:4] + [None] for y in SOME[1:3] + SOME[8:12] + [None] for z in SOME[1:3] + SOME[8:12] + [None]]); add("json pair", "json_merge_patch: JSON")
+WAYS = ["a", "$.a", "$.b.c", "$.b[0]", "$.b[1]", "$.b[2]", "$.b[#]", "$.b[#-1]", "$.b[-1]", "$[0]", "$[2]", "$[#]", "$", "", "/a", "/b/1", "/b/2", "/b/-", "/c/d/0", "/c/0", "$.a.x", "$.a.y.z", "$.c[0].d", "$.c[1].d", "$.c[#].d", "$.\"x y\"", "$.*", "$[*]", "$..a", "$.a["]
+for path in WAYS: add("json change", f"json_set json_insert json_replace: JSON, {lit(path)}, JSON", most=0, rows=[[d, path, v] for d in SOME if d for v in ("7", '{"n":[null]}')] + [[None, path, "1"], ["{}", path, None]]); add("json change", f"json_remove: JSON, {lit(path)}", most=0, rows=[[d, path] for d in SOME])
+add("json change", "json_set json_insert json_replace: JSON, VARCHAR, JSON", most=0, rows=[[d, w, "7"] for d in SOME[:4] for w in WAYS + [None]]); add("json change", "json_remove: JSON, VARCHAR", most=0, rows=[[d, w] for d in SOME[:4] for w in WAYS + [None]])
+add("json make", "to_json json_quote: ANY | " + PAIR + " | " + TWO + " | INTEGER[] | VARCHAR[][] | MAP(VARCHAR, INTEGER) | MAP(INTEGER, DATE) | ENUM('a', 'B', 'x y') | INTEGER[3] | INTEGER, INTEGER | =NULL | =1.50 | ='a'"); add("json make", "to_json:")
+add("json make", f"array_to_json: INTEGER[] | {PAIR} | =NULL | INTEGER[3] | INTEGER[], INTEGER[] | VARCHAR"); add("json make", f"row_to_json: {PAIR} | {TWO} | =NULL | INTEGER[] | INTEGER | {PAIR}, {PAIR}")
+add("json make", f"json_array: ANY | INTEGER, VARCHAR, =NULL | JSON, {PAIR}, INTEGER[]"); add("json make", "json_array json_object:")
+add("json make", f"json_object: VARCHAR, INTEGER | ='a', ANY | ='a', =1, ='a', =NULL | =1, =2 | =NULL, =2 | VARCHAR | ='a', INTEGER, ='b' | VARCHAR, JSON, VARCHAR, {PAIR}")
+FORMS = ['{"a":"INTEGER","b":["DOUBLE"]}', '"JSON"', '"VARCHAR"', '{"a":"JSON"}', '["INTEGER"]', '"INTEGER[]"', '"MAP(VARCHAR, INTEGER)"', '{"a":"DATE","A":"TIMESTAMP"}', '{"a":{"b":{"c":["TINYINT"]}}}', '[["VARCHAR"]]', '"DECIMAL(4,1)"', '"BOOLEAN"', '{"a":"STRUCT(b INTEGER)"}', '{}', '[]', '["INTEGER","INTEGER"]', '1', 'null', '{"a":1}', '{"a":"nope"}', 'x', '{"a":"INTEGER","a":"DATE"}']
+for form in FORMS: add("json read", f"json_transform json_transform_strict from_json from_json_strict: JSON, {lit(form)}", most=0, rows=[[d, form] for d in DOCS if d not in ("", '{"a":1', "nul")] + [[None, form], ['{"a":"2020-01-01"}', form], ['{"a":true,"b":["1.5","x"]}', form], ["12.345", form], ['"0"', form]])
+add("json read", "from_json: VARCHAR, ='{\"a\":\"INTEGER\"}' | JSON, =NULL | JSON, VARCHAR", most=0, rows=[['{"a":1}', '"JSON"'], ['{"a":1', '"JSON"'], ["", '"JSON"']])
+
 KNOWN = [
+    r"json_\w+\(VARCHAR, VARCHAR\).*wildcards if the path is not",  # one row is a constant for `desk call`
     r"(struct_\w+\(STRUCT|map_from_entries\(INTEGER).*message",  # rows that are no such values
     r"struct_pack\((INTEGER)?\)", r"row\(\)", r"union_tag\(.*\[None\]",
     r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
