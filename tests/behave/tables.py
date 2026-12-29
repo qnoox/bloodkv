@@ -347,6 +347,8 @@ def test_from_elsewhere():
         # One here has the same name.
         eq(go("CREATE TABLE y AS SELECT 1 AS a; SELECT count(*) AS n FROM y").splitlines()[-1], "1")
         eq(go("CREATE TABLE y AS SELECT 1 AS a; SELECT count(*) AS n FROM y, sales").splitlines()[-1], "5")
+        # Small parts are put together, wherever they come from.
+        go("COPY y FROM 'x.csv';" * 40); eq(ask(c, "SELECT count(*) FROM y"), [[84]]); assert len(c.call("SQL", '{"tables":[{"name":"shape","args":["y"]}]}')[0][b"rows"]) < 25
         go("DROP TABLE server.y"); eq(c.call("EXISTS", "y"), 0)
         assert "BEGIN" in go("BEGIN; DELETE FROM sales; COMMIT", bad=True); eq(ask(c, "SELECT count(*) FROM sales"), [[5]])
         # A view and a WITH of the same name are here as well.
