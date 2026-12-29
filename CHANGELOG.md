@@ -20,6 +20,7 @@
 - A server that was started with fewer `databases` than its files have, crashed. Now it says which one is missing. The same went for a replica with fewer than its primary.
 - `SELECT` with something that is no number says what Valkey says.
 - `SHUTDOWN FORCE` and `shutdown-on-sigterm force` wait for replicas, too, as in Redis and Valkey. `NOW` does not.
+- The server is gone within some milliseconds after it has said goodbye, instead of up to 0.2 seconds.
 - **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
 - `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
 - A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
-import json, os, shutil, signal, socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
 from rig import BIN, Err, eq, fails, freeze, main, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
@@ -401,6 +401,13 @@ def test_encrypted():
         # Everybody is told the port that is like the one they came to.
         x = a.conn(); eq(str(x.call("GET", HIGH + "k")), "MOVED %d 127.0.0.1:%d" % (slot(HIGH), b.port))
         x.call("SET", LOW + "k", "v"); eq(x.call("WAIT", 1, 5000), 1)
+        how = tls.create_default_context(cafile=d + "/ca.crt"); how.check_hostname = False; how.load_cert_chain(d + "/ca-s.crt", d + "/ca-s.key")
+        how.verify_flags &= ~getattr(tls, "VERIFY_X509_STRICT", 0)
+        y = a.conn(); y.s = how.wrap_socket(socket.create_connection(("127.0.0.1", a.safe)))
+        eq(str(y.call("GET", HIGH + "k")), "MOVED %d 127.0.0.1:%d" % (slot(HIGH), b.safe))
+        ask = "return redis.call('CLUSTER', 'SLOTS')"
+        for one, port in ((x, a.port), (y, a.safe)):
+            for args in (("CLUSTER", "SLOTS"), ("EVAL", ask, 0), ("EVAL", ask, 1, LOW + "k")): eq(one.call(*args)[0][2][1], port)
         begin(a, b, slot(LOW)); eq(x.call("MIGRATE", "127.0.0.1", b.safe, LOW + "k", 0, 5000), "OK"); end(a, b, slot(LOW))
         eq(b.call("GET", LOW + "k"), b"v")
         # Neither without encryption nor with papers of somebody else.
@@ -440,6 +447,26 @@ def test_the_file():
         assert p.returncode != 0 and "corrupted cluster config file" in p.stdout + p.stderr, p
         open(a.dir + "/nodes.conf", "w").write(t)
         a.start(); settled([a, b])
+
+
+def test_a_file_that_cannot_be_written():
+    """Nobody hears of what is not written down: such a server falls silent, and its replica steps in."""
+    with cluster(3, 1) as ms:
+        a, b, _, c = ms
+        eq(a.call("SET", LOW + "k", 1), "OK"); eq(a.call("WAIT", 1, 5000), 1)
+        os.remove(a.dir + "/nodes.conf"); os.mkdir(a.dir + "/nodes.conf")
+        fails(a.call("CLUSTER", "BUMPEPOCH"), "ERR error saving the cluster node config")
+        eq(a.call("PING"), "PONG"); assert "cannot write the cluster config file" in a.log()
+        until(lambda: c.nodes()[c.id()]["boss"] == "-" and c.info("cluster_state") == "ok", 20)
+        until(lambda: a.info("cluster_state") == "fail", 20)
+        os.rmdir(a.dir + "/nodes.conf")
+        until(lambda: a.nodes()[a.id()]["boss"] == c.id(), 20); until(lambda: a.info("master_link_status", "replication") == "up", 20)
+        # With best-effort, it goes on as if nothing were.
+        eq(c.call("CONFIG", "SET", "cluster-config-save-behavior", "best-effort"), "OK")
+        os.remove(c.dir + "/nodes.conf"); os.mkdir(c.dir + "/nodes.conf")
+        eq(str(b.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); until(lambda: c.nodes()[b.id()]["epoch"] == b.nodes()[b.id()]["epoch"], 10)
+        eq(str(c.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); epoch = c.info("cluster_my_epoch")
+        until(lambda: b.nodes()[c.id()]["epoch"] == int(epoch), 10); os.rmdir(c.dir + "/nodes.conf")
 
 
 def test_an_address_that_is_not_there():
