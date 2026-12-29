@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
+import json, os, subprocess, sys, tempfile, threading, time, urllib.request
+from rig import Conn, Err, Server, eq, fails, main, until
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from s3 import S3
+
+BIN = sys.argv[1] if len(sys.argv) > 1 else None
+
+
+def ask(c, q, *params):
+    """Rows as lists. The reply is a map, which is a flat list in RESP2."""
+    r = c.call("SQL", q, *params)
+    if isinstance(r, Err): raise AssertionError(str(r))
+    m = r if isinstance(r, dict) else dict(zip(r[::2], r[1::2]))
+    text = lambda x: x.decode() if isinstance(x, bytes) else [text(y) for y in x] if isinstance(x, list) else x
+    return text(m[b"rows"])
+
+
+def names(c, q):
+    r = c.call("SQL", q)
+    return [x.decode() for x in r[1]], [x.decode() for x in r[3]]
+
+
+def tool(*args, input=None, env=None, bad=False, cwd=None):
+    p = subprocess.run([os.path.abspath(BIN), "sql", *args], input=input, capture_output=True, text=True, timeout=60, env={**os.environ, **(env or {})}, cwd=cwd)
+    if (p.returncode != 0) != bad: raise AssertionError("%r: %d %r %r" % (args, p.returncode, p.stdout, p.stderr))
+    return p.stderr if bad else p.stdout
+
+
+def folder():
+    d = tempfile.mkdtemp(prefix="bloodkv-sql-", dir=os.environ.get("TMPDIR"))
+    def put(name, text):
+        os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+        open(os.path.join(d, name), "w").write(text)
+    put("a.csv", "id,name\n1,Ana\n2,Bo\n")
+    put("logs/2026-01.csv", "day,n\n2026-01-01,1\n2026-01-02,2\n")
+    put("logs/2026-02.csv", "day,n\n2026-02-01,3\n")
+    put("logs/deep/2026-03.csv", "day,n\n2026-03-01,4\n")
+    put("logs/_unfinished.csv", "nonsense\n")
+    put("hive/year=2025/x.csv", "v\n1\n")
+    put("hive/year=2026/x.csv", "v\n2\n3\n")
+    put("p.ndjson", '{"id":1,"tags":["x","y"]}\n{"id":2,"tags":[]}\n')
+    return d
+
+
+def users(c, n=100):
+    for i in range(n): c.call("HSET", "user:%d" % i, "name", "u%d" % i, "age", i % 50, "land", ("de", "fr", "se")[i % 3])
+
+
+def test_live_keys():
+    with Server() as s:
+        c = s.conn()
+        users(c)
+        eq(ask(c, "SELECT count(*), sum(age)::BIGINT, min(name) FROM hashes('user:*')"), [[100, sum(i % 50 for i in range(100)), "u0"]])
+        eq(ask(c, "SELECT land, count(*) FROM hashes('user:*') GROUP BY land ORDER BY land"), [["de", 34], ["fr", 33], ["se", 33]])
+        eq(ask(c, "SELECT name FROM hashes('user:*') WHERE age = $1 ORDER BY name", 7), [["u57"], ["u7"]])
+        eq(ask(c, json.dumps({"query": "SELECT name FROM hashes('user:*') WHERE age = $a ORDER BY name", "params": {"a": 7}})), [["u57"], ["u7"]])
+        eq(names(c, "SELECT * FROM hashes('user:1')"), (["key", "name", "age", "land"], ["VARCHAR", "VARCHAR", "BIGINT", "VARCHAR"]))
+        c.call("ZADD", "board", 3, "a", 1, "b"); c.call("RPUSH", "q", "x", "y"); c.call("SADD", "s", "m"); c.call("SET", "t", "text", "EX", 100)
+        c.call("XADD", "x", "5-1", "f", "1"); c.call("TS.ADD", "ts", 1000, 2.5); c.call("JSON.SET", "j:1", "$", '{"a":1,"b":{"c":[1,2]}}'); c.call("JSON.SET", "j:2", "$", '{"a":2}')
+        eq(ask(c, "SELECT member FROM zset('board') ORDER BY score DESC"), [["a"], ["b"]])
+        eq(ask(c, "SELECT index, value FROM list('q') ORDER BY 1"), [[0, "x"], [1, "y"]])
+        eq(ask(c, "SELECT member FROM set('s')"), [["m"]])
+        eq(ask(c, "SELECT value FROM strings('t')"), [["text"]])
+        eq(ask(c, "SELECT id, f FROM stream('x')"), [["5-1", 1]])
+        eq(ask(c, "SELECT count(*) FROM series('ts') WHERE value > 2"), [[1]])
+        eq(ask(c, "SELECT key, a FROM json('j:*') ORDER BY a"), [["j:1", 1], ["j:2", 2]])
+        eq(ask(c, "SELECT b.c[2] FROM json('j:1')"), [[2]])
+        eq(ask(c, "SELECT type, count(*) FROM keys() GROUP BY type ORDER BY type LIMIT 3"), [["ReJSON-RL", 2], ["TSDB-TYPE", 1], ["hash", 100]])
+        eq(ask(c, "SELECT count(*) FROM keys() WHERE expires IS NOT NULL"), [[1]])
+        # Two of them see the same moment.
+        eq(ask(c, "SELECT count(*) FROM hashes('user:*') a JOIN hashes('user:1*') b USING (key)"), [[11]])
+        eq(ask(c, "SELECT * FROM hashes('nobody:*')"), [])
+        fails(c.call("SQL", "SELECT nothing FROM hashes('user:*')"), "ERR Binder Error")
+        fails(c.call("SQL", "SELEC 1"), "ERR Parser Error")
+        fails(c.call("SQL", "SELECT 1/0::UTINYINT::BLOB"), "ERR")
+        c.call("SELECT", 1)
+        eq(ask(c, "SELECT count(*) FROM keys()"), [[0]])
+        eq(ask(c, "SELECT count(*) FROM keys(db = 0)"), [[108]])
+
+
+def test_one_moment():
+    """Money moves between hashes all the time; the sum must always be the same."""
+    with Server("--threads", "3") as s:
+        c = s.conn()
+        for i in range(2000): c.call("HSET", "acc:%d" % i, "v", 100)
+        stop, moved = threading.Event(), [0]
+        def move():
+            m, i = s.conn(), 0
+            while not stop.is_set():
+                m.call("MULTI"); m.call("HINCRBY", "acc:%d" % (i * 7 % 2000), "v", -5); m.call("HINCRBY", "acc:%d" % (i * 13 % 2000), "v", 5); m.call("EXEC"); i += 1
+            moved[0] += i
+        ts = [threading.Thread(target=move) for _ in range(2)]
+        for t in ts: t.start()
+        try:
+            for _ in range(30): eq(ask(c, "SELECT sum(v)::BIGINT, count(*) FROM hashes('acc:*')"), [[200000, 2000]])
+        finally:
+            stop.set()
+            for t in ts: t.join()
+        assert moved[0] > 100, moved
+
+
+def test_the_past():
+    with Server() as s:
+        c = s.conn()
+        c.call("HSET", "h", "v", 1)
+        time.sleep(1.1); t = time.time(); time.sleep(0.1)
+        c.call("HSET", "h", "v", 2); c.call("HSET", "h2", "v", 3)
+        eq(ask(c, "SELECT now.v, then.v FROM hashes('h') now JOIN hashes('*', as_of = '%.3f') then USING (key)" % t), [[2, 1]])
+        eq(ask(c, "SELECT count(*) FROM keys(as_of = '%.3f')" % t), [[1]])
+        fails(c.call("SQL", "SELECT * FROM keys(as_of = '-100d')"), "ERR")
+
+
+def test_nobody_waits():
+    """Who leaves takes the question along, whether it is being answered or still waits for its turn."""
+    with Server("--sql-timeout", "60000") as s:
+        c = s.conn()
+        for _ in range(10):
+            x = s.conn(); x.send("SQL", "SELECT count(*) FROM range(100000000) a(i), range(100000) b(j) WHERE (i * j) % 7 = 3")
+            time.sleep(0.05); x.close()
+        start = time.time()
+        eq(ask(c, "SELECT 1"), [[1]])
+        assert time.time() - start < 5, time.time() - start
+
+
+def test_what_a_server_allows():
+    d = folder()
+    with Server() as s:
+        c = s.conn()
+        for q in ("SELECT * FROM '%s/a.csv'" % d, "SELECT * FROM read_csv('/etc/passwd')", "COPY (SELECT 1) TO '%s/no.csv'" % d, "SELECT * FROM 's3://b/x.csv'", "SELECT * FROM glob('/*')", "ATTACH '%s/x.duckdb'" % d): fails(c.call("SQL", q), "ERR Permission Error")
+        assert not os.path.exists(d + "/no.csv")
+        c.call("ACL", "SETUSER", "ann", "on", ">pw", "~user:*", "%W~order:*", "+@all")
+        c.call("ACL", "SETUSER", "bob", "on", ">pw", "~*", "+@all", "-sql")
+        users(c, 3); c.call("HSET", "secret:1", "x", 1); c.call("HSET", "order:1", "x", 1)
+        a, b = s.conn(), s.conn()
+        a.call("AUTH", "ann", "pw"); b.call("AUTH", "bob", "pw")
+        eq(ask(a, "SELECT count(*) FROM keys()"), [[3]])
+        eq(ask(a, "SELECT count(*) FROM hashes('*:1')"), [[1]])
+        fails(b.call("SQL", "SELECT 1"), "NOPERM")
+        c.call("MULTI"); fails(c.call("SQL", "SELECT 1"), "ERR"); c.call("DISCARD")
+        c.call("CONFIG", "SET", "sql-rows", 10); fails(c.call("SQL", "SELECT * FROM range(100)"), "ERR Out of Memory Error"); eq(len(ask(c, "SELECT * FROM range(10)")), 10)
+        c.call("CONFIG", "SET", "sql-timeout", 200); t = time.time(); fails(c.call("SQL", "SELECT count(*) FROM range(1000000000) a, range(1000) b WHERE a.range % 7 = b.range"), "ERR INTERRUPT"); assert time.time() - t < 5
+        c.call("CONFIG", "SET", "sql-memory", 100); fails(c.call("SQL", "SELECT * FROM hashes('*')"), "ERR Out of Memory Error")
+    with Server("--sql-dir", d) as s:
+        c = s.conn()
+        eq(ask(c, "SELECT name FROM 'a.csv' ORDER BY id"), [["Ana"], ["Bo"]])
+        eq(ask(c, "SELECT count(*) FROM 'logs/'"), [[4]])
+        os.symlink("/etc/passwd", d + "/link.csv")
+        for q in ("SELECT * FROM '../a.csv'", "SELECT * FROM '/etc/passwd.csv'", "SELECT * FROM 'link.csv'", "SELECT * FROM 'logs/../../x.csv'", "COPY (SELECT 1) TO 'no.csv'"): fails(c.call("SQL", q), "ERR Permission Error")
+    with Server("--sql-dir", d, "--sql-write", "yes") as s:
+        c = s.conn()
+        users(c, 5)
+        eq(ask(c, "COPY (SELECT name, age FROM hashes('user:*') ORDER BY age) TO 'out.csv'"), [[5]])
+        eq(open(d + "/out.csv").read(), "name,age\nu0,0\nu1,1\nu2,2\nu3,3\nu4,4\n")
+        os.symlink("/tmp", d + "/away")
+        fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
+
+
+def test_http_and_agents():
+    with Server() as s:
+        c = s.conn()
+        users(c, 3)
+        def post(path, body): return json.loads(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d%s" % (s.port, path), body.encode(), {"Content-Type": "application/json"})).read())
+        eq(post("/sql", "SELECT name, age FROM hashes('user:*') ORDER BY age")["result"], {"columns": ["name", "age"], "types": ["VARCHAR", "BIGINT"], "rows": [["u0", 0], ["u1", 1], ["u2", 2]]})
+        eq(post("/sql", json.dumps({"query": "SELECT $1 + 1 AS x, [1, 2] AS l", "params": [1]}))["result"]["rows"], [[2, [1, 2]]])
+        r = post("/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": "SELECT count(*) AS n FROM hashes('user:*') WHERE age > $1", "params": [0]}}}))["result"]
+        assert not r.get("isError") and '"n"' in r["content"][0]["text"] and "2" in r["content"][0]["text"], r
+
+
+def test_tool_on_files():
+    d = folder()
+    eq(tool("--csv", "SELECT * FROM 'a.csv'", cwd=d), "id,name\n1,Ana\n2,Bo\n")
+    eq(tool("--json", "SELECT * FROM 'p.ndjson'", cwd=d), '[{"id":1,"tags":["x","y"]},\n{"id":2,"tags":[]}]\n')
+    eq(tool("--csv", "SELECT count(*) AS k, sum(n) AS s FROM 'logs/2026-*.csv'", cwd=d), "k,s\n3,6\n")
+    eq(tool("--csv", "SELECT count(*) AS k, sum(n) AS s FROM 'logs/**/2*.csv'", cwd=d), "k,s\n4,10\n")
+    eq(tool("--csv", "SELECT year, sum(v) AS s FROM 'hive/*/x.csv' GROUP BY year ORDER BY year", cwd=d), "year,s\n2025,1\n2026,5\n")
+    eq(tool("--csv", "SELECT filename, n FROM read_csv('logs/2026-*.csv', filename = true) ORDER BY n LIMIT 1", cwd=d), "filename,n\nlogs/2026-01.csv,1\n")
+    eq(tool("--csv", "SELECT * FROM read_csv(['a.csv', 'hive/year=2025/x.csv'], union_by_name = true, hive_partitioning = false) ORDER BY v NULLS FIRST, id", cwd=d), "id,name,v\n1,Ana,\n2,Bo,\n,,1\n")
+    assert "union_by_name" in tool("SELECT * FROM read_csv(['a.csv', 'hive/year=2025/x.csv'])", bad=True, cwd=d)
+    assert "No files found" in tool("SELECT * FROM 'no/*.csv'", bad=True, cwd=d)
+    eq(tool("--csv", input="CREATE TABLE t AS SELECT * FROM 'a.csv'; INSERT INTO t VALUES (3, 'x;y');\nSELECT count(*) AS n FROM t;", cwd=d).splitlines()[-1], "3")
+    tool("COPY (SELECT * FROM 'logs/2026-*.csv') TO 'all.csv.gz'; COPY (SELECT 1 AS x) TO 'one.json'", cwd=d)
+    eq(tool("--csv", "SELECT count(*) AS n FROM 'all.csv.gz'", cwd=d), "n\n3\n")
+    eq([x for x in os.listdir(d) if x.endswith(".part")], [])
+    eq(tool("--csv", "SELECT $1 || 'x' AS a", "y", cwd=d), "a\nyx\n")
+    assert "bloodkv sql" in tool("--help")
+    # Nobody wants it any more.
+    p = subprocess.Popen([os.path.abspath(BIN), "sql", "--csv", "SELECT * FROM range(100000000)"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    p.stdout.read(100); p.stdout.close(); p.wait(20)
+
+
+def test_tool_with_a_server():
+    d = folder()
+    with Server() as s:
+        c = s.conn()
+        users(c, 10)
+        go = lambda q, *a: tool("-p", str(s.port), "--csv", q, *a, cwd=d)
+        eq(go("SELECT count(*) AS n FROM hashes('user:*')"), "n\n10\n")
+        eq(go("SELECT f.name, u.age FROM 'a.csv' f JOIN hashes('user:*') u ON u.age = f.id ORDER BY 1"), "name,age\nAna,1\nBo,2\n")
+        eq(go("SELECT name FROM hashes('user:*') WHERE age = $1", "3"), "name\nu3\n")
+        go("COPY (SELECT * FROM hashes('user:*')) TO 'users.csv'")
+        eq(go("SELECT count(*) AS n FROM 'users.csv'"), "n\n10\n")
+        go("CREATE TABLE t AS SELECT * FROM hashes('user:*')")
+    assert "connect" in tool("-p", "1", "SELECT * FROM keys()", bad=True).lower()
+
+
+def test_buckets():
+    d = folder()
+    with S3() as b:
+        env = {**b.env(), "AWS_ENDPOINT_URL_S3": b.url, "AWS_REGION": b.zone}
+        for n in ("a.csv", "logs/2026-01.csv", "logs/2026-02.csv"): b.files["data/" + n] = open(d + "/" + n, "rb").read()
+        b.files["data/big.csv"] = b"id,v\n" + b"".join(b"%d,%d\n" % (i, i * 3) for i in range(300000))
+        go = lambda q: tool("--csv", q, env=env, cwd=d)
+        eq(go("SELECT * FROM 's3://kv/data/a.csv'"), "id,name\n1,Ana\n2,Bo\n")
+        eq(go("SELECT count(*) AS k, sum(n) AS s FROM 's3://kv/data/logs/*.csv'"), "k,s\n3,6\n")
+        eq(go("SELECT count(*) AS k, sum(v) AS s FROM 's3://kv/data/big.csv'"), "k,s\n300000,%d\n" % (3 * sum(range(300000))))
+        go("COPY (SELECT id FROM 's3://kv/data/big.csv' WHERE id < 5) TO 's3://kv/out/few.csv'")
+        eq(b.files["out/few.csv"], b"id\n0\n1\n2\n3\n4\n")
+        b.whole = True
+        eq(go("SELECT count(*) AS k FROM 's3://kv/data/a.csv'"), "k\n2\n")
+        assert "not found" in tool("SELECT * FROM 's3://kv/none.csv'", env=env, bad=True).lower()
+        assert "AWS_ACCESS_KEY_ID" in tool("SELECT * FROM 's3://kv/none.csv'", env={"AWS_ACCESS_KEY_ID": ""}, bad=True)
+        with Server("--sql-buckets", "yes", "--s3-endpoint", b.url, "--s3-access-key-id", b.key, "--s3-secret-access-key", b.secret) as s:
+            eq(ask(s.conn(), "SELECT count(*) FROM 's3://kv/data/a.csv'"), [[2]])
+            fails(s.conn().call("SQL", "COPY (SELECT 1) TO 's3://kv/x.csv'"), "ERR Permission Error")
+
+
+if __name__ == "__main__":
+    main(globals())

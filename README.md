@@ -302,7 +302,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Compatibility](docs/compatibility.md)
 - [Speed](docs/speed.md)
 - [How it works](docs/internals.md)
-- [The plan it was built from](docs/PRD.md)
+- [The plan it was built from](docs/PRD.md), and the one for [files, SQL and a workbench](docs/PRD-analytics.md)
 
 ## Licence
 

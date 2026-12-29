@@ -1,0 +1,451 @@
+/// What stands at the end of a Parquet file: its columns, and where the values of each are.
+namespace tables
+
+// What the format calls its physical types.
+const PQ_BOOL: i64 = 0
+const PQ_I32: i64 = 1
+const PQ_I64: i64 = 2
+const PQ_I96: i64 = 3
+const PQ_F32: i64 = 4
+const PQ_F64: i64 = 5
+const PQ_BYTES: i64 = 6
+const PQ_FIXED: i64 = 7
+
+/// The newer way to say what a value means. `what` is the number that the format has for it, 0 when nothing is said.
+@derive(Copy) struct PqLogic { what: i64 = 0, scale: i64 = 0, precision: i64 = 0, utc: bool = false, unit: i64 = 0, width: i64 = 0, signed: bool = false }
+
+/// An entry of the schema: a column, or a group of those that come next.
+struct PqEl {
+    name: str = ""
+    phys: i64 = -1
+    size: i64 = -1
+    rep: i64 = -1           // 0 always there, 1 perhaps, 2 any number
+    kids: i64 = -1
+    conv: i64 = -1          // the older way to say what a value means
+    scale: i64 = -1
+    precision: i64 = -1
+    id: Option<i64> = .None
+    logic: PqLogic = PqLogic {}
+}
+
+struct PqStats {
+    min: Option<Vec<u8>> = .None
+    max: Option<Vec<u8>> = .None
+    old_min: Option<Vec<u8>> = .None    // nobody ever said in which order
+    old_max: Option<Vec<u8>> = .None
+    nulls: Option<i64> = .None
+    distinct: Option<i64> = .None
+    min_exact: Option<bool> = .None
+    max_exact: Option<bool> = .None
+    nans: Option<i64> = .None
+}
+
+@derive(Copy) struct PqPlace { at: i64 = 0, len: i64 = 0 }
+
+/// The values of one column in one row group.
+struct PqChunk {
+    phys: i64 = -1
+    codes: Vec<i64> = []
+    path: Vec<str> = []
+    codec: i64 = 0
+    n: i64 = 0
+    unpacked: i64 = 0
+    packed: i64 = 0
+    data_at: i64 = -1
+    dict_at: Option<i64> = .None
+    index_at: Option<i64> = .None
+    stats: PqStats = PqStats {}
+    bloom_at: Option<i64> = .None
+    bloom_len: Option<i64> = .None
+    offsets: PqPlace = PqPlace {}    // where the places of the pages are, and how long that is
+    limits: PqPlace = PqPlace {}     // the same for the least and greatest value of each page
+    file_at: Option<i64> = .None
+    meta: Vec<(Vec<u8>, Vec<u8>)> = []
+    pages: Option<Vec<[i64; 3]>> = .None    // kind, encoding and how many of them
+}
+
+/// `at` is where it stands within `raw`: what is in it is only read when it is needed.
+@derive(Copy) struct PqGroup { at: u64, rows: i64 = 0, size: i64 = 0, packed: Option<i64> = .None, file_at: Option<i64> = .None }
+
+struct PqFoot {
+    raw: std.bytes.Bytes
+    version: i64 = 0
+    els: Vec<PqEl> = []
+    rows: i64 = 0
+    groups: Vec<PqGroup> = []
+    meta: Vec<(Vec<u8>, Vec<u8>)> = []
+    by: Option<str> = .None
+    orders: Option<Vec<i64>> = .None
+}
+
+fn pq_logic(mut r: PqIn, t: u8) -> PqLogic fails { Trouble } {
+    let (what, f) = r.union(t)?
+    if f == 0 { return PqLogic {} }
+    let l = PqLogic { what }
+    if f != 12 { r.skip(f, 0)? } else {
+        let id: i64 = 0
+        loop {
+            let g = r.field(mut id)?
+            if g == 0 { break }
+            match (what, id) {
+                (5, 1) => l.scale = r.int(g)?
+                (5, 2) => l.precision = r.int(g)?
+                (7, 1) | (8, 1) => l.utc = r.flag(g)?
+                (7, 2) | (8, 2) => { let (unit, h) = r.union(g)?; l.unit = unit; if h != 0 { r.skip(h, 0)?; r.pop()? } }
+                (10, 1) => l.width = r.int(g)?
+                (10, 2) => l.signed = r.flag(g)?
+                _ => r.skip(g, 0)?
+            }
+        }
+    }
+    r.pop()?
+    l
+}
+
+fn pq_el(mut r: PqIn) -> PqEl fails { Trouble } {
+    let e = PqEl {}
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => e.phys = r.int(f)?
+            2 => e.size = r.int(f)?
+            3 => e.rep = r.int(f)?
+            4 => e.name = r.text(f)?
+            5 => e.kids = r.int(f)?
+            6 => e.conv = r.int(f)?
+            7 => e.scale = r.int(f)?
+            8 => e.precision = r.int(f)?
+            9 => e.id = .Some(r.int(f)?)
+            10 => e.logic = pq_logic(mut r, f)?
+            _ => r.skip(f, 0)?
+        }
+    }
+    e
+}
+
+fn pq_stats(mut r: PqIn, t: u8) -> PqStats fails { Trouble } {
+    if t != 12 { fail pq_bad("something else where a struct belongs") }
+    let s = PqStats {}
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => s.old_max = .Some(r.bytes(f)?)
+            2 => s.old_min = .Some(r.bytes(f)?)
+            3 => s.nulls = .Some(r.int(f)?)
+            4 => s.distinct = .Some(r.int(f)?)
+            5 => s.max = .Some(r.bytes(f)?)
+            6 => s.min = .Some(r.bytes(f)?)
+            7 => s.max_exact = .Some(r.flag(f)?)
+            8 => s.min_exact = .Some(r.flag(f)?)
+            9 => s.nans = .Some(r.int(f)?)
+            _ => r.skip(f, 0)?
+        }
+    }
+    s
+}
+
+fn pq_pairs(mut r: PqIn, t: u8) -> Vec<(Vec<u8>, Vec<u8>)> fails { Trouble } {
+    let v: Vec<(Vec<u8>, Vec<u8>)> = []
+    for _ in 0..r.structs(t)? {
+        let p: (Vec<u8>, Vec<u8>) = ([], [])
+        let id: i64 = 0
+        loop { let f = r.field(mut id)?; if f == 0 { break }; if id == 1 { p.0 = r.bytes(f)? } else if id == 2 { p.1 = r.bytes(f)? } else { r.skip(f, 0)? } }
+        v.push(move p)
+    }
+    v
+}
+
+fn pq_counts(mut r: PqIn, t: u8) -> Vec<[i64; 3]> fails { Trouble } {
+    let v: Vec<[i64; 3]> = []
+    for _ in 0..r.structs(t)? {
+        let p: [i64; 3] = [0; 3]
+        let id: i64 = 0
+        loop { let f = r.field(mut id)?; if f == 0 { break }; if id > 0 && id < 4 { p[(id - 1).to_u64()] = r.int(f)? } else { r.skip(f, 0)? } }
+        v.push(p)
+    }
+    v
+}
+
+fn pq_chunk(mut r: PqIn) -> PqChunk fails { Trouble } {
+    let c = PqChunk {}
+    let id: i64 = 0
+    let there = false
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => fail Trouble { msg: "the values of this Parquet file are in other files: that cannot be read" }
+            2 => c.file_at = .Some(r.int(f)?)
+            3 => {
+                if f != 12 { fail pq_bad("something else where a struct belongs") }
+                there = true
+                let k: i64 = 0
+                loop {
+                    let g = r.field(mut k)?
+                    match k {
+                        _ if g == 0 => break
+                        1 => c.phys = r.int(g)?
+                        2 => { let (n, e) = r.list(g)?; for _ in 0..n { c.codes.push(r.int(e)?) } }
+                        3 => { let (n, e) = r.list(g)?; for _ in 0..n { c.path.push(r.text(e)?) } }
+                        4 => c.codec = r.int(g)?
+                        5 => c.n = r.int(g)?
+                        6 => c.unpacked = r.int(g)?
+                        7 => c.packed = r.int(g)?
+                        8 => c.meta = pq_pairs(mut r, g)?
+                        9 => c.data_at = r.int(g)?
+                        10 => c.index_at = .Some(r.int(g)?)
+                        11 => c.dict_at = .Some(r.int(g)?)
+                        12 => c.stats = pq_stats(mut r, g)?
+                        13 => c.pages = .Some(pq_counts(mut r, g)?)
+                        14 => c.bloom_at = .Some(r.int(g)?)
+                        15 => c.bloom_len = .Some(r.int(g)?)
+                        _ => r.skip(g, 0)?
+                    }
+                }
+            }
+            4 => c.offsets.at = r.int(f)?
+            5 => c.offsets.len = r.int(f)?
+            6 => c.limits.at = r.int(f)?
+            7 => c.limits.len = r.int(f)?
+            8 | 9 => fail Trouble { msg: "a column of this Parquet file is encrypted: that cannot be read" }
+            _ => r.skip(f, 0)?
+        }
+    }
+    if !there { fail pq_bad("a column without a description") }
+    c
+}
+
+/// Reads a row group, without its columns.
+fn pq_group(mut r: PqIn) -> PqGroup fails { Trouble } {
+    let g = PqGroup { at: r.at }
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            2 => g.size = r.int(f)?
+            3 => g.rows = r.int(f)?
+            5 => g.file_at = .Some(r.int(f)?)
+            6 => g.packed = .Some(r.int(f)?)
+            _ => r.skip(f, 0)?
+        }
+    }
+    g
+}
+
+/// The columns of a row group, `n` of them.
+fn PqFoot.chunks(m: PqFoot, group: u64, n: u64) -> Vec<PqChunk> fails { Trouble } {
+    let r = PqIn { d: m.raw.view_of(), at: m.groups[group].at }
+    let v: Vec<PqChunk> = []
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        if f == 0 { break }
+        if id != 1 { r.skip(f, 0)?; continue }
+        let k = r.structs(f)?
+        if k != n || v.len() > 0 { fail pq_bad("a row group with $k columns, where there are $n") }
+        for _ in 0..k { v.push(pq_chunk(mut r)?) }
+    }
+    if v.len() != n { fail pq_bad("a row group without columns") }
+    v
+}
+
+const PQ_TAIL: u64 = 65_536
+
+/// Reads the end of the file.
+fn pq_foot(file: u64) -> PqFoot needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    if size < 12 { fail Trouble { msg: "this is no Parquet file: it is too small" } }
+    let b = std.bytes.Bytes.new()
+    let from = size - std.num.min(size, PQ_TAIL)
+    Files.read(file, from, size - from, mut b)?
+    if b.len() != size - from { fail Trouble { msg: "the file has become shorter while it was read" } }
+    let mark = b.view_range(b.len() - 4, b.len())
+    if mark.eq(b"PARE") { fail Trouble { msg: "this Parquet file is encrypted: that cannot be read" } }
+    if !mark.eq(b"PAR1") { fail Trouble { msg: "this is no Parquet file: PAR1 is not at its end" } }
+    let n = std.bytes.load_u32_le(b, b.len() - 8).to_u64()
+    if n > size - 12 { fail pq_bad("the description at its end is longer than the file") }
+    let raw = std.bytes.Bytes.with_capacity(n)
+    if n + 8 <= b.len() { raw.push_bytes(b.view_range(b.len() - 8 - n, b.len() - 8)) } else { Files.read(file, size - 8 - n, n, mut raw)? }
+    if raw.len() != n { fail Trouble { msg: "the file has become shorter while it was read" } }
+    let m = PqFoot { raw: std.bytes.Bytes.new() }
+    let r = PqIn { d: raw.view_of() }
+    let id: i64 = 0
+    loop {
+        let f = r.field(mut id)?
+        match id {
+            _ if f == 0 => break
+            1 => m.version = r.int(f)?
+            2 => for _ in 0..r.structs(f)? { m.els.push(pq_el(mut r)?) }
+            3 => m.rows = r.int(f)?
+            4 => for _ in 0..r.structs(f)? { m.groups.push(pq_group(mut r)?) }
+            5 => m.meta = pq_pairs(mut r, f)?
+            6 => m.by = .Some(r.text(f)?)
+            7 => { let v: Vec<i64> = []; for _ in 0..r.structs(f)? { let (what, g) = r.union(12)?; v.push(what); if g != 0 { r.skip(g, 0)?; r.pop()? } }; m.orders = .Some(move v) }
+            8 => fail Trouble { msg: "this Parquet file is encrypted: that cannot be read" }
+            _ => r.skip(f, 0)?
+        }
+    }
+    if m.els.is_empty() { fail pq_bad("it has no schema") }
+    let rows: i64 = 0
+    for g in m.groups {
+        // Even a run of one value takes some bytes for each 2^31 rows.
+        if g.rows < 0 || g.rows / 4_194_304 > size.to_i64() { fail pq_bad("a row group with ${g.rows} rows") }
+        rows = rows.checked_add(g.rows) catch { _ => fail pq_bad("more rows than there can be") }
+    }
+    m.rows = rows
+    m.raw = move raw
+    m
+}
+
+/// How what is stored becomes a value.
+@derive(Copy, Eq) enum PqHow {
+    Same            // a whole number as it is
+    Cut             // cut to the size of a small type
+    Large           // into 128 bits
+    Clock           // a time of day, in µs or ns
+    Clock3          // in ms
+    Clock9          // in ns, where µs are wanted
+    Moment3         // ms since 1970
+    Moment9         // ns since 1970, where µs are wanted
+    Old96           // the ns of a day, and the number of that day since 4713 BC
+    Real
+    Half            // a number of 16 bits
+    Text
+    Bytes
+    Digits          // a decimal number, its highest byte first
+    Uuid
+    Span
+    Nothing
+}
+
+/// A column that has values: a leaf of the tree.
+struct PqLeaf { phys: i64, size: u64, how: PqHow, type: Type, def: u8, rep: u8, el: u64 }
+
+@derive(Copy, Eq) enum PqShape { Leaf, Record, Many }
+
+/// How a column is put together from its leaves. `def` is the level from which on it is no NULL, `inner` the one from which on a
+/// list has an element, and `rep` the level at which one more follows.
+struct PqPlan { shape: PqShape, type: Type, leaf: u64, def: u8, inner: u8 = 0, rep: u8 = 0, kids: Vec<PqPlan> = [] }
+
+/// The tree while it is made.
+struct PqTree { at: u64 = 1, text: bool, types: Vec<(u64, str)> = [], about: bool = false, leaves: Vec<PqLeaf> = [] }
+
+fn pq_type(e: PqEl, text: bool) -> (Type, PqHow) fails { Trouble } {
+    let l = e.logic.what
+    if l == 11 { return (of(.Nothing), .Nothing) }
+    let scale = if l == 5 { e.logic.scale } else { std.num.max(e.scale, 0) }
+    let width = if l == 5 { e.logic.precision } else { e.precision }
+    let dec = l == 5 || e.conv == 5
+    if dec && (e.phys == PQ_I32 || e.phys == PQ_I64 || e.phys == PQ_BYTES || e.phys == PQ_FIXED) {
+        if width < 1 || scale < 0 || scale > width { fail Trouble { msg: "the column ${e.name} is a decimal number with $width digits and $scale after the point: there is no such thing" } }
+        if width > 38 { if e.phys == PQ_BYTES || e.phys == PQ_FIXED { return (of(.F64), .Digits) }; width = 38 }
+        let t = decimal(width.to_u8(), scale.to_u8())
+        return (move t, if e.phys == PQ_BYTES || e.phys == PQ_FIXED { .Digits } else if width > 18 { .Large } else { .Same })
+    }
+    let small = l == 10
+    let bits = if small { e.logic.width } else { match e.conv { 11 | 15 => 8, 12 | 16 => 16, 13 | 17 => 32, 14 | 18 => 64, _ => 0 } }
+    let plus = if small { !e.logic.signed } else { e.conv >= 11 && e.conv <= 14 }
+    match e.phys {
+        0 => (of(.Bool), .Same)
+        1 => {
+            if l == 6 || e.conv == 6 { return (of(.Date), .Same) }
+            if l == 7 && e.logic.unit == 1 { return (of(if e.logic.utc { .TimeTz } else { .Time }), .Clock3) }
+            if e.conv == 7 { return (of(.Time), .Clock3) }
+            let k: Kind = match (bits, plus) { (8, false) => .I8, (16, false) => .I16, (8, true) => .U8, (16, true) => .U16, (32, true) => .U32, _ => .I32 }
+            (of(k), if k == .I32 { .Same } else { .Cut })
+        }
+        2 => {
+            if l == 7 {
+                if e.logic.unit == 3 { return if e.logic.utc { (of(.TimeTz), .Clock9) } else { (of(.TimeNs), .Clock) } }
+                return (of(if e.logic.utc { .TimeTz } else { .Time }), if e.logic.unit == 1 { .Clock3 } else { .Clock })
+            }
+            if l == 8 {
+                let how: PqHow = match e.logic.unit { 1 => .Moment3, 3 => if e.logic.utc { .Moment9 } else { .Same }, _ => .Same }
+                return (of(if e.logic.utc { .StampTz } else if e.logic.unit == 3 { .StampNs } else { .Stamp }), how)
+            }
+            match e.conv { 8 => return (of(.Time), .Clock), 9 => return (of(.Stamp), .Moment3), 10 => return (of(.Stamp), .Same), _ => {} }
+            if plus && bits == 64 { (of(.U64), .Large) } else { (of(.I64), .Same) }
+        }
+        3 => (of(.Stamp), .Old96)
+        4 => (of(.F32), .Real)
+        5 => (of(.F64), .Real)
+        6 | 7 => {
+            if e.phys == PQ_FIXED {
+                if e.size < 1 || e.size > 268_435_456 { fail pq_bad("the column ${e.name} has values of ${e.size} bytes") }
+                if l == 14 && e.size == 16 { return (of(.Uuid), .Uuid) }
+                if l == 15 && e.size == 2 { return (of(.F32), .Half) }
+                if e.conv == 21 && e.size == 12 { return (of(.Interval), .Span) }
+            }
+            if l == 12 || e.conv == 19 { return (of(.Json), .Text) }
+            if l == 1 || l == 4 || e.conv == 0 || e.conv == 4 || (text && l == 0 && e.conv < 0) { (of(.Text), .Text) } else { (of(.Blob), .Bytes) }
+        }
+        _ => fail pq_bad("the column ${e.name} has the unknown type ${e.phys}")
+    }
+}
+
+/// The next entry of the schema, with all that belongs to it.
+fn PqFoot.plan(m: PqFoot, mut t: PqTree, def: u8, rep: u8, deep: u64) -> PqPlan fails { Trouble } {
+    let i = t.at
+    let p = m.plan_one(mut t, def, rep, deep)?
+    if t.about { t.types.push((i, p.type.text())) }
+    p
+}
+fn PqFoot.plan_one(m: PqFoot, mut t: PqTree, def: u8, rep: u8, deep: u64) -> PqPlan fails { Trouble } {
+    if t.at >= m.els.len() { fail pq_bad("the schema ends too early") }
+    if deep > 60 { fail Trouble { msg: "the schema of this Parquet file is nested too deeply" } }
+    let e = m.els[t.at].rep
+    let d = if e == 1 { def + 1 } else { def }
+    if e != 2 { return m.plan_in(mut t, d, rep, deep, false)? }
+    let kid = m.plan_in(mut t, def + 1, rep + 1, deep, true)?
+    PqPlan { shape: .Many, type: list(kid.type.clone()), leaf: kid.leaf, def, inner: def + 1, rep: rep + 1, kids: [move kid] }
+}
+
+/// The same without what says how often it is there. `one` is for what a list has many of: there, a group of one field is only a wrapper.
+fn PqFoot.plan_in(m: PqFoot, mut t: PqTree, def: u8, rep: u8, deep: u64, one: bool) -> PqPlan fails { Trouble } {
+    let i = t.at
+    t.at += 1
+    let leaf = t.leaves.len()
+    let n = m.els[i].kids
+    if m.els[i].phys >= 0 && n <= 0 {
+        let (type, how) = pq_type(m.els[i], t.text)?
+        t.leaves.push(PqLeaf { phys: m.els[i].phys, size: std.num.max(m.els[i].size, 0).to_u64(), how, type: type.clone(), def, rep, el: i })
+        return PqPlan { shape: .Leaf, type: move type, leaf, def }
+    }
+    if n < 1 || n > (m.els.len() - t.at).to_i64() { fail pq_bad("the group ${m.els[i].name} of the schema has $n fields") }
+    let l = m.els[i].logic.what
+    let c = m.els[i].conv
+    let many = m.els[t.at].rep == 2
+    if n == 1 && many && (l == 2 || c == 1 || c == 2) && m.els[t.at].kids == 2 {
+        t.at += 1
+        if t.about { t.types.push((i, "")) }
+        let key = m.plan(mut t, def + 1, rep + 1, deep + 1)?
+        let value = m.plan(mut t, def + 1, rep + 1, deep + 1)?
+        let kid = PqPlan { shape: .Record, type: record([Field { name: "key", type: key.type.clone() }, Field { name: "value", type: value.type.clone() }]), leaf, def: def + 1, kids: [move key, move value] }
+        return PqPlan { shape: .Many, type: map(kid.type.kids[0].type.clone(), kid.type.kids[1].type.clone()), leaf, def, inner: def + 1, rep: rep + 1, kids: [move kid] }
+    }
+    if n == 1 && (one || (many && (l == 3 || c == 3 || c == 1 || c == 2 || l == 2))) { return m.plan(mut t, def, rep, deep + 1)? }
+    let kids: Vec<PqPlan> = []
+    let fields: Vec<Field> = []
+    for _ in 0..n { let name = if t.at < m.els.len() { m.els[t.at].name.clone() } else { "" }; let k = m.plan(mut t, def, rep, deep + 1)?; fields.push(Field { name: move name, type: k.type.clone() }); kids.push(move k) }
+    PqPlan { shape: .Record, type: record(move fields), leaf, def, kids: move kids }
+}
+
+/// The columns of the table.
+fn PqFoot.plans(m: PqFoot, text: bool) -> (Vec<PqPlan>, Vec<PqLeaf>) fails { Trouble } {
+    let t = PqTree { text }
+    let v = m.tree(mut t)?
+    (move v, move t.leaves)
+}
+fn PqFoot.tree(m: PqFoot, mut t: PqTree) -> Vec<PqPlan> fails { Trouble } {
+    let v: Vec<PqPlan> = []
+    let n = std.num.max(m.els[0].kids, 0)
+    if n > (m.els.len() - 1).to_i64() { fail pq_bad("the schema says it has $n columns") }
+    for _ in 0..n { v.push(m.plan(mut t, 0, 0, 0)?) }
+    if t.at != m.els.len() { fail pq_bad("the schema has parts that belong nowhere") }
+    v
+}

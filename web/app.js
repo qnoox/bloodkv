@@ -10,10 +10,10 @@ function el(tag, props, ...kids) {
     else if (k === "value") e.value = v;
     else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const x of kids.flat()) if (x !== null && x !== undefined) e.append(x);
+  for (const x of kids.flat(Infinity)) if (x !== null && x !== undefined && x !== false) e.append(x);
   return e;
 }
-const fill = (box, ...kids) => { box.replaceChildren(...kids.flat().filter((x) => x !== null && x !== undefined)); return box; };
+const fill = (box, ...kids) => { box.replaceChildren(...kids.flat(Infinity).filter((x) => x !== null && x !== undefined && x !== false)); return box; };
 
 // ---- talking to the server ----
 
@@ -422,7 +422,7 @@ function ask_in(why) {
 }
 
 const go = safe(async () => {
-  const at = ["keys", "console", "activity"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "keys";
+  const at = ["keys", "sql", "console", "activity"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "keys";
   if (!state.dbs) {
     const [i, d] = await all([["PING"], ["CONFIG", "GET", "databases"]]);
     if (i instanceof Error) throw i;
@@ -433,6 +433,7 @@ const go = safe(async () => {
   for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== at;
   for (const a of document.querySelectorAll("nav a")) if (a.hash === "#" + at) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
   if (at === "keys") { if (!state.key) nothing(); await load_keys(); }
+  if (at === "sql") await open_bench();
   if (at === "console") await open_console();
   await beat();
 });
@@ -442,7 +443,7 @@ $("login").addEventListener("submit", (e) => {
   const bytes = new TextEncoder().encode(`${$("user").value || "default"}:${$("pass").value}`);
   state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); keep("auth", state.auth); go();
 });
-$("leave").addEventListener("click", () => { try { sessionStorage.clear(); } catch { } location.reload(); });
+$("leave").addEventListener("click", () => { try { sessionStorage.clear(); localStorage.removeItem("bloodkv.tabs"); localStorage.removeItem("bloodkv.past"); } catch { } location.reload(); });
 $("db").addEventListener("change", () => { state.db = Number($("db").value); keep("db", state.db); state.key = null; nothing(); go(); });
 let soon; $("pattern").addEventListener("input", () => { clearTimeout(soon); soon = setTimeout(safe(() => load_keys()), 200); });
 $("find").addEventListener("submit", (e) => { e.preventDefault(); safe(() => load_keys())(); });
@@ -458,4 +459,4 @@ $("as-table").addEventListener("change", draw);
 addEventListener("hashchange", go);
 let busy = false;
 setInterval(async () => { if (busy || !$("login").hidden || !state.dbs) return; busy = true; try { await beat(); if ($("trouble").textContent === "The server does not answer.") trouble(null); } catch (e) { trouble(e); } busy = false; }, 1000);
-go();
+addEventListener("DOMContentLoaded", go);

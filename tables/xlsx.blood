@@ -1,28 +1,438 @@
-/// .xlsx.
+/// .xlsx and .xlsm, the format of Excel since 2007: XML in a zip archive (ISO 29500).
 namespace tables
 
-/// The tables in a file.
-pub fn xlsx_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } { fail Trouble { msg: ".xlsx cannot be read yet" } }
+/// What a workbook says about itself.
+struct XlsxBook { zip: Zip, sheets: Vec<(str, u64)>, since_1904: bool, means: Vec<SheetMeans>, texts: Option<u64> }
 
-pub struct XlsxReader { fields: Vec<Field> = [], parts: u64 = 0 }
+/// Refuses what is no zip archive, and says what it is instead.
+fn check_zip(file: u64, format: str) needs { Files } fails { Trouble } {
+    let h = std.bytes.Bytes.new()
+    Files.read(file, 0, 8, mut h)?
+    if h.len() == 8 && h.view_of().eq(CFB_MAGIC) {
+        let c = Cfb.open(file)?
+        if c.find("EncryptedPackage").is_some() { fail Trouble { msg: "the file is encrypted with a password, so it cannot be read" } }
+        fail Trouble { msg: "this is not $format but the older .xls, whatever its name says" }
+    }
+    if h.len() < 4 { fail Trouble { msg: "the file is empty" } }
+}
+
+/// The path of a part that is named in the part `from`.
+fn xlsx_path(from: str, target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    let v = from.split("/")
+    let _ = v.try_pop()
+    for x in target.split("/") { if x == ".." { let _ = v.try_pop() } else if x != "." && !x.is_empty() { v.push(x.clone()) } }
+    std.text.join(v, "/")
+}
+
+struct XlsxRel { id: str, kind: str, path: str }
+
+/// What a part refers to.
+fn Zip.rels(z: Zip, of: str) -> Vec<XlsxRel> needs { Files } fails { Trouble } {
+    let i = of.split("/")
+    let name = i.try_pop() ?? ""
+    i.push("_rels")
+    i.push("$name.rels")
+    let v: Vec<XlsxRel> = []
+    let x = Xml.new(z.unzip(z.find(std.text.join(i, "/")) ?? return v)?)
+    loop {
+        match x.next()? {
+            .End => break
+            .Open if x.is(b"Relationship") => {
+                let kind = x.attr("Type") ?? ""
+                let parts = kind.split("/")
+                v.push(XlsxRel { id: x.attr("Id") ?? "", kind: parts[parts.len() - 1].clone(), path: xlsx_path(of, x.attr("Target") ?? "") })
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+fn xlsx_book(file: u64) -> XlsxBook needs { Files } fails { Trouble } {
+    check_zip(file, ".xlsx")?
+    let zip = Zip.open(file)?
+    let main = "xl/workbook.xml"
+    for r in zip.rels("")? { if r.kind == "officeDocument" { main = r.path.clone() } }
+    if main.ends_with(".bin") { fail Trouble { msg: "this is a workbook in the binary format .xlsb, which cannot be read: save it as .xlsx" } }
+    let rels = zip.rels(main)?
+    let b = XlsxBook { zip: move zip, sheets: [], since_1904: false, means: [], texts: .None }
+    let x = Xml.new(b.zip.unzip(b.zip.find(main) ?? fail Trouble { msg: "there is no workbook in this archive" })?)
+    loop {
+        match x.next()? {
+            .End => break
+            .Open if x.is(b"workbookPr") => b.since_1904 = xml_yes(x.attr("date1904"))
+            .Open if x.is(b"sheet") => {
+                let id = x.attr("id") ?? ""
+                let name = x.attr("name") ?? ""
+                for r in rels { if r.id == id && r.kind == "worksheet" { b.sheets.push((name.clone(), b.zip.find(r.path) ?? fail Trouble { msg: "sheet ${quoted(name)} is missing in the archive" })); break } }
+            }
+            _ => {}
+        }
+    }
+    for r in rels {
+        if r.kind == "sharedStrings" { b.texts = b.zip.find(r.path) }
+        if r.kind == "styles" { if b.zip.find(r.path) is .Some(i) { b.means = xlsx_means(b.zip, i)? } }
+    }
+    b
+}
+
+/// What the numbers in cells of each style are.
+fn xlsx_means(z: Zip, i: u64) -> Vec<SheetMeans> needs { Files } fails { Trouble } {
+    let x = Xml.new(z.unzip(i)?)
+    let own: Map<u64, SheetMeans> = Map.new()
+    let v: Vec<SheetMeans> = []
+    let inside = false
+    loop {
+        match x.next()? {
+            .End => break
+            .Open if x.is(b"numFmt") => if x.attr_count("numFmtId") is .Some(id) { own.insert(id, sheet_means(x.attr("formatCode") ?? "")) }
+            .Open if x.is(b"cellXfs") => inside = true
+            .Close if x.is(b"cellXfs") => inside = false
+            .Open if inside && x.is(b"xf") => { let id = x.attr_count("numFmtId") ?? 0; v.push(own.lookup(id) ?? sheet_means_of(id)) }
+            _ => {}
+        }
+    }
+    v
+}
+
+/// The texts that cells refer to by number, up to `max` of them.
+fn XlsxBook.shared(b: XlsxBook, max: u64) -> SheetTexts needs { Files } fails { Trouble } {
+    let t = SheetTexts {}
+    if max == 0 { return t }
+    let x = Xml.new(b.zip.unzip(b.texts ?? return t)?)
+    let from: u64 = 0
+    let inside = false
+    loop {
+        match x.next()? {
+            .End => break
+            .Text => if inside { x.text(mut t.data) }
+            .Open => if x.is(b"t") { inside = true } else if x.is(b"rPh") { x.skip()? }
+            .Close => if x.is(b"t") { inside = false } else if x.is(b"si") {
+                unescape_excel(mut t.data, from)
+                from = t.data.len()
+                t.ends.push(from)
+                if t.ends.len() == max { break }
+                if from > 4_294_967_295 { fail Trouble { msg: "the texts of the workbook have more than 4 GB" } }
+            }
+        }
+    }
+    t
+}
+
+/// Characters that XML does not have are `_x0001_` there. Does what is in `d` from `from` on.
+fn unescape_excel(mut d: std.bytes.Bytes, from: u64) {
+    let i = std.bytes.find(d, from, d.len(), b"_x")
+    if i + 7 > d.len() { return }
+    let o = std.bytes.Bytes.new()
+    let p = from
+    while i + 7 <= d.len() {
+        let w = d.view_range(i + 2, i + 7)
+        if w[4] != '_' || !xml_hex(w[0..4]) { i = std.bytes.find(d, i + 1, d.len(), b"_x"); continue }
+        let c: u32 = 0
+        for h in w[0..4] { c = c * 16 + (if digit(h) { h - '0' } else { (h | 32) - 'a' + 10 }).to_u32() }
+        o.push_bytes(d.view_range(p, i))
+        let _ = o.push_scalar(if c >= 0xd800 && c < 0xe000 { 0xfffd } else { c })
+        p = i + 7
+        i = std.bytes.find(d, p, d.len(), b"_x")
+    }
+    if p == from { return }
+    o.push_bytes(d.view_range(p, d.len()))
+    d.truncate(from)
+    d.push_bytes(o)
+}
+
+struct XlsxRows { x: Xml, means: Vec<SheetMeans>, since_1904: bool, begun: bool = false, done: bool = false, row: u64 = 0, val: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn XlsxBook.open_sheet(b: XlsxBook, i: u64) -> XlsxRows needs { Files } fails { Trouble } { XlsxRows { x: Xml.new(b.zip.unzip(b.sheets[i].1)?), means: b.means.clone(), since_1904: b.since_1904 } }
+
+/// The next row that is in the file.
+fn XlsxRows.next(mut s: XlsxRows, mut l: SheetLine) -> bool needs { Files } fails { Trouble } {
+    if s.done { return false }
+    loop {
+        match s.x.next()? {
+            .Open => if s.begun { if s.x.is(b"row") { break } else { s.x.skip()? } } else if s.x.is(b"sheetData") { s.begun = true }
+            .Close => if s.begun { s.done = true; return false }
+            .Text => {}
+            .End => if s.begun { fail Trouble { msg: "the sheet ends in the middle" } } else { s.done = true; return false }
+        }
+    }
+    let p = s.x.c
+    let row = s.row + 1
+    while xml_attr(s.x.buf, mut p, s.x.d) is .Some(t) { if t.b - t.a == 1 && s.x.buf[t.a] == 'r' { row = (read_int(s.x.buf.view_range(t.from, t.to)) ?? 0).to_u64() } }
+    if row == 0 || row > SHEET_ROWS { fail Trouble { msg: "there is a row after row ${s.row} whose number is not possible" } }
+    if row <= s.row { fail Trouble { msg: "row $row comes after row ${s.row}" } }
+    s.row = row
+    l.row = row - 1
+    let col: u32 = 0        // from 1 on
+    loop {
+        match s.x.next()? {
+            .Close => return true
+            .Text => {}
+            .End => fail Trouble { msg: "the sheet ends in the middle of row $row" }
+            .Open => if s.x.is(b"c") { col = s.cell(col, mut l)? } else { s.x.skip()? }
+        }
+    }
+}
+
+/// A cell that has just begun. `col` is the column in front of it.
+fn XlsxRows.cell(mut s: XlsxRows, move col: u32, mut l: SheetLine) -> u32 needs { Files } fails { Trouble } {
+    let p = s.x.c
+    let m = SheetMeans.Number
+    let kind: u8 = 'n'
+    col += 1
+    while xml_attr(s.x.buf, mut p, s.x.d) is .Some(t) {
+        if t.b - t.a != 1 { continue }
+        let v = s.x.buf.view_range(t.from, t.to)
+        match s.x.buf[t.a] {
+            'r' => { let n: u32 = 0; for c in v { let k = (c | 32).wrapping_sub('a'); if k > 25 || n > SHEET_COLS { break }; n = n * 26 + k.to_u32() + 1 }; if n > 0 { col = n } }
+            's' => { let n: u64 = 0; for c in v { if digit(c) && n < 1_000_000 { n = n * 10 + (c - '0').to_u64() } }; if n < s.means.len() { m = s.means[n] } }
+            't' => if v.len() > 0 { kind = if v.len() == 1 { v[0] } else if v.eq(b"str") { 't' } else { 'i' } }
+            _ => {}
+        }
+    }
+    if col > SHEET_COLS { fail Trouble { msg: "row ${s.row} has a cell beyond column XFD, the last one there can be" } }
+    s.val.clear()
+    let at = l.text.len()
+    let there = false
+    let inside: u8 = 0
+    loop {
+        match s.x.next()? {
+            .Open => if s.x.is(b"v") { inside = 1; there = true } else if s.x.is(b"is") { there = true } else if s.x.is(b"t") { inside = 2 } else if !s.x.is(b"r") { s.x.skip()? }
+            .Text => if inside == 1 { if kind == 't' { s.x.text(mut l.text) } else { s.x.text(mut s.val) } } else if inside == 2 { s.x.text(mut l.text) }
+            .Close => if s.x.is(b"c") { break } else if s.x.is(b"v") || s.x.is(b"t") { inside = 0 }
+            .End => fail Trouble { msg: "the sheet ends in the middle of cell ${cell_place(col - 1, s.row - 1)}" }
+        }
+    }
+    let c = col - 1
+    if !there { l.cells.push(SheetCell { col: c, is: .Blank }); return col }
+    if l.text.len() > SHEET_BYTES * 32 { fail Trouble { msg: "row ${s.row} has more than 1 GB of text" } }
+    if kind == 'i' || kind == 't' { unescape_excel(mut l.text, at); l.words(c, at); return col }
+    let v = trimmed(s.val)
+    if v.len() == 0 { l.cells.push(SheetCell { col: c, is: .Blank }); return col }
+    match kind {
+        's' => l.cells.push(SheetCell { col: c, is: .Shared, x: std.num.max(read_int(v) ?? fail Trouble { msg: "cell ${cell_place(c, s.row - 1)} refers to no text" }, 0) })
+        'b' => l.cells.push(SheetCell { col: c, is: .Bool, x: if read_bool(v) ?? false { 1 } else { 0 } })
+        'e' => l.cells.push(SheetCell { col: c, is: .Wrong })
+        'd' => {
+            if read_date(v) is .Some(x) { l.cells.push(SheetCell { col: c, is: .Day, x }) } else if read_stamp(v, 6, true) is .Some(x) { l.cells.push(SheetCell { col: c, is: .Moment, x }) } else if read_time(v, 6) is .Some(x) { l.cells.push(SheetCell { col: c, is: .Clock, x }) } else { l.text.push_bytes(v); l.words(c, at) }
+        }
+        _ => if cell_number(c, v, m, s.since_1904) is .Some(x) { l.cells.push(x) } else { l.text.push_bytes(v); l.words(c, at) }
+    }
+    col
+}
+
+/// The names of the sheets that are wanted, by their place.
+fn sheets_wanted(names: [str], w: SheetWish) -> Vec<u64> fails { Trouble } {
+    let v: Vec<u64> = []
+    let one = w.sheet ?? ""
+    for i in 0..names.len() { if w.sheet.is_none() || names[i] == one { v.push(i) } }
+    if v.is_empty() && w.sheet.is_some() { for i in 0..names.len() { if names[i].lower() == one.lower() { v.push(i) } } }
+    if v.is_empty() && w.sheet.is_some() { fail Trouble { msg: "there is no sheet ${quoted(one)}. There are: ${std.text.join(std.slice.to_vec(names), ", ")}" } }
+    v
+}
+
+/// The tables in a file.
+pub fn xlsx_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".xlsx")?
+    let b = xlsx_book(file)?
+    let v: Vec<Sheet> = []
+    let seen: Vec<SheetSeen> = []
+    let need: u64 = 0
+    let names: Vec<str> = []
+    for x in b.sheets { names.push(x.0.clone()) }
+    let which = sheets_wanted(names, w)?
+    for i in which { let r = b.open_sheet(i)?; let s = sheet_look(w, { mut l => r.next(mut l)? })?; need = std.num.max(need, s.needs_texts()); seen.push(move s) }
+    let t = b.shared(need)?
+    for j in 0..which.len() { let a = seen[j].area(w, t); v.push(Sheet { name: names[which[j]].clone(), fields: a.fields.clone(), rows: a.rows() }) }
+    v
+}
+
+pub struct XlsxReader { fields: Vec<Field> = [], parts: u64 = 1, book: XlsxBook, at: u64, area: SheetArea, going: SheetGoing, rows: Vec<XlsxRows> = [], texts: SheetTexts, full: bool = false }
 
 /// Reads the table `sheet`, one of those from `xlsx_sheets`.
-pub fn XlsxReader.open(file: u64, sheet: Sheet, o: Options) -> XlsxReader needs { Files } fails { Trouble } { fail Trouble { msg: ".xlsx cannot be read yet" } }
+pub fn XlsxReader.open(file: u64, sheet: Sheet, o: Options) -> XlsxReader needs { Files } fails { Trouble } {
+    let w = sheet_wish(o, ".xlsx")?
+    let b = xlsx_book(file)?
+    let at = b.sheets.find_index({ x => x.0 == sheet.name }) ?? fail Trouble { msg: "there is no sheet ${quoted(sheet.name)}" }
+    let r = b.open_sheet(at)?
+    let s = sheet_look(w, { mut l => r.next(mut l)? })?
+    let t = b.shared(s.needs_texts())?
+    let a = s.area(w, t)
+    XlsxReader { fields: a.fields.clone(), book: move b, at, going: SheetGoing.start(a), area: move a, texts: move t }
+}
 
 /// Goes to the beginning of a part.
-pub fn XlsxReader.seek(mut r: XlsxReader, part: u64) needs { Files } fails { Trouble } {}
+pub fn XlsxReader.seek(mut r: XlsxReader, part: u64) needs { Files } fails { Trouble } { r.going = SheetGoing.start(r.area); r.rows.clear() }
 
 /// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
-pub fn XlsxReader.next(mut r: XlsxReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } { false }
+pub fn XlsxReader.next(mut r: XlsxReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.rows.is_empty() { r.rows.push(r.book.open_sheet(r.at)?) }
+    if !r.full {
+        // Texts are only read when some are wanted, or could still turn up in other columns.
+        let some = r.area.last.is_none()
+        for j in want { if j < r.fields.len() && r.fields[j].type.kind == .Text { some = true } }
+        if some { r.texts = r.book.shared(std.u64.MAX)?; r.full = true }
+    }
+    for x in mut r.rows { return sheet_fill(mut r.going, r.area, r.texts, want, mut b, { mut l => x.next(mut l)? })? }
+    false
+}
 
-pub struct XlsxWriter { file: u64 }
+// ---- Writing
 
-pub fn XlsxWriter.open(file: u64, o: Options) -> XlsxWriter needs { Files } fails { Trouble } { fail Trouble { msg: ".xlsx cannot be written yet" } }
+const XLSX_NS: str = "http://schemas.openxmlformats.org"
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+
+// Styles, by their place in styles.xml.
+const XF_HEAD: u64 = 1
+const XF_DATE: u64 = 2
+const XF_STAMP: u64 = 3
+const XF_STAMP_MS: u64 = 4
+const XF_TIME: u64 = 5
+const XF_TIME_MS: u64 = 6
+const XF_DECIMAL: u64 = 7       // and one for each number of digits after the point
+
+pub struct XlsxWriter { z: ZipOut, m: SheetMake, names: Vec<str> = [], fields: Vec<Field> = [], wish: str = "", waits: bool = false, open: bool = false, row: u64 = 0, letters: Vec<Vec<u8>> = [], wide: Vec<u64> = [], o: Vec<u8> = [] }
+
+pub fn XlsxWriter.open(file: u64, o: Options) -> XlsxWriter needs { Files } fails { Trouble } { XlsxWriter { m: sheet_make(o, ".xlsx", SHEET_ROWS, SHEET_COLS.to_u64())?, z: ZipOut.open(file) } }
 
 /// Begins a table.
-pub fn XlsxWriter.sheet(mut w: XlsxWriter, s: Sheet) needs { Files } fails { Trouble } {}
+pub fn XlsxWriter.sheet(mut w: XlsxWriter, s: Sheet) needs { Files } fails { Trouble } {
+    w.close()?
+    w.m.check_cols(s.fields.len())?
+    w.fields = s.fields.clone()
+    w.wish = s.name.clone()
+    w.letters.clear()
+    for j in 0..s.fields.len() { let v: Vec<u8> = []; push_letters(mut v, j.to_u32()); w.letters.push(move v) }
+    w.waits = true      // for the first rows, which tell how wide the columns are
+}
 
-pub fn XlsxWriter.add(mut w: XlsxWriter, b: Batch) needs { Files } fails { Trouble } {}
+fn XlsxWriter.begin(mut w: XlsxWriter) fails { Trouble } {
+    let name = w.m.next_name(w.wish)
+    w.names.push(name)
+    w.z.begin("xl/worksheets/sheet${w.names.len()}.xml")
+    w.o.push_str("$XML_HEAD<worksheet xmlns=\"$XLSX_NS/spreadsheetml/2006/main\"><sheetViews><sheetView workbookViewId=\"0\"${if w.names.len() == 1 { " tabSelected=\"1\"" } else { "" }}>")
+    if w.m.header { w.o.push_str("<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/><selection pane=\"bottomLeft\"/>") }
+    w.o.push_str("</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>")
+    if !w.wide.is_empty() {
+        w.o.push_str("<cols>")
+        for j in 0..w.wide.len() { w.o.push_str("<col min=\"${j + 1}\" max=\"${j + 1}\" width=\"${w.wide[j]}\" customWidth=\"1\"/>") }
+        w.o.push_str("</cols>")
+    }
+    w.o.push_str("<sheetData>")
+    w.row = 0
+    if w.m.header && !w.fields.is_empty() {
+        w.o.push_str("<row r=\"1\">")
+        for j in 0..w.fields.len() {
+            w.o.push_str("<c r=\"")
+            w.o.push_bytes(w.letters[j])
+            w.o.push_str("1\" s=\"$XF_HEAD\"")
+            let n = sheet_chars16(w.fields[j].name)
+            if n > SHEET_CHARS { fail sheet_too_long(0, "header", n) }
+            xlsx_inline(mut w.o, w.fields[j].name)
+        }
+        w.o.push_str("</row>")
+        w.row = 1
+    }
+    w.open = true
+}
+
+fn xlsx_inline(mut o: Vec<u8>, d: [u8]) {
+    o.push_bytes(if d.len() > 0 && (is_space(d[0]) || is_space(d[d.len() - 1])) { b" t=\"inlineStr\"><is><t xml:space=\"preserve\">"[..] } else { b" t=\"inlineStr\"><is><t>"[..] })
+    push_xml(mut o, d, true)
+    o.push_bytes(b"</t></is></c>")
+}
+
+fn XlsxWriter.close(mut w: XlsxWriter) needs { Files } fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .None, w.m.header); w.begin()?; w.waits = false }
+    if !w.open { return }
+    w.o.push_str("</sheetData></worksheet>")
+    w.z.add(w.o)?
+    w.o.clear()
+    w.z.end()?
+    w.open = false
+}
+
+/// The number that stands for a day.
+fn sheet_number_day(x: i64) -> i64 { x + (if x < -25_508 { 25_568 } else { 25_569 }) }
+fn sheet_number_moment(us: i64) -> f64 { let (day, rest) = floor_div(us, SHEET_DAY); sheet_number_day(day).to_f64() + rest.to_f64() / 86_400_000_000.0 }
+
+pub fn XlsxWriter.add(mut w: XlsxWriter, b: Batch) needs { Files } fails { Trouble } {
+    if w.waits { w.wide = sheet_widths(w.fields, .Some(b), w.m.header); w.begin()?; w.waits = false }
+    if b.n > 0 && w.fields.is_empty() { fail Trouble { msg: "a table without columns cannot be written" } }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..b.n {
+        if w.row == w.m.limit {
+            if !w.m.split { fail w.m.full() }
+            w.close()?
+            w.begin()?
+        }
+        w.row += 1
+        let line = std.bytes.of_str("${w.row}")
+        w.o.push_bytes(b"<row r=\"")
+        w.o.push_bytes(line)
+        w.o.push_bytes(b"\">")
+        let none = true
+        for j in 0..b.cols.len() {
+            let p = b.cols[j].sheet_cell(i, SHEET_1900)
+            if p.is == .None { continue }
+            none = false
+            w.o.push_bytes(b"<c r=\"")
+            w.o.push_bytes(w.letters[j])
+            w.o.push_bytes(line)
+            w.o.push_byte('"')
+            match p.is {
+                .Int => { w.o.push_bytes(b"><v>"); w.o.push_i64(p.x) }
+                .Real => { w.o.push_bytes(b"><v>"); push_sheet_number(mut w.o, p.r) }
+                .Decimal => { w.o.push_str(" s=\"${XF_DECIMAL + b.cols[j].type.scale.to_u64()}\"><v>"); w.o.push_bytes(b.cols[j].sheet_text(i, mut buf)) }
+                .Bool => { w.o.push_bytes(b" t=\"b\"><v>"); w.o.push_i64(p.x) }
+                .Day => { w.o.push_str(" s=\"$XF_DATE\"><v>"); w.o.push_i64(sheet_number_day(p.x)) }
+                .Moment => { w.o.push_str(" s=\"${if p.x % 1_000_000 == 0 { XF_STAMP } else { XF_STAMP_MS }}\"><v>"); push_sheet_number(mut w.o, sheet_number_moment(p.x)) }
+                .Clock => { w.o.push_str(" s=\"${if p.x % 1_000_000 == 0 { XF_TIME } else { XF_TIME_MS }}\"><v>"); push_sheet_number(mut w.o, p.x.to_f64() / 86_400_000_000.0) }
+                _ => {
+                    let t = b.cols[j].sheet_text(i, mut buf)
+                    if t.len() > SHEET_CHARS { let n = sheet_chars16(t); if n > SHEET_CHARS { fail sheet_too_long(w.row - 1, w.fields[j].name, n) } }
+                    xlsx_inline(mut w.o, t)
+                    continue
+                }
+            }
+            w.o.push_bytes(b"</v></c>")
+        }
+        // A row without any cell would be the end of the table for many who read it.
+        if none { w.o.push_str("<c r=\"A${w.row}\"/>") }
+        w.o.push_bytes(b"</row>")
+        if w.o.len() >= SHEET_PIECE { w.z.add(w.o)?; w.o.clear() }
+    }
+}
+
+fn push_sheet_number(mut o: Vec<u8>, x: f64) { let t = ""; std.text.push_f64_shortest_compact(mut t, x); o.push_str(t) }
 
 /// Without this the file is not complete.
-pub fn XlsxWriter.finish(mut w: XlsxWriter) needs { Files } fails { Trouble } {}
+pub fn XlsxWriter.finish(mut w: XlsxWriter) needs { Files } fails { Trouble } {
+    if w.names.is_empty() && !w.waits { w.waits = true }
+    w.close()?
+    let types = ""
+    let sheets = ""
+    let rels = ""
+    for i in 1..w.names.len() + 1 {
+        types.push("<Override PartName=\"/xl/worksheets/sheet$i.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>")
+        let name: Vec<u8> = []
+        push_xml(mut name, w.names[i - 1], false)
+        sheets.push("<sheet name=\"${std.text.from_utf8_lossy(name)}\" sheetId=\"$i\" r:id=\"rId$i\"/>")
+        rels.push("<Relationship Id=\"rId$i\" Type=\"$XLSX_NS/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet$i.xml\"/>")
+    }
+    let n = w.names.len() + 1
+    let formats = ""
+    let xfs = ""
+    for k in 3u64..38 { let zeros = ""; for _ in 0..k { zeros.push("0") }; formats.push("<numFmt numFmtId=\"${170 + k}\" formatCode=\"0.$zeros\"/>") }
+    formats.push("<numFmt numFmtId=\"208\" formatCode=\"0.00000000000000000000000000000000000000\"/>")
+    for k in 0u64..39 { xfs.push("<xf numFmtId=\"${if k == 0 { 1 } else if k == 1 { 168 } else if k == 2 { 2 } else { 170 + k }}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>") }
+    let dates = ""
+    for k in 163u64..168 { dates.push("<xf numFmtId=\"${if k == 163 { 169 } else { k }}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>") }
+    w.z.entry("xl/workbook.xml", "$XML_HEAD<workbook xmlns=\"$XLSX_NS/spreadsheetml/2006/main\" xmlns:r=\"$XLSX_NS/officeDocument/2006/relationships\"><bookViews><workbookView/></bookViews><sheets>$sheets</sheets></workbook>")?
+    w.z.entry("xl/_rels/workbook.xml.rels", "$XML_HEAD<Relationships xmlns=\"$XLSX_NS/package/2006/relationships\">$rels<Relationship Id=\"rId$n\" Type=\"$XLSX_NS/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>")?
+    w.z.entry("xl/styles.xml", "$XML_HEAD<styleSheet xmlns=\"$XLSX_NS/spreadsheetml/2006/main\"><numFmts count=\"42\"><numFmt numFmtId=\"169\" formatCode=\"yyyy\\-mm\\-dd\"/><numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\\ hh:mm:ss\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy\\-mm\\-dd\\ hh:mm:ss.000\"/><numFmt numFmtId=\"166\" formatCode=\"hh:mm:ss\"/><numFmt numFmtId=\"167\" formatCode=\"hh:mm:ss.000\"/><numFmt numFmtId=\"168\" formatCode=\"0.0\"/>$formats</numFmts><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"46\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>$dates$xfs</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>")?
+    w.z.entry("_rels/.rels", "$XML_HEAD<Relationships xmlns=\"$XLSX_NS/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$XLSX_NS/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>")?
+    w.z.entry("[Content_Types].xml", "$XML_HEAD<Types xmlns=\"$XLSX_NS/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>$types</Types>")?
+    w.z.finish()?
+}

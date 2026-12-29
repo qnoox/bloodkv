@@ -51,24 +51,26 @@ pub fn Parser.expr(mut p: Parser) -> Expr fails { Stuck } { p.climb(BY_OR)? }
 fn Parser.climb(mut p: Parser, min: u64) -> Expr fails { Stuck } {
     let was = p.enter()?
     let at = p.here()
-    let x = if min <= BY_NOT && p.take("not") { let y = p.climb(BY_NOT)?; p.grow()?; Expr.Op { at, op: "not", args: [move y] } } else { p.prefix()? }
-    let y = p.climb_on(move x, min)?
+    let not = min <= BY_NOT && p.take("not")
+    let x = if not { let y = p.climb(BY_NOT)?; p.grow()?; Expr.Op { at, op: "not", args: [move y] } } else { p.prefix()? }
+    let y = p.climb_on(move x, min, not)?
     p.leave(was)
     y
 }
 
-/// The same, where the first operand has been read already.
-fn Parser.climb_on(mut p: Parser, move x: Expr, min: u64) -> Expr fails { Stuck } {
+/// The same, where the first operand has been read already. If that is a loose one (`after`; NOT a, a AND b), only AND and OR can follow: everything else
+/// binds more tightly and would be a part of it.
+fn Parser.climb_on(mut p: Parser, move x: Expr, min: u64, after: bool) -> Expr fails { Stuck } {
+    let loose = after
     let one = false     // whether a comparison was the last thing, and `liked` a LIKE: another one cannot follow
     let liked = false
     loop {
         let t = p.v[p.i]
         if t.kind == .Sign {
-            let d = p.bytes(p.i)
-            let level = if t.to - t.from > 4 { BY_ANY } else { level_of(d) }
-            if level < min || level == 0 { break }
+            let level = if t.to - t.from > 4 { BY_ANY } else { level_of(p.bytes(p.i)) }
+            if level < min || level == 0 || loose { break }
             if level == BY_SIZE {
-                if one || liked && false { break }
+                if one { let _ = p.compared(move x)?; fail nay("Chained comparisons are not supported, use AND to combine comparisons") }
                 x = p.compared(move x)?
                 one = true
                 liked = false
@@ -76,37 +78,21 @@ fn Parser.climb_on(mut p: Parser, move x: Expr, min: u64) -> Expr fails { Stuck 
                 if liked { break }
                 x = p.liked(move x)?
                 liked = true
-            } else if d == b"->" {
-                x = p.arrow(move x)?
-            } else {
-                let op = p.raw(p.i)
-                p.i += 1
-                let y = p.climb(level + 1)?
-                x = Expr.Op { at: t.from, op: move op, args: [move x, move y] }
-            }
+            } else { x = p.two(move x, level)? }
             p.grow()?
             continue
         }
         if t.kind != .Word || t.class == 0 { break }
         if min <= BY_AND && (p.is("and") || (min <= BY_OR && p.is("or"))) {
-            let and = p.is("and")
-            let word = if and { "and" } else { "or" }
-            let v: Vec<Expr> = [move x]
-            while p.take(word) { v.push(p.climb(if and { BY_NOT } else { BY_AND })?) }
-            x = p.chain(move v, t.from, word)?
-            one = false
-            liked = false
-            continue
-        }
-        if min <= BY_IS && (p.is("is") || p.is("isnull") || p.is("notnull") || (p.is("not") && p.is_at(1, "null"))) {
+            x = p.joint_by(move x)?
+            loose = true
+        } else if loose { break } else if min <= BY_IS && (p.is("is") || p.is("isnull") || p.is("notnull") || (p.is("not") && p.is_at(1, "null"))) {
             x = p.is_what(move x)?
             // What it gives is a value like any other: (a IS NULL) = b
             one = false
             liked = false
             p.grow()?
-            continue
-        }
-        if min <= BY_LIKE && (p.is("like") || p.is("ilike") || p.is("glob") || p.is("similar") || p.is("in") || p.is("between") || p.is("not")) {
+        } else if min <= BY_LIKE && (p.is("like") || p.is("ilike") || p.is("glob") || p.is("similar") || p.is("in") || p.is("between") || p.is("not")) {
             if liked { break }
             let k: u64 = if p.is("not") { 1 } else { 0 }
             if k == 1 && !(p.is_at(1, "like") || p.is_at(1, "ilike") || p.is_at(1, "glob") || p.is_at(1, "similar") || p.is_at(1, "in") || p.is_at(1, "between")) { break }
@@ -114,38 +100,48 @@ fn Parser.climb_on(mut p: Parser, move x: Expr, min: u64) -> Expr fails { Stuck 
             x = if in { p.in_what(move x)? } else if p.is_at(k, "between") { p.between(move x)? } else { p.liked(move x)? }
             liked = !in
             p.grow()?
-            continue
-        }
-        if min <= BY_COLLATE && p.is("collate") {
-            p.i += 1
-            let name = p.label()?
-            while p.take_sign(".") { name.push(".${p.label()?}") }
-            x = Expr.Op { at: t.from, op: "collate", args: [move x, text_const(name)] }
+        } else if (min <= BY_COLLATE && p.is("collate")) || (p.is("at") && p.is_at(1, "time") && p.is_at(2, "zone")) || (p.is("operator") && p.sign_at(1, "(") && min <= BY_ANY) {
+            x = p.wordy(move x)?
             p.grow()?
-            continue
-        }
-        if p.take("at time zone") {
-            let zone = p.prefix()?
-            x = Expr.Op { at: t.from, op: "at time zone", args: [move x, move zone] }
-            p.grow()?
-            continue
-        }
-        if p.is("operator") && p.sign_at(1, "(") && min <= BY_ANY {
-            // OPERATOR(pg_catalog.+)
-            p.i += 2
-            while p.is_name() { p.i += 1; p.need_sign(".")? }
-            if p.kind() != .Sign { fail p.stuck() }
-            let op = p.raw(p.i)
-            p.i += 1
-            p.need_sign(")")?
-            let y = p.climb(BY_BITS)?
-            x = Expr.Op { at: t.from, op: move op, args: [move x, move y] }
-            p.grow()?
-            continue
-        }
-        break
+        } else { break }
     }
     x
+}
+/// A sign with a value behind it.
+fn Parser.two(mut p: Parser, move x: Expr, level: u64) -> Expr fails { Stuck } {
+    if p.sign("->") { return p.arrow(move x)? }
+    let at = p.here()
+    let op = p.raw(p.i)
+    p.i += 1
+    let y = p.climb(level + 1)?
+    .Op { at, op: move op, args: [move x, move y] }
+}
+/// AND or OR as often as it goes on.
+fn Parser.joint_by(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    let and = p.is("and")
+    let word = if and { "and" } else { "or" }
+    let v: Vec<Expr> = [move x]
+    while p.take(word) { v.push(p.climb(if and { BY_NOT } else { BY_AND })?) }
+    p.chain(move v, at, word)?
+}
+/// COLLATE, AT TIME ZONE and OPERATOR(pg_catalog.+)
+fn Parser.wordy(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
+    let at = p.here()
+    if p.take("collate") {
+        let name = p.label()?
+        while p.take_sign(".") { name.push(".${p.label()?}") }
+        return .Op { at, op: "collate", args: [move x, text_const(name)] }
+    }
+    if p.take("at time zone") { let zone = p.prefix()?; return .Op { at, op: "at time zone", args: [move x, move zone] } }
+    p.i += 2
+    while p.is_name() { p.i += 1; p.need_sign(".")? }
+    if p.kind() != .Sign { fail p.stuck() }
+    let op = p.raw(p.i)
+    p.i += 1
+    p.need_sign(")")?
+    let y = p.climb(BY_BITS)?
+    .Op { at, op: move op, args: [move x, move y] }
 }
 
 /// `a and b and c`. It makes no difference which two are put together first, so a long chain becomes a flat tree.
@@ -284,33 +280,27 @@ fn Parser.is_what(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
 fn Parser.arrow(mut p: Parser, move x: Expr) -> Expr fails { Stuck } {
     let at = p.here()
     p.i += 1
-    let y = if p.is("not") { p.climb(BY_OR)? } else { let a = p.climb(BY_BITS)?; if p.sign("->") || p.sign("->>") { a } else { p.climb_on(move a, BY_OR)? } }
+    let y = if p.is("not") { p.climb(BY_OR)? } else { let a = p.climb(BY_BITS)?; if p.sign("->") || p.sign("->>") { a } else { p.climb_on(move a, BY_OR, false)? } }
     .Op { at, op: "->", args: [move x, move y] }
 }
 
 /// What is in front of a value, and the value.
 fn Parser.prefix(mut p: Parser) -> Expr fails { Stuck } {
-    if p.kind() != .Sign { let x = p.primary()?; return p.suffix(move x)? }
-    let at = p.here()
-    let d = p.bytes(p.i)
-    if d.len() == 1 && (d[0] == '-' || d[0] == '+') {
-        let minus = d[0] == '-'
-        p.i += 1
-        let was = p.enter()?
-        let x = p.prefix()?
-        p.leave(was)
-        if minus { if negated(x) is .Some(y) { return y } }
-        return .Op { at, op: if minus { "neg" } else { "+" }, args: [move x] }
-    }
-    if d.len() == 1 && (d[0] == '~' || d[0] == '!' || d[0] == '@') {
-        let op = p.raw(p.i)
-        p.i += 1
-        let x = p.climb(BY_PLUS)?
-        p.grow()?
-        return .Op { at, op: move op, args: [move x] }
-    }
+    if p.sign("-") || p.sign("+") || p.sign("~") || p.sign("!") || p.sign("@") { return p.signed_value()? }
     let x = p.primary()?
     p.suffix(move x)?
+}
+fn Parser.signed_value(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    let op = p.raw(p.i)
+    p.i += 1
+    let was = p.enter()?
+    let tight = op == "-" || op == "+"
+    let x = if tight { p.prefix()? } else { p.climb(BY_PLUS)? }
+    p.leave(was)
+    if op == "-" { if negated(x) is .Some(y) { return y }; op = "neg" }
+    p.grow()?
+    .Op { at, op: move op, args: [move x] }
 }
 
 /// The number with the other sign, if it is one.
@@ -378,7 +368,7 @@ fn Parser.index(mut p: Parser, move x: Expr, at: u32) -> Expr fails { Stuck } {
     let from: Option<Expr> = if p.sign(":") { .None } else { .Some(p.expr()?) }
     if p.take_sign("]") { return .At { at, x: move x, i: (move from) ?? fail p.stuck() } }
     p.need_sign(":")?
-    if p.sign("-") && (p.sign_at(1, ":") || p.sign_at(1, "]")) { p.i += 1 }
+    if p.sign("-") && p.sign_at(1, ":") { p.i += 1 }
     let to: Option<Expr> = if p.sign(":") || p.sign("]") { .None } else { .Some(p.expr()?) }
     let step: Option<Expr> = if p.take_sign(":") && !p.sign("]") { .Some(p.expr()?) } else { .None }
     p.need_sign("]")?
@@ -414,12 +404,28 @@ fn Parser.inside(mut p: Parser) -> Inside fails { Stuck } {
 fn Parser.sign_at_before(p: Parser, s: str) -> bool { let w: [u8] = s; p.i > 1 && p.bytes(p.i - 2) == w }
 
 fn Parser.primary(mut p: Parser) -> Expr fails { Stuck } {
+    if p.take_sign("(") { return p.closed()? }
+    if p.sign("[") { p.i += 1; let at = p.v[p.i - 1].from; return p.list(at, false)? }
+    if p.sign("{") { return p.record()? }
+    if p.kind() == .Word && p.v[p.i].class != 0 { return p.special()? }
+    p.simple()?
+}
+/// (x), (x, y) or (SELECT ..)
+fn Parser.closed(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.v[p.i - 1].from
+    let got = p.inside()?
+    p.grow()?
+    match move got {
+        .Asked(q) => .Sub { at, q: move q }
+        .Listed(v) => if v.len() == 1 && !p.sign_at_before(",") { v.pop() ?? fail p.stuck() } else { .Row { at, v: move v } }
+    }
+}
+fn Parser.simple(mut p: Parser) -> Expr fails { Stuck } {
     let t = p.v[p.i]
     match t.kind {
         .Number => { p.i += 1; number(p.bytes(p.i - 1)) }
-        .Text => { let (type, v) = p.text_of(p.i)?; p.i += 1; Expr.Const { v: .Text { v: move v }, type: move type } }
-        .Word => if t.class == 0 { p.path()? } else { p.special()? }
-        .Quoted => p.path()?
+        .Text => { let (type, v) = p.whole_text()?; Expr.Const { v: .Text { v: move v }, type: move type } }
+        .Word | .Quoted => p.path()?
         .Param => {
             p.i += 1
             let raw = p.raw(p.i - 1)
@@ -431,17 +437,7 @@ fn Parser.primary(mut p: Parser) -> Expr fails { Stuck } {
         }
         .Sign => {
             let d = p.bytes(p.i)
-            if d == b"(" {
-                p.i += 1
-                let x = match move p.inside()? {
-                    .Asked(q) => Expr.Sub { at: t.from, q: move q }
-                    .Listed(v) => if v.len() == 1 && !p.sign_at_before(",") { v.pop() ?? fail p.stuck() } else { Expr.Row { at: t.from, v: move v } }
-                }
-                p.grow()?
-                x
-            } else if d == b"[" { p.i += 1; p.list(t.from, false)? }
-            else if d == b"{" { p.record()? }
-            else if d == b"*" {
+            if d == b"*" {
                 p.i += 1
                 if (p.is("columns") && p.sign_at(1, "(")) { let x = p.columns()?; if x is .Columns { at, of, spread } { Expr.Columns { at, of: of.clone(), spread: true } } else { fail p.stuck() } } else { p.i -= 1; p.star([])? }
             } else if d == b"#" {
@@ -464,11 +460,11 @@ fn Parser.star(mut p: Parser, move of: Vec<str>) -> Expr fails { Stuck } {
     let replace: Vec<Item> = []
     let rename: Vec<(Vec<str>, str)> = []
     if (p.is("exclude") || p.is("except")) && (p.sign_at(1, "(") || p.is_name_at(1)) {
-        p.i += 1
+        p.skip()
         if p.take_sign("(") { loop { except.push(p.names()?); if !p.more(")") { break } }; p.need_sign(")")? } else { except.push(p.names()?) }
     }
     if p.is("replace") && !p.sign_at(1, ",") {
-        p.i += 1
+        p.skip()
         let many = p.take_sign("(")
         loop {
             let x = p.expr()?
@@ -479,7 +475,7 @@ fn Parser.star(mut p: Parser, move of: Vec<str>) -> Expr fails { Stuck } {
         if many { p.need_sign(")")? }
     }
     if p.is("rename") && !p.sign_at(1, ",") {
-        p.i += 1
+        p.skip()
         let many = p.take_sign("(")
         loop {
             let a = p.names()?
@@ -593,58 +589,73 @@ fn Parser.special(mut p: Parser) -> Expr fails { Stuck } {
         "true" | "false" => { p.i += 1; return .Const { v: .Int { v: if w == "true" { 1 } else { 0 } }, type: tables.of(.Bool) } }
         "default" => { p.i += 1; return .Default { at } }
         "case" => return p.case()?
-        "cast" | "try_cast" => if open {
-            p.i += 2
-            let x = p.expr()?
-            p.need("as")?
-            let (to, said) = p.type()?
-            p.need_sign(")")?
-            p.grow()?
-            return .Cast { at, x: move x, to: move to, soft: w == "try_cast", said: move said }
-        }
-        "exists" => if open {
-            p.i += 2
-            match move p.inside()? { .Asked(q) => return .Exists { at, q: move q }, _ => fail p.stuck() }
-        }
-        "array" => {
-            if open { p.i += 2; match move p.inside()? { .Asked(q) => return .ListOf { at, q: move q }, _ => fail p.stuck() } }
-            if p.sign_at(1, "[") { p.i += 2; return p.list(at, true)? }
-            fail p.stuck()
-        }
+        "cast" | "try_cast" => if open { return p.cast(w == "try_cast")? }
+        "exists" => if open { return p.exists()? }
+        "array" => return p.array()?
         "map" => if p.sign_at(1, "{") { return p.map()? }
-        "row" => if open {
-            p.i += 2
-            let v: Vec<Expr> = []
-            while !p.sign(")") { v.push(p.expr()?); if !p.take_sign(",") { break } }
-            p.need_sign(")")?
-            p.grow()?
-            return .Row { at, v: move v }
-        }
+        "row" => if open { return p.row()? }
         "columns" => if open { return p.columns()? }
-        "lambda" => {
-            p.i += 1
-            let names: Vec<str> = []
-            loop { names.push(p.name()?); if !p.take_sign(",") { break } }
-            p.need_sign(":")?
-            let body = p.expr()?
-            p.grow()?
-            return .Lambda { at, names: move names, body: move body }
-        }
+        "lambda" => return p.lambda()?
         "interval" => if p.interval()? is .Some(x) { return x }
-        "extract" => if open {
-            p.i += 2
-            let part = if p.kind() == .Text { p.text()? } else if p.unit() is .Some(u) { p.i += 1; "${std.text.ascii_upper_str(u)}${if u.starts_with("m") && u.ends_with("second") { "S" } else { "" }}" } else { p.label()? }
-            p.need("from")?
-            let x = p.expr()?
-            p.need_sign(")")?
-            p.grow()?
-            return call_of(at, "date_part", [text_const(part), move x])
-        }
+        "extract" => if open { return p.extract()? }
         "substring" | "overlay" | "position" | "trim" => if open { p.i += 2; return p.text_call(at, w)? }
         "grouping_id" => if open { p.i += 2; return p.call(at, ["grouping"], [])? }
         _ => {}
     }
     p.path()?
+}
+fn Parser.cast(mut p: Parser, soft: bool) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    let x = p.expr()?
+    p.need("as")?
+    let (to, said) = p.type()?
+    p.need_sign(")")?
+    p.grow()?
+    .Cast { at, x: move x, to: move to, soft, said: move said }
+}
+fn Parser.exists(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    match move p.inside()? { .Asked(q) => .Exists { at, q: move q }, _ => fail p.stuck() }
+}
+/// ARRAY(SELECT ..) and ARRAY[a, b]
+fn Parser.array(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    if p.sign_at_from(p.i - 1, "(") { return match move p.inside()? { .Asked(q) => .ListOf { at, q: move q }, _ => fail p.stuck() } }
+    if p.sign_at_from(p.i - 1, "[") { return p.list(at, true)? }
+    p.i -= 1
+    fail p.stuck()
+}
+fn Parser.row(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    let v: Vec<Expr> = []
+    while !p.sign(")") { v.push(p.expr()?); if !p.take_sign(",") { break } }
+    p.need_sign(")")?
+    p.grow()?
+    .Row { at, v: move v }
+}
+fn Parser.lambda(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 1
+    let names: Vec<str> = []
+    loop { names.push(p.name()?); if !p.take_sign(",") { break } }
+    p.need_sign(":")?
+    let body = p.expr()?
+    p.grow()?
+    .Lambda { at, names: move names, body: move body }
+}
+fn Parser.extract(mut p: Parser) -> Expr fails { Stuck } {
+    let at = p.here()
+    p.i += 2
+    let part = if p.kind() == .Text { p.text()? } else if p.unit() is .Some(u) { p.i += 1; "${std.text.ascii_upper_str(u)}${if u.starts_with("m") && u.ends_with("second") { "S" } else { "" }}" } else { p.label()? }
+    p.need("from")?
+    let x = p.expr()?
+    p.need_sign(")")?
+    p.grow()?
+    call_of(at, "date_part", [text_const(part), move x])
 }
 
 fn Parser.case(mut p: Parser) -> Expr fails { Stuck } {
@@ -695,11 +706,13 @@ fn Parser.interval(mut p: Parser) -> Option<Expr> fails { Stuck } {
     let at = p.here()
     p.i += 1
     let x = if p.kind() == .Text || p.kind() == .Number { p.primary()? } else if p.take_sign("(") {
-        match move p.inside()? { .Asked(q) => Expr.Sub { at, q: move q }, .Listed(v) => { if v.len() != 1 { p.i = from; return .None }; v.pop() ?? fail p.stuck() } }
+        if p.begins_query() { fail p.stuck() }
+        let x = p.expr()?
+        p.need_sign(")")?
+        move x
     } else { p.i = from; return .None }
-    let text = x is .Const { type, .. } && type.kind == .Text
     let u = p.unit() ?? ""
-    if u.is_empty() { if text { return .Some(.Cast { at, x: move x, to: tables.of(.Interval), soft: false }) }; fail p.stuck() }
+    if u.is_empty() { return .Some(.Cast { at, x: move x, to: tables.of(.Interval), soft: false }) }
     p.i += 1
     if p.is("to") { let to = std.text.ascii_upper_str(p.raw(p.i + 1)); fail nay("${std.text.ascii_upper_str(u)} TO ${to.strip_suffix("S") ?? to} is not supported") }
     p.top += 4
@@ -739,7 +752,7 @@ fn Parser.text_call(mut p: Parser, at: u32, name: str) -> Expr fails { Stuck } {
     if name == "position" {
         // The IN of an expression must not be taken for the one of POSITION.
         let x = p.climb(BY_ANY)?
-        if !p.take("in") { let _ = p.take_sign(","); return p.call(at, [name.clone()], [Arg { x: move x }])? }
+        p.need("in")?
         v.push(p.expr()?)
         v.push(move x)
         p.need_sign(")")?
@@ -801,6 +814,7 @@ fn Parser.typed(mut p: Parser) -> Option<Expr> fails { Stuck } {
         let x = p.primary()?
         return .Some(.Cast { at, x: move x, to: t.0.clone(), soft: false, said: t.1.clone() })
     }
+    if p.mark.len() > 0 { for j in from..p.i + 1 { if j < p.mark.len() { p.mark[j] = 0 } } }
     p.i = from
     p.deep = deep
     p.top = top
@@ -851,22 +865,22 @@ fn Parser.call(mut p: Parser, at: u32, move name: Vec<str>, move args: Vec<Arg>)
         c.filter = .Some(p.expr()?)
         p.need_sign(")")?
     }
-    if p.take("ignore nulls") { c.skip_null = .Some(true) } else if p.is("respect") && p.take("respect nulls") { c.skip_null = .Some(false) }
     let state = p.take("export_state")
     if state && p.is("over") { fail nay("EXPORT_STATE is not supported for window functions!") }
     if p.take("over") {
         p.overs += 1
         if p.sign("(") { c.over = .Some(p.window()?) } else {
             let w = p.name()?
-            c.over = .Some(p.named_window(w)?)
+            c.over = .Some(p.named_window(w))
         }
         if last == "first" { c.name[c.name.len() - 1] = "first_value" } else if last == "last" { c.name[c.name.len() - 1] = "last_value" }
     } else if c.skip_null is .Some(_) { fail Stuck { msg: "RESPECT/IGNORE NULLS is not supported for non-window functions", alone: true } }
+    if last == "nullif" && before == 0 && c.name.len() == 1 && c.args.len() != 2 { p.i -= 1; fail p.stuck() }
     if last == "ifnull" || last == "coalesce" {
-        let name = std.text.ascii_upper_str(last)
-        if c.distinct { fail nay("DISTINCT is not supported in $name expressions") }
-        if c.order.len() > 0 { fail nay("ORDER BY is not supported in $name expressions") }
-        for a in c.args { if !a.name.is_empty() { fail nay("Named arguments are not supported in $name expressions") } }
+        let big = std.text.ascii_upper_str(last)
+        if c.distinct { fail nay("DISTINCT is not supported in $big expressions") }
+        if c.order.len() > 0 { fail nay("ORDER BY is not supported in $big expressions") }
+        for a in c.args { if !a.name.is_empty() { fail nay("Named arguments are not supported in $big expressions") } }
         if last == "ifnull" && c.args.len() != 2 { fail nay("Wrong number of arguments to IFNULL.") }
     }
     if last == "date" && c.name.len() == 1 && c.over is .None {
@@ -897,13 +911,13 @@ fn Parser.orders(mut p: Parser) -> Vec<Order> fails { Stuck } {
     let v: Vec<Order> = []
     loop {
         let x = p.expr()?
-        v.push(p.order_of(move x)?)
+        v.push(p.order_of(move x))
         if !p.take_sign(",") || p.ends_list() { break }
     }
     v
 }
-fn Parser.one_order(mut p: Parser) -> Order fails { Stuck } { let x = p.expr()?; p.order_of(move x)? }
-fn Parser.order_of(mut p: Parser, move x: Expr) -> Order fails { Stuck } {
+fn Parser.one_order(mut p: Parser) -> Order fails { Stuck } { let x = p.expr()?; p.order_of(move x) }
+fn Parser.order_of(mut p: Parser, move x: Expr) -> Order {
     let o = Order { x: move x }
     if p.take("asc") || p.take("ascending") { o.down = .Some(false) } else if p.take("desc") || p.take("descending") { o.down = .Some(true) }
     if p.take("nulls first") { o.null_first = .Some(true) } else if p.take("nulls last") { o.null_first = .Some(false) }
@@ -915,7 +929,7 @@ fn Parser.window(mut p: Parser) -> Window fails { Stuck } {
     p.need_sign("(")?
     let w = Window {}
     let from = p.i
-    if p.is_name() && !p.is("partition") && !p.is("order") && !p.is("rows") && !p.is("range") && !p.is("groups") { let name = p.name()?; w = p.named_window(name)? }
+    if p.is_name() && !p.is("partition") && !p.is("order") && !p.is("rows") && !p.is("range") && !p.is("groups") { let name = p.name()?; w = p.named_window(name) }
     let overs = p.overs
     let (split, order) = (w.split.len() > 0, w.order.len() > 0)
     let name = if from != p.i { p.name_of(from) } else { "" }
@@ -930,7 +944,7 @@ fn Parser.window(mut p: Parser) -> Window fails { Stuck } {
     if p.overs != overs { fail nay("window functions are not allowed in window definitions") }
     if p.is("rows") || p.is("range") || p.is("groups") {
         let unit: Unit = if p.is("rows") { .Rows } else if p.is("range") { .Range } else { .Groups }
-        p.i += 1
+        p.skip()
         let f = Frame { unit, from: .First, to: .Here }
         if p.take("between") { f.from = p.edge()?; p.need("and")?; f.to = p.edge()? } else { f.from = p.edge()? }
         if f.from is .Last { fail nay("Frame start cannot be UNBOUNDED FOLLOWING") }
@@ -950,7 +964,7 @@ fn Parser.edge(mut p: Parser) -> Edge fails { Stuck } {
 }
 
 /// What the WINDOW clause further down says about `name`. The first time around that is not known yet: see `select`.
-fn Parser.named_window(mut p: Parser, name: str) -> Window fails { Stuck } {
+fn Parser.named_window(mut p: Parser, name: str) -> Window {
     let low = std.text.ascii_lower_str(name)
     for x in p.clause { if tables.same_word(x.0, low) { return x.1.clone() } }
     if p.windows.get_cloned(p.open) is .Some(v) { for x in v { if tables.same_word(x.0, low) { return x.1.clone() } } }
