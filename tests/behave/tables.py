@@ -96,7 +96,7 @@ def test_rules():
         r = c.call("SQL", "SELECT * FROM s"); assert "a string" in str(r), r
         r = c.call("SQL", "SELECT * FROM h"); assert "hashes('h')" in str(r), r
         bad(c, "CREATE TABLE s (a INT)"); eq(c.call("GET", "s"), b"1")
-        bad(c, "CREATE OR REPLACE TABLE s (a INT)"); eq(c.call("GET", "s"), b"1")
+        bad(c, "CREATE OR REPLACE TABLE s (a INT)", "WRONGTYPE"); eq(c.call("GET", "s"), b"1")
         fails(c.call("GET", "r"), "WRONGTYPE"); fails(c.call("TABLE._CHANGE", "s", 1, "ADD", 0), "WRONGTYPE")
         r = c.call("SQL", "SELECT * FROM sale"); assert "does not exist" in str(r), r
         # A statement changes one table, and does it by itself.
@@ -250,7 +250,7 @@ def test_replica():
         ask(a, "INSERT INTO sales SELECT '2026-02-01', 'x', i FROM range(50000) t(i)"); ask(a, "UPDATE sales SET land = 'y' WHERE amount = 7"); ask(a, "ALTER TABLE sales RENAME COLUMN land TO l")
         until(lambda: ask(b, "SELECT count(*) FROM sales") == [[50003]], 20)
         until(lambda: "l" in [r[0] for r in ask(b, "DESCRIBE sales")]); eq(ask(b, "SELECT count(*) FROM sales WHERE l = 'y'"), [[1]])
-        bad(b, "INSERT INTO sales (l) VALUES ('z')"); eq(ask(b, "SELECT count(*) FROM sales"), [[50003]])
+        bad(b, "INSERT INTO sales (l) VALUES ('z')", "READONLY"); eq(ask(b, "SELECT count(*) FROM sales"), [[50003]])
 
 
 def test_rights():

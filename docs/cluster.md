@@ -135,6 +135,7 @@ The names, defaults and meanings are those of Valkey.
 - While one key moves, it can be read, but not written: whoever wants to write it waits. For a key of usual size that is less than a millisecond.
 - `CLUSTER SLOT-STATS` counts keys, not time and traffic.
 - Not there: moving whole slots as Valkey 9 does it (`CLUSTER MIGRATESLOTS`, `CANCELSLOTMIGRATIONS`, `GETSLOTMIGRATIONS`), and `CLUSTERSCAN`. `valkey-cli --cluster` does not need them.
+- SQL asks one server about the keys it has. A question about a [table](sql.md#tables) goes to where that is: the others answer `MOVED`, as for any key, and clients for clusters follow. Tables that are asked about together need the same `{tag}` in their names.
 - The past stays where it was made: `HISTORY`, `ASOF` and `REVERT` know what happened to a key on this server, not what happened elsewhere before its slot came here.
 - `bloodkv sentinel` is for servers without a cluster. `REPLICAOF` is refused in one; `CLUSTER REPLICATE` does this.
 - [Encrypted files](encryption.md): `nodes.conf` is not encrypted. It holds addresses and slots, no keys and no passwords.

@@ -119,7 +119,7 @@ def test_rows_become_keys():
             ("COPY 'a.csv' TO hashes('x:{id}') (FORMAT csv)", "has no option"), ("COPY 'a.csv' TO zset('x:{id}')", "needs a column \"score\""), ("COPY 'a.csv' TO hashes()", "takes the name of the keys"),
             ("COPY (SELECT 1 AS id, 2 AS id) TO hashes('x:{id}{id}{id_1}')", "no columns left"), ("COPY (SELECT NULL AS id, 1 AS a) TO hashes('x:{id}')", "nothing where its key"),
             ("COPY (SELECT 'z' AS k, 'one' AS v) TO hashes('{k}')", "WRONGTYPE"),
-        ): fails(c.call("SQL", q), "ERR"); assert why in str(c.call("SQL", q)), (q, c.call("SQL", q))
+        ): fails(c.call("SQL", q), "WRONGTYPE" if why.startswith("WRONGTYPE") else "ERR"); assert why in str(c.call("SQL", q)), (q, c.call("SQL", q))
         eq(c.call("KEYS", "x:*"), [])
         # Whoever may ask may not change what they may not change.
         c.call("ACL", "SETUSER", "ann", "on", ">pw", "~*", "+@read", "+sql"); c.call("ACL", "SETUSER", "bob", "on", ">pw", "~bob:*", "+@all")

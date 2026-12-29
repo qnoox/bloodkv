@@ -3,7 +3,7 @@ namespace server
 
 /// One that waits for its answer.
 /// With `v3` the answer tells apart what only the newer protocol does, and JSON: numbers, yes and no, what has names.
-pub struct Query { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>>, reads: Option<Vec<Vec<u8>>>, user: str, look: bool, then: str }
+pub struct Query { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>>, reads: Option<Vec<Vec<u8>>>, user: str, look: bool, then: str, facts: cluster.Facts }
 
 /// How many can be answered at the same time. Each uses several threads if that makes it faster.
 pub const ANALYSTS: u64 = 4
@@ -50,7 +50,7 @@ fn send_query(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, then: str) 
     cn.blocked = true
     let to = cn.to
     std.sync.Mutex.with(srv.disk.asking) { mut a => a.waiting.push((to, false)) }
-    let _ = std.sync.Channel.send(srv.disk.queries, Query { to: cn.to, v3: cn.o.v3 || cn.web.len() > 0, db: cn.db, args: move v, reads, user: cn.user.clone(), look: cn.web.len() > 0 && cn.web[cn.web.len() - 1].look, then: then.clone() })
+    let _ = std.sync.Channel.send(srv.disk.queries, Query { to: cn.to, v3: cn.o.v3 || cn.web.len() > 0, db: cn.db, args: move v, reads, user: cn.user.clone(), look: cn.web.len() > 0 && cn.web[cn.web.len() - 1].look, then: then.clone(), facts: cn.facts() })
 }
 
 /// Answers questions in SQL until the server stops.
@@ -161,6 +161,9 @@ fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> Written needs { std
     cn.user = q.user.clone()
     cn.db = q.db
     cn.talk = .Resp
+    // Whoever has to go to another server is told in their own terms.
+    cn.veiled = q.facts.tls
+    cn.now.addr = q.facts.caller.clone()
     let l = engine.Limits { args: std.i32.MAX.to_u64(), bulk: std.i32.MAX.to_u64(), inline: 65536, guest: false }
     let v: Vec<engine.Span> = []
     let at: u64 = 0
@@ -212,6 +215,7 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
     let got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
     let parts: u64 = 0
     let held = std.sync.Shared.new_mutex(Held {})
+    let some_here = false
     let done = try {
         let a = read_query(q.args)?
         // ASOF -1h SQL ...: the past is only read.
@@ -282,6 +286,7 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
                 std.sync.Shared.with_mutex(held) { mut h => srv.db.let_go(h.v); h.v.clear() }
                 if wishes.len() > 0 {
                     grant_all(srv, cx, q, wishes, a.then, until, { j, f, b => try { room.grant(wishes[j], std.slice.to_vec(f), std.slice.to_vec(b))? } }, held, false, { w, k => try {
+                        if w.name == "table" && k.any({ y => y.there && y.other.is_empty() }) { some_here = true }
                         for y in k { room.keep(if w.name == "table" { desk.Keep { call: w.key.clone(), ..y.clone() } } else { y.clone() })? }
                         if w.name == "tables" { room.keep_all() }
                     } })?
@@ -289,7 +294,7 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
             }
         }
     }
-    if done.is_ok() { if parts == 0 { got.tell(mut o) } } else if done is .Err(tables.Trouble { msg }) { o.b.clear(); o.err(if msg.starts_with("ERR ") || msg.starts_with("NOPERM ") { msg.clone() } else { "ERR $msg" }) }
+    if done.is_ok() { if parts == 0 { got.tell(mut o) } } else if done is .Err(tables.Trouble { msg }) { o.b.clear(); o.err(told_as(srv, cx, q, msg, some_here)) }
     arrived(srv, q.to)
     room.tidy()
     room.close()
@@ -297,6 +302,21 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
     std.sync.Shared.release_mutex(move held)
     safe
 }
+
+/// What went wrong, in a way that clients understand: some act on the first word. In a cluster, a table that is not here may be elsewhere,
+/// but going there does not help if others are here.
+fn told_as(srv: Server, cx: Cx, q: Query, msg: str, some_here: bool) -> str {
+    for x in ["ERR", "NOPERM", "MOVED", "ASK", "TRYAGAIN", "CLUSTERDOWN", "READONLY", "MISCONF", "OOM", "LOADING", "MASTERDOWN", "NOREPLICAS", "WRONGTYPE"] { if msg.starts_with(x) && msg[x.len()..msg.len()].starts_with(" ") { return msg.clone() } }
+    if cx.conf.cluster && msg.starts_with(NO_TABLE) {
+        let name = msg[NO_TABLE.len()..msg.len()]
+        let slot = engine.slot_of(std.bytes.of_str(name[0..name.find(" does not exist!") ?? name.len()]))
+        let far = ""
+        with_mesh(srv) { mut m => let i = m.owner[slot]; if i != cluster.NONE && i != cluster.ME { far = m.elsewhere("MOVED", slot, i, q.facts) } }
+        if far.len() > 0 { return if some_here { "CROSSSLOT These tables are on different servers. With the same {tag} in their names they stay together" } else { far } }
+    }
+    "ERR $msg"
+}
+const NO_TABLE: str = "Catalog Error: Table with name "
 
 /// The time that a call wants to see, as it was written, or else `or`; empty for now.
 fn time_wanted(w: desk.Wish, or: str) -> str { for x in w.with.v { if tables.same_word(x.0, "as_of") { if x.1 is .Text { v } { return std.text.from_utf8_lossy(v) } } }; or.clone() }

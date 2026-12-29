@@ -358,6 +358,22 @@ def test_the_past_and_queues():
         assert not isinstance(x.call("QPUSH", LOW + "jobs", "work"), Err); fails(x.call("QPUSH", HIGH + "jobs", "work"), "MOVED")
 
 
+def test_questions_in_sql():
+    """Every server knows its own keys, and says where a table is that it does not have."""
+    with cluster(2) as (a, b):
+        t = "far" + HIGH; j = slot(t); moved = "MOVED %d 127.0.0.1:%d" % (j, b.port)
+        ask = lambda m, q: m.call("SQL", q)
+        fails(ask(a, 'CREATE TABLE "%s" (n INT)' % t), moved); assert isinstance(ask(b, 'CREATE TABLE "%s" (n INT)' % t), list)
+        for q in ('INSERT INTO "%s" VALUES (1)', 'SELECT * FROM "%s"', "SELECT * FROM tables('%s')", 'DROP TABLE "%s"'): fails(ask(a, q % t), moved)
+        fails(a.call("ASOF", "-0s", "SQL", 'SELECT * FROM "%s"' % t), moved)
+        ask(b, 'INSERT INTO "%s" VALUES (1)' % t); eq(ask(b, 'SELECT * FROM "%s"' % t)[5], [[1]])
+        fails(ask(a, 'SELECT * FROM "near%s"' % LOW), "ERR Catalog Error"); fails(ask(b, 'SELECT * FROM "not%s"' % HIGH), "ERR Catalog Error")
+        ask(a, 'CREATE TABLE "near%s" AS SELECT 1 AS n' % LOW)
+        for m in (a, b): fails(ask(m, 'SELECT * FROM "near%s" JOIN "%s" USING (n)' % (LOW, t)), "CROSSSLOT" if m is a else ("CROSSSLOT", "MOVED"))
+        begin(b, a, j); eq(b.call("MIGRATE", "127.0.0.1", a.port, t, 0, 5000), "OK"); end(b, a, j)
+        eq(ask(a, 'SELECT * FROM "%s"' % t)[5], [[1]]); fails(ask(b, 'INSERT INTO "%s" VALUES (2)' % t), "MOVED %d 127.0.0.1:%d" % (j, a.port))
+
+
 def test_over_http():
     with cluster() as (a, b):
         def get(path, data=None):
