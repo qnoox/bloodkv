@@ -181,6 +181,77 @@ def test_resp3(r):
     eq(r.call("JSON.NUMMULTBY", "d", ".nope", 1), [])
 
 
+def test_whole_numbers_keep_their_digits(r):
+    for x in 2**63, 2**63 + 7, 2**64 - 1:
+        r.call("JSON.SET", "u", "$", "[%d]" % x)
+        eq(r.call("JSON.GET", "u", "$[0]"), b"[%d]" % x)
+        eq(r.call("JSON.TYPE", "u", "$[0]"), [b"integer"])
+        eq(r.call("JSON.ARRINDEX", "u", "$", str(x)), [0])
+        eq(r.call("JSON.ARRINDEX", "u", "$", str(x - 1)), [-1])
+        eq(r.call("RESTORE", "v", 0, r.call("DUMP", "u"), "REPLACE"), "OK")
+        eq(r.call("JSON.GET", "v"), b"[%d]" % x)
+    # Where the sum does not fit, nothing is lost in silence.
+    r.call("JSON.SET", "u", "$", str(2**63 - 1))
+    for c in ["JSON.NUMINCRBY", "u", "$", 1], ["JSON.NUMMULTBY", "u", "$", 2], ["JSON.NUMPOWBY", "u", "$", 2]: fails(r.call(*c), "ERR numeric overflow")
+    eq(r.call("JSON.GET", "u"), b"%d" % (2**63 - 1))
+
+
+def test_floats_as_redis_shows_them(r):
+    for x, t in ("0.00001", "0.00001"), ("0.000001", "1e-6"), ("0.00053", "0.00053"), ("1e15", "1000000000000000.0"), ("1e16", "1e16"), ("123456789012345.6", "123456789012345.6"), ("-0.0", "-0.0"), ("1.5e17", "1.5e17"), ("-1.25e-9", "-1.25e-9"):
+        r.call("JSON.SET", "f", "$", x)
+        eq(r.call("JSON.GET", "f"), t.encode())
+
+
+def test_no_deeper_than_can_be_read_again(r):
+    nest = lambda n: "[" * n + "1" + "]" * n
+    r.call("JSON.SET", "n", "$", nest(127))
+    at = lambda n: "$" + "[0]" * n
+    for c in ["JSON.SET", "n", at(127), nest(9)], ["JSON.ARRAPPEND", "n", at(100), nest(50)], ["JSON.ARRINSERT", "n", at(100), 0, nest(50)], ["JSON.MERGE", "n", at(100), nest(50)], ["JSON.MSET", "n", at(100), nest(50)]:
+        fails(r.call(*c), "ERR recursion limit exceeded")
+        eq(r.call("JSON.GET", "n"), nest(127).encode())
+    r.call("JSON.SET", "n", at(100), '{"a":1}')
+    fails(r.call("JSON.SET", "n", at(100) + ".b", nest(50)), "ERR recursion limit exceeded")
+    eq(r.call("JSON.SET", "n", at(100) + ".b", nest(20)), "OK")
+    eq(r.call("RESTORE", "n2", 0, r.call("DUMP", "n"), "REPLACE"), "OK")
+    eq(r.call("JSON.GET", "n2"), r.call("JSON.GET", "n"))
+
+
+# DUMPs of RedisJSON 8.12, where documents are CBOR and rows of numbers of one kind are packed.
+PACKED = [
+    ('{"a":[1,2,300],"b":{"c":null,"d":true,"e":false},"f":"☃ x","g":2.0,"h":-5,"i":0.1,"j":[]}', "078145e25238df912c040536a76161d84d46010002002c016162a36163f66164f56165f4616665e2988320786167f940006168246169fb3fb999999999999a616a80001100ff91823ec7646e18"),
+    ('[1,2,255]', "078145e25238df912c040509d84d4601000200ff00001100888df55c9d941706"),
+    ('[-1,2,100]', "078145e25238df912c040506d84843ff0264001100baa45619c7d16937"),
+    ('[-300,2]', "078145e25238df912c040507d84d44d4fe02000011001242467d9c484d82"),
+    ('[1,40000]', "078145e25238df912c04050bd84e4801000000409c0000001100ba4b34b42b9306ad"),
+    ('[1,70000]', "078145e25238df912c04050bd84e480100000070110100001100a6dec1ba16667906"),
+    ('[-1,70000]', "078145e25238df912c04050bd84e48ffffffff70110100001100953c5f1d44dc67ff"),
+    ('[1,5000000000]', "078145e25238df912c040513d84f50010000000000000000f2052a01000000001100e25f865d91411f60"),
+    ('[-1,5000000000]', "078145e25238df912c040513d84f50ffffffffffffffff00f2052a010000000011003cfa30ad0318b831"),
+    ('[18446744073709551615]', "078145e25238df912c04050bd84748ffffffffffffffff00110092f84ec2a4b81be3"),
+    ('[1.5,-2.25]', "078145e25238df912c040507d85444003e80c00011003c9f1cc7ad693cff"),
+    ('[0.1,1e-9]', "078145e25238df912c040513d856509a9999999999b93f95d626e80b2e113e0011002627154918cf1fa0"),
+    ('[3.14,-0.001]', "078145e25238df912c040507d8544448421994001100461acbfa3c743858"),
+    ('[3.14,-0.001]', "078145e25238df912c04050ada0001000044494083ba001100b5eaf6392426d706"),
+    ('[3.14,-0.001]', "078145e25238df912c04050bd85548c3f548406f1283ba00110032df57fb6f36520f"),
+    ('[3.14,-0.001]', "078145e25238df912c040513d856501f85eb51b81e0940fca9f1d24d6250bf0011005d95b06b37f81f32"),
+    ('[[1,2],"s",9223372036854775808]', "078145e25238df912c04051183d84842010261731b800000000000000000110028e95d790b470209"),
+]
+
+
+def test_dumps_of_redis(r):
+    for text, d in PACKED:
+        eq(r.call("RESTORE", "d", 0, bytes.fromhex(d), "REPLACE"), "OK")
+        eq(r.call("JSON.GET", "d"), text.encode())
+    # Damaged ones, without the checksum that would tell.
+    R, taken = random.Random(7), 0
+    for _ in range(2000):
+        d = bytearray(bytes.fromhex(R.choice(PACKED)[1]))
+        d[R.randrange(10, len(d) - 10)] = R.randrange(256)
+        d[-8:] = bytes(8)
+        if r.call("RESTORE", "d", 0, bytes(d), "REPLACE") == "OK": taken += 1; json.loads(r.call("JSON.GET", "d"))
+    assert 100 < taken < 1900, taken
+
+
 def test_what_resp3_allows_is_in_the_log():
     with Server("--appendonly", "yes") as s:
         c = s.conn()

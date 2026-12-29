@@ -25,6 +25,7 @@ Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of wh
 bloodkv --replicaof "old-server 6379"      # follow a running one, and switch when you like
 bloodkv --import dump.rdb                  # or start with its file
 bloodkv export dump.rdb                    # and take it back: Redis 7.2 and later, Valkey 7.2 and later
+bloodkv export dump.rdb --modules          # with JSON and filters, for a Redis that has RedisJSON and RedisBloom
 ```
 
 [How to move without stopping anything](moving.md).
@@ -52,6 +53,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 - `JSON.NUMPOWBY`, like the other JSON commands with numbers, changes all the places a path finds or none.
 - `JSON.DEBUG MEMORY` says how much memory it takes here.
 - `JSON.MERGE` with `null` deletes what is at the path, as RFC 7396 says. Redis 8.12 writes `null` there.
+- Filters in JSON paths tell whole numbers above 2^53 apart that are not the same.
 - `JSON.DEL` of everything in the outermost object leaves `{}`. Redis deletes the key.
 - While the memory is full, clients can still subscribe. Redis 8.12 refuses that.
 

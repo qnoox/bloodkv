@@ -749,11 +749,12 @@ def jval(deep=2):
             # Never only numbers: Redis 8.12.2 keeps those in another way, and crashes when something else gets in.
             return "[" + ",".join(['"s"'] + [jval(deep - 1) for _ in range(R.randint(0, 2))]) + "]"
         return "{" + ",".join('"%s":%s' % (k, jval(deep - 1)) for k in R.sample("abcd", R.randint(0, 3))) + "}"
-    return pick("1", "-3", "0", "2.5", "-0.25", "null", "true", "false", '"x"', '"hello"', '""')
+    return pick("1", "-3", "0", "2.5", "-0.25", "null", "true", "false", '"x"', '"hello"', '""', str(R.choice([2**53 + 1, 2**63, 2**64 - 1, 2**64, 0.00002, 0.0000012, 1e15, 123456789012345.6, 1e16, 1.5e17])))
 
 
-def jnum():
-    return pick(1, 2, 3, -1, 0, 0.5, -2, 10)
+def jnum(op, path):
+    """Too large a number only for one place: with several, theirs changes some of them and then says no."""
+    return [op, jkey(), path, pick(2**62, 2**63) if R.random() < 0.1 and "*" not in path and ".." not in path else pick(1, 2, 3, -1, 0, 0.5, -2, 10)]
 
 
 JSON = [
@@ -764,10 +765,10 @@ JSON = [
     lambda: ["JSON.TYPE", jkey(), jpath()],
     lambda: ["JSON.RESP", jkey()] + pick([], [jpath()], [jpath()]),
     lambda: ["JSON.RESP", jkey(), jpath()],
-    lambda: ["JSON.NUMINCRBY", jkey(), jpath(), jnum()],
-    lambda: ["JSON.NUMMULTBY", jkey(), jpath(), jnum()],
+    lambda: jnum("JSON.NUMINCRBY", jpath()),
+    lambda: jnum("JSON.NUMMULTBY", jpath()),
     # One number at a time: when one of several has no result, theirs has changed the others by then.
-    lambda: ["JSON.NUMPOWBY", jkey(), pick("$", "$.a", "$.b", ".b", ".c[1]", "$.c[1]", "$.nope"), jnum()],
+    lambda: jnum("JSON.NUMPOWBY", pick("$", "$.a", "$.b", ".b", ".c[1]", "$.c[1]", "$.nope")),
     lambda: ["JSON.ARRAPPEND", jkey(), jpath()] + rep(jval, 1, 2),
     lambda: ["JSON.ARRLEN", jkey(), jpath()],
     lambda: ["JSON.OBJLEN", jkey(), jpath()],

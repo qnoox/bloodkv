@@ -3,7 +3,7 @@
 breaks again and again, and BloodKV gets killed. In the end both must hold the same, and so must a replica of ours. Then
 it goes on alone, and has to come back the same after a restart.
 Usage: moving.py path/to/bloodkv path/to/redis-server [seconds] [seed] [--their-arg ...]"""
-import atexit, os, random, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, json, os, random, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fuzz
 from resp import Conn
@@ -177,6 +177,10 @@ def look(c, k, kinds):
         names = sorted(r[::2])
         body = sorted(zip(r[::2], r[1::2]))
         if "hpexpiretime" in kinds: body = [body, c.call("HPEXPIRETIME", k, "FIELDS", len(names), *names)]
+    elif t == "ReJSON-RL": body = json.loads(c.call("JSON.GET", k))
+    elif t == "vectorset":
+        # Theirs does not pass on what VADD does to an element that is there already, not even to its own replicas.
+        body = sorted(c.call("VRANDMEMBER", k, 1000))
     elif t in ESTIMATES:
         body = [fuzz.norm(q, c.call(q[0], k, *q[1:])) for q in ESTIMATES[t]]
     else:
@@ -230,6 +234,8 @@ c = Node("replica", BIN, "--threads", "2", "--replicaof", "127.0.0.1", b.port)
 ca = a.start()
 kinds = {x[0] for x in ca.call("COMMAND", "INFO", "HPEXPIRETIME", "HGETDEL", "XNACK") if x}
 fuzz.grow(ca, ca)
+for x in "json", "vectors":
+    if x in fuzz.FAMILY: FAMILIES.append(fuzz.FAMILY[x])
 if "xnack" in kinds: FAMILIES.append([newest] * 3)
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
 if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
