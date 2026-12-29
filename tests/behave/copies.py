@@ -646,12 +646,12 @@ def test_stopping_waits_for_replicas():
         y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
         t = time.time(); x.p.send_signal(signal.SIGTERM); eq(x.p.wait(5), 0); assert 0.9 < time.time() - t < 2, time.time() - t
         assert "stopping, although not every replica has the last changes: 127.0.0.1:%d" % y.port in x.output(), x.output()
-        for first, then in (("NOW", None), (None, "NOW"), ("FORCE", None)):
+        for first, then in (("NOW", None), (None, "NOW"), ("FORCE", "NOW")): # FORCE alone waits, too
             y.p.send_signal(signal.SIGCONT); x.start(); cx = x.conn(); until(lambda: info(cx, "connected_slaves") == "1"); cx.call("CONFIG", "SET", "shutdown-timeout", 30)
             cx.call("INCR", "k"); eq(cx.call("WAIT", 1, 5000), 1)
             y.p.send_signal(signal.SIGSTOP); cx.call("INCR", "k")
             t = time.time(); cx.send("SHUTDOWN", *([first] if first else []))
-            if then: time.sleep(0.2); x.conn().send("SHUTDOWN", then)
+            if then: time.sleep(0.2); eq(x.p.poll(), None); x.conn().send("SHUTDOWN", then)
             eq(x.p.wait(5), 0); assert time.time() - t < 1.5, time.time() - t
         y.p.send_signal(signal.SIGCONT)
         x.start()
