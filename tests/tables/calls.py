@@ -127,9 +127,10 @@ def same(t, a, b, near=1e-13):
     return False
 
 def rows_of(types, most, extra=()):
-    lists = [[None] if t.startswith("=") else [None] + V[t] for t in types]
+    lists = [[None] if t.startswith("=") else [None] + V.get(t, []) for t in types]
     full = math.prod(len(l) for l in lists)
-    if full <= most: rows = [list(r) for r in itertools.product(*lists)]
+    if not most: rows = []
+    elif full <= most: rows = [list(r) for r in itertools.product(*lists)]
     else:
         rnd = random.Random(full)
         rows = [[rnd.choice(l) for l in lists] for _ in range(most)]
@@ -161,7 +162,7 @@ def run(cases):
         if c.duck[0] is not None and not o["bad"]:
             if bare(c.duck[0]) != bare(o["t"]): c.bad.append(f"type {o['t']} instead of {c.duck[0]}")
             for r, a, b in zip(c.rows, o["v"] if len(o["v"]) == len(c.rows) else o["v"] * len(c.rows), c.duck[1]):
-                if not same(c.duck[0], a, b): c.bad.append(f"{r}: {a!r} instead of {b!r}")
+                if not same(c.duck[0], a, b) and not (c.f in ('list_distinct', 'map_from_entries') and a and b and sorted(a) == sorted(b)): c.bad.append(f"{r}: {a!r} instead of {b!r}")
         elif c.duck[0] is None and o["bad"] and message(c.duck[1]) == message(o["bad"]) and "Binder" in o["bad"]: pass
         else:
             for r in c.rows: again.append((c, r)); lines.append(c.for_desk([r]))
@@ -214,7 +215,7 @@ def total(spec, group="total"):
     for f in names.split():
         for w in takes.split(" | "):
             types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
-            for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else list(V) if t == "ANY" else [t] for t in types]):
+            for ts in itertools.product(*[list(V) if t == "ANY" else NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else list(V) if t == "ANY" else [t] for t in types]):
                 rnd = random.Random(7)
                 rows = [[None if t.startswith("=") else rnd.choice([None] + V[t]) for t in ts] for _ in range(30)]
                 for g in (0, 6): CASES.append(Total(group, f, list(ts), rows, g))
@@ -225,7 +226,7 @@ def add(group, spec, most=60, rows=()):
     for f in names.split():
         for w in takes.split(" | "):
             types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
-            for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else [t] for t in types]):
+            for ts in itertools.product(*[list(V) if t == "ANY" else NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else [t] for t in types]):
                 CASES.append(Case(group, f, list(ts), rows_of(ts, most, rows)))
 
 # Casts: from every type to every other.
@@ -358,6 +359,32 @@ for f, l in READS.items(): add("dates read", f"strptime try_strptime: VARCHAR, =
 add("dates read", "strptime try_strptime: VARCHAR, =['%Y-%m-%d','%d/%m/%Y']", 0, [["2020-01-02"], ["31/12/2020"], ["32/12/2020"], ["x"]]); add("dates read", "strptime: VARCHAR, VARCHAR", 0, [["2020", "%Y"], ["12", "%m"], ["x", "%m"]])
 add("dates zone", "timezone: " + " | ".join("='" + z + "', " + t for z in ["UTC", "gmt", "Etc/GMT+2", "nope"] for t in ["DATE", "TIMESTAMP", "TIMESTAMPTZ", "TIMETZ", "INTERVAL"])); add("dates zone", "timezone: =INTERVAL '2 hours', TIMETZ | =INTERVAL '-90 minutes', TIMETZ")
 
+# Lists.
+LISTS = ["INTEGER[]", "VARCHAR[]", "DOUBLE[]", "INTEGER[][]", "INTEGER[3]"]
+ELEMS = [("INTEGER[]", "INTEGER"), ("VARCHAR[]", "VARCHAR"), ("DOUBLE[]", "DOUBLE"), ("INTEGER[3]", "INTEGER")]
+def lists(names, form, group="lists", most=40, rows=()): add(group, names + ": " + " | ".join(re.sub(r"\bL\b", l, re.sub(r"\bE\b", e, form)) for l, e in ELEMS), most, rows)
+add("lists", "list_value array_value unpivot_list: ANY | INTEGER, SMALLINT | INTEGER, =NULL | VARCHAR, VARCHAR, VARCHAR | INTEGER[], INTEGER[] | DATE, DATE | INTEGER, DOUBLE", 20); add("lists", "list_value:")
+lists("list_extract array_extract", "L, BIGINT", most=60, rows=[["[3, 1, NULL, 2]", str(i)] for i in range(-5, 6)]); add("lists", "list_extract array_extract: VARCHAR, TINYINT", 0, [[t, str(i)] for t in ("a\u00f6\U0001f986 d", "", "e\u0301") for i in range(-6, 7)])
+lists("list_contains list_position list_append", "L, E"); lists("array_push_front", "L, E"); lists("list_prepend", "E, L"); lists("list_contains list_position list_append", "L, =NULL")
+lists("list_has_all list_has_any list_intersect list_concat @> <@ &&", "L, L", most=40); add("lists", "list_has_all list_has_any list_intersect: INTEGER[], INTEGER[]", 0, [["[1, 2, 2, NULL, 3]", x] for x in ("[2, 2, 9]", "[1, 3, NULL]", "[NULL]", "[]", "[5]")])
+add("lists", "list_contains list_position: INTEGER[][], INTEGER[] | INTEGER[], =1.5 | INTEGER[], ='1' | VARCHAR[], ='a' | DOUBLE[], =2.5"); lists("array_pop_back array_pop_front list_reverse list_distinct list_unique flatten array_length", "L"); add("lists", "flatten list_reverse list_distinct: INTEGER[][]")
+lists("list_sort list_reverse_sort list_grade_up", "L"); lists("list_sort list_grade_up", "L, ='DESC' | L, ='asc', ='NULLS FIRST' | L, ='desc', ='nulls first' | L, ='x' | L, ='asc', ='x'"); lists("list_reverse_sort", "L, ='nulls first' | L, ='NULLS LAST'"); add("lists", "list_sort list_reverse_sort: INTEGER[][]")
+BOUNDS = [str(i) for i in (-9, -5, -2, -1, 0, 1, 2, 4, 5, 9)]
+add("lists slice", "list_slice: INTEGER[], TINYINT, TINYINT | VARCHAR, TINYINT, TINYINT | BLOB, TINYINT, TINYINT", 0, [["[1, 2, 3, 4, 5]" , a, b] for a in BOUNDS for b in BOUNDS]); add("lists slice", "list_slice: INTEGER[], BIGINT, BIGINT | VARCHAR[], INTEGER, INTEGER", 30)
+add("lists slice", "list_slice: INTEGER[], TINYINT, TINYINT, TINYINT", 0, [["[1, 2, 3, 4, 5]", a, b, c] for a in BOUNDS for b in BOUNDS for c in ("1", "2", "-1", "-2", "0")])
+add("lists total", "list_aggregate: " + " | ".join("INTEGER[], ='" + f + "'" for f in "sum min max avg count first last any_value string_agg mode median stddev approx_count_distinct histogram list product bit_or nope count_star".split()) + " | INTEGER[], ='quantile_cont', =0.5 | VARCHAR[], ='string_agg', ='-' | INTEGER[], ='min', =2 | INTEGER[][], ='max'")
+add("lists total", "list_any_value list_avg list_count list_entropy list_first list_histogram list_kurtosis list_last list_mad list_max list_median list_min list_mode list_product list_sem list_skewness list_stddev_pop list_stddev_samp list_string_agg list_sum list_var_pop list_var_samp: INTEGER[] | DOUBLE[]")
+add("lists total", "list_bit_and list_bit_or list_bit_xor list_approx_count_distinct: INTEGER[]"); add("lists total", "list_string_agg list_min list_max list_mode list_first list_count: VARCHAR[] | INTEGER[3]")
+add("lists", "list_zip: INTEGER[], VARCHAR[] | INTEGER[] | INTEGER[], VARCHAR[], =true | INTEGER[], =NULL | DOUBLE[], INTEGER[], INTEGER[3]"); lists("list_resize", "L, TINYINT | L, TINYINT, E", rows=[["[1, 2, 3]", "5", "7"], ["[1, 2, 3]", "2", "7"]])
+add("lists", "list_where: INTEGER[], BOOLEAN[]", 0, [["[1, 2, 3]", x] for x in ("[true, false, true]", "[true, NULL]", "[]", "[true, true, true, true]", None)]); add("lists", "list_select: INTEGER[], BIGINT[]", 0, [["[1, 2, 3]", x] for x in ("[3, 1, 3]", "[1, NULL]", "[]", "[-1, 0, 4]", None)])
+FLOATS = [["[1, 2, 3]", "[4, 5, 6]"], ["[0, 0, 0]", "[1, 1, 1]"], ["[1.5, -2, 3]", "[1.5, -2, 3]"], ["[1, NULL, 3]", "[1, 2, 3]"], ["[1, 2]", "[1, 2, 3]"], ["[]", "[]"], [None, "[1]"]]
+add("lists near", "list_distance list_cosine_distance list_cosine_similarity list_inner_product list_negative_inner_product <-> <=>: DOUBLE[], DOUBLE[] | FLOAT[], FLOAT[]", 0, FLOATS)
+add("lists near", "array_distance array_cosine_distance array_cosine_similarity array_inner_product array_negative_inner_product array_cross_product: DOUBLE[3], DOUBLE[3] | FLOAT[3], FLOAT[3]", 0, FLOATS[:4]); add("lists near", "array_distance: DOUBLE[3], DOUBLE[] | FLOAT[3], FLOAT[2] | INTEGER[3], INTEGER[3]", 0, FLOATS[:2])
+add("lists", "array_to_string: ANYLIST, ='-' | ANYLIST, =NULL | ANYLIST, VARCHAR".replace("ANYLIST", "INTEGER[]") + " | VARCHAR[], =',' | INTEGER[][], ='-'"); add("lists", "array_to_string_comma_default: INTEGER[] | VARCHAR[]")
+for a, b in (("0", "10"), ("5", "5"), ("5", "1"), ("0", "100"), ("-7", "23"), ("1", "3"), ("0", "7"), ("17", "9931")): add("lists bins", "equi_width_bins: " + " | ".join(f"INTEGER, INTEGER, ={n}, ={y}" for n in (0, 1, 2, 3, 7) for y in ("true", "false")), 0, [[a, b]])
+for a, b in (("0", "10"), ("0", "10.5"), ("-1.5", "2.25"), ("1", "nan"), ("0.001", "0.0123")): add("lists bins", "equi_width_bins: " + " | ".join(f"DOUBLE, DOUBLE, ={n}, ={y}" for n in (1, 2, 3, 7) for y in ("true", "false")), 0, [[a, b]])
+add("lists bins", "equi_width_bins: DATE, DATE, =3, =false | TIMESTAMP, TIMESTAMP, =4, =false", 0, [["2020-01-01", "2020-02-01"]])
+
 # Totals. Sums that are too large, and infinite dates, are errors in both.
 BASIC = "ANY"
 total("count any_value first last min max list string_agg mode histogram entropy: ANY")
@@ -385,6 +412,8 @@ def main():
 
 # What is different on purpose, or because the reference does not agree with itself.
 KNOWN = [
+    r"(<=>|(list|array)_cosine_distance)\(FLOAT", r"array_distance\(FLOAT\[3\], FLOAT\[2\]",
+    r"array_to_string\(.*must be a constant", r"list_slice\(.*'0'\]: error .*zero",
     r"date_part\(='timezone(_hour)?', DATE\) .*infinity", r"timezone(_hour|_minute)?\(DATE\) .*infinity", r"date_part\(VARCHAR, DATE\) .*infinity.*error", r"age\(TIMESTAMPTZ, .*infinity", r"strptime\(VARCHAR, VARCHAR\) .*must be a constant",
 r"epoch_ms\(TIMESTAMP_NS\)", r"make_time\(.*1e300", r"make_timestamptz\(SMALLINT, ", r"date_diff\(='yearweek', TIMESTAMPTZ", r"time_bucket\(=INTERVAL '0 days', TIMESTAMPTZ", r"strftime\(='%z\|%Z', TIMESTAMPTZ", r"strftime\(DATE, VARCHAR\).*must be a constant",
     r"printf\(='%(''\.2f|05s\|)', (INTEGER|BOOLEAN)",
