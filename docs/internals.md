@@ -94,7 +94,7 @@ That raises two questions. *Is what it finds still true when it is handed over?*
 
 **No search is endless.** Whatever takes time is paid for from an account that `TIMEOUT` fills, in steps rather than by a clock, as the engine has none. An empty account ends the search with what it has: less than there is, but nothing that does not match. No shard is held for more than about 30 ms, however long the time limit is; a common search holds one for far less than a millisecond. Queries can be nested 200 levels deep and have 65,536 parts.
 
-**Sums and groups** use the same way through the shards (`engine/tour.blood`). Each shard puts its documents into groups under its lock as far as the first steps allow; everything after that works on rows that are nobody's, without a lock. Rows for `WITHCURSOR` wait in the first shard, 128 cursors at most, and count towards the memory.
+**Sums and groups** use the same way through the shards (`engine/tour.blood`). First each shard says which documents it has, which makes one list in the order in which they were indexed. Then the values are fetched a few thousand documents at a time and go through the steps, `GROUPBY` as well, with no lock held. Others may write in between: a document that is not as it was when it was found is put aside, and its shard is asked again at the end whether it is still found. Rows for `WITHCURSOR` wait in the first shard, 128 cursors at most, and count towards the memory.
 
 **Vectors** are in a graph for each shard, the same as for vector sets, with the row number of a document as the name of its vector (`engine/nearby.blood`). A search among few documents, by a filter or because the shard is small, compares with each of them; the graph is only walked when that takes less. The nearest are found in two rounds: every shard names its best, the best of those are the answer, and a shard where one of them has changed since is asked again.
 
@@ -108,7 +108,7 @@ That raises two questions. *Is what it finds still true when it is handed over?*
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed. Then both once more with encrypted files |
-| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack |
+| `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack. `SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so"` compares `FT.*` with Redis 8 |
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
 | `clients` | Client libraries in eight languages, and a shell |

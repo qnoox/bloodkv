@@ -83,7 +83,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 
 | | |
 |---|---|
-| **Not there** | `FT.HYBRID`; shapes (`GEOSHAPE`); synonyms, dictionaries, spelling and suggestions (`FT.SYN*`, `FT.DICT*`, `FT.SPELLCHECK`, `FT.SUG*`); `FT.PROFILE`; `HIGHLIGHT` and `SUMMARIZE`; `PHONETIC`, `FILTER` and `TEMPORARY` in `FT.CREATE`; `EXPLAINSCORE`; `WITHCURSOR` in `FT.SEARCH`; `COUNT_DISTINCTISH` by HyperLogLog, `HLL` and `HLL_SUM`; `matched_terms()`. They give an error that says so. |
+| **Not there** | `FT.HYBRID`; shapes (`GEOSHAPE`); synonyms, dictionaries, spelling and suggestions (`FT.SYN*`, `FT.DICT*`, `FT.SPELLCHECK`, `FT.SUG*`); `FT.PROFILE`; `HIGHLIGHT` and `SUMMARIZE`; `PHONETIC`, `FILTER` and `TEMPORARY` in `FT.CREATE`; `EXPLAINSCORE`; `WITHCURSOR` in `FT.SEARCH`; `HLL` and `HLL_SUM` (`COUNT_DISTINCTISH` is there and exact); `matched_terms()`. They give an error that says so. |
 | **Query language** | Always dialect 2. `DIALECT` 1, 3 and 4 are accepted and change nothing. |
 | **Languages** | Any can be given, but only English words are reduced to their stem. |
 | **Scores** | `BM25STD`, which is the default, `BM25STD.TANH`, `BM25STD.NORM` and `DOCSCORE`. `TFIDF` and the others can only be named in an `FT.AGGREGATE` without scores, as redis-py always does. With a pattern such as `lam*`, a document counts one of its words that fit, and it need not be the one RediSearch takes. |
