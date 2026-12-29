@@ -99,6 +99,12 @@ def test_rules():
         bad(c, "CREATE OR REPLACE TABLE s (a INT)"); eq(c.call("GET", "s"), b"1")
         fails(c.call("GET", "r"), "WRONGTYPE"); fails(c.call("TABLE._CHANGE", "s", 1, "ADD", 0), "WRONGTYPE")
         r = c.call("SQL", "SELECT * FROM sale"); assert "does not exist" in str(r), r
+        # A statement changes one table, and does it by itself.
+        ask(c, "WITH x AS (SELECT 7 AS a) INSERT INTO r (a) SELECT a FROM x"); eq(ask(c, "SELECT count(*) FROM r"), [[2]])
+        bad(c, "WITH x AS (DELETE FROM r RETURNING *) SELECT * FROM x", "ERR Not implemented Error")
+        bad(c, "CREATE TEMP TABLE q AS SELECT 8 AS a; WITH x AS (DELETE FROM q RETURNING *) INSERT INTO r (a) SELECT a FROM x", "ERR Not implemented Error")
+        eq(ask(c, "CREATE TEMP TABLE q AS SELECT 8 AS a; WITH x AS (DELETE FROM q RETURNING *) SELECT a FROM x"), [[8]])
+        ask(c, "CREATE TEMP TABLE q AS SELECT 8 AS a; DELETE FROM q; INSERT INTO q VALUES (9); DELETE FROM r WHERE a = 7; UPDATE r SET b = (SELECT max(a) FROM q)"); eq(ask(c, "FROM r"), [[10, 9, 19]])
         # Half a statement leaves nothing behind.
         bad(c, "INSERT INTO r (a) SELECT CASE WHEN i < 9000 THEN i ELSE error('no')::INT END FROM range(10000) t(i)"); eq(ask(c, "SELECT count(*) FROM r"), [[1]])
 
