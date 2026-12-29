@@ -1,0 +1,411 @@
+/// GROUP BY and aggregates.
+///
+/// Every thread counts for itself, and at the end that is put together. When there turn out to be many groups, that would
+/// mean doing everything twice: from then on rows are sorted into bins by their hash, and each bin belongs to
+/// whoever fills it at the moment.
+namespace sql
+
+const BINS: u64 = 32
+/// With more groups than this it is worth asking whether keys come again at all.
+const MANY: u64 = 20_000
+const LOT: u64 = 4096
+
+@derive(Copy, Eq) enum Course {
+    Plain
+    Once        // DISTINCT: groups by the arguments too, and counts what comes out of that
+    Sorted      // ORDER BY in the aggregates: everything is kept and sorted before
+}
+/// Aggregates that can be worked out together.
+struct Stage {
+    course: Course
+    set: u64 = 0            // which grouping set
+    base: u64               // so many of `xs` are the keys of the groups
+    keys: u64               // with the arguments of DISTINCT
+    xs: Vec<X> = []         // keys, arguments, filters, and what to sort by
+    adds: Vec<Adds> = []
+    only: Option<u64> = .None // a filter for all of it
+    order: Vec<Key> = []    // from `sort_at` on
+    sort_at: u64 = 0
+}
+struct Adds { no: u64, f: Chosen, given: Vec<Given>, from: u64, to: u64, filter: Option<u64> = .None, once: bool = false }
+
+struct Tally { g: Groups, t: Vec<Totals> = [], ids: Vec<u32> = [] }
+struct Crew { made: bool = false, own: Vec<Tally> = [], split: bool = false, lots: Vec<tables.Batch> = [], rows: u64 = 0, load: Load = Load {}, held: u64 = 0, h: Vec<u64> = [] }
+struct Bins { v: Vec<std.sync.Shared<std.sync.Mutex<Tally>>> }
+
+fn stages(p: Plan, seats: [u32]) -> Vec<Stage> fails { tables.Trouble } {
+    let v: Vec<Stage> = []
+    let sets: Vec<Vec<u32>> = if p.sets.len() == 0 { let all: Vec<u32> = []; for i in 0..p.xs.len() { all.push(i.to_u32()) }; let one: Vec<Vec<u32>> = [move all]; one } else { p.sets.clone() }
+    for s in 0..sets.len() {
+        let keys: Vec<X> = []
+        for k in sets[s] { keys.push(p.xs[k.to_u64()].clone()) }
+        let from = v.len()
+        // The first is for everything without DISTINCT and ORDER BY. It is not needed when the first DISTINCT can do that, too.
+        let plain = Stage { course: .Plain, set: s, base: keys.len(), keys: keys.len(), xs: keys.clone() }
+        let simple = false
+        for t in p.totals { if !t.distinct && t.order.is_empty() { simple = true } }
+        for i in 0..p.totals.len() {
+            let t = p.totals[i]
+            if !t.distinct || !t.order.is_empty() { continue }
+            let at: Option<u64> = .None
+            for k in from..v.len() { if v[k].course == .Once && same_all(v[k].xs[keys.len()..v[k].keys], t.args) && v[k].only.is_some() == (t.filter.len() > 0) && (t.filter.is_empty() || v[k].xs[v[k].only ?? 0].same(t.filter[0])) { at = .Some(k) } }
+            if at.is_none() {
+                let st = Stage { course: .Once, set: s, base: keys.len(), keys: keys.len() + t.args.len(), xs: keys.clone() }
+                for a in t.args { st.xs.push(a.clone()) }
+                if t.filter.len() > 0 { st.only = .Some(st.xs.len()); st.xs.push(t.filter[0].clone()) }
+                at = .Some(v.len())
+                v.push(move st)
+            }
+            let g: Vec<Given> = []
+            for a in t.args { g.push(a.given()) }
+            v[at ?? 0].adds.push(Adds { no: i, f: t.f.clone(), given: move g, from: keys.len(), to: keys.len() + t.args.len(), once: true })
+        }
+        let host = from
+        if simple || v.len() == from || v[from].only.is_some() { v.insert(from, move plain) catch { _ => {} } }
+        for i in 0..p.totals.len() {
+            let t = p.totals[i]
+            if t.distinct && t.order.is_empty() { continue }
+            let at = host
+            if t.order.len() > 0 {
+                let there: Option<u64> = .None
+                for k in from..v.len() { if v[k].course == .Sorted && same_keys(v[k].order, t.order) { there = .Some(k) } }
+                if there is .Some(k) { at = k } else { at = v.len(); v.push(Stage { course: .Sorted, set: s, base: keys.len(), keys: keys.len(), xs: keys.clone(), order: t.order.clone() }) }
+            }
+            let g: Vec<Given> = []
+            for a in t.args { g.push(a.given()) }
+            let a = Adds { no: i, f: t.f.clone(), given: move g, from: v[at].xs.len(), to: v[at].xs.len() + t.args.len(), once: t.distinct }
+            for x in t.args { v[at].xs.push(x.clone()) }
+            if t.filter.len() > 0 { a.filter = .Some(v[at].xs.len()); v[at].xs.push(t.filter[0].clone()) }
+            v[at].adds.push(move a)
+        }
+        for k in from..v.len() { if v[k].course == .Sorted { v[k].sort_at = v[k].xs.len(); let o = v[k].order.clone(); for y in move o { v[k].xs.push(y.x.clone()) } } }
+    }
+    for st in mut v { place_all(mut st.xs, seats)? }
+    v
+}
+
+fn Stage.tally(s: Stage, outer: bool) -> Tally fails { tables.Trouble } {
+    let types: Vec<tables.Type> = []
+    for x in s.xs[0..if outer { s.base } else { s.keys }] { types.push(x.type.clone()) }
+    let t = Tally { g: Groups.new(types) }
+    for a in s.adds { if outer || !a.once || s.course == .Sorted { t.t.push(Totals.new(a.f.clone(), a.given)?) } }
+    t
+}
+fn Tally.count(t: Tally) -> u64 { if t.g.keys.len() == 0 { 1 } else { t.g.n } }
+
+/// Adds rows whose keys and arguments are in `v`, in the order of `s.xs`.
+fn Tally.add(mut t: Tally, s: Stage, v: [tables.Col], n: u64, h: [u64], mut m: Moment) fails { tables.Trouble } {
+    if s.keys > 0 { t.g.add_hashed(v[0..s.keys], h, n, mut t.ids) } else if t.ids.len() != n { t.ids = Vec.filled(n, 0) }
+    let groups = t.count()
+    let k: u64 = 0
+    for a in s.adds {
+        if a.once { continue }
+        if a.filter is .Some(f) {
+            let rows: Vec<u32> = []
+            yes_rows(v[f], n, mut rows)
+            let ids: Vec<u32> = Vec.with_capacity(rows.len())
+            for r in rows { ids.push(t.ids[r.to_u64()]) }
+            let args: Vec<tables.Col> = []
+            for c in v[a.from..a.to] { args.push(if c.n == 1 { c.clone() } else { some_rows(c, rows) }) }
+            t.t[k].add(args, ids, groups, mut m)?
+        } else { t.t[k].add(v[a.from..a.to], t.ids, groups, mut m)? }
+        k += 1
+    }
+}
+
+/// The columns as wide as the batch.
+fn widen(mut v: Vec<tables.Col>, k: u64, n: u64) { for i in 0..k { if v[i].n != n { v[i] = spread(std.mem.replace(mut v[i], tables.Col { type: tables.of(.Nothing) }), n) } } }
+
+fn Crew.add(mut c: Crew, s: Stage, bins: Bins, i: u64, mut b: tables.Batch, j: Job, mut h: Hand) fails { tables.Trouble } {
+    let v = lend(s.xs, mut b, j, mut h.m)?
+    let n = b.n
+    if s.course == .Sorted {
+        let o = tables.Batch { n }
+        for x in v { o.cols.push(spread(x.clone(), n)) }
+        c.load.add(i, mut o, j)?
+        back(s.xs, mut v, mut b)
+        return
+    }
+    let cut_down: Vec<tables.Col> = []
+    if s.only is .Some(f) {
+        let rows: Vec<u32> = []
+        yes_rows(v[f], n, mut rows)
+        for x in v { cut_down.push(if x.n == 1 { x.clone() } else { some_rows(x, rows) }) }
+        n = rows.len()
+        if n > 0 { widen(mut cut_down, s.keys, n); c.take_in(s, bins, cut_down, n, j, mut h)? }
+    } else {
+        let wide = true
+        for x in v[0..s.keys] { if x.n != n { wide = false } }
+        if wide { c.take_in(s, bins, v, n, j, mut h)? } else { cut_down = v.clone(); widen(mut cut_down, s.keys, n); c.take_in(s, bins, cut_down, n, j, mut h)? }
+    }
+    back(s.xs, mut v, mut b)
+}
+
+fn Crew.take_in(mut c: Crew, s: Stage, bins: Bins, v: [tables.Col], n: u64, j: Job, mut h: Hand) fails { tables.Trouble } {
+    if s.keys > 0 { hash_rows(v[0..s.keys], n, mut c.h) }
+    if !c.split {
+        if c.own.is_empty() { c.own.push(s.tally(false)?) }
+        c.own[0].add(s, v, n, c.h, mut h.m)?
+        c.rows += n
+        let g = c.own[0].g.n
+        if g * 64 > c.held { let now = c.own[0].g.bytes() + g * 24 * s.adds.len(); if now > c.held { j.hold(now - c.held)?; c.held = now } }
+        if g > MANY && bins.v.len() > 0 && c.rows < g * 3 { c.split = true; for _ in 0..BINS { let b = tables.Batch {}; for x in s.xs { b.cols.push(tables.Col.new(x.type.clone())) }; c.lots.push(move b) } }
+        return
+    }
+    let rows: Vec<Vec<u32>> = Vec.filled(BINS, [])
+    for i in 0..n { rows[c.h[i] >> 59].push(i.to_u32()) }
+    for q in 0..BINS {
+        if rows[q].is_empty() { continue }
+        for k in 0..v.len() { if v[k].n == n { c.lots[q].cols[k].take(v[k], rows[q]) } else { append_col(mut c.lots[q].cols[k], spread(v[k].clone(), rows[q].len())) } }
+        c.lots[q].n += rows[q].len()
+        if c.lots[q].n >= LOT { c.empty_lot(s, bins, q, j, mut h)? }
+    }
+}
+fn Crew.empty_lot(mut c: Crew, s: Stage, bins: Bins, q: u64, j: Job, mut h: Hand) fails { tables.Trouble } {
+    if c.lots[q].n == 0 { return }
+    hash_rows(c.lots[q].cols[0..s.keys], c.lots[q].n, mut c.h)
+    let more = std.sync.Shared.with_mutex(bins.v[q]) { mut t =>
+        let was = t.g.n
+        t.add(s, c.lots[q].cols, c.lots[q].n, c.h, mut h.m)?
+        t.g.n - was
+    }
+    j.hold(more * (32 + 24 * (s.keys + s.adds.len())))?
+    for x in mut c.lots[q].cols { x.clear() }
+    c.lots[q].n = 0
+}
+
+/// Puts what others have seen into the first.
+fn one_tally(move v: Vec<Tally>) -> Option<Tally> fails { tables.Trouble } {
+    let r: Vec<Tally> = []
+    let big: u64 = 0
+    for i in 0..v.len() { if v[i].g.n > v[big].g.n { big = i } }
+    if v.len() > 1 { v.swap(0, big) }
+    for t in move v {
+        if r.is_empty() { r.push(move t); continue }
+        let to: Vec<u32> = [0]
+        if t.g.keys.len() > 0 { r[0].g.add_hashed(t.g.keys, t.g.hash, t.g.n, mut to) }
+        let n = r[0].count()
+        for k in 0..t.t.len() { r[0].t[k].join(t.t[k], to, n)? }
+    }
+    for t in move r { return .Some(move t) }
+    .None
+}
+
+/// What a stage has found: columns for the keys and for its aggregates, with a row for each group.
+struct Found { n: u64, keys: Vec<tables.Col>, cols: Vec<tables.Col> }
+fn Tally.found(move t: Tally) -> Found fails { tables.Trouble } {
+    let n = t.count()
+    let cols: Vec<tables.Col> = []
+    for x in mut t.t { cols.push(x.done(n)?) }
+    let Tally { g, .. } = move t
+    let Groups { keys, .. } = move g
+    Found { n, keys: move keys, cols: move cols }
+}
+
+/// After DISTINCT: the groups that were asked for, made of those that also had the arguments as keys.
+fn Stage.outward(s: Stage, t: Tally, mut m: Moment) -> Tally fails { tables.Trouble } {
+    let r = s.tally(true)?
+    let ids: Vec<u32> = []
+    if s.base > 0 { r.g.add(t.g.keys[0..s.base], t.g.n, mut ids) } else { ids = Vec.filled(t.g.n, 0) }
+    let n = r.count()
+    let k: u64 = 0
+    for i in 0..s.adds.len() { if s.adds[i].once { r.t[i].add(t.g.keys[s.base..s.keys], ids, n, mut m)? } else { r.t[i].join(t.t[k], ids, n)?; k += 1 } }
+    r
+}
+
+/// One bin at the end: what is left in the lots, and what the threads had before they began with bins.
+fn Stage.finish_bin(s: Stage, bin: std.sync.Shared<std.sync.Mutex<Tally>>, crews: [Crew], q: u64, j: Job) -> Result<Tally, tables.Trouble> {
+    try {
+        let m = j.moment.clone()
+        let t = std.sync.Shared.with_mutex(bin) { mut t => std.mem.replace(mut t, Tally { g: Groups.new([]) }) }
+        let h: Vec<u64> = []
+        for c in crews { if c.lots.len() > 0 && c.lots[q].n > 0 { hash_rows(c.lots[q].cols[0..s.keys], c.lots[q].n, mut h); t.add(s, c.lots[q].cols, c.lots[q].n, h, mut m)? } }
+        // First all keys, so that the group behind the last one can take what belongs into other bins.
+        let maps: Vec<Vec<u32>> = []
+        for c in crews {
+            let to: Vec<u32> = []
+            if c.own.len() > 0 {
+                let g = c.own[0].g
+                let rows: Vec<u32> = []
+                for i in 0..g.n { if g.hash[i] >> 59 == q { rows.push(i.to_u32()) } }
+                let keys: Vec<tables.Col> = []
+                for x in g.keys { keys.push(some_rows(x, rows)) }
+                h.clear()
+                for r in rows { h.push(g.hash[r.to_u64()]) }
+                let ids: Vec<u32> = []
+                t.g.add_hashed(keys, h, rows.len(), mut ids)
+                to = Vec.filled(g.n, NOWHERE)
+                for i in 0..rows.len() { to[rows[i].to_u64()] = ids[i] }
+            }
+            maps.push(move to)
+        }
+        let last = t.g.n.to_u32()
+        for i in 0..crews.len() {
+            if maps[i].is_empty() { continue }
+            for x in mut maps[i] { if x == NOWHERE { x = last } }
+            for k in 0..t.t.len() { t.t[k].join(crews[i].own[0].t[k], maps[i], t.g.n + 1)? }
+        }
+        if s.course == .Once { s.outward(t, mut m)? } else { t }
+    }
+}
+
+/// All groups of a stage. Those in different entries of the answer are different.
+fn Stage.finish(s: Stage, move crews: Vec<Crew>, bins: Bins, j: Job) -> Vec<Found> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if s.course == .Sorted {
+        let loads: Vec<Load> = []
+        for c in move crews { loads.push(move c.load) }
+        return [s.in_turn(in_order(move loads), j)?.found()?]
+    }
+    let split = false
+    let most: u64 = 0
+    for c in crews { if c.split { split = true }; if c.own.len() > 0 { most = std.num.max(most, c.own[0].g.n) } }
+    let tallies: Vec<Tally> = []
+    if split || (most > MANY && bins.v.len() > 0) {
+        let q: Vec<u64> = []
+        for i in 0..BINS { q.push(i) }
+        let filled = std.tasks.par_map_dynamic(q, 1) { q => s.finish_bin(bins.v[q], crews, q, j) }
+        for r in move filled { tallies.push(r?) }
+        if s.course == .Plain { let v: Vec<Found> = []; for t in move tallies { if t.g.n > 0 { v.push(t.found()?) } }; return move v }
+    } else {
+        for c in move crews { for t in move c.own { tallies.push(move t) } }
+        if s.course == .Once { if one_tally(move tallies)? is .Some(t) { let m = j.moment.clone(); tallies = [s.outward(t, mut m)?] } else { tallies = [] } }
+    }
+    let t = one_tally(move tallies)? ?? s.tally(true)?
+    [t.found()?]
+}
+
+/// Aggregates that care for the order: sorted, and then one after the other.
+fn Stage.in_turn(s: Stage, heap: Vec<tables.Batch>, j: Job) -> Tally needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let t = s.tally(false)?
+    let m = j.moment.clone()
+    let by: Vec<Sorter> = []
+    for i in 0..s.order.len() { by.push(Sorter { col: s.sort_at + i, down: s.order[i].down, null_first: s.order[i].null_first }) }
+    let ids = sorted(heap, by, j)?
+    let once: Vec<Groups> = []
+    for a in s.adds { let types: Vec<tables.Type> = [tables.of(.I64)]; for x in s.xs[a.from..a.to] { types.push(x.type.clone()) }; once.push(Groups.new(types)) }
+    let h: Vec<u64> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        alive()?
+        let rows = ids[at..std.num.min(at + tables.ROWS, ids.len())]
+        at += rows.len()
+        let v: Vec<tables.Col> = []
+        for c in 0..s.sort_at { v.push(gather(heap, c, rows, s.xs[c].type)) }
+        hash_rows(v[0..s.keys], rows.len(), mut h)
+        if s.keys > 0 { t.g.add_hashed(v[0..s.keys], h, rows.len(), mut t.ids) } else { t.ids = Vec.filled(rows.len(), 0) }
+        let n = t.count()
+        for k in 0..s.adds.len() {
+            let a = s.adds[k]
+            let sel: Vec<u32> = []
+            if a.filter is .Some(f) { yes_rows(v[f], rows.len(), mut sel) } else { for i in 0..rows.len() { sel.push(i.to_u32()) } }
+            if a.once {
+                let ints: Vec<i64> = []
+                for i in sel { ints.push(t.ids[i.to_u64()].to_i64()) }
+                let keys: Vec<tables.Col> = [tables.Col { type: tables.of(.I64), n: sel.len(), ints: move ints }]
+                for c in v[a.from..a.to] { keys.push(some_rows(c, sel)) }
+                let was = once[k].n
+                let to: Vec<u32> = []
+                once[k].add(keys, sel.len(), mut to)
+                let seen: Vec<bool> = Vec.filled(once[k].n - was, false)
+                let left: Vec<u32> = []
+                for i in 0..sel.len() { if to[i].to_u64() >= was && !seen[to[i].to_u64() - was] { seen[to[i].to_u64() - was] = true; left.push(sel[i]) } }
+                sel = move left
+            }
+            let g: Vec<u32> = []
+            for i in sel { g.push(t.ids[i.to_u64()]) }
+            let args: Vec<tables.Col> = []
+            for c in v[a.from..a.to] { args.push(some_rows(c, sel)) }
+            t.t[k].add(args, g, n, mut m)?
+        }
+    }
+    t
+}
+
+/// Every group with its values: first the keys, then the aggregates, then GROUPING.
+fn Pipe.group(p: Pipe, node: Plan, seats: [u32], j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let st = stages(node, seats)?
+    let fresh: Vec<Vec<Tally>> = []
+    for s in st { let v: Vec<Tally> = []; if s.course != .Sorted && s.keys > 0 && j.width > 1 && p.parts > 1 { for _ in 0..BINS { v.push(s.tally(false)?) } }; fresh.push(move v) }
+    let bins: Vec<Bins> = Vec.new_linear()
+    for f in move fresh { let v: Vec<std.sync.Shared<std.sync.Mutex<Tally>>> = Vec.new_linear(); for t in move f { v.push_linear(std.sync.Shared.new_mutex(move t)) }; bins.push_linear(Bins { v: move v }) }
+    let r = try p.group_into(node, st, bins, j)
+    bins.drain_with { move b => let Bins { v } = move b; v.drain_with { move s => std.sync.Shared.release_mutex(move s) } }
+    r?
+}
+fn Pipe.group_into(p: Pipe, node: Plan, st: [Stage], bins: Vec<Bins>, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let line = Line.new(p)
+    let work = std.tasks.run_workers(j.crew(p)) { k => line.end(try {
+        let c: Vec<Crew> = []
+        for _ in st { c.push(Crew {}) }
+        let h = Hand.new(j, k)
+        while line.take() is .Some(i) {
+            p.part(i, j, mut h, { mut b, mut h => try {
+                if b.n > 0 { let was = h.turn(j, node.number); for k in 0..st.len() { c[k].add(st[k], bins[k], i, mut b, j, mut h)? }; let _ = h.turn(j, was) }
+                line.on()
+            } })?
+        }
+        let _ = h.turn(j, 0)
+        c
+    }) }
+    let crews = all_well(move work)?
+    let by: Vec<Vec<Crew>> = []
+    for _ in st { by.push([]) }
+    for c in move crews { let k: u64 = 0; for x in move c { by[k].push(move x); k += 1 } }
+    let done: Vec<Vec<Found>> = []
+    let k: u64 = 0
+    for c in move by { done.push(st[k].finish(move c, bins[k], j)?); k += 1 }
+    let r: Vec<tables.Batch> = []
+    let sets = std.num.max(node.sets.len(), 1)
+    for set in 0..sets {
+        let mine: Vec<u64> = []
+        for k in 0..st.len() { if st[k].set == set { mine.push(k) } }
+        let first = std.mem.replace(mut done[mine[0]], [])
+        if mine.len() > 1 { first = [combine(move first, st, mine, done)?] }
+        for f in move first {
+            let cols: Vec<tables.Col> = []
+            let had: Vec<u32> = if node.sets.len() > 0 { node.sets[set].clone() } else { let all: Vec<u32> = []; for i in 0..node.xs.len() { all.push(i.to_u32()) }; all }
+            for i in 0..node.xs.len() { if had.find_index({ x => x.to_u64() == i }) is .Some(at) { cols.push(f.keys[at].clone()) } else { cols.push(no_values(node.xs[i].type.clone(), f.n)) } }
+            // The aggregates come stage by stage: back to the order of the plan.
+            let order: Vec<u64> = []
+            for k in mine { for a in st[k].adds { order.push(a.no) } }
+            for i in 0..node.totals.len() { for q in 0..order.len() { if order[q] == i { cols.push(std.mem.replace(mut f.cols[q], tables.Col { type: tables.of(.Nothing) })) } } }
+            for g in node.grouping { let x: i64 = 0; for k in g { x = x * 2 + if had.contains(k) { 0 } else { 1 } }; cols.push(tables.Col { type: tables.of(.I64), n: f.n, ints: Vec.filled(f.n, x) }) }
+            r.append_move(slices_of(move cols, f.n))
+        }
+    }
+    for b in r { j.hold(batch_bytes(b))? }
+    r
+}
+
+/// The groups of the first stage, with the aggregates of the others put to them.
+fn combine(move first: Vec<Found>, st: [Stage], mine: [u64], done: [Vec<Found>]) -> Found fails { tables.Trouble } {
+    let g: Vec<Groups> = []
+    let r: Vec<Found> = []
+    let to: Vec<u32> = []
+    for f in move first {
+        if r.is_empty() { let types: Vec<tables.Type> = []; for c in f.keys { types.push(c.type.clone()) }; let x = Groups.new(types); if f.keys.len() > 0 { x.add(f.keys, f.n, mut to) }; g.push(move x); r.push(move f); continue }
+        g[0].add(f.keys, f.n, mut to)
+        for i in 0..f.cols.len() { append_col(mut r[0].cols[i], f.cols[i]) }
+        for i in 0..f.keys.len() { append_col(mut r[0].keys[i], f.keys[i]) }
+        r[0].n += f.n
+    }
+    if r.is_empty() { let s = st[mine[0]]; let t = Tally { g: Groups.new([]) }; let x = Found { n: 0, keys: [], cols: [] }; for k in 0..s.base { x.keys.push(tables.Col.new(s.xs[k].type.clone())) }; for a in s.adds { x.cols.push(tables.Col.new(a.f.gives.clone())) }; g.push(move t.g); r.push(move x) }
+    for k in mine[1..] {
+        let s = st[k]
+        // An aggregate that has seen nothing goes where a group had no rows for it.
+        let empty = s.tally(true)?
+        let cols: Vec<tables.Col> = []
+        for x in mut empty.t { cols.push(x.done(1)?) }
+        let map: Vec<u32> = Vec.filled(r[0].n, 0)
+        let at: u32 = 1
+        for f in done[k] {
+            if f.keys.len() == 0 { to = [0] } else { g[0].find(f.keys, f.n, mut to) }
+            for i in 0..f.n { if to[i] != NOWHERE { map[to[i].to_u64()] = at + i.to_u32() } }
+            for i in 0..cols.len() { append_col(mut cols[i], f.cols[i]) }
+            at += f.n.to_u32()
+        }
+        for c in move cols { r[0].cols.push(pick_rows(move c, map)) }
+    }
+    for f in move r { return move f }
+    fail no("INTERNAL Error: no groups")
+}

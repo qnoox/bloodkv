@@ -1,0 +1,120 @@
+/// Plans as text: EXPLAIN and EXPLAIN ANALYZE.
+namespace sql
+
+/// An expression, for people.
+pub fn X.show(x: X) -> str { let o = std.bytes.Bytes.new(); x.write(mut o, 0); std.text.from_utf8_lossy(o) }
+fn list_x(v: [X], mut o: std.bytes.Bytes, deep: u32) { for i in 0..v.len() { if i > 0 { o.push_str(", ") }; if i >= 20 { o.push_str("... ${v.len()} in all"); break }; v[i].write(mut o, deep) } }
+fn X.write(x: X, mut o: std.bytes.Bytes, deep: u32) {
+    if deep > 30 { o.push_str("..."); return }
+    let d = deep + 1
+    match x.op {
+        .Col => o.push_str(if x.name.is_empty() { "#${x.id}" } else { x.name })
+        .Const => { if x.v is .Null { o.push_str("NULL") } else { let t = value_name(x.v, x.type); if t.len() > 200 { o.push_str("...") } else if is_number(x.type.kind) || x.type.kind == .Bool { o.push_str(t) } else { o.push_str("'$t'") } } }
+        .Call => {
+            let n = if x.f.is_empty() { x.name.clone() } else { x.f[0].name.clone() }
+            let c: [u8] = n
+            if x.kids.len() == 2 && c.len() > 0 && !std.text.is_ascii_alpha(c[0]) && c[0] != '_' { o.push_str("("); x.kids[0].write(mut o, d); o.push_str(" $n "); x.kids[1].write(mut o, d); o.push_str(")") } else { o.push_str("$n("); list_x(x.kids, mut o, d); o.push_str(")") }
+        }
+        .Cast => { o.push_str(if x.soft { "TRY_CAST(" } else { "CAST(" }); x.kids[0].write(mut o, d); o.push_str(" AS ${x.type.text()})") }
+        .And | .Or => { o.push_str("("); for i in 0..x.kids.len() { if i > 0 { o.push_str(if x.op == .And { " AND " } else { " OR " }) }; if i > 20 { o.push_str("..."); break }; x.kids[i].write(mut o, d) }; o.push_str(")") }
+        .Not => { o.push_str("(NOT "); x.kids[0].write(mut o, d); o.push_str(")") }
+        .IsNull => { o.push_str("("); x.kids[0].write(mut o, d); o.push_str(" IS NULL)") }
+        .NotNull => { o.push_str("("); x.kids[0].write(mut o, d); o.push_str(" IS NOT NULL)") }
+        .Case => { o.push_str("CASE"); let i: u64 = 0; while i + 1 < x.kids.len() { o.push_str(" WHEN "); x.kids[i].write(mut o, d); o.push_str(" THEN "); x.kids[i + 1].write(mut o, d); i += 2 }; if i < x.kids.len() { o.push_str(" ELSE "); x.kids[i].write(mut o, d) }; o.push_str(" END") }
+        .Coalesce => { o.push_str("COALESCE("); list_x(x.kids, mut o, d); o.push_str(")") }
+        .In => { x.kids[0].write(mut o, d); o.push_str(" IN ("); list_x(x.kids[1..], mut o, d); o.push_str(")") }
+        .List => { o.push_str("["); list_x(x.kids, mut o, d); o.push_str("]") }
+        .Record => { o.push_str("{"); list_x(x.kids, mut o, d); o.push_str("}") }
+        .Total => o.push_str(x.totals[0].show())
+        _ => { o.push_str("${x.name}("); list_x(x.kids, mut o, d); o.push_str(")") }
+    }
+}
+fn Total.show(t: Total) -> str {
+    let o = std.bytes.Bytes.new()
+    o.push_str("${t.f.name}(${if t.distinct { "DISTINCT " } else { "" }}")
+    list_x(t.args, mut o, 1)
+    if t.order.len() > 0 { o.push_str(" ORDER BY ${keys_text(t.order)}") }
+    o.push_str(")")
+    if t.filter.len() > 0 { o.push_str(" FILTER (WHERE "); list_x(t.filter, mut o, 1); o.push_str(")") }
+    std.text.from_utf8_lossy(o)
+}
+fn keys_text(v: [Key]) -> str { let l: Vec<str> = []; for k in v { l.push("${k.x.show()} ${if k.down { "DESC" } else { "ASC" }}${if k.null_first { " NULLS FIRST" } else { "" }}") }; join_with(l, ", ") }
+fn texts(v: [X]) -> Vec<str> { let l: Vec<str> = []; for x in v { l.push(x.show()) }; l }
+
+/// What a step is called, and what is to be said about it.
+fn Plan.title(p: Plan) -> (str, Vec<str>) {
+    let v: Vec<str> = []
+    let name = match p.op {
+        .One => "DUMMY_SCAN"
+        .Empty => "EMPTY_RESULT"
+        .Scan | .Mine => { v.push("Table: ${p.name}"); let c: Vec<str> = []; for s in p.out { c.push(s.name.clone()) }; if c.len() > 0 { v.push("Projections: ${join_with(c, ", ")}") }; for l in p.limits { let i = p.want.find_index({ w => w == l.col }) ?? continue; if i >= p.out.len() { continue }; if !(l.low is .Null) { v.push("Filters: ${p.out[i].name} >= ${value_name(l.low, p.out[i].type)}") }; if !(l.high is .Null) { v.push("Filters: ${p.out[i].name} <= ${value_name(l.high, p.out[i].type)}") } }; "SEQ_SCAN" }
+        .Known => "COLUMN_DATA_SCAN"
+        .Values => { v.push("${p.rows.len()} rows"); "VALUES" }
+        .Filter => { v = texts(p.xs); "FILTER" }
+        .Project => { v = texts(p.xs); "PROJECTION" }
+        .Join => {
+            v.push("Join Type: ${match p.how { .Inner => "INNER", .Left => "LEFT", .Right => "RIGHT", .Full => "FULL", .Semi => "SEMI", .Anti => "ANTI", .Mark => "MARK", .Single => "SINGLE", .RightSemi => "RIGHT_SEMI", .RightAnti => "RIGHT_ANTI" }}")
+            for t in texts(p.on) { v.push("Conditions: $t") }
+            if p.on.is_empty() { "CROSS_PRODUCT" } else if p.on.any({ x => is_same(x) }) { "HASH_JOIN" } else { "NESTED_LOOP_JOIN" }
+        }
+        .Asof => { for t in texts(p.on) { v.push("Conditions: $t") }; "ASOF_JOIN" }
+        .Beside => "POSITIONAL_JOIN"
+        .Group => { if p.xs.len() > 0 { v.push("Groups: ${join_with(texts(p.xs), ", ")}") }; for t in p.totals { v.push("Aggregates: ${t.show()}") }; if p.sets.len() > 1 { v.push("Grouping sets: ${p.sets.len()}") }; if p.xs.is_empty() && p.sets.len() < 2 { "UNGROUPED_AGGREGATE" } else { "HASH_GROUP_BY" } }
+        .Window => { for w in p.wins { v.push("${if w.total.len() > 0 { w.total[0].show() } else { w.name }} OVER (${if w.split.len() > 0 { "PARTITION BY ${join_with(texts(w.split), ", ")} " } else { "" }}${if w.order.len() > 0 { "ORDER BY ${keys_text(w.order)}" } else { "" }})") }; "WINDOW" }
+        .Sort => { v.push(keys_text(p.keys)); if p.count is .Some(n) { v.push("Top: $n"); "TOP_N" } else { "ORDER_BY" } }
+        .Limit => { if p.count is .Some(n) { v.push("Limit: $n") }; if p.skip > 0 { v.push("Offset: ${p.skip}") }; "LIMIT" }
+        .Pick => { v = texts(p.xs); "DISTINCT_ON" }
+        .Union => "UNION"
+        .Except => "EXCEPT"
+        .Intersect => "INTERSECT"
+        .With => { v.push("CTE: ${p.table}"); "CTE" }
+        .Read => { v.push("CTE: ${p.table}"); "CTE_SCAN" }
+        .Loop => "RECURSIVE_CTE"
+        .Unnest => { v = texts(p.xs); "UNNEST" }
+        .Series => { v = texts(p.xs); "GENERATE_SERIES" }
+        .Number => "ROW_NUMBER"
+        .Sample => { v.push(p.way.clone()); "SAMPLE" }
+        .Check => "SINGLE_ROW_CHECK"
+    }
+    (name, move v)
+}
+fn is_same(x: X) -> bool { x.op == .Call && x.f.len() > 0 && (x.f[0].name == "=" || x.f[0].name == "is_not_distinct_from") }
+
+/// The steps, those that a step reads from behind it and further to the right.
+fn Plan.sketch(p: Plan, j: Job, deep: u64, mut o: std.bytes.Bytes) {
+    let (name, more) = p.title()
+    for _ in 0..deep { o.push_str("  ") }
+    o.push_str(name)
+    let k = p.number.to_u64()
+    if j.watch && k > 0 && k < j.rows.len() { o.push_str("  (${j.rows[k].load(.Relaxed)} rows, ${ms_text(j.time[k].load(.Relaxed))})") } else if p.size > 0.0 { o.push_str("  (~${p.size.round().to_u64()} rows)") }
+    o.push_str("\n")
+    for m in more { if m.is_empty() { continue }; for _ in 0..deep { o.push_str("  ") }; o.push_str("  · $m\n") }
+    if deep < 200 { for c in p.kids { c.sketch(j, deep + 1, mut o) } }
+}
+fn ms_text(us: i64) -> str { let t = std.num.max(us, 0) / 10; "${t / 100}.${(t / 10) % 10}${t % 10}ms" }
+fn Plan.count_steps(mut p: Plan, mut n: u32) { p.number = n; n += 1; for k in mut p.kids { k.count_steps(mut n) } }
+
+fn Base.explain(mut b: Base, of: Statement, analyze: bool) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let q = match of { .Ask { q } => q.clone(), .MakeTable { from, .. } => from.clone() ?? fail no("Not implemented Error: EXPLAIN for this statement"), .Insert { from, .. } => from.clone() ?? fail no("Not implemented Error: EXPLAIN for this statement"), .CopyTo { q, .. } => q.clone(), .Execute { name, .. } => { let i = b.ready.find_index({ r => same_name(r.0, name) }) ?? fail no("Binder Error: Prepared statement \"$name\" does not exist"); match b.ready[i].1.clone() { .Ask { q } => q.clone(), _ => fail no("Not implemented Error: EXPLAIN for this statement") } }, _ => fail no("Not implemented Error: EXPLAIN for this statement") }
+    let p = b.planned(q)?
+    let text = std.bytes.Bytes.new()
+    if analyze {
+        let n: u32 = 1
+        p.count_steps(mut n)
+        b.job.rows = []
+        b.job.time = []
+        for _ in 0..n { b.job.rows.push(std.sync.Atomic.new(0u64)); b.job.time.push(std.sync.Atomic.new(0i64)) }
+        b.job.watch = true
+        let from = Data.now()
+        let r = try { let l = b.job.pipe(p.clone())?; let g = Goal {}; flow(l, b.job, mut g)? }
+        let took = Data.now() - from
+        if r is .Err(e) { b.job.watch = false; fail e.clone() }
+        text.push_str("Total Time: ${ms_text(took)}\n")
+    }
+    p.sketch(b.job, 0, mut text)
+    b.job.watch = false
+    let s = Sheet.new("explain_key explain_value")
+    s.line([vt(if analyze { "analyzed_plan" } else { "physical_plan" }), vt(std.text.from_utf8_lossy(text))])
+    let (f, v) = s.done()
+    b.tell(f, v)?
+}

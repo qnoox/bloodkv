@@ -1,0 +1,381 @@
+/// What is to be done for a question: a tree of steps, and in them expressions whose names and types are known.
+///
+/// Every column that comes up anywhere has a number of its own (`id`), so steps can be moved about freely. Only when the
+/// plan is done do the numbers become places in what goes into a step (see `place`).
+namespace sql
+
+@derive(Copy, Eq) pub enum Xop {
+    Col         // a column, by `id`
+    Const       // `v`
+    Call        // `f` of `kids`
+    Cast        // `kids[0]` as `type`; `soft` for TRY_CAST
+    And, Or     // any number of kids
+    Not, IsNull, NotNull
+    Case        // when, then, when, then, ..., else
+    Coalesce    // the first that has a value
+    In          // the first of `kids` in the others, which are constants
+    Lambda      // `name` (list_transform, list_filter, list_reduce) of `kids[0]`; `body` with `ids` as its parameters; the other kids are what it takes along
+    List        // [a, b]
+    Record      // {'a': a}; the names are those of `type`
+    Next        // nextval and currval; `name` is the sequence
+    // The rest is gone once a query is bound.
+    Total       // an aggregate: `totals[0]`
+    Win         // a window function: `wins[0]`
+    Unnest      // `kids[0]`; `id` is how deep
+    One         // a query as a value: `plan[0]`
+    Exists      // whether `plan[0]` has rows
+    Any         // whether `kids` are in `plan[0]`
+    Grouping    // GROUPING(a, b)
+    Spread      // *COLUMNS(...): stands for its kids, one after the other
+}
+
+pub struct X {
+    op: Xop
+    type: tables.Type
+    kids: Vec<X> = []
+    id: u32 = 0
+    v: tables.Value = .Null
+    f: Vec<Chosen> = []
+    soft: bool = false
+    literal: bool = false       // stands in the text as it is, so it may still become something else
+    name: str = ""
+    ids: Vec<u32> = []
+    body: Vec<X> = []
+    totals: Vec<Total> = []
+    wins: Vec<Win> = []
+    plan: Vec<Plan> = []
+    set: Vec<Among> = []        // In: the constants, once it runs
+    at: u32 = 0
+}
+
+/// A column that comes out of a step.
+pub struct Slot { id: u32, name: str = "", type: tables.Type }
+pub struct Key { x: X, down: bool = false, null_first: bool = false }
+pub struct Total { f: Chosen, args: Vec<X>, distinct: bool = false, order: Vec<Key> = [], filter: Vec<X> = [] }
+
+pub struct Win {
+    name: str                   // row_number and its like; empty when it is an aggregate
+    total: Vec<Total> = []
+    args: Vec<X> = []
+    split: Vec<X> = []
+    order: Vec<Key> = []
+    unit: Unit = .Range
+    from: Side = .First
+    to: Side = .Here
+    from_x: Vec<X> = []
+    to_x: Vec<X> = []
+    leave: Leave = .Nobody
+    skip_null: bool = false
+    type: tables.Type
+    arg_order: Vec<Key> = []    // ORDER BY among the arguments
+}
+@derive(Copy, Eq) pub enum Side { First, Before, Here, After, Last }
+
+@derive(Copy, Eq) pub enum Meet { Inner, Left, Right, Full, Semi, Anti, Mark, Single, RightSemi, RightAnti }
+
+@derive(Copy, Eq) pub enum Op {
+    One         // a single row without columns
+    Empty
+    Scan        // a table that `Data` has found: `table`, `want`
+    Mine        // a table of our own: `table` is its place, `want`
+    Known       // rows that are known already: `heap`
+    Values      // for every row that comes in, one for each of `rows`
+    Filter      // all of `xs`
+    Project     // `xs`
+    Join        // `on`
+    Asof        // `on`, the last of which is not an equality
+    Beside
+    Group       // `xs` are the keys, then `totals`; `sets` for grouping sets
+    Window
+    Sort        // `keys`; with `count` only the first ones
+    Limit
+    Pick        // DISTINCT ON: the first row for each `xs`, in the order of `keys`
+    Union       // all kids, one after the other
+    Except, Intersect
+    With        // `kids[0]` is kept as number `table` while `kids[1]` runs
+    Read        // what has been kept as `table`
+    Loop        // a recursive CTE: `kids[0]` and then `kids[1]` until nothing new comes
+    Unnest      // for every row, one for each element of the lists `xs`
+    Series      // for every row, one for each value from `xs[0]` to `xs[1]` by `xs[2]`
+    Number      // a column that counts
+    Sample
+    Check       // at most one row, or an error
+}
+
+pub struct Plan {
+    op: Op
+    out: Vec<Slot> = []
+    kids: Vec<Plan> = []
+    xs: Vec<X> = []
+    on: Vec<X> = []
+    how: Meet = .Inner
+    rows: Vec<Vec<X>> = []
+    keys: Vec<Key> = []
+    totals: Vec<Total> = []
+    sets: Vec<Vec<u32>> = []        // which of the keys count, for each grouping set
+    grouping: Vec<Vec<u32>> = []    // GROUPING(...): which keys
+    wins: Vec<Win> = []
+    table: u64 = 0
+    want: Vec<u64> = []
+    limits: Vec<tables.Limit> = []
+    heap: Vec<tables.Batch> = []
+    parts: u64 = 1
+    size: f64 = 0.0                 // how many rows there may be
+    count: Option<u64> = .None      // LIMIT; for Limit and Sort
+    skip: u64 = 0
+    count_x: Vec<X> = []            // LIMIT and OFFSET that are only known when it runs
+    skip_x: Vec<X> = []
+    percent: bool = false
+    all: bool = true                // UNION ALL and its like
+    name: str = ""                  // for EXPLAIN
+    by: Vec<u32> = []               // Loop: USING KEY
+    deep: bool = false              // Unnest: a list that is empty still gives a row (LEFT JOIN)
+    number: u32 = 0                 // for EXPLAIN ANALYZE
+    way: str = ""                   // Sample
+    seed: Option<i64> = .None
+}
+
+pub fn no(m: str) -> tables.Trouble { tables.Trouble { msg: m.clone() } }
+
+pub fn X.col(s: Slot) -> X { X { op: .Col, id: s.id, type: s.type.clone(), name: s.name.clone() } }
+pub fn X.lit(move v: tables.Value, move type: tables.Type) -> X { X { op: .Const, v: move v, type: move type } }
+pub fn X.bool(v: bool) -> X { X.lit(.Int { v: if v { 1 } else { 0 } }, tables.of(.Bool)) }
+pub fn X.int(v: i64) -> X { X.lit(.Int { v }, tables.of(.I64)) }
+pub fn X.of(op: Xop, move kids: Vec<X>, move type: tables.Type) -> X { X { op, kids: move kids, type: move type } }
+pub fn X.given(x: X) -> Given { Given { type: x.type.clone(), v: if x.op == .Const { .Some(x.v.clone()) } else { .None }, literal: x.literal } }
+
+/// The call of a function or operator that must exist, with its arguments cast to what it takes.
+pub fn X.call(name: str, move args: Vec<X>) -> X fails { tables.Trouble } {
+    let g: Vec<Given> = []
+    for a in args { g.push(a.given()) }
+    let f = choose(name, g)? ?? fail no("Catalog Error: Scalar Function with name $name does not exist!")
+    X.apply(move f, move args)
+}
+pub fn X.apply(move f: Chosen, move args: Vec<X>) -> X {
+    let v: Vec<X> = []
+    let i: u64 = 0
+    for a in move args { if i < f.args.len() { v.push(a.to(f.args[i])) } else { v.push(move a) }; i += 1 }
+    let type = f.gives.clone()
+    X { op: .Call, name: f.name.clone(), kids: move v, f: [move f], type: move type }
+}
+/// As another type, if it is not that already.
+pub fn X.to(move x: X, t: tables.Type) -> X {
+    if x.type == t { return move x }
+    if x.op == .Const && x.v is .Null { return X { type: t.clone(), literal: false, ..move x } }
+    X { op: .Cast, at: x.at, type: t.clone(), kids: [move x] }
+}
+pub fn X.and(move v: Vec<X>) -> X { if v.len() > 1 { return X.of(.And, move v, tables.of(.Bool)) }; for x in move v { return move x }; X.bool(true) }
+pub fn X.not(move x: X) -> X { X.of(.Not, [move x], tables.of(.Bool)) }
+
+/// Whether two say the same.
+pub fn X.same(a: X, b: X) -> bool {
+    if a.op != b.op || a.id != b.id || a.soft != b.soft || a.kids.len() != b.kids.len() || a.type != b.type { return false }
+    if a.op == .Const { return same_value(a.v, b.v) }
+    if a.op == .One || a.op == .Exists || a.op == .Any { return same_all(a.kids, b.kids) }      // they have a number each
+    if a.op == .Total && !a.totals[0].same(b.totals[0]) { return false }
+    if a.op == .Win { return a.wins[0].same(b.wins[0]) }
+    if a.op == .Lambda && (a.name != b.name || !same_lambda(a, b)) { return false }
+    if a.op == .Next { return false }
+    if a.f.len() != b.f.len() || (a.f.len() > 0 && (a.f[0].id != b.f[0].id || a.f[0].name != b.f[0].name || !a.f[0].fixed)) { return false }
+    for i in 0..a.kids.len() { if !a.kids[i].same(b.kids[i]) { return false } }
+    true
+}
+fn same_lambda(a: X, b: X) -> bool {
+    if a.ids.len() != b.ids.len() || a.body.len() != b.body.len() { return false }
+    for i in 0..a.body.len() {
+        let y = b.body[i].clone()
+        for j in 0..a.ids.len() { y.swap(b.ids[j], a.ids[j]) }
+        if !a.body[i].same(y) { return false }
+    }
+    true
+}
+pub fn same_all(a: [X], b: [X]) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if !a[i].same(b[i]) { return false } }; true }
+fn same_keys(a: [Key], b: [Key]) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if a[i].down != b[i].down || a[i].null_first != b[i].null_first || !a[i].x.same(b[i].x) { return false } }; true }
+pub fn Total.same(a: Total, b: Total) -> bool { a.f.id == b.f.id && a.f.name == b.f.name && a.distinct == b.distinct && same_all(a.args, b.args) && same_all(a.filter, b.filter) && same_keys(a.order, b.order) }
+pub fn Win.same(a: Win, b: Win) -> bool {
+    if a.name != b.name || a.total.len() != b.total.len() || a.unit != b.unit || a.from != b.from || a.to != b.to || a.leave != b.leave || a.skip_null != b.skip_null { return false }
+    if a.total.len() > 0 && !a.total[0].same(b.total[0]) { return false }
+    same_all(a.args, b.args) && same_all(a.split, b.split) && same_all(a.from_x, b.from_x) && same_all(a.to_x, b.to_x) && same_keys(a.order, b.order) && same_keys(a.arg_order, b.arg_order)
+}
+pub fn same_value(a: tables.Value, b: tables.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Int { v }, .Int { v: w }) => v == w
+        (.Wide { v }, .Wide { v: w }) => v == w
+        (.Real { v }, .Real { v: w }) => v == w
+        (.Text { v }, .Text { v: w }) => std.slice.eq(v, w)
+        (.Many { v }, .Many { v: w }) => { if v.len() != w.len() { return false }; for i in 0..v.len() { if !same_value(v[i], w[i]) { return false } }; true }
+        _ => false
+    }
+}
+
+/// Calls `f` for every expression directly in this one, also in aggregates and windows, but not in queries.
+pub fn X.each(x: X, f: X -> ()) {
+    for k in x.kids { f(k) }
+    for k in x.body { f(k) }
+    for t in x.totals { t.each(f) }
+    for w in x.wins { w.each(f) }
+}
+pub fn Total.each(t: Total, f: X -> ()) { for k in t.args { f(k) }; for k in t.filter { f(k) }; for k in t.order { f(k.x) } }
+pub fn Win.each(w: Win, f: X -> ()) {
+    for t in w.total { t.each(f) }
+    for k in w.args { f(k) }
+    for k in w.split { f(k) }
+    for k in w.order { f(k.x) }
+    for k in w.arg_order { f(k.x) }
+    for k in w.from_x { f(k) }
+    for k in w.to_x { f(k) }
+}
+pub fn X.each_mut(mut x: X, f: (mut X) -> ()) {
+    for k in mut x.kids { f(mut k) }
+    for k in mut x.body { f(mut k) }
+    for t in mut x.totals { t.each_mut(f) }
+    for w in mut x.wins { w.each_mut(f) }
+}
+pub fn Total.each_mut(mut t: Total, f: (mut X) -> ()) { for k in mut t.args { f(mut k) }; for k in mut t.filter { f(mut k) }; for k in mut t.order { f(mut k.x) } }
+pub fn Win.each_mut(mut w: Win, f: (mut X) -> ()) {
+    for t in mut w.total { t.each_mut(f) }
+    for k in mut w.args { f(mut k) }
+    for k in mut w.split { f(mut k) }
+    for k in mut w.order { f(mut k.x) }
+    for k in mut w.arg_order { f(mut k.x) }
+    for k in mut w.from_x { f(mut k) }
+    for k in mut w.to_x { f(mut k) }
+}
+/// The expressions of a step itself, without those of its kids.
+pub fn Plan.each(p: Plan, f: X -> ()) {
+    for k in p.xs { f(k) }
+    for k in p.on { f(k) }
+    for r in p.rows { for k in r { f(k) } }
+    for k in p.keys { f(k.x) }
+    for t in p.totals { t.each(f) }
+    for w in p.wins { w.each(f) }
+    for k in p.count_x { f(k) }
+    for k in p.skip_x { f(k) }
+}
+pub fn Plan.each_mut(mut p: Plan, f: (mut X) -> ()) {
+    for k in mut p.xs { f(mut k) }
+    for k in mut p.on { f(mut k) }
+    for r in mut p.rows { for k in mut r { f(mut k) } }
+    for k in mut p.keys { f(mut k.x) }
+    for t in mut p.totals { t.each_mut(f) }
+    for w in mut p.wins { w.each_mut(f) }
+    for k in mut p.count_x { f(mut k) }
+    for k in mut p.skip_x { f(mut k) }
+}
+
+/// A set of column numbers.
+pub struct Ids { bits: Vec<u64> = [] }
+pub fn Ids.has(s: Ids, id: u32) -> bool { let w = id.to_u64() >> 6; w < s.bits.len() && (s.bits[w] >> (id & 63)) & 1 != 0 }
+pub fn Ids.add(mut s: Ids, id: u32) { let w = id.to_u64() >> 6; while s.bits.len() <= w { s.bits.push(0) }; s.bits[w] = s.bits[w] | (1u64 << (id & 63)) }
+pub fn Ids.remove(mut s: Ids, id: u32) { let w = id.to_u64() >> 6; if w < s.bits.len() { s.bits[w] = s.bits[w] & ~(1u64 << (id & 63)) } }
+pub fn Ids.within(a: Ids, b: Ids) -> bool { for i in 0..a.bits.len() { let o: u64 = if i < b.bits.len() { b.bits[i] } else { 0 }; if a.bits[i] & ~o != 0 { return false } }; true }
+pub fn Ids.meets(a: Ids, b: Ids) -> bool { for i in 0..std.num.min(a.bits.len(), b.bits.len()) { if a.bits[i] & b.bits[i] != 0 { return true } }; false }
+pub fn Ids.join(mut a: Ids, b: Ids) { while a.bits.len() < b.bits.len() { a.bits.push(0) }; for i in 0..b.bits.len() { a.bits[i] = a.bits[i] | b.bits[i] } }
+pub fn Ids.is_empty(a: Ids) -> bool { for x in a.bits { if x != 0 { return false } }; true }
+pub fn Ids.list(a: Ids) -> Vec<u32> { let v: Vec<u32> = []; for i in 0..a.bits.len() { for j in 0..64u32 { if (a.bits[i] >> j) & 1 != 0 { v.push(i.to_u32() * 64 + j) } } }; v }
+
+/// The columns that an expression looks at, also those that a query in it takes from outside.
+pub fn X.uses(x: X, mut s: Ids) {
+    if x.op == .Col { s.add(x.id); return }
+    for p in x.plan { s.join(p.free()) }
+    if x.op == .Lambda {
+        for k in x.kids { k.uses(mut s) }
+        let t = Ids {}
+        for k in x.body { k.uses(mut t) }
+        for i in x.ids { t.remove(i) }
+        s.join(t)
+        return
+    }
+    x.each { k => k.uses(mut s) }
+}
+pub fn X.used(x: X) -> Ids { let s = Ids {}; x.uses(mut s); s }
+pub fn used_all(v: [X]) -> Ids { let s = Ids {}; for x in v { x.uses(mut s) }; s }
+
+/// The columns that come out of a plan.
+pub fn Plan.gives(p: Plan) -> Ids { let s = Ids {}; for c in p.out { s.add(c.id) }; s }
+/// All columns that are made anywhere in it.
+fn Plan.made(p: Plan, mut s: Ids) { for c in p.out { s.add(c.id) }; for k in p.kids { k.made(mut s) } }
+fn Plan.wanted(p: Plan, mut s: Ids) { p.each { x => x.uses(mut s) }; for k in p.kids { k.wanted(mut s) } }
+/// The columns it needs from outside of it.
+pub fn Plan.free(p: Plan) -> Ids {
+    let made = Ids {}
+    p.made(mut made)
+    let want = Ids {}
+    p.wanted(mut want)
+    let r = Ids {}
+    for i in 0..want.bits.len() { r.bits.push(want.bits[i] & ~(if i < made.bits.len() { made.bits[i] } else { 0 })) }
+    r
+}
+
+/// Puts column `to` in the place of column `from`.
+pub fn X.swap(mut x: X, from: u32, to: u32) {
+    if x.op == .Col { if x.id == from { x.id = to }; return }
+    for p in mut x.plan { p.swap(from, to) }
+    x.each_mut { mut k => k.swap(from, to) }
+}
+pub fn Plan.swap(mut p: Plan, from: u32, to: u32) { p.each_mut { mut x => x.swap(from, to) }; for k in mut p.kids { k.swap(from, to) } }
+
+/// Puts expressions in the place of columns.
+pub fn X.put(mut x: X, with: [(u32, X)]) {
+    if with.len() == 0 { return }
+    if x.op == .Col { for w in with { if w.0 == x.id { x = w.1.clone(); return } }; return }
+    for p in mut x.plan { p.put(with) }
+    x.each_mut { mut k => k.put(with) }
+}
+pub fn Plan.put(mut p: Plan, with: [(u32, X)]) { p.each_mut { mut x => x.put(with) }; for k in mut p.kids { k.put(with) } }
+
+/// Whether anything in it (without queries) is like this.
+pub fn X.any(x: X, f: X -> bool) -> bool {
+    if f(x) { return true }
+    let r = false
+    x.each { k => if !r && k.any(f) { r = true } }
+    r
+}
+/// Whether it always gives the same for the same rows.
+pub fn X.fixed(x: X) -> bool { !x.any({ k => k.op == .Next || (k.f.len() > 0 && !k.f[0].fixed) || k.op == .Unnest }) }
+/// Whether it may end in an error for some values, so that it must not see rows which others have sorted out before.
+pub fn X.risky(x: X) -> bool {
+    x.any({ k => match k.op {
+        .Cast => !k.soft && !safe_cast(k.kids[0].type, k.type)
+        .Call => k.f.len() > 0 && !calm(k.f[0].name)
+        .Next | .Lambda => true
+        _ => false
+    } })
+}
+fn calm(n: str) -> bool { for x in ["=", "<>", "<", "<=", ">", ">=", "is_distinct_from", "is_not_distinct_from", "like", "ilike", "^@", "starts_with", "prefix", "contains", "length", "lower", "upper"] { if n == x { return true } }; false }
+/// Whether such a cast works for every value.
+pub fn safe_cast(a: tables.Type, b: tables.Type) -> bool {
+    if a == b || b.kind == .Text || a.kind == .Nothing { return true }
+    let (x, y) = (bits(a.kind), bits(b.kind))
+    if b.kind == .F64 && (x != 0 || a.kind == .F32 || a.kind == .Decimal) { return true }
+    if x > 0 && y > 0 { return y >= x }
+    if x < 0 { return if y > 0 { y > -x } else { y != 0 && y <= x } }
+    if a.kind == .Decimal && b.kind == .Decimal { return b.scale >= a.scale && b.width - b.scale >= a.width - a.scale }
+    a.kind == .Date && (b.kind == .Stamp)
+}
+/// The bits of whole numbers, below zero when they have no sign.
+fn bits(k: tables.Kind) -> i64 { match k { .I8 => 8, .I16 => 16, .I32 => 32, .I64 => 64, .I128 => 128, .U8 => -8, .U16 => -16, .U32 => -32, .U64 => -64, .U128 => -128, _ => 0 } }
+
+/// Takes apart what is tied together with AND.
+pub fn split_and(move x: X, mut to: Vec<X>) { if x.op == .And { for k in move x.kids { split_and(move k, mut to) } } else if !(x.op == .Const && x.v is .Int { v } && v == 1) { to.push(move x) } }
+
+pub fn Plan.new(op: Op, move kids: Vec<Plan>) -> Plan { Plan { op, kids: move kids } }
+pub fn Plan.filter(move p: Plan, move xs: Vec<X>) -> Plan {
+    let v: Vec<X> = []
+    for x in move xs { split_and(move x, mut v) }
+    if v.is_empty() { return move p }
+    let out = p.out.clone()
+    Plan { op: .Filter, out: move out, kids: [move p], xs: move v }
+}
+pub fn Plan.project(move p: Plan, move xs: Vec<X>, move out: Vec<Slot>) -> Plan { Plan { op: .Project, kids: [move p], xs: move xs, out: move out } }
+pub fn Plan.join(move a: Plan, move b: Plan, how: Meet, move on: Vec<X>) -> Plan {
+    let out: Vec<Slot> = []
+    if how != .RightSemi && how != .RightAnti { for s in a.out { out.push(s.clone()) } }
+    if how != .Semi && how != .Anti && how != .Mark { for s in b.out { out.push(s.clone()) } }
+    let v: Vec<X> = []
+    for x in move on { split_and(move x, mut v) }
+    Plan { op: .Join, how, on: move v, kids: [move a, move b], out: move out }
+}
+/// Takes a kid out of a step, which is of no use afterwards.
+pub fn Plan.kid(mut p: Plan, i: u64) -> Plan { std.mem.replace(mut p.kids[i], Plan { op: .Empty }) }

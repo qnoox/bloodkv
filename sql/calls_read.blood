@@ -1,0 +1,606 @@
+/// Text as values of any type, as CAST takes it. That is more than what the types of a CSV file are found out with.
+namespace sql
+
+fn text_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let out = blank_col(to, c.n, c.nulls)
+    let k = to.kind
+    match k {
+        .List | .Array | .Map | .Struct => return parts_cast(c, to, soft)?
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => {
+            let (low, high) = limits(k)
+            each(mut out) { o, i => if quick_int(c.text(i)) is .Some(x) && x >= low && x <= high { o.ints.push(x) } else { slow_int(c, i, mut o, soft)? } }
+        }
+        .I128 | .U64 | .U128 => each(mut out) { o, i =>
+            let (neg, x) = read_whole(c.text(i)) ?? (true, uint.U128.from_halves(std.u64.MAX, std.u64.MAX))
+            let w = bits_of(x)
+            let ok = if k == .U64 { !neg && w.hi == 0 } else if k == .U128 { !neg } else { !w.neg() || (neg && w == tables.WIDE_MIN) }
+            if ok { o.wides.push(if neg { w.minus() ?? w } else { w }) } else { if soft { lack(mut o, i) } else { fail not_text(c, i, to) } }
+        }
+        .Bool => each(mut out) { o, i =>
+            let d = c.text(i)
+            let x = if d.len() > 0 && (tables.is_space(d[0]) || tables.is_space(d[d.len() - 1])) { Option<bool>.None } else { tables.read_bool(d) }
+            if x is .Some(b) { o.ints.push(if b { 1 } else { 0 }) } else { if soft { lack(mut o, i) } else { fail not_text(c, i, to) } }
+        }
+        .F32 | .F64 => {
+            each(mut out) { o, i => let d = c.text(i); if real_of(d) is .Some(x) { o.reals.push(x) } else { if soft { lack(mut o, i) } else { fail not_text(c, i, to) } } }
+            round32(mut out)
+        }
+        .Decimal => {
+            let wide = to.width > 18
+            each(mut out) { o, i =>
+                let d = c.text(i)
+                let x = decimal_of(d, to)
+                if x is .Some(w) { if wide { o.wides.push(w) } else { o.ints.push(w.small() ?? 0) } } else { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not convert string \"${shown(c, i)}\" to ${to.text()}" } } }
+            }
+        }
+        .Date | .StampS | .StampMs | .Stamp | .StampNs | .StampTz => each(mut out) { o, i => if read_moment(c.text(i), k) is .Some(x) { o.ints.push(x) } else { if soft { lack(mut o, i) } else { fail not_time(c, i, to) } } }
+        .Time | .TimeNs | .TimeTz => each(mut out) { o, i => if read_clock(c.text(i), k) is .Some(x) { o.ints.push(x) } else { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: time field value out of range: \"${shown(c, i)}\", expected format is ([YYYY-MM-DD ]HH:MM:SS[.MS])" } } } }
+        .Interval => each(mut out) { o, i => match read_interval(c.text(i)) { .Ok(x) => o.wides.push(x), .Err(e) => { let msg = e.msg.clone(); if soft { lack(mut o, i) } else { fail tables.Trouble { msg: msg.clone() } } } } }
+        .Uuid => each(mut out) { o, i => if tables.read_uuid(c.text(i)) is .Some(x) { o.wides.push(x) } else { if soft { lack(mut o, i) } else { fail not_text(c, i, to) } } }
+        .Blob => each(mut out) { o, i => if tables.read_blob(c.text(i)) is .Some(v) { give(mut o, v) } else { if soft { lack(mut o, i) } else { fail not_blob(c, i) } } }
+        .Bits => each(mut out) { o, i =>
+            let d = c.text(i)
+            let odd: Option<u8> = .None
+            for x in d { if x != '0' && x != '1' { odd = .Some(x); break } }
+            if odd is .Some(x) { let b: u8 = x; if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Invalid character encountered in string -> bit conversion: '${std.text.from_utf8_lossy([b])}'" } } } else if d.len() == 0 { give(mut o, b"0") } else { give(mut o, d) }
+        }
+        .Enum => {
+            let names: Map<str, i64> = Map.new()
+            for j in 0..to.names.len() { names.insert(to.names[j].clone(), j.to_i64()) }
+            each(mut out) { o, i => if names.lookup_bytes(c.text(i)) is .Some(x) { o.ints.push(x) } else { if soft { lack(mut o, i) } else { fail not_text(c, i, to) } } }
+        }
+        _ => return no_way(c, to, soft)?
+    }
+    out
+}
+
+fn not_text(c: tables.Col, i: u64, to: tables.Type) -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Could not convert string '${std.text.from_utf8_lossy(c.text(i))}' to ${stored(to)}" } }
+fn not_blob(c: tables.Col, i: u64) -> tables.Trouble {
+    let t = std.text.from_utf8_lossy(c.text(i))
+    for x in c.text(i) { if x > 127 { return tables.Trouble { msg: "Conversion Error: Invalid byte encountered in STRING -> BLOB conversion of string \"$t\". All non-ascii characters must be escaped with hex codes (e.g. \\xAA)" } } }
+    tables.Trouble { msg: "Conversion Error: Invalid hex escape code encountered in string -> blob conversion of string \"$t\": ${bad_escape(c.text(i))}" }
+}
+fn bad_escape(d: [u8]) -> str { for i in 0..d.len() { if d[i] == '\\' { if i + 4 > d.len() { return "unterminated escape code at end of blob" }; if d[i + 1] != 'x' || js_hex([48, 48, d[i + 2], d[i + 3]], 0) is .None { return std.text.from_utf8_lossy(d[i..i + 4]) } } }; "" }
+fn not_time(c: tables.Col, i: u64, to: tables.Type) -> tables.Trouble {
+    let t = std.text.from_utf8_lossy(c.text(i))
+    if to.kind == .Date { return tables.Trouble { msg: if looks_dated(c.text(i)) { "Conversion Error: date field value out of range: \"$t\"" } else { "Conversion Error: invalid date field format: \"$t\", expected format is (YYYY-MM-DD)" } } }
+    if to.kind != .Stamp && to.kind != .StampTz { return not_text(c, i, to) }
+    tables.Trouble { msg: if looks_dated(c.text(i)) { "Conversion Error: timestamp field value out of range: \"$t\"" } else { "Conversion Error: invalid timestamp field format: \"$t\", expected format is (YYYY-MM-DD HH:MM[:SS[.US]][±HH[:MM[:SS]]| ZONE])" } }
+}
+
+/// Numbers in the places of a date, whatever they say.
+fn looks_dated(d: [u8]) -> bool {
+    let t = tables.trimmed(d)
+    let at: u64 = 0
+    if t.len() > 0 && t[0] == '-' { at = 1 }
+    for j in 0..3 {
+        if (tables.few(t, mut at, 9)) is .None { return false }
+        if j < 2 { if at >= t.len() || (t[at] != '-' && t[at] != '/') { return false }; at += 1 }
+    }
+    if at == t.len() { return true }
+    // A time behind it: the date is wrong, or the hour.
+    if t[at] != ' ' && t[at] != 'T' { return false }
+    at += 1
+    let h = tables.few(t, mut at, 9) ?? return false
+    at < t.len() && t[at] == ':' && (h > 23 || tables.read_date(t[0..at - 1 - (if h > 9 { 2 } else { 1 })]) is .None)
+}
+
+fn bits_of(x: uint.U128) -> tables.Wide { let (hi, lo) = x.split(); tables.Wide { hi: hi.to_i64(), lo } }
+
+/// Up to 18 digits, perhaps with a sign, and nothing else.
+@inline
+fn quick_int(d: [u8]) -> Option<i64> {
+    let n = d.len()
+    if n == 0 || n > 18 { return .None }
+    let neg = d[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i == n { return .None }
+    let x: i64 = 0
+    while i < n { let c = d[i]; if c < '0' || c > '9' { return .None }; x = x.wrapping_mul(10).wrapping_add((c - '0').to_i64()); i += 1 }
+    .Some(if neg { -x } else { x })
+}
+
+fn slow_int(c: tables.Col, i: u64, mut o: tables.Col, soft: bool) fails { tables.Trouble } {
+    let k = o.type.kind
+    if read_whole(c.text(i)) is .Some(r) {
+        let w = bits_of(r.1)
+        let y = if r.0 && !w.neg() { w.minus() ?? w } else { w }
+        if y.small() is .Some(x) && (r.0 || !w.neg()) { let (low, high) = limits(k); if x >= low && x <= high { o.ints.push(x); return } }
+    }
+    let t = o.type.clone()
+    if soft { lack(mut o, i) } else { fail not_text(c, i, t) }
+}
+
+/// Takes the `_` between digits out. Nothing when one is somewhere else.
+fn plain_digits(d: [u8]) -> Option<Vec<u8>> {
+    let v: Vec<u8> = Vec.with_capacity(d.len())
+    for i in 0..d.len() {
+        if d[i] != '_' { v.push(d[i]); continue }
+        if i == 0 || i + 1 == d.len() || !tables.digit(d[i - 1]) || !tables.digit(d[i + 1]) { return .None }
+    }
+    .Some(move v)
+}
+
+fn real_of(d: [u8]) -> Option<f64> { if tables.read_real(d) is .Some(x) { .Some(x) } else { spaced_real(d) } }
+fn decimal_of(d: [u8], to: tables.Type) -> Option<tables.Wide> { if tables.read_decimal(d, to.width, to.scale) is .Some(x) { .Some(x) } else if has(d, '_') { tables.read_decimal(plain_digits(d) ?? return .None, to.width, to.scale) } else { .None } }
+fn spaced_real(d: [u8]) -> Option<f64> { if !has(d, '_') { return .None }; tables.read_real(plain_digits(d) ?? return .None) }
+
+/// A whole number: its sign and its size. `1_000`, `0x1F` and `0b101` are ones, and what has digits after the point is rounded.
+fn read_whole(d: [u8]) -> Option<(bool, uint.U128)> {
+    let t = tables.trimmed(d)
+    if t.len() > 2 && t[0] == '0' && (t[1] | 32 == 'x' || t[1] | 32 == 'b') {
+        let p = if has(t, '_') { plain_hex(t[2..t.len()]) ?? return .None } else { std.slice.to_vec(t[2..t.len()]) }
+        return .Some((false, uint.U128.parse_bytes_radix(p, if t[1] | 32 == 'x' { 16 } else { 2 }) catch { _ => return .None }))
+    }
+    let v = if has(t, '_') { plain_digits(t) ?? return .None } else { std.slice.to_vec(t) }
+    let i: u64 = 0
+    let neg = v.len() > 0 && v[0] == '-'
+    if v.len() > 0 && (neg || v[0] == '+') { i = 1 }
+    let digits: Vec<u8> = []
+    let shift: i64 = 0
+    let point = false
+    let seen = false
+    while i < v.len() {
+        let c = v[i]
+        i += 1
+        if c == '.' { if point { return .None }; point = true; continue }
+        if c | 32 == 'e' {
+            if !seen { return .None }
+            let e = tables.read_int(v.view_of()[i..v.len()]) ?? return .None
+            if tables.is_space(v[i]) || e > 1000 || e < -100_000 { return .None }
+            shift += e
+            i = v.len()
+            break
+        }
+        if !tables.digit(c) { return .None }
+        seen = true
+        if point { shift -= 1 }
+        if digits.len() > 0 || c != '0' { digits.push(c) }
+    }
+    if !seen { return .None }
+    let up = false
+    if shift < 0 {
+        let cut = (-shift).to_u64()
+        if cut > digits.len() { return .Some((neg, uint.U128.from_halves(0, 0))) }
+        up = digits[digits.len() - cut] >= '5'
+        digits.truncate(digits.len() - cut)
+    } else if digits.len() > 0 { for _ in 0..shift { digits.push('0'); if digits.len() > 40 { return .None } } }
+    if digits.len() == 0 { return .Some((neg, uint.U128.from_halves(0, if up { 1 } else { 0 }))) }
+    let x = uint.U128.parse_bytes_radix(digits, 10) catch { _ => return .None }
+    if up { let (y, over) = x.overflowing_add(uint.U128.from_halves(0, 1)); if over { return .None }; x = y }
+    .Some((neg && !x.is_zero(), x))
+}
+
+fn plain_hex(d: [u8]) -> Option<Vec<u8>> { let v: Vec<u8> = []; for i in 0..d.len() { if d[i] == '_' { if i == 0 || i + 1 == d.len() || d[i - 1] == '_' { return .None } } else { v.push(d[i]) } }; .Some(move v) }
+
+/// A date, with or without a time, as a value of type `k`. Only a TIMESTAMPTZ takes notice of a zone.
+fn read_moment(d: [u8], k: tables.Kind) -> Option<i64> {
+    let t = tables.trimmed(d)
+    let at: u64 = 0
+    let day = tables.date_at(t, mut at) ?? return .None
+    if day == DAY_END || day == -DAY_END { return if at == t.len() { .Some(if k == .Date { day } else if day > 0 { ENDLESS } else { -ENDLESS }) } else { .None } }
+    if at == t.len() && k == .Date { return .Some(day) }
+    let digits = fine(k)
+    // Seconds and milliseconds are rounded.
+    let by: i64 = if digits < 6 { TENS[6 - digits] } else { 1 }
+    let read = std.num.max(digits, 6)
+    let unit = TENS[read]
+    let time: i64 = 0
+    if at < t.len() {
+        if t[at] != ' ' && t[at] | 32 != 't' { return .None }
+        at += 1
+        while at < t.len() && t[at] == ' ' { at += 1 }
+        time = tables.time_at(t, mut at, read) ?? return .None
+        while at < t.len() && t[at] == ' ' { at += 1 }
+        if at < t.len() {
+            let east = tables.zone_at(t, mut at) ?? { let z = std.text.from_utf8_lossy(t[at..t.len()]); at = t.len(); zone_east(z, day * 86_400 + time / unit, true) ?? return .None }
+            if at < t.len() { return .None }
+            if k == .StampTz { time -= east * unit }
+        }
+    }
+    if k == .Date { return .Some(day) }
+    let all = (tables.wide(day).mul(tables.wide(86_400 * unit)) ?? return .None).add(tables.wide(time)) ?? return .None
+    let x = all.small() ?? return .None
+    if x == ENDLESS || x == -ENDLESS || x == std.i64.MIN { return .None }
+    .Some(if by == 1 { x } else { near_up(x, by) })
+}
+
+/// The time of day, perhaps with a date before it.
+fn read_clock(d: [u8], k: tables.Kind) -> Option<i64> {
+    let t = tables.trimmed(d)
+    let digits: u64 = if k == .TimeNs { 9 } else { 6 }
+    let at: u64 = 0
+    let x = tables.time_at(t, mut at, digits) ?? {
+        at = 0
+        let _ = tables.date_at(t, mut at) ?? return .None
+        if at >= t.len() || (t[at] != ' ' && t[at] | 32 != 't') { return .None }
+        at += 1
+        tables.time_at(t, mut at, digits) ?? return .None
+    }
+    let east: i64 = 0
+    if at < t.len() { east = tables.zone_at(t, mut at) ?? return .None }
+    if at < t.len() { return .None }
+    .Some(if k == .TimeTz { tables.time_tz(x, east) } else { x })
+}
+
+/// The units of an interval: how many months, days or µs one of them is.
+const UNITS: [(str, u64, i64); 12] = [("microsecond", 2, 1), ("millisecond", 2, 1000), ("second", 2, 1_000_000), ("minute", 2, 60_000_000), ("hour", 2, 3_600_000_000), ("day", 1, 1), ("week", 1, 7), ("month", 0, 1), ("quarter", 0, 3), ("year", 0, 12), ("decade", 0, 120), ("century", 0, 1200)]
+
+/// `1 year 2 days 03:04:05.6 ago`
+fn read_interval(d: [u8]) -> Result<tables.Wide, tables.Trouble> {
+    try interval_of(d)
+}
+
+fn interval_of(d: [u8]) -> tables.Wide fails { tables.Trouble } {
+    let i: u64 = 0
+    let months: i64 = 0
+    let days: i64 = 0
+    let us: i64 = 0
+    let any = false
+    let ago = false
+    let n = d.len()
+    while i < n {
+        while i < n && (tables.is_space(d[i]) || (d[i] == '@' && !any)) { i += 1 }
+        if i == n { break }
+        if ago { fail no_span(d) }
+        if n - i >= 3 && tables.same_word(d[i..i + 3], "ago") && any { i += 3; ago = true; continue }
+        let neg = d[i] == '-'
+        if neg || d[i] == '+' { i += 1 }
+        let from = i
+        while i < n && tables.digit(d[i]) { i += 1 }
+        if i == from { fail no_span(d) }
+        if i < n && d[i] == ':' {
+            // A time of day, which may have more than 24 hours.
+            let at = from
+            let h = tables.few(d, mut at, 9) ?? fail no_span(d)
+            at += 1
+            let m = tables.few(d, mut at, 2) ?? fail no_span(d)
+            let s: i64 = 0
+            let part: i64 = 0
+            if at < n && d[at] == ':' {
+                at += 1
+                s = tables.few(d, mut at, 2) ?? fail no_span(d)
+                if at < n && d[at] == '.' { at += 1; let u: i64 = 1_000_000; while at < n && tables.digit(d[at]) { u = u / 10; part += (d[at] - '0').to_i64() * u; at += 1 } }
+            }
+            if m > 59 || s > 59 { fail no_span(d) }
+            let x = (h * 3600 + m * 60 + s) * 1_000_000 + part
+            us = us.checked_add(if neg { -x } else { x }) catch { _ => fail no_span(d) }
+            i = at
+            any = true
+            continue
+        }
+        let count = tables.read_int(d[from..i]) ?? fail tables.Trouble { msg: "Invalid Input Error: Could not convert string '${std.text.from_utf8_lossy(d[from..i])}' to INT64" }
+        if neg { count = -count }
+        let part: i64 = 0        // millionths
+        let tiny: i64 = 0        // and thousandths of those
+        if i < n && d[i] == '.' { i += 1; let u: i64 = 1_000_000_000; while i < n && tables.digit(d[i]) { u = u / 10; tiny += (d[i] - '0').to_i64() * u; i += 1 }; if neg { tiny = -tiny }; part = tiny / 1000; tiny = tiny % 1000 }
+        while i < n && tables.is_space(d[i]) { i += 1 }
+        let start = i
+        while i < n && ((d[i] | 32) >= 'a' && (d[i] | 32) <= 'z') { i += 1 }
+        any = true
+        // Without a unit it is seconds.
+        let name = if start == i { "second" } else { unit_named(std.text.from_utf8_lossy(d[start..i])) ?? fail tables.Trouble { msg: "Conversion Error: extract specifier \"${std.text.from_utf8_lossy(d[start..i])}\" not recognized" } }
+        if name == "millennium" { name = "century"; count = count.checked_mul(10) catch { _ => fail no_span(d) }; part = part * 10 }
+        let u = unit_index(name) ?? fail tables.Trouble { msg: "Conversion Error: extract specifier \"$name\" not recognized" }
+        let size = UNITS[u].2
+        if start == i && i < n { fail no_span(d) }
+        match UNITS[u].1 {
+            0 => {
+                months = add_up(months, count, size)?
+                let p = part * size
+                months += p / 1_000_000
+                if size == 1 { days += (part * 30) / 1_000_000 }
+            }
+            1 => {
+                days = add_up(days, count, size)?
+                let p = part * size
+                days += p / 1_000_000
+                us += (p % 1_000_000) * 86_400
+            }
+            _ => { us = add_up(us, count, size)?; us = us.checked_add(if size >= 1_000_000 { part * (size / 1_000_000) + div_near(tiny * (size / 1_000_000), 1000) } else { div_near(part * size, 1_000_000) }) catch { _ => fail no_span(d) } }
+        }
+    }
+    if !any { fail no_span(d) }
+    if ago { months = -months; days = -days; us = -us }
+    span_of(months, days, us) ?? fail tables.Trouble { msg: "Invalid Input Error: Type INT64 with value ${if small32(months) { days } else { months }} can't be cast because the value is out of range for the destination type INT32" }
+}
+
+fn add_up(x: i64, count: i64, size: i64) -> i64 fails { tables.Trouble } { x.checked_add(count.checked_mul(size) catch { _ => fail too_far() }) catch { _ => fail too_far() } }
+fn too_far() -> tables.Trouble { tables.Trouble { msg: "Out of Range Error: interval value is out of range" } }
+fn small32(x: i64) -> bool { x >= -2_147_483_648 && x <= 2_147_483_647 }
+/// Nothing when it does not fit.
+fn span_of(months: i64, days: i64, us: i64) -> Option<tables.Wide> { if small32(months) && small32(days) { .Some(tables.span3(months.to_i32(), days.to_i32(), us)) } else { .None } }
+
+/// The full name of a unit of time, from any of its names.
+pub fn unit_named(t: str) -> Option<str> {
+    let w = std.text.ascii_lower_str(t)
+    .Some(match w {
+        "us" | "usec" | "usecs" | "useconds" | "usecond" | "microsecond" | "microseconds" => "microsecond"
+        "ms" | "msec" | "msecs" | "msecond" | "mseconds" | "millisecond" | "milliseconds" => "millisecond"
+        "s" | "sec" | "secs" | "second" | "seconds" => "second"
+        "m" | "min" | "mins" | "minute" | "minutes" => "minute"
+        "h" | "hr" | "hrs" | "hour" | "hours" => "hour"
+        "d" | "day" | "days" | "dayofmonth" => "day"
+        "w" | "week" | "weeks" | "weekofyear" => "week"
+        "mon" | "mons" | "month" | "months" => "month"
+        "quarter" | "quarters" => "quarter"
+        "y" | "yr" | "yrs" | "year" | "years" => "year"
+        "dec" | "decs" | "decade" | "decades" => "decade"
+        "c" | "cent" | "century" | "centuries" => "century"
+        "mil" | "mils" | "millennium" | "millennia" | "millenium" | "millenia" => "millennium"
+        _ => return .None
+    })
+}
+fn unit_index(name: str) -> Option<u64> { for i in 0..12 { if UNITS[i].0 == name { return .Some(i) } }; .None }
+
+// Lists, structs and maps
+
+/// Lists, structs and maps: the texts of what is in them go into a column of their own, which is then cast like any other.
+fn parts_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let k = to.kind
+    let out = blank_col(to, c.n, c.nulls)
+    let count: u64 = if k == .Struct { to.kids.len() } else if k == .Map { 2 } else { 1 }
+    let kids: Vec<tables.Col> = []
+    for _ in 0..count { let x = tables.Col.new(tables.of(.Text)); x.data = c.data.clone(); kids.push(move x) }
+    let v: Vec<tables.Part> = []
+    let keys: Vec<u8> = []
+    for i in 0..c.n {
+        if k == .Struct {
+            let ok = !c.is_null(i) && struct_text(c, i, to, mut kids, mut v)
+            for j in 0..count { if kids[j].n == i { kids[j].push_null() } }
+            if !ok && !c.is_null(i) { if !soft { fail not_nested(c, i, to) }; out.mark(i) }
+            continue
+        }
+        let at = kids[0].n
+        if c.is_null(i) { out.spans.push(tables.Part { at: at.to_u32(), len: 0 }); continue }
+        let p = c.spans[i]
+        let d = c.text(i)
+        v.clear()
+        let ok = pieces(d, if k == .Map { '{' } else { '[' }, mut v)
+        if ok && k == .Array && v.len() != to.size { ok = false }
+        if ok && k == .Map {
+            for x in v {
+                let e = d[x.at.to_u64()..(x.at + x.len).to_u64()]
+                let eq = outside(e, '=') ?? { ok = false; break }
+                piece(mut kids[0], d, x.at, eq.to_u32(), p.at, to.kids[0].type)
+                piece(mut kids[1], d, x.at + eq.to_u32() + 1, x.len - eq.to_u32() - 1, p.at, to.kids[1].type)
+            }
+        } else if ok { for x in v { piece(mut kids[0], d, x.at, x.len, p.at, to.kids[0].type) } }
+        if !ok {
+            if !soft { fail not_nested(c, i, to) }
+            for x in mut kids { while x.n > at { x.spans.truncate(at); x.n = at } }
+            out.mark(i)
+            out.spans.push(tables.Part { at: at.to_u32(), len: 0 })
+            continue
+        }
+        out.spans.push(tables.Part { at: at.to_u32(), len: v.len().to_u32() })
+    }
+    let done: Vec<tables.Col> = []
+    for j in 0..count { let t: view tables.Type = if k == .Array || k == .List { to.kids[0].type } else { to.kids[j].type }; done.push(cast(kids[j], t, soft)?) }
+    if k == .Map {
+        let pair = tables.Col.new(tables.record(to.kids.clone()))
+        pair.n = kids[0].n
+        pair.kids = move done
+        out.kids = [move pair]
+        check_keys(mut out, soft)?
+    } else { out.kids = move done }
+    out
+}
+
+/// Adds a piece of `d` to a column of texts whose data begins with what `d` is a part of, at `base`. NULL is what it says.
+fn piece(mut c: tables.Col, d: [u8], at: u32, len: u32, base: u32, t: tables.Type) {
+    let a = at.to_u64()
+    let b = a + len.to_u64()
+    while a < b && tables.is_space(d[a]) { a += 1 }
+    while b > a && tables.is_space(d[b - 1]) { b -= 1 }
+    let e = d[a..b]
+    if tables.same_word(e, "null") { c.push_null(); return }
+    let quoted = false
+    if !is_nested(t.kind) || (e.len() > 1 && e[0] == '"' && e[e.len() - 1] == '"') { for x in e { if x == '"' || x == '\'' { quoted = true; break } } }
+    if !quoted { c.push_part(base.to_u64() + a, b - a); return }
+    let from = c.data.len()
+    unquote(e, mut c.data)
+    c.push_part(from, c.data.len() - from)
+}
+
+/// Quotes go, wherever they are, and within them what a backslash stands before is itself.
+fn unquote(e: [u8], mut o: std.bytes.Bytes) {
+    let q: u8 = 0
+    let i: u64 = 0
+    while i < e.len() {
+        let x = e[i]
+        i += 1
+        if q == 0 { if x == '"' || x == '\'' { q = x } else { o.push_byte(x) }; continue }
+        if x == q { q = 0 } else if x == '\\' && i < e.len() { o.push_byte(e[i]); i += 1 } else { o.push_byte(x) }
+    }
+}
+
+/// The parts between the brackets `open` and its counterpart, with commas between them. False when that is not what is there.
+fn pieces(d: [u8], open: u8, mut v: Vec<tables.Part>) -> bool {
+    let a: u64 = 0
+    let b = d.len()
+    while a < b && tables.is_space(d[a]) { a += 1 }
+    while b > a && tables.is_space(d[b - 1]) { b -= 1 }
+    if b - a < 2 || d[a] != open || d[b - 1] != closing(open) { return false }
+    a += 1
+    b -= 1
+    let deep: Vec<u8> = []
+    let q: u8 = 0
+    let from = a
+    let i = a
+    while i < b {
+        let x = d[i]
+        i += 1
+        if q != 0 { if x == '\\' { i += 1 } else if x == q { q = 0 }; continue }
+        match x {
+            '"' | '\'' => q = x
+            '[' | '{' | '(' => deep.push(closing(x))
+            ']' | '}' | ')' => if deep.try_pop() is .Some(e) && e == x {} else { return false }
+            ',' => if deep.len() == 0 { v.push(tables.Part { at: from.to_u32(), len: (i - 1 - from).to_u32() }); from = i }
+            _ => {}
+        }
+    }
+    if q != 0 || deep.len() > 0 || i > b { return false }
+    let blank = true
+    for j in from..b { if !tables.is_space(d[j]) { blank = false } }
+    if !(blank && v.len() == 0) { v.push(tables.Part { at: from.to_u32(), len: (b - from).to_u32() }) }
+    true
+}
+fn closing(c: u8) -> u8 { if c == '(' { ')' } else { c + 2 } }
+
+/// The first `sep` that is not in quotes or brackets.
+fn outside(d: [u8], sep: u8) -> Option<u64> {
+    let q: u8 = 0
+    let deep: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let x = d[i]
+        if q != 0 { if x == '\\' { i += 1 } else if x == q { q = 0 } } else if x == '"' || x == '\'' { q = x } else if x == sep && deep == 0 { return .Some(i) } else if x == '[' || x == '{' || x == '(' { deep += 1 } else if (x == ']' || x == '}' || x == ')') && deep > 0 { deep -= 1 }
+        i += 1
+    }
+    .None
+}
+
+/// `{a: 1, 'b': 2}`, or `(1, 2)` by place. Fields that are not there stay out: the caller makes them NULL.
+fn struct_text(c: tables.Col, i: u64, to: tables.Type, mut kids: Vec<tables.Col>, mut v: Vec<tables.Part>) -> bool {
+    let d = c.text(i)
+    let base = c.spans[i].at
+    v.clear()
+    let t = tables.trimmed(d)
+    let by_place = t.len() > 0 && t[0] == '('
+    if !pieces(d, if by_place { '(' } else { '{' }, mut v) { return false }
+    if by_place { if v.len() > to.kids.len() { return false }; for j in 0..v.len() { piece(mut kids[j], d, v[j].at, v[j].len, base, to.kids[j].type) }; return true }
+    for x in v {
+        let e = d[x.at.to_u64()..(x.at + x.len).to_u64()]
+        let colon = outside(e, ':')
+        let name = std.bytes.Bytes.new()
+        if colon is .Some(p) { unquote(tables.trimmed(e[0..p]), mut name) }
+        let found: Option<u64> = .None
+        if colon is .Some(_) { for j in 0..to.kids.len() { if name.view_of().eq(to.kids[j].name) { found = .Some(j) } } }
+        let j = found ?? std.u64.MAX
+        if j == std.u64.MAX || kids[j].n > i { for x in mut kids { if x.n > i { x.n = i; x.spans.truncate(i) } }; return false }
+        let p = (colon ?? 0).to_u32() + 1
+        piece(mut kids[j], d, x.at + p, x.len - p, base, to.kids[j].type)
+    }
+    true
+}
+
+// The name of a type
+
+/// A type by its name, as CAST and from_json take it. Nothing when there is none.
+pub fn read_type(t: str) -> Option<tables.Type> {
+    let d: [u8] = t
+    let at: u64 = 0
+    let x = type_at(d, mut at, 0) ?? return .None
+    blanks(d, mut at)
+    if at == d.len() { .Some(move x) } else { .None }
+}
+
+fn blanks(d: [u8], mut at: u64) { while at < d.len() && tables.is_space(d[at]) { at += 1 } }
+fn sign_at(d: [u8], mut at: u64, c: u8) -> bool { blanks(d, mut at); if at < d.len() && d[at] == c { at += 1; true } else { false } }
+
+/// A word, or anything in quotes of the kind `q`.
+fn name_at(d: [u8], mut at: u64) -> Option<str> {
+    blanks(d, mut at)
+    if at >= d.len() { return .None }
+    let o = std.bytes.Bytes.new()
+    let q = d[at]
+    if q == '"' || q == '\'' {
+        at += 1
+        while at < d.len() { if d[at] == q { if at + 1 < d.len() && d[at + 1] == q { at += 1 } else { at += 1; return .Some(std.text.from_utf8_lossy(o)) } }; o.push_byte(d[at]); at += 1 }
+        return .None
+    }
+    while at < d.len() && (tables.digit(d[at]) || d[at] == '_' || d[at] > 127 || (d[at] | 32 >= 'a' && d[at] | 32 <= 'z')) { o.push_byte(d[at]); at += 1 }
+    if o.len() == 0 { .None } else { .Some(std.text.from_utf8_lossy(o)) }
+}
+
+fn type_at(d: [u8], mut at: u64, deep: u64) -> Option<tables.Type> {
+    if deep > 100 { return .None }
+    let name = std.text.ascii_lower_str(name_at(d, mut at) ?? return .None)
+    let t = match name {
+        "struct" | "row" | "union" | "map" | "enum" => {
+            if !sign_at(d, mut at, '(') { return .None }
+            let kids: Vec<tables.Field> = []
+            let names: Vec<str> = []
+            loop {
+                if name == "enum" { names.push(name_at(d, mut at) ?? return .None) } else if name == "map" { kids.push(tables.Field { name: if kids.len() == 0 { "key" } else { "value" }, type: type_at(d, mut at, deep + 1) ?? return .None }) } else { let f = name_at(d, mut at) ?? return .None; kids.push(tables.Field { name: move f, type: type_at(d, mut at, deep + 1) ?? return .None }) }
+                if sign_at(d, mut at, ',') { continue }
+                if sign_at(d, mut at, ')') { break }
+                return .None
+            }
+            if name == "map" && kids.len() != 2 { return .None }
+            tables.Type { kind: match name { "union" => .Union, "map" => .Map, "enum" => .Enum, _ => .Struct }, names: move names, kids: move kids }
+        }
+        "decimal" | "numeric" | "dec" => {
+            let w: i64 = 18
+            let s: i64 = 3
+            if sign_at(d, mut at, '(') {
+                blanks(d, mut at)
+                w = tables.few(d, mut at, 3) ?? return .None
+                s = 0
+                if sign_at(d, mut at, ',') { blanks(d, mut at); s = tables.few(d, mut at, 3) ?? return .None }
+                if !sign_at(d, mut at, ')') { return .None }
+            }
+            if w < 1 || w > 38 || s > w { return .None }
+            tables.decimal(w.to_u8(), s.to_u8())
+        }
+        "time" | "timestamp" => {
+            // WITH TIME ZONE and WITHOUT TIME ZONE
+            let was = at
+            let word = std.text.ascii_lower_str(name_at(d, mut at) ?? "")
+            if (word == "with" || word == "without") && time_zone(d, mut at) { tables.of(if name == "time" { if word == "with" { .TimeTz } else { .Time } } else if word == "with" { .StampTz } else { .Stamp }) } else { at = was; tables.of(if name == "time" { .Time } else { .Stamp }) }
+        }
+        _ => {
+            let k = kind_named(name) ?? return .None
+            if (k == .Text || is_real(k)) && sign_at(d, mut at, '(') { blanks(d, mut at); let _ = tables.few(d, mut at, 9) ?? return .None; if !sign_at(d, mut at, ')') { return .None } }
+            if name == "double" { let was = at; if std.text.ascii_lower_str(name_at(d, mut at) ?? "") != "precision" { at = was } }
+            tables.of(k)
+        }
+    }
+    while sign_at(d, mut at, '[') {
+        blanks(d, mut at)
+        if tables.few(d, mut at, 9) is .Some(n) { if n < 1 { return .None }; t = tables.Type { kind: .Array, size: n.to_u64(), kids: [tables.Field { name: "", type: move t }] } } else { t = tables.list(move t) }
+        if !sign_at(d, mut at, ']') { return .None }
+    }
+    .Some(move t)
+}
+
+/// The type with one word for a name. The words are in lower case.
+pub fn kind_named(name: str) -> Option<tables.Kind> {
+    .Some(match name {
+        "boolean" | "bool" | "logical" => .Bool
+        "tinyint" | "int1" => .I8
+        "smallint" | "int2" | "short" | "int16" => .I16
+        "integer" | "int" | "int4" | "signed" | "int32" | "integral" => .I32
+        "bigint" | "int8" | "long" | "int64" | "oid" => .I64
+        "hugeint" | "int128" => .I128
+        "utinyint" | "uint8" => .U8
+        "usmallint" | "uint16" => .U16
+        "uinteger" | "uint32" => .U32
+        "ubigint" | "uint64" => .U64
+        "uhugeint" | "uint128" => .U128
+        "float" | "float4" | "real" => .F32
+        "double" | "float8" => .F64
+        "varchar" | "text" | "string" | "char" | "bpchar" | "nvarchar" => .Text
+        "json" => .Json
+        "blob" | "bytea" | "binary" | "varbinary" => .Blob
+        "bit" | "bitstring" => .Bits
+        "uuid" | "guid" => .Uuid
+        "date" => .Date
+        "time_ns" => .TimeNs
+        "timetz" => .TimeTz
+        "timestamp_s" => .StampS
+        "timestamp_ms" => .StampMs
+        "timestamp_us" | "datetime" => .Stamp
+        "timestamp_ns" => .StampNs
+        "timestamptz" => .StampTz
+        "interval" => .Interval
+        "null" => .Nothing
+        _ => return .None
+    })
+}
+
+fn no_span(d: [u8]) -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Could not convert string '${std.text.from_utf8_lossy(d)}' to INTERVAL" } }
+fn not_nested(c: tables.Col, i: u64, to: tables.Type) -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Type VARCHAR with value '${std.text.from_utf8_lossy(c.text(i))}' can't be cast to the destination type ${to.text()}${if to.kind == .Array { ", the size of the array must match the destination type" } else { "" }}" } }
+/// "time zone", as in TIMESTAMP WITH TIME ZONE.
+fn time_zone(d: [u8], mut p: u64) -> bool { let a = std.text.ascii_lower_str(name_at(d, mut p) ?? ""); let b = std.text.ascii_lower_str(name_at(d, mut p) ?? ""); a == "time" && b == "zone" }

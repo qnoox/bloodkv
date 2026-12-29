@@ -1,0 +1,270 @@
+/// How values compare, and their hashes.
+namespace sql
+
+fn order(a: i64, b: i64) -> Ordering { if a < b { .Less } else if a == b { .Equal } else { .Greater } }
+/// NaN is larger than everything else, and equal to itself.
+fn real_order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else if a == b { .Equal } else if a.is_nan() { if b.is_nan() { .Equal } else { .Greater } } else { .Less } }
+/// Without a sign.
+fn bits_order(a: tables.Wide, b: tables.Wide) -> Ordering { let x = a.hi.to_u64(); let y = b.hi.to_u64(); if x != y { return if x < y { .Less } else { .Greater } }; if a.lo < b.lo { .Less } else if a.lo == b.lo { .Equal } else { .Greater } }
+
+/// An interval as months, days and µs, with 30 days in a month and 24 hours in a day: equal ones give the same.
+fn even(x: tables.Wide) -> (i64, i64, i64) {
+    let (m, d, us) = x.span3()
+    let days = d.to_i64() + us / DAY_US
+    let rest = us % DAY_US
+    if rest < 0 { rest += DAY_US; days -= 1 }
+    let (months, day) = tables.floor_div(days, 30)
+    (m.to_i64() + months, day, rest)
+}
+/// The same as one number, for sorting: µs since 1970 would do as well, but intervals may be longer than that.
+fn even_wide(x: tables.Wide) -> tables.Wide { let (m, d, us) = even(x); tables.Wide { hi: m, lo: d.to_u64() * 86_400_000_000 + us.to_u64() } }
+
+/// 10:00+00 and 11:00+01 are the same moment; the zone decides between them.
+fn tz_key(x: i64) -> (i64, i64) { let (us, east) = tables.time_tz_parts(x); (us - east * 1_000_000, -east) }
+
+/// How two values with the same type sort: numbers by size with NaN last, text by its bytes, lists element by element with NULL last. Neither is NULL.
+pub fn compare(a: tables.Col, i: u64, b: tables.Col, j: u64) -> Ordering {
+    let i = at(a, i)
+    let j = at(b, j)
+    match a.type.kind {
+        .TimeTz => { let (x, p) = tz_key(a.ints[i]); let (y, q) = tz_key(b.ints[j]); if x == y { order(p, q) } else { order(x, y) } }
+        .U64 | .U128 | .Uuid => bits_order(a.wides[i], b.wides[j])
+        .Interval => even_wide(a.wides[i]).cmp(even_wide(b.wides[j]))
+        .List | .Array | .Map => {
+            let p = a.spans[i]
+            let q = b.spans[j]
+            for l in 0..std.num.min(p.len, q.len) { let r = compare_null(a.kids[0], (p.at + l).to_u64(), b.kids[0], (q.at + l).to_u64()); if r != .Equal { return r } }
+            order(p.len.to_i64(), q.len.to_i64())
+        }
+        .Struct => { for l in 0..a.kids.len() { let r = compare_null(a.kids[l], i, b.kids[l], j); if r != .Equal { return r } }; .Equal }
+        .Union => if a.ints[i] != b.ints[j] { order(a.ints[i], b.ints[j]) } else { let l = a.ints[i].to_u64(); compare_null(a.kids[l], i, b.kids[l], j) }
+        .Nothing => .Equal
+        _ => match a.type.store() {
+            .Ints => order(a.ints[i], b.ints[j])
+            .Wides => a.wides[i].cmp(b.wides[j])
+            .Reals => real_order(a.reals[i], b.reals[j])
+            _ => std.slice.cmp(a.text(i), b.text(j))
+        }
+    }
+}
+
+/// The same for values that may be NULL, which is larger than all others.
+pub fn compare_null(a: tables.Col, i: u64, b: tables.Col, j: u64) -> Ordering {
+    let x = null_at(a, i)
+    let y = null_at(b, j)
+    if x || y { return if x && y { .Equal } else if x { .Greater } else { .Less } }
+    compare(a, i, b, j)
+}
+
+@inline
+fn stir(h: u64, x: u64) -> u64 { let w = (h ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15); let y = w ^ (w >> 32); let z = y.wrapping_mul(0xd6e8_feb8_6659_fd93); z ^ (z >> 29) }
+
+/// Eight bytes at a time.
+@inline
+fn stir_bytes(h: u64, d: [u8]) -> u64 {
+    let n = d.len()
+    let x = h ^ n.wrapping_mul(0xa076_1d64_78bd_642f)
+    let i: u64 = 0
+    while i + 8 <= n { x = stir(x, std.bytes.load_u64_le(d, i)); i += 8 }
+    if i < n { let last: u64 = 0; if n >= 8 { last = std.bytes.load_u64_le(d, n - 8) } else { while i < n { last = (last << 8) | d[i].to_u64(); i += 1 } }; x = stir(x, last) }
+    x
+}
+
+const NULL_HASH: u64 = 0x5bd1_e995_c2b2_ae35
+
+/// Mixes the values of a column into `h`, one entry for each row. Equal values give the same, NULL too.
+pub fn hash(c: tables.Col, mut h: Vec<u64>) {
+    let n = h.len()
+    let one = c.n == 1 && n != 1
+    if !one && c.nulls.len() == 0 {
+        // The common ones without a question for each row.
+        match c.type.kind {
+            .Interval | .List | .Array | .Map | .Struct | .Union | .TimeTz | .Nothing => {}
+            _ => match c.type.store() {
+                .Ints => { let x = c.ints.view_of()[0..n]; for i in 0..n { h[i] = stir(h[i], x[i].to_u64()) }; return }
+                .Texts => { for i in 0..n { h[i] = stir_bytes(h[i], c.text(i)) }; return }
+                _ => {}
+            }
+        }
+    }
+    for i in 0..n { h[i] = stir_value(c, if one { 0 } else { i }, h[i]) }
+}
+
+fn stir_value(c: tables.Col, i: u64, h: u64) -> u64 {
+    if c.is_null(i) { return stir(h, NULL_HASH) }
+    match c.type.kind {
+        .Nothing => stir(h, NULL_HASH)
+        .Interval => { let (m, d, us) = even(c.wides[i]); stir(stir(h, ((m << 8) | d).to_u64()), us.to_u64()) }
+        .List | .Array | .Map => { let p = c.spans[i]; let x = stir(h, p.len.to_u64()); for j in p.at..p.at + p.len { x = stir_value(c.kids[0], j.to_u64(), x) }; x }
+        .Struct => { let x = h; for k in c.kids { x = stir_value(k, i, x) }; x }
+        .Union => stir_value(c.kids[c.ints[i].to_u64()], i, stir(h, c.ints[i].to_u64()))
+        _ => match c.type.store() {
+            .Ints => stir(h, c.ints[i].to_u64())
+            .Wides => stir(stir(h, c.wides[i].lo), c.wides[i].hi.to_u64())
+            .Reals => { let x = c.reals[i]; stir(h, if x == 0.0 { 0 } else if x.is_nan() { 0x7ff8_0000_0000_0000 } else { x.to_bits() }) }
+            _ => stir_bytes(h, c.text(i))
+        }
+    }
+}
+
+// Comparisons as functions
+
+/// What `=`, `<` and the others are: the answers for less, equal and greater.
+fn wanted(op: str) -> (bool, bool, bool) { match op { "=" => (false, true, false), "<>" => (true, false, true), "<" => (true, false, false), "<=" => (true, true, false), ">" => (false, false, true), _ => (false, true, true) } }
+
+/// Both have the same type already.
+fn compare_run(op: str, a: tables.Col, b: tables.Col, mut out: tables.Col) {
+    let k = a.type.kind
+    let s = a.type.store()
+    if s == .Ints && k != .TimeTz {
+        match op {
+            "=" => ints2(a, b, mut out) { x, y => if x == y { 1 } else { 0 } }
+            "<>" => ints2(a, b, mut out) { x, y => if x != y { 1 } else { 0 } }
+            "<" => ints2(a, b, mut out) { x, y => if x < y { 1 } else { 0 } }
+            "<=" => ints2(a, b, mut out) { x, y => if x <= y { 1 } else { 0 } }
+            ">" => ints2(b, a, mut out) { x, y => if x < y { 1 } else { 0 } }
+            _ => ints2(b, a, mut out) { x, y => if x <= y { 1 } else { 0 } }
+        }
+        return
+    }
+    let (less, same, more) = wanted(op)
+    if s == .Reals {
+        // `less` has to be true for NaN on the right only.
+        let n = out.n
+        with_reals(a, n) { x => with_reals(b, n) { y =>
+            let o: Vec<i64> = Vec.filled(n, 0)
+            let p = x[0..n]
+            let q = y[0..n]
+            let l: i64 = if less { 1 } else { 0 }
+            let e: i64 = if same { 1 } else { 0 }
+            let g: i64 = if more { 1 } else { 0 }
+            for i in 0..n { let u = p[i]; let v = q[i]; o[i] = if u == v { e } else if u < v || (v != v && u == u) { l } else if u > v || (u != u && v == v) { g } else { e } }
+            out.ints = move o
+        } }
+        return
+    }
+    if s == .Texts && (op == "=" || op == "<>") {
+        let yes: i64 = if same { 1 } else { 0 }
+        for i in 0..out.n { let x = text_at(a, i); let y = text_at(b, i); out.ints.push(if x.len() == y.len() && x.eq(y) { yes } else { 1 - yes }) }
+        return
+    }
+    each(mut out) { o, i => o.ints.push(if match compare(a, i, b, i) { .Less => less, .Equal => same, .Greater => more } { 1 } else { 0 }) }
+}
+
+/// IS [NOT] DISTINCT FROM: NULL is a value like others.
+fn distinct_run(not: bool, a: tables.Col, b: tables.Col, mut out: tables.Col) {
+    for i in 0..out.n {
+        let x = null_at(a, i)
+        let y = null_at(b, i)
+        let same = if x || y { x && y } else { compare(a, i, b, i) == .Equal }
+        out.ints.push(if same == not { 1 } else { 0 })
+    }
+}
+
+const ORDER: str = """
+= == :n any, any -> ?
+<> != :n any, any -> ?
+< :n any, any -> ?
+<= :n any, any -> ?
+> :n any, any -> ?
+>= :n any, any -> ?
+is_distinct_from :n any, any -> ?
+is_not_distinct_from :n any, any -> ?
+between :n any, any, any -> ?
+is_null :n any -> bool
+is_not_null :n any -> bool
+is_true :n bool -> bool
+is_not_true :n bool -> bool
+is_false :n bool -> bool
+is_not_false :n bool -> bool
+not : bool -> bool
+greatest :n any, any... -> ?
+least :n any, any... -> ?
+coalesce ifnull :n any, any... -> ?
+nullif :n any, any -> ?
+if :n bool, any, any -> ?
+constant_or_null :n any, any... -> ?
+"""
+
+/// Both sides get one type to be compared in, and the results of COALESCE and its kin have that of all of them.
+fn order_bind(mut f: Chosen, args: [Given]) fails { tables.Trouble } {
+    match f.name {
+        "constant_or_null" => { f.gives = f.args[0].clone(); return }
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_distinct_from" | "is_not_distinct_from" | "between" => {
+            let t = args[0].type.clone()
+            let g = args[0].clone()
+            for a in args[1..args.len()] { t = common_compare(g, a) ?? fail tables.Trouble { msg: "Binder Error: Cannot compare values of type ${g.type.text()} and type ${a.type.text()} - an explicit cast is required" }; g = Given { type: t.clone(), literal: g.literal && a.literal && t.kind == .Text } }
+            f.args = [t.clone() for _ in args]
+            f.gives = tables.of(.Bool)
+            return
+        }
+        _ => {}
+    }
+    let first: u64 = if f.name == "if" { 1 } else { 0 }
+    let g = args[first].clone()
+    for a in args[first + 1..args.len()] {
+        let t = (if f.name == "nullif" { common_compare(g, a) } else { common(g, a) }) ?? fail tables.Trouble { msg: "Binder Error: Cannot combine types of ${g.type.text()} and ${a.type.text()} - an explicit cast is required" }
+        g = Given { type: move t, literal: g.literal && a.literal, v: .None }
+    }
+    f.args = [if i < first { tables.of(.Bool) } else { g.type.clone() } for i in 0..args.len()]
+    f.gives = g.type.clone()
+}
+
+fn order_run(f: Chosen, args: [tables.Col], mut out: tables.Col, mut m: Moment) fails { tables.Trouble } {
+    match f.name {
+        "is_distinct_from" | "is_not_distinct_from" => return distinct_run(f.name == "is_not_distinct_from", args[0], args[1], mut out)
+        "is_null" | "is_not_null" => { let y: i64 = if f.name == "is_null" { 1 } else { 0 }; out.ints = [if args[0].type.kind == .Nothing || null_at(args[0], i) { y } else { 1 - y } for i in 0..out.n]; return }
+        "is_true" | "is_not_true" | "is_false" | "is_not_false" => {
+            let want: i64 = if f.name.ends_with("true") { 1 } else { 0 }
+            let not = f.name.starts_with("is_not")
+            out.ints = [if (!null_at(args[0], i) && int_at(args[0], i) == want) != not { 1 } else { 0 } for i in 0..out.n]
+            return
+        }
+        "greatest" | "least" | "coalesce" | "nullif" | "if" | "constant_or_null" => return choice(f.name, args, mut out)
+        _ => {}
+    }
+    out.nulls = mixed(if f.name == "between" { args[0..3] } else { args }, out.n)
+    match f.name {
+        "not" => ints1(args[0], mut out) { x => 1 - x }
+        "between" => {
+            // One of the two limits being NULL is no matter if the other one says no.
+            out.nulls = []
+            for i in 0..out.n {
+                let none = null_at(args[0], i)
+                let low: u8 = if none || null_at(args[1], i) { 2 } else if compare(args[0], i, args[1], i) == .Less { 0 } else { 1 }
+                let high: u8 = if none || null_at(args[2], i) { 2 } else if compare(args[0], i, args[2], i) == .Greater { 0 } else { 1 }
+                out.ints.push(if low == 1 && high == 1 { 1 } else { 0 })
+                if low != 0 && high != 0 && (low == 2 || high == 2) { out.mark(i) }
+            }
+        }
+        _ => compare_run(f.name, args[0], args[1], mut out)
+    }
+}
+
+/// Picks one of the arguments for every row.
+fn choice(name: str, args: [tables.Col], mut out: tables.Col) {
+    // All arguments behind each other, and which row of that is the answer.
+    let all = tables.Col.new(out.type.clone())
+    let from: Vec<u64> = []
+    let first: u64 = if name == "if" { 1 } else { 0 }
+    for a in args { from.push(all.n); if name == "if" && from.len() == 1 || (name == "constant_or_null" && from.len() > 1) { continue }; let rows: Vec<u32> = [i.to_u32() for i in 0..a.n]; all.take(a, rows) }
+    let none = all.n.to_u32()
+    all.push_null()
+    let rows: Vec<u32> = []
+    for i in 0..out.n {
+        let best: Option<u64> = .None
+        match name {
+            "if" => best = .Some(if !null_at(args[0], i) && int_at(args[0], i) != 0 { 1 } else { 2 })
+            "nullif" => if null_at(args[0], i) || null_at(args[1], i) || compare(args[0], i, args[1], i) != .Equal { best = .Some(0) }
+            "constant_or_null" => { best = .Some(0); for a in args[1..args.len()] { if null_at(a, i) { best = .None } } }
+            _ => for j in 0..args.len() {
+                if null_at(args[j], i) { continue }
+                if best is .Some(k) { if name == "coalesce" { break }; let c = compare(args[j], i, args[k], i); if c == (if name == "greatest" { .Greater } else { .Less }) { best = .Some(j) } } else { best = .Some(j) }
+            }
+        }
+        rows.push(if best is .Some(j) { (from[j] + at(args[j], i)).to_u32() } else { none })
+    }
+    let r = tables.Col.new(out.type.clone())
+    r.take(all, rows)
+    out = move r
+}

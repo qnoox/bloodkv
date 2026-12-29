@@ -1,0 +1,614 @@
+/// Functions over many rows: sums, the smallest, lists, quantiles. The state of all groups lies in a few long vectors, so that a million groups are no
+/// problem; those that need every value keep them in one column and sort that by group at the end.
+namespace sql
+
+const TOTALS: str = """
+count : any -> i64 | -> i64
+count_star : -> i64
+count_if countif : bool -> i128
+sum sum_no_overflow : bool -> i128 | i64 -> i128 | i128 -> i128 | dec -> ? | f64 -> f64
+avg mean : i64 -> f64 | i128 -> f64 | dec -> f64 | f64 -> f64 | iv -> iv | stamp -> stamp | stamptz -> stamptz | stampns -> stampns | time -> time | timetz -> timetz | timens -> timens
+decimal_average : dec -> ?
+favg : f64 -> f64
+fsum kahan_sum sumkahan : f64 -> f64
+product : f64 -> f64
+geomean geometric_mean : f64 -> f64
+weighted_avg wavg : f64, f64 -> f64
+min : any -> ? | any, i64 -> ?
+max : any -> ? | any, i64 -> ?
+any_value : any -> ?
+first arbitrary : any -> ?
+last : any -> ?
+arg_min argmin min_by : any, any -> ? | any, any, i64 -> ?
+arg_max argmax max_by : any, any -> ? | any, any, i64 -> ?
+arg_min_null : any, any -> ?
+arg_max_null : any, any -> ?
+arg_min_nulls_last : any, any -> ? | any, any, i64 -> ?
+arg_max_nulls_last : any, any -> ? | any, any, i64 -> ?
+bool_and : bool -> bool
+bool_or : bool -> bool
+bit_and : whole -> whole | bits -> bits
+bit_or : whole -> whole | bits -> bits
+bit_xor : whole -> whole | bits -> bits
+bitstring_agg : i64 -> bits | i64, i64, i64 -> bits | i128 -> bits | i128, i128, i128 -> bits
+string_agg group_concat listagg : any -> text | any, text -> text
+list array_agg : any -> ?
+stddev stddev_samp : f64 -> f64
+stddev_pop : f64 -> f64
+var_samp variance : f64 -> f64
+var_pop : f64 -> f64
+sem : f64 -> f64
+skewness : f64 -> f64
+kurtosis : f64 -> f64
+kurtosis_pop : f64 -> f64
+corr : f64, f64 -> f64
+covar_pop : f64, f64 -> f64
+covar_samp : f64, f64 -> f64
+regr_avgx : f64, f64 -> f64
+regr_avgy : f64, f64 -> f64
+regr_count : f64, f64 -> u32
+regr_intercept : f64, f64 -> f64
+regr_r2 : f64, f64 -> f64
+regr_slope : f64, f64 -> f64
+regr_sxx : f64, f64 -> f64
+regr_sxy : f64, f64 -> f64
+regr_syy : f64, f64 -> f64
+entropy : any -> f64
+mode : any -> ?
+histogram : any -> ? | any, any -> ?
+histogram_exact : any, any -> ?
+approx_top_k : any, i64 -> ?
+approx_count_distinct : any -> i64
+median : any -> ?
+mad : any -> ?
+quantile_cont : any, f64 -> ? | any, f64[] -> ?
+quantile_disc quantile : any, f64 -> ? | any, f64[] -> ?
+approx_quantile : any, f64 -> ? | any, f64[] -> ?
+reservoir_quantile : any, f64 -> ? | any, f64[] -> ? | any, f64, i32 -> ? | any, f64[], i32 -> ?
+json_group_array : any -> json
+json_group_object : any, any -> json
+json_group_structure : json -> json
+"""
+
+/// How the state of a function looks.
+@derive(Copy, Eq) enum How { Count, Sum, Real, Exact, Least, LeastReal, Best, Bits, Spread, Both, Keep, Pairs, Distinct, Bins }
+
+fn how_of(name: str, args: [tables.Type]) -> How {
+    let s = if args.len() > 0 { args[0].store() } else { tables.Store.Ints }
+    match name {
+        "count" | "count_star" | "count_if" => .Count
+        "sum" | "avg" | "decimal_average" => if s == .Reals { .Real } else if args[0].kind == .Interval { .Exact } else { .Sum }
+        "product" | "geomean" | "weighted_avg" => .Real
+        "favg" | "fsum" => .Exact
+        "min" | "max" => if args.len() > 1 { .Keep } else if s == .Ints && args[0].kind != .TimeTz { .Least } else if s == .Reals { .LeastReal } else { .Best }
+        "bool_and" => .Least
+        "bool_or" => .Least
+        "any_value" | "first" | "last" => .Best
+        "bit_and" | "bit_or" | "bit_xor" => if s == .Texts { .Keep } else { .Bits }
+        "stddev" | "stddev_pop" | "var_samp" | "var_pop" | "sem" | "skewness" | "kurtosis" | "kurtosis_pop" => .Spread
+        "entropy" | "mode" | "approx_top_k" => .Pairs
+        "histogram" | "histogram_exact" => if args.len() > 1 { .Bins } else { .Pairs }
+        "approx_count_distinct" => .Distinct
+        _ => if name.starts_with("arg_") { if args.len() > 2 { .Keep } else { .Best } } else if name == "corr" || name.starts_with("covar") || name.starts_with("regr") { .Both } else { .Keep }
+    }
+}
+
+/// The function `name` over many rows. Nothing when there is none with this name.
+pub fn choose_total(name: str, args: [Given]) -> Option<Chosen> fails { tables.Trouble } {
+    let low = std.text.ascii_lower_str(name)
+    let e = entry_in(TOTALS, 100, low) ?? return .None
+    let (to, gives) = pick(low, e, args)?
+    let f = Chosen { id: 100, name: e.name.clone(), args: move to, gives: tables.of(.Nothing) }
+    if gives is .Some(t) { f.gives = t.clone() } else { total_bind(mut f, args)? }
+    // Whole numbers of any size are added up as they are.
+    if (f.name == "sum" || f.name == "avg") && is_whole(args[0].type.kind) && args[0].type.store() == .Ints { f.args[0] = args[0].type.clone() }
+    if f.name == "string_agg" { f.args[0] = tables.of(.Text) }
+    .Some(move f)
+}
+
+fn total_bind(mut f: Chosen, args: [Given]) fails { tables.Trouble } {
+    let t = f.args[0].clone()
+    match f.name {
+        "sum" => f.gives = tables.decimal(38, t.scale)
+        "list" => f.gives = tables.list(move t)
+        "histogram" | "histogram_exact" => {
+            if args.len() > 1 { if args[1].type.kind != .List && args[1].type.kind != .Array { fail tables.Trouble { msg: "Binder Error: ${f.name}: the bins have to be a list" } }; t = common(Given { type: move t }, Given { type: args[1].type.kids[0].type.clone() }) ?? fail tables.Trouble { msg: "Binder Error: ${f.name}: the bins do not have the type of the values" }; f.args = [t.clone(), tables.list(t.clone())] }
+            f.gives = tables.map(move t, tables.of(.U64))
+        }
+        "approx_top_k" => f.gives = tables.list(move t)
+        "median" | "mad" | "quantile_cont" | "quantile_disc" | "approx_quantile" | "reservoir_quantile" => {
+            let smooth = f.name == "median" || f.name == "mad" || f.name == "quantile_cont"
+            if t.kind == .Text && is_literal_text(args[0]) && smooth { t = tables.of(.F64) }
+            let sorted = is_number(t.kind) || t.store() == .Ints && t.kind != .Bool && t.kind != .Enum
+            if smooth && f.name != "median" && (!sorted || t.kind == .TimeNs || f.name == "mad" && t.kind == .TimeTz) { fail tables.Trouble { msg: "Binder Error: No function matches the given name and argument types '${called(f.name, args)}'. You might need to add explicit type casts." } }
+            if smooth && sorted {
+                if is_whole(t.kind) { t = tables.of(.F64) } else if t.kind == .Date || f.name == "mad" && is_stamp(t.kind) { t = tables.of(.Stamp) }
+                f.args[0] = t.clone()
+                if f.name == "mad" && !is_real(t.kind) && t.kind != .Decimal { t = tables.of(.Interval) }
+            }
+            let many = f.args.len() > 1 && f.args[1].kind != .F64
+            if args.len() > 1 { for q in quantiles(args[1]) { if !(q >= -1.0 && q <= 1.0) { fail tables.Trouble { msg: "Binder Error: QUANTILE can only take parameters in the range [-1, 1]" } } } }
+            f.gives = if many { tables.list(move t) } else { move t }
+        }
+        "min" | "max" => f.gives = if args.len() > 1 { tables.list(move t) } else { move t }
+        _ => f.gives = if f.name.starts_with("arg_") && args.len() > 2 { tables.list(move t) } else { move t }
+    }
+}
+
+/// The places that a quantile asks for, if they are constants.
+fn quantiles(g: Given) -> Vec<f64> {
+    let v: Vec<f64> = []
+    if g.v is .Some(x) { match x { .Many { v: l } => for y in l { if number_of(y, if g.type.kids.len() > 0 { g.type.kids[0].type.scale } else { 0 }) is .Some(z) { v.push(z) } }, _ => if number_of(x, g.type.scale) is .Some(z) { v.push(z) } } }
+    v
+}
+fn number_of(v: tables.Value, scale: u8) -> Option<f64> { match v { .Real { v } => .Some(v), .Int { v } => .Some(v.to_f64() / TENS[std.num.min(scale, 18).to_u64()].to_f64()), .Wide { v } => .Some(v.real() / tables.ten(scale.to_u64()).real()), _ => .None } }
+
+@derive(Copy) struct Cell { lo: u64, hi: i64, n: i64 }
+@derive(Copy) struct RealCell { x: f64, y: f64, n: i64 }
+
+/// The states of all groups of one function.
+pub struct Totals {
+    f: Chosen
+    how: How
+    n: u64 = 0                      // groups so far
+    count: Vec<i64> = []
+    cells: Vec<Cell> = []
+    reals: Vec<RealCell> = []
+    many: Vec<f64> = []             // a few numbers for each group
+    best: Vec<u32> = []             // for each group, the row of `kept` that is the answer; NO_ROW for none
+    kept: tables.Col                // values that have to be kept
+    keys: tables.Col                // and what they are sorted by
+    who: Vec<u32> = []              // for each row of `kept`, its group
+    slots: Vec<u32> = []            // a table of rows of `kept`, plus one
+    marks: Vec<u64> = []            // their hashes
+    wants: Vec<f64> = []            // the quantiles
+    top: u64 = 1
+    sep: Vec<u8> = []
+    bins: tables.Col
+    ends: Vec<u8> = []              // which groups have seen an infinite moment: 1 the late one, 2 the early one, 3 both
+}
+const NO_ROW: u32 = 0xffff_ffff
+
+pub fn Totals.new(move f: Chosen, args: [Given]) -> Totals fails { tables.Trouble } {
+    let how = how_of(f.name, f.args)
+    let a = if f.args.len() > 0 { f.args[0].clone() } else { tables.of(.I64) }
+    let b = if f.args.len() > 1 { f.args[1].clone() } else { tables.of(.I64) }
+    let t = Totals { f: move f, how, kept: tables.Col.new(a.clone()), keys: tables.Col.new(b.clone()), bins: tables.Col.new(move b) }
+    if t.f.name == "median" || t.f.name == "mad" { t.wants = [0.5] } else if t.f.name.ends_with("quantile") || t.f.name.starts_with("quantile") { t.wants = quantiles(args[1]) }
+    if t.f.name == "string_agg" { t.sep = std.bytes.of_str(","); if args.len() > 1 { if args[1].v is .Some(v) { if v is .Text { v: s } { t.sep = s.clone() } else { t.sep = [] } } } }
+    if t.f.name.starts_with("json_group") { t.kept = tables.Col.new(tables.of(.Json)) }
+    t
+}
+
+/// Makes room for groups that are new.
+fn Totals.grow(mut t: Totals, groups: u64) {
+    if groups <= t.n { return }
+    let more = groups - t.n
+    t.n = groups
+    match t.how {
+        .Count => for _ in 0..more { t.count.push(0) }
+        .Sum => for _ in 0..more { t.cells.push(Cell { lo: 0, hi: 0, n: 0 }) }
+        .Real => { let one = if t.f.name == "product" { 1.0 } else { 0.0 }; for _ in 0..more { t.reals.push(RealCell { x: one, y: 0.0, n: 0 }) } }
+        .Exact => if t.kept.type.kind == .Interval { for _ in 0..more * 4 { t.count.push(0) } } else { for _ in 0..more { t.reals.push(RealCell { x: 0.0, y: 0.0, n: 0 }) } }
+        .Least => { let x = if t.f.name == "max" || t.f.name == "bool_or" { std.i64.MIN } else { std.i64.MAX }; for _ in 0..more { t.cells.push(Cell { lo: x.to_u64(), hi: 0, n: 0 }) } }
+        .LeastReal => for _ in 0..more { t.reals.push(RealCell { x: 0.0, y: 0.0, n: 0 }) }
+        .Bits => { let x: u64 = if t.f.name == "bit_and" { std.u64.MAX } else { 0 }; for _ in 0..more { t.cells.push(Cell { lo: x, hi: x.to_i64(), n: 0 }) } }
+        .Best => for _ in 0..more { t.best.push(NO_ROW) }
+        .Spread => for _ in 0..more * 5 { t.many.push(0.0) }
+        .Both => for _ in 0..more * 6 { t.many.push(0.0) }
+        .Keep | .Pairs | .Distinct | .Bins => {}
+    }
+}
+
+/// For each row that has values in all of `args`, the row and its group.
+@inline
+fn rows_in(args: [tables.Col], group: [u32], f: (u64, u64) -> ()) {
+    let nulls = mixed(args, group.len())
+    let some = nulls.len() > 0
+    for i in 0..group.len() { if some && (nulls[i >> 6] >> (i & 63).to_u32()) & 1 != 0 { continue }; f(i, group[i].to_u64()) }
+}
+
+/// Takes in rows: row `i` belongs to the group `group[i]`, all of which are smaller than `groups`.
+pub fn Totals.add(mut t: Totals, args: [tables.Col], group: [u32], groups: u64, mut m: Moment) fails { tables.Trouble } {
+    t.grow(groups)
+    let n = group.len()
+    if n == 0 { return }
+    let name = t.f.name.clone()
+    match t.how {
+        .Count => {
+            if args.len() == 0 || (name == "count" && !args[0].any_null() && args[0].type.kind != .Nothing) { if groups == 1 { t.count[0] += n.to_i64() } else { let c = t.count.view_of_mut(); for g in group { c[g.to_u64()] += 1 } }; return }
+            if args[0].type.kind == .Nothing { return }
+            let c = t.count.view_of_mut()
+            if name == "count" { rows_in(args, group) { i, g => c[g] += 1 } } else { rows_in(args, group) { i, g => c[g] += int_at(args[0], i) } }
+        }
+        .Sum => if is_stamp(t.f.args[0].kind) || t.f.args[0].kind == .TimeTz { add_moments(mut t, args[0], group) } else { add_sum(mut t, args[0], group, groups)? }
+        .Real => add_real(mut t, args, group, groups)
+        .Exact => add_exact(mut t, args[0], group)
+        .Least => {
+            let c = t.cells.view_of_mut()
+            let a: view tables.Col = args[0]
+            let large = name == "max" || name == "bool_or"
+            if groups == 1 && a.n == n && a.nulls.len() == 0 {
+                let x = a.ints[0..n]
+                let r = c[0].lo.to_i64()
+                if large { for y in x { r = std.num.max(r, y) } } else { for y in x { r = std.num.min(r, y) } }
+                c[0].lo = r.to_u64()
+                c[0].n = 1
+            } else if large { rows_in(args, group) { i, g => c[g].lo = std.num.max(c[g].lo.to_i64(), int_at(a, i)).to_u64(); c[g].n = 1 } } else { rows_in(args, group) { i, g => c[g].lo = std.num.min(c[g].lo.to_i64(), int_at(a, i)).to_u64(); c[g].n = 1 } }
+        }
+        .LeastReal => {
+            let c = t.reals.view_of_mut()
+            let large = name == "max"
+            rows_in(args, group) { i, g => let x = real_at(args[0], i); if c[g].n == 0 || (if large { x > c[g].x || (x != x) } else { x < c[g].x || (c[g].x != c[g].x) }) { c[g].x = x; c[g].n = 1 } }
+        }
+        .Bits => {
+            let c = t.cells.view_of_mut()
+            let a: view tables.Col = args[0]
+            match name {
+                "bit_and" => rows_in(args, group) { i, g => let x = big_at(a, i); c[g] = Cell { lo: c[g].lo & x.lo, hi: c[g].hi & x.hi, n: 1 } }
+                "bit_or" => rows_in(args, group) { i, g => let x = big_at(a, i); c[g] = Cell { lo: c[g].lo | x.lo, hi: c[g].hi | x.hi, n: 1 } }
+                _ => rows_in(args, group) { i, g => let x = big_at(a, i); c[g] = Cell { lo: c[g].lo ^ x.lo, hi: c[g].hi ^ x.hi, n: 1 } }
+            }
+        }
+        .Best => add_best(mut t, args, group)
+        .Spread => add_spread(mut t, args, group)
+        .Both => add_both(mut t, args, group)
+        .Pairs => { let h: Vec<u64> = Vec.filled(n, 0x9e37); hash(args[0], mut h); if args.len() > 1 { t.top = few_of(args[1])? }; rows_in(args[0..1], group) { i, g => t.pair(args[0], at(args[0], i), g.to_u32(), h[i], 1) } }
+        .Distinct => { let h: Vec<u64> = Vec.filled(n, 0x9e37); hash(args[0], mut h); rows_in(args, group) { i, g => t.distinct(g, h[i]) } }
+        .Bins => add_bins(mut t, args, group)?
+        .Keep => add_kept(mut t, args, group)?
+    }
+}
+
+/// How many are wanted, from the first row.
+fn few_of(c: tables.Col) -> u64 fails { tables.Trouble } {
+    if c.n == 0 { return 1 }
+    if c.is_null(0) { fail tables.Trouble { msg: "Invalid Input Error: Invalid input for arg_min/arg_max/min/max/approx_top_k: n value cannot be NULL" } }
+    let x = num_at(c, 0)
+    if x <= 0 || x >= 1_000_000 { fail tables.Trouble { msg: "Invalid Input Error: Invalid input for arg_min/arg_max/min/max/approx_top_k: n value must be > 0 and < 1000000" } }
+    x.to_u64()
+}
+
+fn add_sum(mut t: Totals, a: tables.Col, group: [u32], groups: u64) fails { tables.Trouble } {
+    let n = group.len()
+    let c = t.cells.view_of_mut()
+    if a.type.store() == .Wides {
+        let some = a.any_null()
+        for i in 0..n {
+            if some && null_at(a, i) { continue }
+            let x = wide_at(a, i)
+            let g = group[i].to_u64()
+            c[g] = add_wide(c[g], x, 1)?
+        }
+        return
+    }
+    if groups == 1 && a.n == n && a.nulls.len() == 0 {
+        // In two halves, so that neither can leave its 64 bits.
+        let x = a.ints[0..n]
+        let low: i64 = 0
+        let high: i64 = 0
+        for y in x { low += y & 0xffff_ffff; high += y >> 32 }
+        add_cell(mut c[0], low, 0)
+        add_cell(mut c[0], (high & 0xffff_ffff) << 32, high >> 32)
+        c[0].n += n.to_i64()
+        return
+    }
+    if a.nulls.len() == 0 && a.n == n {
+        let x = a.ints[0..n]
+        for i in 0..n { let g = group[i].to_u64(); add_cell(mut c[g], x[i], x[i] >> 63); c[g].n += 1 }
+        return
+    }
+    let some = a.any_null()
+    for i in 0..n { if some && null_at(a, i) { continue }; let x = int_at(a, i); let g = group[i].to_u64(); add_cell(mut c[g], x, x >> 63); c[g].n += 1 }
+}
+fn add_moments(mut t: Totals, a: tables.Col, group: [u32]) {
+    let c = t.cells.view_of_mut()
+    let zoned = a.type.kind == .TimeTz
+    let ends: Vec<u8> = t.ends.clone()
+    rows_in([a.clone()], group) { i, g =>
+        let x = int_at(a, i)
+        if zoned { let (us, east) = tables.time_tz_parts(x); x = ((us - east * 1_000_000) % DAY_US + DAY_US) % DAY_US } else if x == ENDLESS || x == -ENDLESS { while ends.len() <= g { ends.push(0) }; ends[g] = ends[g] | (if x > 0 { 1 } else { 2 }); x = 0 }
+        add_cell(mut c[g], x, x >> 63)
+        c[g].n += 1
+    }
+    t.ends = move ends
+}
+@inline
+fn add_wide(c: Cell, x: tables.Wide, n: i64) -> Cell fails { tables.Trouble } {
+    let lo = c.lo.wrapping_add(x.lo)
+    let hi = c.hi.wrapping_add(x.hi).wrapping_add(if lo < x.lo { 1 } else { 0 })
+    if (c.hi ^ hi) & (x.hi ^ hi) < 0 { fail tables.Trouble { msg: "Out of Range Error: Overflow in HUGEINT addition: ${plain_wide(tables.Wide { hi: c.hi, lo: c.lo })} + ${plain_wide(x)}" } }
+    Cell { lo, hi, n: c.n + n }
+}
+@inline
+fn add_cell(mut c: Cell, lo: i64, hi: i64) { let x = c.lo.wrapping_add(lo.to_u64()); c.hi = c.hi.wrapping_add(hi).wrapping_add(if x < lo.to_u64() { 1 } else { 0 }); c.lo = x }
+
+fn add_real(mut t: Totals, args: [tables.Col], group: [u32], groups: u64) {
+    let c = t.reals.view_of_mut()
+    let a: view tables.Col = args[0]
+    let n = group.len()
+    match t.f.name {
+        "product" => rows_in(args, group) { i, g => c[g].x = c[g].x * real_at(a, i); c[g].n += 1 }
+        "geomean" => rows_in(args, group) { i, g => c[g].x = c[g].x + real_at(a, i).ln(); c[g].n += 1 }
+        "weighted_avg" => rows_in(args, group) { i, g => let w = real_at(args[1], i); c[g].x = c[g].x + real_at(a, i) * w; c[g].y = c[g].y + w; c[g].n += 1 }
+        _ => {
+            if a.nulls.len() == 0 && a.n == n {
+                let x = a.reals[0..n]
+                if groups == 1 { let s = c[0].x; for y in x { s = s + y }; c[0].x = s; c[0].n += n.to_i64(); return }
+                for i in 0..n { let g = group[i].to_u64(); c[g].x = c[g].x + x[i]; c[g].n += 1 }
+                return
+            }
+            rows_in(args, group) { i, g => c[g].x = c[g].x + real_at(a, i); c[g].n += 1 }
+        }
+    }
+}
+
+/// Sums that remember what they have lost (Neumaier), and those of intervals.
+fn add_exact(mut t: Totals, a: tables.Col, group: [u32]) {
+    if a.type.kind == .Interval {
+        let c = t.count.view_of_mut()
+        rows_in([a.clone()], group) { i, g => let (m, d, us) = wide_at(a, i).span3(); c[g * 4] += m.to_i64(); c[g * 4 + 1] += d.to_i64(); c[g * 4 + 2] = c[g * 4 + 2].wrapping_add(us); c[g * 4 + 3] += 1 }
+        return
+    }
+    let c = t.reals.view_of_mut()
+    rows_in([a.clone()], group) { i, g => c[g] = exact_add(c[g], real_at(a, i), 0.0, 1) }
+}
+@inline
+fn exact_add(c: RealCell, x: f64, lost: f64, n: i64) -> RealCell { let s = c.x + x; let y = if c.x.abs() >= x.abs() { (c.x - s) + x } else { (x - s) + c.x }; RealCell { x: s, y: c.y + lost + (if s.is_finite() { y } else { 0.0 }), n: c.n + n } }
+
+/// Whether NULL counts as a value for the first argument of these.
+fn keeps_null(name: str) -> bool { match name { "first" | "last" | "arg_min_null" | "arg_max_null" | "arg_min_nulls_last" | "arg_max_nulls_last" | "list" | "json_group_array" | "json_group_object" => true, _ => false } }
+
+/// Functions whose answer is one of the rows. First every group gets the best row of these, then the new ones are kept.
+fn add_best(mut t: Totals, args: [tables.Col], group: [u32]) {
+    let name = t.f.name.clone()
+    let a: view tables.Col = args[0]
+    let n = group.len()
+    let two = args.len() > 1
+    let by: view tables.Col = if two { args[1] } else { args[0] }
+    let null_ok = keeps_null(name)
+    let nulls_last = name.ends_with("nulls_last")
+    let less = name == "min" || name.starts_with("arg_min")
+    let sorted = two || name == "min" || name == "max"
+    let take_last = name == "last"
+    let base = t.kept.n.to_u32()
+    let quick = sorted && by.type.store() == .Ints && by.type.kind != .TimeTz && !by.any_null()
+    let some = a.any_null() || by.any_null()
+    for i in 0..n {
+        if some && ((!null_ok && null_at(a, i)) || (two && !nulls_last && null_at(by, i))) { continue }
+        let g = group[i].to_u64()
+        let b = t.best[g]
+        if b != NO_ROW {
+            if !sorted { if !take_last { continue } } else if quick {
+                let x = int_at(by, i)
+                let y = if b >= base { int_at(by, (b - base).to_u64()) } else if two { t.keys.ints[b.to_u64()] } else { t.kept.ints[b.to_u64()] }
+                let y_none = nulls_last && b < base && t.keys.is_null(b.to_u64())
+                if !y_none && (if less { x >= y } else { x <= y }) { continue }
+            } else if b >= base { if !better(by, i, by, (b - base).to_u64(), less, nulls_last) { continue } } else if two { if !better(by, i, t.keys, b.to_u64(), less, nulls_last) { continue } } else if !better(by, i, t.kept, b.to_u64(), less, nulls_last) { continue }
+        }
+        t.best[g] = base + i.to_u32()
+    }
+    let rows: Vec<u32> = []
+    let keys: Vec<u32> = []
+    for i in 0..n {
+        let g = group[i].to_u64()
+        if t.best[g] != base + i.to_u32() { continue }
+        t.best[g] = base + rows.len().to_u32()
+        rows.push(at(a, i).to_u32())
+        if two { keys.push(at(by, i).to_u32()) }
+    }
+    if rows.len() == 0 { return }
+    t.kept.take(a, rows)
+    if two { t.keys.take(by, keys) }
+    if t.kept.n > 2 * t.n + 8192 { t.tidy() }
+}
+/// Whether row `i` is to be taken instead of row `j`.
+fn better(a: tables.Col, i: u64, b: tables.Col, j: u64, less: bool, nulls_last: bool) -> bool {
+    if nulls_last && !less { if null_at(a, i) { return false }; if null_at(b, j) { return true } }
+    compare_null(a, i, b, j) == (if less { .Less } else { .Greater })
+}
+
+/// Drops what is kept and has been replaced since.
+fn Totals.tidy(mut t: Totals) {
+    let rows: Vec<u32> = []
+    for b in mut t.best { if b == NO_ROW { continue }; let r = rows.len().to_u32(); rows.push(b); b = r }
+    let kept = tables.Col.new(t.kept.type.clone())
+    kept.take(t.kept, rows)
+    t.kept = move kept
+    if t.f.args.len() > 1 { let keys = tables.Col.new(t.keys.type.clone()); keys.take(t.keys, rows); t.keys = move keys }
+}
+
+/// Mean and squares as they are updated with every value; or sums of the powers.
+fn add_spread(mut t: Totals, args: [tables.Col], group: [u32]) {
+    let c = t.many.view_of_mut()
+    let a: view tables.Col = args[0]
+    if t.f.name == "skewness" || t.f.name.starts_with("kurtosis") {
+        rows_in(args, group) { i, g => let x = real_at(a, i); let p = g * 5; c[p] = c[p] + 1.0; c[p + 1] = c[p + 1] + x; c[p + 2] = c[p + 2] + x * x; c[p + 3] = c[p + 3] + x * x * x; c[p + 4] = c[p + 4] + x * x * x * x }
+        return
+    }
+    rows_in(args, group) { i, g => let x = real_at(a, i); let p = g * 5; let n = c[p] + 1.0; let d = x - c[p + 1]; let mean = c[p + 1] + d / n; c[p] = n; c[p + 1] = mean; c[p + 2] = c[p + 2] + d * (x - mean) }
+}
+
+/// Two numbers of each row: how many, both means, and the products of the distances to them. The first argument is y.
+fn add_both(mut t: Totals, args: [tables.Col], group: [u32]) {
+    let c = t.many.view_of_mut()
+    rows_in(args, group) { i, g =>
+        let y = real_at(args[0], i)
+        let x = real_at(args[1], i)
+        let p = g * 6
+        let n = c[p] + 1.0
+        let dx = x - c[p + 1]
+        let dy = y - c[p + 2]
+        let mx = c[p + 1] + dx / n
+        let my = c[p + 2] + dy / n
+        c[p] = n
+        c[p + 1] = mx
+        c[p + 2] = my
+        c[p + 3] = c[p + 3] + dx * (y - my)
+        c[p + 4] = c[p + 4] + dx * (x - mx)
+        c[p + 5] = c[p + 5] + dy * (y - my)
+    }
+}
+
+/// Counts a value of a group: a table over all groups together. `h` is the hash of the value.
+fn Totals.pair(mut t: Totals, a: tables.Col, i: u64, g: u32, h: u64, times: i64) {
+    if (t.kept.n + 1) * 2 > t.slots.len() { t.widen(std.num.max(t.slots.len() * 2, 1024)) }
+    let x = stir(h, g.to_u64())
+    let mask = t.slots.len() - 1
+    let p = x & mask
+    loop {
+        let s = t.slots[p]
+        if s == 0 { break }
+        let r = (s - 1).to_u64()
+        if t.marks[r] == x && t.who[r] == g && compare_null(a, i, t.kept, r) == .Equal { t.count[r] += times; return }
+        p = (p + 1) & mask
+    }
+    t.slots[p] = t.kept.n.to_u32() + 1
+    t.marks.push(x)
+    t.who.push(g)
+    t.count.push(times)
+    t.kept.take(a, [i.to_u32()])
+}
+fn Totals.widen(mut t: Totals, n: u64) {
+    t.slots = Vec.filled(n, 0)
+    for r in 0..t.marks.len() { let p = t.marks[r] & (n - 1); while t.slots[p] != 0 { p = (p + 1) & (n - 1) }; t.slots[p] = r.to_u32() + 1 }
+}
+
+/// Estimates how many different values there are: of each group's hashes, 2048 kinds, the one with the most zeros in front. `marks` has the group and the kind, `count` the zeros.
+fn Totals.distinct(mut t: Totals, g: u64, h: u64) { let x = h.wrapping_mul(0x9fb2_1c65_1e98_df25); let y = x ^ (x >> 32); t.zeros((g << 11) | (y >> 53), ((y << 11) | 1024).leading_zeros().to_i64() + 1) }
+fn Totals.zeros(mut t: Totals, key: u64, n: i64) {
+    if (t.marks.len() + 1) * 2 > t.slots.len() {
+        let size = std.num.max(t.slots.len() * 2, 4096)
+        t.slots = Vec.filled(size, 0)
+        for r in 0..t.marks.len() { let p = stir(1, t.marks[r]) & (size - 1); while t.slots[p] != 0 { p = (p + 1) & (size - 1) }; t.slots[p] = r.to_u32() + 1 }
+    }
+    let mask = t.slots.len() - 1
+    let p = stir(1, key) & mask
+    loop {
+        let s = t.slots[p]
+        if s == 0 { break }
+        let r = (s - 1).to_u64()
+        if t.marks[r] == key { if n > t.count[r] { t.count[r] = n }; return }
+        p = (p + 1) & mask
+    }
+    t.slots[p] = t.marks.len().to_u32() + 1
+    t.marks.push(key)
+    t.count.push(n)
+}
+
+/// Counts between limits, that is up to and with each of them; or only those that are equal to one. What is in none has a place of its own.
+fn add_bins(mut t: Totals, args: [tables.Col], group: [u32]) fails { tables.Trouble } {
+    if t.bins.n == 0 {
+        let b: view tables.Col = args[1]
+        if b.n == 0 || b.is_null(0) { fail tables.Trouble { msg: "Binder Error: Histogram bin list cannot be NULL" } }
+        let p = b.spans[0]
+        let rows: Vec<u32> = [r for r in p.at..p.at + p.len]
+        for r in rows { if b.kids[0].is_null(r.to_u64()) { fail tables.Trouble { msg: "Binder Error: Histogram bin entry cannot be NULL" } } }
+        rows.sort_by { x, y => compare(b.kids[0], x.to_u64(), b.kids[0], y.to_u64()) }
+        let one: Vec<u32> = []
+        for r in rows { if one.len() == 0 || compare(b.kids[0], one[one.len() - 1].to_u64(), b.kids[0], r.to_u64()) != .Equal { one.push(r) } }
+        t.bins = tables.Col.new(b.kids[0].type.clone())
+        t.bins.take(b.kids[0], one)
+    }
+    let w = t.bins.n + 1
+    while t.count.len() < t.n * w { t.count.push(0) }
+    let exact = t.f.name == "histogram_exact"
+    rows_in(args, group) { i, g =>
+        let lo: u64 = 0
+        let hi = t.bins.n
+        while lo < hi { let mid = (lo + hi) / 2; if compare(t.bins, mid, args[0], at(args[0], i)) == .Less { lo = mid + 1 } else { hi = mid } }
+        if exact && lo < t.bins.n && compare(t.bins, lo, args[0], at(args[0], i)) != .Equal { lo = t.bins.n }
+        t.count[g * w + lo] += 1
+    }
+}
+
+/// The functions that need every value.
+fn add_kept(mut t: Totals, args: [tables.Col], group: [u32]) fails { tables.Trouble } {
+    let name = t.f.name.clone()
+    let n = group.len()
+    let a: view tables.Col = args[0]
+    if name.starts_with("json_group") {
+        let v = to_json(a)?
+        let text = tables.Col.new(tables.of(.Json))
+        let k = if name == "json_group_object" { cast(a, tables.of(.Text), false)? } else { tables.Col.new(tables.of(.Text)) }
+        if name == "json_group_object" { v = to_json(args[1])? }
+        for i in 0..n {
+            let d = std.bytes.Bytes.new()
+            if name == "json_group_object" { if null_at(k, i) { fail tables.Trouble { msg: "Invalid Input Error: json_group_object key cannot be NULL" } }; js_quote(text_at(k, i), mut d); d.push_byte(':') }
+            if null_at(v, i) { d.push_str("null") } else { d.push_bytes(text_at(v, i)) }
+            text.push_text(d)
+        }
+        t.kept.take(text, [i.to_u32() for i in 0..n])
+        for g in group { t.who.push(g) }
+        return
+    }
+    let last = name.starts_with("min") || name.starts_with("max") || name.starts_with("arg_")
+    if last && t.top == 1 { t.top = few_of(args[args.len() - 1])? }
+    if name.starts_with("quantile") || name.ends_with("quantile") { if t.wants.len() == 0 { t.wants = wanted_of(args[1])? } }
+    if name == "string_agg" && args.len() > 1 && args[1].n > 0 && !args[1].is_null(0) && t.sep.len() == 0 { t.sep = std.slice.to_vec(args[1].text(0)) }
+    if name == "bitstring_agg" && args.len() == 3 && t.bins.n == 0 { t.bins.take(args[1], [0]); t.bins.take(args[2], [0]) }
+    let rows: Vec<u32> = []
+    let keys: Vec<u32> = []
+    let two = name.starts_with("arg_")
+    let null_ok = keeps_null(name)
+    let nulls_last = name.ends_with("nulls_last")
+    for i in 0..n {
+        if (!null_ok && null_at(a, i)) || (two && !nulls_last && null_at(args[1], i)) { continue }
+        rows.push(at(a, i).to_u32())
+        t.who.push(group[i])
+        if two { keys.push(at(args[1], i).to_u32()) }
+    }
+    t.kept.take(a, rows)
+    if two { t.keys.take(args[1], keys) }
+    // Only the first few of each group are of interest.
+    if last && t.kept.n > 4 * t.top * t.n + 100_000 { let (starts, all) = t.by_group(); let best: Vec<u32> = []; let who: Vec<u32> = []; for g in 0..t.n { for r in t.first_few(all[starts[g].to_u64()..starts[g + 1].to_u64()]) { best.push(r); who.push(g.to_u32()) } }; t.only(best, who) }
+}
+
+fn wanted_of(c: tables.Col) -> Vec<f64> fails { tables.Trouble } {
+    let v: Vec<f64> = []
+    if c.n == 0 || c.is_null(0) { fail tables.Trouble { msg: "Binder Error: QUANTILE parameter cannot be NULL" } }
+    if c.type.kind == .F64 { v.push(c.reals[0]) } else { let p = c.spans[0]; for j in p.at..p.at + p.len { if c.kids[0].is_null(j.to_u64()) { fail tables.Trouble { msg: "Binder Error: QUANTILE parameter cannot be NULL" } }; v.push(c.kids[0].reals[j.to_u64()]) } }
+    for q in v { if !(q >= -1.0 && q <= 1.0) { fail tables.Trouble { msg: "Binder Error: QUANTILE can only take parameters in the range [-1, 1]" } } }
+    v
+}
+
+fn Totals.only(mut t: Totals, rows: Vec<u32>, move who: Vec<u32>) {
+    let kept = tables.Col.new(t.kept.type.clone())
+    kept.take(t.kept, rows)
+    t.kept = move kept
+    t.who = move who
+    if t.keys.n > 0 { let keys = tables.Col.new(t.keys.type.clone()); keys.take(t.keys, rows); t.keys = move keys }
+}
+
+/// The kept rows sorted by group, in the order in which they came; group `g` has those from `starts[g]` to `starts[g + 1]`.
+fn Totals.by_group(t: Totals) -> (Vec<u32>, Vec<u32>) {
+    let starts: Vec<u32> = Vec.filled(t.n + 1, 0)
+    for g in t.who { starts[g.to_u64() + 1] += 1 }
+    for g in 0..t.n { starts[g + 1] += starts[g] }
+    let next = starts.clone()
+    let rows: Vec<u32> = Vec.filled(t.who.len(), 0)
+    for i in 0..t.who.len() { let g = t.who[i].to_u64(); rows[next[g].to_u64()] = i.to_u32(); next[g] += 1 }
+    (move starts, move rows)
+}
+
+/// The rows of one group that min(x, n) and its kin answer, the best first.
+fn Totals.first_few(t: Totals, rows: [u32]) -> Vec<u32> {
+    let less = t.f.name == "min" || t.f.name.starts_with("arg_min")
+    let nulls_last = t.f.name.ends_with("nulls_last")
+    let v: Vec<u32> = []
+    let by: view tables.Col = if t.keys.n > 0 { t.keys } else { t.kept }
+    // A heap would do better for large `top`, but that is small.
+    if t.top <= 32 {
+        for r in rows {
+            if v.len() == t.top && !better(by, r.to_u64(), by, v[v.len() - 1].to_u64(), less, nulls_last) { continue }
+            if v.len() < t.top { v.push(r) } else { v[v.len() - 1] = r }
+            let j = v.len() - 1
+            while j > 0 && better(by, v[j].to_u64(), by, v[j - 1].to_u64(), less, nulls_last) { v.swap(j, j - 1); j -= 1 }
+        }
+        return v
+    }
+    v = std.slice.to_vec(rows)
+    v.sort_by { x, y => if better(by, x.to_u64(), by, y.to_u64(), less, nulls_last) { .Less } else if better(by, y.to_u64(), by, x.to_u64(), less, nulls_last) { .Greater } else { .Equal } }
+    if v.len() > t.top { v.truncate(t.top) }
+    v
+}

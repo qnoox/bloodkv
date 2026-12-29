@@ -1,0 +1,524 @@
+/// CAST and TRY_CAST: a column as another type.
+namespace sql
+
+/// Every row as another type. With `soft`, what does not work becomes NULL instead of an error.
+pub fn cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    if c.type == to { return c.clone() }
+    let from = c.type.kind
+    if from == .Nothing { return nothing(to, c.n) }
+    if to.kind == .Text { return to_text(c) }
+    if to.kind == .Json { return if from == .Text { text_to_json(c, soft)? } else { to_json(c)? } }
+    if to.kind == .Union && from != .Union { return to_union(c, to, soft)? }
+    match from {
+        .Text => text_cast(c, to, soft)?
+        .Json => json_cast(c, to, soft)?
+        .Enum => {
+            let t = to_text(c)
+            if to.kind == .Enum && !soft { for i in 0..c.n { if !c.is_null(i) && !to.names.contains(c.type.names[c.ints[i].to_u64()]) { fail tables.Trouble { msg: "Conversion Error: Type ${c.type.text()} with value ${shown(c, i)} can't be cast to the destination type ${to.text()}" } } } }
+            text_cast(t, to, soft)?
+        }
+        .Bool | .I8 | .I16 | .I32 | .I64 | .I128 | .U8 | .U16 | .U32 | .U64 | .U128 | .F32 | .F64 | .Decimal => number_cast(c, to, soft)?
+        .Bits => bits_cast(c, to, soft)?
+        .Blob => {
+            if to.kind == .Uuid {
+                let out = blank_col(to, c.n, c.nulls)
+                each(mut out) { o, i =>
+                    let d = c.text(i)
+                    if d.len() == 16 { let w = ZERO; for x in d { w = tables.Wide { hi: ((w.hi.to_u64() << 8) | (w.lo >> 56)).to_i64(), lo: (w.lo << 8) | x.to_u64() } }; o.wides.push(w) } else if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not convert string '${shown(c, i)}' to INT128" } }
+                }
+                return out
+            }
+            if to.kind != .Bits { return no_way(c, to, soft)? }
+            let out = blank_col(to, c.n, c.nulls)
+            each(mut out) { o, i =>
+                let from = o.data.len()
+                if c.text(i).len() == 0 { if soft { lack(mut o, i); return }; fail tables.Trouble { msg: "Conversion Error: Cannot cast empty BLOB to BIT" } }
+                for x in c.text(i) { for j in 0..8 { o.data.push_byte(if (x >> (7 - j).to_u8()) & 1 == 1 { '1' } else { '0' }) } }
+                given(mut o, from)
+            }
+            out
+        }
+        .Uuid => {
+            if to.kind == .Blob { let out = blank_col(to, c.n, c.nulls); each(mut out) { o, i => let w = c.wides[i]; let from = o.data.len(); for j in 0..8 { o.data.push_byte((w.hi.to_u64() >> (56 - 8 * j).to_u32()).to_u8()) }; for j in 0..8 { o.data.push_byte((w.lo >> (56 - 8 * j).to_u32()).to_u8()) }; given(mut o, from) }; return out }
+            if to.kind != .U128 { return no_way(c, to, soft)? }
+            let out = c.clone()
+            out.type = to.clone()
+            out
+        }
+        .Date | .Time | .TimeNs | .TimeTz | .StampS | .StampMs | .Stamp | .StampNs | .StampTz => time_cast(c, to, soft)?
+        .List | .Array | .Map | .Struct | .Union => nested_cast(c, to, soft)?
+        _ => return no_way(c, to, soft)?
+    }
+}
+
+/// There is no such cast. NULL is still NULL.
+fn no_way(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    if !soft && c.n > 0 && (!c.any_null() || bits_set(c.nulls) != c.n) { fail tables.Trouble { msg: "Conversion Error: Unimplemented type for cast (${c.type.text()} -> ${to.text()})" } }
+    nothing(to, c.n)
+}
+fn unfit(from: str, value: str, to: str) -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Type $from with value $value can't be cast because the value is out of range for the destination type $to" } }
+
+/// Row `i` does not work: NULL, or an error.
+fn lack(mut out: tables.Col, i: u64) { skip(mut out); out.mark(i) }
+
+pub fn to_text(c: tables.Col) -> tables.Col {
+    let out = blank_col(tables.of(.Text), c.n, c.nulls)
+    match c.type.kind {
+        .Text | .Json => { out.spans = c.spans.clone(); out.data = c.data.clone() }
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => each(mut out) { o, i => let from = o.data.len(); o.data.push_i64(c.ints[i]); given(mut o, from) }
+        .Enum => {
+            // Each name once.
+            let v: Vec<tables.Part> = []
+            for x in c.type.names { v.push(tables.Part { at: out.data.len().to_u32(), len: x.len().to_u32() }); out.data.push_str(x) }
+            each(mut out) { o, i => o.spans.push(v[c.ints[i].to_u64()]) }
+        }
+        _ => each(mut out) { o, i => let from = o.data.len(); c.show(i, mut o.data); given(mut o, from) }
+    }
+    out
+}
+
+// Numbers
+
+/// The limits of the whole numbers that fit into an entry of `ints`.
+fn limits(k: tables.Kind) -> (i64, i64) {
+    match k { .Bool => (0, 1), .I8 => (-128, 127), .I16 => (-32_768, 32_767), .I32 => (-2_147_483_648, 2_147_483_647), .U8 => (0, 255), .U16 => (0, 65_535), .U32 => (0, 4_294_967_295), _ => (std.i64.MIN, std.i64.MAX) }
+}
+
+fn number_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let k = to.kind
+    let n = c.n
+    let from = c.type.kind
+    if k == .Decimal { return to_decimal(c, to, soft)? }
+    if from == .Decimal { return from_decimal(c, to, soft)? }
+    let out = blank_col(to, n, c.nulls)
+    if k == .Bits {
+        if from == .Bool { each(mut out) { o, i => give(mut o, if c.ints[i] != 0 { b"00000001"[..] } else { b"00000000"[..] }) }; return out }
+        let width: u64 = match from { .I8 | .U8 => 8, .I16 | .U16 => 16, .I32 | .U32 | .F32 => 32, .I64 | .U64 | .F64 => 64, _ => 128 }
+        each(mut out) { o, i =>
+            let x = if from == .F32 { tables.wide_of(c.reals[i].to_f32().to_bits().to_u64()) } else if from == .F64 { tables.wide_of(c.reals[i].to_bits()) } else { big_at(c, i) }
+            let at = o.data.len()
+            for j in 0..width { let b = width - 1 - j; let w = if b >= 64 { x.hi.to_u64() >> (b - 64).to_u32() } else { x.lo >> b.to_u32() }; o.data.push_byte(if w & 1 == 1 { '1' } else { '0' }) }
+            given(mut o, at)
+        }
+        return out
+    }
+    if k == .Bool {
+        let v: Vec<i64> = Vec.with_capacity(n)
+        match c.type.store() { .Ints => for x in c.ints { v.push(if x != 0 { 1 } else { 0 }) }, .Wides => for x in c.wides { v.push(if x != ZERO { 1 } else { 0 }) }, _ => for x in c.reals { v.push(if x != 0.0 { 1 } else { 0 }) } }
+        out.ints = move v
+        clean(mut out)
+        return out
+    }
+    if k == .Uuid && from == .U128 { out.wides = c.wides.clone(); return out }
+    if !is_number(k) { return no_way(c, to, soft)? }
+    let to_ints = to.store() == .Ints
+    if is_real(k) {
+        let single = k == .F32
+        match c.type.store() {
+            .Ints => out.reals = [if single { x.to_f32().to_f64() } else { x.to_f64() } for x in c.ints]
+            .Wides => out.reals = [{ let y = if from == .U128 { raw_real(x) } else { x.real() }; if single { y.to_f32().to_f64() } else { y } } for x in c.wides]
+            _ => {
+                out.reals = c.reals.clone()
+                if single {
+                    round32(mut out)
+                    for i in 0..n { if out.reals[i].is_infinite() && c.reals[i].is_finite() { if !c.is_null(i) && !soft { fail unfit("DOUBLE", shown(c, i), "FLOAT") }; out.reals[i] = 0.0; out.mark(i) } }
+                }
+            }
+        }
+        return out
+    }
+    let (low, high) = limits(k)
+    match c.type.store() {
+        .Ints => {
+            if to_ints {
+                out.ints = c.ints.clone()
+                let (l, h) = limits(from)
+                if l >= low && h <= high { return out }
+                let off = false
+                for x in out.ints { if x < low || x > high { off = true } }
+                if off { for i in 0..n { let x = out.ints[i]; if (x < low || x > high) && !c.is_null(i) { if !soft { fail unfit(stored(c.type), "$x", stored(to)) }; out.ints[i] = 0; out.mark(i) } } }
+                return out
+            }
+            out.wides = [tables.wide(x) for x in c.ints]
+            if k != .I128 { for i in 0..n { if c.ints[i] < 0 { if !c.is_null(i) && !soft { fail unfit(stored(c.type), "${c.ints[i]}", stored(to)) }; out.wides[i] = ZERO; out.mark(i) } } }
+        }
+        .Wides => {
+            // U128 keeps its bits: what looks negative is large.
+            let big = from == .U128
+            each(mut out) { o, i =>
+                let x = c.wides[i]
+                let y: Option<tables.Wide> = match k { .I128 => if big && x.neg() { .None } else { .Some(x) }, .U128 => if !big && x.neg() { .None } else { .Some(x) }, .U64 => if x.hi == 0 { .Some(x) } else { .None }, _ => .Some(x) }
+                let small = if big && x.neg() { Option<i64>.None } else { x.small() }
+                if to_ints { if small is .Some(s) && s >= low && s <= high { o.ints.push(s) } else { if soft { lack(mut o, i) } else { fail unfit(stored(c.type), shown(c, i), stored(to)) } } } else if y is .Some(w) { o.wides.push(w) } else { if soft { lack(mut o, i) } else { fail unfit(stored(c.type), shown(c, i), stored(to)) } }
+            }
+        }
+        _ => each(mut out) { o, i =>
+            let x = c.reals[i].round_ties_even()
+            if !real_fits(k, x) { if soft { lack(mut o, i) } else { fail unfit(stored(c.type), shown(c, i), stored(to)) } } else if to_ints { o.ints.push(x.to_i64()) } else { o.wides.push(whole_real(x)) }
+        }
+    }
+    out
+}
+
+/// Rows without a value have 0.
+fn clean(mut c: tables.Col) { if c.nulls.len() > 0 { for i in 0..c.n { if c.is_null(i) { if c.ints.len() > 0 { c.ints[i] = 0 }; if c.wides.len() > 0 { c.wides[i] = ZERO }; if c.reals.len() > 0 { c.reals[i] = 0.0 }; if c.spans.len() > 0 { c.spans[i] = tables.Part { at: 0, len: 0 } } } } } }
+
+/// The bits as a number without a sign.
+fn raw_real(x: tables.Wide) -> f64 { x.hi.to_u64().to_f64() * 18_446_744_073_709_551_616.0 + x.lo.to_f64() }
+
+fn real_fits(k: tables.Kind, x: f64) -> bool {
+    match k {
+        .I64 => x >= -9_223_372_036_854_775_808.0 && x < 9_223_372_036_854_775_808.0
+        .U64 => x >= 0.0 && x < 18_446_744_073_709_551_616.0
+        .I128 => x >= -170_141_183_460_469_231_731_687_303_715_884_105_728.0 && x < 170_141_183_460_469_231_731_687_303_715_884_105_728.0
+        .U128 => x >= 0.0 && x < 340_282_366_920_938_463_463_374_607_431_768_211_456.0
+        _ => { let (l, h) = limits(k); x >= l.to_f64() && x <= h.to_f64() }
+    }
+}
+
+/// `x` has no digits after the point and fits, up to 2^128.
+fn whole_real(x: f64) -> tables.Wide {
+    let y = x.abs()
+    let hi = (y / 18_446_744_073_709_551_616.0).trunc()
+    let w = tables.Wide { hi: hi.to_u64().to_i64(), lo: (y - hi * 18_446_744_073_709_551_616.0).to_u64() }
+    if x < 0.0 { w.minus() ?? w } else { w }
+}
+
+fn to_decimal(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let out = blank_col(to, c.n, c.nulls)
+    let from = c.type.kind
+    let wide = to.width > 18
+    let place = to.scale.to_u64()
+    let end = tables.ten(to.width.to_u64())
+    if is_real(from) {
+        let by = tables.ten(place).real()
+        let most = end.real()
+        each(mut out) { o, i =>
+            let x = c.reals[i] * by
+            let y = x.round()
+            if !(y > -most && y < most) { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not cast value ${fixed6(c.reals[i])} to ${to.text()}" } } } else if wide { o.wides.push(whole_real(y)) } else { o.ints.push(y.to_i64()) }
+        }
+        return out
+    }
+    if from == .Decimal {
+        let was = c.type.scale.to_u64()
+        // Fewer digits after the point, or more.
+        let down = if was > place { tables.ten(was - place) } else { tables.wide(1) }
+        let up = if place > was { tables.ten(place - was) } else { tables.wide(1) }
+        if !wide && c.type.width <= 18 {
+            let d = down.small() ?? 1
+            let u = up.small() ?? 1
+            if d == 1 && to.width >= c.type.width + (to.scale - c.type.scale) { out.ints = if u == 1 { c.ints.clone() } else { [x.wrapping_mul(u) for x in c.ints] }; return out }
+            let e = TENS[to.width.to_u64()]
+            each(mut out) { o, i =>
+                let x = c.ints[i]
+                let y = if d > 1 { div_near(x, d) } else { x.checked_mul(u) catch { _ => std.i64.MAX } }
+                if y < e && y > -e { o.ints.push(y) } else { if soft { lack(mut o, i) } else { fail narrow(c, i, to) } }
+            }
+            return out
+        }
+        each(mut out) { o, i =>
+            let x = big_at(c, i)
+            let y = if was > place { wide_near(x, down) } else { x.mul(up) ?? tables.WIDE_MAX }
+            if !in_width(y, end) && !(from == .I128 && to.width == 38 && place == 0) { if soft { lack(mut o, i) } else { fail narrow(c, i, to) } } else if wide { o.wides.push(y) } else { o.ints.push(y.small() ?? 0) }
+        }
+        return out
+    }
+    let by = tables.ten(place)
+    if !wide && c.type.store() == .Ints {
+        let most = TENS[(to.width - to.scale).to_u64()]
+        let b = by.small() ?? 1
+        each(mut out) { o, i => let x = c.ints[i]; if x < most && x > -most { o.ints.push(x * b) } else { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not cast value ${shown(c, i)} to ${to.text()}" } } } }
+        return out
+    }
+    each(mut out) { o, i =>
+        let x = big_at(c, i)
+        let y = if from == .U128 && x.neg() { tables.WIDE_MAX } else { x.mul(by) ?? tables.WIDE_MAX }
+        if !in_width(y, end) && !(from == .I128 && to.width == 38 && place == 0) { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not cast value ${shown(c, i)} to ${to.text()}" } } } else if wide { o.wides.push(y) } else { o.ints.push(y.small() ?? 0) }
+    }
+    out
+}
+
+fn narrow(c: tables.Col, i: u64, to: tables.Type) -> tables.Trouble { tables.Trouble { msg: "Conversion Error: Casting value \"${shown(c, i)}\" to type ${to.text()} failed: value is out of range!" } }
+
+/// Whether it is below `end`, a power of ten, without its sign.
+fn in_width(x: tables.Wide, end: tables.Wide) -> bool { x.cmp(end) == .Less && x.cmp(end.minus() ?? ZERO) == .Greater }
+
+/// As C prints it with %f.
+fn fixed6(x: f64) -> str { if x.is_nan() { "nan" } else if x.is_infinite() { if x > 0.0 { "inf" } else { "-inf" } } else { std.text.fmt_f64_fixed(x, 6) } }
+
+fn from_decimal(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let out = blank_col(to, c.n, c.nulls)
+    let k = to.kind
+    let small = c.type.width <= 18
+    let place = c.type.scale.to_u64()
+    if k == .Bool { each(mut out) { o, i => o.ints.push(if big_at(c, i) != ZERO { 1 } else { 0 }) }; return out }
+    if !is_number(k) { return no_way(c, to, soft)? }
+    if is_real(k) { out.reals = decimal_reals(c); round32(mut out); return out }
+    let (low, high) = limits(k)
+    let by = tables.ten(place)
+    each(mut out) { o, i =>
+        let y = if small { tables.wide(if place == 0 { c.ints[i] } else { div_near(c.ints[i], TENS[place]) }) } else { wide_near(c.wides[i], by) }
+        let ok = match k { .I128 => true, .U128 => !y.neg(), .U64 => y.hi == 0, _ => if y.small() is .Some(s) { s >= low && s <= high } else { false } }
+        if !ok { let t = std.bytes.Bytes.new(); y.push(mut t); if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Failed to cast decimal value ${std.text.from_utf8_lossy(t)} to type ${stored(to)}" } } } else if o.type.store() == .Ints { o.ints.push(y.small() ?? 0) } else { o.wides.push(y) }
+    }
+    out
+}
+
+/// Decimals as numbers with a floating point. A large one is divided in two steps, so that no digit is lost before it has to be.
+fn decimal_reals(c: tables.Col) -> Vec<f64> {
+    let place = c.type.scale.to_u64()
+    let by = tables.ten(place)
+    let b = by.real()
+    if c.type.width <= 18 { return [exact_div(x, b, by) for x in c.ints] }
+    let v: Vec<f64> = Vec.with_capacity(c.n)
+    for x in c.wides { v.push(if x.small() is .Some(s) { exact_div(s, b, by) } else { let (q, r) = x.div(by) ?? (x, ZERO); q.real() + r.real() / b }) }
+    v
+}
+fn exact_div(x: i64, b: f64, by: tables.Wide) -> f64 {
+    if (x < 9_007_199_254_740_992 && x > -9_007_199_254_740_992) || by.small() is .None { return x.to_f64() / b }
+    let y = by.lo.to_i64()
+    (x / y).to_f64() + (x % y).to_f64() / b
+}
+
+// Bits
+
+fn bits_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let out = blank_col(to, c.n, c.nulls)
+    let k = to.kind
+    if k == .Blob {
+        each(mut out) { o, i =>
+            let d = c.text(i)
+            let from = o.data.len()
+            let x: u8 = 0
+            for j in 0..d.len() { x = (x << 1) | (d[j] - '0'); if (d.len() - j - 1) % 8 == 0 { o.data.push_byte(x); x = 0 } }
+            given(mut o, from)
+        }
+        return out
+    }
+    let size: u64 = match k { .Bool | .I8 | .U8 => 8, .I16 | .U16 => 16, .I32 | .U32 | .F32 => 32, .I64 | .U64 | .F64 => 64, .I128 | .U128 => 128, _ => return no_way(c, to, soft)? }
+    each(mut out) { o, i =>
+        let d = c.text(i)
+        // One of BOOLEAN takes a byte as well.
+        if d.len() > size { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Bitstring doesn't fit inside of ${if k == .Bool { "UINT8" } else { stored(to) }}" } }; return }
+        let hi: u64 = 0
+        let lo: u64 = 0
+        for b in d { hi = (hi << 1) | (lo >> 63); lo = (lo << 1) | (b - '0').to_u64() }
+        let up: i64 = (64 - std.num.min(size, 64)).to_i64()
+        match k {
+            .Bool => o.ints.push(if lo != 0 { 1 } else { 0 })
+            .I8 | .I16 | .I32 | .I64 => o.ints.push((lo.to_i64() << up) >> up)
+            .U8 | .U16 | .U32 => o.ints.push(lo.to_i64())
+            .F32 => o.reals.push(std.f32.from_bits(lo.to_u32()).to_f64())
+            .F64 => o.reals.push(std.f64.from_bits(lo))
+            _ => o.wides.push(tables.Wide { hi: hi.to_i64(), lo })
+        }
+    }
+    out
+}
+
+// Dates and times
+
+const ENDLESS: i64 = std.i64.MAX
+const DAY_END: i64 = 2_147_483_647
+const DAY_US: i64 = 86_400_000_000
+
+/// How many digits after the second a type of time keeps.
+fn fine(k: tables.Kind) -> u64 { match k { .StampS => 0, .StampMs => 3, .StampNs | .TimeNs => 9, _ => 6 } }
+fn is_stamp(k: tables.Kind) -> bool { k == .StampS || k == .StampMs || k == .Stamp || k == .StampNs || k == .StampTz }
+
+fn time_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let from = c.type.kind
+    let k = to.kind
+    let out = blank_col(to, c.n, c.nulls)
+    if from == .Date && is_stamp(k) {
+        let unit = TENS[fine(k)] * 86_400
+        each(mut out) { o, i =>
+            let x = c.ints[i]
+            if x == DAY_END || x == -DAY_END { o.ints.push(if x > 0 { ENDLESS } else { -ENDLESS }) } else { if x > ENDLESS / unit || x < -(ENDLESS / unit) { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Type INT32 with value ${shown(c, i)} can't be cast to the destination type INT64" } } } else { o.ints.push(x * unit) } }
+        }
+        return out
+    }
+    if is_stamp(from) && is_stamp(k) {
+        if from == .StampNs && k == .StampS { return no_way(c, to, soft)? }
+        let a = fine(from)
+        let b = fine(k)
+        if a == b { out.ints = c.ints.clone(); return out }
+        let by = TENS[if a > b { a - b } else { b - a }]
+        each(mut out) { o, i =>
+            let x = c.ints[i]
+            if x == ENDLESS || x == -ENDLESS { o.ints.push(x) } else if a > b { o.ints.push(near_up(x, by)) } else if x > ENDLESS / by || x < -(ENDLESS / by) { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Could not convert Timestamp to higher precision." } } } else { o.ints.push(x * by) }
+        }
+        return out
+    }
+    if is_stamp(from) && (k == .Date || k == .Time || k == .TimeTz || (k == .TimeNs && from == .StampNs)) && !(from == .StampTz && k == .Time) && !(from != .StampTz && from != .Stamp && k == .TimeTz) {
+        let unit = TENS[fine(from)] * 86_400
+        each(mut out) { o, i =>
+            let x = c.ints[i]
+            if x == ENDLESS || x == -ENDLESS {
+                if k == .Date { o.ints.push(if x > 0 { DAY_END } else { -DAY_END }) } else { if soft { lack(mut o, i) } else { fail tables.Trouble { msg: "Conversion Error: Can't get ${if k == .TimeNs { "TIME_NS" } else { "TIME" }} of infinite TIMESTAMP" } } }
+                return
+            }
+            // Only a date and a time finer than µs keep more than those.
+            let (day, rest) = tables.floor_div(if fine(from) == 9 && k != .TimeNs { near_up(x, 1000) * 1000 } else { x }, unit)
+            o.ints.push(if k == .Date { day } else {
+                let t = if k == .TimeNs || fine(from) == 6 { rest } else if fine(from) == 9 { near_up(rest, 1000) } else { rest * TENS[6 - fine(from)] }
+                if k == .TimeTz { tables.time_tz(t, 0) } else { t }
+            })
+        }
+        return out
+    }
+    match (from, k) {
+        (.Time, .TimeNs) => out.ints = [x * 1000 for x in c.ints]
+        (.TimeNs, .Time) => out.ints = [near_up(x, 1000) for x in c.ints]
+        (.Time, .TimeTz) => out.ints = [tables.time_tz(x, 0) for x in c.ints]
+        (.TimeTz, .Time) => out.ints = [x >> 24 for x in c.ints]
+        _ => return no_way(c, to, soft)?
+    }
+    out
+}
+
+/// `x / by` to the nearest, halves away from zero as for all numbers.
+fn near_up(x: i64, by: i64) -> i64 { div_near(x, by) }
+
+// Lists, structs, maps, unions
+
+fn nested_cast(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let from = c.type.kind
+    let k = to.kind
+    let out = blank_col(to, c.n, c.nulls)
+    if (from == .List || from == .Array) && (k == .List || k == .Array) {
+        if k == .Array {
+            if from == .Array && c.type.size != to.size { fail tables.Trouble { msg: "Conversion Error: Cannot cast array of size ${c.type.size} to array of size ${to.size}" } }
+            for i in 0..c.n { if !c.is_null(i) && c.spans[i].len.to_u64() != to.size { if !soft { fail tables.Trouble { msg: "Conversion Error: Cannot cast list with length ${c.spans[i].len} to array with length ${to.size}" } }; out.mark(i) } }
+        }
+        let (kid, spans) = tight(c)
+        out.kids = [cast(kid, to.kids[0].type, soft)?]
+        out.spans = move spans
+        clean(mut out)
+        return out
+    }
+    if from == .Map && k == .Map {
+        let (kid, spans) = tight(c)
+        let pair = tables.Col.new(tables.record(to.kids.clone()))
+        pair.n = kid.n
+        pair.kids = [cast(kid.kids[0], to.kids[0].type, soft)?, cast(kid.kids[1], to.kids[1].type, soft)?]
+        out.kids = [move pair]
+        out.spans = move spans
+        check_keys(mut out, soft)?
+        return out
+    }
+    if from == .Struct && k == .Struct {
+        let plain = c.type.kids.len() > 0 && c.type.kids[0].name.is_empty() || to.kids.len() > 0 && to.kids[0].name.is_empty()
+        let kids: Vec<tables.Col> = []
+        let any = false
+        if plain && c.type.kids.len() != to.kids.len() { fail tables.Trouble { msg: "Binder Error: Cannot cast ${c.type.text()} to ${to.text()}: they do not have as many fields" } }
+        for j in 0..to.kids.len() {
+            let at: Option<u64> = if plain { .Some(j) } else { field_of(c.type, to.kids[j].name) }
+            if at is .Some(p) { any = true; kids.push(cast(c.kids[p], to.kids[j].type, soft)?) } else { kids.push(nothing(to.kids[j].type, c.n)) }
+        }
+        if !any { fail tables.Trouble { msg: "Binder Error: STRUCT to STRUCT cast must have at least one matching member, inputs are (${c.type.text()}) and (${to.text()})" } }
+        out.kids = move kids
+        return out
+    }
+    if from == .Struct && k == .Map {
+        // Each field is a pair.
+        let names = tables.Col.new(tables.of(.Text))
+        let wide = c.type.kids.len()
+        let all = tables.Col.new(to.kids[1].type.clone())
+        let parts: Vec<tables.Col> = []
+        for x in c.kids { parts.push(cast(x, to.kids[1].type, soft)?) }
+        for i in 0..c.n {
+            if c.is_null(i) { out.spans.push(tables.Part { at: 0, len: 0 }); continue }
+            out.spans.push(tables.Part { at: names.n.to_u32(), len: wide.to_u32() })
+            for j in 0..wide { names.push_text(c.type.kids[j].name); all.take(parts[j], [i.to_u32()]) }
+        }
+        let pair = tables.Col.new(tables.record(to.kids.clone()))
+        pair.n = names.n
+        pair.kids = [cast(names, to.kids[0].type, soft)?, move all]
+        out.kids = [move pair]
+        return out
+    }
+    if from == .Union && k == .Union {
+        out.ints = c.ints.clone()
+        let kids: Vec<tables.Col> = []
+        for f in to.kids { kids.push(nothing(f.type, c.n)) }
+        for j in 0..c.kids.len() {
+            let p = field_of(to, c.type.kids[j].name) ?? fail tables.Trouble { msg: "Conversion Error: Type ${c.type.text()} can't be cast as ${to.text()}. The member '${c.type.kids[j].name}' is not present in target union" }
+            kids[p] = cast(c.kids[j], to.kids[p].type, soft)?
+            for i in 0..c.n { if c.ints[i] == j.to_i64() && !c.is_null(i) { out.ints[i] = p.to_i64() } }
+        }
+        out.kids = move kids
+        return out
+    }
+    no_way(c, to, soft)?
+}
+
+/// Whether the elements of a list lie one after the other, without others between them: then all of them can be worked on. Otherwise a copy where they do.
+fn tight(c: tables.Col) -> (tables.Col, Vec<tables.Part>) {
+    let next: u64 = 0
+    let same = true
+    for i in 0..c.n { let p = c.spans[i]; if p.len == 0 { continue }; if p.at.to_u64() != next { same = false; break }; next += p.len.to_u64() }
+    if same && next == c.kids[0].n { return (c.kids[0].clone(), c.spans.clone()) }
+    let all: Vec<u32> = []
+    let spans: Vec<tables.Part> = []
+    for i in 0..c.n { let p = c.spans[i]; spans.push(tables.Part { at: all.len().to_u32(), len: p.len }); for j in 0..p.len { all.push(p.at + j) } }
+    let kid = tables.Col.new(c.kids[0].type.clone())
+    kid.take(c.kids[0], all)
+    (move kid, move spans)
+}
+
+/// The place of a field by its name: the same letters first, otherwise without regard to case.
+fn field_of(t: tables.Type, name: str) -> Option<u64> {
+    for i in 0..t.kids.len() { if t.kids[i].name == name { return .Some(i) } }
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..t.kids.len() { if std.text.ascii_lower_str(t.kids[i].name) == low { return .Some(i) } }
+    .None
+}
+
+/// A map has every key once, and none is NULL.
+fn check_keys(mut c: tables.Col, soft: bool) fails { tables.Trouble } {
+    let h: Vec<u64> = []
+    for i in 0..c.n {
+        if c.is_null(i) { continue }
+        let p = c.spans[i]
+        let a = p.at.to_u64()
+        let b = a + p.len.to_u64()
+        if b - a > 8 && h.len() == 0 { h = Vec.filled(c.kids[0].kids[0].n, 0); hash(c.kids[0].kids[0], mut h) }
+        let bad = keys_bad(c.kids[0].kids[0], a, b, h) ?? continue
+        if !soft { fail tables.Trouble { msg: "Invalid Input Error: Map keys $bad." } }
+        c.mark(i)
+        c.spans[i] = tables.Part { at: 0, len: 0 }
+    }
+}
+fn keys_bad(keys: tables.Col, a: u64, b: u64, h: Vec<u64>) -> Option<str> {
+    for j in a..b { if keys.is_null(j) { return .Some("can not be NULL") } }
+    if b - a <= 8 { for j in a..b { for l in a..j { if compare(keys, j, keys, l) == .Equal { return .Some("must be unique") } } }; return .None }
+    let seen: Map<u64, u64> = Map.new()
+    for j in a..b { if seen.lookup(h[j]) is .Some(l) { if compare(keys, j, keys, l) == .Equal { return .Some("must be unique") } }; seen.insert(h[j], j) }
+    .None
+}
+
+/// The member of a union that a type goes into: the one that is nearest.
+fn member_of(from: Given, to: tables.Type) -> Option<u64> {
+    let best: Option<(u64, u64)> = .None
+    for j in 0..to.kids.len() { if cost(from, to.kids[j].type) is .Some(x) { if (best ?? (0, std.u64.MAX)).1 > x { best = .Some((j, x)) } } }
+    if best is .Some(b) { .Some(b.0) } else { .None }
+}
+
+fn to_union(c: tables.Col, to: tables.Type, soft: bool) -> tables.Col fails { tables.Trouble } {
+    let j = member_of(Given { type: c.type.clone() }, to) ?? {
+        let v: Vec<str> = []
+        for f in to.kids { v.push(f.type.text()) }
+        fail tables.Trouble { msg: "Conversion Error: Type ${c.type.text()} can't be cast as ${to.text()}. ${c.type.text()} can't be implicitly cast to any of the union member types: ${std.text.join(v, ", ")}" }
+    }
+    let out = tables.Col.new(to.clone())
+    out.n = c.n
+    out.nulls = c.nulls.clone()
+    out.ints = Vec.filled(c.n, j.to_i64())
+    clean(mut out)
+    let kids: Vec<tables.Col> = []
+    for l in 0..to.kids.len() { kids.push(if l == j { cast(c, to.kids[l].type, soft)? } else { nothing(to.kids[l].type, c.n) }) }
+    out.kids = move kids
+    out
+}

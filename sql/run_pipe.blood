@@ -1,0 +1,680 @@
+/// From steps to pipes, and what comes out of them in order.
+namespace sql
+
+struct Load { parts: Vec<(u64, Vec<tables.Batch>)> = [], n: u64 = 0 }
+
+/// Puts a batch behind the others of its part. Small ones are put together.
+fn Load.add(mut l: Load, i: u64, mut b: tables.Batch, j: Job) fails { tables.Trouble } {
+    if l.parts.len() == 0 || l.parts[l.parts.len() - 1].0 != i { l.parts.push((i, [])) }
+    let at = l.parts.len() - 1
+    pile_up(mut l.parts[at].1, mut b, j)?
+}
+fn pile_up(mut v: Vec<tables.Batch>, mut b: tables.Batch, j: Job) fails { tables.Trouble } {
+    if b.n == 0 { return }
+    if v.len() > 0 && v[v.len() - 1].n + b.n <= tables.ROWS && v[v.len() - 1].n < tables.ROWS / 2 { let k = v.len() - 1; if slim(v[k], b) { j.hold(batch_bytes(b))?; append_batch(mut v[k], b); return } }
+    let o = std.mem.replace(mut b, tables.Batch {})
+    for c in mut o.cols { tidy(mut c) }
+    j.hold(batch_bytes(o))?
+    v.push(move o)
+}
+/// Whether two can be put together without too much text.
+fn slim(a: tables.Batch, b: tables.Batch) -> bool { for i in 0..a.cols.len() { if a.cols[i].data.len() + b.cols[i].data.len() > 1 << 30 { return false } }; true }
+/// Throws away text that no row needs any more, if it is a lot.
+fn tidy(mut c: tables.Col) {
+    if c.type.store() == .Texts { if c.data.len() > 4096 && text_bytes(c) * 2 < c.data.len() { let o = tables.Col.new(c.type.clone()); append_col(mut o, c); c = move o } }
+    else if c.type.store() == .Lists { let n: u64 = 0; for p in c.spans { n += p.len.to_u64() }; if c.kids[0].n > 256 && n * 2 < c.kids[0].n { let o = tables.Col.new(c.type.clone()); append_col(mut o, c); c = move o } }
+    for k in mut c.kids { tidy(mut k) }
+}
+
+/// Everything that comes out of a pipe, in its order.
+pub fn collect(p: Pipe, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let line = Line.new(p)
+    let work = std.tasks.run_workers(j.crew(p)) { k => line.end(try {
+        let l = Load {}
+        let h = Hand.new(j, k)
+        while line.take() is .Some(i) { p.part(i, j, mut h, { mut b, mut h => try { l.add(i, mut b, j)?; line.on() } })? }
+        let _ = h.turn(j, 0)
+        l
+    }) }
+    in_order(all_well(move work)?)
+}
+fn in_order(move v: Vec<Load>) -> Vec<tables.Batch> {
+    let all: Vec<(u64, Vec<tables.Batch>)> = []
+    for l in move v { all.append_move(move l.parts) }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let r: Vec<tables.Batch> = []
+    for x in move all { r.append_move(move x.1) }
+    r
+}
+pub fn count_rows(v: [tables.Batch]) -> u64 { let n: u64 = 0; for b in v { n += b.n }; n }
+
+/// Where the rows of `flow` go: into a sink of `Data`, or the first ones into `heap`, or nowhere.
+struct Goal { sink: Option<u64> = .None, skip: u64 = 0, left: u64 = 0, heap: Vec<tables.Batch> = [], total: u64 = 0 }
+fn Goal.take(mut g: Goal, mut b: tables.Batch, j: Job) -> bool needs { Data } fails { tables.Trouble } {
+    if b.n == 0 { return true }
+    if g.sink is .Some(s) { for c in mut b.cols { tidy(mut c) }; Data.add(s, b)?; g.total += b.n; return true }
+    if g.left == 0 { return true }
+    if b.n <= g.skip { g.skip -= b.n; return true }
+    let from = g.skip
+    g.skip = 0
+    let n = std.num.min(b.n - from, g.left)
+    if from > 0 || n < b.n { let rows: Vec<u32> = []; for i in from..from + n { rows.push(i.to_u32()) }; keep_batch(mut b, rows) }
+    g.left -= n
+    pile_up(mut g.heap, mut b, j)?
+    g.left > 0
+}
+
+/// Gives what comes out of a pipe to `out`, in its order and on this thread, while others work ahead. `out` says whether it wants more.
+pub fn flow(p: Pipe, j: Job, mut g: Goal) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if j.width == 1 || p.parts <= 1 {
+        let h = Hand.new(j, 0)
+        for i in 0..p.parts { if !p.part(i, j, mut h, { mut b, _ => try { g.take(mut b, j)? } })? { break } }
+        h.turn(j, 0)
+        return
+    }
+    // More parts than this are taken several at a time, so that there are not too many channels.
+    let group = (p.parts + 4095) / 4096
+    let lots = (p.parts + group - 1) / group
+    let next = std.sync.Atomic.new(0u64)
+    let halt = std.sync.Atomic.new(false)
+    let lines: Vec<std.sync.Channel<Result<tables.Batch, tables.Trouble>>> = Vec.new_linear()
+    for _ in 0..lots { lines.push_linear(std.sync.Channel.new(16)) }
+    let bad: Option<tables.Trouble> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for k in 0..std.num.min(j.width, lots) {
+            tasks.push_linear(fork {
+                let h = Hand.new(j, k)
+                loop {
+                    let i = next.fetch_add(1, .Relaxed)
+                    if i >= lots { break }
+                    if !halt.load(.Relaxed) {
+                        for q in i * group..std.num.min((i + 1) * group, p.parts) {
+                            let r = try p.part(q, j, mut h, { mut b, mut h => if b.n > 0 && !halt.load(.Relaxed) { let _ = lines[i].send(.Ok(std.mem.replace(mut b, tables.Batch {}))) }; .Ok(!halt.load(.Relaxed)) })
+                            if move r is .Err(e) { let _ = lines[i].send(.Err(e.clone())); break }
+                        }
+                    }
+                    std.sync.Channel.close(lines[i])
+                }
+                let _ = h.turn(j, 0)
+            })
+        }
+        for i in 0..lots {
+            while (try lines[i].recv()).ok() is .Some(x) {
+                if halt.load(.Relaxed) { continue }
+                match move x {
+                    .Err(e) => { bad = .Some(move e); halt.store(true, .Relaxed) }
+                    .Ok(b) => { let o = move b; let r = try { g.take(mut o, j)? }; if r is .Ok(more) { if !more { halt.store(true, .Relaxed) } }; if move r is .Err(e) { bad = .Some(move e); halt.store(true, .Relaxed) } }
+                }
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    lines.drain_with { move c => std.sync.Channel.release(move c) }
+    if bad is .Some(e) { fail e.clone() }
+}
+/// The same into `Answer`, which only this thread may call.
+pub fn answers(p: Pipe, j: Job) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    if j.width == 1 || p.parts <= 1 {
+        let h = Hand.new(j, 0)
+        for i in 0..p.parts { p.part(i, j, mut h, { mut b, _ => try { if b.n > 0 { Answer.rows(b)? }; true } })? }
+        h.turn(j, 0)
+        return
+    }
+    // More parts than this are taken several at a time, so that there are not too many channels.
+    let group = (p.parts + 4095) / 4096
+    let lots = (p.parts + group - 1) / group
+    let next = std.sync.Atomic.new(0u64)
+    let halt = std.sync.Atomic.new(false)
+    let lines: Vec<std.sync.Channel<Result<tables.Batch, tables.Trouble>>> = Vec.new_linear()
+    for _ in 0..lots { lines.push_linear(std.sync.Channel.new(16)) }
+    let bad: Option<tables.Trouble> = .None
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for k in 0..std.num.min(j.width, lots) {
+            tasks.push_linear(fork {
+                let h = Hand.new(j, k)
+                loop {
+                    let i = next.fetch_add(1, .Relaxed)
+                    if i >= lots { break }
+                    if !halt.load(.Relaxed) {
+                        for q in i * group..std.num.min((i + 1) * group, p.parts) {
+                            let r = try p.part(q, j, mut h, { mut b, mut h => if b.n > 0 && !halt.load(.Relaxed) { let _ = lines[i].send(.Ok(std.mem.replace(mut b, tables.Batch {}))) }; .Ok(!halt.load(.Relaxed)) })
+                            if move r is .Err(e) { let _ = lines[i].send(.Err(e.clone())); break }
+                        }
+                    }
+                    std.sync.Channel.close(lines[i])
+                }
+                let _ = h.turn(j, 0)
+            })
+        }
+        for i in 0..lots {
+            while (try lines[i].recv()).ok() is .Some(x) {
+                if halt.load(.Relaxed) { continue }
+                match move x {
+                    .Err(e) => { bad = .Some(move e); halt.store(true, .Relaxed) }
+                    .Ok(b) => { let o = move b; let r = try { Answer.rows(o)? }; if move r is .Err(e) { bad = .Some(move e); halt.store(true, .Relaxed) } }
+                }
+            }
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    lines.drain_with { move c => std.sync.Channel.release(move c) }
+    if bad is .Some(e) { fail e.clone() }
+}
+
+/// The rows from `skip` on, `count` of them, and no more work than needed for that.
+fn only_some(p: Pipe, skip: u64, count: u64, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if count == 0 { return [] }
+    let g = Goal { skip, left: count }
+    flow(p, j, mut g)?
+    g.heap
+}
+
+/// For every row that comes in, one for each of its values: `Unnest`, `Series` and `Values`. The columns of the row are given again each time.
+fn expand(p: Plan, seats: [u32], mut b: tables.Batch, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let n = b.n
+    if p.op == .Values {
+        for r in 0..p.rows.len() {
+            // Rows of constants are put together as long as only one row comes in.
+            if n == 1 && r + 1 < p.rows.len() { continue }
+            if n == 1 {
+                let cols: Vec<tables.Col> = []
+                for k in 0..p.xs.len() { cols.push(tables.Col.new(p.xs[k].type.clone())) }
+                let done: u64 = 0
+                while done < p.rows.len() {
+                    alive()?
+                    let k = std.num.min(p.rows.len() - done, tables.ROWS)
+                    for q in done..done + k { for c in 0..cols.len() { let v = eval(p.rows[q][c], mut b, j, mut h.m)?; if v.type.kind == .Nothing { cols[c].push_null() } else { append_col(mut cols[c], v) } } }
+                    done += k
+                    let o = tables.Batch { n: k }
+                    let zero: Vec<u32> = Vec.filled(k, 0)
+                    for s in seats { o.cols.push(some_rows(b.cols[s.to_u64()], zero)) }
+                    for c in mut cols { let t = c.type.clone(); o.cols.push(std.mem.replace(mut c, tables.Col.new(move t))) }
+                    if !out(mut o, mut h)? { return false }
+                }
+                return true
+            }
+            let o = tables.Batch { n }
+            for s in seats { o.cols.push(b.cols[s.to_u64()].clone()) }
+            for x in p.rows[r] { o.cols.push(eval_full(x, mut b, j, mut h.m)?) }
+            if !out(mut o, mut h)? { return false }
+        }
+        return true
+    }
+    if p.op == .Series { return series(p, seats, mut b, j, mut h, out)? }
+    let lists: Vec<tables.Col> = []
+    for x in p.xs { lists.push(eval_full(x, mut b, j, mut h.m)?) }
+    let i: u64 = 0
+    let at: u32 = 0
+    while i < n {
+        alive()?
+        let from: Vec<u32> = []
+        let place: Vec<u32> = []
+        while i < n && from.len() < tables.ROWS {
+            let len: u32 = if p.deep { 1 } else { 0 }
+            for l in lists { if l.type.kind != .Nothing && !l.is_null(i) { len = std.num.max(len, l.spans[i].len) } }
+            while at < len && from.len() < tables.ROWS { from.push(i.to_u32()); place.push(at); at += 1 }
+            if at >= len { i += 1; at = 0 }
+        }
+        if from.is_empty() { break }
+        let o = tables.Batch { n: from.len() }
+        for s in seats { o.cols.push(some_rows(b.cols[s.to_u64()], from)) }
+        for l in lists {
+            if l.type.kind == .Nothing { o.cols.push(no_values(tables.of(.Nothing), from.len())); continue }
+            let rows: Vec<u32> = Vec.filled(from.len(), NOWHERE)
+            for k in 0..from.len() { let r = from[k].to_u64(); if !l.is_null(r) && place[k] < l.spans[r].len { rows[k] = l.spans[r].at + place[k] } }
+            o.cols.push(some_or_none(l.kids[0], rows))
+        }
+        // WITH ORDINALITY: the place in the list, from 1 on.
+        if p.out.len() > o.cols.len() { let v: Vec<i64> = []; for k in place { v.push(k.to_i64() + 1) }; o.cols.push(tables.Col { type: tables.of(.I64), n: from.len(), ints: move v }) }
+        if !out(mut o, mut h)? { return false }
+    }
+    true
+}
+
+/// Like `some_rows`, and no value where a row is NOWHERE.
+pub fn some_or_none(c: tables.Col, rows: [u32]) -> tables.Col {
+    let any = false
+    for r in rows { if r == NOWHERE { any = true; break } }
+    if !any { return some_rows(c, rows) }
+    if c.n == 0 { return no_values(c.type.clone(), rows.len()) }
+    let at: Vec<u32> = Vec.with_capacity(rows.len())
+    for r in rows { at.push(if r == NOWHERE { 0 } else { r }) }
+    let o = some_rows(c, at)
+    for i in 0..rows.len() { if rows[i] == NOWHERE { if o.type.store() == .Kids { blank_kids(mut o, i) }; o.mark(i) } }
+    o
+}
+fn blank_kids(mut c: tables.Col, i: u64) { for k in mut c.kids { blank_kids(mut k, i); k.mark(i) } }
+
+/// generate_series and range, over whole numbers, dates and moments.
+fn series(p: Plan, seats: [u32], mut b: tables.Batch, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let a = eval_full(p.xs[0], mut b, j, mut h.m)?
+    let z = eval_full(p.xs[1], mut b, j, mut h.m)?
+    let s = eval_full(p.xs[2], mut b, j, mut h.m)?
+    for i in 0..b.n {
+        if a.is_null(i) || z.is_null(i) || s.is_null(i) { continue }
+        let (at, end) = (a.ints[i], z.ints[i])
+        let (months, step) = if s.type.kind == .Interval { let (q, d, us) = s.wides[i].span3(); (q.to_i64(), (d.to_i64().checked_mul(86_400_000_000) catch { _ => fail no("Out of Range Error: the step is too large") }).checked_add(us) catch { _ => fail no("Out of Range Error: the step is too large") }) } else { (0i64, s.ints[i]) }
+        if step == 0 && months == 0 { if s.type.kind == .Interval { fail no("Binder Error: interval cannot be 0!") }; fail no("Binder Error: interval cannot be 0!") }
+        if (months > 0 && step < 0) || (months < 0 && step > 0) { fail no("Invalid Input Error: RANGE with composite interval that has mixed signs is not supported") }
+        let up = step > 0 || months > 0
+        let going = true
+        let first = at
+        let k: i64 = 0
+        let place: i64 = 1
+        while going {
+            alive()?
+            let v: Vec<i64> = Vec.with_capacity(tables.ROWS)
+            while v.len() < tables.ROWS {
+                if (up && at > end) || (!up && at < end) || (!p.all && at == end) { going = false; break }
+                v.push(at)
+                if months == 0 { at = at.checked_add(step) catch { _ => { going = false; break } } } else {
+                    k += 1
+                    at = add_months(first, (months.checked_mul(k) catch { _ => { going = false; break } })) ?? break
+                    at = at.checked_add(step.checked_mul(k) catch { _ => { going = false; break } }) catch { _ => { going = false; break } }
+                }
+            }
+            if v.len() == 0 { break }
+            let len = v.len()
+            let o = tables.Batch { n: len }
+            let same: Vec<u32> = Vec.filled(len, i.to_u32())
+            for q in seats { o.cols.push(some_rows(b.cols[q.to_u64()], same)) }
+            o.cols.push(tables.Col { type: p.out[seats.len()].type.clone(), n: len, ints: move v })
+            if p.out.len() > o.cols.len() { let w: Vec<i64> = []; for _ in 0..len { w.push(place); place += 1 }; o.cols.push(tables.Col { type: tables.of(.I64), n: len, ints: move w }) }
+            if !out(mut o, mut h)? { return false }
+        }
+    }
+    true
+}
+
+/// µs since 1970, so many months later. The day is at most the last one of the month.
+pub fn add_months(us: i64, months: i64) -> Option<i64> {
+    let day = tables.floor_div(us, 86_400_000_000).0
+    let (y, mo, d) = tables.civil(day)
+    let all = y * 12 + (mo - 1) + months
+    if all < -3_600_000 || all > 3_600_000 { return .None }
+    let (y2, m2) = tables.floor_div(all, 12)
+    .Some(tables.day_of(y2, m2 + 1, std.num.min(d, tables.days_in(y2, m2 + 1))) * 86_400_000_000 + tables.floor_div(us, 86_400_000_000).1)
+}
+
+fn next_random(mut m: Moment) -> f64 { m.seed = m.seed.wrapping_add(0x9E37_79B9_7F4A_7C15); let z = m.seed; z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9); z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); ((z ^ (z >> 31)) >> 11).to_f64() / 9_007_199_254_740_992.0 }
+
+/// Leaves out rows by chance: each on its own, or whole batches. False when nothing is left.
+fn thin(p: Plan, mut b: tables.Batch, mut m: Moment) -> bool {
+    if p.way == "system" { return next_random(mut m) * 100.0 < p.size }
+    let rows: Vec<u32> = []
+    for i in 0..b.n { if next_random(mut m) * 100.0 < p.size { rows.push(i.to_u32()) } }
+    if rows.len() < b.n { keep_batch(mut b, rows) }
+    b.n > 0
+}
+
+/// Meet many bytes the kept rows of a pipe take.
+fn Pipe.held(p: Pipe) -> u64 { let t: u64 = 0; for b in p.heap { t += batch_bytes(b) }; for s in p.steps { for f in s.fit { t += f.held } }; for q in p.pipes { t += q.held() }; t }
+
+/// Everything of a pipe, which is of no use afterwards.
+fn Job.empty(j: Job, move p: Pipe) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if p.src == .Known && p.steps.is_empty() { let Pipe { heap, .. } = move p; return move heap }
+    let v = collect(p, j)?
+    j.let_go(p.held())
+    v
+}
+
+/// From a plan to a pipe. What needs all rows at once is done here already.
+fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    alive()?
+    match p.op {
+        .One => Pipe { src: .One, parts: 1 }
+        .Empty => Pipe {}
+        .Known => { let heap = std.mem.replace(mut p.heap, []); let q = Pipe.known(move heap); if p.want.len() > 0 || p.out.len() == 0 { q.narrow(p.want) }; q }
+        .Scan => { let parts = p.parts; Pipe { src: .Scan, plan: move p, parts } }
+        .Mine => { let parts = j.store.parts_of(p.table); Pipe { src: .Mine, plan: move p, parts } }
+        .Read => {
+            let at = j.kept.find_index({ k => k.id == p.table }) ?? fail no("INTERNAL Error: rows that were to be kept are not there")
+            Pipe { src: .Read, keep: at, parts: (j.kept[at].v.len() + PILE - 1) / PILE, plan: move p }
+        }
+        .Filter | .Project | .Unnest | .Series | .Values => j.step(move p)?
+        .Sample => if p.way == "reservoir" { j.reservoir(move p)? } else { j.step(move p)? }
+        .Join | .Asof => {
+            let side = p.kid(1)
+            let kid = p.kid(0)
+            let f = j.fit(p, kid.out, move side)?
+            if f.n == 0 && (f.how == .Inner || f.how == .Semi || f.how == .Right || f.how == .RightSemi || f.how == .RightAnti) { return Pipe {} }
+            let q = j.pipe(move kid)?
+            let late = f.how == .Right || f.how == .Full || f.how == .RightSemi || f.how == .RightAnti
+            q.steps.push(Step { plan: move p, fit: [move f] })
+            if !late { return move q }
+            let v = collect(q, j)?
+            let more = q.steps[q.steps.len() - 1].fit[0].left_over()
+            for b in more { j.hold(batch_bytes(b))? }
+            j.let_go(q.held())
+            v.append_move(move more)
+            Pipe.known(move v)
+        }
+        .Beside => {
+            let (a, b) = (p.kid(0), p.kid(1))
+            let out = p.out.clone()
+            let x = seats_in(out.filter({ s => a.out.any({ t => t.id == s.id }) }), a.out)?
+            let y = seats_in(out.filter({ s => b.out.any({ t => t.id == s.id }) }), b.out)?
+            let types = types_of(out)
+            let q = j.pipe(move a)?
+            let left = j.empty(move q)?
+            let r = j.pipe(move b)?
+            let right = j.empty(move r)?
+            beside(left, x, right, y, types)
+        }
+        .Union => {
+            let v: Vec<Pipe> = []
+            let parts: u64 = 0
+            for i in 0..p.kids.len() { let kid = p.kid(i); let q = j.pipe(move kid)?; if q.parts > 0 { parts += q.parts; v.push(move q) } }
+            Pipe { src: .Union, pipes: move v, parts }
+        }
+        .Group => {
+            let kid = p.kid(0)
+            let from = seats(kid.out)
+            let q = j.pipe(move kid)?
+            let v = q.group(p, from, j)?
+            j.let_go(q.held())
+            Pipe.known(move v)
+        }
+        .Limit => {
+            let kid = p.kid(0)
+            let (count, skip) = j.limits(mut p)?
+            let q = j.pipe(move kid)?
+            if p.percent {
+                let v = j.empty(move q)?
+                let n = count_rows(v)
+                let part = p.size / 100.0 * n.to_f64()
+                return Pipe.known(only_some(Pipe.known(move v), skip, part.to_u64(), j)?)
+            }
+            let v = only_some(q, skip, count ?? std.u64.MAX, j)?
+            j.let_go(q.held())
+            Pipe.known(move v)
+        }
+        .Sort => j.sort(move p)?
+        .Pick => j.picked(move p)?
+        .Window => j.windows(move p)?
+        .Number => {
+            let kid = p.kid(0)
+            let q = j.pipe(move kid)?
+            let v = j.empty(move q)?
+            let at: i64 = p.table.to_i64()
+            for b in mut v { let c: Vec<i64> = []; for _ in 0..b.n { c.push(at); at += 1 }; b.cols.push(tables.Col { type: tables.of(.I64), n: b.n, ints: move c }) }
+            Pipe.known(move v)
+        }
+        .With => {
+            let q = { let k = p.kid(0); j.pipe(move k)? }
+            let v = j.empty(move q)?
+            j.kept.push(Laid { id: p.table, v: move v })
+            let k = p.kid(1)
+            j.pipe(move k)?
+        }
+        .Loop => j.again(move p)?
+        .Asof | .Except | .Intersect | .Check => fail no("INTERNAL Error: a step without a way to do it")
+    }
+}
+
+/// Leaves only the columns `want`.
+fn Pipe.narrow(mut p: Pipe, want: [u64]) { let at: Vec<u32> = []; for w in want { at.push(w.to_u32()) }; for b in mut p.heap { choose_cols(mut b, at) } }
+
+/// A step that changes one batch after the other.
+fn Job.step(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let kid = p.kid(0)
+    let from = seats(kid.out)
+    place_all(mut p.xs, from)?
+    for r in mut p.rows { place_all(mut r, from)? }
+    let at: Vec<u32> = []
+    if p.op != .Project { for s in p.out { if from.find_index({ x => x == s.id }) is .Some(i) { at.push(i.to_u32()) } } }
+    let q = j.pipe(move kid)?
+    q.steps.push(Step { plan: move p, seats: move at })
+    q
+}
+
+/// LIMIT and OFFSET.
+fn Job.limits(mut j: Job, mut p: Plan) -> (Option<u64>, u64) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let h = Hand.new(j, 0)
+    let one = tables.Batch { n: 1 }
+    let count = p.count
+    let skip = p.skip
+    place_all(mut p.count_x, [])?
+    place_all(mut p.skip_x, [])?
+    for x in p.count_x {
+        let c = eval(x, mut one, j, mut h.m)?
+        if p.percent {
+            if c.is_null(0) { p.size = 100.0; continue }
+            p.size = c.reals[0]
+            if !(p.size >= 0.0 && p.size <= 100.0) { fail no("Out of Range Error: Limit percent out of range, should be between 0% and 100%") }
+        } else if !c.is_null(0) { if c.ints[0] < 0 { fail no("Binder Error: LIMIT cannot be negative") }; count = .Some(c.ints[0].to_u64()) }
+    }
+    for x in p.skip_x { let c = eval(x, mut one, j, mut h.m)?; if !c.is_null(0) { if c.ints[0] < 0 { fail no("Binder Error: OFFSET cannot be negative") }; skip = c.ints[0].to_u64() } }
+    (count, skip)
+}
+
+/// The rows of a pipe in the order of `ids`.
+fn in_that_order(heap: [tables.Batch], ids: [u32], types: [tables.Type]) -> Vec<tables.Batch> needs { std.tasks.Tasks } {
+    let lots: Vec<u64> = []
+    let at: u64 = 0
+    while at < ids.len() { lots.push(at); at += tables.ROWS }
+    std.tasks.par_map_dynamic(lots, 1) { from =>
+        let part = ids[from..std.num.min(from + tables.ROWS, ids.len())]
+        let b = tables.Batch { n: part.len() }
+        for c in 0..types.len() { b.cols.push(gather(heap, c, part, types[c])) }
+        b
+    }
+}
+
+/// Adds the keys to what comes out of a plan, unless they are there. Answers where they are.
+fn with_keys(move kid: Plan, keys: [Key], out: [Slot]) -> (Plan, Vec<Sorter>) {
+    let xs: Vec<X> = []
+    let slots: Vec<Slot> = []
+    for s in out { xs.push(X.col(s)); slots.push(s.clone()) }
+    let by: Vec<Sorter> = []
+    for k in keys { by.push(Sorter { col: seat_for(k.x, mut xs, mut slots).to_u64(), down: k.down, null_first: k.null_first }) }
+    if slots.len() == kid.out.len() { let same = true; for i in 0..slots.len() { if slots[i].id != kid.out[i].id { same = false } }; if same { return (move kid, move by) } }
+    (Plan.project(move kid, move xs, move slots), move by)
+}
+
+fn Job.sort(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let kid = p.kid(0)
+    let (count, skip) = j.limits(mut p)?
+    let (under, by) = with_keys(move kid, p.keys, p.out)
+    let q = j.pipe(move under)?
+    let types = types_of(p.out)
+    let heap = if count is .Some(n) && n + skip < 100_000 { best(q, by, n + skip, j)? } else { collect(q, j)? }
+    j.let_go(q.held())
+    let ids = sorted(heap, by, j)?
+    let end = if count is .Some(n) { std.num.min(ids.len(), skip.saturating_add(n)) } else { ids.len() }
+    let v = in_that_order(heap, ids[std.num.min(skip, end)..end], types)
+    for b in heap { j.let_go(batch_bytes(b)) }
+    for b in v { j.hold(batch_bytes(b))? }
+    Pipe.known(move v)
+}
+
+/// The rows that can be among the first `n`: every thread throws away what is behind so many others.
+fn best(p: Pipe, by: [Sorter], n: u64, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if n == 0 { return [] }
+    let line = Line.new(p)
+    let work = std.tasks.run_workers(j.crew(p)) { k => line.end(try {
+        let l = Load {}
+        let h = Hand.new(j, k)
+        let since: u64 = 0
+        let bar: Vec<tables.Batch> = []         // the last row that is still good enough
+        while line.take() is .Some(i) {
+            p.part(i, j, mut h, { mut b, mut h => try {
+                if bar.len() > 0 { let rows: Vec<u32> = []; for i in 0..b.n { if order_batch(b, i, bar[0], 0, by) != .Greater { rows.push(i.to_u32()) } }; if rows.len() < b.n { keep_batch(mut b, rows) } }
+                since += b.n
+                if b.n > 0 { l.add(i, mut b, j)? }
+                if since > n + 8 * tables.ROWS { since = 0; bar = l.cut_to(by, n, j)? }
+                line.on()
+            } })?
+        }
+        let _ = h.turn(j, 0)
+        l
+    }) }
+    in_order(all_well(move work)?)
+}
+fn order_batch(a: tables.Batch, i: u64, b: tables.Batch, k: u64, by: [Sorter]) -> Ordering { for s in by { let o = order_two(a.cols[s.col], i, b.cols[s.col], k, s.down, s.null_first); if o != .Equal { return o } }; .Equal }
+/// Keeps only the first `n` rows of all, in the parts they came in, and answers the last of them.
+fn Load.cut_to(mut l: Load, by: [Sorter], n: u64, j: Job) -> Vec<tables.Batch> needs { Data } fails { tables.Trouble } {
+    let heap: Vec<tables.Batch> = []
+    let part: Vec<u64> = []
+    let old = std.mem.replace(mut l.parts, [])
+    old.sort_by { a, b => a.0.cmp(b.0) }
+    for x in move old { let (no, v) = move x; for b in move v { heap.push(move b); part.push(no) } }
+    let total = count_rows(heap)
+    let ids = row_ids(heap)
+    ids = sort_alone(heap, by, move ids)
+    let bar: Vec<tables.Batch> = []
+    if total >= n { let last = ids[n - 1]; bar.push(some_batch(heap[(last >> ROW_BITS).to_u64()], [last & 2047])) }
+    ids.truncate(n)
+    ids.sort()
+    let at: u64 = 0
+    let b: u32 = 0
+    for x in move heap {
+        let rows: Vec<u32> = []
+        while at < ids.len() && ids[at] >> ROW_BITS == b { rows.push(ids[at] & 2047); at += 1 }
+        let was = batch_bytes(x)
+        if rows.len() > 0 { keep_batch(mut x, rows); l.add(part[b.to_u64()], mut x, j)? }
+        j.let_go(was)
+        b += 1
+    }
+    bar
+}
+
+fn beside(a: [tables.Batch], x: [u32], b: [tables.Batch], y: [u32], types: [tables.Type]) -> Pipe {
+    let n = std.num.max(count_rows(a), count_rows(b))
+    let (p, q) = (row_ids(a), row_ids(b))
+    let v: Vec<tables.Batch> = []
+    let at: u64 = 0
+    while at < n {
+        let to = std.num.min(at + tables.ROWS, n)
+        let o = tables.Batch { n: to - at }
+        for k in 0..x.len() { o.cols.push(padded(a, x[k].to_u64(), p, at, to, types[k])) }
+        for k in 0..y.len() { o.cols.push(padded(b, y[k].to_u64(), q, at, to, types[x.len() + k])) }
+        v.push(move o)
+        at = to
+    }
+    Pipe.known(move v)
+}
+fn padded(h: [tables.Batch], c: u64, ids: [u32], from: u64, to: u64, t: tables.Type) -> tables.Col {
+    let end = std.num.min(to, ids.len())
+    let r = if from < end { gather(h, c, ids[from..end], t) } else { tables.Col.new(t.clone()) }
+    while r.n < to - from { r.push_null() }
+    r
+}
+
+/// DISTINCT ON: the first row for each key, in the order that was asked for.
+fn Job.picked(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let kid = p.kid(0)
+    let keys: Vec<Key> = []
+    for x in p.xs { keys.push(Key { x: x.clone() }) }
+    for k in p.keys { keys.push(k.clone()) }
+    let (under, by) = with_keys(move kid, keys, p.out)
+    let q = j.pipe(move under)?
+    let heap = j.empty(move q)?
+    let n = p.xs.len()
+    let ids = sorted(heap, by[n..], j)?
+    let types: Vec<tables.Type> = []
+    for x in p.xs { types.push(x.type.clone()) }
+    let g = Groups.new(types)
+    let first: Vec<u32> = []
+    let at: u64 = 0
+    let to: Vec<u32> = []
+    while at < ids.len() {
+        alive()?
+        let rows = ids[at..std.num.min(at + tables.ROWS, ids.len())]
+        let cols: Vec<tables.Col> = []
+        for k in 0..n { cols.push(gather(heap, by[k].col, rows, types[k])) }
+        let was = g.n
+        g.add(cols, rows.len(), mut to)
+        let seen: Vec<bool> = Vec.filled(g.n - was, false)
+        for i in 0..rows.len() { let t = to[i].to_u64(); if t >= was && !seen[t - was] { seen[t - was] = true; first.push(rows[i]) } }
+        at += rows.len()
+    }
+    let v = in_that_order(heap, first, types_of(p.out))
+    for b in heap { j.let_go(batch_bytes(b)) }
+    for b in v { j.hold(batch_bytes(b))? }
+    Pipe.known(move v)
+}
+
+/// So many rows by chance, each with the same chance.
+fn Job.reservoir(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let kid = p.kid(0)
+    let types = types_of(kid.out)
+    let q = j.pipe(move kid)?
+    let heap = j.empty(move q)?
+    let ids = row_ids(heap)
+    let n = if p.percent { (ids.len().to_f64() * p.size / 100.0).round().to_u64() } else { p.size.to_u64() }
+    let h = Hand.new(j, 1)
+    if p.seed is .Some(s) { h.m.seed = s.to_u64() }
+    if n < ids.len() {
+        for i in 0..n { let k = i + (next_random(mut h.m) * (ids.len() - i).to_f64()).to_u64(); ids.swap(i, std.num.min(k, ids.len() - 1)) }
+        ids.truncate(n)
+        ids.sort()
+    }
+    Pipe.known(in_that_order(heap, ids, types))
+}
+
+/// WITH RECURSIVE: the first query, and then the second again and again with what came out the last time.
+fn Job.again(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let first = p.kid(0)
+    let step = p.kid(1)
+    let types = types_of(p.out)
+    let q = j.pipe(move first)?
+    let new = j.empty(move q)?
+    let g = if p.by.len() > 0 { let t: Vec<tables.Type> = []; for k in p.by { t.push(types[k.to_u64()].clone()) }; Groups.new(t) } else { Groups.new(types) }
+    let r: Vec<tables.Batch> = []
+    let last: Vec<u32> = []         // USING KEY: which row of `r` counts for each key
+    let at = j.kept.len()
+    j.kept.push(Laid { id: p.table, v: [] })
+    if p.by.len() > 0 { j.kept.push(Laid { id: p.table + 1, v: [] }) }
+    loop {
+        alive()?
+        if !p.all { new = only_new(move new, mut g) }
+        if p.by.len() > 0 { new = by_key(move new, mut g, p.by, mut r, mut last, types) }
+        if count_rows(new) == 0 { break }
+        if p.by.len() == 0 { for b in new { r.push(b.clone()); j.hold(batch_bytes(b))? } } else { j.kept[at + 1].v = in_that_order(r, last, types) }
+        for b in j.kept[at].v { j.let_go(batch_bytes(b)) }
+        j.kept[at].v = move new
+        let was = j.kept.len()
+        let s = j.pipe(step.clone())?
+        new = j.empty(move s)?
+        while j.kept.len() > was { let _ = try j.kept.pop() }
+    }
+    j.kept[at].v = []
+    if p.by.len() > 0 { return Pipe.known(in_that_order(r, last, types)) }
+    Pipe.known(move r)
+}
+fn only_new(move v: Vec<tables.Batch>, mut g: Groups) -> Vec<tables.Batch> {
+    let r: Vec<tables.Batch> = []
+    let to: Vec<u32> = []
+    for b in move v {
+        let was = g.n
+        if b.cols.len() > 0 { g.add(b.cols, b.n, mut to) }
+        let seen: Vec<bool> = Vec.filled(g.n - was, false)
+        let rows: Vec<u32> = []
+        for i in 0..b.n { let t = to[i].to_u64(); if t >= was && !seen[t - was] { seen[t - was] = true; rows.push(i.to_u32()) } }
+        if rows.len() < b.n { keep_batch(mut b, rows) }
+        if b.n > 0 { r.push(move b) }
+    }
+    r
+}
+fn by_key(move v: Vec<tables.Batch>, mut g: Groups, by: [u32], mut r: Vec<tables.Batch>, mut last: Vec<u32>, types: [tables.Type]) -> Vec<tables.Batch> {
+    let ids: Vec<u32> = []          // of what is new, only the last row for each key
+    let fresh: Vec<u32> = []
+    let to: Vec<u32> = []
+    for b in move v {
+        let keys: Vec<tables.Col> = []
+        for k in by { keys.push(b.cols[k.to_u64()].clone()) }
+        g.add(keys, b.n, mut to)
+        let base = r.len().to_u32() << ROW_BITS
+        for i in 0..b.n { let t = to[i].to_u64(); while last.len() <= t { last.push(NOWHERE) }; if !fresh.contains(to[i]) { fresh.push(to[i]) }; last[t] = base | i.to_u32() }
+        r.push(move b)
+    }
+    for t in fresh { ids.push(last[t.to_u64()]) }
+    ids.sort()
+    let o: Vec<tables.Batch> = []
+    let at: u64 = 0
+    while at < ids.len() { let part = ids[at..std.num.min(at + tables.ROWS, ids.len())]; let b = tables.Batch { n: part.len() }; for c in 0..types.len() { b.cols.push(gather(r, c, part, types[c])) }; o.push(move b); at += part.len() }
+    o
+}

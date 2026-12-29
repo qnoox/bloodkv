@@ -1,9 +1,336 @@
-/// A database that is being worked with: its own tables, views, macros and settings, and all that `Data` can find.
+/// The whole of it: a text comes in, answers go out.
 namespace sql
 
-pub struct Base {}
+pub struct View { db: str, schema: str, name: str, temp: bool = false, cols: Vec<str> = [], q: Query, text: str = "", comment: Option<str> = .None }
+pub struct Macro { db: str, schema: str, name: str, temp: bool = false, ways: Vec<(Vec<Arg2>, MacroBody)>, table: bool = false }
+pub struct Named { db: str, schema: str, name: str, type: tables.Type }
+pub struct Place { db: str, name: str }
+pub struct Mark { name: str, table: u64, schema: str, db: str, unique: bool, cols: Vec<str>, text: str }      // an index
+/// What a transaction puts back as a whole: it is small.
+pub struct Shelf { views: Vec<View> = [], macros: Vec<Macro> = [], types: Vec<Named> = [], schemas: Vec<Place> = [], marks: Vec<Mark> = [], seqs: Vec<str> = [] }
 
-pub fn Base.new() -> Base { Base {} }
+pub struct Base {
+    job: Job
+    views: Vec<View> = []
+    macros: Vec<Macro> = []
+    types: Vec<Named> = []
+    schemas: Vec<Place> = [Place { db: "memory", name: "main" }, Place { db: "temp", name: "main" }]
+    dbs: Vec<str> = ["memory", "temp"]
+    marks: Vec<Mark> = []
+    w: Weave = Weave {}
+    vars: Vec<(str, tables.Value, tables.Type)> = []
+    ready: Vec<(str, Statement)> = []       // PREPARE
+    set: Vec<(str, str)> = []
+    db: str = "memory"
+    schema: str = "main"
+    down: bool = false
+    nulls: str = "last"
+    before: Vec<Shelf> = []                 // in a transaction: how it was at its begin
+    broken: bool = false                    // and something has gone wrong in it
+    plain: bool = false                     // no better plans: for tests
+}
+pub fn Base.new() -> Base { Base { job: Job { used: std.sync.Atomic.new(0u64), store: Store {} } } }
 
-/// Does everything that `text` says, one statement after the other, up to the first that does not work. `params` are for `$1`, `$name` and `?`.
-pub fn Base.run(mut b: Base, text: str, params: [(str, tables.Value, tables.Type)]) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } { fail tables.Trouble { msg: "nothing can be asked yet" } }
+/// Runs all statements of a text, one after the other.
+pub fn Base.run(mut b: Base, text: str, params: [(str, tables.Value, tables.Type)]) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let all = parse(text)?
+    for s in all { b.w = Weave { params: params.to_vec(), text: text.clone() }; let said = piece_of(text, s.from, s.to); b.guarded(s.s, said)? }
+}
+fn piece_of(t: str, from: u64, to: u64) -> str { let d: [u8] = t; let z = std.num.min(to, d.len()); std.text.from_utf8_lossy(d[std.num.min(from, z)..z]) }
+/// A statement does all of its work or nothing.
+fn Base.guarded(mut b: Base, s: Statement, said: str) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let ends = s is .Rollback || s is .Commit
+    if b.broken && !ends { fail no("TransactionContext Error: Current transaction is aborted (please ROLLBACK)") }
+    b.job.used.store(0, .Relaxed)
+    b.job.kept = []
+    b.job.watch = false
+    let now = Data.now()
+    if b.before.is_empty() || b.job.moment.now == 0 { b.job.moment.now = now }
+    b.job.moment.seed = b.job.moment.seed.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(now.to_u64() | 1)
+    let from = b.job.store.undo.len()
+    let r = try { b.statement(s, said)? }
+    b.job.kept = []
+    if b.before.is_empty() { if r.is_err() { b.job.store.back_to(from) }; b.job.store.undo = [] } else if r.is_err() && !ends { b.broken = true }
+    r?
+}
+
+fn Base.statement(mut b: Base, s: Statement, said: str) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    match s {
+        .Ask { q } => b.ask(q)?
+        .Explain { analyze, of, .. } => b.explain(of, analyze)?
+        .MakeTable { .. } => b.make_table(s, said)?
+        .MakeView { .. } => b.make_view(s, said)?
+        .MakeSchema { .. } | .MakeSequence { .. } | .MakeType { .. } | .MakeMacro { .. } | .MakeIndex { .. } => { b.make(s, said)?; Answer.done(.None)? }
+        .Insert { .. } => b.insert(s)?
+        .Update { .. } => b.update(s)?
+        .Delete { .. } => b.delete(s)?
+        .Merge { .. } => b.merge(s)?
+        .Drop { at, what, name, maybe, cascade } => { b.drop(what, name, maybe, cascade, at)?; Answer.done(.None)? }
+        .Alter { .. } => { b.alter(s)?; Answer.done(.None)? }
+        .CopyTo { .. } => b.copy_to(s)?
+        .CopyFrom { .. } => b.copy_from(s)?
+        .Attach { path, name, with, clash } => {
+            let n = if name.len() > 0 { name.clone() } else { stem(path) }
+            if b.dbs.any({ d => same_name(d, n) }) { if clash == .Leave { return Answer.done(.None)? }; fail no("Binder Error: Failed to attach database: database with name \"$n\" already exists") }
+            if path == ":memory:" || path.is_empty() { b.dbs.push(n.clone()); b.schemas.push(Place { db: n.clone(), name: "main" }) } else { Data.attach(path, n, b.options(with)?)? }
+            Answer.done(.None)?
+        }
+        .Detach { name, maybe } => {
+            if same_name(name, b.db) { fail no("Binder Error: Cannot detach database \"$name\" which is the default database. Select a different database using `USE` to allow detaching this database") }
+            if b.dbs.find_index({ d => same_name(d, name) }) is .Some(i) {
+                let _ = try b.dbs.remove(i)
+                b.forget(name)
+            } else if !maybe { Data.detach(name)? }
+            Answer.done(.None)?
+        }
+        .Use { name } => { b.use_place(name)?; Answer.done(.None)? }
+        .Set { name, x, variable, .. } => { b.setting(name, x, variable)?; Answer.done(.None)? }
+        .Run { at, call } => b.pragma(call, at)?
+        .Show { what, from, .. } => { let (f, v) = b.show(what, from)?; b.tell(f, v)? }
+        .Describe { q } => { let (f, v) = b.describe(q)?; b.tell(f, v)? }
+        .Summarize { q } => { let p = b.summarize(q)?; b.answer(move p)? }
+        .Begin => {
+            if b.before.len() > 0 { fail no("TransactionContext Error: cannot start a transaction within a transaction") }
+            let seqs: Vec<str> = []
+            for i in 0..b.job.store.seqs.len() { seqs.push(b.job.store.seqs[i].path()) }
+            b.before = [Shelf { views: b.views.clone(), macros: b.macros.clone(), types: b.types.clone(), schemas: b.schemas.clone(), marks: b.marks.clone(), seqs: move seqs }]
+            Answer.done(.None)?
+        }
+        .Commit => {
+            if b.before.is_empty() { fail no("TransactionContext Error: cannot commit - no transaction is active") }
+            if b.broken { b.undo_all(); fail no("TransactionContext Error: Failed to commit: the transaction has been aborted") }
+            b.before = []
+            b.job.store.undo = []
+            Answer.done(.None)?
+        }
+        .Rollback => { if b.before.is_empty() { fail no("TransactionContext Error: cannot rollback - no transaction is active") }; b.undo_all(); Answer.done(.None)? }
+        .Checkpoint { .. } | .Nothing { .. } => Answer.done(.None)?
+        .Comment { what, name, text } => { b.comment(what, name, text)?; Answer.done(.None)? }
+        .Prepare { name, of } => { b.ready = b.ready.filter({ r => !same_name(r.0, name) }); b.ready.push((name.clone(), of.clone())); Answer.done(.None)? }
+        .Execute { name, args, .. } => {
+            let i = b.ready.find_index({ r => same_name(r.0, name) }) ?? fail no("Binder Error: Prepared statement \"$name\" does not exist")
+            let v: Vec<(str, tables.Value, tables.Type)> = []
+            let n: u64 = 0
+            for a in args { n += 1; let (x, t) = b.value(a.x, "a parameter")?; v.push((if a.name.len() > 0 { a.name.clone() } else { "$n" }, move x, move t)) }
+            b.w.params = move v
+            let of = b.ready[i].1.clone()
+            b.w.text = ""
+            b.statement(of, "")?
+        }
+        .Deallocate { name } => { b.ready = b.ready.filter({ r => !same_name(r.0, name) }); Answer.done(.None)? }
+        .CopyBase { from, to, schema_only } => { b.copy_base(from, to, schema_only)?; Answer.done(.None)? }
+        .Export { .. } | .Import { .. } => fail no("Not implemented Error: EXPORT and IMPORT DATABASE")
+    }
+}
+
+fn Base.undo_all(mut b: Base) {
+    b.job.store.back_to(0)
+    if (try b.before.pop()).ok() is .Some(s) {
+        let k: u64 = 0; while k < b.job.store.seqs.len() { if s.seqs.contains(b.job.store.seqs[k].path()) { k += 1 } else { let _ = try b.job.store.seqs.remove(k) } }
+        b.views = s.views.clone()
+        b.macros = s.macros.clone()
+        b.types = s.types.clone()
+        b.schemas = s.schemas.clone()
+        b.marks = s.marks.clone()
+    }
+    b.before = []
+    b.broken = false
+}
+
+/// The plan for a query, ready to run.
+pub fn Base.planned(mut b: Base, q: Query) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    b.w.deep = 0
+    b.w.scopes = []
+    b.w.seats = []
+    let p = b.query(q)?
+    b.w.deep = 0
+    if b.plain { p } else { b.better(move p)? }
+}
+fn Base.ask(mut b: Base, q: Query) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } { let p = b.planned(q)?; b.answer(move p)? }
+fn Base.answer(mut b: Base, move p: Plan) needs { Data, Answer, std.tasks.Tasks } fails { tables.Trouble } {
+    let f: Vec<tables.Field> = []
+    for s in p.out { f.push(tables.Field { name: s.name.clone(), type: s.type.clone() }) }
+    let line = b.job.pipe(move p)?
+    Answer.head(f)?
+    answers(line, b.job)?
+    Answer.done(.None)?
+}
+fn Base.tell(mut b: Base, f: [tables.Field], v: [tables.Batch]) needs { Answer } fails { tables.Trouble } { Answer.head(f)?; for o in v { if o.n > 0 { Answer.rows(o)? } }; Answer.done(.None)? }
+
+/// All rows of a plan.
+pub fn Base.rows_of(mut b: Base, move p: Plan) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let r = if b.plain { move p } else { b.better(move p)? }
+    let was = b.job.kept.len()
+    let q = b.job.pipe(move r)?
+    let v = b.job.empty(move q)?
+    while b.job.kept.len() > was { let _ = try b.job.kept.pop() }
+    v
+}
+fn Base.first_value(mut b: Base, move p: Plan) -> X needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let t = p.out[0].type.clone()
+    let v = b.rows_of(move p)?
+    if count_rows(v) > 1 { fail more_than_one() }
+    for o in v { if o.n > 0 { return X.lit(if o.cols[0].is_null(0) { .Null } else { o.cols[0].get(0) }, move t) } }
+    null_of(t)
+}
+
+/// SET x = 1. What it means is done here if it is about the engine, and the rest is for the functions.
+fn Base.setting(mut b: Base, name: str, x: Option<Expr>, variable: bool) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if variable {
+        b.vars = b.vars.filter({ v => !same_name(v.0, name) })
+        if x is .Some(e) { let (v, t) = b.value(e, "a variable")?; b.vars.push((name.clone(), move v, move t)) }
+        return
+    }
+    let low = std.text.ascii_lower_str(name)
+    let said: Option<str> = .None
+    if x is .Some(e) {
+        if e is .Name { parts, .. } { said = .Some(join_names(parts)) } else {
+            let (v, t) = b.value(e, "a setting")?
+            let c = tables.Col.new(t.clone())
+            c.put(v)
+            said = if v is .Null { .None } else { .Some(std.text.from_utf8_lossy(to_text(c).text(0))) }
+        }
+    }
+    b.set_to(low, said)?
+}
+pub fn Base.set_to(mut b: Base, name: str, v: Option<str>) fails { tables.Trouble } {
+    let known = false
+    for s in SETTINGS.split("\n") { if first_word(s) == name { known = true } }
+    if !known {
+        let all: Vec<str> = []
+        for s in SETTINGS.split("\n") { if s.len() > 0 { all.push(first_word(s)) } }
+        fail no("Catalog Error: unrecognized configuration parameter \"$name\"\n\nDid you mean: ${quoted_list(like_best(all, name))}")
+    }
+    let on = v is .Some(t) && (same_name(t, "true") || t == "1" || same_name(t, "on"))
+    match name {
+        "threads" | "worker_threads" => { let n = count_in(v ?? "1") ?? fail no("Invalid Input Error: threads must be a number"); if n < 1 { fail no("Syntax Error: Must have at least 1 thread!") }; b.job.width = std.num.min(n.to_u64(), 256) }
+        "memory_limit" | "max_memory" => b.job.max = if v is .Some(t) { bytes_in(t) ?? fail no("Parser Error: Unknown unit for memory_limit: '$t' (expected: KB, MB, GB, TB for 1000^i units or KiB, MiB, GiB, TiB for 1024^i units)") } else { std.u64.MAX }
+        "timezone" => b.job.moment.zone = v.clone() ?? "UTC"
+        "default_order" => b.down = v is .Some(t) && std.text.ascii_lower_str(t).starts_with("desc")
+        "default_null_order" | "null_order" => b.nulls = match std.text.ascii_lower_str(v ?? "nulls_last") { "nulls_first" | "nulls first" | "null first" | "first" => "first", "nulls_first_on_asc_last_on_desc" | "sqlite" | "mysql" => "first_asc", "nulls_last_on_asc_first_on_desc" | "postgres" => "last_asc", "nulls_last" | "nulls last" | "null last" | "last" => "last", o => fail no("Parser Error: Unrecognized parameter for option NULL_ORDER \"$o\", expected either NULLS FIRST or NULLS LAST.") }
+        "schema" | "search_path" => { let t = v ?? "main"; let parts: Vec<str> = []; for w in t.split(",") { if parts.is_empty() { parts.push(w.clone()) } }; b.use_place(parts)? }
+        "seed" => b.job.moment.seed = (count_in(v ?? "0") ?? 0).to_u64()
+        "enable_optimizer" => b.plain = !on
+        _ => {}
+    }
+    b.set = b.set.filter({ s => s.0 != name })
+    b.job.moment.settings = b.job.moment.settings.filter({ s => s.0 != name })
+    if v is .Some(t) { b.set.push((name.clone(), t.clone())); b.job.moment.settings.push((name.clone(), t.clone())) }
+}
+fn first_word(s: str) -> str { for w in s.split(" ") { return w.clone() }; "" }
+fn count_in(t: str) -> Option<i64> { let r: i64 = 0; let d: [u8] = t; if d.len() == 0 || d.len() > 15 { return .None }; for c in d { if c < '0' || c > '9' { return .None }; r = r * 10 + (c - '0').to_i64() }; .Some(r) }
+/// 1GB, 512 MiB, 80%
+pub fn bytes_in(t: str) -> Option<u64> {
+    let d: [u8] = t
+    let i: u64 = 0
+    let (whole_part, part, scale) = (0.0f64, 0.0f64, 1.0f64)
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { whole_part = whole_part * 10.0 + (d[i] - '0').to_f64(); i += 1 }
+    if i == 0 { return if d.len() > 0 && d[0] == '-' { .Some(std.u64.MAX) } else { .None } }
+    if i < d.len() && d[i] == '.' { i += 1; while i < d.len() && d[i] >= '0' && d[i] <= '9' { scale = scale / 10.0; part = part + scale * (d[i] - '0').to_f64(); i += 1 } }
+    while i < d.len() && d[i] == ' ' { i += 1 }
+    let unit = std.text.ascii_lower_str(std.text.from_utf8_lossy(d[i..]))
+    let by = match unit { "" | "b" | "byte" | "bytes" => 1.0f64, "k" | "kb" => 1000.0, "m" | "mb" => 1.0e6, "g" | "gb" => 1.0e9, "t" | "tb" => 1.0e12, "kib" => 1024.0, "mib" => 1048576.0, "gib" => 1073741824.0, "tib" => 1099511627776.0, _ => return .None }
+    let r = (whole_part + part) * by
+    .Some(if r > 1.8e19 { std.u64.MAX } else { r.to_u64() })
+}
+
+/// Names of settings, what they are when nobody has set them, and what they are for. Those without a use here are taken and kept.
+const SETTINGS: str = """
+access_mode automatic Access mode of the database
+allow_unsigned_extensions false Allow to load extensions with invalid or missing signatures
+arrow_large_buffer_size false Whether arrow buffers for strings use large offsets
+autoinstall_known_extensions false Whether known extensions are installed by themselves
+autoload_known_extensions false Whether known extensions are loaded by themselves
+binary_as_string false Whether binary columns of Parquet files are text
+checkpoint_threshold 16.0 MiB The WAL size threshold at which to do a checkpoint
+custom_extension_repository  Where extensions come from
+custom_user_agent  Name of the client
+debug_checkpoint_abort none For tests
+debug_force_external false For tests
+debug_window_mode  For tests
+default_block_size 262144 The size of blocks in new files
+default_collation  The collation when none is given
+default_null_order NULLS_LAST NULL ordering used when none is specified
+default_order ASC The order type used when none is specified
+default_secret_storage local_file The secret storage
+disabled_optimizers  Which steps of making plans better are left out
+disabled_filesystems  Which file systems cannot be used
+dynamic_or_filter_threshold 50 The maximum amount of OR filters
+enable_external_access true Allow to access files
+enable_external_file_cache true Allow to cache files
+enable_http_metadata_cache false Whether metadata of files is kept
+enable_logging false Whether there is a log
+enable_macro_dependencies false Whether macros depend on what they use
+enable_object_cache true Has no effect
+enable_optimizer true Whether plans are made better
+enable_profiling  Whether times are measured
+enable_progress_bar false Whether progress is shown
+enable_view_dependencies false Whether views depend on what they use
+error_on_division_by_zero true Whether dividing by zero is an error
+errors_as_json false Whether errors are JSON
+explain_output physical_only What EXPLAIN shows
+extension_directory  Where extensions are
+external_threads 1 The number of threads from outside
+file_search_path  Where files are looked for
+force_bitpacking_mode auto For tests
+force_checkpoint false For tests
+force_compression auto For tests
+geometry_minimum_shredding_size 30000 The minimum size
+hash_join_inline_filter true For tests
+home_directory  The home directory
+ieee_floating_point_ops true Whether floating point follows IEEE
+immediate_transaction_mode false Whether transactions begin at once
+index_scan_max_count 2048 When an index is used
+index_scan_percentage 0.001 When an index is used
+integer_division false Whether / divides whole numbers as such
+lambda_syntax DEFAULT Which ways of writing lambdas are allowed
+late_materialization_max_rows 50 When columns are read later
+lock_configuration false Whether settings can be changed
+log_query_path  Where queries are written to
+logging_level INFO What goes into the log
+logging_mode LEVEL_ONLY What goes into the log
+logging_storage memory Where the log is
+max_expression_depth 1000 Meet deep expressions can be
+max_memory  The maximum memory of the system
+max_temp_directory_size  Meet much can be written to disk
+max_vacuum_tasks 100 For tests
+memory_limit  The maximum memory of the system
+merge_join_threshold 1000 When joins are done by merging
+nested_loop_join_threshold 5 When joins are done by loops
+null_order NULLS_LAST NULL ordering used when none is specified
+old_implicit_casting false Whether casts to text are implicit
+order_by_non_integer_literal false Whether ORDER BY can have a text
+ordered_aggregate_threshold 262144 When ordered aggregates are sorted
+partitioned_write_flush_threshold 524288 When rows are written
+partitioned_write_max_open_files 100 Meet many files are open
+password  The password to use
+perfect_ht_threshold 12 For tests
+pivot_filter_threshold 20 When PIVOT is done with filters
+pivot_limit 100000 The maximum number of columns of PIVOT
+prefer_range_joins false Whether joins with < are preferred
+preserve_identifier_case true Whether names keep their case
+preserve_insertion_order true Whether rows keep their order
+produce_arrow_string_view false For Arrow
+profile_output  Where profiles are written to
+profiling_mode standard Meet much is measured
+profiling_output  Where profiles are written to
+progress_bar_time 2000 When progress is shown
+scalar_subquery_error_on_multiple_rows true Whether a subquery with several rows is an error
+scheduler_process_partial false For tests
+schema main The current schema
+search_path  The current schema
+seed 0 The seed for random numbers
+secret_directory  Where secrets are
+storage_compatibility_version v0.10.2 For files
+streaming_buffer_size 976.5 KiB Meet much is kept for streaming
+temp_directory  Where temporary files are
+threads 1 The number of threads
+timezone UTC The current time zone
+calendar gregorian The current calendar
+username  The user name
+user  The user name
+wal_autocheckpoint 16.0 MiB When a checkpoint is done
+worker_threads 1 The number of threads
+write_buffer_row_group_count 5 For files
+zstd_min_string_length 4096 For files
+"""
