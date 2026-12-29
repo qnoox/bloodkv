@@ -95,7 +95,43 @@ The rows are written once all of them have been read, as commands of whoever ask
 
 ## Tables
 
-`CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and views work as in DuckDB. On the command line and in the browser they last as long as the program or the page. `COPY orders TO 'shop.duckdb'` keeps one, in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
+On a server, a table is a key. `CREATE TABLE` makes it, and it stays until somebody deletes it:
+
+```sql
+CREATE TABLE sales (day DATE, land TEXT, amount DOUBLE);
+INSERT INTO sales VALUES ('2026-01-01', 'de', 12.5);
+COPY sales FROM 'sales.csv';
+UPDATE sales SET land = upper(land) WHERE day < '2026-02-01';
+SELECT land, sum(amount) FROM sales GROUP BY land;
+```
+
+`CREATE TABLE ... AS SELECT`, `INSERT`, `COPY ... FROM`, `UPDATE`, `DELETE`, `MERGE INTO`, `TRUNCATE`, `ALTER TABLE`, `COMMENT ON` and `DROP TABLE` work as in DuckDB, `NOT NULL`, `DEFAULT`, `CHECK` and computed columns included, with all types.
+
+**It is a key like any other.** `TYPE sales` says `table`. `EXPIRE`, `RENAME`, `COPY`, `DEL`, `DUMP`, `MEMORY USAGE` and `SCAN ... TYPE table` know it, and so do the log, snapshots, replicas, backups, encryption, users with their rights, and events. `HISTORY sales` shows how it became what it is, `REVERT sales -1h` takes the last hour back, and `tables()` shows how it was:
+
+```sql
+SELECT * FROM tables('sales', as_of = '-1h') EXCEPT SELECT * FROM sales;
+```
+
+`db = 3` as a second option shows a table in another database. The name of a key is exact: `Sales` and `sales` are two tables. `main.sales` and `server.sales` mean the same key, and are of use where a file or another table has that name.
+
+**In memory it is small.** Rows lie packed by columns, as in a Parquet file, in parts of 122,880. A million rows with a date, a country and an amount take 3.7 MB, and 21 MB as CSV. A few rows that are added make a small part, and small parts are put together when there are many of them, so that it does not matter whether rows come one by one. Still, a thousand rows in one `INSERT` are fifty times as fast as a thousand statements.
+
+**One statement is one change.** Everybody sees all of it or nothing, and a `SELECT` sees the table as it was when it began, whoever writes in the meantime. Many can add rows at the same time. `UPDATE`, `DELETE` and `MERGE` write only those parts anew that have rows to change. When somebody else changes the same parts, the statement begins again, and gives up after thirty times. Several statements cannot be one change: between `BEGIN` and `COMMIT` such a table can only be read.
+
+**What it cannot have** is a `PRIMARY KEY`, `UNIQUE`, a foreign key or an index. `CREATE TABLE` says so. A table can have 2 GB, packed as it is, and `sql-memory` limits what one statement can add.
+
+**Tables that do not stay.** `CREATE TEMP TABLE` makes one that only this question sees. On the command line and in the browser, that is what `CREATE TABLE` does without a place in front: it lasts as long as the program or the page. The tables of the server are there by their names, together with files:
+
+```sql
+CREATE TABLE server.sales AS SELECT * FROM 'sales.xlsx';
+INSERT INTO sales SELECT * FROM 'more/*.csv';
+SELECT s.land, s.amount, p.amount AS planned FROM sales s JOIN 'plan.csv' p USING (day, land);
+```
+
+What only needs the server is done there. For the rest its table travels, packed, so a large one takes a while.
+
+`COPY orders TO 'shop.duckdb'` keeps a table in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
 
 ## What a server allows
 
@@ -111,6 +147,8 @@ By default a server answers questions about keys, and nothing else: no files, no
 | `sql-rows` | 1000000 | The longest answer |
 
 A user sees the keys that their [ACL](https://valkey.io/topics/acl/) lets them read, and a question about others is refused. Without the right to run `SQL` there are no answers at all.
+
+To change a table, a user needs the right to read and to write its key, and to run `@write` commands. Agents, dashboards and questions with `"readonly": true` only read.
 
 ## The workbench
 
