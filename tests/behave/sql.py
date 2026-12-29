@@ -109,7 +109,8 @@ def test_the_past():
         c.call("HSET", "h", "v", 2); c.call("HSET", "h2", "v", 3)
         eq(ask(c, "SELECT now.v, was.v FROM hashes('h') now JOIN hashes('*', as_of = '%.3f') was USING (key)" % t), [[2, 1]])
         eq(ask(c, "SELECT count(*) FROM keys(as_of = '%.3f')" % t), [[1]])
-        fails(c.call("SQL", "SELECT * FROM keys(as_of = '-100d')"), "ERR")
+        eq(ask(c, "SELECT count(*) FROM keys(as_of = '-100d')"), [[0]])         # there was nothing yet
+        fails(c.call("SQL", "SELECT * FROM keys(as_of = 'soon')"), "ERR")
 
 
 def test_nobody_waits():
@@ -201,7 +202,7 @@ def test_every_format():
     os.mkdir(os.path.join(d, "all"))
     for end in FORMATS:
         tool(f"COPY ({rows}) TO 'all/f.{end}'", cwd=d)
-        eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i, count(DISTINCT name) AS k, sum(x)::BIGINT AS x, max(day)::VARCHAR AS day, count(even) AS e FROM 'all/f.{end}'", cwd=d), "n,i,k,x,day,e\n5000,12497500,5000,6248750,2039-09-08,4285\n")
+        eq(tool("--csv", f"SELECT count(*) AS n, sum(id)::BIGINT AS i, count(DISTINCT name) AS k, sum(x)::BIGINT AS x, max(day)::VARCHAR AS day, count(even) AS e FROM 'all/f.{end}'", cwd=d), "n,i,k,x,day,e\n5000,12497500,5000,6248750,2039-09-09,4285\n")
         eq(tool("--csv", f"SELECT id, name, x, day::VARCHAR AS day, even FROM 'all/f.{end}' WHERE id > 1 LIMIT 2", cwd=d), "id,name,x,day,even\n2,n2,1.0,2026-01-03,true\n3,n3,1.5,2026-01-04,false\n")
     for end in ("csv", "parquet", "ndjson"):
         os.makedirs(os.path.join(d, "many", end))
