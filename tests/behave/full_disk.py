@@ -163,8 +163,8 @@ def test_always_holds_for_those_who_waited_too():
         d.fill()
         w.send("BLPOP", "l", 0); x.send("XREAD", "BLOCK", 0, "STREAMS", "s", "$")
         until(lambda: b"blocked_clients:2" in c.call("INFO", "clients"))
-        # In one go: once it is known that the disk is full, nothing more is accepted.
-        c.s.sendall(c.pack(["RPUSH", "l", "a" * 9000]) + c.pack(["XADD", "s", "1-1", "f", "b" * 9000]))
+        # As one: once it is known that the disk is full, nothing more is accepted, and that can be between two commands.
+        c.call("MULTI"); c.call("RPUSH", "l", "a" * 9000); c.call("XADD", "s", "1-1", "f", "b" * 9000); c.send("EXEC")
         for one in (w, x, c):
             one.s.settimeout(0.5)
             try:
@@ -172,7 +172,7 @@ def test_always_holds_for_those_who_waited_too():
             except TimeoutError:
                 one.s.settimeout(30)
         d.make_room()
-        eq(w.read(), [b"l", b"a" * 9000]); eq(len(x.read()), 1); eq((c.read(), c.read()), (1, b"1-1"))
+        eq(w.read(), [b"l", b"a" * 9000]); eq(len(x.read()), 1); eq(c.read(), [1, b"1-1"])
 
 
 def test_what_always_acknowledges_is_there():
