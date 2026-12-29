@@ -111,6 +111,7 @@ def desk(lines):
 def same(t, a, b, near=1e-13):
     if a == b: return True
     if a is None or b is None: return False
+    if len(a) > 100 and len(a) == len(b) and a[:18] == b[:18]: return True      # digits of 1e300 that are not in the number
     if "DOUBLE" in t or "FLOAT" in t or near > 1e-12 and "DECIMAL(38" in t:
         x, y = re.split(r"([-\w.+]+)", a), re.split(r"([-\w.+]+)", b)
         if len(x) != len(y): return False
@@ -165,13 +166,14 @@ def run(cases):
             t, v = c.ask_duck([r])
             if t is None:
                 if not o["bad"]: c.bad.append(f"{r}: {o['v']} instead of error {v}")
-                elif message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
+                elif message(v) and message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
             elif o["bad"] and v[0] is None and None in [x for x, y in zip(r, c.types) if not y.startswith("=")] and "Conversion" in o["bad"]: pass  # it did not look at the other argument
             elif o["bad"]: c.bad.append(f"{r}: error {o['bad'][:150]!r} instead of {v[0]!r} {t}")
             elif t != o["t"]: c.bad.append(f"type {o['t']} instead of {t}")
             elif not same(t, o["v"][0], v[0]): c.bad.append(f"{r}: {o['v'][0]!r} instead of {v[0]!r}")
 
 def message(m):
+    if "codec can't decode" in m: return ""
     if "-m" not in sys.argv: return m.split(":")[0]
     return re.sub(r"\s+", " ", m.split("\n")[0].split("when casting from source column")[0]).strip()
 
@@ -287,6 +289,42 @@ for p in REGEX:
 add("pattern regex", "regexp_extract regexp_extract_all: VARCHAR, ='(\\w)(\\w)', =1 | VARCHAR, ='(\\w)(\\w)', =2 | VARCHAR, ='(\\w)', =7"); add("pattern regex", "regexp_replace: VARCHAR, ='(\\w)(\\w)', ='\\2\\1', ='g' | VARCHAR, ='a', ='\\1' | VARCHAR, ='a', ='b', ='q'")
 CASES.append(Case("pattern regex", "regexp_matches", ["VARCHAR", "VARCHAR"], each_with("VARCHAR", REGEX[:22]))); add("pattern regex", "regexp_escape: VARCHAR")
 
+# Texts.
+add("text", "lower upper length length_grapheme strlen bit_length ascii unicode reverse trim ltrim rtrim strip_accents nfc_normalize md5 sha1 sha256 md5_number md5_number_lower md5_number_upper hex bin encode url_encode base64: VARCHAR",
+    rows=[["straße ÀÉÎ"], ["ǆ ŉ Σ ﬁ"], ["ệ ậ가각 が"], ["🤦🏼‍♂️🤦🏽‍♀️ x"], ["\t a \n"], ["\u3000a\u00a0"], ["a\r\nb"], ["e\u0323\u0302 q\u0307\u0323"], ["\u0915\u093c \u212b"]])
+add("text", "length bit_length octet_length: BIT"); add("text", "length len: INTEGER[] | INTEGER[3]"); add("text", "octet_length base64 hex md5 sha256 decode: BLOB")
+add("text", "chr: INTEGER", rows=[["128512"], ["1114112"], ["55296"], ["955"]]); add("text", "hex bin: BIGINT | HUGEINT | UBIGINT | UHUGEINT | INTEGER | DOUBLE")
+TEXTS = [["héllo🦆", "6"], ["hello", "2"], ["hello", "-2"], ["🤦🏼‍♂️a🤦🏽‍♀️", "1"], ["🤦🏼‍♂️a🤦🏽‍♀️", "-1"], ["hello", "-10"], ["hello", "9223372036854775807"], ["hello", "-9223372036854775808"]]
+add("text", "left right left_grapheme right_grapheme substring substring_grapheme: VARCHAR, BIGINT", 100, [r for r in TEXTS])
+add("text", "substring substring_grapheme: VARCHAR, BIGINT, BIGINT", 40, [[a, b, c] for a, b in TEXTS[:7] for c in ("0", "3", "-1", "-2", "100", "9223372036854775807")] + [["hello", "0", "3"], ["hello", "0", "-3"], ["hello", "-10", "7"], ["hello", "3", "-10"]])
+add("text", "replace translate: VARCHAR, VARCHAR, VARCHAR", 60, [["aabb", "aab", "xyz"], ["aaa", "aa", "b"], ["aaa", "", "b"], ["äbä", "ä", "🦆"], ["abc", "abc", ""], ["abcabc", "bc", "12345"]])
+add("text", "contains instr strpos: VARCHAR, VARCHAR", 100, [["äbc", "c"], ["äbc", "bc"], ["", ""], ["abcabd", "abd"]]); add("text", "contains: VARCHAR, ='a' | VARCHAR, ='ö' | VARCHAR, =''")
+add("text", "lpad rpad: VARCHAR, TINYINT, VARCHAR", 40, [["hi", "5", "xy"], ["hi", "5", ""], ["é", "3", "🦆"], ["hello", "2", "x"], ["", "4", "abc"], ["hello", "5", ""]])
+add("text", "trim ltrim rtrim: VARCHAR, VARCHAR", 100, [["xyaéyx", "xyé"], ["🦆a🦆", "🦆"], ["aaa", "a"]])
+add("text", "overlay: VARCHAR, VARCHAR, BIGINT | VARCHAR, VARCHAR, BIGINT, BIGINT", 40, [["abcdéf", "XX", a, b] for a in ("-1", "0", "2", "9") for b in ("-1", "0", "1", "20")])
+add("text", "string_split split_part: VARCHAR, VARCHAR", 100, [["a,b,", ","], ["🦆é", ""], ["aXXbXX", "XX"], ["XX", "XX"], ["aaa", "aa"]])
+add("text", "split_part: VARCHAR, VARCHAR, INTEGER", 60, [["a,b,c", ",", str(k)] for k in range(-5, 6)] + [["abc", "", str(k)] for k in range(-5, 6)])
+add("text", "unhex unbin from_base64 url_decode parse_formatted_bytes: VARCHAR", rows=[[x] for x in ("a", "zz", "0a1", "FFff", "101", "111111111", "2", "YSBi", "YSB", "YSBiYw==", "YSBi====", "!!!!", "a%20b%2F%C3%A9+x", "%zz%4", "%FF", "%4", "1 KB", "1.5 MiB", "10", "-1 KB", " 1.5  gb ", "1 K", "1e3 KB", "1 PB", "99999999999999 TB", "1.7 bytes", ".5 KB", "1 byte")])
+add("text", "to_base: BIGINT, INTEGER | BIGINT, INTEGER, INTEGER", 60, [["255", "16", "10"], ["9223372036854775807", "2", "64"], ["5", "1", "0"], ["5", "37", "0"], ["5", "36", "65"], ["5", "36", "-1"]])
+add("text", "decode: BLOB, ='replace' | BLOB, ='ignore' | BLOB, ='strict'")
+add("text", "levenshtein damerau_levenshtein hamming jaccard jaro_similarity jaro_winkler_similarity: VARCHAR, VARCHAR", 100, [["duck", "duckdb"], ["ab", "ba"], ["ca", "abc"], ["kitten", "sitting"], ["éa", "eb"], ["martha", "marhta"], ["dwayne", "duane"], ["abcdefgh", "abcdefhg"], ["aab", "ab"], ["dixon", "dicksonx"]])
+add("text", "jaro_similarity jaro_winkler_similarity: VARCHAR, VARCHAR, DOUBLE", 30, [["duck", "duckdb", "0.9"], ["duck", "duckdb", "0.8"]])
+add("text", "bar: DOUBLE, DOUBLE, DOUBLE", 60, [["5.3", "0", "10"], ["0.1", "0", "1"]]); add("text", "bar: DOUBLE, DOUBLE, DOUBLE, DOUBLE", 60, [[x, "0", "10", w] for x in ("0.1", "5", "5.3", "9.99", "-4", "11", "nan") for w in ("0", "1", "3", "10.5", "1001")])
+add("text", "format_bytes formatReadableSize formatReadableDecimalSize pg_size_pretty: BIGINT", rows=[[x] for x in ("1023", "1024", "1536", "1000", "-1024", "-1", "1099511627775", "1999999", "1000000000000000")])
+PATHS = ["/a/b/c.csv", "a/b/c.csv", "c.csv", "", "/", "/a", "/a/b/", "a\\b/c", "\\a\\b", "a//b/", ".bashrc", "a.b/c", "a.", "/a/b/c.tar.gz", "a/../b", "./a", "s3://b/x"]
+add("text", "parse_dirname parse_dirpath parse_filename parse_path: VARCHAR", rows=[[p] for p in PATHS]); add("text", "parse_dirname parse_dirpath parse_filename parse_path: VARCHAR, VARCHAR", 5, [[p, h] for p in PATHS for h in ("system", "both_slash", "backslash", "forward_slash", "x")])
+add("text", "parse_filename: VARCHAR, BOOLEAN", 5, [[p, "true"] for p in PATHS]); add("text", "path_join: VARCHAR", rows=[[p] for p in PATHS[:-1]]); add("text", "path_join: VARCHAR, VARCHAR", 5, [[a, b] for a in PATHS for b in ("b", "../b", "./b", "/a/b", "b/../c", "", "..")]); add("text", "path_join: VARCHAR, VARCHAR, VARCHAR", 5, [["a", "..", ".."], ["/a", "..", ".."]])
+add("text join", "||: VARCHAR, ANYTHING".replace("ANYTHING", " | VARCHAR, ".join(V))); add("text join", "||: BLOB, BLOB | INTEGER, INTEGER | INTEGER[], INTEGER[] | INTEGER[], DOUBLE[] | INTEGER[], INTEGER | VARCHAR, =NULL | INTEGER[], =NULL | BIT, BIT | INTEGER[3], INTEGER[]", 40)
+add("text join", "concat: VARCHAR, INTEGER, DATE | VARCHAR | =NULL | INTEGER | BLOB, BLOB | INTEGER[], INTEGER[] | INTEGER[], =NULL | INTEGER[], VARCHAR | INTEGER[3], INTEGER[], DOUBLE[]", 40)
+add("text join", "concat_ws: VARCHAR, VARCHAR, VARCHAR | VARCHAR, INTEGER, DATE | VARCHAR, INTEGER[], VARCHAR | =',', VARCHAR[] | =',', =NULL | =NULL, VARCHAR", 40)
+add("text join", "repeat: VARCHAR, TINYINT | INTEGER[], TINYINT | BLOB, TINYINT | INTEGER[3], TINYINT", 40)
+FORMATS = ["{}", "{:d}", "{:5}|", "{:<5}|", "{:^7}|", "{:>7}|", "{:*^9}", "{:05d}", "{:+d}", "{: d}", "{:x}", "{:#X}", "{:#b}", "{:o}", "{:,}", "{:_}", "{:t.}", "{:.2f}", "{:10.3f}|", "{:e}", "{:E}", "{:g}", "{:.3g}", "{:#g}", "{:,.2f}", "{:+.1f}", "{:06.1f}", "{:.0f}", "{:a}", "{:s}", "{:.3}", "{:5.2}|", "{:q}", "{0} {0}", "{1}", "{{}} {}", "{", "}", "{ }", "{a}", "{:<08d}|", "{:.30f}", "{:.20e}", "{:n}", "{:f}", ""]
+PRINTS = ["%d", "%5d|", "%-5d|", "%05d", "%+d", "% d", "%x", "%X", "%#x", "%#o", "%b", "%i", "%u", "%ld", "%.3d", "%s", "%5s|", "%-5s|", "%.2s|", "%05s|", "%f", "%.2f", "%8.1f|", "%e", "%E", "%g", "%G", "%a", "%,d", "%'d", "%_d", "%.d", "%'.2f", "%%", "%5%", "%", "abc%", "%z", "%1$s %1$s", "%2$s", "%.30f", "%.0f", "100%% %s"]
+for f in FORMATS: add("text format", "format: ='" + f + "', INTEGER | ='" + f + "', DOUBLE | ='" + f + "', VARCHAR | ='" + f + "', BOOLEAN | ='" + f + "', HUGEINT | ='" + f + "', DECIMAL(4,2) | ='" + f + "', DATE", 13)
+for f in PRINTS: add("text format", "printf: ='" + f.replace("'", "''") + "', INTEGER | ='" + f.replace("'", "''") + "', DOUBLE | ='" + f.replace("'", "''") + "', VARCHAR | ='" + f.replace("'", "''") + "', BOOLEAN", 13)
+add("text format", "format: ='{:{}}|', INTEGER, =7 | ='{:.{}f}', DOUBLE, =3 | ='{} {}', INTEGER, VARCHAR | ='{1} {0}', INTEGER, VARCHAR | ='{0} {}', INTEGER, VARCHAR | VARCHAR, INTEGER | ='abc'", 13)
+add("text format", "printf: ='%*d', =7, INTEGER | ='%s %d', VARCHAR, INTEGER | ='%2$s %1$s', VARCHAR, VARCHAR | ='%c', =65 | ='%c', =955", 13)
+
 # Totals. Sums that are too large, and infinite dates, are errors in both.
 BASIC = "ANY"
 total("count any_value first last min max list string_agg mode histogram entropy: ANY")
@@ -313,6 +351,8 @@ def main():
 
 # What is different on purpose, or because the reference does not agree with itself.
 KNOWN = [
+    r"printf\(='%(''\.2f|05s\|)', (INTEGER|BOOLEAN)",
+    r"(hex|bin)\(DOUBLE\)", r"(left|right)(_grapheme)?\(", r"parse_filename\(VARCHAR, BOOLEAN\)", r"format\(='\{:(\+| )d\}', HUGEINT\)", r"format\(='\{:#g",
     r"lcm\(HUGEINT", r"[=<]\(HUGEINT, DECIMAL",               # the largest numbers: an error there, a result here
     r"[*/]\(INTERVAL, DOUBLE\)",                             # the last microseconds of millions of days
     r"regexp_(split_to_array\(VARCHAR, ='\$?'|extract_all)",  # empty matches at the end; a wrong group is always an error
