@@ -3,6 +3,10 @@
 ///
 /// In a cluster, nobody changes the slot of these keys while they are on their way. Without one, a key only
 /// goes here if it still is what the other server got; else it is sent again.
+///
+/// A key that has been here for years must not get lost because the server that has just got it dies. So in a
+/// cluster it goes here once a replica over there has it, too, and nobody is sent there for it before our own
+/// replicas know that it has gone. When they take too long, this goes on without them.
 namespace server
 
 /// What `MIGRATE` asks for.
@@ -42,9 +46,13 @@ pub fn cmd_migrate(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, held: bool
 }
 
 /// The connection that was used last, and whom it goes to. It is kept for ten seconds.
-struct Pier { to: str = "", db: i64 = 0, used: i64 = 0 }
+struct Pier { to: str = "", db: i64 = 0, used: i64 = 0, late: i64 = 0 }
 
 const PIER_MS: i64 = 10_000
+
+/// How long to wait for a replica, ms, and for how long not to try that again when it did not answer.
+const COPY_MS: i64 = 500
+const LATE_MS: i64 = 2_000
 
 /// The thread that brings keys to other servers until this one stops.
 pub fn ferry(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } {
@@ -111,6 +119,7 @@ fn ship(srv: Server, mut cx: Cx, mut w: Wire3, mut p: Pier, f: Freight, mut o: e
                 }
             }
             settle_up(srv, mut cx)
+            if cx.conf.cluster && cx.c.epoch != 0 { tell_flock(srv, cx.c.epoch) }
         }
         for l in said.lines { if l.starts_with("-") && bad.is_none() { bad = .Some(l[1..l.len()].clone()) } }
         if bad is .Some(x) { p.db = -1; fail engine.Bad { msg: "ERR Target instance replied with error: $x" } }
@@ -122,6 +131,18 @@ fn ship(srv: Server, mut cx: Cx, mut w: Wire3, mut p: Pier, f: Freight, mut o: e
         let _ = again
     }
     fail engine.Bad { msg: "ERR these keys change faster than they can be sent, and the other server has an old value now" }
+}
+
+/// Waits until our replicas have everything up to a frame of the log.
+fn tell_flock(srv: Server, epoch: u64) needs { std.sys.Clock, Halt } {
+    let until = mono_ms() + COPY_MS
+    while std.sync.Atomic.load(srv.pair.count, .Acquire) > 0 && mono_ms() < until && !Halt.now() {
+        let behind = false
+        std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { if x.keeps_up() && x.applied < epoch { behind = true } } }
+        if !behind { return }
+        ring(srv)
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000 })
+    }
 }
 
 /// Whether the slot of a key is still one that we have.
@@ -148,7 +169,8 @@ fn send_off(srv: Server, cx: Cx, mut w: Wire3, mut p: Pier, f: Freight, keys: Ve
             w.hang_up()
             p.to = ""
             dock(srv, cx, mut w, f)?
-            p = Pier { to: to.clone(), db: 0 }
+            p.to = to.clone()
+            p.db = 0
         }
         let tx = std.bytes.Bytes.new()
         let first: u64 = 0
@@ -169,16 +191,22 @@ fn send_off(srv: Server, cx: Cx, mut w: Wire3, mut p: Pier, f: Freight, keys: Ve
             put_word(mut tx, x.1)
             if replace { put_word(mut tx, b"REPLACE") }
         }
+        let port = engine.parse_uint(f.port) ?? 0
+        let backed = false
+        if cx.conf.cluster && !f.copy && now - p.late > LATE_MS { with_mesh(srv) { mut m => backed = m.backed(f.host, port) } }
+        if backed { tx.push_bytes(b"*3\r\n"); put_word(mut tx, b"WAIT"); put_word(mut tx, b"1"); put_word(mut tx, "$COPY_MS") }
+        let need = first + keys.len()
         let said = Said {}
         let slow = false
         let lines: Vec<str> = []
-        try { slow = !talk(mut w, mut tx, first + keys.len(), f.ms, mut lines)? } catch { Woe { .. } => {} }
-        let got = lines.len()
+        try { slow = !talk(mut w, mut tx, need + (if backed { 1 } else { 0 }), f.ms, mut lines)? } catch { Woe { .. } => {} }
+        let got = std.num.min(lines.len(), need)
+        if backed && got == need && (lines.len() == need || lines[need] == ":0") { p.late = now; if lines.len() == need { w.hang_up(); p.to = "" } }
         // What it says to the password or to SELECT counts for all of them.
         let no = ""
         for i in 0..std.num.min(first, got) { if lines[i].starts_with("-") && no.len() == 0 { no = lines[i].clone() } }
         for i in first..got { said.lines.push(if no.len() > 0 { no.clone() } else { lines[i].clone() }) }
-        if got == first + keys.len() { if no.len() == 0 { p.db = f.there }; return said }
+        if got == need { if no.len() == 0 { p.db = f.there }; return said }
         let writing = tx.len() > 0
         w.hang_up()
         p.to = ""

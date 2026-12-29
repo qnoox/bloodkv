@@ -1,5 +1,5 @@
 """Servers that form a cluster, for tests: ours, and real ones among them."""
-import os, random, signal, socket, subprocess, sys, tempfile, time, shutil
+import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn, Err
 
@@ -43,7 +43,7 @@ class Member:
     """One server. `real` when it is not ours."""
     def __init__(self, binary, *args, timeout=2000, real=False):
         self.bin, self.args, self.timeout, self.real = os.path.abspath(binary), [str(x) for x in args], timeout, real
-        self.port, self.dir, self.p, self.c = free_port(), tempfile.mkdtemp(prefix="cluster-"), None, None
+        self.port, self.dir, self.p, self.c = free_port(), tempfile.mkdtemp(prefix="cluster-"), None, {}
 
     def start(self):
         a = [self.bin, "--port", str(self.port), "--dir", self.dir, "--cluster-enabled", "yes", "--cluster-node-timeout", str(self.timeout), "--enable-debug-command", "yes", "--appendonly", "yes"]
@@ -56,7 +56,7 @@ class Member:
             except (OSError, EOFError): pass
             if self.p.poll() is not None or time.time() > end: raise SystemExit("a server did not start:\n" + self.log()[-3000:])
             time.sleep(0.01)
-        self.c = None
+        self.c = {}
         return self
 
     def log(self): return open(self.dir + "/out.txt", errors="replace").read()
@@ -74,13 +74,14 @@ class Member:
     def conn(self, timeout=20, **more): return Conn(self.port, timeout=timeout, **more)
 
     def call(self, *a):
-        """On a connection kept for this."""
+        """On a connection kept for this, one for each thread."""
+        me = threading.get_ident()
         for again in (True, False):
             try:
-                if not self.c: self.c = self.conn()
-                return self.c.call(*a)
+                if me not in self.c: self.c[me] = self.conn()
+                return self.c[me].call(*a)
             except (OSError, EOFError):
-                self.c = None
+                self.c.pop(me, None)
                 if not again: raise
 
     def text(self, *a):
