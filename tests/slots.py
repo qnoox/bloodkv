@@ -179,7 +179,6 @@ def known(cmd, a, b):
     if "a slot not served" in x and "Attempted to access a non local key" in y: return True
     if y.startswith("ERR Attempted to access a non local key") and x.startswith("ERR Write commands are not allowed from read-only"): return True
     if NEW: return False
-    if x.startswith("ERR Script attempted to access") and y.startswith("READONLY"): return True
     # They look for a key of another slot than the declared ones in the wrong place, and miss it.
     if "non local key" in y and ("allow-cross-slot-keys" in str(cmd[1]) or cmd[1] == "x1"): return True
     # Older ones look for the first key's slot before they look at the others, and for keys when they only queue.

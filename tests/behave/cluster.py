@@ -252,15 +252,23 @@ def test_most_primaries_are_gone():
 
 
 def test_leaving_in_good_order():
-    with cluster(3, 3, "--shutdown-timeout", "10") as ms:
+    """A server that is about to stop has a replica take over first, whether SHUTDOWN or a signal says so."""
+    with cluster(3, 3, "--shutdown-timeout", "0", "--shutdown-on-sigterm", "default") as ms:
         a, c = ms[0], ms[3]
         fails(a.call("SHUTDOWN", "SAFE"), "ERR")
-        a.call("SET", LOW + "k", 1)
-        try: a.call("SHUTDOWN", "FAILOVER")
-        except (ConnectionError, EOFError, OSError): pass
-        eq(a.p.wait(20), 0)
-        until(lambda: c.nodes()[c.id()]["boss"] == "-" and c.info("cluster_state") == "ok", 1.5)
-        eq(c.call("GET", LOW + "k"), b"1")
+        eq(a.call("CONFIG", "SET", "shutdown-on-sigterm", "safe"), "OK"); a.p.terminate(); time.sleep(0.5); assert a.alive()
+        for i, (old, new) in enumerate(((a, c), (c, a))):
+            old.call("SET", LOW + "k", i); eq(old.call("WAIT", 1, 5000), 1)
+            if i:
+                eq(old.call("CONFIG", "SET", "shutdown-on-sigterm", "failover"), "OK")
+                eq(old.call("CONFIG", "GET", "shutdown-on-sigterm"), [b"shutdown-on-sigterm", b"failover"]); old.p.terminate()
+            else:
+                try: old.call("SHUTDOWN", "FAILOVER")
+                except (ConnectionError, EOFError, OSError): pass
+            eq(old.p.wait(20), 0)
+            until(lambda: new.nodes()[new.id()]["boss"] == "-" and new.info("cluster_state") == "ok", 1.5)
+            eq(new.call("GET", LOW + "k"), b"%d" % i)
+            if not i: old.start(); settled(ms); until(lambda: old.info("master_link_status", "replication") == "up", 20)
 
 
 def test_data_of_a_server_that_was_alone():
