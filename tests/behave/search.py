@@ -274,6 +274,99 @@ def test_nothing_wrong_and_nothing_missing():
         eq(bad[:3], [])
 
 
+def rows(a):
+    """The rows of an aggregate, each a dict of texts."""
+    assert isinstance(a, list), a
+    return [dict(zip((x.decode() for x in y[::2]), y[1::2])) for y in a[1:]]
+
+
+def number(x):
+    return None if x is None else float(x)
+
+
+def test_sums_and_groups(r):
+    """Compared with the same sums over documents that were read one by one, after many changes."""
+    fill(r, 500)
+    for _ in range(25):
+        for _ in range(60): write(r)
+        q, test = ask()
+        for _ in range(100):  # what runs out between two looks makes them differ
+            docs = [d for p in ("a:", "b:") for k in r.call("KEYS", p + "*") for d in [document(r, k)] if d is not None and test(d)]
+            a = r.call("FT.AGGREGATE", "h", q, "LOAD", 1, "@m", "GROUPBY", 1, "@n", "REDUCE", "COUNT", 0, "AS", "c", "REDUCE", "SUM", 1, "@m", "AS", "s", "REDUCE", "MAX", 1, "@m", "AS", "hi", "REDUCE", "COUNT_DISTINCT", 1, "@t", "AS", "d",
+                       "APPLY", "@c * 2 + 1", "AS", "e", "FILTER", "@c > 1", "SORTBY", 4, "@c", "DESC", "@n", "ASC", "MAX", 1000)
+            want = []
+            for n in {d["n"] for d in docs}:
+                of = [d for d in docs if d["n"] == n]
+                m = [d["m"] for d in of if d["m"] is not None]
+                if len(of) > 1: want.append(dict(n=n, c=len(of), s=sum(m) if m else None, hi=max(m) if m else None, d=len({d["t"] for d in of if d["t"] is not None}), e=len(of) * 2 + 1))
+            want.sort(key=lambda x: (-x["c"], x["n"] is None, x["n"] or 0))
+            got = [dict(n=number(x["n"]), c=int(x["c"]), s=number(x["s"]), hi=number(x["hi"]), d=int(x["d"]), e=int(x["e"])) for x in rows(a)]
+            for x in got:  # what is no number stands for "none"
+                x["s"], x["hi"] = (None if x["s"] != x["s"] else x["s"]), (None if x["hi"] in (float("-inf"),) or x["hi"] != x["hi"] else x["hi"])
+            if got == want: break
+        eq(got, want)
+
+
+def test_sums_while_others_write():
+    with Server(*DEBUG, "--appendonly", "no") as s:
+        r = s.conn()
+        r.call("FT.CREATE", "x", "SCHEMA", "g", "TAG", "n", "NUMERIC", "SORTABLE", "t", "TEXT")
+        for i in range(3000): r.call("HSET", "still:%d" % i, "g", "on", "n", i % 7, "t", "always")
+        stop, bad = [], []
+
+        def others(seed):
+            c, mine = s.conn(), random.Random(seed)
+            while not stop:
+                on = mine.random() < 0.5
+                c.call("HSET", "move:%d" % mine.randrange(2000), "g", "on" if on else "off", "n", 9 if on else 1, "t", "sometimes")
+        ts = [threading.Thread(target=others, args=(i,)) for i in range(3)]
+        for t in ts: t.start()
+        end = time.time() + 3
+        while time.time() < end:
+            a = {int(x["n"]): x for x in rows(r.call("FT.AGGREGATE", "x", "@g:{on}", "LOAD", 2, "g", "t", "GROUPBY", 1, "@n", "REDUCE", "COUNT", 0, "AS", "c", "REDUCE", "TOLIST", 1, "@g", "AS", "g", "REDUCE", "TOLIST", 1, "@t", "AS", "t", "TIMEOUT", 0))}
+            if {n: int(a[n]["c"]) for n in range(7)} != {n: len(range(n, 3000, 7)) for n in range(7)} or set(a) - set(range(7)) - {9} or any(x["g"] != [b"on"] for x in a.values()) or a.get(9, {}).get("t", [b"sometimes"]) != [b"sometimes"]: bad.append(a)
+            # The same with a cursor: every document that stays comes exactly once.
+            got, c = [], r.call("FT.AGGREGATE", "x", "@g:{on}", "LOAD", 2, "@__key", "@g", "WITHCURSOR", "COUNT", 700, "TIMEOUT", 0)
+            while True:
+                got += rows(c[0])
+                if not c[1]: break
+                c = r.call("FT.CURSOR", "READ", "x", c[1])
+            keys = [x["__key"] for x in got]
+            if len(set(keys)) != len(keys) or len([k for k in keys if k.startswith(b"still:")]) != 3000 or any(x["g"] != b"on" for x in got): bad.append((len(keys), len(set(keys))))
+        stop.append(1)
+        for t in ts: t.join()
+        eq(bad[:3], [])
+
+
+def test_cursors(r):
+    r.call("FT.CREATE", "x", "PREFIX", 1, "a:", "SCHEMA", "n", "NUMERIC", "SORTABLE"); r.call("FT.CREATE", "y", "PREFIX", 1, "a:", "SCHEMA", "n", "NUMERIC", "SORTABLE")
+    for i in range(1000): r.call("HSET", "a:%d" % i, "n", i, "long", "x" * 100)
+    held = lambda: field(field(r.call("FT.INFO", "x"), "cursor_stats"), "index_total")
+    used = lambda: field(r.call("FT.INFO", "x"), "vector_index_sz_mb") and 0 or int(re.search(rb"used_memory:(\d+)", r.call("INFO", "memory")).group(1))
+    a, at = r.call("FT.AGGREGATE", "x", "*", "SORTBY", 2, "@n", "DESC", "MAX", 1000, "WITHCURSOR", "COUNT", 300)
+    eq((a[0], len(a), rows(a)[0], held()), (1000, 301, {"n": b"999"}, 1))
+    fails(r.call("FT.CURSOR", "READ", "y", at), "Cursor not found"); fails(r.call("FT.CURSOR", "READ", "no", at), "SEARCH_INDEX_NOT_FOUND"); fails(r.call("FT.CURSOR", "READ", "x", at + 1), "Cursor not found")
+    b, at = r.call("FT.CURSOR", "READ", "x", at, "COUNT", 50); eq((len(b), rows(b)[0]), (51, {"n": b"699"}))
+    b, at = r.call("FT.CURSOR", "READ", "x", at); eq((len(b), rows(b)[0]), (301, {"n": b"649"}))
+    b, at = r.call("FT.CURSOR", "READ", "x", at, "COUNT", 10**9); eq((len(b), at, held()), (351, 0, 0))
+    # It counts as memory, goes after a while, on demand, and with its index.
+    before = used()
+    _, at = r.call("FT.AGGREGATE", "x", "*", "LOAD", 1, "@long", "WITHCURSOR", "COUNT", 1, "MAXIDLE", 60_000)
+    assert used() > before + 50_000, (used(), before)
+    eq(r.call("FT.CURSOR", "DEL", "x", at), "OK"); fails(r.call("FT.CURSOR", "DEL", "x", at), "Cursor does not exist"); eq(held(), 0)
+    assert used() < before + 50_000, (used(), before)
+    _, at = r.call("FT.AGGREGATE", "x", "*", "WITHCURSOR", "COUNT", 1, "MAXIDLE", 100); eq(held(), 1); time.sleep(0.15)
+    fails(r.call("FT.CURSOR", "READ", "x", at), "Cursor not found"); eq(held(), 0)
+    ids = [r.call("FT.AGGREGATE", "x", "*", "WITHCURSOR", "COUNT", 1)[1] for _ in range(128)]
+    eq(len(set(ids)), 128); fails(r.call("FT.AGGREGATE", "x", "*", "WITHCURSOR", "COUNT", 1), "SEARCH_LIMIT_OVER"); eq(r.call("FT.AGGREGATE", "y", "*", "WITHCURSOR", "COUNT", 5000)[1], 0)
+    eq(r.call("FT.DROPINDEX", "x"), "OK"); r.call("FT.CREATE", "x", "PREFIX", 1, "a:", "SCHEMA", "n", "NUMERIC", "SORTABLE"); fails(r.call("FT.CURSOR", "READ", "x", ids[0]), "Cursor not found")
+    # In a transaction, a script, and with a name that is not the index's own.
+    ready(r, "x"); r.call("FT.ALIASADD", "other", "x")
+    r.call("MULTI"); r.call("FT.AGGREGATE", "other", "*", "SORTBY", 1, "@n", "WITHCURSOR", "COUNT", 4); (_, at), = r.call("EXEC")
+    a, at = r.call("EVAL", "return redis.call('FT.CURSOR', 'READ', 'other', ARGV[1])", 0, at); eq(rows(a), [{"n": b"4"}, {"n": b"5"}, {"n": b"6"}, {"n": b"7"}])
+    r.call("FLUSHALL"); fails(r.call("FT.CURSOR", "READ", "x", at), "SEARCH_INDEX_NOT_FOUND")
+
+
 def test_what_runs_out_is_gone(r):
     r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC")
     r.call("HSET", "a", "t", "lamp", "n", 1); r.call("HSET", "b", "t", "lamp", "n", 2); r.call("HSET", "c", "t", "lamp", "n", 3)
@@ -322,8 +415,20 @@ def test_limits(r):
             a = r.call("FT.SEARCH", "x", q, "TIMEOUT", 200, *more)
             assert time.time() - t < 4, (q[:40], more, time.time() - t)
             assert isinstance(a, list) or "LIMIT" in a or "Timeout" in a or "too " in a, a
+    many = lambda f, n: sum((f(i) for i in range(n)), [])
+    for more in (["GROUPBY", 1, "@n", "REDUCE", "TOLIST", 1, "@t", "AS", "l"], ["GROUPBY", 0] + many(lambda i: ["REDUCE", "TOLIST", 1, "@n", "AS", "l%d" % i], 1000), ["SORTBY", 1, "@t", "MAX", 10**9], ["LOAD", "*", "SORTBY", 1, "@n", "MAX", 1000000],
+                 many(lambda i: ["APPLY", "format('%s%s', @n, @n)" if i == 0 else "format('%s%s', @v, @v)", "AS", "v"], 60), many(lambda i: ["APPLY", "@n + %d" % i, "AS", "v%d" % i], 500), ["APPLY", "split('%s', ',')" % ("a," * 50000), "AS", "v", "GROUPBY", 1, "@v"],
+                 ["APPLY", "split('%s', ',')" % ("a," * 5000), "AS", "v", "APPLY", "split('%s', ',')" % ("b," * 5000), "AS", "w", "GROUPBY", 2, "@v", "@w"], ["FILTER", "(" * 100000 + "1" + ")" * 100000], ["FILTER", "!" * 100000 + "1"], ["FILTER", "1" + "+1" * 100000],
+                 ["APPLY", "timefmt(@n, '%s')" % ("%c" * 100000), "AS", "v"], ["APPLY", "timefmt(@n, '%999999999Y')", "AS", "v"], ["GROUPBY", 1, "@t", "REDUCE", "COLLECT", 7, "FIELDS", 2, "@t", "@n", "SORTBY", 1, "@n"], ["GROUPBY", 1, "@g", "REDUCE", "QUANTILE", 2, "@n", 0.5, "REDUCE", "RANDOM_SAMPLE", 2, "@n", 1000]):
+        for end in ((), ("WITHCURSOR", "COUNT", 1)):
+            t = time.time()
+            a = r.call("FT.AGGREGATE", "x", "*", "TIMEOUT", 200, *more, *end)
+            assert time.time() - t < 4, (more[:6], end, time.time() - t)
+            assert isinstance(a, list) or "SEARCH_" in a or "too " in a or "Timeout" in a or "wrong" in a, (more[:6], a)
     stop.append(1); w.join()
     assert slow[0] < 1.5, slow
+    for c in (("LOAD", 10**12, "a"), ("GROUPBY", 2**63 - 1, "@n"), ("GROUPBY", 1, "@n", "REDUCE", "SUM", 2**62, "@n"), ("SORTBY", -1, "@n"), ("SORTBY", 1, "@n", "MAX", "x"), ("WITHCURSOR", "COUNT", 0), ("WITHCURSOR", "MAXIDLE", "x"), ("LIMIT", 0, 2**63), ("FILTER", ""), ("APPLY", "nosuch(1)")): fails(r.call("FT.AGGREGATE", "x", "*", *c))
+    for c in (("READ", "x", 2**64), ("READ", "x", "x"), ("DEL", "x", -1), ("READ", "x", 0), ("NO", "x", 1), ("READ",)): fails(r.call("FT.CURSOR", *c))
     fails(r.call("FT.SEARCH", "x", "*", "LIMIT", 0, 10**9)); fails(r.call("FT.SEARCH", "x", "*", "LIMIT", -1, 10)); fails(r.call("FT.SEARCH", "x", "*", "LIMIT", 2**63, 1))
     for c in (("PARAMS", 10**9, "a", "b"), ("INKEYS", 2**62, "a"), ("RETURN", 2**63 - 1, "a"), ("INFIELDS", 10**9), ("PARAMS", 1, "a"), ("TIMEOUT", -5), ("DIALECT", 99)): fails(r.call("FT.SEARCH", "x", "*", *c))
     for c in (("PREFIX", 10**9, "a", "SCHEMA", "t", "TEXT"), ("STOPWORDS", 2**62, "SCHEMA", "t", "TEXT"), ("SCHEMA",), ("SCHEMA", *sum((("f%d" % i, "TEXT") for i in range(3000)), ()))): fails(r.call("FT.CREATE", "y", *c))
@@ -356,7 +461,7 @@ def test_who_may_search_what(r):
             eq(c.call("AUTH", who, "pw"), "OK")
             eq(found(c, "a", "lamp"), [b"a:0", b"a:1", b"a:2"])
             for name in ("both", "all"):
-                for cmd in (("FT.SEARCH", name, "lamp"), ("FT.INFO", name), ("FT.TAGVALS", name, "t"), ("FT.EXPLAIN", name, "lamp"), ("FT.DROPINDEX", name, "DD")):
+                for cmd in (("FT.SEARCH", name, "lamp"), ("FT.INFO", name), ("FT.TAGVALS", name, "t"), ("FT.EXPLAIN", name, "lamp"), ("FT.AGGREGATE", name, "lamp"), ("FT.CURSOR", "READ", name, 1), ("FT.CURSOR", "DEL", name, 1), ("FT.DROPINDEX", name, "DD")):
                     fails(c.call(*cmd), "NOPERM")
                 c.call("MULTI"); c.call("FT.SEARCH", name, "lamp"); x = c.call("EXEC"); assert isinstance(x, Err) or isinstance(x[0], Err), x
                 fails(c.call("EVAL", "return redis.call('FT.SEARCH', '%s', 'lamp')" % name, 0))

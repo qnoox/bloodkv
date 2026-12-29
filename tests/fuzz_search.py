@@ -323,7 +323,7 @@ def mended(ours, theirs, c, made):
 
 def lists(conn, c):
     """Whether a search sorts by a field of JSON that is a list in some document."""
-    f = c[c.index("SORTBY") + 1] if "SORTBY" in c[:-1] else ""
+    f = c[c.index("SORTBY") + 1] if "SORTBY" in c else ""
     return f in FIELDS and any("array" in str(conn.call("JSON.TYPE", k, "$." + f)) for k in KEYS)
 
 
@@ -567,7 +567,7 @@ def rows(c, r):
     """Total and rows. Those of groups come in any order, and what is in a list, too."""
     if not isinstance(r, (list, dict)):
         return r
-    total, r = (r["total_results"], [[(x["extra_attributes"]), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
+    total, r = (r["total_results"], [[x.get("extra_attributes"), x.get("score")] for x in r["results"]]) if isinstance(r, dict) else (r[0], r[1:])
     r = [dict(zip(x[::2], x[1::2])) if isinstance(x, list) and not isinstance(x[:1], dict) and x and isinstance(x[0], bytes) else x for x in r]
     if "GROUPBY" in c:
         r = [{k: in_any_order(v) for k, v in x.items()} if isinstance(x, dict) else x for x in r]
@@ -631,15 +631,24 @@ def aggregates(ours, theirs, name, made, json, seen, out):
     for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
         a, x = drain(ours, c, flat(a))
         b, y = drain(theirs, c, flat(b))
-        if x == y and same_rows(c, a, b):
-            continue
+        if x == y and same_rows(c, a, b) or re.search(r"'LIMIT', 0, 0.*'LIMIT'", str(c)):
+            continue  # after LIMIT 0 0 no other one counts there
         if str(b) == "Error converting string" or "Invalid geo string" in str(b):
             continue
+        if json and any(re.search(r"@%s\b" % f, str(c)) and lists(theirs, ["SORTBY", f]) for f in Steps(made, json).sortable):
+            continue  # what it keeps of a list to sort by is no value of the document
         kind = (str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "GROUPBY" in c, "SORTBY" in c)
         if kind in seen:
             continue
         seen.add(kind)
-        out(c, a if isinstance(a, Err) or isinstance(b, Err) else rows(c, a), b if isinstance(a, Err) or isinstance(b, Err) else rows(c, b), x, y)
+        def order(o):
+            r = o.call("FT.AGGREGATE", name, c[2], "LOAD", 1, "@__key")
+            return [x["extra_attributes"].get(b"__key") for x in r["results"]] if isinstance(r, dict) else [x[1] for x in r[1:]]
+        ka, kb = order(ours), order(theirs)
+        if ka != kb:
+            x, y = ("ORDER", ka), ("ORDER", kb)
+        broken = isinstance(a, Err) or isinstance(b, Err)
+        out(c, a if broken else rows(c, a), b if broken else rows(c, b), [] if broken and x[:1] != ("ORDER",) else x, [] if broken and y[:1] != ("ORDER",) else y)
     return len(asks)
 
 
@@ -728,6 +737,8 @@ def run(ours, theirs, seed, seconds, most, out):
                 out(seed, n, c, *where(a, b), [x for x in log if x[0] == "FT.CREATE"] + about(theirs, json, log, a, b))
                 if len(seen) >= most:
                     return n
+            if early and turn == 0:
+                continue
             n += aggregates(ours, theirs, name, first[-1], json, seen, lambda c, a, b, x, y: out(seed, n, c, *(where(a, b) if x == y else (x, y)), [first[-1]] + about(theirs, json, log, [], [b"d:%d" % i for i in range(3)])))
             if len(seen) >= most:
                 return n
