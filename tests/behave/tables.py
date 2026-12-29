@@ -34,9 +34,9 @@ THREE = "INSERT INTO sales VALUES ('2026-01-01', 'de', 1.5), ('2026-01-02', 'fr'
 
 def test_statements():
     with Server() as s:
-        c = s.conn()
+        c = s.conn(True)
         ask(c, SALES)
-        eq(c.call("TYPE", "sales"), b"table"); eq(c.call("OBJECT", "ENCODING", "sales"), b"columns")
+        eq(c.call("TYPE", "sales"), "table"); eq(c.call("OBJECT", "ENCODING", "sales"), b"columns")
         eq(ask(c, "SELECT * FROM sales"), [])
         eq(ask(c, THREE), [[3]])
         eq(ask(c, "SELECT land, sum(amount), count(*) FROM sales GROUP BY land ORDER BY land"), [["de", 1.5, 2], ["fr", 2.5, 1]])
@@ -61,7 +61,7 @@ def test_statements():
         ask(c, "ALTER TABLE sales ALTER COLUMN n SET NOT NULL"); bad(c, "INSERT INTO sales (n) VALUES (NULL)", "ERR Constraint Error")
         bad(c, "ALTER TABLE sales ALTER COLUMN note SET NOT NULL", "ERR Constraint Error")
         ask(c, "ALTER TABLE sales ALTER COLUMN n DROP NOT NULL"); eq(ask(c, "INSERT INTO sales (n) VALUES (NULL)"), [[1]])
-        ask(c, "ALTER TABLE sales RENAME TO turnover"); eq(c.call("TYPE", "sales"), b"none"); eq(ask(c, "SELECT count(*) FROM turnover"), [[5]])
+        ask(c, "ALTER TABLE sales RENAME TO turnover"); eq(c.call("TYPE", "sales"), "none"); eq(ask(c, "SELECT count(*) FROM turnover"), [[5]])
         ask(c, "CREATE TABLE t AS SELECT country, count(*) AS n FROM turnover GROUP BY ALL"); eq(ask(c, "SELECT sum(n)::INT FROM t"), [[5]])
         ask(c, "CREATE OR REPLACE TABLE t AS SELECT 1 AS a"); eq(ask(c, "FROM t"), [[1]])
         eq(ask(c, "INSERT INTO t SELECT a + 1 FROM t"), [[1]]); eq(ask(c, "SELECT a FROM t ORDER BY a"), [[1], [2]])
@@ -80,7 +80,7 @@ def test_statements():
 
 def test_rules():
     with Server() as s:
-        c = s.conn()
+        c = s.conn(True)
         ask(c, "CREATE TABLE r (a INT NOT NULL, b INT DEFAULT 5 CHECK (b > 0), c INT AS (a + b))")
         ask(c, "INSERT INTO r (a) VALUES (1)"); eq(ask(c, "FROM r"), [[1, 5, 6]])
         bad(c, "INSERT INTO r (b) VALUES (1)", "ERR Constraint Error"); bad(c, "INSERT INTO r VALUES (1, 0)", "ERR Constraint Error")
@@ -94,7 +94,7 @@ def test_rules():
         r = c.call("SQL", "SELECT * FROM h"); assert "hashes('h')" in str(r), r
         bad(c, "CREATE TABLE s (a INT)"); eq(c.call("GET", "s"), b"1")
         bad(c, "CREATE OR REPLACE TABLE s (a INT)"); eq(c.call("GET", "s"), b"1")
-        fails(c.call("GET", "r"), "WRONGTYPE"); fails(c.call("TABLE._CHANGE", "s", 1), "WRONGTYPE")
+        fails(c.call("GET", "r"), "WRONGTYPE"); fails(c.call("TABLE._CHANGE", "s", 1, "ADD", 0), "WRONGTYPE")
         r = c.call("SQL", "SELECT * FROM sale"); assert "does not exist" in str(r), r
         # Half a statement leaves nothing behind.
         bad(c, "INSERT INTO r (a) SELECT CASE WHEN i < 9000 THEN i ELSE error('no')::INT END FROM range(10000) t(i)"); eq(ask(c, "SELECT count(*) FROM r"), [[1]])
@@ -112,7 +112,7 @@ TYPES = {
 def test_types():
     """There and back, few rows and many, after a restart as well."""
     with Server("--appendonly", "yes") as s:
-        c = s.conn()
+        c = s.conn(True)
         for n in (3, 40000):
             for k, (t, e) in enumerate(TYPES.items()):
                 if n > 3 and k % 3: continue
@@ -124,64 +124,64 @@ def test_types():
                 c.call("RENAME", "x", "keep:%d:%d" % (n, k))
         all_of = lambda: [ask(c, 'SELECT count(*), max(COLUMNS(*))::VARCHAR FROM "%s"' % x) for x in sorted(text(c.call("KEYS", "keep:3:*")))]
         was = all_of()
-        s.kill(); s.start(); c = s.conn()
+        s.kill(); s.start(); c = s.conn(True)
         eq(all_of(), was)
 
 
 def test_as_keys():
     with Server("--appendonly", "yes") as s:
-        c = s.conn()
+        c = s.conn(True)
         ask(c, SALES); ask(c, THREE)
         eq(c.call("COPY", "sales", "twin"), 1); ask(c, "DELETE FROM twin WHERE land = 'fr'")
         eq(ask(c, "SELECT (SELECT count(*) FROM sales), (SELECT count(*) FROM twin)"), [[3, 2]])
         c.call("RENAME", "twin", "other"); eq(ask(c, "SELECT count(*) FROM other"), [[2]])
         eq(sorted(text(c.call("SCAN", 0, "TYPE", "table", "COUNT", 1000)[1])), ["other", "sales"])
         assert c.call("MEMORY", "USAGE", "sales") > 100
-        d = c.call("DUMP", "sales"); eq(c.call("RESTORE", "back", 0, d), b"OK"); eq(ask(c, "SELECT * FROM back ORDER BY day"), ask(c, "SELECT * FROM sales ORDER BY day"))
+        d = c.call("DUMP", "sales"); eq(c.call("RESTORE", "back", 0, d), "OK"); eq(ask(c, "SELECT * FROM back ORDER BY day"), ask(c, "SELECT * FROM sales ORDER BY day"))
         eq(c.call("DEL", "back", "other"), 2)
         c.call("PEXPIRE", "sales", 60000); assert 0 < c.call("PTTL", "sales") <= 60000
         ask(c, "INSERT INTO sales (land) VALUES ('no')"); assert 0 < c.call("PTTL", "sales") <= 60000
         ask(c, "CREATE TABLE soon AS SELECT 1 AS a"); c.call("PEXPIRE", "soon", 30); until(lambda: c.call("EXISTS", "soon") == 0); bad(c, "FROM soon", "ERR Catalog Error")
         # What was, and what has happened.
-        c.call("PERSIST", "sales"); time.sleep(0.05); t = str(int(time.time() * 1e6)); time.sleep(0.05)
+        c.call("PERSIST", "sales"); time.sleep(0.05); t = '%.3f' % time.time(); time.sleep(0.05)
         ask(c, "DELETE FROM sales"); eq(ask(c, "SELECT count(*) FROM sales"), [[0]])
         eq(ask(c, json.dumps({"query": "SELECT count(*) FROM sales", "as_of": t})), [[4]])
         eq(ask(c, "SELECT (SELECT count(*) FROM tables('sales', as_of := '%s')), (SELECT count(*) FROM sales)" % t), [[4, 0]])
         h = c.call("HISTORY", "sales"); assert len(h) >= 4, h
-        eq(c.call("REVERT", t, "sales"), 1); eq(ask(c, "SELECT count(*) FROM sales"), [[4]])
+        eq(c.call("REVERT", "sales", t), 1); eq(ask(c, "SELECT count(*) FROM sales"), [[4]])
         # A database of its own.
         c.call("SELECT", 1); bad(c, "FROM sales", "ERR Catalog Error"); eq(ask(c, "SELECT count(*) FROM tables('sales', db := 0)"), [[4]])
         ask(c, "CREATE TABLE one (a INT)"); c.call("SELECT", 0); eq([x[0] for x in ask(c, "SHOW TABLES")], ["sales"])
-        c.call("CONFIG", "SET", "notify-keyspace-events", "KEA"); w = s.conn(); w.call("SUBSCRIBE", "__keyspace@0__:sales")
+        c.call("CONFIG", "SET", "notify-keyspace-events", "KEA"); w = s.conn(True); w.call("SUBSCRIBE", "__keyspace@0__:sales")
         ask(c, "INSERT INTO sales (land) VALUES ('x')"); eq(w.read()[2], b"table.change")
         # The log is written anew, and more comes behind it.
         c.call("BGREWRITEAOF"); ask(c, "INSERT INTO sales (land) VALUES ('y')"); time.sleep(0.3)
         n = ask(c, "SELECT count(*), max(land) FROM sales")
-        s.kill(); s.start(); c = s.conn(); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
-        s.stop(); s.start(); c = s.conn(); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
+        s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
+        s.stop(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
 
 
 def test_many_at_once():
     """No row gets lost, nobody sees half a statement."""
     with Server("--appendonly", "yes") as s:
-        c = s.conn(); ask(c, "CREATE TABLE t (who INT, n INT, k INT DEFAULT 0)")
+        c = s.conn(True); ask(c, "CREATE TABLE t (who INT, n INT, k INT DEFAULT 0)")
         wrong, stop = [], []
 
         def adds(who):
-            x = s.conn(timeout=60)
+            x = s.conn(True, 60)
             for n in range(40):
                 r = x.call("SQL", "INSERT INTO t (who, n) SELECT %d, %d FROM range(5)" % (who, n))
                 if isinstance(r, Err): wrong.append(str(r))
 
         def counts():
-            x = s.conn(timeout=60); was = 0
+            x = s.conn(True, 60); was = 0
             while not stop:
                 a, b = ask(x, "SELECT count(*), count(*) FILTER (who = 0) FROM t")[0]
                 if a % 5 or a < was: wrong.append((a, was))
                 was = a
 
         def changes():
-            x = s.conn(timeout=60)
+            x = s.conn(True, 60)
             for i in range(20):
                 r = x.call("SQL", "UPDATE t SET k = k + 1 WHERE who < 4")
                 if isinstance(r, Err) and "Conflict" not in str(r): wrong.append(str(r))
@@ -196,21 +196,21 @@ def test_many_at_once():
         for x in r: x.join()
         eq(wrong, []); eq(ask(c, "SELECT count(*), count(DISTINCT (who, n)) FROM t"), [[1600, 320]])
         n = ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t")
-        s.kill(); s.start(); c = s.conn(); eq(ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t"), n)
+        s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t"), n)
         # The small parts have become few.
-        v = s.conn()
+        v = s.conn(True)
         eq(ask(v, "SELECT count(*) FROM t"), [[1600]]); assert parts(c, "t") < 80, parts(c, "t")
 
 
 def parts(c, name):
     """How many parts it has, from what a program elsewhere gets."""
-    r = c.call("SQL", json.dumps({"tables": [{"name": "table", "args": [name]}]}))
+    r = c.call("SQL", json.dumps({"tables": [{"name": "shape", "args": [name]}]}))
     return len(table(r[0])) - 1
 
 
 def test_replica():
     with Server("--appendonly", "yes") as x, Server("--appendonly", "yes") as y:
-        a, b = x.conn(), y.conn()
+        a, b = x.conn(True), y.conn(True)
         ask(a, SALES); ask(a, THREE)
         b.call("REPLICAOF", "127.0.0.1", str(x.port)); until(lambda: b.call("EXISTS", "sales") == 1, 20)
         eq(ask(b, "SELECT count(*) FROM sales"), [[3]])
@@ -222,10 +222,10 @@ def test_replica():
 
 def test_rights():
     with Server() as s:
-        c = s.conn(); ask(c, SALES); ask(c, THREE); ask(c, "CREATE TABLE secret AS SELECT 42 AS a")
+        c = s.conn(True); ask(c, SALES); ask(c, THREE); ask(c, "CREATE TABLE secret AS SELECT 42 AS a")
         c.call("ACL", "SETUSER", "reads", "on", ">p", "%R~sales", "+@read", "+sql")
         c.call("ACL", "SETUSER", "writes", "on", ">p", "~sales", "+@all")
-        r = s.conn(); r.call("AUTH", "reads", "p"); w = s.conn(); w.call("AUTH", "writes", "p")
+        r = s.conn(True); r.call("AUTH", "reads", "p"); w = s.conn(True); w.call("AUTH", "writes", "p")
         eq(ask(r, "SELECT count(*) FROM sales"), [[3]]); eq([x[0] for x in ask(r, "SHOW TABLES")], ["sales"])
         for q in ("INSERT INTO sales (land) VALUES ('x')", "DELETE FROM sales", "UPDATE sales SET land = 'x'", "DROP TABLE sales", "TRUNCATE sales", "ALTER TABLE sales DROP COLUMN day", "ALTER TABLE sales RENAME TO x", "CREATE TABLE sales2 (a INT)"): assert isinstance(r.call("SQL", q), Err), q
         for u in (r, w):
@@ -241,11 +241,11 @@ def test_rights():
 
 def test_memory_limit():
     with Server("--maxmemory", "60mb") as s:
-        c = s.conn(timeout=60); ask(c, "CREATE TABLE t (a DOUBLE)")
+        c = s.conn(True, 60); ask(c, "CREATE TABLE t (a DOUBLE)")
         for _ in range(60):
             r = c.call("SQL", "INSERT INTO t SELECT random() FROM range(200000)")
             if isinstance(r, Err): break
-        assert isinstance(r, Err) and "OOM" in str(r), r
+        assert isinstance(r, Err) and "maxmemory" in str(r), r
         n = ask(c, "SELECT count(*) FROM t")[0][0]; assert n % 200000 == 0 and n > 0; ask(c, "TRUNCATE t"); eq(ask(c, "INSERT INTO t VALUES (1)"), [[1]])
 
 
@@ -253,7 +253,7 @@ def test_garbage():
     """Nothing that a table is restored from can do harm."""
     import random
     with Server() as s:
-        c = s.conn(); ask(c, SALES); ask(c, THREE); d = c.call("DUMP", "sales"); ask(c, "INSERT INTO sales SELECT '2026-01-01', 'x' || i, i FROM range(20000) t(i)"); e = c.call("DUMP", "sales")
+        c = s.conn(True); ask(c, SALES); ask(c, THREE); d = c.call("DUMP", "sales"); ask(c, "INSERT INTO sales SELECT '2026-01-01', 'x' || i, i FROM range(20000) t(i)"); e = c.call("DUMP", "sales")
         g = random.Random(7)
         for i in range(300):
             x = bytearray(g.choice((d, e)))
@@ -266,7 +266,7 @@ def test_garbage():
             if i % 3 == 0: head = g.choice((b"", b"1 1 0\n", b"1 9 0,0,0\nCREATE TABLE t(a INT);", b"\xff\xfe", b"1 1 0\nDROP TABLE sales;", b"1 1 0\nCREATE TABLE t AS SELECT 1;", b"1 99999999999999999999 0\nCREATE TABLE t(a INT);", head[:-1]))
             c.call("TABLE._MAKE", "g", "ANY", head, g.choice((1, 5, 2048, 1048576)), blob)
             for q in ("SELECT * FROM g", "SELECT count(*) FROM g", "UPDATE g SET a = 1", "INSERT INTO g VALUES (1, 'x', 1)", "SHOW TABLES", "ALTER TABLE g ADD COLUMN z INT DEFAULT 1", "DELETE FROM g WHERE a = 1"): c.call("SQL", q)
-        eq(ask(c, "SELECT count(*) FROM sales"), [[20003]]); eq(c.call("PING"), b"PONG")
+        eq(ask(c, "SELECT count(*) FROM sales"), [[20003]]); eq(c.call("PING"), "PONG")
 
 
 def test_large():
@@ -274,20 +274,20 @@ def test_large():
         with open(os.path.join(d, "x.csv"), "w") as f:
             f.write("id,land,amount\n")
             for i in range(300000): f.write("%d,%s,%d.5\n" % (i, ("de", "fr", "se")[i % 3], i % 100))
-        c = s.conn(timeout=60); ask(c, "CREATE TABLE x (id BIGINT, land TEXT, amount DOUBLE)")
+        c = s.conn(True, 60); ask(c, "CREATE TABLE x (id BIGINT, land TEXT, amount DOUBLE)")
         eq(ask(c, "COPY x FROM 'x.csv'"), [[300000]]); eq(ask(c, "SELECT land, sum(amount) FROM x GROUP BY land ORDER BY land"), ask(c, "SELECT land, sum(amount) FROM 'x.csv' GROUP BY land ORDER BY land"))
         ask(c, "CREATE TABLE y AS FROM 'x.csv'"); eq(ask(c, "SELECT count(*) FROM (FROM x EXCEPT FROM y)"), [[0]])
         assert c.call("MEMORY", "USAGE", "x") < os.path.getsize(os.path.join(d, "x.csv"))
         eq(ask(c, "UPDATE x SET amount = -1 WHERE id = 150000"), [[1]]); eq(ask(c, "DELETE FROM x WHERE id % 1000 = 999"), [[300]])
         eq(ask(c, "SELECT count(*), min(amount), sum(id)::VARCHAR FROM x"), [[299700, -1, str(sum(i for i in range(300000) if i % 1000 != 999))]])
-        eq(ask(c, "COPY (SELECT * FROM x ORDER BY id) TO 'out.parquet'") if c.call("CONFIG", "SET", "sql-write", "yes") == b"OK" else [[299700]], [[299700]])
-        s.kill(); s.start(); c = s.conn(timeout=60); eq(ask(c, "SELECT count(*), min(amount) FROM x"), [[299700, -1]])
+        eq(ask(c, "COPY (SELECT * FROM x ORDER BY id) TO 'out.parquet'") if c.call("CONFIG", "SET", "sql-write", "yes") == "OK" else [[299700]], [[299700]])
+        s.kill(); s.start(); c = s.conn(True, 60); eq(ask(c, "SELECT count(*), min(amount) FROM x"), [[299700, -1]])
 
 
 def test_from_elsewhere():
     """`bloodkv sql`: what is made there stays there, what the server has is there as well."""
     with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d, Server() as s:
-        c = s.conn(); ask(c, SALES); ask(c, THREE)
+        c = s.conn(True); ask(c, SALES); ask(c, THREE)
         open(os.path.join(d, "x.csv"), "w").write("day,land,amount\n2026-03-01,it,9\n2026-03-02,de,10\n")
         go = lambda *a, **k: tool(s.port, *a, cwd=d, **k)
         eq(go("SELECT count(*) AS n FROM sales"), "n\n3\n")
