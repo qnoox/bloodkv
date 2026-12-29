@@ -1,0 +1,123 @@
+/// What all sheets that are written have in common: which values are numbers there and which are text, names of sheets, widths.
+namespace tables
+
+@derive(Copy, Eq) enum SheetPuts { None, Int, Real, Decimal, Bool, Day, Moment, Clock, Text }
+
+/// A value for a cell. Texts and decimals come from `put_text`.
+@derive(Copy) struct SheetPut { is: SheetPuts, x: i64 = 0, r: f64 = 0.0 }
+
+const SHEET_WHOLE: i64 = 9_007_199_254_740_992    // from there on a sheet, which has only floating point, loses digits
+const SHEET_1900: i64 = -25_567
+const SHEET_9999: i64 = 2_932_896
+
+fn sheet_int(x: i64) -> SheetPut { if x < SHEET_WHOLE && x > -SHEET_WHOLE { SheetPut { is: .Int, x } } else { SheetPut { is: .Text } } }
+
+/// What the value in row `i` is in a sheet whose first day is `low`. Whatever would not be the same as a number is text.
+fn Col.sheet_cell(c: Col, i: u64, low: i64) -> SheetPut {
+    if c.is_null(i) { return SheetPut { is: .None } }
+    match c.type.kind {
+        .Nothing => SheetPut { is: .None }
+        .Bool => SheetPut { is: .Bool, x: c.ints[i] }
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => sheet_int(c.ints[i])
+        .I128 => sheet_int(c.wides[i].small() ?? SHEET_WHOLE)
+        .U64 | .U128 => { let w = c.wides[i]; if w.hi == 0 && w.lo < 9_007_199_254_740_992 { SheetPut { is: .Int, x: w.lo.to_i64() } } else { SheetPut { is: .Text } } }
+        .F32 | .F64 => {
+            let r = c.reals[i]
+            // The shortest text of a FLOAT, not what its bits are as a DOUBLE: 0.1 and not 0.10000000149011612.
+            if c.type.kind == .F32 && r != r.floor() { let t = std.bytes.Bytes.new(); push_real(mut t, r, true); r = read_real(t) ?? r }
+            if r.is_nan() || r.is_infinite() { SheetPut { is: .Text } } else { SheetPut { is: .Real, r } }
+        }
+        .Decimal => { let x = if c.type.width > 18 { c.wides[i].small() ?? SHEET_WHOLE } else { c.ints[i] }; if x < SHEET_WHOLE && x > -SHEET_WHOLE { SheetPut { is: .Decimal, x } } else { SheetPut { is: .Text } } }
+        .Date => sheet_put_day(c.ints[i], low)
+        .StampS => sheet_put_moment(c.ints[i], 1, low)
+        .StampMs => sheet_put_moment(c.ints[i], 1000, low)
+        .Stamp | .StampTz => sheet_put_moment(c.ints[i], 1_000_000, low)
+        .StampNs => sheet_put_moment(c.ints[i], 1_000_000_000, low)
+        .Time => sheet_put_clock(c.ints[i])
+        .TimeNs => sheet_put_clock(c.ints[i] / 1000)
+        _ => SheetPut { is: .Text }
+    }
+}
+fn sheet_put_day(x: i64, low: i64) -> SheetPut { if x < low || x > SHEET_9999 { SheetPut { is: .Text } } else { SheetPut { is: .Day, x } } }
+fn sheet_put_clock(x: i64) -> SheetPut { if x < 0 || x >= SHEET_DAY { SheetPut { is: .Text } } else { SheetPut { is: .Clock, x } } }
+fn sheet_put_moment(x: i64, unit: i64, low: i64) -> SheetPut {
+    let (s, rest) = floor_div(x, unit)
+    if s < low * 86_400 || s >= (SHEET_9999 + 1) * 86_400 { return SheetPut { is: .Text } }
+    SheetPut { is: .Moment, x: s * 1_000_000 + (if unit > 1_000_000 { rest / 1000 } else { rest * (1_000_000 / unit) }) }
+}
+
+/// The value in row `i` as text; `buf` is where it is put together if it is not text already.
+fn Col.sheet_text(c: Col, i: u64, mut buf: std.bytes.Bytes) -> [u8] from { c, buf } {
+    match c.type.kind { .Text | .Json => c.text(i), _ => { buf.clear(); c.show(i, mut buf); buf.view_of() } }
+}
+
+fn sheet_chars(d: [u8]) -> u64 { let n: u64 = 0; for x in d { if x & 0xc0 != 0x80 { n += 1 } }; n }
+/// How many characters Excel counts: those beyond 16 bits are two.
+fn sheet_chars16(d: [u8]) -> u64 { let n: u64 = 0; for x in d { if x & 0xc0 != 0x80 { n += if x >= 0xf0 { 2 } else { 1 } } }; n }
+
+const SHEET_CHARS: u64 = 32_767
+
+/// How wide each column should be, in characters, by its name and its first rows.
+fn sheet_widths(fields: [Field], b: Option<view Batch>, header: bool) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let buf = std.bytes.Bytes.new()
+    for j in 0..fields.len() {
+        let n: u64 = if header { sheet_chars(fields[j].name) + 1 } else { 1 }
+        if b is .Some(x) {
+            for i in 0..x.n {
+                let c = x.cols[j]
+                let k: u64 = match c.sheet_cell(i, SHEET_1900).is {
+                    .None => 0, .Bool => 5, .Day => 10, .Moment => 19, .Clock => 8
+                    _ => { let t = c.sheet_text(i, mut buf); let end = std.bytes.find_byte(t, 0, t.len(), '\n'); sheet_chars(t[0..end]) }
+                }
+                if k > n { n = k; if n > 60 { break } }
+            }
+        }
+        v.push(std.num.min(std.num.max(n + 2, 8), 60))
+    }
+    v
+}
+
+/// What somebody wants a file with sheets to be like.
+struct SheetMake { format: str, header: bool, name: Option<str>, split: bool, limit: u64, cols: u64, used: Vec<str> = [] }
+
+fn sheet_make(o: Options, format: str, rows: u64, cols: u64) -> SheetMake fails { Trouble } {
+    o.only(format, ["header", "sheet", "split", "sheet_row_limit"])?
+    let limit = o.count("sheet_row_limit")? ?? rows.to_i64()
+    let header = o.flag("header")? ?? true
+    if limit < (if header { 2 } else { 1 }) || limit > rows.to_i64() { fail Trouble { msg: "sheet_row_limit is up to $rows for $format" } }
+    SheetMake { format: format.clone(), header, name: o.text("sheet")?, split: o.flag("split")? ?? false, limit: limit.to_u64(), cols }
+}
+
+/// A name for the next sheet that Excel takes: up to 31 characters without []:*?/\, and none twice.
+fn SheetMake.next_name(mut m: SheetMake, wish: str) -> str {
+    let o = ""
+    let n: u64 = 0
+    let from = m.name ?? wish
+    for c in from.chars() {
+        let x: u32 = c
+        let k: u64 = if x > 0xffff { 2 } else { 1 }
+        if n + k > 31 { break }
+        n += k
+        if x < 32 || x == '[' || x == ']' || x == ':' || x == '*' || x == '?' || x == '/' || x == '\\' || x == 0xfffe || x == 0xffff { o.push("_") } else { std.text.push_char(mut o, c) }
+    }
+    if o.starts_with("'") { o = "_${o[1..o.len()]}" }
+    if o.ends_with("'") { o = "${o[0..o.len() - 1]}_" }
+    if o.trim().is_empty() { o = "Sheet${m.used.len() + 1}" }
+    if o.lower() == "history" { o = "${o}_" }      // Excel keeps that one for itself
+    let name = o.clone()
+    let i: u64 = 2
+    while m.used.contains(name.lower()) {
+        let tail = " ($i)"
+        let cut = o.clone()
+        while sheet_chars16(cut) + tail.len() > 31 { cut = cut[0..cut.floor_char_boundary(cut.len() - 1)].clone() }
+        name = "$cut$tail"
+        i += 1
+    }
+    m.used.push(name.lower())
+    name
+}
+
+fn SheetMake.check_cols(m: SheetMake, n: u64) fails { Trouble } { if n > m.cols { fail Trouble { msg: "a sheet in ${m.format} holds ${m.cols} columns, and this table has $n" } } }
+fn SheetMake.full(m: SheetMake) -> Trouble { Trouble { msg: "a sheet in ${m.format} holds ${m.limit} rows${if m.header { " with its header" } else { "" }}, and there are more: split = true goes on in another sheet" } }
+fn sheet_too_long(row: u64, name: str, n: u64) -> Trouble { Trouble { msg: "row ${row + 1}, column ${quoted(name)}: a cell holds up to $SHEET_CHARS characters, and this text has $n" } }

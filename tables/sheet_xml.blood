@@ -1,0 +1,289 @@
+/// Reads XML one piece after the other, as it comes out of an archive. Only what office files need: names count without
+/// their prefix, and nothing that a document defines by itself (DTD) is followed.
+namespace tables
+
+@derive(Copy, Eq) enum XmlTok { Open, Close, Text, End }
+
+@derive(Copy, Eq) enum XmlLetters { Unknown, Utf8, Utf16Le, Utf16Be, Latin }
+
+struct Xml {
+    from: Vec<Unzip>        // one, or none when all of it is in `buf`
+    buf: Vec<u8>
+    at: u64 = 0             // what comes next
+    ok: u64 = 0             // up to here it is known to be UTF-8
+    raw: Vec<u8> = []       // what is not UTF-8 waits here
+    in: XmlLetters = .Unknown
+    deep: u64 = 0           // elements that are open
+    shut: bool = false      // the element that was opened last has been closed as well: <x/>
+    a: u64 = 0              // the name without its prefix, or the text
+    b: u64 = 0
+    c: u64 = 0              // the attributes
+    d: u64 = 0
+    plain: bool = false     // the text means what it is: CDATA
+}
+
+const XML_TOKEN: u64 = 134_217_728
+
+fn Xml.new(move u: Unzip) -> Xml { Xml { from: [move u], buf: [] } }
+fn Xml.of(d: [u8]) -> Xml { Xml { from: [], buf: std.slice.to_vec(d) } }
+
+/// How many bytes at the end belong to a character that is not complete.
+fn xml_half(d: [u8]) -> u64 {
+    for k in 1u64..4 {
+        if k > d.len() { return 0 }
+        let c = d[d.len() - k]
+        if c < 128 { return 0 }
+        if c >= 0xc0 { return if (c >= 0xf0 && k < 4) || (c >= 0xe0 && c < 0xf0 && k < 3) || (c < 0xe0 && k < 2) { k } else { 0 } }
+    }
+    0
+}
+
+/// Drops what has been used and gets more. False when there is no more.
+fn Xml.fill(mut x: Xml) -> bool needs { Files } fails { Trouble } {
+    if x.at > 0 { x.buf.consume(x.at); x.ok -= x.at; x.at = 0 }
+    if x.buf.len() > XML_TOKEN { fail Trouble { msg: "a single text or element is larger than 128 MB" } }
+    let more = false
+    loop {
+        let got = false
+        if x.in == .Unknown || x.in == .Utf8 {
+            for u in mut x.from { got = u.more(mut x.buf)? }
+            if x.in == .Unknown {
+                if x.from.is_empty() { got = x.buf.len() > 0 }
+                x.guess()?
+            }
+        } else {
+            for u in mut x.from { got = u.more(mut x.raw)? }
+        }
+        if x.in != .Utf8 { x.recode() }
+        if !got { break }
+        more = true
+        if x.buf.len() > x.ok + 3 { break }
+    }
+    let to = x.buf.len() - (if more { xml_half(x.buf) } else { 0 })
+    if (try std.bytes.validate_utf8(x.buf.view_range(x.ok, to))).is_err() { fail Trouble { msg: "there are bytes in it that are no text (UTF-8)" } }
+    let new = to > x.ok
+    x.ok = to
+    new
+}
+
+/// Finds out how the characters are written.
+fn Xml.guess(mut x: Xml) fails { Trouble } {
+    let d = std.slice.to_vec(x.buf.view_range(0, std.num.min(x.buf.len(), 200)))
+    if d.len() < 4 { x.in = .Utf8; return }
+    if d[0] == 0xff && d[1] == 0xfe || d[0] == '<' && d[1] == 0 { x.in = .Utf16Le } else if d[0] == 0xfe && d[1] == 0xff || d[0] == 0 && d[1] == '<' { x.in = .Utf16Be } else {
+        x.in = .Utf8
+        if d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { x.at = 3 }
+        let i = std.bytes.find(d, 0, d.len(), b"encoding=")
+        let to = std.bytes.find_byte(d, 0, d.len(), '>')
+        if i + 11 < to && d[x.at] == '<' && d[x.at + 1] == '?' {
+            let q = std.bytes.find_byte(d, i + 10, to, d[i + 9])
+            let name = std.text.from_utf8_lossy(d[i + 10..q]).lower()
+            if name == "iso-8859-1" || name == "windows-1252" || name == "latin1" { x.in = .Latin } else if name != "utf-8" && name != "utf8" && name != "us-ascii" && name != "ascii" { fail Trouble { msg: "its text is in $name, which cannot be read" } }
+        }
+    }
+    if x.in != .Utf8 { x.raw = std.mem.take(mut x.buf); x.buf = []; x.at = 0 }
+}
+
+/// Moves what is complete from `raw` to `buf`.
+fn Xml.recode(mut x: Xml) {
+    let used = x.raw.len()
+    if x.in == .Latin { for c in x.raw { let _ = x.buf.push_scalar(std.text.windows_1252_char(c)) } } else { used = xml_utf16(x.raw, x.in == .Utf16Be, mut x.buf) }
+    x.raw.consume(used)
+}
+
+/// Adds UTF-16 as UTF-8, and answers how many bytes that were. Half a character at the end is left there.
+fn xml_utf16(d: [u8], big: bool, mut out: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    while i + 2 <= d.len() {
+        let c = if big { (d[i].to_u32() << 8) | d[i + 1].to_u32() } else { (d[i + 1].to_u32() << 8) | d[i].to_u32() }
+        if c >= 0xd800 && c < 0xdc00 {
+            if i + 4 > d.len() { break }
+            let l = if big { (d[i + 2].to_u32() << 8) | d[i + 3].to_u32() } else { (d[i + 3].to_u32() << 8) | d[i + 2].to_u32() }
+            if l >= 0xdc00 && l < 0xe000 { let _ = out.push_scalar(0x1_0000 + ((c - 0xd800) << 10) + (l - 0xdc00)); i += 4; continue }
+            c = 0xfffd
+        }
+        if c >= 0xdc00 && c < 0xe000 { c = 0xfffd }
+        if c != 0xfeff || i > 0 { let _ = out.push_scalar(c) }
+        i += 2
+    }
+    i
+}
+
+/// The end of the tag that begins at `at`, its name without a prefix, and where that ends. All 0 when it is not complete.
+@inline
+fn xml_tag(d: [u8], at: u64) -> (u64, u64, u64) {
+    let i = at
+    let a = at
+    let n = d.len()
+    while i < n {
+        let c = d[i]
+        if c == ':' { a = i + 1 }
+        if c == '>' || c == '/' || c <= ' ' { break }
+        i += 1
+    }
+    let b = i
+    while i < n {
+        let c = d[i]
+        if c == '>' { return (i, a, b) }
+        if c == '"' || c == '\'' { i = std.bytes.find_byte(d, i + 1, n, c) }
+        i += 1
+    }
+    (0, 0, 0)
+}
+
+fn Xml.next(mut x: Xml) -> XmlTok needs { Files } fails { Trouble } {
+    if x.shut { x.shut = false; return .Close }
+    let skip: u64 = 0       // of a long text this much has been looked at
+    loop {
+        if x.at >= x.ok { if x.fill()? { continue }; if x.deep > 0 { fail Trouble { msg: "it ends too early" } }; return .End }
+        if x.buf[x.at] != '<' {
+            let e = std.bytes.find_byte(x.buf, x.at + skip, x.ok, '<')
+            if e == x.ok { skip = e - x.at; if x.fill()? { continue }; e = x.at + skip }
+            x.a = x.at
+            x.b = e
+            x.at = e
+            x.plain = false
+            return .Text
+        }
+        let c: u8 = if x.at + 1 < x.ok { x.buf[x.at + 1] } else { 0 }
+        if c == '!' || c == '?' {
+            if x.aside()? { return .Text }
+            continue
+        }
+        let up: u64 = if c == '/' { 2 } else { 1 }
+        let (to, a, b) = if c == 0 || x.at + up >= x.ok { (0u64, 0u64, 0u64) } else { xml_tag(x.buf.view_range(0, x.ok), x.at + up) }
+        if to == 0 { if x.ok - x.at > XML_TOKEN / 8 || !x.fill()? { fail Trouble { msg: "it ends in the middle of an element" } }; continue }
+        x.a = a
+        x.b = b
+        x.at = to + 1
+        if up == 2 { if x.deep > 0 { x.deep -= 1 }; return .Close }
+        x.shut = x.buf[to - 1] == '/' && to > b
+        if !x.shut { x.deep += 1 }
+        x.c = b
+        x.d = if x.shut { to - 1 } else { to }
+        if x.shut && x.d < x.c { x.d = x.c }
+        return .Open
+    }
+}
+
+/// A remark, an instruction or CDATA. True for the last of them, which is text.
+fn Xml.aside(mut x: Xml) -> bool needs { Files } fails { Trouble } {
+    let skip: u64 = 0
+    loop {
+        let d = x.buf.view_range(x.at, x.ok)
+        let (end, from): (Vec<u8>, u64) = if d.len() < 12 { ([], 0) } else if d[1] == '?' { ([63, 62], 2) } else if d[2] == '-' && d[3] == '-' { ([45, 45, 62], 4) } else if d[2] == '[' { ([93, 93, 62], 9) } else { ([62], 2) }
+        let cdata = from == 9
+        if from == 0 { if x.fill()? { continue }; fail Trouble { msg: "it ends in the middle of an element" } }
+        let i = std.bytes.find(d, std.num.max(from, skip), d.len(), end)
+        if from == 2 && d[1] == '!' && std.bytes.find_byte(d, 2, std.num.min(i + 1, d.len()), '[') < i { fail Trouble { msg: "it has definitions of its own (DTD), which office files never do" } }
+        if i >= d.len() { skip = if d.len() > 3 { d.len() - 3 } else { 0 }; if x.fill()? { continue }; fail Trouble { msg: "it ends in the middle of an element" } }
+        x.a = x.at + from
+        x.b = x.at + i
+        x.at += i + end.len()
+        x.plain = true
+        return cdata
+    }
+}
+
+@inline
+fn Xml.is(x: Xml, name: [u8]) -> bool { x.b - x.a == name.len() && x.buf[x.a] == name[0] && x.buf.view_range(x.a, x.b).eq(name) }
+
+struct XmlAttr { a: u64, b: u64, from: u64, to: u64 }
+
+/// The attribute at `p`, which goes on to the next one.
+@inline
+fn xml_attr(d: [u8], mut p: u64, end: u64) -> Option<XmlAttr> {
+    while p < end && d[p] <= ' ' { p += 1 }
+    let a = p
+    while p < end && d[p] != '=' { if d[p] == ':' { a = p + 1 }; p += 1 }
+    let b = p
+    while b > a && d[b - 1] <= ' ' { b -= 1 }
+    p += 1
+    while p < end && d[p] <= ' ' { p += 1 }
+    if p >= end { return .None }
+    let q = d[p]
+    if q != '"' && q != '\'' { p = end; return .None }
+    let from = p + 1
+    p = from
+    while p < end && d[p] != q { p += 1 }
+    let to = p
+    p += 1
+    if to >= end { return .None }
+    .Some(XmlAttr { a, b, from, to })
+}
+
+/// An attribute of the element that has just been opened.
+fn Xml.attr(x: Xml, name: str) -> Option<str> {
+    let p = x.c
+    while xml_attr(x.buf, mut p, x.d) is .Some(t) {
+        if x.buf.view_range(t.a, t.b).eq(name) { let o = std.bytes.Bytes.new(); xml_text(x.buf.view_range(t.from, t.to), mut o); return .Some(std.text.from_utf8_lossy(o)) }
+    }
+    .None
+}
+fn Xml.attr_count(x: Xml, name: str) -> Option<u64> { let t = x.attr(name) ?? return .None; .Some(std.num.parse_u64(t.trim()) catch { _ => return .None }) }
+fn xml_yes(t: Option<str>) -> bool { let s = t ?? return false; s == "1" || s == "true" || s == "on" }
+
+/// Adds the text that has just been read.
+@inline
+fn Xml.text(x: Xml, mut out: std.bytes.Bytes) { let d = x.buf.view_range(x.a, x.b); if x.plain { out.push_bytes(d) } else { xml_text(d, mut out) } }
+
+/// Adds text with what `&amp;` and its like stand for. All ways to end a line are one.
+fn xml_text(d: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < d.len() {
+        let j = std.bytes.find_byte2(d, i, d.len(), '&', '\r')
+        out.push_bytes(d[i..j])
+        if j == d.len() { return }
+        if d[j] == '\r' { out.push_byte('\n'); i = j + (if j + 1 < d.len() && d[j + 1] == '\n' { 2 } else { 1 }); continue }
+        let k = std.bytes.find_byte(d, j, std.num.min(j + 12, d.len()), ';')
+        let w = d[j + 1..k]
+        i = k + 1
+        if k >= d.len() || d[k] != ';' || w.len() == 0 { out.push_byte('&'); i = j + 1; continue }
+        if w[0] == '#' {
+            let hex = w.len() > 1 && (w[1] == 'x' || w[1] == 'X')
+            let v: u32 = 0
+            let good = w.len() > (if hex { 2u64 } else { 1u64 })
+            for c in w[(if hex { 2 } else { 1 })..w.len()] {
+                let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if hex && (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { good = false; 0 }
+                if v < 0x100_0000 { v = v * (if hex { 16 } else { 10 }) + x.to_u32() }
+            }
+            if good && v < 0x11_0000 && !(v >= 0xd800 && v < 0xe000) { let _ = out.push_scalar(v) } else if good { out.push_bytes(b"\xef\xbf\xbd") } else { out.push_bytes(d[j..k + 1]) }
+            continue
+        }
+        if w.eq(b"lt") { out.push_byte('<') } else if w.eq(b"gt") { out.push_byte('>') } else if w.eq(b"amp") { out.push_byte('&') } else if w.eq(b"quot") { out.push_byte('"') } else if w.eq(b"apos") { out.push_byte('\'') } else { out.push_bytes(d[j..k + 1]) }
+    }
+}
+
+/// Goes on to the end of the element that has just been opened, with all that is in it.
+fn Xml.skip(mut x: Xml) needs { Files } fails { Trouble } {
+    let deep: u64 = 1
+    while deep > 0 { match x.next()? { .Open => deep += 1, .Close => deep -= 1, .Text => {}, .End => fail Trouble { msg: "it ends too early" } } }
+}
+
+// ---- Writing
+
+/// Adds text to a document. What XML has no way to write is `_x0001_`, as Excel does it, when `excel` is set, and else a mark for
+/// something that cannot be shown.
+fn push_xml(mut o: Vec<u8>, d: [u8], excel: bool) {
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        // U+FFFE and U+FFFF are not allowed either.
+        let none = c == 0xef && i + 2 < d.len() && d[i + 1] == 0xbf && d[i + 2] >= 0xbe
+        let odd = excel && c == '_' && i + 6 < d.len() && d[i + 1] == 'x' && d[i + 6] == '_' && xml_hex(d[i + 2..i + 6])
+        if c >= '?' && !none && !odd || (c >= ' ' && c < '?' && c != '<' && c != '>' && c != '&' && c != '"') || c == '\n' || c == '\t' { i += 1; continue }
+        o.push_bytes(d[from..i])
+        i += 1
+        if none { o.push_bytes(b"\xef\xbf\xbd"); i += 2 }
+        else if odd { o.push_bytes(b"_x005F_") }
+        else if c == '<' { o.push_bytes(b"&lt;") } else if c == '>' { o.push_bytes(b"&gt;") } else if c == '&' { o.push_bytes(b"&amp;") } else if c == '"' { o.push_bytes(b"&quot;") }
+        else if c == '\r' { o.push_bytes(b"&#13;") }
+        else if excel { o.push_bytes(b"_x00"); o.push_byte(HEX[(c >> 4).to_u64()]); o.push_byte(HEX[(c & 15).to_u64()]); o.push_byte('_') }
+        else { o.push_bytes(b"\xef\xbf\xbd") }
+        from = i
+    }
+    o.push_bytes(d[from..d.len()])
+}
+
+fn xml_hex(d: [u8]) -> bool { for c in d { if !((c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f')) { return false } }; true }
