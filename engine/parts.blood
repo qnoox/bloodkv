@@ -1,0 +1,271 @@
+/// Tables, as SQL keeps them under a key: a head, which says what the columns are, and parts with rows. Only SQL knows
+/// what is in either of them; here they are bytes, with a number of rows for each part.
+///
+/// The bytes of a part never change. All who need them are counted: the table, copies of it, a snapshot that has not
+/// got to it yet, and questions that are still reading. So a table of any size is taken over by counting.
+namespace engine
+
+struct Piece { d: Vec<u8> = [], refs: u32 = 0 }
+
+/// Where the bytes of a part are, and their checksum.
+@derive(Copy) pub struct TablePart { id: u32, rows: u32, len: u64, mark: u64 }
+
+pub struct Table { head: Vec<u8> = [], parts: Vec<TablePart> = [], rows: u64 = 0, bytes: u64 = 0 }
+
+/// A part that somebody holds on to who reads it later, without the lock. It has to be given back, see `let_go`.
+@derive(Copy) pub struct Hold { shard: u64, id: u32, era: u32, rows: u64, len: u64, mark: u64 }
+
+/// What there was at the name of a table: nothing, something else, or a table.
+pub struct HeldTable { kind: Option<Kind> = .None, head: Vec<u8> = [], parts: Vec<Hold> = [] }
+
+/// A table that has changed before a running snapshot got to it.
+struct Late { db: u64, exp: i64, flags: u8, key: Vec<u8>, head: Vec<u8>, parts: Vec<TablePart> }
+
+/// So many rows a part can have at most, and so many bytes a table: a command has to be able to hold it.
+pub const PART_ROWS: u64 = 1_048_576
+pub const TABLE_BYTES: u64 = 2_000_000_000
+
+fn Table.mem(t: Table) -> u64 { room(t.head) + block(t.parts.cap() * std.mem.size_of<TablePart>()) + t.bytes }
+
+/// What the bytes of a part take in memory.
+fn part_mem(len: u64) -> u64 { block(len) + std.mem.size_of<Piece>() }
+
+/// A checksum of parts that follow each other. Whoever wants to put others in their place says it, and so notices when somebody was faster.
+pub fn marks(v: [u64]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for x in v { b.push_u64_le(x) }
+    std.hash.xxh64(b, 3)
+}
+
+pub fn head_mark(head: [u8]) -> u64 { std.hash.xxh64(head, 3) }
+
+/// Keeps the bytes of a part. They count for one from the beginning.
+fn Shard.keep_piece(mut s: Shard, move d: Vec<u8>, rows: u64, mark: u64) -> TablePart {
+    let len = d.len()
+    TablePart { id: s.pieces.put(Piece { d: move d, refs: 1 }), rows: rows.to_u32(), len, mark }
+}
+
+/// One more who needs them.
+fn Shard.share_parts(mut s: Shard, v: [TablePart]) { for p in v { s.pieces.items[p.id].refs += 1 } }
+
+fn Shard.drop_piece(mut s: Shard, id: u32) {
+    s.pieces.items[id].refs -= 1
+    if s.pieces.items[id].refs > 0 { return }
+    let x = s.pieces.take(id, Piece {})
+    if x.d.len() >= LARGE { s.trash.n += 1; s.trash.pieces.push(move x.d) }
+}
+
+fn Shard.free_table(mut s: Shard, id: u32) { let t = s.tables.take(id, Table {}); for p in t.parts { s.drop_piece(p.id) } }
+
+/// Puts a table together, whose parts count already.
+fn Shard.put_table(mut s: Shard, head: [u8], move parts: Vec<TablePart>) -> u32 {
+    let t = Table { head: own(head), parts: move parts }
+    t.sum()
+    s.tables.put(move t)
+}
+
+fn Table.sum(mut t: Table) {
+    t.rows = 0
+    t.bytes = 0
+    for p in t.parts { t.rows += p.rows.to_u64(); t.bytes += part_mem(p.len) }
+}
+
+/// The table `id` of shard `j` for shard `q`. With `keep` the first one stays as well.
+fn World.hand_table(mut w: World, j: u64, q: u64, id: u32, keep: bool) -> u32 {
+    let t = w.held[j][0].tables.items[id].clone()
+    if j == q { w.held[j][0].share_parts(t.parts); return w.held[j][0].tables.put(move t) }
+    for p in mut t.parts {
+        let d = if !keep && w.held[j][0].pieces.items[p.id].refs == 1 { std.mem.take(mut w.held[j][0].pieces.items[p.id].d) } else { w.held[j][0].pieces.items[p.id].d.clone() }
+        p = w.held[q][0].keep_piece(move d, p.rows.to_u64(), p.mark)
+    }
+    w.held[q][0].tables.put(move t)
+}
+
+// ---- as bytes ----
+
+fn Shard.dump_table(s: Shard, head: [u8], parts: [TablePart], mut b: std.bytes.Bytes) {
+    put_bytes(mut b, head)
+    push_varint(mut b, parts.len())
+    for p in parts { push_varint(mut b, p.rows.to_u64()); put_bytes(mut b, s.pieces.items[p.id].d) }
+}
+
+fn Shard.load_table(mut s: Shard, d: [u8], mut at: u64) -> Option<u32> {
+    let head = own(take_bytes(d, mut at))
+    let n = read_varint(d, mut at)
+    if at == std.u64.MAX || n > d.len() { return .None }
+    // First see whether all of it is there.
+    let from = at
+    let total: u64 = 0
+    for _ in 0..n {
+        let rows = read_varint(d, mut at)
+        total += take_bytes(d, mut at).len()
+        if at == std.u64.MAX || rows == 0 || rows > PART_ROWS || total > TABLE_BYTES { return .None }
+    }
+    at = from
+    let v: Vec<TablePart> = []
+    for _ in 0..n { let rows = read_varint(d, mut at); let x = own(take_bytes(d, mut at)); let mark = std.hash.xxh64(x, 3); v.push(s.keep_piece(move x, rows, mark)) }
+    .Some(s.put_table(head, move v))
+}
+
+/// Has the snapshot take a table later as it is now: not its bytes, as those may be many.
+fn Shard.save_table(mut s: Shard, db: u64, i: u64) {
+    let e = s.ks[db].ents[i]
+    let t = s.tables.items[e.id]
+    s.late.push(Late { db, exp: e.exp, flags: e.flags, key: own(Keyed.key(e)), head: t.head.clone(), parts: t.parts.clone() })
+    let k = s.late.len() - 1
+    let v = s.late[k].parts.clone()
+    s.share_parts(v)
+}
+
+/// Writes the newest of them, in the form of `dump_entry`.
+fn Shard.dump_late(mut s: Shard, mut b: std.bytes.Bytes) {
+    let .Some(x) = s.late.try_pop() else { return }
+    let at = b.len()
+    b.push_u64_le(0)
+    b.push_byte(x.db.to_u8())
+    b.push_u64_le(x.exp.to_u64())
+    put_bytes(mut b, x.key)
+    b.push_byte(kind_tag(.Table))
+    b.push_byte(x.flags)
+    s.dump_table(x.head, x.parts, mut b)
+    let n = b.len() - at - 8
+    b.put_u64_le(at, n)
+    for p in x.parts { s.drop_piece(p.id) }
+}
+
+/// Nobody wants them any more.
+fn Shard.forget_late(mut s: Shard) { for x in std.mem.take(mut s.late) { for p in x.parts { s.drop_piece(p.id) } } }
+
+// ---- for whoever reads ----
+
+/// What is at `key` at time `ms`. Each part has to be given back.
+fn Shard.hold_table(mut s: Shard, db: u64, key: [u8], ms: i64) -> HeldTable {
+    let k = hashed(s.sk, key)
+    let .Some(i) = s.ks[db].find_h(k.k, k.h) else { return HeldTable {} }
+    let (kind, exp, id) = (s.ks[db].ents[i].kind, s.ks[db].ents[i].exp, s.ks[db].ents[i].id)
+    if exp != 0 && exp <= ms { return HeldTable {} }
+    if kind != .Table { return HeldTable { kind: .Some(kind) } }
+    let r = HeldTable { kind: .Some(.Table), head: s.tables.items[id].head.clone() }
+    let v = s.tables.items[id].parts.clone()
+    s.share_parts(v)
+    for p in v { r.parts.push(Hold { shard: s.id, id: p.id, era: s.era, rows: p.rows.to_u64(), len: p.len, mark: p.mark }) }
+    r
+}
+
+/// Whether this is still the data of which the part was taken.
+fn Shard.still(s: Shard, h: Hold) -> bool { h.era == s.era }
+
+/// Adds `n` bytes of a part from `at` on to `out`. False when it is not there any more, because all data has been exchanged for other.
+pub fn Db.read_part(db: Db, h: Hold, at: u64, n: u64, mut out: std.bytes.Bytes) -> bool {
+    let ok = false
+    db.on(h.shard) { mut s =>
+        if s.still(h) {
+            ok = true
+            let len = s.pieces.items[h.id].d.len()
+            if at < len { out.push_bytes(s.pieces.items[h.id].d.view_range(at, at + std.num.min(n, len - at))) }
+        }
+    }
+    ok
+}
+
+pub fn Db.let_go(db: Db, v: [Hold]) { for h in v { db.on(h.shard) { mut s => if s.still(h) { s.drop_piece(h.id) } } } }
+
+// ---- commands ----
+
+/// `rows part rows part ...`, `n` of them from argument `i` on.
+fn check_parts(a: Args, i: u64, n: u64) -> u64 fails { Bad } {
+    if n > a.n() || i + 2 * n > a.n() { fail Bad { msg: SYNTAX } }
+    let total: u64 = 0
+    for k in 0..n {
+        let rows = parse_uint(a.get(i + 2 * k)) ?? fail Bad { msg: NOT_INT }
+        if rows == 0 || rows > PART_ROWS { fail Bad { msg: "ERR a part has from 1 to $PART_ROWS rows" } }
+        total += a.get(i + 2 * k + 1).len()
+    }
+    total
+}
+
+fn count_at(a: Args, i: u64) -> u64 fails { Bad } { if i < a.n() { parse_uint(a.get(i)) ?? fail Bad { msg: SYNTAX } } else { fail Bad { msg: SYNTAX } } }
+
+fn Shard.keep_parts(mut s: Shard, a: Args, i: u64, n: u64, mut to: Vec<TablePart>) {
+    for k in 0..n { let d = own(a.get(i + 2 * k + 1)); let mark = std.hash.xxh64(d, 3); to.push(s.keep_piece(move d, parse_uint(a.get(i + 2 * k)) ?? 1, mark)) }
+}
+
+fn Shard.table_fits(s: Shard, c: Call, n: u64) fails { Bad } {
+    if n > TABLE_BYTES { fail Bad { msg: "ERR a table can have ${TABLE_BYTES / 1_000_000} MB at most, packed as it is" } }
+    if !s.roomy(c, n) { fail Bad { msg: "ERR this table would be larger than maxmemory" } }
+}
+
+/// `TABLE._MAKE key NX|ANY head [rows part ...]`: a new table. With NX the answer is 0 when there is something at the key,
+/// with ANY the new one takes the place of another table.
+fn cmd_table_make(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let k = key_at(c.h, a, 1)
+    let nx = a.is(2, b"nx")
+    if !nx && !a.is(2, b"any") || a.n() % 2 != 0 { fail Bad { msg: SYNTAX } }
+    let n = (a.n() - 4) / 2
+    s.table_fits(c, check_parts(a, 4, n)? + a.get(3).len())?
+    if nx { if s.find(mut c, k).is_some() { o.int(0); return } } else if s.edit(mut c, k, .Table)? is .Some(i) { s.replace_at(mut c, i) }
+    let v: Vec<TablePart> = []
+    s.keep_parts(a, 4, n, mut v)
+    let id = s.put_table(a.get(3), move v)
+    let i = s.make(mut c, k, .Table, b"", id)
+    s.changed(mut c, i, N_MODULE, "table.make")
+    o.int(1)
+}
+
+/// Parts `from..from + cut` give way to `n` others, whose arguments begin at `at`.
+@derive(Copy) struct Swap { from: u64, cut: u64, at: u64, n: u64 }
+
+/// `TABLE._CHANGE key mark [HEAD head] [CUT from count mark n (rows part) ...] ... [ADD n (rows part) ...]`: all of it or nothing.
+/// The first mark is that of the head, the others are those of the parts that go. When one of them is not what it was, somebody
+/// else has changed the table in the meantime, and the answer is 0. Those behind CUT follow each other and count as if none had been cut yet.
+fn cmd_table_change(mut s: Shard, mut c: Call, a: Args, mut o: Out) fails { Bad } {
+    let head: u64 = 0
+    let v: Vec<Swap> = []
+    let seen: Vec<u64> = []
+    let more: u64 = 0
+    let last: u64 = 0
+    let add: Option<Swap> = .None
+    let i: u64 = 3
+    while i < a.n() {
+        if a.is(i, b"head") && i + 1 < a.n() && head == 0 { head = i + 1; more += a.get(head).len(); i += 2 } else if a.is(i, b"cut") && add.is_none() {
+            let x = Swap { from: count_at(a, i + 1)?, cut: count_at(a, i + 2)?, at: i + 5, n: count_at(a, i + 4)? }
+            seen.push(count_at(a, i + 3)?)
+            if x.from < last || x.cut == 0 || x.cut > std.u32.MAX.to_u64() || x.from > std.u32.MAX.to_u64() { fail Bad { msg: SYNTAX } }
+            last = x.from + x.cut
+            more += check_parts(a, x.at, x.n)?
+            i = x.at + 2 * x.n
+            v.push(x)
+        } else if a.is(i, b"add") && add.is_none() {
+            let x = Swap { from: 0, cut: 0, at: i + 2, n: count_at(a, i + 1)? }
+            more += check_parts(a, x.at, x.n)?
+            i = x.at + 2 * x.n
+            add = .Some(x)
+        } else { fail Bad { msg: SYNTAX } }
+    }
+    let was = parse_uint(a.get(2)) ?? fail Bad { msg: SYNTAX }
+    let .Some(e) = s.edit(mut c, key_at(c.h, a, 1), .Table)? else { o.int(0); return }
+    let id = s.ks[c.db].ents[e].id
+    let old = s.tables.items[id].parts.clone()
+    let same = head_mark(s.tables.items[id].head) == was && last <= old.len()
+    if same { for j in 0..v.len() { let m: Vec<u64> = []; for p in old[v[j].from..v[j].from + v[j].cut] { m.push(p.mark) }; if marks(m) != seen[j] { same = false } } }
+    if !same { o.int(0); return }
+    let left: u64 = more
+    for p in old { left += p.len }
+    for x in v { for p in old[x.from..x.from + x.cut] { left -= p.len } }
+    s.table_fits(c, left)?
+    let new: Vec<TablePart> = Vec.with_capacity(old.len() + 8)
+    let at: u64 = 0
+    for x in v {
+        for p in old[at..x.from] { new.push(p) }
+        s.keep_parts(a, x.at, x.n, mut new)
+        at = x.from + x.cut
+    }
+    for p in old[at..old.len()] { new.push(p) }
+    if add is .Some(x) { s.keep_parts(a, x.at, x.n, mut new) }
+    for x in v { for p in old[x.from..x.from + x.cut] { s.drop_piece(p.id) } }
+    s.tables.items[id].parts = move new
+    if head > 0 { s.tables.items[id].head = own(a.get(head)) }
+    s.tables.items[id].sum()
+    s.changed(mut c, e, N_MODULE, "table.change")
+    o.int(1)
+}

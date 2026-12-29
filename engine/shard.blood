@@ -7,7 +7,7 @@
 namespace engine
 
 @derive(Copy, Eq)
-pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock, Bloom, Cuckoo, Grid, Top, Digest, Series }
+pub enum Kind { Str, List, Hash, Set, ZSet, Stream, Json, Vectors, Jobs, Lock, Bloom, Cuckoo, Grid, Top, Digest, Series, Table }
 
 /// The value was edited in place, so `OBJECT ENCODING` says `raw`.
 const F_RAW: u8 = 1
@@ -131,10 +131,11 @@ pub struct Trash {
     jobs: Pool<Jobs>
     sketches: Sketches
     series: Pool<Series>
+    pieces: Vec<Vec<u8>>
 }
 
 pub fn Trash.new() -> Trash {
-    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new() }
+    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(), pieces: [] }
 }
 
 const LARGE: u64 = 16_384 // from this size on, values are freed later
@@ -157,6 +158,9 @@ pub struct Shard {
     jobs: Pool<Jobs>
     sketches: Sketches
     series: Pool<Series>
+    tables: Pool<Table>
+    pieces: Pool<Piece>
+    era: u32                // how often all data has been exchanged
     mem: u64
     cfg: Cfg
     custom: Custom
@@ -185,6 +189,7 @@ pub struct Shard {
     gen: u8
     stray: u8     // snapshots begun since the last one that came to its end
     side: std.bytes.Bytes
+    late: Vec<Late>
     filming: bool // one of the two is going on: snapshot or look
     looking: bool
     look: u64     // its number
@@ -209,11 +214,11 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
     Shard {
         id, sk, now: 0, ks: move ks, exps: Vec.filled(dbs, 0), tags: move tags,
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
-        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(),
+        docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(), tables: Pool.new(), pieces: Pool.new(), era: 0,
         mem: 0, cfg: Cfg {}, custom: Custom {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
         trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [],
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
-        snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(),
+        snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(), late: [],
         filming: false, looking: false, look: 0, look_ms: 0, seen: 0, unseen: 0, wants: [], kept: std.bytes.Bytes.new(),
         sweep_db: 0, sweep_at: 0, hits: 0, misses: 0, expired: 0, evicted: 0
     }
@@ -380,10 +385,11 @@ fn Shard.before_change(mut s: Shard, db: u64, i: u64) {
 
 @cold
 fn Shard.save_old(mut s: Shard, db: u64, i: u64) {
+    s.ks[db].ents[i].gen = s.gen
+    if s.ks[db].ents[i].kind == .Table { s.save_table(db, i); return }
     let side = std.mem.take(mut s.side)
     s.dump_entry(db, i, mut side)
     s.side = move side
-    s.ks[db].ents[i].gen = s.gen
 }
 
 @inline
@@ -460,6 +466,7 @@ fn Shard.value_mem(s: Shard, kind: Kind, id: u64) -> u64 {
         .Jobs => s.jobs.items[id].mem() + std.mem.size_of<Jobs>()
         .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.mem(kind, id)
         .Series => s.series.items[id].mem() + std.mem.size_of<Series>()
+        .Table => s.tables.items[id].mem() + std.mem.size_of<Table>()
     }
 }
 
@@ -552,10 +559,11 @@ fn Shard.let_go(mut s: Shard, mut c: Call, move e: Entry, class: u32, name: str)
 /// Takes the value of a pool out of use.
 pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
     if id >= PACKED { return }
+    if kind == .Table { s.free_table(id); return }
     if size >= LARGE {
         s.trash.n += 1
         match kind {
-            .Str | .Lock => { s.trash.n -= 1 }
+            .Str | .Lock | .Table => { s.trash.n -= 1 }
             .List => s.trash.lists.items.push(s.lists.take(id, Ring.new()))
             .Hash => s.trash.hashes.items.push(s.hashes.take(id, Hash.new()))
             .Set => s.trash.sets.items.push(s.sets.take(id, MSet.new()))
@@ -570,7 +578,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
         return
     }
     match kind {
-        .Str | .Lock => {}
+        .Str | .Lock | .Table => {}
         .List => { let _ = s.lists.take(id, Ring.new()) }
         .Hash => { let _ = s.hashes.take(id, Hash.new()) }
         .Set => { let _ = s.sets.take(id, MSet.new()) }
@@ -667,7 +675,7 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         s.drop_tags(d)
         for e in old.ents {
             s.mem -= e.size
-            if db.is_some() { s.free(e.kind, e.id, e.size) }
+            if db.is_some() || e.kind == .Table { s.free(e.kind, e.id, e.size) }
         }
         if old.ents.len() > 0 { s.trash.n += old.ents.len(); s.trash.tables.push(move old) }
     }
