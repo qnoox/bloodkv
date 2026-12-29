@@ -131,6 +131,8 @@ The names, defaults and meanings are those of Valkey.
 
 ## What is different
 
+- Three rare cases in which a Valkey can lose confirmed changes when servers fail while slots move are closed. A primary that was away does not finish a move on its own word, but asks the others first. A slot stays where it was brought, also when the old owner still claims it. And when a primary has taken an epoch while nobody could hear it, and its replica was elected in the same one, the elected one is right.
+- For two seconds after a start, `CLUSTER SETSLOT ... NODE` with the server's own name can answer `TRYAGAIN`, until it has heard who has its slots now.
 - `MIGRATE` does not run inside `MULTI` or a script.
 - While one key moves, it can be read, but not written: whoever wants to write it waits. For a key of usual size that is less than a millisecond.
 - `CLUSTER SLOT-STATS` counts keys, not time and traffic.

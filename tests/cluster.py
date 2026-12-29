@@ -167,11 +167,21 @@ def carry(j, a, b, bid, busy=()):
         ok(a.call("MIGRATE", "127.0.0.1", b.port, "", 0, 3000, *busy, "KEYS", *v), "NOKEY")
 
 
+def heard(a, b, ids):
+    """One of theirs gives a slot back that it has just got when the old owner says that it has it, in a higher epoch than
+    the new one has heard of, before it is told to let go. Then nobody has it. Ours keep it."""
+    end = time.time() + 5
+    while b.real and b.nodes()[ids[a]]["epoch"] < a.nodes()[ids[a]]["epoch"]:
+        if time.time() > end: raise RuntimeError("it hears nothing")
+        time.sleep(0.002)
+
+
 def move(j, a, b):
     ids = primaries()
     ok(b.call("CLUSTER", "SETSLOT", j, "IMPORTING", ids[a]))
     ok(a.call("CLUSTER", "SETSLOT", j, "MIGRATING", ids[b]))
     carry(j, a, b, ids[b], R.choice([(), ("REPLACE",)]))
+    heard(a, b, ids)
     ok(b.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
     ok(a.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
     STATE["moved"] += 1
@@ -193,6 +203,7 @@ def mend(j):
         ok(b.call("CLUSTER", "SETSLOT", j, "IMPORTING", ids[a]))
         ok(a.call("CLUSTER", "SETSLOT", j, "MIGRATING", ids[b]))
         carry(j, a, b, ids[b], ("REPLACE",))
+        heard(a, b, ids)
         ok(b.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
         ok(a.call("CLUSTER", "SETSLOT", j, "NODE", ids[b]))
         return
