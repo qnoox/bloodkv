@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Uses BloodKV the way people do, so that the compiler can see which code runs all the time and which hardly ever.
 
-    tools/train.py path/to/bloodkv
+    tools/train.py path/to/bloodkv FOLDER
 
-`make tuned` builds a program that counts, runs this with it, and builds the real one with what it has learned.
+`make tuned` builds a program that counts, runs this with it, and builds the real one with FOLDER/bloodkv.profdata.
 """
 import json, os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 BIN = os.path.realpath(sys.argv[1])
+PROFDATA = os.environ.get("PROFDATA", "llvm-profdata")
 R = random.Random(1)
 SECONDS = 1.2        # for each kind of work
 WORDS = "the of a red green blue shoe shoes running runner lamp garden house water light old new fast slow".split()
@@ -86,31 +87,48 @@ SQL = [
 ]
 
 
-def main():
-    d = tempfile.mkdtemp(prefix="bloodkv-train-")
+def server(d, notes, do):
+    """Starts a server that counts into the file `notes`, and has it work."""
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    with open(d + "/sales.csv", "w") as f:
-        f.write("day,land,buyer,amount\n")
-        for i in range(60000): f.write("2026-%02d-%02d,%s,%d,%.2f\n" % (1 + i % 12, 1 + i % 28, R.choice(("de", "fr", "se", "it", "\"us, west\"")), R.randrange(5000), R.random() * 100))
-    p = subprocess.Popen([BIN, "--port", str(port), "--dir", d + "/data", "--threads", "3"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    env = {**os.environ, "LLVM_PROFILE_FILE": notes}
+    p = subprocess.Popen([BIN, "--port", str(port), "--dir", d + "/data", "--threads", "3"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     try:
         for _ in range(600):
             try: c = Conn(port); break
             except OSError: time.sleep(0.05)
-        c.call("FT.CREATE", "docs", "ON", "HASH", "PREFIX", 1, "shop:", "SCHEMA", "name", "TEXT", "price", "NUMERIC", "SORTABLE")
-        for f in SIMPLE: work(port, f, 32); work(port, f, 1, SECONDS / 2, 8)
-        work(port, lambda: R.choice(MIXED)(), 16, 6); work(port, lambda: R.choice(SIMPLE + MIXED)(), 1, 3, 12)
-        for x in SCRIPTS: work(port, lambda: ("EVAL", x, 1, key("hash") if "hgetall" in x else key("n"), text(12)), 8)
-        c.many([("MULTI",), *(R.choice(SIMPLE)() for _ in range(9)), ("EXEC",)]); c.call("BGSAVE")
-        for _ in range(200): urllib.request.urlopen("http://127.0.0.1:%d/get/%s" % (port, key("key"))).read()
-        for _ in range(4):
-            for q in SQL: r = c.call("SQL", q.format(d=d))
-        for q in SQL: subprocess.run([BIN, "sql", "-p", str(port), q.format(d=d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        c.call("DEBUG", "RELOAD"); c.call("INFO")
+        do(port, c, env)
     finally:
         p.send_signal(signal.SIGTERM); code = p.wait(120)
-        shutil.rmtree(d, ignore_errors=True)
     if code != 0: sys.exit("the server ended with %d" % code)
+
+
+def keys(port, c, env):
+    c.call("FT.CREATE", "docs", "ON", "HASH", "PREFIX", 1, "shop:", "SCHEMA", "name", "TEXT", "price", "NUMERIC", "SORTABLE")
+    for f in SIMPLE: work(port, f, 32); work(port, f, 1, SECONDS / 2, 8)
+    work(port, lambda: R.choice(MIXED)(), 16, 6); work(port, lambda: R.choice(SIMPLE + MIXED)(), 1, 3, 12)
+    for x in SCRIPTS: work(port, lambda: ("EVAL", x, 1, key("hash") if "hgetall" in x else key("n"), text(12)), 8)
+    c.many([("MULTI",), *(R.choice(SIMPLE)() for _ in range(9)), ("EXEC",)]); c.call("BGSAVE")
+    for _ in range(200): urllib.request.urlopen("http://127.0.0.1:%d/get/%s" % (port, key("key"))).read()
+    c.call("DEBUG", "RELOAD"); c.call("INFO")
+
+
+def main():
+    out = os.path.realpath(sys.argv[2]); os.makedirs(out, exist_ok=True)
+    d = tempfile.mkdtemp(prefix="bloodkv-train-")
+    with open(d + "/sales.csv", "w") as f:
+        f.write("day,land,buyer,amount\n")
+        for i in range(60000): f.write("2026-%02d-%02d,%s,%d,%.2f\n" % (1 + i % 12, 1 + i % 28, R.choice(("de", "fr", "se", "it", "\"us, west\"")), R.randrange(5000), R.random() * 100))
+
+    def sql(port, c, env):
+        for i in range(3000): c.call("HSET", "shop:%d" % i, "name", text(4), "price", R.randrange(100))
+        for x in ["CREATE TABLE sales AS SELECT * FROM '%s/sales.csv'" % d, "INSERT INTO sales SELECT * FROM sales LIMIT 100", "UPDATE sales SET amount = amount + 1 WHERE buyer < 9", "SELECT land, sum(amount) FROM sales GROUP BY land"]: c.call("SQL", x)
+        for q in SQL * 4: c.call("SQL", q.format(d=d))
+        for q in SQL: subprocess.run([BIN, "sql", "-p", str(port), q.format(d=d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**env, "LLVM_PROFILE_FILE": out + "/shell-%p.profraw"})
+    try: server(d, out + "/keys.profraw", keys); server(d, out + "/sql.profraw", sql)
+    finally: shutil.rmtree(d, ignore_errors=True)
+    # A question looks at a million rows in the time of one command. Without weights, what commands need would count as rarely used.
+    more = [x for x in os.listdir(out) if x.startswith("shell-")]
+    subprocess.run([PROFDATA, "merge", "-o", out + "/bloodkv.profdata", "-weighted-input=30,%s/keys.profraw" % out, out + "/sql.profraw", *(out + "/" + x for x in more)], check=True)
 
 
 main()
