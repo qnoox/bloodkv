@@ -400,6 +400,7 @@ def test_the_log_is_switched_on_later():
         n = len(snaps(s))
         eq(c.call("CONFIG", "SET", "appendonly", "yes"), "OK"); c.call("SET", "last", 1)
         until(lambda: len(snaps(s)) > n)
+        eq(c.call("WAITAOF", 1, 0, 0), [1, 0])
         s.kill(); s.start(); c = s.conn()
         eq(c.call("DBSIZE"), 5002); eq(c.call("GET", "k"), b"new"); eq(c.call("GET", "last"), b"1")
     # Killed in the middle, off and on again while a snapshot is being made: it always starts, and with something that once was.
@@ -416,9 +417,28 @@ def test_the_log_is_switched_on_later():
             n = c.call("DBSIZE")
             if n > 1: assert n in (100_001, 100_002) and c.call("GET", "k") == b"new", n
             else: eq(c.call("GET", "k"), b"old" if saved else None); eq(n, int(saved))
-            c.call("SET", "again", 1); time.sleep(0.05); s.kill(); s.start(); c = s.conn()
+            c.call("SET", "again", 1); eq(c.call("WAITAOF", 1, 0, 0), [1, 0]); s.kill(); s.start(); c = s.conn()
             eq(c.call("GET", "again"), b"1"); eq(c.call("DBSIZE"), n + 1)
             s.stop()
+
+
+def test_nothing_is_confirmed_too_early():
+    """A log that was only just begun is of no use without the snapshot for it. Until that is done, nothing is said to be safe."""
+    def fill(c, n):
+        for i in range(n): c.call("MSET", *sum(([f"{i}:{j}", "x" * 1000] for j in range(100)), []))
+    for how in ("ask", "always"):
+        s = Server("--appendonly", "no", "--save", ""); c = s.conn(timeout=60); fill(c, 1500)
+        if how == "always": c.call("CONFIG", "SET", "appendfsync", "always")
+        begun = time.time(); eq(c.call("CONFIG", "SET", "appendonly", "yes"), "OK")
+        c.call("SET", "sure", 1)
+        if how == "ask": eq(c.call("WAITAOF", 1, 0, 0), [1, 0])
+        s.kill(); s.args = ["--appendonly", "yes"]; s.start(); c = s.conn(timeout=60)
+        eq((c.call("GET", "sure"), c.call("DBSIZE")), (b"1", 150_001))
+        # And right after it is on, a wait that is too short says so.
+        s.kill(); s.args = ["--appendonly", "no", "--save", ""]; s.start(); c = s.conn(timeout=60); c.call("SET", "x", 1); c.call("CONFIG", "SET", "appendonly", "yes"); c.call("SET", "x", 2)
+        n = c.call("WAITAOF", 1, 0, 1)[0]
+        if n == 0: until(lambda: c.call("WAITAOF", 1, 0, 100)[0] == 1)
+        s.stop()
 
 
 def test_save_covers_everything_before_it():
