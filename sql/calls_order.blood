@@ -160,3 +160,111 @@ fn distinct_run(not: bool, a: tables.Col, b: tables.Col, mut out: tables.Col) {
         out.ints.push(if same == not { 1 } else { 0 })
     }
 }
+
+const ORDER: str = """
+= == :n any, any -> ?
+<> != :n any, any -> ?
+< :n any, any -> ?
+<= :n any, any -> ?
+> :n any, any -> ?
+>= :n any, any -> ?
+is_distinct_from :n any, any -> ?
+is_not_distinct_from :n any, any -> ?
+between :n any, any, any -> ?
+is_null :n any -> bool
+is_not_null :n any -> bool
+is_true :n bool -> bool
+is_not_true :n bool -> bool
+is_false :n bool -> bool
+is_not_false :n bool -> bool
+not : bool -> bool
+greatest :n any, any... -> ?
+least :n any, any... -> ?
+coalesce ifnull :n any, any... -> ?
+nullif :n any, any -> ?
+if :n bool, any, any -> ?
+constant_or_null :n any, any... -> ?
+"""
+
+/// Both sides get one type to be compared in, and the results of COALESCE and its kin have that of all of them.
+fn order_bind(mut f: Chosen, args: [Given]) fails { tables.Trouble } {
+    match f.name {
+        "constant_or_null" => { f.gives = f.args[0].clone(); return }
+        "=" | "<>" | "<" | "<=" | ">" | ">=" | "is_distinct_from" | "is_not_distinct_from" | "between" => {
+            let t = args[0].type.clone()
+            let g = args[0].clone()
+            for a in args[1..args.len()] { t = common_compare(g, a) ?? fail tables.Trouble { msg: "Binder Error: Cannot compare values of type ${g.type.text()} and type ${a.type.text()} - an explicit cast is required" }; g = Given { type: t.clone(), literal: g.literal && a.literal && t.kind == .Text } }
+            f.args = [t.clone() for _ in args]
+            f.gives = tables.of(.Bool)
+            return
+        }
+        _ => {}
+    }
+    let first: u64 = if f.name == "if" { 1 } else { 0 }
+    let g = args[first].clone()
+    for a in args[first + 1..args.len()] {
+        let t = (if f.name == "nullif" { common_compare(g, a) } else { common(g, a) }) ?? fail tables.Trouble { msg: "Binder Error: Cannot combine types of ${g.type.text()} and ${a.type.text()} - an explicit cast is required" }
+        g = Given { type: move t, literal: g.literal && a.literal, v: .None }
+    }
+    f.args = [if i < first { tables.of(.Bool) } else { g.type.clone() } for i in 0..args.len()]
+    f.gives = g.type.clone()
+}
+
+fn order_run(f: Chosen, args: [tables.Col], mut out: tables.Col, mut m: Moment) fails { tables.Trouble } {
+    match f.name {
+        "is_distinct_from" | "is_not_distinct_from" => return distinct_run(f.name == "is_not_distinct_from", args[0], args[1], mut out)
+        "is_null" | "is_not_null" => { let y: i64 = if f.name == "is_null" { 1 } else { 0 }; out.ints = [if args[0].type.kind == .Nothing || null_at(args[0], i) { y } else { 1 - y } for i in 0..out.n]; return }
+        "is_true" | "is_not_true" | "is_false" | "is_not_false" => {
+            let want: i64 = if f.name.ends_with("true") { 1 } else { 0 }
+            let not = f.name.starts_with("is_not")
+            out.ints = [if (!null_at(args[0], i) && int_at(args[0], i) == want) != not { 1 } else { 0 } for i in 0..out.n]
+            return
+        }
+        "greatest" | "least" | "coalesce" | "nullif" | "if" | "constant_or_null" => return choice(f.name, args, mut out)
+        _ => {}
+    }
+    out.nulls = mixed(if f.name == "between" { args[0..3] } else { args }, out.n)
+    match f.name {
+        "not" => ints1(args[0], mut out) { x => 1 - x }
+        "between" => {
+            // One of the two limits being NULL is no matter if the other one says no.
+            out.nulls = []
+            for i in 0..out.n {
+                let none = null_at(args[0], i)
+                let low: u8 = if none || null_at(args[1], i) { 2 } else if compare(args[0], i, args[1], i) == .Less { 0 } else { 1 }
+                let high: u8 = if none || null_at(args[2], i) { 2 } else if compare(args[0], i, args[2], i) == .Greater { 0 } else { 1 }
+                out.ints.push(if low == 1 && high == 1 { 1 } else { 0 })
+                if low != 0 && high != 0 && (low == 2 || high == 2) { out.mark(i) }
+            }
+        }
+        _ => compare_run(f.name, args[0], args[1], mut out)
+    }
+}
+
+/// Picks one of the arguments for every row.
+fn choice(name: str, args: [tables.Col], mut out: tables.Col) {
+    // All arguments behind each other, and which row of that is the answer.
+    let all = tables.Col.new(out.type.clone())
+    let from: Vec<u64> = []
+    let first: u64 = if name == "if" { 1 } else { 0 }
+    for a in args { from.push(all.n); if name == "if" && from.len() == 1 || (name == "constant_or_null" && from.len() > 1) { continue }; let rows: Vec<u32> = [i.to_u32() for i in 0..a.n]; all.take(a, rows) }
+    let none = all.n.to_u32()
+    all.push_null()
+    let rows: Vec<u32> = []
+    for i in 0..out.n {
+        let best: Option<u64> = .None
+        match name {
+            "if" => best = .Some(if !null_at(args[0], i) && int_at(args[0], i) != 0 { 1 } else { 2 })
+            "nullif" => if null_at(args[0], i) || null_at(args[1], i) || compare(args[0], i, args[1], i) != .Equal { best = .Some(0) }
+            "constant_or_null" => { best = .Some(0); for a in args[1..args.len()] { if null_at(a, i) { best = .None } } }
+            _ => for j in 0..args.len() {
+                if null_at(args[j], i) { continue }
+                if best is .Some(k) { if name == "coalesce" { break }; let c = compare(args[j], i, args[k], i); if c == (if name == "greatest" { .Greater } else { .Less }) { best = .Some(j) } } else { best = .Some(j) }
+            }
+        }
+        rows.push(if best is .Some(j) { (from[j] + at(args[j], i)).to_u32() } else { none })
+    }
+    let r = tables.Col.new(out.type.clone())
+    r.take(all, rows)
+    out = move r
+}

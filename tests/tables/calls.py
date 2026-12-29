@@ -13,8 +13,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DESK = sys.argv[1]
 LOUD = "-v" in sys.argv
 WORDS = [w for w in sys.argv[2:] if not w.startswith("-")]
-db = duckdb.connect()
-db.execute("set threads=1"); db.execute("set timezone='UTC'")
+def fresh():
+    global db
+    db = duckdb.connect()
+    db.execute("set threads=1"); db.execute("set timezone='UTC'")
+fresh()
 
 # Interesting values of every type, as text.
 WHOLE = {"TINYINT": 8, "SMALLINT": 16, "INTEGER": 32, "BIGINT": 64, "HUGEINT": 128}
@@ -80,7 +83,9 @@ class Case:
         names = ", ".join(["k"] + [f"v{i}" for i in range(len(s.types))])
         text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {s.expr} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
         try: got = db.execute(text).fetchall()
-        except Exception as e: return None, str(e).split("\n")[0]
+        except Exception as e:
+            if "FATAL" in str(e): fresh(); return None, "FATAL"
+            return None, str(e).split("\n")[0]
         return got[0][0] if got else "", [r[1] for r in got]
     def for_desk(s, rows):
         args = []
@@ -96,14 +101,17 @@ class Case:
         return json.dumps({"f": s.f, "to": s.to or "", "args": args, "n": len(rows), "groups": [], "all": 0})
 
 def desk(lines):
-    out = subprocess.run([DESK, "call"], input="\n".join(lines).encode(), stdout=subprocess.PIPE).stdout.decode().splitlines()
-    if len(out) != len(lines): print(f"FAIL the program stopped at: {lines[min(len(out), len(lines) - 1)][:300]}"); sys.exit(1)
+    out = subprocess.run([DESK, "call"], input="\n".join(lines).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().splitlines()
+    if len(out) != len(lines):
+        if len(lines) == 1: return [{"t": "", "v": [], "bad": "the program stopped"}]
+        half = len(lines) // 2
+        return desk(lines[:half]) + desk(lines[half:])
     return [json.loads(x) for x in out]
 
-def same(t, a, b):
+def same(t, a, b, near=1e-13):
     if a == b: return True
     if a is None or b is None: return False
-    if "DOUBLE" in t or "FLOAT" in t:
+    if "DOUBLE" in t or "FLOAT" in t or near > 1e-12 and "DECIMAL(38" in t:
         x, y = re.split(r"([-\w.+]+)", a), re.split(r"([-\w.+]+)", b)
         if len(x) != len(y): return False
         for u, v in zip(x, y):
@@ -111,7 +119,7 @@ def same(t, a, b):
             try: u, v = float(u), float(v)
             except ValueError: return False
             if math.isnan(u) and math.isnan(v): continue
-            if not math.isclose(u, v, rel_tol=1e-6 if "FLOAT" in t else 1e-13, abs_tol=1e-300): return False
+            if not math.isclose(u, v, rel_tol=1e-6 if "FLOAT" in t else near, abs_tol=1e-300): return False
         return True
     return False
 
@@ -134,6 +142,14 @@ def run(cases):
     again, lines = [], []
     for c, o in zip(cases, ours):
         c.bad = []
+        if c.duck[1] == "FATAL": print(f"    {c.name()}: the reference has stopped"); continue
+        if isinstance(c, Total):
+            if (c.duck[0] is None) != bool(o["bad"]): c.bad.append(f"{o['bad'] or o['v']} instead of {c.duck[1]}")
+            elif c.duck[0] is not None:
+                if c.duck[0] != o["t"]: c.bad.append(f"type {o['t']} instead of {c.duck[0]}")
+                elif len(c.duck[1]) != len(o["v"]): c.bad.append(f"{len(o['v'])} groups")
+                c.bad += [f"{a!r} instead of {b!r}" for a, b in zip(o["v"], c.duck[1]) if not same(c.duck[0], a, b, 1e-9)]
+            continue
         if c.f == "common":
             if (c.duck[0] or "") != o["t"]: c.bad.append(f"{o['t'] or 'nothing'} instead of {c.duck[0] or 'nothing'}")
             continue
@@ -150,6 +166,7 @@ def run(cases):
             if t is None:
                 if not o["bad"]: c.bad.append(f"{r}: {o['v']} instead of error {v}")
                 elif message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
+            elif o["bad"] and v[0] is None and None in [x for x, y in zip(r, c.types) if not y.startswith("=")] and "Conversion" in o["bad"]: pass  # it did not look at the other argument
             elif o["bad"]: c.bad.append(f"{r}: error {o['bad'][:150]!r} instead of {v[0]!r} {t}")
             elif t != o["t"]: c.bad.append(f"type {o['t']} instead of {t}")
             elif not same(t, o["v"][0], v[0]): c.bad.append(f"{r}: {o['v'][0]!r} instead of {v[0]!r}")
@@ -158,13 +175,50 @@ def message(m):
     if "-m" not in sys.argv: return m.split(":")[0]
     return re.sub(r"\s+", " ", m.split("\n")[0].split("when casting from source column")[0]).strip()
 
+class Total(Case):
+    """A function over many rows: once over all of them and once in groups."""
+    def __init__(s, group, f, types, rows, groups=0, inner=None):
+        super().__init__(group, f, types, rows)
+        s.groups = groups
+        rnd = random.Random(len(rows) + groups)
+        s.of = [rnd.randrange(groups) if groups else 0 for _ in rows]
+        if inner: s.expr = inner
+    def name(s): return ("grouped " if s.groups else "") + super().name()
+    def ask_duck(s, rows):
+        if len(rows) != len(s.rows): return None, "nothing to say about one row"
+        cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
+        body = ", ".join("(" + ", ".join([str(k), str(s.of[k])] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
+        names = ", ".join(["k", "g"] + [f"v{i}" for i in range(len(s.types))])
+        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT g, {s.expr} AS x FROM (SELECT k, g{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names})) GROUP BY g) ORDER BY g"
+        try: got = db.execute(text).fetchall()
+        except Exception as e:
+            if "FATAL" in str(e): fresh(); return None, "FATAL"
+            return None, str(e).split("\n")[0]
+        return got[0][0] if got else "", [r[1] for r in got]
+    def for_desk(s, rows):
+        x = json.loads(super().for_desk(rows))
+        there = sorted(set(s.of))
+        x["groups"] = [there.index(g) for g in s.of]
+        x["all"] = len(there)
+        return json.dumps(x)
+
 CASES = []
+def total(spec, group="total"):
+    names, takes = spec.split(": ", 1)
+    for f in names.split():
+        for w in takes.split(" | "):
+            types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
+            for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else list(V) if t == "ANY" else [t] for t in types]):
+                rnd = random.Random(7)
+                rows = [[None if t.startswith("=") else rnd.choice([None] + V[t]) for t in ts] for _ in range(30)]
+                for g in (0, 6): CASES.append(Total(group, f, list(ts), rows, g))
+
 def add(group, spec, most=60, rows=()):
     """`name name: TYPE, TYPE | TYPE` for a few functions with the same arguments. NUM and STAMP stand for all types of that kind."""
     names, takes = spec.split(": ", 1) if ": " in spec else (spec.rstrip(":"), "")
     for f in names.split():
         for w in takes.split(" | "):
-            types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
+            types = [t.strip() for t in re.split(r",\s*(?![^()]*\))(?![^\[\]]*\])(?=(?:[^']*'[^']*')*[^']*$)", w)] if w.strip() else []
             for ts in itertools.product(*[NUMBERS if t == "NUM" else STAMPS if t == "STAMP" else [t] for t in types]):
                 CASES.append(Case(group, f, list(ts), rows_of(ts, most, rows)))
 
@@ -195,20 +249,76 @@ for t in V:
         CASES.append(Case("cast try", "try_cast", [t], [[x] for x in [None] + V[t]], to=to))
         CASES.append(Case("common", "common", [t, to], [[None, None]], expr=f"CASE WHEN k IS NULL THEN c1 ELSE c0 END"))
 
+# Numbers.
+INTS = " | ".join(f"{t}, {t}" for t in list(WHOLE) + ["U" + t for t in WHOLE])
+DECS = "DECIMAL(4,2), DECIMAL(4,2) | DECIMAL(4,2), DECIMAL(18,3) | DECIMAL(9,0), DECIMAL(4,2) | DECIMAL(18,3), DECIMAL(18,3) | DECIMAL(38,10), DECIMAL(4,2)"
+add("math signs", f"+ - * // %: {INTS} | {DECS} | DOUBLE, DOUBLE | FLOAT, FLOAT", 81)
+add("math signs", "+ - * / //: NUM, NUM", 20)
+add("math signs", "+ - * %: NUM, =2 | NUM, =1.5 | =3, NUM | =200, NUM")
+add("math bits", f"& | xor << >>: {INTS}", 81)
+add("math bits", "& | xor: BIT, BIT"); add("math bits", "<< >>: BIT, =2 | BIT, =0"); add("math bits", "~: BIT | " + " | ".join(t for t in NUMBERS if t[-3:] == "INT" or t[-7:] == "INTEGER"))
+add("math bits", "bit_count: TINYINT | SMALLINT | INTEGER | BIGINT | HUGEINT | BIT")
+add("math", "- + abs sign trunc round: NUM"); add("math", "ceil floor: DOUBLE | FLOAT | DECIMAL(4,2) | DECIMAL(18,3) | DECIMAL(38,10) | INTEGER")
+add("math", "round trunc round_even: " + " | ".join(f"NUM, ={n}" for n in (0, 1, 2, -1, -2, 5)))
+add("math", "sqrt cbrt exp ln log log10 log2 gamma lgamma even degrees radians sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh: DOUBLE")
+add("math", "pow atan2 log fdiv fmod nextafter /: DOUBLE, DOUBLE", 200); add("math", "nextafter fmod: FLOAT, FLOAT")
+add("math", "factorial: INTEGER", rows=[["33"], ["34"], ["10"]]); add("math", "gcd lcm: BIGINT, BIGINT | HUGEINT, HUGEINT", 81); add("math", "binom: INTEGER, INTEGER", 81, [["60", "30"], ["200", "100"]])
+add("math", "isnan isinf isfinite signbit: DOUBLE | FLOAT"); add("math", "isinf isfinite: DATE | TIMESTAMP | TIMESTAMPTZ"); add("math", "decimal_division: DECIMAL(4,2), DECIMAL(18,3) | DECIMAL(4,2), DECIMAL(4,2), =3")
+# Comparisons.
+for t in V: add("order", f"= <> < <= > >= greatest least nullif: {t}, {t}", 50); CASES.append(Case("order", "is_not_distinct_from", [t, t], rows_of([t, t], 50), expr="c0 IS NOT DISTINCT FROM c1"))
+add("order", "= <: NUM, NUM", 20); add("order", "= < greatest coalesce: INTEGER, ='5' | VARCHAR, ='a' | DATE, ='2020-02-29' | DOUBLE, =1 | DECIMAL(4,2), =1.5")
+# Dates and times.
+SPANS = ["DATE", "TIME", "TIMETZ"] + STAMPS
+add("time signs", "+ -: " + " | ".join(f"{t}, INTERVAL" for t in SPANS), 60); add("time signs", "+: " + " | ".join(f"INTERVAL, {t}" for t in SPANS), 30)
+add("time signs", "+ -: INTERVAL, INTERVAL"); add("time signs", "-: DATE, DATE | TIMESTAMP, TIMESTAMP | TIMESTAMPTZ, TIMESTAMPTZ | INTERVAL"); add("time signs", "+ -: DATE, INTEGER | DATE, =5"); add("time signs", "+: DATE, TIME | TIME, DATE | DATE, TIMETZ")
+add("time signs", "* /: INTERVAL, DOUBLE | INTERVAL, =2 | INTERVAL, =0.1 | INTERVAL, BIGINT", 60)
+# Patterns.
+LIKES = ["", "%", "a", "a%", "%a", "%a%", "_", "__", "%_", "_%", "A%c", "%b%c%", "%🦆%", "_🦆%", "%\\_%", "H%o W%d", "h%", "%D", "%%", "%o_W%", "ä%ß", "a_c", "%a_c", "a_b%c"]
+GLOBS = ["", "*", "a", "a*", "*a*", "?", "[a-z]*", "[!a-z]*", "*[abc]", "H?llo*", "[A", "\\*", "*,*"]
+REGEX = ["", "a", "^a", "a$", "[a-z]+", "\\w+", "\\s", "(a)(b)?", "l+", ".", "^.*$", "(?i)h", "b|c", "[^a]", "\\d*", "x*", "(\\w)(\\w)", "\\bW", "a{2}", "[[:upper:]]", "\\pL+", "$", "(", "a**", "[", "\\", "(?P<n>o)"]
+def each_with(t, l): return [[a, b] for a in [None] + V[t] for b in [None] + l]
+for f in ("~~", "!~~", "~~*", "!~~*"): CASES.append(Case("pattern like", f, ["VARCHAR", "VARCHAR"], each_with("VARCHAR", LIKES)))
+for p in LIKES: add("pattern like", f"~~ ~~*: VARCHAR, ='{p}'")
+for e in ("\\", "", "a"): CASES.append(Case("pattern like", "like_escape", ["VARCHAR", "VARCHAR", f"='{e}'"], [r + [None] for r in each_with("VARCHAR", LIKES)]))
+CASES.append(Case("pattern glob", "~~~", ["VARCHAR", "VARCHAR"], each_with("VARCHAR", GLOBS)))
+for f in ("starts_with", "ends_with", "prefix", "suffix", "contains"): CASES.append(Case("pattern like", f, ["VARCHAR", "VARCHAR"], each_with("VARCHAR", ["", "a", "Hello", "c", "ß", "🦆"])))
+for p in REGEX:
+    add("pattern regex", f"regexp_matches regexp_full_match regexp_extract regexp_extract_all regexp_split_to_array: VARCHAR, ='{p}'"); add("pattern regex", f"regexp_replace: VARCHAR, ='{p}', ='<\\0>' | VARCHAR, ='{p}', ='-', ='g'"); add("pattern regex", f"regexp_matches: VARCHAR, ='{p}', ='i' | VARCHAR, ='{p}', ='l'")
+add("pattern regex", "regexp_extract regexp_extract_all: VARCHAR, ='(\\w)(\\w)', =1 | VARCHAR, ='(\\w)(\\w)', =2 | VARCHAR, ='(\\w)', =7"); add("pattern regex", "regexp_replace: VARCHAR, ='(\\w)(\\w)', ='\\2\\1', ='g' | VARCHAR, ='a', ='\\1' | VARCHAR, ='a', ='b', ='q'")
+CASES.append(Case("pattern regex", "regexp_matches", ["VARCHAR", "VARCHAR"], each_with("VARCHAR", REGEX[:22]))); add("pattern regex", "regexp_escape: VARCHAR")
+
+# Totals. Sums that are too large, and infinite dates, are errors in both.
+BASIC = "ANY"
+total("count any_value first last min max list string_agg mode histogram entropy: ANY")
+total("min max: ANY, =2", "total few"); total("arg_min arg_max arg_min_null arg_max_null arg_min_nulls_last arg_max_nulls_last: ANY, INTEGER | VARCHAR, ANY", "total arg"); total("arg_min arg_max: VARCHAR, INTEGER, =2 | INTEGER, DOUBLE, =3 | INTEGER, VARCHAR, =100", "total arg")
+total("sum avg product: TINYINT | SMALLINT | INTEGER | UINTEGER | BIGINT | UBIGINT | DOUBLE | FLOAT | DECIMAL(4,2) | DECIMAL(18,3) | DECIMAL(38,10) | BOOLEAN | HUGEINT | VARCHAR", "total sum")
+total("fsum favg geomean: DOUBLE | SMALLINT", "total sum"); total("weighted_avg: DOUBLE, UTINYINT | INTEGER, DOUBLE", "total sum"); total("avg: DATE | TIME | TIME_NS | TIMETZ | INTERVAL | STAMP", "total sum")
+total("count_if bool_and bool_or: BOOLEAN", "total bits"); total("bit_and bit_or bit_xor: " + " | ".join(t for t in V if t[-3:] == "INT" or t[-7:] == "INTEGER"), "total bits"); total("bitstring_agg: TINYINT, =-128, =127 | SMALLINT, =0, =5", "total bits")
+total("stddev stddev_pop var_samp var_pop sem skewness kurtosis kurtosis_pop: SMALLINT | TINYINT | DECIMAL(4,2)", "total spread"); total("corr covar_pop covar_samp regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy: TINYINT, SMALLINT", "total spread")
+total("median quantile_disc mad quantile_cont: ANY", "total quantile"); total("quantile_cont quantile_disc: NUM, =0.3 | DATE, =0.3 | TIMESTAMP, =0.75 | TIME, =0.5 | INTERVAL, =0.5 | VARCHAR, =0.5 | INTEGER, =-0.3 | DOUBLE, =1.0 | DOUBLE, =0.0", "total quantile"); total("histogram histogram_exact: INTEGER, =[0,5,100]::INTEGER[]", "total bins")
+total("json_group_array: ANY"); total("json_group_object: DATE, INTEGER")
+
 def main():
     todo = [c for c in CASES if not WORDS or any(w in c.group or w == c.f for w in WORDS)]
     groups, bad = {}, 0
     for i in range(0, len(todo), 500): run(todo[i:i + 500])
     for c in todo: groups.setdefault(c.group, []).append(c)
     for g, l in groups.items():
-        wrong = [c for c in l if c.bad and c.name() not in KNOWN]
+        wrong = [c for c in l if c.bad and not KNOWN.match(c.name())]
         bad += len(wrong)
         print(f"{'FAIL' if wrong else 'ok'} {g}: {sum(len(c.rows) for c in l)} rows in {len(l)} calls" + (f", {len(wrong)} differ" if wrong else ""))
         for c in wrong if LOUD else wrong[:5]:
-            for b in c.bad if LOUD else c.bad[:2]: print(f"    {c.name()} {b}"[:300])
+            for b in c.bad[:2]: print(f"    {c.name()} {b}"[:300].replace("\n", " "))
     sys.exit(1 if bad else 0)
 
-# What is different on purpose.
-KNOWN = set()
+# What is different on purpose, or because the reference does not agree with itself.
+KNOWN = [
+    r"(greatest|least)\((.*, )?(BIT|TIMETZ)",                 # does not go by its own `<` there
+    r"(grouped )?(min|max|median|quantile_disc|arg_\w+)\((.*, )?(BIT|TIMETZ)\b",
+    r"(grouped )?(median|mad|quantile_cont)\((TIMETZ|DATE|TIMESTAMP)",         # an infinite date in a median stops the reference
+    r"(grouped )?arg_(min|max)\(.*, =\d+\)",                  # which one of equal ones comes first
+    r"(grouped )?avg\(INTERVAL\)",                           # it adds the rest of the microseconds without dividing it
+]
+KNOWN = re.compile("|".join(KNOWN))
 
 main()

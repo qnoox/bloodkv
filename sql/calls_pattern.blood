@@ -1,0 +1,421 @@
+/// LIKE and its relatives, and regular expressions.
+namespace sql
+
+const PATTERN: str = """
+~~ like : text, text -> bool
+!~~ not_like : text, text -> bool
+~~* ilike : text, text -> bool
+!~~* not_ilike : text, text -> bool
+~~~ glob : text, text -> bool
+like_escape : text, text, text -> bool
+not_like_escape : text, text, text -> bool
+ilike_escape : text, text, text -> bool
+not_ilike_escape : text, text, text -> bool
+^@ starts_with prefix : text, text -> bool
+ends_with suffix : text, text -> bool
+regexp_matches ~ : text, text -> bool | text, text, text -> bool
+!~ : text, text -> bool
+regexp_full_match similar_to : text, text -> bool | text, text, text -> bool
+regexp_replace : text, text, text -> text | text, text, text, text -> text
+regexp_extract : text, text -> text | text, text, i32 -> text | text, text, text -> text | text, text, i32, text -> text | text, text, text[] -> ? | text, text, text[], text -> ?
+regexp_extract_all : text, text -> text[] | text, text, i32 -> text[] | text, text, i32, text -> text[] | text, text, text[] -> ? | text, text, text[], text -> ?
+regexp_split_to_array str_split_regex string_split_regex : text, text -> text[] | text, text, text -> text[]
+regexp_escape : text -> text
+"""
+
+/// With names for the groups the answer is a STRUCT.
+fn pattern_bind(mut f: Chosen, args: [Given]) fails { tables.Trouble } {
+    let names = match args[2].v { .Some(v) => match v { .Many { v } => v.clone(), _ => fail tables.Trouble { msg: "Binder Error: Group specification field must be a list" } }, _ => fail tables.Trouble { msg: "Binder Error: Group specification field must be a constant list" } }
+    let v: Vec<tables.Field> = []
+    for x in names { match x { .Text { v: t } => v.push(tables.Field { name: std.text.from_utf8_lossy(t), type: tables.of(.Text) }), _ => fail tables.Trouble { msg: "Binder Error: NULL group name in ${f.name}" } } }
+    if v.len() == 0 { fail tables.Trouble { msg: "Binder Error: Group name list must be non-empty" } }
+    for i in 0..v.len() { for j in 0..i { if v[i].name == v[j].name { fail tables.Trouble { msg: "Binder Error: Duplicate group name \"${v[i].name}\" in ${f.name}" } } } }
+    f.gives = if f.name == "regexp_extract_all" { tables.list(tables.record(move v)) } else { tables.record(move v) }
+}
+
+/// A pattern that is none is found before there are any rows.
+fn pattern_check(f: Chosen, args: [Given]) fails { tables.Trouble } {
+    if !f.name.starts_with("regexp") && f.name != "!~" || f.name == "regexp_escape" { return }
+    let least: u64 = if f.name == "regexp_replace" { 3 } else { 2 }
+    let how = ""
+    if args.len() > least && args[args.len() - 1].v is .Some(v) { if v is .Text { v: t } { how = std.text.from_utf8_lossy(t) } }
+    if args[1].v is .Some(v) { if v is .Text { v: t } {
+        let k = compiled(std.text.from_utf8_lossy(t), how)?
+        if args.len() > 2 && args[2].v is .Some(g) { if g is .Int { v: x } { if x < 0 || x > 9 { fail tables.Trouble { msg: "Invalid Input Error: Group index must be between 0 and 9!" } }; if f.name == "regexp_extract_all" && x.to_u64() > k.groups { fail tables.Trouble { msg: "Invalid Input Error: Pattern has ${k.groups} groups. Cannot access group $x" } } } }
+    } }
+}
+
+fn pattern_run(f: Chosen, args: [tables.Col], mut out: tables.Col, mut m: Moment) fails { tables.Trouble } {
+    match f.name {
+        "~~" | "!~~" | "~~*" | "!~~*" | "like_escape" | "not_like_escape" | "ilike_escape" | "not_ilike_escape" => like_run(args, f.name.starts_with("!") || f.name.starts_with("not"), f.name.ends_with("*") || (f.name.find("ilike") catch { _ => 99 }) < 9, mut out)?
+        "~~~" => each(mut out) { o, i => o.ints.push(if glob(text_at(args[0], i), text_at(args[1], i)) { 1 } else { 0 }) }
+        "^@" => each(mut out) { o, i => let x = text_at(args[0], i); let y = text_at(args[1], i); o.ints.push(if x.len() >= y.len() && x[0..y.len()].eq(y) { 1 } else { 0 }) }
+        "ends_with" => each(mut out) { o, i => let x = text_at(args[0], i); let y = text_at(args[1], i); o.ints.push(if x.len() >= y.len() && x[x.len() - y.len()..x.len()].eq(y) { 1 } else { 0 }) }
+        "regexp_escape" => each(mut out) { o, i =>
+            let from = o.data.len()
+            for c in text_at(args[0], i) { if c < 128 && c != '_' && !is_word_byte(c) { o.data.push_byte('\\') }; o.data.push_byte(c) }
+            given(mut o, from)
+        }
+        _ => regex_run(f, args, mut out, mut m)?
+    }
+}
+
+// LIKE
+
+/// A pattern taken apart at its `%`. Each piece has its bytes, and which of them stand for any character (`_`).
+struct Like { pieces: Vec<(Vec<u8>, Vec<bool>, bool)>, open: bool, close: bool, bytes: Vec<u8> }
+
+fn like_of(p: [u8], escape: Option<u8>) -> Like fails { tables.Trouble } {
+    let l = Like { pieces: [], open: false, close: false, bytes: [] }
+    let b: Vec<u8> = []
+    let any: Vec<bool> = []
+    let some = false
+    let i: u64 = 0
+    let last = false
+    while i < p.len() {
+        let c = p[i]
+        last = false
+        if escape is .Some(e) { if c == e { i += 1; if i >= p.len() { fail tables.Trouble { msg: "Syntax Error: Like pattern must not end with escape character!" } }; b.push(p[i]); any.push(false); i += 1; continue } }
+        if c == '%' {
+            if b.len() == 0 && l.pieces.len() == 0 { l.open = true }
+            if b.len() > 0 { l.pieces.push((b.clone(), any.clone(), some)); b.clear(); any.clear(); some = false }
+            last = true
+        } else { b.push(c); any.push(c == '_'); if c == '_' { some = true } }
+        i += 1
+    }
+    l.close = last
+    if b.len() > 0 { l.pieces.push((move b, move any, some)) }
+    l
+}
+
+/// Behind the piece if it is at `p`.
+fn piece_at(d: [u8], p: u64, x: (Vec<u8>, Vec<bool>, bool)) -> Option<u64> {
+    let n = x.0.len()
+    if !x.2 { return if p + n <= d.len() && d[p..p + n].eq(x.0) { .Some(p + n) } else { .None } }
+    let q = p
+    for i in 0..n {
+        if q >= d.len() { return .None }
+        if x.1[i] { q += 1; while q < d.len() && d[q] & 0xc0 == 0x80 { q += 1 } } else { if d[q] != x.0[i] { return .None }; q += 1 }
+    }
+    .Some(q)
+}
+
+fn Like.fits(l: Like, d: [u8]) -> bool {
+    let n = l.pieces.len()
+    if n == 0 { return d.len() == 0 || l.open }
+    let p: u64 = 0
+    let i: u64 = 0
+    if !l.open { p = piece_at(d, 0, l.pieces[0]) ?? return false; i = 1; if n == 1 && !l.close { return p == d.len() } }
+    // The last one has to be at the end, the others as early as they can be.
+    let stop = if l.close { n } else { n - 1 }
+    while i < stop { p = piece_find(d, p, l.pieces[i]) ?? return false; i += 1 }
+    if l.close { return true }
+    let last: view (Vec<u8>, Vec<bool>, bool) = l.pieces[n - 1]
+    if !last.2 { return d.len() >= p + last.0.len() && d[d.len() - last.0.len()..d.len()].eq(last.0) }
+    // As many characters from the end as the piece has.
+    let chars: u64 = 0
+    for c in last.0 { if c & 0xc0 != 0x80 { chars += 1 } }
+    let q = d.len()
+    while chars > 0 && q > p { q -= 1; if d[q] & 0xc0 != 0x80 { chars -= 1 } }
+    chars == 0 && piece_at(d, q, last) is .Some(e) && e == d.len()
+}
+
+/// Behind the first place from `p` on where the piece is.
+fn piece_find(d: [u8], p: u64, x: (Vec<u8>, Vec<bool>, bool)) -> Option<u64> {
+    let n = x.0.len()
+    if !x.2 { let r = find_in(d, p, x.0) ?? return .None; return .Some(r + n) }
+    let q = p
+    while q < d.len() { if piece_at(d, q, x) is .Some(e) { return .Some(e) }; q += 1; while q < d.len() && d[q] & 0xc0 == 0x80 { q += 1 } }
+    .None
+}
+
+/// Where `x` is in `d` from `p` on.
+fn find_in(d: [u8], p: u64, x: [u8]) -> Option<u64> {
+    let n = x.len()
+    if n == 0 { return .Some(p) }
+    if p + n > d.len() { return .None }
+    // For little ones the preparations of the fast search take longer than the search.
+    if d.len() - p < 64 {
+        let c = x[0]
+        let end = d.len() - n
+        let i = p
+        while i <= end { if d[i] == c && d[i..i + n].eq(x) { return .Some(i) }; i += 1 }
+        return .None
+    }
+    let end = d.len() - n + 1
+    let r = regex.fast_lit_find_from(d, p, end, x, regex.fast_lit_pair_new(x))
+    if r >= end { .None } else { .Some(r) }
+}
+
+/// Which rows have `x` somewhere: through the bytes of all rows at once if they lie one after the other, as they mostly do.
+fn contain_run(a: tables.Col, x: [u8], yes: i64, mut out: tables.Col) {
+    let n = out.n
+    out.ints = Vec.filled(n, 1 - yes)
+    if x.len() == 0 { for y in mut out.ints { y = yes }; return }
+    let in_order = a.n == n && n > 1
+    let at: u32 = 0
+    if in_order { for p in a.spans { if p.len > 0 { if p.at < at { in_order = false; break }; at = p.at + p.len } } }
+    if !in_order { for i in 0..n { if find_in(text_at(a, i), 0, x) is .Some(_) { out.ints[i] = yes } }; return }
+    let d = a.data.view_of()
+    let pair = regex.fast_lit_pair_new(x)
+    let end = if d.len() < x.len() { 0 } else { d.len() - x.len() + 1 }
+    let p: u64 = 0
+    let i: u64 = 0
+    while p < end {
+        let r = regex.fast_lit_find_from(d, p, end, x, pair)
+        if r >= end { return }
+        while i < n && a.spans[i].at.to_u64() + a.spans[i].len.to_u64() < r + x.len() { i += 1 }
+        if i >= n { return }
+        if a.spans[i].at.to_u64() <= r { out.ints[i] = yes; i += 1; if i >= n { return } }
+        p = std.num.max(r + 1, a.spans[i].at.to_u64())
+    }
+}
+
+fn like_run(args: [tables.Col], not: bool, fold: bool, mut out: tables.Col) fails { tables.Trouble } {
+    let yes: i64 = if not { 0 } else { 1 }
+    let l: Option<Like> = .None
+    if args[0].n > 1 && args[1].n == 1 && !fold && args.len() == 2 {
+        let one = like_of(args[1].text(0), .None)?
+        if one.open && one.close && one.pieces.len() == 1 && !one.pieces[0].2 { contain_run(args[0], one.pieces[0].0, yes, mut out); return }
+        l = .Some(move one)
+    }
+    let was: Vec<u8> = []
+    let low = std.bytes.Bytes.new()
+    each(mut out) { o, i =>
+        let p = text_at(args[1], i)
+        if l is .None || (args[1].n > 1 && !p.eq(was)) {
+            let e: Option<u8> = if args.len() > 2 { let t = text_at(args[2], i); if t.len() > 1 { fail tables.Trouble { msg: "Syntax Error: Invalid escape string. Escape string must be empty or one character." } }; if t.len() == 1 { .Some(t[0]) } else { .None } } else { .None }
+            was = std.slice.to_vec(p)
+            if fold { let t = std.bytes.Bytes.new(); lower_into(p, mut t); l = .Some(like_of(t, e)?) } else { l = .Some(like_of(p, e)?) }
+        }
+        let d = text_at(args[0], i)
+        let fits = if l is .Some(x) { if fold { low.clear(); lower_into(d, mut low); x.fits(low) } else { x.fits(d) } } else { false }
+        o.ints.push(if fits { yes } else { 1 - yes })
+    }
+}
+
+/// `*`, `?` and `[a-z]`, `[!a]`; a backslash takes the meaning from what follows.
+fn glob(d: [u8], p: [u8]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while i < d.len() {
+        let next = if j < p.len() && p[j] != '*' { glob_one(d, i, p, j) } else { Option<(u64, u64)>.None }
+        if next is .Some(t) { i = t.0; j = t.1; continue }
+        if j < p.len() && p[j] == '*' { while j < p.len() && p[j] == '*' { j += 1 }; if j == p.len() { return true }; star = .Some((i, j)); continue }
+        // Back to the last star, which takes one more.
+        let (a, b) = star ?? return false
+        star = .Some((a + 1, b))
+        i = a + 1
+        j = b
+    }
+    while j < p.len() && p[j] == '*' { j += 1 }
+    j == p.len()
+}
+
+/// One character of the text and one part of the pattern.
+fn glob_one(d: [u8], i: u64, p: [u8], j: u64) -> Option<(u64, u64)> {
+    let after = i + 1
+    while after < d.len() && d[after] & 0xc0 == 0x80 { after += 1 }
+    match p[j] {
+        '?' => .Some((after, j + 1))
+        '[' => {
+            let k = j + 1
+            let not = k < p.len() && p[k] == '!'
+            if not { k += 1 }
+            let found = false
+            let first = true
+            while k < p.len() && (p[k] != ']' || first) {
+                first = false
+                let low = p[k]
+                if k + 2 < p.len() && p[k + 1] == '-' && p[k + 2] != ']' { if d[i] >= low && d[i] <= p[k + 2] { found = true }; k += 3 } else { if d[i] == low { found = true }; k += 1 }
+            }
+            if k >= p.len() || found == not { .None } else { .Some((i + 1, k + 1)) }
+        }
+        _ => { let c = if p[j] == '\\' && j + 1 < p.len() { p[j + 1] } else { p[j] }; if d[i] == c { .Some((i + 1, if p[j] == '\\' && j + 1 < p.len() { j + 2 } else { j + 1 })) } else { .None } }
+    }
+}
+
+// Regular expressions
+
+/// A compiled one is kept for the next rows, and in the moment for the next batches.
+pub struct Kept { pattern: str, how: str, m: regex.Matcher, groups: u64 }
+
+/// The options as letters: c and i for the case, s so that the point matches the end of a line, l for a plain text, and g.
+fn compiled(pattern: str, how: str) -> Kept fails { tables.Trouble } {
+    let flags = "s"
+    let plain = false
+    flags = ""
+    let letters: [u8] = how
+    let bytes: [u8] = pattern
+    for c in letters { match c { 'i' => flags = "i$flags", 'c' | 'g' => {}, 's' => flags = "s$flags", 'l' => plain = true, 'm' | 'n' | 'p' => {}, ' ' | '\t' => {}, _ => fail tables.Trouble { msg: "Invalid Input Error: Unrecognized Regex option ${std.text.from_utf8_lossy([c])}" } } }
+    let text = if plain { let o = std.bytes.Bytes.new(); for c in bytes { if c < 128 && !is_word_byte(c) { o.push_byte('\\') }; o.push_byte(c) }; std.text.from_utf8_lossy(o) } else { pattern.clone() }
+    text = ascii_classes(text)
+    let whole = if flags.is_empty() { text.clone() } else { "(?$flags)$text" }
+    let m = regex.Matcher.compile(whole, regex.CompileOptions {}) catch { regex.Refused { why, .. } => fail tables.Trouble { msg: "Invalid Input Error: $why: $pattern" } }
+    Kept { pattern: pattern.clone(), how: how.clone(), groups: m.capture_names().len(), m: move m }
+}
+
+/// `\w`, `\d` and `\s` are only about ASCII in DuckDB's language of patterns, and about all letters in the one here.
+fn ascii_classes(p: str) -> str {
+    let d: [u8] = p
+    let o = std.bytes.Bytes.new()
+    let inside = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' && i + 1 < d.len() {
+            let x = d[i + 1]
+            let set = match x | 32 { 'w' => "0-9A-Za-z_", 'd' => "0-9", 's' => "\\t\\n\\f\\r ", _ => "" }
+            i += 2
+            if set.is_empty() || (inside && x < 'a') { o.push_byte(c); o.push_byte(x); continue }
+            if !inside { o.push_str(if x < 'a' { "[^" } else { "[" }) }
+            o.push_str(set)
+            if !inside { o.push_byte(']') }
+            continue
+        }
+        if c == '[' && !inside { inside = true; o.push_byte(c); i += 1; if i < d.len() && d[i] == '^' { o.push_byte('^'); i += 1 }; if i < d.len() && d[i] == ']' { o.push_byte(']'); i += 1 }; continue }
+        // [:alpha:] and the like
+        if c == '[' && inside && i + 1 < d.len() && d[i + 1] == ':' { while i < d.len() && d[i] != ']' { o.push_byte(d[i]); i += 1 }; if i < d.len() { o.push_byte(']'); i += 1 }; continue }
+        if c == ']' { inside = false }
+        o.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(o)
+}
+
+/// Where the matcher for this pattern is among those that are kept.
+fn kept(pattern: [u8], how: [u8], mut m: Moment) -> u64 fails { tables.Trouble } {
+    for i in 0..m.kept.len() { let q: [u8] = m.kept[i].pattern; let h: [u8] = m.kept[i].how; if q.eq(pattern) && h.eq(how) { return i } }
+    let k = compiled(std.text.from_utf8_lossy(pattern), std.text.from_utf8_lossy(how))?
+    if m.kept.len() >= 64 { m.kept.clear() }
+    m.kept.push(move k)
+    m.kept.len() - 1
+}
+
+fn regex_run(f: Chosen, args: [tables.Col], mut out: tables.Col, mut m: Moment) fails { tables.Trouble } {
+    let name = f.name
+    let n = args.len()
+    let group: i64 = 0
+    // The options are the last argument, if it is a text that is neither the pattern nor the replacement.
+    let least: u64 = if name == "regexp_replace" { 3 } else { 2 }
+    let how: Option<u64> = if n > least && args[n - 1].type.kind == .Text { .Some(n - 1) } else { .None }
+    let numbered = n > 2 && args[2].type.kind == .I32
+    let global = false
+    let none: Vec<u8> = []
+    let work = regex.Scratch.new()
+    let last: Option<u64> = .None
+    let fixed = args[1].n == 1 && (how is .None || args[n - 1].n == 1)
+    let full = std.bytes.Bytes.new()
+    each(mut out) { o, i =>
+        let d = text_at(args[0], i)
+        if last is .None || !fixed {
+            let h = if how is .Some(j) { text_at(args[j], i) } else { none.view_of() }
+            global = has(h, 'g')
+            if global && name != "regexp_replace" { fail tables.Trouble { msg: "Invalid Input Error: Option 'g' (global replace) is only valid for regexp_replace" } }
+            let p = text_at(args[1], i)
+            let k = if name == "regexp_full_match" { full.clear(); full.push_str("^(?:"); full.push_bytes(p); full.push_str(")\\z"); kept(full, h, mut m)? } else { kept(p, h, mut m)? }
+            last = .Some(k)
+            work = m.kept[k].m.scratch()
+        }
+        let r: view Kept = m.kept[last ?? 0]
+        match name {
+            "regexp_matches" | "regexp_full_match" => o.ints.push(if r.m.is_match_bytes_at_scratch(d, 0, mut work) { 1 } else { 0 })
+            "!~" => o.ints.push(if r.m.is_match_bytes_at_scratch(d, 0, mut work) { 0 } else { 1 })
+            "regexp_replace" => { room(o, d.len())?; let from = o.data.len(); regex_replace(r, d, text_at(args[2], i), global, mut work, mut o.data)?; given(mut o, from) }
+            "regexp_extract" => {
+                if o.type.kind == .Struct {
+                    let c = if r.m.find_bytes_at_scratch(d, 0, mut work) is .Some(s) { r.m.captures_bytes_span_scratch(d, s, mut work) } else { Option<regex.Captures>.None }
+                    for j in 0..o.kids.len() { o.kids[j].push_text(if c is .Some(x) { part_of(x, d, j + 1) } else { none.view_of() }) }
+                    return
+                }
+                let g = if numbered { int_at(args[2], i) } else { 0 }
+                if g < 0 || g > 9 { fail tables.Trouble { msg: "Invalid Input Error: Group index must be between 0 and 9!" } }
+                if r.m.find_bytes_at_scratch(d, 0, mut work) is .Some(s) {
+                    if g == 0 { give(mut o, d[s.lo..s.hi]) } else if r.m.captures_bytes_span_scratch(d, s, mut work) is .Some(c) { give(mut o, part_of(c, d, g.to_u64())) } else { give(mut o, none) }
+                } else { give(mut o, none) }
+            }
+            "regexp_extract_all" => {
+                let g = if numbered { int_at(args[2], i) } else { 0 }
+                let rec = o.type.kids[0].type.kind == .Struct
+                if g < 0 || g > 9 { fail tables.Trouble { msg: "Invalid Input Error: Group index must be between 0 and 9!" } }
+                let from = o.kids[0].n
+                let p: u64 = 0
+                while p <= d.len() {
+                    let s = r.m.find_bytes_at_scratch(d, p, mut work) ?? break
+                    if rec {
+                        if r.m.captures_bytes_span_scratch(d, s, mut work) is .Some(c) { for j in 0..o.kids[0].kids.len() { o.kids[0].kids[j].push_text(part_of(c, d, j + 1)) }; o.kids[0].grow() }
+                    } else if g == 0 { o.kids[0].push_text(d[s.lo..s.hi]) } else if r.m.captures_bytes_span_scratch(d, s, mut work) is .Some(c) { o.kids[0].push_text(part_of(c, d, g.to_u64())) }
+                    p = if s.hi > s.lo { s.hi } else { step(d, s.hi) }
+                }
+                o.spans.push(tables.Part { at: from.to_u32(), len: (o.kids[0].n - from).to_u32() })
+            }
+            _ => {
+                let from = o.kids[0].n
+                let p: u64 = 0
+                let begun: u64 = 0
+                while p <= d.len() {
+                    let s = r.m.find_bytes_at_scratch(d, p, mut work) ?? break
+                    if s.hi == s.lo { if s.lo >= d.len() { break }; let e = step(d, s.lo); if s.lo == begun { if e >= d.len() { break }; o.kids[0].push_text(d[begun..e]); begun = e; p = e; continue } }
+                    o.kids[0].push_text(d[begun..s.lo])
+                    begun = s.hi
+                    p = if s.hi > s.lo { s.hi } else { step(d, s.hi) }
+                }
+                o.kids[0].push_text(d[begun..d.len()])
+                o.spans.push(tables.Part { at: from.to_u32(), len: (o.kids[0].n - from).to_u32() })
+            }
+        }
+    }
+}
+
+fn is_word_byte(c: u8) -> bool { tables.digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') }
+fn part_of(c: regex.Captures, d: [u8], g: u64) -> [u8] from { d } { if c.group(g) is .Some(s) { d[s.0..s.1] } else { d[0..0] } }
+/// Behind the character at `p`.
+fn step(d: [u8], p: u64) -> u64 { let q = p + 1; while q < d.len() && d[q] & 0xc0 == 0x80 { q += 1 }; q }
+
+/// `\1` in the replacement is what the first group has found, `\0` all of it.
+fn regex_replace(r: Kept, d: [u8], by: [u8], global: bool, mut work: regex.Scratch, mut o: std.bytes.Bytes) fails { tables.Trouble } {
+    let groups = has(by, '\\')
+    if groups {
+        for i in 0..by.len() { if by[i] == '\\' && (i == 0 || by[i - 1] != '\\') && i + 1 < by.len() && tables.digit(by[i + 1]) && (by[i + 1] - '0').to_u64() > r.groups { fail tables.Trouble { msg: "Invalid Input Error: Invalid replacement string for regexp_replace: Rewrite schema requests ${by[i + 1] - '0'} matches, but the regexp only has ${r.groups} parenthesized subexpressions." } } }
+    }
+    let p: u64 = 0
+    let copied: u64 = 0
+    // Where the last match ended: no empty one counts there.
+    let ended: Option<u64> = .None
+    while p <= d.len() {
+        let s = r.m.find_bytes_at_scratch(d, p, mut work) ?? break
+        if s.lo == s.hi && ended == .Some(s.lo) { if p >= d.len() { break }; p = step(d, p); continue }
+        o.push_bytes(d[copied..s.lo])
+        if !groups { o.push_bytes(by) } else {
+            let c = r.m.captures_bytes_span_scratch(d, s, mut work)
+            let i: u64 = 0
+            while i < by.len() {
+                if by[i] == '\\' && i + 1 < by.len() { let x = by[i + 1]; if tables.digit(x) { if x == '0' { o.push_bytes(d[s.lo..s.hi]) } else if c is .Some(y) { o.push_bytes(part_of(y, d, (x - '0').to_u64())) } } else { o.push_byte(x) }; i += 2 } else { o.push_byte(by[i]); i += 1 }
+            }
+        }
+        copied = s.hi
+        if !global { break }
+        if s.hi > s.lo { p = s.hi; ended = .Some(s.hi) } else { if s.hi >= d.len() { break }; p = step(d, s.hi); ended = .None }
+    }
+    o.push_bytes(d[copied..d.len()])
+}
+
+/// The code of the character at `p`, which is moved behind it.
+@inline
+fn char_at(d: [u8], mut p: u64) -> u32 {
+    let c = d[p].to_u32()
+    if c < 0x80 { p += 1; return c }
+    let n: u64 = if c < 0xe0 { 2 } else if c < 0xf0 { 3 } else { 4 }
+    if p + n > d.len() { p = d.len(); return 0xfffd }
+    let x = if n == 2 { c & 31 } else if n == 3 { c & 15 } else { c & 7 }
+    for i in 1..n { x = (x << 6) | (d[p + i] & 63).to_u32() }
+    p += n
+    x
+}
+
+/// Small letters. Every character becomes one character.
+fn lower_into(d: [u8], mut o: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < d.len() { let c = d[i]; if c < 128 { o.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); i += 1 } else { let x = char_at(d, mut i); push_char(mut o, std.text.lower_char(std.text.Char.check(x) ?? continue)) } }
+}
