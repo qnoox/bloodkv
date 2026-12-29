@@ -34,7 +34,7 @@ The folder is the server's. Close it here and start `bloodkv --dir` on it, or th
 
 ## Python
 
-[`examples/embed/bloodkv.py`](../examples/embed/bloodkv.py) is a binding in 100 lines, on nothing but `ctypes`:
+`pip install bloodkv`, from the first release on. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
 
 ```python
 from bloodkv import BloodKV
@@ -49,10 +49,10 @@ Other languages take about as much: anything that can call C can do this.
 
 ## Browsers, Node, Bun, Deno and the edge
 
-`make wasm` builds `build/bloodkv.wasm`, which imports nothing, and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it:
+`npm install bloodkv`, from the first release on, with types for TypeScript. Or `make wasm`, which builds `build/bloodkv.wasm` and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it. The module imports nothing.
 
 ```js
-import { open } from "./bloodkv.mjs";
+import { open } from "bloodkv";                     // or "./bloodkv.mjs"
 
 const db = await open();
 db("SET", "hello", "world", "EX", 60);

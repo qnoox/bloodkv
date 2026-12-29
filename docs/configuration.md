@@ -75,6 +75,8 @@ docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
 
 ## With systemd
 
+The [packages for Linux](install.md#without-building) bring a service along. If you install by hand, [`bloodkv.service`](../packages/linux/bloodkv.service) is a good start: it gives the server its data, its settings and the network, and nothing else. The shortest one that works:
+
 ```ini
 [Service]
 ExecStart=/usr/local/bin/bloodkv --dir %S/bloodkv

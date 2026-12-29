@@ -3,6 +3,8 @@
 ## Next
 
 - **Builds for every Linux.** `make portable` makes one for everything since Ubuntu 18.04, Debian 10 and RHEL 8, and `make static` a single file that needs nothing at all, for Alpine and empty containers. Before, glibc 2.34 was needed. [Which one to take](docs/install.md)
+- **Packages.** Every release comes with a `.deb`, an `.rpm`, a Homebrew formula and [an install script](docs/install.md#without-building), and with packages for Python and JavaScript that have the engine inside.
+- `examples/embed/bloodkv.py` takes the library that is next to it, not one from the folder where somebody happens to be.
 - The container image is 25 MB instead of 83, and there is one for ARM.
 - `bloodkv cli --alive` for health checks: 0 as soon as the server answers, whatever it says.
 - Built with Blood 0.0.26.

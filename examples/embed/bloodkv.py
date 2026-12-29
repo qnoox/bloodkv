@@ -14,12 +14,10 @@ class Error(Exception):
 
 
 def _load():
-    names = [os.environ.get("BLOODKV_LIB"), "libbloodkv.so", "libbloodkv.dylib"]
     here = os.path.dirname(os.path.abspath(__file__))
-    for n in filter(None, names):
-        for p in (n, os.path.join(here, n)):
-            if os.path.exists(p): return ctypes.CDLL(os.path.abspath(p))
-    raise ImportError("libbloodkv is not here: build it, or say where it is with BLOODKV_LIB")
+    for p in (os.environ.get("BLOODKV_LIB"), os.path.join(here, "libbloodkv.so"), os.path.join(here, "libbloodkv.dylib")):
+        if p and os.path.exists(p): return ctypes.CDLL(os.path.abspath(p))
+    raise ImportError("libbloodkv is not next to %s: build it, or say where it is with BLOODKV_LIB" % __file__)
 
 
 class BloodKV:

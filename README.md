@@ -50,6 +50,20 @@ redis-cli                                       # works just as well
 curl localhost:6379/set/hello/world             # and so does this
 ```
 
+<details><summary>Without building it yourself, from the first release on</summary>
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
+brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv && brew install bloodkv
+sudo apt install ./bloodkv_0.1.0_amd64.deb      # or the .rpm: a service, with systemd
+npm install bloodkv                             # inside your program, no server
+pip install bloodkv
+```
+
+[More about installing](docs/install.md)
+
+</details>
+
 <details><summary>With Docker</summary>
 
 ```sh

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every test there is, or those named.
 #
-#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients]
+#   tests/run.sh path/to/bloodkv [unit] [behave] [embed] [crash] [fuzz] [valkey] [valkey-tls] [sentinel] [clients] [packages]
 #
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
@@ -14,10 +14,11 @@
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
+#   packages npm, pip, .deb, .rpm, Homebrew and the install script: made, installed and tried
 set -u
 cd "$(dirname "$0")/.." || exit 2
 bin=$(realpath "$1") || exit 2; shift
-parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel clients)
+parts=("$@"); [ ${#parts[@]} -gt 0 ] || parts=(unit behave embed crash fuzz valkey valkey-tls sentinel clients packages)
 out=build/tests; mkdir -p "$out"
 bad=()
 say() { printf '\n\033[1m%s\033[0m\n' "$1"; }
@@ -83,6 +84,7 @@ sentinel() {
   echo "encrypted:"; TLS=1 tests/valkey/sentinel.sh "$bin"
 }
 clients() { tests/clients/run.sh "$bin"; }
+packages() { make -s lib wasm && tests/packages.sh "$bin"; }
 
 for p in "${parts[@]}"; do say "$p"; "$p" || bad+=("$p"); done
 say "$([ ${#bad[@]} -eq 0 ] && echo "all of it passed: ${parts[*]}" || echo "FAILED: ${bad[*]}")"

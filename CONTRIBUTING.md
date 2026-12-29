@@ -81,6 +81,7 @@ You cannot break much without noticing: the tests kill servers, fill disks, comp
 | scripts | `lua/` | `blood test lua` |
 | takeover | `sentinel/` | `blood test sentinel`, `tests/run.sh build/bloodkv sentinel` |
 | the dashboard | `web/` | `make` puts it into the binary |
+| packages, `install.sh` | `tools/pack.py`, `packages/` | `tests/run.sh build/bloodkv packages` |
 
 [docs/internals.md](docs/internals.md) explains how it fits together.
 
@@ -99,6 +100,16 @@ For a command:
 ## Style
 
 Look around and do the same. Short names, few comments, and those say why. Text for users is plain: what happened, and what they can do.
+
+## Making a release
+
+1. Write the new number into `server/state.blood`, and as a heading over what is new into `CHANGELOG.md`.
+2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`. [`release.yml`](.github/workflows/release.yml) builds and tests for Linux and macOS, tries the packages, and puts everything on the release page: archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image and brings the Homebrew formula up to date.
+
+PyPI and npm have to know once that this repository may publish there. No password is kept anywhere; GitHub vouches for the workflow.
+
+- **PyPI**: *Your account → Publishing → Add a new pending publisher*: project `bloodkv`, this repository, workflow `release.yml`, environment `pypi`. Then set the variable `PYPI` to `yes` here (Settings → Secrets and variables → Actions → Variables).
+- **npm**: the first version goes there by hand, `npm publish bloodkv-0.1.0.tgz --access public`, with the file from the release page. After that: *Settings* of the package *→ Trusted publisher*: this repository, workflow `release.yml`, environment `npm`. Then set the variable `NPM` to `yes`.
 
 ## Something else
 

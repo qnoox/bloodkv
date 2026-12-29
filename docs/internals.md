@@ -77,3 +77,4 @@ There, every field, member or item is one block. Hash tables are flat and open-a
 | `valkey` | The test suite of Valkey 8.0.6, and `valkey-tls` the same with every connection encrypted |
 | `sentinel` | The tests Valkey has for its Sentinel, with BloodKV on both sides |
 | `clients` | Client libraries in eight languages, and a shell |
+| `packages` | npm, pip, `.deb`, `.rpm`, Homebrew and the install script: made, installed and tried, the services with a real systemd |
