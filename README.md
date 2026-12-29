@@ -34,7 +34,7 @@ BloodKV is a database in one 5 MB file. Every Redis client can talk to it, and s
 
 ## Start
 
-On Linux or macOS, on any 64-bit ARM or x86 processor, with the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
+On Linux or macOS, on any 64-bit ARM or x86 processor ([Windows](docs/install.md#windows) is new, and so far only tried with Wine), with the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv
@@ -276,10 +276,10 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | You have | You could |
 |---|---|
 | **Ten minutes** | Run it with a program of yours, and [say how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml). Give the [issues](https://github.com/qnoox/bloodkv/issues) you care about a thumbs-up |
-| **A machine I do not have** | [Windows](https://github.com/qnoox/bloodkv/issues/3), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
+| **A machine I do not have** | [Windows](docs/install.md#windows), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [Windows](https://github.com/qnoox/bloodkv/issues/3), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
+| **A weekend** | [Search](https://github.com/qnoox/bloodkv/issues/5), [clustering](https://github.com/qnoox/bloodkv/issues/25) |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).

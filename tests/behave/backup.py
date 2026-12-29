@@ -139,7 +139,7 @@ def test_a_folder_gets_everything():
     names = sorted(os.listdir(os.path.join(to, one[0])))
     assert any(n.startswith("snap-") for n in names) and any(n.startswith("log-") for n in names), names
     eq([n for n in names if n.endswith(".tmp")], [])
-    eq(os.stat(os.path.join(to, one[0], names[0])).st_mode & 0o777, 0o600)
+    if not rig.WINDOWS: eq(os.stat(os.path.join(to, one[0], names[0])).st_mode & 0o777, 0o600)
     said = run("backup", "--list", to)
     assert "any moment from" in said and "%d files" % len(names) in said, said
 

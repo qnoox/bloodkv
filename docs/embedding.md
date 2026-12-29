@@ -13,7 +13,7 @@ The server is one way to use the engine. It also comes without: as a C library t
 
 ## The C library
 
-`make lib` builds `build/libbloodkv.so` (`.dylib` on macOS) and `build/bloodkv.h`. Five functions:
+`make lib` builds `build/libbloodkv.so` (`.dylib` on macOS) and `build/bloodkv.h`. [On Windows](install.md#windows) it is `bloodkv.dll`. Five functions:
 
 ```c
 uint64_t bkv_open (const uint8_t *dir, size_t n, uint32_t flags, uint64_t *why);

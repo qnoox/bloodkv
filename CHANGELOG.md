@@ -2,6 +2,7 @@
 
 ## Next
 
+- **Windows.** The server, `bloodkv cli`, all the tools and the C library run there, on the same files, with the same commands, and as a replica or primary of servers on Linux and macOS. TLS and encrypted files work with the DLLs of OpenSSL 3. So far it has only been tried with Wine, not on Windows itself, and a few things are different. [How to get it, and what to know](docs/install.md#windows)
 - **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
 - **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.
 - When `port` and `tls-port` change places while the server runs, whoever connected at that very moment could be taken for an unencrypted client.

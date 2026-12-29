@@ -7,6 +7,7 @@
 | Linux with glibc 2.27 or newer: Ubuntu 18.04, Debian 10, RHEL 8, Amazon Linux 2023 and everything later | `make portable` | Full speed, and TLS and [encrypted files](encryption.md) with the OpenSSL of the system |
 | Any other Linux: Alpine, an empty container, a small device, something very old | `make static` | One file that needs nothing at all. No [TLS](tls.md), no [encrypted files](encryption.md), and changes cost 10 to 30 % more processor time, because memory is managed by musl instead of glibc |
 | A Mac with Apple silicon | `make` | |
+| Windows 10, 11 or Server 2019 and newer, on x86 | [these commands](#windows) | New, see what is different there |
 | The machine you build on | `make CPU=native` | Uses all that its processor can do |
 
 Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for one kind.
@@ -42,7 +43,46 @@ sudo dnf install ./bloodkv-0.1.0-1.x86_64.rpm && sudo systemctl enable --now blo
 
 It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its settings are in `/etc/bloodkv/bloodkv.conf` and its data in `/var/lib/bloodkv`, which stays there when the package goes.
 
+**Windows**: the `.zip` of the release, with `bloodkv.exe` in it. [More](#windows)
+
 **Inside your program**: `pip install bloodkv` or `npm install bloodkv`. [What that is](embedding.md)
+
+## Windows
+
+```powershell
+.\bloodkv.exe --dir C:\bloodkv
+.\bloodkv.exe cli set hello world
+```
+
+Commands, files and protocols are the same as everywhere: a data folder can be moved between Windows, Linux and macOS, and servers can follow each other across them. Ctrl+C, Ctrl+Break and closing the window stop the server as `SIGTERM` does elsewhere, with everything written down. If Windows says that `vcruntime140.dll` is missing, install Microsoft's [Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). Most machines have it.
+
+What is different:
+
+| | |
+|---|---|
+| **TLS**, [encrypted files](encryption.md), and backups over HTTPS | They need the two files of OpenSSL 3, `libssl-3-x64.dll` and `libcrypto-3-x64.dll`: next to `bloodkv.exe`, or where the installer of OpenSSL puts them, `C:\Program Files\OpenSSL-Win64`. With OpenSSL 3.2 or newer, the certificates that Windows trusts are trusted here, too. With an older one, name a file in `tls-ca-cert-file` or `s3-ca-cert-file` |
+| **Other addresses while it runs** | From one address to all of them, or back, only together with another port. Otherwise the answer is an error and everything stays as it was. After a restart any address will do |
+| **A restart** | Windows keeps an address until everybody has hung up who was connected to the server before. If somebody does not, that takes up to two minutes. The new server says so and waits. If another program listens there, it stops right away, as everywhere |
+| **Who may read the files** | Whoever may read the folder. Elsewhere they are for one user alone, so choose one that belongs to you |
+| **Memory** | What has become free stays with the server until Windows needs it, so it looks larger in the Task Manager than it is |
+| **Many clients** | There is no `io_uring` and nothing like it. A few hundred connections are no trouble, for many thousands take Linux |
+| **Not there** | `unixsocket`, `cli -s` and `daemonize yes`, which say so. Let the Task Scheduler start a server that is to run all the time. The programs a Sentinel calls have to be `.exe` files |
+
+In a config file, write `dir C:/bloodkv` or `dir C:\bloodkv`. Between quotation marks a backslash has to be there twice.
+
+**To build it**, you need the [Blood toolchain](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), Clang 16 or newer with `lld-link`, the Build Tools for Visual Studio with C++ and a Windows SDK, and Python 3:
+
+```powershell
+git clone https://github.com/qnoox/bloodkv; cd bloodkv
+python tools/gen_web.py
+$env:BLOOD_CPU = "x86-64"       # for every processor
+blood build server.main --lto thin -o build/bloodkv.exe
+blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o build/bloodkv.dll    # the C library
+```
+
+`tests/windows.sh`, in Git Bash, does the same and runs the tests that make sense there.
+
+**How well tried is it?** So far only with [Wine](https://www.winehq.org), on x86-64: a program built on Linux for Windows went through the tests of the server, thousands of random commands next to Valkey, full disks and kills, with servers on Linux as replicas and primaries. **Nobody has run it on Windows itself yet**, nor built it there with the commands above, nor on Windows for ARM. What Wine cannot show is how Ctrl+Break and closing the window end it, how fast it is, and what a crash of the whole machine does to the files. Try it before you trust it with something, and please [tell how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml).
 
 ## Container
 

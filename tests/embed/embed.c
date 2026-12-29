@@ -73,7 +73,9 @@ int main(int argc, char **argv) {
     CHECK(bkv_sync(db) == 0 && bkv_close(db) == 0);
     db = bkv_open(TEXT(argv[1]), 1, &rest);
     CHECK(db && !strcmp(ask("GET kept\r\n"), "$3\r\nyes\r\n") && bkv_close(db) == 0);
-    CHECK(!bkv_open(TEXT("/proc/no/such/place"), 0, &rest) && bkv_take(rest, out, sizeof out) > 0);
+    /* a folder in a file */
+    snprintf((char *)out, sizeof out, "%s/lock/folder", argv[1]);
+    CHECK(!bkv_open(TEXT((char *)out), 0, &rest) && bkv_take(rest, out, sizeof out) > 0);
     printf("%d checks\n", checks);
     return 0;
 }
