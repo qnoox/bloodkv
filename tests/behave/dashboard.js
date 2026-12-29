@@ -47,7 +47,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   eq(await cmd("EXISTS", "line"), 0, "a key can be deleted, and its past stays");
 
   // Job queues and locks. Each step has a time of its own, so that the timeline can be asked for it.
-  const pick = async (k) => { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); }, cells = async (s = "#view tbody tr") => (await p.locator(s).allInnerTexts()).map((x) => x.split("\t").map((y) => y.trim()).filter(Boolean));
+  const pick = async (k) => { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); }, cells = async (s = "#view tbody tr") => (await p.evaluate((s) => [...document.querySelectorAll(s)].map((e) => e.innerText), s)).map((x) => x.split("\t").map((y) => y.trim()).filter(Boolean));
   await cmd("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await cmd("QPOP", "mail"); await cmd("QNACK", "mail", "j1"); await cmd("QPUSH", "mail", "to bob", "ID", "j2"); await cmd("QPOP", "mail", "VISIBILITY", "3500000");
   await cmd("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await cmd("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
   await p.press("#pattern", "Enter"); await seen("#list-note", "10 keys");
