@@ -81,6 +81,6 @@ if (!db("DBSIZE")) for (const cmd of [
   ["LOCK", "deploy", "ann", 600000], ["QPUSH", "mail", '{"to":"ann"}', "PRIORITY", 2], ["QPUSH", "mail", '{"to":"bo"}', "DELAY", 60000],
 ]) { await serve(0, cmd); await pause(4); }
 
-const s = document.createElement("script");
-s.src = "./app.js";
-document.body.append(s);
+// Nobody answers questions in SQL about keys here: only files, and tables made of them.
+self.BLOODKV_ALONE = true;
+for (const name of ["app", "plot", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s); }

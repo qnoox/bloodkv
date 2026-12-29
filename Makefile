@@ -45,10 +45,11 @@ build/bloodkv.wasm: $(SRC)
 	@cp wasm/bloodkv.mjs build/
 
 # the dashboard on top of the WebAssembly module: a page that needs no server
-playground: wasm
+playground: wasm build/sql.wasm.gz
 	@mkdir -p build/playground
-	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/logo.svg build/playground/
-	@sed -e 's|"/\([a-z]*\.[a-z]*\)"|"./\1"|g' -e 's|<script src="./app.js">|<script type="module" src="./play.js">|' \
+	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/bench.js web/bench.css web/plot.js web/engine.js web/logo.svg build/playground/
+	@gzip -dc build/sql.wasm.gz > build/playground/sql.wasm
+	@sed -e 's|"/\([a-z]*\.[a-z]*\)"|"./\1"|g' -e 's|<script src="./app.js">|<script type="module" src="./play.js">|' -e '/<script src="\.\/\(plot\|bench\)\.js">/d' \
 	  -e 's|<title>BloodKV|&, in your browser|' -e 's|^  </nav>|    <a href="https://github.com/qnoox/bloodkv">What is this?</a>\n&|' web/index.html > build/playground/index.html
 
 server/look.blood: $(wildcard web/*) tools/gen_web.py

@@ -1,7 +1,7 @@
 "use strict";
 // The workbench: questions in SQL about dropped files, tables and the keys of this server.
 
-const bench = { tabs: [], at: 0, wait: new Map(), no: 0, files: new Map(), tables: [], keys: [], cols: new Map(), past: [], busy: false, open: new Set(["files", "tables", "keys"]) };
+const bench = { alone: self.BLOODKV_ALONE, tabs: [], at: 0, wait: new Map(), no: 0, files: new Map(), tables: [], keys: [], cols: new Map(), past: [], busy: false, open: new Set(["files", "tables", "keys"]) };
 /** What should still be there tomorrow. */
 const stored = (k, or) => { try { return JSON.parse(localStorage.getItem("bloodkv." + k)) ?? or; } catch { return or; } };
 const store = (k, v) => { try { localStorage.setItem("bloodkv." + k, JSON.stringify(v)); } catch { } };
@@ -11,14 +11,14 @@ const store = (k, v) => { try { localStorage.setItem("bloodkv." + k, JSON.string
 function engine() {
   if (bench.ready) return bench.ready;
   bench.flag = self.crossOriginIsolated ? new SharedArrayBuffer(4) : null;
-  const w = bench.worker = new Worker("/engine.js");
+  const w = bench.worker = new Worker("engine.js");
   w.onmessage = ({ data: { id, v, e, dead } }) => {
     const p = bench.wait.get(id); bench.wait.delete(id);
     if (dead) restart();
     if (e !== undefined) p?.no(new Error(e)); else p?.yes(v);
   };
   w.onerror = () => restart();
-  bench.ready = send("start", { module: "/sql.wasm", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
+  bench.ready = send("start", { module: "sql.wasm", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
   bench.ready.catch(() => { bench.ready = null; });
   return bench.ready;
 }
