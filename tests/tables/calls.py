@@ -79,19 +79,7 @@ class Case:
         xs = [n + (t[1:] if t.startswith("=") else f"c{i}") for i, (t, n) in enumerate(zip(types, s.names))]
         s.expr = expr or (f"{f.upper()}({xs[0]} AS {to})" if to else sql_of(f, xs))
     def name(s): return f"{s.f}({', '.join(n + t for n, t in zip(s.names, s.types))})" + (f" -> {s.to}" if s.to else "")
-    def ask_duck(s, rows, soft=False):
-        x = f"TRY({s.expr})" if soft else s.expr
-        cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
-        body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
-        names = ", ".join(["k"] + [f"v{i}" for i in range(len(s.types))])
-        text = f"SELECT typeof(x), x::VARCHAR FROM (SELECT k, {x} AS x FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k"
-        try: got = db.execute(text).fetchall()
-        except Exception as e:
-            if "FATAL" in str(e): fresh(); return None, "FATAL"
-            if soft: return None, []
-            return None, str(e).split("\n")[0]
-        s.duck_type = got[0][0] if got else ""
-        return s.duck_type, [r[1] for r in got]
+    def ask_duck(s, rows, soft=False): return ask_all([s], rows, soft)[0]
     def for_desk(s, rows):
         args = []
         for i, t in enumerate(s.types):
@@ -107,6 +95,23 @@ class Case:
             else: args.append({"t": t, "v": [r[i] for r in rows], "lit": False})
             args[-1]["t"] = s.names[i] + args[-1]["t"]
         return json.dumps({"f": s.f, "to": s.to or "", "args": args, "n": len(rows), "groups": [], "all": 0})
+
+def ask_all(cases, rows, soft=False):
+    """What the reference says to calls with the same arguments: in one query, or in smaller ones if that is an error."""
+    s = cases[0]
+    cols = [f"CAST(v{i} AS {t}) AS c{i}" for i, t in enumerate(s.types) if not t.startswith("=")]
+    body = ", ".join("(" + ", ".join([str(k)] + [q(x) for x in r]) + ")" for k, r in enumerate(rows))
+    names = ", ".join(["k"] + [f"v{i}" for i in range(len(s.types))])
+    calls = ", ".join(f"TRY({c.expr}) AS x{i}" if soft else f"{c.expr} AS x{i}" for i, c in enumerate(cases))
+    shown = ", ".join(f"typeof(x{i}), x{i}::VARCHAR" for i in range(len(cases)))
+    try: got = db.execute(f"SELECT {shown} FROM (SELECT k, {calls} FROM (SELECT k{''.join(', ' + c for c in cols)} FROM (VALUES {body}) t({names}))) ORDER BY k").fetchall()
+    except Exception as e:
+        if "FATAL" in str(e): fresh()
+        half = len(cases) // 2
+        if half: return ask_all(cases[:half], rows, soft) + ask_all(cases[half:], rows, soft)
+        return [(None, "FATAL" if "FATAL" in str(e) else [] if soft else str(e).split("\n")[0])]
+    for i, c in enumerate(cases): c.duck_type = got[0][2 * i] if got else ""
+    return [(c.duck_type, [r[2 * i + 1] for r in got]) for i, c in enumerate(cases)]
 
 def desk(lines):
     out = subprocess.run([DESK, "call"], input="\n".join(lines).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode().splitlines()
@@ -147,8 +152,14 @@ def bare(t): return re.sub(r'"(\w+)"', r'\1', t)  # the reference puts quotes ar
 def run(cases):
     """All rows of a case at once; and, when that is an error, each row for itself."""
     lines, where = [], []
+    alike = {}
     for c in cases:
-        c.duck = c.ask_duck(c.rows)
+        if isinstance(c, Total): c.duck = c.ask_duck(c.rows)
+        else: alike.setdefault(str((c.types, c.rows)), []).append(c)
+    for l in alike.values():
+        for i in range(0, len(l), 16):
+            for c, x in zip(l[i:i + 16], ask_all(l[i:i + 16], l[0].rows)): c.duck = x
+    for c in cases:
         lines.append(c.for_desk(c.rows))
     ours = desk(lines)
     again, lines = [], []
@@ -169,17 +180,27 @@ def run(cases):
             if bare(c.duck[0]) != bare(o["t"]): c.bad.append(f"type {o['t']} instead of {c.duck[0]}")
             for r, a, b in zip(c.rows, o["v"] if len(o["v"]) == len(c.rows) else o["v"] * len(c.rows), c.duck[1]):
                 if not same(c.duck[0], a, b) and not (c.f in ('list_distinct', 'map_from_entries') and a and b and sorted(a) == sorted(b)): c.bad.append(f"{r}: {a!r} instead of {b!r}")
-        elif c.duck[0] is None and o["bad"] and message(c.duck[1]) == message(o["bad"]) and "Binder" in o["bad"]: pass
+        elif c.duck[0] is None and o["bad"] and message(c.duck[1]) == message(o["bad"]) and ("Binder" in o["bad"] or "Unimplemented" in o["bad"] and "Unimplemented" in c.duck[1]): pass
         else:
             for r in c.rows: again.append((c, r)); lines.append(c.for_desk([r]))
     if lines:
-        last = None
-        for (c, r), o in zip(again, desk(lines)):
-            # What TRY gives for all rows at once is enough for the rows without an error. Of the others some are asked for one by one, with -a all.
-            if c is not last: last, left, soft = c, 4, dict(zip(map(tuple, c.rows), c.ask_duck(c.rows, True)[1] or [])) if "-a" not in sys.argv else {}
-            if (v := soft.get(tuple(r))) is not None: t, v = c.duck_type, [v]
-            elif not left and (o["bad"] or o["v"] == [None]): continue
-            else: left -= left > 0; t, v = c.ask_duck([r])
+        last, all_ours = None, {}
+        for (c, r), o in zip(again, ours := desk(lines)): all_ours.setdefault(id(c), []).append((r, bool(o["bad"])))
+        for (c, r), o in zip(again, ours):
+            # The rows without an error here must have none there: one question for all of them. The others must have one, which
+            # TRY cannot tell from NULL; the first of them is asked for alone, and all rows with -a.
+            if c is not last:
+                last, left, known = c, 1, {}
+                good, bad = [[x for x, b in all_ours[id(c)] if b == w] for w in (False, True)]
+                if "-a" not in sys.argv:
+                    t, v = c.ask_duck(good) if good else ("", [])
+                    known = {tuple(x): y for x, y in zip(good, v)} if t is not None else {}
+                    if t is None: left = len(c.rows)
+                    if bad: known.update((tuple(x), y) for x, y in zip(bad, c.ask_duck(bad, True)[1]) if y is not None)
+                else: left = len(c.rows)
+            if tuple(r) in known: t, v = c.duck_type, [known[tuple(r)]]
+            elif not left: continue
+            else: left -= 1; t, v = c.ask_duck([r])
             if t is None:
                 if not o["bad"]: c.bad.append(f"{r}: {o['v']} instead of error {v}")
                 elif message(v) and message(v) != message(o["bad"]): c.bad.append(f"{r}: message {o['bad'][:150]!r} instead of {v[:150]!r}")
