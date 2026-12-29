@@ -3,7 +3,7 @@ namespace desk
 
 /// What is known by a number. Files are opened for each read and closed again: that is a small part of what a large
 /// read takes, several threads can do it at once, and nothing is left open.
-pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>> }
+pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>>, m: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>> }
 
 struct Paper {
     path: str
@@ -12,10 +12,23 @@ struct Paper {
     time: i64       // when it was changed, to notice when that happens again
     own: bool       // it is ours, and still being written
     far: bool = false // `path` is an address
+    mem: Option<u64> = .None    // it is only here, in `m`
+    held: Option<u64> = .None   // or a part of a table in a server
 }
 
-pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]) } }
-pub fn Drawer.close(move d: Drawer) { let Drawer { v } = move d; std.sync.Shared.release_mutex(move v) }
+pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]), m: std.sync.Shared.new_mutex([]) } }
+pub fn Drawer.close(move d: Drawer) { let Drawer { v, m } = move d; std.sync.Shared.release_mutex(move v); std.sync.Shared.release_mutex(move m) }
+pub fn Drawer.share(d: Drawer) -> Drawer { Drawer { v: d.v.share(), m: d.m.share() } }
+
+/// Lays bytes ready as a file, or a part of a table that the server has.
+fn Drawer.lay(d: Drawer, held: Option<u64>, len: u64, move b: Vec<u8>) -> u64 {
+    if held.is_some() { return d.put(Paper { path: "", size: len, inode: 0, time: 0, own: false, held }) }
+    let size = b.len()
+    let i = std.sync.Shared.with_mutex(d.m) { mut m => m.push(std.bytes.Bytes.from_vec(move b)); m.len() - 1 }
+    d.put(Paper { path: "", size, inode: 0, time: 0, own: true, mem: .Some(i) })
+}
+/// Forgets all that is only in the memory.
+fn Drawer.clear(d: Drawer) { std.sync.Shared.with_mutex(d.m) { mut m => for b in mut m { b = std.bytes.Bytes.new() } } }
 
 /// What went wrong, for people.
 pub fn told(e: std.sys.IoError) -> str {
@@ -70,13 +83,28 @@ pub fn Drawer.keep(d: Drawer, file: u64, path: str) needs { std.sys.Fs } fails {
     } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
 }
 
+fn Drawer.write_mem(d: Drawer, i: u64, at: u64, data: [u8]) {
+    std.sync.Shared.with_mutex(d.m) { mut m =>
+        if at >= m[i].len() { while m[i].len() < at { m[i].push_byte(0) }; m[i].push_bytes(data); return }
+        // Writers come back to the first bytes, if at all.
+        let old = std.mem.replace(mut m[i], std.bytes.Bytes.new())
+        let b = std.bytes.Bytes.with_capacity(old.len() + data.len())
+        b.push_bytes(old.view_range(0, at))
+        b.push_bytes(data)
+        if b.len() < old.len() { b.push_bytes(old.view_range(b.len(), old.len())) }
+        m[i] = move b
+    }
+}
+
 /// Removes a new file that nobody wants any more.
-pub fn Drawer.drop(d: Drawer, file: u64) needs { std.sys.Fs } { if (try d.look(file)) is .Ok(p) { if p.own { let _ = try std.sys.Fs.remove(p.path) } } }
+pub fn Drawer.drop(d: Drawer, file: u64) needs { std.sys.Fs } { if (try d.look(file)) is .Ok(p) { if p.mem is .Some(i) { std.sync.Shared.with_mutex(d.m) { mut m => m[i] = std.bytes.Bytes.new() } } else if p.own { let _ = try std.sys.Fs.remove(p.path) } } }
 
 pub layer tables.Files.Disk(d: Drawer): tables.Files needs { std.sys.Fs, Far } {
     fn size(file: u64) -> u64 fails { tables.Trouble } { d.look(file)?.size }
     fn read(file: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } {
         let p = d.look(file)?
+        if p.mem is .Some(i) { std.sync.Shared.with_mutex(d.m) { mut m => if at < m[i].len() { out.push_bytes(m[i].view_range(at, std.num.min(at.saturating_add(n), m[i].len()))) } }; return }
+        if p.held is .Some(i) { if at < p.size { Far.held(i, at, std.num.min(n, p.size - at), mut out)? }; return }
         if p.far { if at < p.size { Far.read(p.path, at, std.num.min(n, p.size - at), mut out)? }; return }
         let same = true
         try {
@@ -95,6 +123,7 @@ pub layer tables.Files.Disk(d: Drawer): tables.Files needs { std.sys.Fs, Far } {
     fn write(file: u64, at: u64, data: [u8]) fails { tables.Trouble } {
         let p = d.look(file)?
         if !p.own { fail tables.Trouble { msg: "${p.path} is only open for reading" } }
+        if p.mem is .Some(i) { d.write_mem(i, at, data); std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = std.num.max(v[file].size, at + data.len()) }; return }
         try {
             let fd = std.sys.Fs.open(p.path, .ReadWrite)?
             let done = try { let i: u64 = 0; while i < data.len() { i += std.sys.Fs.write_at(fd, at + i, data[i..data.len()])? } }

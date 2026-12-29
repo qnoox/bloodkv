@@ -23,7 +23,7 @@ like 'logs/2026-*.csv', s3://bucket/path and https://. Keys are tables with keys
 zset(), list(), set(), stream(), series() and fields()."
 
 /// Everything that lasts from one question to the next.
-struct Shell { base: sql.Base, room: desk.Room, r: Remote, out: Printer, style: Style, all: bool, screen: bool, told: bool }
+struct Shell { base: sql.Base, room: desk.Room, held: std.sync.Shared<std.sync.Mutex<Held>>, r: Remote, out: Printer, style: Style, all: bool, screen: bool, told: bool }
 
 pub fn run_sql(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, Crypt } fails { engine.Bad } {
     let style: Option<Style> = .None
@@ -47,9 +47,12 @@ pub fn run_sql(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, Crypt }
     let far = Buckets.new(conf, std.sys.temp_dir())
     far.proxy = proxy_env()
     let screen = std.sys.Stdio.is_tty(1)
+    // Only a server has tables to hold on to. This one is empty.
+    let zero: [u8; 16] = [0; 16]
+    let db = engine.Db.new(1, 1, std.crypto.SipKey.from_bytes(zero), 1)
     let base = sql.Base.new()
     base.memory(roomy())
-    let s = Shell { base: move base, room: desk.Room.new(desk.Gate { spare: std.sys.temp_dir() }, true), r, out: Printer.new(.Table, 0, 0), style: style ?? .Table, all, screen, told: false }
+    let s = Shell { base: move base, room: desk.Room.new(desk.Gate { spare: std.sys.temp_dir() }, true), held: std.sync.Shared.new_mutex(Held {}), r, out: Printer.new(.Table, 0, 0), style: style ?? .Table, all, screen, told: false }
     let code: u8 = 0
     provide { desk.Far.Buckets(far) } { provide { tables.Files.Disk(s.room.d) } {
         try {
@@ -57,31 +60,34 @@ pub fn run_sql(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks, Crypt }
             if s.r.rest.len() > 0 {
                 let params: Vec<(str, tables.Value, tables.Type)> = []
                 for j in 1..s.r.rest.len() { params.push(("$j", .Text { v: engine.own(s.r.rest[j]) }, tables.of(.Text))) }
-                s.run(far, s.r.rest[0].clone(), params)?
-            } else if std.sys.Stdio.is_tty(0) { s.talk(far) } else {
+                s.run(far, db, s.r.rest[0].clone(), params)?
+            } else if std.sys.Stdio.is_tty(0) { s.talk(far, db) } else {
                 let d = try { std.sys.Stdio.read_all_bytes(1_073_741_824)? } catch { std.sys.IoError { .. } => fail wrong("cannot read what should be asked") }
                 if !std.bytes.is_valid_utf8(d) { fail wrong("what should be asked is not UTF-8") }
-                s.run(far, std.text.from_utf8_lossy(d), [])?
+                s.run(far, db, std.text.from_utf8_lossy(d), [])?
             }
         } catch { tables.Trouble { msg } => { let _ = try std.sys.Stdio.write_err_bytes("$msg\n"); code = 1 } }
     } }
-    let Shell { room, .. } = move s
+    let Shell { room, held, .. } = move s
     room.close()
+    db.close()
+    std.sync.Shared.release_mutex(move held)
     far.close()
     code
 }
 
-/// Writes the keys that rows have become.
-fn Shell.write_keys(s: Shell, t: Batched) needs { std.sys.Host, Crypt } fails { tables.Trouble } {
-    if t.n == 0 { return }
+/// Writes the keys that rows have become. Answers what the last command said.
+fn Shell.write_keys(s: Shell, t: Batched) -> Vec<u8> needs { std.sys.Host, Crypt } fails { tables.Trouble } {
+    if t.n == 0 { return [] }
     let bad = ""
+    let last: Vec<u8> = []
     try {
         let l = link(s.r)?
         let done = try {
             let from: u64 = 0
             for (end, n) in t.cuts {
                 l.send(t.d.view_of()[from..end])?
-                for _ in 0..n { let x = l.hear()?; if bad.is_empty() && x.len() > 0 && (x[0] == '-' || x[0] == '!') { bad = line_of(x) } }
+                for _ in 0..n { let x = l.hear()?; if bad.is_empty() && x.len() > 0 && (x[0] == '-' || x[0] == '!') { bad = line_of(x) }; last = move x }
                 from = end
                 if bad.len() > 0 { break }
             }
@@ -90,6 +96,7 @@ fn Shell.write_keys(s: Shell, t: Batched) needs { std.sys.Host, Crypt } fails { 
         done?
     } catch { engine.Bad { msg } => bad = msg.clone() }
     if bad.len() > 0 { fail wrong(bad) }
+    last
 }
 
 fn Shell.printer(s: Shell) -> Printer needs { std.sys.Host } {
@@ -100,39 +107,59 @@ fn Shell.printer(s: Shell) -> Printer needs { std.sys.Host } {
     Printer.new(.Table, if cols < 20 { 80 } else { cols }, if s.all { 0 } else { 40 })
 }
 
-fn Shell.run(mut s: Shell, far: Buckets, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
-    for one in desk.split_sql(text).0 { s.ask(far, one, params)? }
+fn Shell.run(mut s: Shell, far: Buckets, db: engine.Db, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
+    for one in desk.split_sql(text).0 { s.ask(far, db, one, params)? }
 }
 
 /// One statement.
-fn Shell.ask(mut s: Shell, far: Buckets, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
+fn Shell.ask(mut s: Shell, far: Buckets, db: engine.Db, text: str, params: [(str, tables.Value, tables.Type)]) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } fails { tables.Trouble } {
     let wishes: Vec<desk.Wish> = []
-    let asked = false
+    let asked = s.base.stays(text) || s.room.speaks_of(text)
+    let tries: u64 = 0
+    let away = ""
+    let called = false
     loop {
         let cell = std.sync.Mutex.new(Taker { g: Gathered { fields: [], b: [], n: 0, most: 0, said: false }, p: [s.printer()] })
         let told = Batched.shared(1 << 40)
         // Exactly the layers that the server has, one in the other: else everything that SQL consists of would be in the program twice.
-        let r = try { provide { desk.Far.Batched(far, told) } { provide { tables.Files.Disk(s.room.d) } { provide { sql.Data.Room(s.room), sql.Answer.Taker(cell) } { s.base.run(text, params)? } } } }
+        let r = try { provide { desk.Far.Batched(far, told, db, s.held) } { provide { tables.Files.Disk(s.room.d) } { provide { sql.Data.Room(s.room), sql.Answer.Taker(cell) } { s.base.run(text, params)? } } } }
+        let key = s.room.drafted()
+        let over = true
         let p = std.sync.Mutex.into_inner(move cell).p[0]
         let t = Batched.taken(move told)
         let new = s.room.wishes()
         if new.len() == 0 {
-            if r.is_ok() { r = try { s.write_keys(t)? } }
-            if r.is_ok() { p.end(); say_bytes(p.o) }
+            if r.is_ok() { r = try { let last = s.write_keys(t)?; if key.is_some() && last == b":0\r\n".to_vec() { over = false } } }
+            if r.is_ok() && over { p.end(); say_bytes(p.o) }
             s.room.tidy()
+            // Then the server may have the table that is not here.
+            if away.len() > 0 && r is .Err(e) { if e.msg.starts_with("Catalog Error") { fail wrong("${e.msg}\nNo server was asked: $away") } }
             r?
-            return
+            if over { if key is .Some(k) { s.tidy(k) }; return }
+            // Others have changed the table first: once more, with how it is now.
+            tries += 1
+            if tries == TRIES { fail wrong(SLOWER) }
+            std.sys.Clock.sleep(std.time.Duration { ns: (tries * 1_000_000).to_i64() })
+            if wishes.is_empty() { continue }
         }
         s.room.tidy()
         for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
         // Maybe the server can answer all of it.
-        if !asked {
+        for w in new { if w.name == "tables" { asked = true } }
+        // Where there is no server, there are only the tables that are here.
+        let own = !wishes.any({ w => !w.of_tables() })
+        if own && !called { called = true; let l = try { link(s.r)?.close() }; if l is .Err(engine.Bad { msg }) { away = msg.clone() } }
+        if !asked && away.is_empty() {
             asked = true
             if s.forward(text, params)? is .Some(g) { let q = s.printer(); q.begin(g.fields); for b in g.b { q.rows(b) }; q.end(); say_bytes(q.o); return }
         }
-        let got = s.fetch(desk.request_for(wishes), true)?
+        if away.len() > 0 && own { s.room.keep_nothing(wishes)?; continue }
+        let r = try { s.fetch(desk.request_for(wishes), true)? }
+        // It wants a password, and for lists and names that nobody knows that is no reason to stop.
+        if own && r is .Err(e) { if e.msg.starts_with("NOAUTH") { away = e.msg.clone(); s.room.keep_nothing(wishes)?; continue } }
+        let got = r?
         if got.len() != wishes.len() { fail wrong("${s.r.name()} gives an answer that makes no sense") }
-        for j in 0..got.len() { s.room.grant(wishes[j], got[j].fields.clone(), got[j].b.clone()) }
+        for j in 0..got.len() { s.room.grant(wishes[j], got[j].fields.clone(), got[j].b.clone())? }
     }
 }
 
@@ -155,6 +182,15 @@ fn Shell.forward(s: Shell, text: str, params: [(str, tables.Value, tables.Type)]
     } }
     if r.len() != 1 { return .None }
     .Some(r[0].clone())
+}
+
+/// The server may put small parts of a table together. If it does not, that is no reason to complain.
+fn Shell.tidy(s: Shell, key: str) needs { std.sys.Host, Crypt } {
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(b"{\"tidy\":")
+    std.json.push_str(mut o, key)
+    o.push_byte('}')
+    let _ = try s.fetch(o, false)
 }
 
 /// With `many`, the answer is a list of tables.
@@ -269,7 +305,7 @@ fn roomy() -> u64 needs { std.sys.Fs } {
 }
 
 /// One question after the other, from the keyboard.
-fn Shell.talk(mut s: Shell, far: Buckets) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } {
+fn Shell.talk(mut s: Shell, far: Buckets, db: engine.Db) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } {
     let past: Vec<Vec<u8>> = []
     let ahead = std.bytes.Bytes.new()
     let t = Screen { mode: .None, raw: false }
@@ -292,8 +328,8 @@ fn Shell.talk(mut s: Shell, far: Buckets) needs { std.sys.Host, std.tasks.Tasks,
                 ".exit" | ".quit" | "exit" | "quit" => break
                 ".mode" => if w.len() > 1 && style_of(w[1]).is_some() { s.style = style_of(w[1]) ?? .Table } else { t.print("table, csv, tsv, json, ndjson, markdown or line\n") }
                 ".all" => { s.all = !s.all; t.print(if s.all { "every row is shown\n" } else { "40 rows are shown\n" }) }
-                ".tables" => { t.let_go(); s.safely(far, "SHOW ALL TABLES"); t.grab() }
-                ".read" => { t.let_go(); if w.len() > 1 { let x: Option<str> = try std.sys.Fs.read_text(w[1]); if x is .Some(y) { s.safely(far, y) } else { say("cannot read ${w[1]}") } }; t.grab() }
+                ".tables" => { t.let_go(); s.safely(far, db, "SHOW ALL TABLES"); t.grab() }
+                ".read" => { t.let_go(); if w.len() > 1 { let x: Option<str> = try std.sys.Fs.read_text(w[1]); if x is .Some(y) { s.safely(far, db, y) } else { say("cannot read ${w[1]}") } }; t.grab() }
                 _ => t.print(".mode NAME   table, csv, tsv, json, ndjson, markdown or line\n.all         every row, or only 40\n.tables      what is there\n.read FILE   does what is in a file\n.exit        leaves\n")
             }
             continue
@@ -302,7 +338,7 @@ fn Shell.talk(mut s: Shell, far: Buckets) needs { std.sys.Host, std.tasks.Tasks,
         if !desk.split_sql(sofar).1 { continue }
         t.let_go()
         let from = std.sys.Clock.now()
-        s.safely(far, sofar)
+        s.safely(far, db, sofar)
         let ms = (std.sys.Clock.now() - from) / 1_000_000
         if ms >= 500 && s.screen { say("(${ms / 1000}.${(ms % 1000) / 100} s)") }
         sofar = ""
@@ -311,4 +347,4 @@ fn Shell.talk(mut s: Shell, far: Buckets) needs { std.sys.Host, std.tasks.Tasks,
     t.let_go()
 }
 
-fn Shell.safely(mut s: Shell, far: Buckets, text: str) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } { try { s.run(far, text, [])? } catch { tables.Trouble { msg } => say(msg) } }
+fn Shell.safely(mut s: Shell, far: Buckets, db: engine.Db, text: str) needs { std.sys.Host, std.tasks.Tasks, Abroad, Crypt, desk.Far, tables.Files } { try { s.run(far, db, text, [])? } catch { tables.Trouble { msg } => say(msg) } }

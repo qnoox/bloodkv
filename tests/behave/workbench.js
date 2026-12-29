@@ -42,6 +42,15 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   eq(await cmd("HGETALL", "land:fr"), ["n", "1667", "t", "ü"], "a file becomes keys");
   await run("COPY (SELECT 1 AS id) TO hashes('no key')"); await p.locator("#b-got", { hasText: "every row needs a key of its own" }).waitFor(); checks.push("and says why when it cannot");
 
+  // Tables of the server. One that is made here stays here.
+  await run("CREATE TABLE server.sales AS SELECT day, land, amount FROM 'sales.csv'"); await p.locator('#b-tree button[title="server.sales"]').waitFor();
+  eq(await cmd("TYPE", "sales"), "table", "a file becomes a table of the server");
+  await run("INSERT INTO sales SELECT day, 'no', 1 FROM 'sales.csv' LIMIT 10"); await run("SELECT land, count(*) AS n FROM sales GROUP BY land ORDER BY land", "4 rows");
+  await shows([["de", "1667"], ["fr", "1667"], ["no", "10"], ["se", "1666"]], "and gets more rows");
+  await run("SELECT count(*) AS n FROM sales a JOIN 'sales.csv' b ON a.land = b.land AND a.day = b.day AND a.amount = b.amount WHERE a.land = 'de'", "1 row"); checks.push("together with a file");
+  await run("CREATE TABLE mine AS SELECT * FROM sales WHERE land = 'no'"); eq(await cmd("EXISTS", "mine"), 0, "a table without a place is here");
+  await run("DROP TABLE server.sales"); await p.locator('#b-tree button[title="server.sales"]').waitFor({ state: "detached" }); eq(await cmd("EXISTS", "sales"), 0, "it can be dropped");
+
   await run("SELECT i, i % 7 AS d FROM range(300000) t(i)", "300,000 rows");
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 26 * 200000; });
   await p.locator(".sheet .line", { hasText: "200005" }).first().waitFor(); checks.push("any row can be reached");

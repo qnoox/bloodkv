@@ -385,6 +385,8 @@ ts.mrevrange -4 r 0 0 0 timeseries a
 ts.queryindex -2 r 0 0 0 timeseries a
 ts.querylabels -2 r 0 0 0 timeseries a
 ts._with -5 wM 0 0 0 timeseries k
+table._make -4 wd 1 1 1 sql o
+table._change -4 wd 1 1 1 sql o
 ping -1 F 0 0 0 connection s
 echo 2 F 0 0 0 connection s
 hello -1 Fnx 0 0 0 connection s

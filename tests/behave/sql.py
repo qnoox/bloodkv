@@ -345,11 +345,15 @@ def test_the_guides():
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
         go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'; COPY (SELECT i AS id, 'n' || i AS name, 'Paris' AS city FROM range(3) r(i)) TO 'users.csv'")
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
+        os.makedirs(os.path.join(d, "more"), exist_ok=True)
+        go("; ".join(f"COPY (SELECT day, land, amount FROM ({sale})) TO '{x}'" for x in ("january.csv", "orders.xlsx", "more/a.csv", "plan.csv")))
         n = 0
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
         for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
             for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
                 q = q.replace("'-1h'", "'-1s'").replace("s3://shop/", "")
+                # Tables of the server are made there, and one has a past.
+                if "CREATE TABLE sales" in q: assert len(ask(c, q)) > 3; time.sleep(1.2); ask(c, "DELETE FROM sales WHERE land = 'de'"); n += 1; continue
                 try: got = go(q)
                 except AssertionError as e: raise AssertionError(f"{guide}: {q}\n{e}")
                 assert "COPY" in q or len(got.splitlines()) > 1, (guide, q, got); n += 1

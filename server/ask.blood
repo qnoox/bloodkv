@@ -66,7 +66,7 @@ pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks
         far.web = cx.conf.sql.web.clone()
         far.ms = cx.conf.sql.ms
         far.most = cx.conf.sql.memory
-        let gate = desk.Gate { root: .Some(cx.conf.sql.dir.clone()), far: cx.conf.sql.buckets, web: far.web.len() > 0, write: cx.conf.sql.write, spare: cx.conf.dir.clone() }
+        let gate = desk.Gate { home: true, root: .Some(cx.conf.sql.dir.clone()), far: cx.conf.sql.buckets, web: far.web.len() > 0, write: cx.conf.sql.write, spare: cx.conf.dir.clone() }
         let safe = ask_sql(srv, mut cx, q, far, move gate, mut o)
         far.rest()
         post_done(srv, q.to, safe, std.bytes.Bytes.into_vec(move o.b))
@@ -75,12 +75,12 @@ pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks
 }
 
 /// What is asked: a text in SQL and the values that belong to it, or just some tables.
-struct Asked { text: str = "", params: Vec<(str, tables.Value, tables.Type)> = [], files: bool = true, write: bool = true, then: str = "", tables: Vec<desk.Wish> = [] }
+struct Asked { text: str = "", params: Vec<(str, tables.Value, tables.Type)> = [], files: bool = true, write: bool = true, then: str = "", tables: Vec<desk.Wish> = [], commands: Vec<u8> = [], tidy: str = "" }
 
 /// Reads a question. Instead of a text and its values, there can be one JSON object with "query" and "params".
 ///
 /// For `bloodkv sql` it can also say that files here do not count ("files": false), that nothing may be written ("readonly": true), or which time to show where a call does not say ("as_of": "-1h"), or ask for "tables" with all keys that
-/// some calls would show, seen at one moment.
+/// some calls would show, seen at one moment. What such a question has made of tables here comes back as "commands", in base64.
 fn read_query(v: [Vec<u8>]) -> Asked fails { tables.Trouble } {
     let r = Asked {}
     let d: [u8] = v[0]
@@ -104,10 +104,12 @@ fn read_query(v: [Vec<u8>]) -> Asked fails { tables.Trouble } {
         else if keys[j] == "files" { if values[j] is .Bool { value } { r.files = value } }
         else if keys[j] == "as_of" { if values[j] is .Str { value } { r.then = value.clone() } }
         else if keys[j] == "readonly" { if values[j] is .Bool { value } { r.write = !value } }
+        else if keys[j] == "commands" { if values[j] is .Str { value } { r.commands = std.enc.base64_decode_vec(std.bytes.of_str(value), .Standard) ?? fail wrong("Parser Error: \"commands\" is no base64") } }
+        else if keys[j] == "tidy" { if values[j] is .Str { value } { r.tidy = value.clone() } }
         else if keys[j] == "tables" { if values[j] is .List { items } { for k in 0..items.len() { r.tables.push(read_wish(items[k])?) } } }
         else { fail wrong("Parser Error: \"${keys[j]}\" is unknown here. There are \"query\" and \"params\"") }
     } }
-    if r.text.is_empty() && r.tables.len() == 0 { fail wrong("Parser Error: the JSON object has no \"query\"") }
+    if r.text.is_empty() && r.tables.len() == 0 && r.commands.len() == 0 && r.tidy.is_empty() { fail wrong("Parser Error: the JSON object has no \"query\"") }
     r
 }
 
@@ -134,7 +136,12 @@ fn Batched.taken(move s: std.sync.Shared<std.sync.Mutex<Batched>>) -> Batched {
     t
 }
 
-layer desk.Far.Batched(b: Buckets, t: std.sync.Shared<std.sync.Mutex<Batched>>): desk.Far needs { Abroad } {
+/// With `db` come the tables that a question holds on to. A program that is not a server has an empty one.
+layer desk.Far.Batched(b: Buckets, t: std.sync.Shared<std.sync.Mutex<Batched>>, db: engine.Db, h: std.sync.Shared<std.sync.Mutex<Held>>): desk.Far needs { Abroad } {
+    fn held(part: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } {
+        let x: engine.Hold = std.sync.Shared.with_mutex(h) { mut x => let r: Option<engine.Hold> = if part < x.v.len() { .Some(x.v[part]) } else { .None }; r } ?? fail wrong("parts of tables are not here")
+        if !db.read_part(x, at, n, mut out) { fail wrong(GONE) }
+    }
     fn list(under: str) -> Vec<(str, u64)> fails { tables.Trouble } { b.list_far(under)? }
     fn size(address: str) -> u64 fails { tables.Trouble } { b.size_far(address)? }
     fn read(address: str, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } { b.read_far(address, at, n, mut out)? }
@@ -145,9 +152,10 @@ layer desk.Far.Batched(b: Buckets, t: std.sync.Shared<std.sync.Mutex<Batched>>):
     }
 }
 
-/// Writes keys on behalf of a user, as if their client had sent these commands. Answers the first thing that went wrong, and which frame of the log has
-/// all of it.
-fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { std.sys.Clock } {
+/// Writes keys on behalf of a user, as if their client had sent these commands. Answers the first thing that went wrong, which frame of the log has
+/// all of it, and what the last command said.
+struct Written { bad: str = "", safe: u64 = 0, last: Vec<u8> = [] }
+fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> Written needs { std.sys.Clock } {
     let cn = Conn.new(0, 0)
     cn.authed = true
     cn.user = q.user.clone()
@@ -158,6 +166,7 @@ fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { 
     let at: u64 = 0
     let bad = ""
     let safe: u64 = 0
+    let last: Vec<u8> = []
     while at < d.len() && bad.is_empty() {
         // One of these threads at a time, and not for long, so that nobody else has to wait.
         let from = std.sys.Clock.now()
@@ -173,6 +182,7 @@ fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { 
                     provide { Relief.None } { handle(srv, mut cx, mut cn, engine.Args { d, v }) }
                     if cn.o.b.len() > 0 && cn.o.b.view_of()[0] == '-' { bad = std.text.from_utf8_lossy(cn.o.b.view_of()[1..cn.o.b.len()]).trim().clone(); break }
                     if cn.quit { bad = "ERR this user does not exist any more"; break }
+                    if at >= d.len() { last = std.slice.to_vec(cn.o.b.view_of()) }
                     cn.o.b.clear()
                     cn.steps.clear()
                     safe = std.num.max(safe, cn.hold)
@@ -181,13 +191,18 @@ fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { 
             step_out(srv, cx.id)
             true
         }
-        std.sys.Clock.sleep(std.time.Duration { ns: if turn { 50_000 } else { 200_000 } })
+        if at < d.len() && bad.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: if turn { 50_000 } else { 200_000 } }) }
     }
-    (bad, safe)
+    Written { bad, safe, last: move last }
 }
 
-/// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which. What it returns is the
-/// frame of the log that has to be safe before anybody hears of it.
+/// Somebody else has changed a table first, and the same may well work the next time.
+const SLOWER: str = "TransactionContext Error: Conflict on tuple update: others change the same rows"
+/// How often a statement begins anew because others have changed the same table in the meantime.
+const TRIES: u64 = 30
+
+/// Answers a question, one statement after the other. All keys that a statement needs are looked at once, before it is really asked: the first try only
+/// finds out which. What it returns is the frame of the log that has to be safe before anybody hears of it.
 fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate, mut o: engine.Out) -> u64 needs { store.Files, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Abroad } {
     let safe: u64 = 0
     let until = if cx.conf.sql.ms == 0 { 0 } else { std.sys.Clock.wall().ns / 1000 + cx.conf.sql.ms * 1000 }
@@ -196,57 +211,101 @@ fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate
     if !set_out(srv, q.to, room) { room.close(); return 0 }
     let got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
     let parts: u64 = 0
+    let held = std.sync.Shared.new_mutex(Held {})
     let done = try {
         let a = read_query(q.args)?
-        let wishes: Vec<desk.Wish> = []
         if !a.files { room.no_files() }
         if !a.write || q.look { room.no_writes() }
         if a.tables.len() > 0 {
-            grant_all(srv, cx, q, a.tables, a.then, until, { w, f, b =>
-                let n: u64 = 0
-                for x in b { n += x.n }
-                if parts == 0 { o.arr(a.tables.len()) }
-                parts += 1
-                Gathered { fields: std.slice.to_vec(f), b: std.slice.to_vec(b), n, most: 0, said: true }.tell(mut o)
-            })?
+            let all: Vec<Gathered> = []
+            for _ in a.tables { all.push(Gathered { fields: [], b: [], n: 0, most: 0, said: false }) }
+            grant_all(srv, cx, q, a.tables, a.then, until, { j, f, b =>
+                for x in b { all[j].n += x.n }
+                all[j].fields = std.slice.to_vec(f)
+                all[j].b = std.slice.to_vec(b)
+                .Ok(())
+            }, held, true, { _w, _k => .Ok(()) })?
+            parts = all.len()
+            o.arr(parts)
+            for g in all { g.tell(mut o) }
         }
-        while parts == 0 {
-            got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
-            let base = sql.Base.new()
-            base.at_most(cx.conf.sql.memory)
-            let cell = std.sync.Mutex.new(Taker { g: move got, p: [] })
-            let told = Batched.shared(cx.conf.sql.memory)
-            let r = try { provide { desk.Far.Batched(far, told) } { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Taker(cell) } { base.run(a.text, a.params)? } } } }
-            got = std.sync.Mutex.into_inner(move cell).g
-            let t = Batched.taken(move told)
-            let new = room.wishes()
-            if new.len() == 0 {
-                r?
-                if t.n > 0 { let (bad, frame) = write_keys(srv, mut cx, q, t.d); safe = frame; if bad.len() > 0 { fail wrong(bad) } }
-                break
+        if a.commands.len() > 0 {
+            if !a.write || q.look { fail wrong("Permission Error: keys are only read here") }
+            let key = change_of(a.commands) ?? fail wrong("Parser Error: \"commands\" is one change of a table")
+            let w = write_keys(srv, mut cx, q, a.commands)
+            safe = w.safe
+            if w.bad.len() > 0 { fail wrong(w.bad) }
+            if w.last == b":0\r\n".to_vec() { fail wrong(SLOWER) }
+            a.tidy = key
+        }
+        // Whoever adds rows from elsewhere sends commands, and then this.
+        if a.tidy.len() > 0 && a.write && !q.look { safe = std.num.max(safe, knit(srv, mut cx, q, a.tidy)) }
+        let base = sql.Base.new()
+        base.at_most(cx.conf.sql.memory)
+        base.home = true
+        for s in if parts == 0 && a.text.len() > 0 { sql.statements_of(a.text)? } else { [] } {
+            let wishes: Vec<desk.Wish> = []
+            let tries: u64 = 0
+            loop {
+                let cell = std.sync.Mutex.new(Taker { g: Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }, p: [] })
+                let told = Batched.shared(cx.conf.sql.memory)
+                let r = try { provide { desk.Far.Batched(far, told, srv.db, held) } { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Taker(cell) } { base.run_one(s, a.text, a.params)? } } } }
+                let g = std.sync.Mutex.into_inner(move cell).g
+                let t = Batched.taken(move told)
+                let new = room.wishes()
+                let key = room.drafted()
+                let over = false
+                if new.len() == 0 {
+                    r?
+                    if t.n > 0 {
+                        let w = write_keys(srv, mut cx, q, t.d)
+                        safe = std.num.max(safe, w.safe)
+                        if w.bad.len() > 0 { fail wrong(w.bad) }
+                        over = key.is_none() || w.last != b":0\r\n".to_vec()
+                    } else { over = true }
+                    if over {
+                        if g.said { got = move g }
+                        room.tidy()
+                        std.sync.Shared.with_mutex(held) { mut h => srv.db.let_go(h.v); h.v.clear() }
+                        if key is .Some(k) { safe = std.num.max(safe, knit(srv, mut cx, q, k)) }
+                        break
+                    }
+                    tries += 1
+                    if tries == TRIES { fail wrong(SLOWER) }
+                    std.sys.Clock.sleep(std.time.Duration { ns: (tries * 200_000 + (std.sys.Clock.now() & 0x3FFFF)).to_i64() })
+                }
+                // Now it is known that these are needed, too. Looking at all of them again makes it one moment.
+                for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
+                room.tidy()
+                std.sync.Shared.with_mutex(held) { mut h => srv.db.let_go(h.v); h.v.clear() }
+                if wishes.len() > 0 {
+                    grant_all(srv, cx, q, wishes, a.then, until, { j, f, b => try { room.grant(wishes[j], std.slice.to_vec(f), std.slice.to_vec(b))? } }, held, false, { w, k => try {
+                        for y in k { room.keep(if w.name == "table" { desk.Keep { call: w.key.clone(), ..y.clone() } } else { y.clone() })? }
+                        if w.name == "tables" { room.keep_all() }
+                    } })?
+                }
             }
-            // Now it is known that these are needed, too. Looking at all of them again makes it one moment.
-            for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
-            room.tidy()
-            grant_all(srv, cx, q, wishes, a.then, until, { w, f, b => room.grant(w, std.slice.to_vec(f), std.slice.to_vec(b)) })?
         }
     }
-    if done.is_ok() { if parts == 0 { got.tell(mut o) } } else if done is .Err(tables.Trouble { msg }) { o.b.clear(); o.err(if msg.starts_with("ERR ") { msg.clone() } else { "ERR $msg" }) }
+    if done.is_ok() { if parts == 0 { got.tell(mut o) } } else if done is .Err(tables.Trouble { msg }) { o.b.clear(); o.err(if msg.starts_with("ERR ") || msg.starts_with("NOPERM ") { msg.clone() } else { "ERR $msg" }) }
     arrived(srv, q.to)
     room.tidy()
     room.close()
+    std.sync.Shared.with_mutex(held) { mut h => srv.db.let_go(h.v) }
+    std.sync.Shared.release_mutex(move held)
     safe
 }
-
 
 /// The time that a call wants to see, as it was written, or else `or`; empty for now.
 fn time_wanted(w: desk.Wish, or: str) -> str { for x in w.with.v { if tables.same_word(x.0, "as_of") { if x.1 is .Text { v } { return std.text.from_utf8_lossy(v) } } }; or.clone() }
 
 /// Looks at the keys for these calls and hands on what they show. All that is about now is one moment, and so is
-/// everything with the same `as_of`.
-fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], or: str, until: i64, f: (desk.Wish, [tables.Field], [tables.Batch]) -> ()) needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
+/// everything with the same `as_of`. `f` gets the number of a call. Tables that are keys go to `k`, where somebody has to let them go,
+/// or with `bytes` as rows that have everything in them, see `desk.wire`.
+fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], or: str, until: i64, f: (u64, [tables.Field], [tables.Batch]) -> Result<(), tables.Trouble>, held: std.sync.Shared<std.sync.Mutex<Held>>, bytes: bool, k: (desk.Wish, [desk.Keep]) -> Result<(), tables.Trouble>) needs { store.Files, std.sys.Clock } fails { tables.Trouble } {
     let wants: Vec<engine.Want> = []
-    for w in wishes { wants.push(want_of(w, q.db)?) }
+    if wishes.len() > 250 { fail wrong("Binder Error: this asks for too many different keys. A pattern like hashes('user:*') is one") }
+    for w in wishes { wants.push(if w.name == "tables" { engine.Want { db: q.db } } else if w.of_tables() { kept_want(w, q.db, q.reads)? } else { want_of(w, q.db)? }) }
     let done: Vec<bool> = Vec.filled(wishes.len(), false)
     let left = wishes.len()
     let us = std.sys.Clock.wall().ns / 1000
@@ -254,24 +313,67 @@ fn grant_all(srv: Server, cx: Cx, q: Query, wishes: [desk.Wish], or: str, until:
         let first: u64 = 0
         while done[first] { first += 1 }
         let then = time_wanted(wishes[first], or)
-        let some: Vec<engine.Want> = []
         let which: Vec<u64> = []
-        for j in first..wishes.len() { if !done[j] && time_wanted(wishes[j], or) == then { some.push(wants[j].clone()); which.push(j); done[j] = true; left -= 1 } }
-        let s = Sight {}
+        for j in first..wishes.len() { if !done[j] && time_wanted(wishes[j], or) == then { which.push(j); done[j] = true; left -= 1 } }
         if then.is_empty() {
             let bad = ""
-            std.sync.Mutex.with(srv.disk.eye) { mut _x => try { s = look_at(srv.db, some, us / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? } catch { tables.Trouble { msg } => bad = msg.clone() } }
+            let s = Sight {}
+            let some: Vec<engine.Want> = []
+            let from: Vec<(u64, u64)> = []
+            if wishes.len() == 1 && wants[0].table {
+                // A single table is one moment by itself. Most who add rows come here.
+                from.push((0, 1))
+                some.push(wants[0].clone())
+                if wants[0].db >= srv.db.databases() { fail wrong("Binder Error: there is no database ${wants[0].db}") }
+                srv.db.hold_one(wants[0].db, wants[0].like, us / 1000, mut s.kept)
+            } else {
+                std.sync.Mutex.with(srv.disk.eye) { mut _x => try { some = all_wants(srv.db, wishes, wants, which, mut from, us / 1000, q, cx.conf.sql.memory, until)?; s = look_at(srv.db, some, us / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? } catch { tables.Trouble { msg } => bad = msg.clone() } }
+            }
             if bad.len() > 0 { fail wrong(bad) }
+            hand_out(srv.db, s, wishes, some, which, from, q, cx.conf.sql.memory, f, held, bytes, k)?
         } else {
             let t = try { store.moment(then, us)? } catch { engine.Bad { msg } => fail wrong(msg) }
             if t > us { fail wrong("Binder Error: as_of: that time is still to come") }
             let twin = past_of(srv, cx, t)?
-            let r = try { look_at(twin, some, t / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })? }
+            let r = try {
+                let from: Vec<(u64, u64)> = []
+                let some = all_wants(twin, wishes, wants, which, mut from, t / 1000, q, cx.conf.sql.memory, until)?
+                let s = look_at(twin, some, t / 1000, cx.conf.sql.memory, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })?
+                hand_out(twin, s, wishes, some, which, from, q, cx.conf.sql.memory, f, held, true, k)?
+            }
             twin.close()
-            s = r?
+            r?
         }
-        for k in 0..which.len() { let (a, b) = s.table(wishes[which[k]], k, q.reads)?; f(wishes[which[k]], a, b) }
     }
+}
+/// What to look for: one thing for each call, but as many as there are tables for a list of them. `from` says where those of each call are.
+fn all_wants(db: engine.Db, wishes: [desk.Wish], wants: [engine.Want], which: [u64], mut from: Vec<(u64, u64)>, ms: i64, q: Query, most: u64, until: i64) -> Vec<engine.Want> needs { std.sys.Clock } fails { tables.Trouble } {
+    let v: Vec<engine.Want> = []
+    for j in which { let n = v.len(); if wishes[j].name != "tables" { v.push(wants[j].clone()) }; from.push((n, v.len())) }
+    // Lists come last, as they can be long, and what a look copies has one byte for the number of a want.
+    for x in 0..which.len() {
+        if wishes[which[x]].name != "tables" { continue }
+        let n = v.len()
+        for k in kept_names(db, q.db, ms, q.reads, most, until)? { v.push(engine.Want { db: q.db, like: k.clone(), table: true }) }
+        from[x] = (n, v.len())
+    }
+    v
+}
+/// Gives each call what it wanted. With `bytes` nobody holds on to anything: tables come with all that is in them.
+fn hand_out(db: engine.Db, s: Sight, wishes: [desk.Wish], wants: [engine.Want], which: [u64], from: [(u64, u64)], q: Query, most: u64, f: (u64, [tables.Field], [tables.Batch]) -> Result<(), tables.Trouble>, held: std.sync.Shared<std.sync.Mutex<Held>>, bytes: bool, k: (desk.Wish, [desk.Keep]) -> Result<(), tables.Trouble>) fails { tables.Trouble } {
+    let left = most
+    let bad = ""
+    let mine: Vec<engine.Hold> = []
+    for x in 0..which.len() {
+        let w = wishes[which[x]]
+        if !w.of_tables() { if bad.is_empty() { try { let (a, b) = s.table(w, from[x].0, q.reads)?; f(which[x], a, b)? } catch { tables.Trouble { msg } => bad = msg.clone() } }; continue }
+        let v: Vec<desk.Keep> = []
+        // All of them have to be let go, even if one makes trouble.
+        for i in from[x].0..from[x].1 { try { v.push(keep_of(db, s.kept[i], wants[i].like, w.name != "table", bytes, mut mine, mut left)?) } catch { tables.Trouble { msg } => bad = msg.clone() } }
+        if mine.len() > 0 { let at = std.sync.Shared.with_mutex(held) { mut h => let n = h.v.len(); for y in mine { h.v.push(y) }; n }; mine.clear(); for y in mut v { for p in mut y.parts { if p.held is .Some(z) { p.held = .Some(z + at) } } } }
+        if bad.is_empty() { if bytes { let (a, b) = desk.wire(v); f(which[x], a, b)? } else { k(w, v)? } }
+    }
+    if bad.len() > 0 { fail wrong(bad) }
 }
 
 /// Everything as it was at time `t`. It takes as much memory as it did then.
