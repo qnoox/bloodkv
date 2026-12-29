@@ -119,7 +119,7 @@ SELECT * FROM tables('sales', as_of = '-1h') EXCEPT SELECT * FROM sales;
 
 **One statement is one change.** Everybody sees all of it or nothing, and a `SELECT` sees the table as it was when it began, whoever writes in the meantime. Many can add rows at the same time. `UPDATE`, `DELETE` and `MERGE` write only those parts anew that have rows to change. When somebody else changes the same parts, the statement begins again, and gives up after thirty times. Several statements cannot be one change: between `BEGIN` and `COMMIT` such a table can only be read.
 
-**What it cannot have** is a `PRIMARY KEY`, `UNIQUE`, a foreign key or an index. `CREATE TABLE` says so. A table can have 2 GB, packed as it is, and `sql-memory` limits what one statement can add.
+**What it cannot have** is a `PRIMARY KEY`, `UNIQUE`, a foreign key or an index. `CREATE TABLE` says so. A table can have 2 GB, packed as it is, and `sql-memory` limits what one statement can add. When `maxmemory` is reached, a table can still get smaller (`DELETE`, `TRUNCATE`), but not larger.
 
 **Tables that do not stay.** `CREATE TEMP TABLE` makes one that only this question sees. On the command line and in the browser, that is what `CREATE TABLE` does without a place in front: it lasts as long as the program or the page. The tables of the server are there by their names, together with files:
 
