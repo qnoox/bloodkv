@@ -15,6 +15,7 @@
 #            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
 #            MODULES="path/to/redis-server path/to/redisbloom.so path/to/redistimeseries.so path/to/rejson.so", all of
 #            Redis 8, compares filters, estimates, time series, JSON and vectors, too
+#            SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so", all of Redis 8, compares search
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
@@ -101,6 +102,16 @@ fuzz() {
     kill $others; wait $others 2> /dev/null
     file moving-modules python3 tests/moving.py "$bin" "${mods[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- "${more[@]}" || r=1
   else echo "filters, sketches, digests, vectors, JSON and series left out: MODULES does not say where a Redis 8 with these modules is"; fi
+  if [ -n "${SEARCH:-}" ]; then
+    # With a server of its own on both sides: an index is only in database 0.
+    local search d e; read -r -a search <<< "$SEARCH"; d=$(port); e=$(port)
+    "$bin" --port "$e" --dir "$(mktemp -d)" --enable-debug-command yes --appendonly no > "$out/fuzz-search-ours.txt" 2>&1 & local mine=$!
+    "${search[0]}" --port "$d" --save '' --enable-debug-command local --loadmodule "${search[2]}" --loadmodule "${search[1]}" > "$out/fuzz-search-theirs.txt" 2>&1 & local searched=$!
+    sleep 2
+    printf '%-8s ' search; file fuzz-search python3 tests/fuzz.py "$e" "$d" --seconds "$(( ${SECONDS_EACH:-10} * 3 ))" --workers 1 --db 0 --only search || r=1
+    grep -q " 0 kinds" "$out/fuzz-search.txt" || r=1
+    kill $searched $mine; wait $searched $mine 2> /dev/null
+  else echo "search left out: SEARCH does not say where a Redis 8 with that module is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
   file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" ${SEED:-} || r=1

@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-403 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+424 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -382,6 +382,32 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TS.QUERYINDEX** condition [condition ...] | Returns the names of all time series whose labels fit. |
 | **TS.QUERYLABELS** &lt;LABELS \| VALUES label&gt; [FILTER condition [condition ...]] | Returns the labels that time series have, or the values of one. |
 | **TS._WITH** settings numkeys key [key ...] command [argument ...] 🩸 | A command on time series together with all keys that it looked at. Only the log says it this way. |
+
+## Search
+
+| Command | What it does |
+|---|---|
+| **FT.CREATE** index [ON &lt;HASH \| JSON&gt;] [PREFIX count prefix [prefix ...]] [LANGUAGE language] [LANGUAGE_FIELD field] [SCORE score] [SCORE_FIELD field] [PAYLOAD_FIELD field] [STOPWORDS count [word ...]] [NOOFFSETS] [NOHL] [NOFIELDS] [NOFREQS] [SKIPINITIALSCAN] SCHEMA field [AS name] &lt;TEXT \| TAG \| NUMERIC \| GEO&gt; [WEIGHT weight] [NOSTEM] [SEPARATOR char] [CASESENSITIVE] [WITHSUFFIXTRIE] [INDEXEMPTY] [INDEXMISSING] [SORTABLE [UNF]] [NOINDEX] [field ...] | Makes a search index over hashes or JSON documents. What is there already is taken in in the background. |
+| **FT._CREATEIFNX** index ... | The same, and nothing at all when there is an index of that name. |
+| **FT.ALTER** index [SKIPINITIALSCAN] SCHEMA ADD field options [field options ...] | Adds fields to a search index. |
+| **FT._ALTERIFNX** index [SKIPINITIALSCAN] SCHEMA ADD field options [field options ...] | The same, and nothing at all when the field is there. |
+| **FT.DROPINDEX** index [DD] | Removes a search index, and with DD the documents in it. |
+| **FT._DROPINDEXIFX** index [DD] | The same, if there is such an index. |
+| **FT.ALIASADD** alias index | Gives a search index another name. |
+| **FT._ALIASADDIFNX** alias index | The same, and nothing at all when it has that name. |
+| **FT.ALIASUPDATE** alias index | Gives a search index another name, and takes that name from the one that had it. |
+| **FT.ALIASDEL** alias | Removes another name of a search index. |
+| **FT._ALIASDELIFX** alias | The same, if there is such a name. |
+| **FT.SEARCH** index query [NOCONTENT] [VERBATIM] [NOSTOPWORDS] [WITHSCORES] [WITHPAYLOADS] [WITHSORTKEYS] [FILTER field min max [FILTER field min max ...]] [GEOFILTER field lon lat radius &lt;m \| km \| mi \| ft&gt;] [INKEYS count key [key ...]] [INFIELDS count field [field ...]] [RETURN count field [AS name] [field ...]] [SLOP slop] [INORDER] [TIMEOUT ms] [LANGUAGE language] [SCORER scorer] [SORTBY field [ASC \| DESC]] [LIMIT offset num] [PARAMS count name value [name value ...]] [DIALECT dialect] | Finds the documents that fit a query, the best ones first. |
+| **FT.TAGVALS** index field | Returns all tags in a TAG field. |
+| **FT.ALIASLIST** index | Returns the other names of a search index. |
+| **FT.EXPLAIN** index query [DIALECT dialect] | Shows how a query is understood. |
+| **FT.EXPLAINCLI** index query [DIALECT dialect] | The same, a line at a time. |
+| **FT.INFO** index | Returns how a search index is made and how far it is. |
+| **FT._LIST** | Returns the names of all search indexes. |
+| **FT.CONFIG** &lt;GET &lt;option \| &#42;&gt; \| SET option value&gt; | Returns settings of the search, which are fixed. |
+| **FT.AGGREGATE** index query [VERBATIM] [ADDSCORES] [LOAD &lt;count field [AS name] [field ...] \| &#42;&gt;] [GROUPBY count @name [@name ...] [REDUCE function count [arg ...] [AS name] ...]] [SORTBY count @name [ASC \| DESC] ... [MAX num]] [APPLY expression [AS name]] [FILTER expression] [LIMIT offset num] [WITHCURSOR [COUNT count] [MAXIDLE ms]] [TIMEOUT ms] [PARAMS count name value [name value ...]] [DIALECT dialect] | Takes the documents that fit a query through steps: groups, sums, sorts and computes. |
+| **FT.CURSOR** &lt;READ index cursor [COUNT count] \| DEL index cursor&gt; | Returns more rows of an aggregate, or gives up the rest. |
 
 ## Job queues
 

@@ -1,0 +1,1006 @@
+/// The language of `FT.SEARCH`: from its text to a tree.
+///
+/// The language grew over time and has corners that no one would plan: `-a b` leaves out `a` and wants
+/// `b`, `-a b*` leaves out what has both. Such things come from how tightly each sign binds, so this
+/// is a parser that goes by the same table (`bind`): it puts operands and signs on a stack and closes
+/// what binds more tightly than what comes next. It does not call itself, so a query may be as deep as
+/// the stack is allowed to be.
+namespace engine
+
+@derive(Copy, Eq) enum Lex {
+    End, Term, Size, Number, Mod, Attr, Ne, Eq, Gt, Ge, Lt, Le, Arrow, As, Or, Lp, Rp, Lb, Rb, Colon, Semi, Minus, Tilde, Star, Percent, Lsq, Rsq, Quote,
+    Exact, IsMissing, Prefix, Suffix, Infix, Wild
+}
+
+/// `a` and `b` are the text it stands for, `pos` where it begins. `param`: the text names a parameter.
+/// `mute`: an error does not repeat its text.
+@derive(Copy) struct Tok { kind: Lex, a: u32, b: u32, pos: u32, num: f64, param: bool, minus: bool, mute: bool }
+
+fn figure(c: u8) -> bool { c >= '0' && c <= '9' }
+fn sign_char(c: u8) -> bool { (c > 32 && c < 48) || (c > 57 && c < 65) || (c > 90 && c < 97) || (c > 122 && c < 127) }
+
+fn term_end(q: [u8], from: u64) -> u64 {
+    let i = from
+    while i < q.len() {
+        let c = q[i]
+        if c == '\\' { if i + 1 < q.len() && (sign_char(q[i + 1]) || blank(q[i + 1])) { i += 2; continue }; break }
+        if c <= 32 || c == 127 || (sign_char(c) && c != '_') { break }
+        i += 1
+    }
+    i
+}
+
+/// Where a number ends that begins at `from`, or `from`.
+fn number_end(q: [u8], from: u64, mut whole: bool) -> u64 {
+    whole = false
+    let i = from
+    if i < q.len() && (q[i] == '-' || q[i] == '+') { i += 1 }
+    let first = i
+    while i < q.len() && figure(q[i]) { i += 1 }
+    let digits = i - first
+    if i < q.len() && q[i] == '.' {
+        let j = i + 1
+        while j < q.len() && figure(q[j]) { j += 1 }
+        if digits == 0 && j == i + 1 { return from }
+        i = j
+    } else { if digits == 0 { return from }; whole = first == from }
+    if i < q.len() && (q[i] == 'e' || q[i] == 'E') {
+        let j = i + 1
+        if j < q.len() && (q[j] == '-' || q[j] == '+') { j += 1 }
+        let k = j
+        while k < q.len() && figure(q[k]) { k += 1 }
+        if k > j { i = k; whole = false }
+    }
+    i
+}
+
+fn inf_end(q: [u8], from: u64) -> u64 {
+    let i = from
+    if i < q.len() && (q[i] == '-' || q[i] == '+') { i += 1 }
+    if i + 3 <= q.len() && ieq(q[i..i + 3], b"inf") { i + 3 } else { from }
+}
+
+/// The end of a text in quotes, after the second quote. One behind a backslash only ends it when there
+/// is no other.
+fn quote_end(q: [u8], from: u64) -> u64 {
+    let last = from
+    let i = from + 1
+    while i < q.len() {
+        if q[i] == q[from] { if i == from + 1 { return from }; last = i + 1; if q[i - 1] != '\\' { break } }
+        i += 1
+    }
+    last
+}
+
+fn attr_end(q: [u8], from: u64) -> u64 {
+    if from >= q.len() || q[from] != '$' { return from }
+    let e = term_end(q, from + 1)
+    if e == from + 1 { from } else { e }
+}
+
+fn num_text(d: [u8]) -> f64 {
+    if inf_end(d, 0) == d.len() && d.len() > 0 { return if d[0] == '-' { 0.0 - std.f64.INFINITY } else { std.f64.INFINITY } }
+    parse_float(if d.len() > 0 && d[0] == '+' { d[1..d.len()] } else { d }) ?? 0.0
+}
+
+/// Cuts a query into tokens.
+fn read_tokens(q: [u8]) -> Vec<Tok> {
+    let v: Vec<Tok> = []
+    let i: u64 = 0
+    let mute = false
+    let near = Tok { kind: .End, a: 0, b: 0, pos: 0, num: 0.0, param: false, minus: false, mute }
+    while i < q.len() {
+        let c = q[i]
+        if c <= 32 || c == 127 { i += 1; continue }
+        let t = Tok { kind: .End, a: i.to_u32(), b: i.to_u32(), pos: i.to_u32(), num: 0.0, param: false, minus: false, mute }
+        let to = i
+        if c == '"' || c == '\'' {
+            if i + 1 < q.len() && q[i + 1] == c { t.kind = .Term; to = i + 2 }
+            else {
+                to = quote_end(q, i)
+                if to == i {
+                    if c != '"' { i += 1; continue }
+                    t.kind = .Quote
+                    to = i + 1
+                    t.b = to.to_u32()
+                } else {
+                    t.a = (i + 1).to_u32()
+                    t.b = (to - 1).to_u32()
+                    t.kind = .Exact
+                    if to < q.len() && q[to] == '*' { t.kind = .Prefix; to += 1 }
+                }
+            }
+        }
+        else if c == '@' {
+            to = term_end(q, i + 1)
+            if to == i + 1 { i += 1; continue }
+            t.kind = .Mod
+            t.a = (i + 1).to_u32()
+            t.b = to.to_u32()
+            // `@field >= 5` is taken as a whole or not at all.
+            let j = to
+            while j < q.len() && blank(q[j]) { j += 1 }
+            let two = j + 1 < q.len() && q[j + 1] == '='
+            let op: Lex = if j >= q.len() { .End } else if q[j] == '!' && two { .Ne } else if q[j] == '=' && two { .Eq } else if q[j] == '>' && two { .Ge }
+                else if q[j] == '<' && two { .Le } else if q[j] == '>' { .Gt } else if q[j] == '<' { .Lt } else { .End }
+            if op != .End {
+                let at = if two { j + 2 } else { j + 1 }
+                while at < q.len() && blank(q[at]) { at += 1 }
+                let sign = at < q.len() && (q[at] == '-' || q[at] == '+')
+                let name = if sign { at + 1 } else { at }
+                let whole = false
+                let e = std.num.max(number_end(q, at, mut whole), inf_end(q, at))
+                let x = Tok { kind: .Number, a: at.to_u32(), b: e.to_u32(), pos: i.to_u32(), num: 0.0, param: false, minus: false, mute }
+                if e > at { x.num = num_text(q[at..e]) }
+                else {
+                    e = attr_end(q, name)
+                    if e == name { e = at } else { x.kind = .Attr; x.a = (name + 1).to_u32(); x.b = e.to_u32(); x.param = true; x.minus = sign && q[at] == '-' }
+                }
+                if e > at {
+                    v.push(t)
+                    v.push(Tok { kind: op, a: j.to_u32(), b: at.to_u32(), pos: i.to_u32(), num: 0.0, param: false, minus: false, mute })
+                    v.push(x)
+                    i = e
+                    continue
+                }
+            }
+        }
+        else if c == '$' {
+            to = attr_end(q, i)
+            if to == i { i += 1; continue }
+            t.kind = .Attr
+            t.param = true
+            t.a = (i + 1).to_u32()
+            t.b = to.to_u32()
+            if to < q.len() && q[to] == '*' { t.kind = .Prefix; to += 1 }
+        }
+        else if c == '*' {
+            let whole = false
+            let from = i + 1
+            let e = std.num.max(std.num.max(term_end(q, from), number_end(q, from, mut whole)), attr_end(q, from))
+            t.a = from.to_u32()
+            if e == from && from < q.len() && (q[from] == '"' || q[from] == '\'') {
+                e = quote_end(q, from)
+                if e > from { t.a = (from + 1).to_u32(); t.b = (e - 1).to_u32() }
+            } else { t.b = e.to_u32(); if from < q.len() && q[from] == '$' { t.param = true; t.a += 1 } }
+            if e == from { t.kind = .Star; t.a = near.a; t.b = near.b; t.param = false; to = from }
+            else if e < q.len() && q[e] == '*' { t.kind = .Infix; to = e + 1 }
+            else { t.kind = .Suffix; to = e }
+        }
+        else {
+            let whole = false
+            let word = term_end(q, i)
+            let num = number_end(q, i, mut whole)
+            let inf = inf_end(q, i)
+            if (c == 'w') && word == i + 1 && word < q.len() && (q[word] == '"' || q[word] == '\'') {
+                let e = wild_end(q, word)
+                if e > word {
+                    t.kind = .Wild
+                    t.param = q[word + 1] == '$'
+                    t.a = (if t.param { word + 2 } else { word + 1 }).to_u32()
+                    t.b = (e - 1).to_u32()
+                    t.pos += 2
+                    v.push(t)
+                    near = t
+                    mute = true
+                    i = e
+                    continue
+                }
+            }
+            if num > i && num >= word && num >= inf {
+                t.kind = if whole { .Size } else { .Number }
+                to = num
+                t.num = num_text(q[i..to])
+            } else if inf > i && inf >= word { t.kind = .Number; to = inf; t.num = num_text(q[i..to]) }
+            else if word > i { t.kind = if ieq(q[i..word], b"as") { .As } else if ieq(q[i..word], b"ismissing") { .IsMissing } else { .Term }; to = word }
+            t.b = to.to_u32()
+            if to > i && inf != to && to < q.len() && q[to] == '*' { t.kind = .Prefix; to += 1 }
+            if to == i {
+                to = i + 1
+                t.a = near.a
+                t.b = near.b
+                let k: Lex = match c {
+                    '=' => if to < q.len() && q[to] == '>' { t.a = to.to_u32(); to += 1; t.b = std.num.min(to + 1, q.len()).to_u32(); .Arrow } else { .End }
+                    '|' => .Or
+                    '(' => .Lp
+                    ')' => .Rp
+                    '{' => .Lb
+                    '}' => .Rb
+                    ':' => .Colon
+                    ';' => .Semi
+                    '-' => .Minus
+                    '~' => .Tilde
+                    '%' => .Percent
+                    '[' => .Lsq
+                    ']' => .Rsq
+                    _ => .End
+                }
+                if k == .End { i += 1; continue }
+                t.kind = k
+            }
+        }
+        match t.kind { .Prefix | .Suffix | .Infix => { mute = t.param }, _ => {} }
+        v.push(t)
+        near = t
+        i = to
+    }
+    near.kind = .End
+    v.push(near)
+    v
+}
+
+/// The end of the text of `w'...'`, in which a backslash takes the next byte with it.
+fn wild_end(q: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < q.len() {
+        if q[i] == '\\' { i += 2; continue }
+        if q[i] == q[from] { return if i == from + 1 { from } else { i + 1 } }
+        i += 1
+    }
+    from
+}
+
+@derive(Copy, Eq) enum QKind { Nothing, All, Word, And, Or, Not, Maybe, Prefix, Suffix, Infix, Wild, Fuzzy, Num, Geo, Tag, Missing, Ids, Near, Knn }
+
+/// One node of a query. What of it means something depends on its kind.
+struct QNode {
+    kind: QKind
+    kids: Vec<u32>
+    text: Vec<u8>
+    mask: u64       // the TEXT fields to look in
+    field: u64      // of the definition
+    weight: f64
+    slop: i64       // -1: not said
+    order: bool
+    exact: bool     // a text in quotes
+    fixed: bool     // as it is, without other forms of the word
+    grown: bool     // one of those other forms
+    lo: f64         // a number from here; for a place its longitude
+    hi: f64         // and to there; its latitude
+    lo_in: bool
+    hi_in: bool
+    far: f64        // radius
+    unit: u8        // 1 m, 2 km, 3 ft, 4 mi; for a fuzzy word how far off it may be
+}
+
+const EVERY: u64 = 0xffff_ffff_ffff_ffff
+const NO_NODE: u32 = 0xffff_ffff
+const NODES_MAX: u64 = 65_536
+
+fn QNode.new(kind: QKind) -> QNode {
+    QNode {
+        kind, kids: [], text: [], mask: EVERY, field: 0, weight: 1.0, slop: -1, order: false, exact: false, fixed: false, grown: false,
+        lo: 0.0 - std.f64.INFINITY, hi: std.f64.INFINITY, lo_in: true, hi_in: true, far: 0.0, unit: 0
+    }
+}
+
+@derive(Copy, Eq) enum FixKind { Word, Case, Affix, Raw, Lo, Hi, Both, From, To, Lon, Lat, Far, Unit }
+
+/// A place in the tree that takes the value of a parameter.
+struct Fix { node: u32, what: FixKind, name: Vec<u8>, minus: bool }
+
+/// `aims` are the vectors it asks for, `knn` the one of them that is wanted most near, `fars` those whose distances
+/// have names.
+struct Query { nodes: Vec<QNode>, root: u32, fixes: Vec<Fix>, aims: Vec<Target>, knn: Option<u64>, fars: Vec<u64> }
+
+/// Name and value of what `PARAMS` brings.
+struct Param { name: Vec<u8>, value: Vec<u8> }
+
+fn param(p: [Param], name: [u8]) -> Vec<u8> fails { Bad } {
+    for x in p { if twin_bytes(x.name, name) { return x.value.clone() } }
+    fail Bad { msg: "SEARCH_PARAM_NOT_FOUND Parameter not found `${shown(name)}`" }
+}
+
+/// What lies on the stack: operands, and what waits for one.
+@derive(Copy, Eq) enum Held { Text, Expr, Or, Minus, Tilde, Open, Field }
+/// `tok`: of a field that is none for words where it stands in the query, counted from 1; 1 for what has a `|` in
+/// between, and for a `|` after such words.
+@derive(Copy) struct Stacked { what: Held, node: u32, mask: u64, tok: u32 }
+
+struct Parser { toks: Vec<Tok>, at: u64, st: Vec<Stacked>, q: Query, fields: u64 }
+
+/// How tightly a token binds when it comes after an operand.
+fn bind(k: Lex) -> u64 {
+    match k {
+        .Or => 17
+        .IsMissing => 19
+        .Mod => 20
+        .Exact => 24
+        .Term | .As => 25
+        .Lp => 27
+        .Minus | .Tilde => 29
+        .Arrow => 32
+        .Number => 37
+        .Size => 38
+        .Prefix | .Suffix | .Infix => 43
+        .Percent => 44
+        .Attr => 45
+        .Wild => 46
+        _ => 0
+    }
+}
+
+fn Parser.tok(p: Parser) -> Tok { p.toks[p.at] }
+fn Parser.kind(p: Parser) -> Lex { p.toks[p.at].kind }
+fn Parser.next(mut p: Parser) -> Tok { let t = p.toks[p.at]; if p.at + 1 < p.toks.len() { p.at += 1 }; t }
+fn Parser.skip(mut p: Parser) { if p.at + 1 < p.toks.len() { p.at += 1 } }
+fn Parser.wrong(p: Parser, q: [u8]) -> Bad { let t = p.tok(); Bad { msg: "SEARCH_SYNTAX Syntax error at offset ${t.pos} near ${shown(q[t.a.to_u64()..t.b.to_u64()])}" } }
+fn Parser.want(mut p: Parser, q: [u8], k: Lex) -> Tok fails { Bad } { if p.kind() != k { fail p.wrong(q) }; p.next() }
+
+fn text_of(q: [u8], t: Tok) -> [u8] from { q } { q[t.a.to_u64()..t.b.to_u64()] }
+
+fn misfit(q: [u8], t: Tok, what: str) -> Bad { if t.mute { return Bad { msg: "SEARCH_SYNTAX $what at offset ${t.pos}" } }; Bad { msg: "SEARCH_SYNTAX $what at offset ${t.pos} near ${shown(unescaped(text_of(q, t)))}" } }
+
+/// Without the backslashes in front of signs and blanks.
+fn unescaped(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(d.len())
+    for i in 0..d.len() { if !(d[i] == '\\' && i + 1 < d.len() && (sign_char(d[i + 1]) || blank(d[i + 1]))) { v.push(d[i]) } }
+    v
+}
+
+fn Parser.add(mut p: Parser, move n: QNode) -> u32 fails { Bad } {
+    if p.q.nodes.len() >= NODES_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER The query has more than $NODES_MAX parts" } }
+    p.q.nodes.push(move n)
+    (p.q.nodes.len() - 1).to_u32()
+}
+
+/// A word, or the parameter that will be one. `cased` for tags.
+fn Parser.word(mut p: Parser, q: [u8], t: Tok, cased: bool) -> u32 fails { Bad } {
+    let n = QNode.new(.Word)
+    if !t.param { let u = unescaped(text_of(q, t)); n.text = if cased || t.kind == .Number || t.kind == .Size { move u } else { folded(u) } }
+    n.fixed = !cased && (t.kind == .Number || t.kind == .Size)
+    let i = p.add(move n)?
+    if t.param { p.later(q, t, i, if cased { .Case } else { .Word }) }
+    i
+}
+
+fn Parser.later(mut p: Parser, q: [u8], t: Tok, node: u32, what: FixKind) { p.q.fixes.push(Fix { node, what, name: own(text_of(q, t)), minus: t.minus }) }
+
+fn Parser.affix(mut p: Parser, q: [u8], t: Tok) -> u32 fails { Bad } {
+    let n = QNode.new(match t.kind { .Prefix => .Prefix, .Suffix => .Suffix, .Infix => .Infix, _ => .Wild })
+    if !t.param { n.text = if t.kind == .Wild { own(text_of(q, t)) } else { unescaped(text_of(q, t)) } }
+    let i = p.add(move n)?
+    if t.param { p.later(q, t, i, if t.kind == .Wild { .Raw } else { .Affix }) }
+    i
+}
+
+/// Joins two operands. One that is such a group already takes the other in.
+fn Parser.join(mut p: Parser, kind: QKind, a: u32, b: u32) -> u32 fails { Bad } {
+    if a == NO_NODE { return b }
+    if b == NO_NODE { return a }
+    let (i, j) = (a.to_u64(), b.to_u64())
+    if p.q.nodes[i].kind == kind && !p.q.nodes[i].exact && p.q.nodes[i].mask == EVERY { p.q.nodes[i].kids.push(b); return a }
+    if p.q.nodes[j].kind == kind && !p.q.nodes[j].exact && p.q.nodes[j].mask == EVERY { p.q.nodes[j].kids.push(a); return b }
+    let n = QNode.new(kind)
+    n.kids = [a, b]
+    p.add(move n)?
+}
+
+/// Narrows a part of the tree to some fields.
+fn Query.narrow(mut q: Query, root: u32, mask: u64) {
+    let todo: Vec<u32> = [root]
+    while todo.try_pop() is .Some(i) {
+        if i == NO_NODE { continue }
+        q.nodes[i.to_u64()].mask = q.nodes[i.to_u64()].mask & mask
+        for k in q.nodes[i.to_u64()].kids { todo.push(k) }
+    }
+}
+
+/// Closes everything on the stack that binds more tightly than what comes next.
+fn Parser.close(mut p: Parser, q: [u8], k: Lex) fails { Bad } {
+    let next = bind(k)
+    loop {
+        let n = p.st.len()
+        if n < 2 { return }
+        let top = p.st[n - 1]
+        let under = p.st[n - 2]
+        let tight: u64 = match under.what { .Text | .Expr => 30, .Or => 17, .Minus | .Tilde => 29, .Field => 33, .Open => 0 }
+        // Words after a `|` that has a field somewhere in front of it go together first, with all that follows.
+        if under.what == .Or && k == .Or && (top.what == .Text || top.tok > 0) && p.st[n - 3].what == .Expr && p.st[n - 3].tok > 0 { return }
+        // After `a|b|` only words may come, up to the next field.
+        if tight == 0 || (next > tight && !(under.what == .Or && under.tok > 0 && k == .Mod)) { return }
+        let r = Stacked { what: top.what, node: top.node, mask: 0, tok: 0 }
+        let drop: u64 = 2
+        match under.what {
+            .Text | .Expr => { r.node = p.join(.And, under.node, top.node)?; if under.what == .Expr { r.what = .Expr } }
+            .Or => {
+                let left = p.st[n - 3]
+                r.node = p.join(.Or, left.node, top.node)?
+                if left.what == .Expr { r.what = .Expr }
+                r.tok = 1
+                if under.tok > 0 { p.fields -= 1 }
+                drop = 3
+            }
+            .Minus => if top.node != NO_NODE {
+                if p.q.nodes[top.node.to_u64()].kind == .Not { r.node = p.q.nodes[top.node.to_u64()].kids[0] }
+                else { let x = QNode.new(.Not); x.kids = [top.node]; r.node = p.add(move x)? }
+            }
+            .Tilde => if top.node != NO_NODE { let x = QNode.new(.Maybe); x.kids = [top.node]; r.node = p.add(move x)? }
+            .Field => { if under.tok > 0 { fail misfit(q, p.toks[under.tok.to_u64() - 1], "Expected a TEXT field") }; p.q.narrow(top.node, under.mask); r.what = .Expr; p.fields -= 1 }
+            .Open => {}
+        }
+        p.st.truncate(n - drop)
+        p.st.push(r)
+    }
+}
+
+fn Parser.push(mut p: Parser, what: Held, node: u32) fails { Bad } {
+    if p.st.len() >= 200 { fail Bad { msg: "SEARCH_SYNTAX Parser stack overflow. Try moving nested parentheses more to the left" } }
+    p.st.push(Stacked { what, node, mask: 0, tok: 0 })
+}
+
+/// Reads a query. The root is `NO_NODE` when nothing is left of it.
+fn parse_query(f: Def, q: [u8], params: [Param]) -> Query fails { Bad } {
+    let p = Parser { toks: read_tokens(q), at: 0, st: [], q: Query { nodes: [], root: NO_NODE, fixes: [], aims: [], knn: .None, fars: [] }, fields: 0 }
+    if p.kind() == .End { return p.q }
+    // `*` is a whole query or none of it.
+    let open: u64 = 0
+    while p.toks[open].kind == .Lp { open += 1 }
+    if p.toks[open].kind == .Star {
+        p.at = open + 1
+        for _ in 0..open { p.want(q, .Rp)? }
+        if p.kind() == .Arrow {
+            p.skip()
+            if p.kind() != .Lsq { fail p.wrong(q) }
+            p.nearest(f, q, params, NO_NODE)?
+            return p.q
+        }
+        p.want(q, .End)?
+        p.q.root = p.add(QNode.new(.All))?
+        return p.q
+    }
+    loop {
+        let t = p.tok()
+        let after = p.st.len() > 0 && (p.st[p.st.len() - 1].what == .Text || p.st[p.st.len() - 1].what == .Expr)
+        if after {
+            p.close(q, t.kind)?
+            let n = p.st.len()
+            match t.kind {
+                .End => { if n != 1 { fail p.wrong(q) }; break }
+                .Rp => {
+                    if n < 2 || p.st[n - 2].what != .Open { fail p.wrong(q) }
+                    let x = p.st[n - 1]
+                    p.st.truncate(n - 2)
+                    x.tok = 0
+                    p.st.push(x)
+                    p.skip()
+                    continue
+                }
+                .Or => {
+                    let words = p.st[n - 1].what == .Text && p.st[n - 1].tok > 0
+                    p.push(.Or, NO_NODE)?
+                    if words { p.st[n].tok = 1; p.fields += 1 }
+                    p.skip()
+                    continue
+                }
+                .Arrow => {
+                    p.skip()
+                    if p.kind() == .Lsq {
+                        if n != 1 { fail p.wrong(q) }
+                        let i = p.st[0].node
+                        p.nearest(f, q, params, i)?
+                        return p.q
+                    }
+                    p.attributes(q, params)?
+                    continue
+                }
+                _ => {}
+            }
+        }
+        // An operand has to begin here.
+        match t.kind {
+            .Lp => { p.push(.Open, NO_NODE)?; p.skip() }
+            .Minus => { p.push(.Minus, NO_NODE)?; p.skip() }
+            .Tilde => { p.push(.Tilde, NO_NODE)?; p.skip() }
+            .Term | .As | .Number | .Size | .Attr => {
+                p.skip()
+                let stop = (t.kind == .Term || t.kind == .As) && f.stop(folded(text_of(q, t)))
+                let i = if stop { NO_NODE } else { p.word(q, t, false)? }
+                p.push(.Text, i)?
+            }
+            .Exact => { p.skip(); let i = p.quoted(q, t)?; p.push(.Text, i)? }
+            .Prefix | .Suffix | .Infix | .Wild => { p.skip(); let i = p.affix(q, t)?; p.push(.Text, i)? }
+            .Percent => { let i = p.fuzzy(q)?; p.push(.Text, i)? }
+            .IsMissing if p.fields == 0 => { let i = p.is_missing(f, q)?; p.push(.Expr, i)? }
+            .IsMissing => { p.skip(); let i = p.word(q, t, false)?; p.push(.Text, i)? }
+            .Mod => { if p.fields > 0 { fail p.wrong(q) }; p.about_field(f, q)? }
+            _ => fail p.wrong(q)
+        }
+    }
+    p.q.root = p.st[0].node
+    p.q.fill(params)?
+    p.q.take_aim(f, params)?
+    p.q
+}
+
+/// A text in quotes: these words, one after another.
+fn Parser.quoted(mut p: Parser, q: [u8], t: Tok) -> u32 fails { Bad } {
+    let n = QNode.new(.And)
+    n.exact = true
+    n.fixed = true
+    let d = text_of(q, t)
+    let at: u64 = 0
+    while at < d.len() && d[at] != 0 {
+        let from = at
+        let skip = false
+        while at < d.len() && d[at] != 0 && (skip || d[at] == '$' || !ends_word(d[at])) { skip = !skip && d[at] == '\\'; at += 1 }
+        if at > from { let w = QNode.new(.Word); w.text = folded(unescaped(d[from..at])); n.kids.push(p.add(move w)?) }
+        if at < d.len() && d[at] != 0 { at += 1 }
+    }
+    p.add(move n)?
+}
+
+fn Parser.fuzzy(mut p: Parser, q: [u8]) -> u32 fails { Bad } {
+    let far: u64 = 0
+    while p.kind() == .Percent && far < 3 { p.skip(); far += 1 }
+    let t = p.tok()
+    match t.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size | .Attr => {}, _ => fail p.wrong(q) }
+    p.skip()
+    for _ in 0..far { p.want(q, .Percent)? }
+    let n = QNode.new(.Fuzzy)
+    n.unit = far.to_u8()
+    if !t.param { n.text = folded(unescaped(text_of(q, t))) }
+    let i = p.add(move n)?
+    if t.param { p.later(q, t, i, .Affix) }
+    i
+}
+
+/// `@name`, as the number of the field.
+fn Parser.field(mut p: Parser, f: Def, q: [u8]) -> (u64, Tok) fails { Bad } {
+    let t = p.want(q, .Mod)?
+    let i = f.find(unescaped(text_of(q, t))) ?? fail misfit(q, t, "Unknown field")
+    (i, t)
+}
+
+fn Parser.is_missing(mut p: Parser, f: Def, q: [u8]) -> u32 fails { Bad } {
+    p.skip()
+    p.want(q, .Lp)?
+    let (i, t) = p.field(f, q)?
+    p.want(q, .Rp)?
+    if !f.fields[i].missing { fail misfit(q, t, "'ismissing' requires defining the field with 'INDEXMISSING'") }
+    let n = QNode.new(.Missing)
+    n.field = i
+    p.add(move n)?
+}
+
+fn sort_name(k: FieldKind) -> str { match k { .Text => "TEXT", .Tag => "TAG", .Num => "NUMERIC", .Geo => "GEO", .Vec => "VECTOR" } }
+
+fn must_be(f: Def, i: u64, k: FieldKind, q: [u8], t: Tok) fails { Bad } {
+    if f.fields[i].kind != k { fail misfit(q, t, "Expected a ${sort_name(k)} field") }
+}
+
+/// Everything that begins with `@name`.
+fn Parser.about_field(mut p: Parser, f: Def, q: [u8]) fails { Bad } {
+    let at = p.at
+    let (i, t) = p.field(f, q)?
+    let k = p.kind()
+    if k == .Ne || k == .Eq || k == .Gt || k == .Ge || k == .Lt || k == .Le {
+        p.skip()
+        let x = p.next()
+        must_be(f, i, .Num, q, t)?
+        let n = QNode.new(.Num)
+        n.field = i
+        if k != .Lt && k != .Le { n.lo = x.num; n.lo_in = k != .Gt }
+        if k != .Gt && k != .Ge { n.hi = x.num; n.hi_in = k != .Lt }
+        let j = p.add(move n)?
+        if x.param { p.later(q, x, j, match k { .Gt | .Ge => .From, .Lt | .Le => .To, _ => .Both }) }
+        if k == .Ne { let y = QNode.new(.Not); y.kids = [j]; j = p.add(move y)? }
+        p.push(.Expr, j)?
+        return
+    }
+    let mask: u64 = 0
+    if f.fields[i].kind == .Text { mask = 1 << f.fields[i].no }
+    if k == .Or {
+        while p.kind() == .Or {
+            p.skip()
+            let u = p.tok()
+            match u.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size => {}, _ => fail p.wrong(q) }
+            p.skip()
+            must_be(f, i, .Text, q, t)?
+            let j = f.find(unescaped(text_of(q, u))) ?? fail misfit(q, u, "Unknown field")
+            must_be(f, j, .Text, q, u)?
+            mask = mask | (1 << f.fields[j].no)
+        }
+        p.want(q, .Colon)?
+    } else {
+        p.want(q, .Colon)?
+        if p.kind() == .Lb { let n = p.tags(f, i, q, t)?; p.push(.Expr, n)?; return }
+        if p.kind() == .Lsq { let n = p.range(f, i, q, t)?; p.push(.Expr, n)?; return }
+    }
+    p.push(.Field, NO_NODE)?
+    // The operand is read first: what is wrong with it is said before this.
+    if mask == 0 { p.st[p.st.len() - 1].tok = at.to_u32() + 1 }
+    p.st[p.st.len() - 1].mask = mask
+    p.fields += 1
+}
+
+/// `{a | b c | d*}`.
+fn Parser.tags(mut p: Parser, f: Def, field: u64, q: [u8], t: Tok) -> u32 fails { Bad } {
+    p.skip()
+    let n = QNode.new(.Tag)
+    n.field = field
+    loop {
+        let words: Vec<u32> = []
+        let x = p.tok()
+        match x.kind {
+            .Prefix | .Suffix | .Infix | .Wild => { p.skip(); words.push(p.affix(q, x)?) }
+            _ => loop {
+                let x = p.tok()
+                match x.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size | .Attr => {}, _ => break }
+                p.skip()
+                words.push(p.word(q, x, true)?)
+            }
+        }
+        if words.len() == 0 { fail p.wrong(q) }
+        if words.len() == 1 { n.kids.push(words[0]) } else { let y = QNode.new(.And); y.kids = move words; n.kids.push(p.add(move y)?) }
+        if p.kind() == .Or { p.skip(); continue }
+        p.want(q, .Rb)?
+        break
+    }
+    must_be(f, field, .Tag, q, t)?
+    p.add(move n)?
+}
+
+/// A number between square brackets, or the parameter that is one.
+fn Parser.number(mut p: Parser, q: [u8]) -> Tok fails { Bad } {
+    let minus = false
+    while p.kind() == .Minus {
+        p.skip()
+        minus = !minus
+        if p.kind() == .Attr { break }
+    }
+    let t = p.tok()
+    match t.kind { .Number | .Size | .Attr => {}, _ => fail p.wrong(q) }
+    p.skip()
+    if minus { t.num = 0.0 - t.num; t.minus = true }
+    t
+}
+
+/// `[1 5]`, `[(1 5]`, `[1 (5]`, `[5]` and `[lon lat radius km]`.
+fn Parser.range(mut p: Parser, f: Def, field: u64, q: [u8], t: Tok) -> u32 fails { Bad } {
+    p.skip()
+    match p.kind() { .Term => return p.nearby(f, field, q, t)?, .As | .Exact | .IsMissing => { p.skip(); fail p.wrong(q) }, _ => {} }
+    let lo_in = p.kind() != .Lp
+    if !lo_in { p.skip() }
+    let a = p.number(q)?
+    if p.kind() == .Rsq && lo_in {
+        p.skip()
+        must_be(f, field, .Num, q, t)?
+        let n = QNode.new(.Num)
+        n.field = field
+        n.lo = a.num
+        n.hi = a.num
+        let i = p.add(move n)?
+        if a.param { p.later(q, a, i, .Both) }
+        return i
+    }
+    let hi_in = p.kind() != .Lp
+    if !hi_in { p.skip() }
+    let b = p.number(q)?
+    if p.kind() == .Rsq || !lo_in || !hi_in {
+        p.want(q, .Rsq)?
+        must_be(f, field, .Num, q, t)?
+        let n = QNode.new(.Num)
+        n.field = field
+        n.lo = a.num
+        n.hi = b.num
+        n.lo_in = lo_in
+        n.hi_in = hi_in
+        let i = p.add(move n)?
+        if a.param { p.later(q, a, i, .Lo) }
+        if b.param { p.later(q, b, i, .Hi) }
+        return i
+    }
+    let r = p.number(q)?
+    let u = p.tok()
+    match u.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size | .Attr => {}, _ => fail p.wrong(q) }
+    p.skip()
+    p.want(q, .Rsq)?
+    must_be(f, field, .Geo, q, t)?
+    let n = QNode.new(.Geo)
+    n.field = field
+    n.lo = a.num
+    n.hi = b.num
+    n.far = r.num
+    if !u.param { n.unit = unit_of(text_of(q, u)) }
+    let i = p.add(move n)?
+    if a.param { p.later(q, a, i, .Lon) }
+    if b.param { p.later(q, b, i, .Lat) }
+    if r.param { p.later(q, r, i, .Far) }
+    if u.param { p.later(q, u, i, .Unit) }
+    i
+}
+
+fn unit_of(d: [u8]) -> u8 { if ieq(d, b"m") { 1 } else if ieq(d, b"km") { 2 } else if ieq(d, b"ft") { 3 } else if ieq(d, b"mi") { 4 } else { 0 } }
+fn unit_name(u: u8) -> str { match u { 1 => "m", 2 => "km", 3 => "ft", 4 => "mi", _ => "invalid" } }
+fn unit_size(u: u8) -> f64 { match u { 1 => 1.0, 2 => 1000.0, 3 => 0.3048, 4 => 1609.34, _ => 0.0 } }
+
+/// `=> { $weight: 2; $slop: 1 }`, about the operand on top.
+fn Parser.attributes(mut p: Parser, q: [u8], params: [Param]) fails { Bad } {
+    p.want(q, .Lb)?
+    let v: Vec<(Vec<u8>, Vec<u8>)> = []
+    while p.kind() != .Rb {
+        if p.kind() == .Semi { p.skip(); continue }
+        let t = p.want(q, .Attr)?
+        p.want(q, .Colon)?
+        let x = p.tok()
+        match x.kind { .Term | .As | .IsMissing | .Exact | .Number | .Size | .Attr => {}, _ => fail p.wrong(q) }
+        p.skip()
+        v.push((own(text_of(q, t)), if x.param { param(params, text_of(q, x))? } else { own(text_of(q, x)) }))
+        if p.kind() == .Semi { p.skip() } else if p.kind() != .Rb { fail p.wrong(q) }
+    }
+    p.skip()
+    let i = p.st[p.st.len() - 1].node
+    if i == NO_NODE { return }
+    p.set_attributes(i, v)?
+}
+
+fn Parser.set_attributes(mut p: Parser, i: u32, v: [(Vec<u8>, Vec<u8>)]) fails { Bad } {
+    let aim: Option<u64> = .None
+    if p.q.nodes[i.to_u64()].kind == .Near || p.q.nodes[i.to_u64()].kind == .Knn { for j in 0..p.q.aims.len() { if p.q.aims[j].node == i { aim = .Some(j) } } }
+    for (k, x) in v {
+        let wrong = "SEARCH_SYNTAX Invalid value (${shown(x)}) for `${shown(k)}`"
+        if x.len() == 0 { fail Bad { msg: wrong } }
+        if aim is .Some(j) {
+            if ieq(k, b"yield_distance_as") {
+                if p.q.aims[j].name.len() > 0 { fail Bad { msg: "SEARCH_FIELD_DUP Distance field was specified twice for vector query: ${shown(p.q.aims[j].name)} and ${shown(x)}" } }
+                p.q.aims[j].name = x.clone()
+                continue
+            }
+            if ieq(k, b"ef_runtime") || ieq(k, b"epsilon") || ieq(k, b"hybrid_policy") || ieq(k, b"batch_size") { p.q.aims[j].opts.push((k.clone(), x.clone(), false)); continue }
+        }
+        if ieq(k, b"slop") {
+            let n = parse_int(x) ?? -9
+            if n < -1 || n > 0x7fff_ffff { fail Bad { msg: wrong } }
+            p.q.nodes[i.to_u64()].slop = n
+        }
+        else if ieq(k, b"inorder") { p.q.nodes[i.to_u64()].order = yes_no(x) ?? fail Bad { msg: wrong } }
+        else if ieq(k, b"weight") {
+            let n = parse_float(x) ?? -1.0
+            if !(n >= 0.0) || !n.is_finite() { fail Bad { msg: wrong } }
+            p.q.nodes[i.to_u64()].weight = n
+        }
+        else if ieq(k, b"phonetic") { let _ = yes_no(x) ?? fail Bad { msg: wrong } }
+        else { fail Bad { msg: "SEARCH_OPTION_INVALID Invalid attribute ${shown(k)}" } }
+    }
+}
+
+fn yes_no(d: [u8]) -> Option<bool> { if ieq(d, b"true") || d.eq(b"1") { .Some(true) } else if ieq(d, b"false") || d.eq(b"0") { .Some(false) } else { .None } }
+
+/// Puts the values of the parameters where they belong.
+fn Query.fill(mut q: Query, params: [Param]) fails { Bad } {
+    if q.fixes.len() == 0 { return }
+    // The first one that is wrong is what the error is about, first in the tree.
+    let rank: Vec<u32> = Vec.filled(q.nodes.len(), NO_NODE)
+    let v = q.walk()
+    for i in 0..v.len() { rank[v[i].to_u64()] = i.to_u32() }
+    let todo = std.mem.take(mut q.fixes)
+    let order: Vec<(u32, u32)> = []
+    for i in 0..todo.len() { order.push((rank[todo[i].node.to_u64()], i.to_u32())) }
+    order.sort()
+    for (_, at) in order {
+        let x = todo[at.to_u64()]
+        let v = param(params, x.name)?
+        let i = x.node.to_u64()
+        match x.what {
+            .Word => { q.nodes[i].fixed = number_param(v).is_some(); q.nodes[i].text = folded(unescaped(v)) }
+            .Case | .Raw => q.nodes[i].text = move v
+            .Affix => q.nodes[i].text = folded(unescaped(v))
+            .Unit => q.nodes[i].unit = unit_of(v)
+            .Lo | .Hi => {
+                let open = v.len() > 0 && v[0] == '('
+                let d = if open { v.view_range(1, v.len()) } else { v.view_range(0, v.len()) }
+                let n = number_param(d) ?? fail Bad { msg: "SEARCH_PARSE_ARGS Bad ${if x.what == .Lo { "lower" } else { "upper" }} range: ${shown(d)}" }
+                if x.minus { n = 0.0 - n }
+                if x.what == .Lo { q.nodes[i].lo = n } else { q.nodes[i].hi = n }
+            }
+            _ => {
+                let n = number_param(v) ?? fail Bad { msg: "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value (${shown(v)}) for parameter `${shown(x.name)}`" }
+                if x.minus { n = 0.0 - n }
+                match x.what {
+                    .Both => { q.nodes[i].lo = n; q.nodes[i].hi = n }
+                    .From | .Lon => q.nodes[i].lo = n
+                    .To | .Lat => q.nodes[i].hi = n
+                    _ => q.nodes[i].far = n
+                }
+            }
+        }
+    }
+}
+
+/// All nodes, each before those it consists of.
+fn Query.walk(q: Query) -> Vec<u32> {
+    let v: Vec<u32> = []
+    if q.root == NO_NODE { return v }
+    let todo: Vec<u32> = [q.root]
+    while todo.try_pop() is .Some(k) {
+        v.push(k)
+        let n = q.nodes[k.to_u64()].kids.len()
+        for i in 0..n { todo.push(q.nodes[k.to_u64()].kids[n - 1 - i]) }
+    }
+    v
+}
+
+fn number_param(d: [u8]) -> Option<f64> {
+    if inf_end(d, 0) == d.len() && d.len() > 0 { return .Some(num_text(d)) }
+    parse_float(d)
+}
+
+// ---- what a tree becomes before it is run ----
+
+/// Puts the other forms of its words next to them: whoever looks for "running" also finds "runs".
+fn Query.grow(mut q: Query, f: Def) fails { Bad } {
+    if q.root == NO_NODE { return }
+    let stemmed: u64 = 0
+    let any = false
+    for x in f.fields { if x.kind == .Text && x.stems { stemmed = stemmed | (1 << x.no); any = true } }
+    let todo: Vec<u32> = [q.root]
+    let stem: Vec<u8> = []
+    while todo.try_pop() is .Some(k) {
+        let i = k.to_u64()
+        if q.nodes[i].fixed || q.nodes[i].kind == .Tag || (q.nodes[i].mask != EVERY && (q.nodes[i].mask & stemmed) == 0) { continue }
+        if q.nodes[i].kind != .Word || q.nodes[i].text.len() == 0 { for x in q.nodes[i].kids { todo.push(x) }; continue }
+        if q.nodes.len() + 3 > NODES_MAX * 4 { fail Bad { msg: "SEARCH_LIMIT_OVER The query has too many words" } }
+        let w = std.mem.replace(mut q.nodes[i], QNode.new(.Or))
+        stem_english(w.text, mut stem)
+        q.nodes[i].mask = w.mask
+        let n = q.nodes.len().to_u32()
+        q.nodes[i].kids.push(n)
+        q.nodes[i].kids.push(n + 1)
+        let y = QNode.new(.Word)
+        y.mask = if w.mask == EVERY { EVERY } else { w.mask & stemmed }
+        y.grown = true
+        y.text.push('+')
+        y.text.push_bytes(stem)
+        let same = twin_bytes(stem, w.text)
+        let mask = y.mask
+        q.nodes[i].weight = 1.0
+        q.nodes.push(move w)
+        q.nodes.push(move y)
+        if !same {
+            q.nodes[i].kids.push(n + 2)
+            let z = QNode.new(.Word)
+            z.mask = mask
+            z.grown = true
+            z.text.push_bytes(stem)
+            q.nodes.push(move z)
+        }
+    }
+}
+
+const NO_EMPTY: str = "SEARCH_SYNTAX Use `INDEXEMPTY` in field creation in order to index and query for empty strings"
+
+fn bad_range(f: Def, x: QNode) -> Bad { Bad { msg: "SEARCH_SYNTAX Invalid numeric range (min > max): @${shown(f.fields[x.field].label)}:[${std.text.fmt_f64_fixed(x.lo, 6)} ${std.text.fmt_f64_fixed(x.hi, 6)}]" } }
+
+/// Whether the query makes sense for an index.
+fn Query.check(mut q: Query, f: Def) fails { Bad } {
+    for k in q.walk() {
+        let x = q.nodes[k.to_u64()]
+        if x.kind == .Tag && !f.fields[x.field].empty { for k in x.kids { if q.nodes[k.to_u64()].kind == .Word && q.nodes[k.to_u64()].text.len() == 0 { fail Bad { msg: NO_EMPTY } } } }
+        if x.kind == .Num && x.lo > x.hi { fail bad_range(f, x) }
+    }
+    if q.root == NO_NODE { return q.check_aims(f)? }
+    // An empty word needs a field that keeps such.
+    let todo: Vec<u32> = [q.root]
+    while todo.try_pop() is .Some(k) {
+        let x = q.nodes[k.to_u64()]
+        if x.kind == .Tag { continue }
+        if x.kind == .Word && x.text.len() == 0 && x.mask != EVERY {
+            let good = false
+            for y in f.fields { if y.kind == .Text && y.empty && (x.mask & (1 << y.no)) != 0 { good = true } }
+            if !good { fail Bad { msg: NO_EMPTY } }
+        }
+        for y in x.kids { todo.push(y) }
+    }
+    for k in q.walk() {
+        let x = q.nodes[k.to_u64()]
+        if x.kind == .Geo {
+            if x.unit == 0 { fail Bad { msg: "SEARCH_SYNTAX Invalid GeoFilter unit" } }
+            if !(x.hi >= -90.0 && x.hi <= 90.0 && x.lo >= -180.0 && x.lo <= 180.0) { fail Bad { msg: "SEARCH_SYNTAX Invalid GeoFilter lat/lon" } }
+            if !(x.far > 0.0) { fail Bad { msg: "SEARCH_SYNTAX Invalid GeoFilter radius" } }
+        }
+    }
+    q.check_aims(f)?
+}
+
+/// Puts a part of the query in front of all others, as `FILTER` and `INKEYS` do.
+fn Query.first(mut q: Query, move n: QNode) {
+    if q.root == NO_NODE { return } // nothing is left of the query, and nothing it stays
+    let i = q.nodes.len().to_u32()
+    q.nodes.push(move n)
+    // The nearest are looked for among those that fit.
+    let top = q.root.to_u64()
+    if q.nodes[top].kind == .Knn {
+        if q.nodes[top].kids.len() == 0 { q.nodes[top].kids.push(i); return }
+        let kid = q.nodes[top].kids[0]
+        if q.nodes[kid.to_u64()].kind == .And { vec_in(mut q.nodes[kid.to_u64()].kids, 0, i); return }
+        let x = QNode.new(.And)
+        x.kids = [i, kid]
+        q.nodes.push(move x)
+        q.nodes[top].kids[0] = i + 1
+        return
+    }
+    if q.root != NO_NODE && q.nodes[q.root.to_u64()].kind == .And { vec_in(mut q.nodes[q.root.to_u64()].kids, 0, i); return }
+    let x = QNode.new(.And)
+    x.kids = [i, q.root]
+    q.nodes.push(move x)
+    q.root = i + 1
+}
+
+fn push_g(mut o: Vec<u8>, x: f64) { let b = std.bytes.Bytes.new(); push_shortest(mut b, x, 1.0e6); o.push_bytes(b) }
+
+/// The tree as `FT.EXPLAIN` shows it.
+fn Query.explain(q: Query, f: Def) -> Vec<u8> {
+    let o: Vec<u8> = []
+    if q.root != NO_NODE { q.tell_node(f, q.root.to_u64(), 0, mut o) } else { o.push_bytes("<empty>\n") }
+    o
+}
+
+fn pad(mut o: Vec<u8>, deep: u64) { for _ in 0..deep { o.push_bytes("  ") } }
+
+fn Query.tell_kids(q: Query, f: Def, i: u64, deep: u64, mut o: Vec<u8>) {
+    for k in q.nodes[i].kids { q.tell_node(f, k.to_u64(), deep + 1, mut o) }
+    pad(mut o, deep)
+    o.push('}')
+}
+
+fn Query.tell_node(q: Query, f: Def, i: u64, deep: u64, mut o: Vec<u8>) {
+    let x = q.nodes[i]
+    let label = shown(f.fields[x.field].label)
+    pad(mut o, deep)
+    if x.mask == 0 { o.push_bytes("@NULL:") }
+    else if x.mask != EVERY && x.kind != .Num && x.kind != .Geo && x.kind != .Ids && x.kind != .Near && x.kind != .Knn {
+        let sep: u8 = '@'
+        for y in f.fields { if y.kind == .Text && (x.mask & (1 << y.no)) != 0 { o.push(sep); o.push_bytes(y.label); sep = '|' } }
+        o.push(':')
+    }
+    match x.kind {
+        .Near | .Knn => q.tell_aim(f, i, deep, mut o)
+        .And => { o.push_bytes(if x.exact { "EXACT {\n" } else { "INTERSECT {\n" }); q.tell_kids(f, i, deep, mut o) }
+        .Or => { o.push_bytes("UNION {\n"); q.tell_kids(f, i, deep, mut o) }
+        .Not => { o.push_bytes("NOT{\n"); q.tell_kids(f, i, deep, mut o) }
+        .Maybe => { o.push_bytes("OPTIONAL{\n"); q.tell_kids(f, i, deep, mut o) }
+        .Word => {
+            if x.text.len() == 0 { o.push_bytes("\"\"") } else { o.push_bytes(x.text) }
+            if x.grown { o.push_bytes("(expanded)") }
+            if x.weight != 1.0 { o.push_bytes(" => {$$weight: "); push_g(mut o, x.weight); o.push_bytes(";}") }
+            o.push('\n')
+            return
+        }
+        .Prefix => { o.push_bytes("PREFIX{"); o.push_bytes(x.text); o.push_bytes("*}") }
+        .Suffix => { o.push_bytes("SUFFIX{*"); o.push_bytes(x.text); o.push_bytes("}") }
+        .Infix => { o.push_bytes("INFIX{*"); o.push_bytes(x.text); o.push_bytes("*}") }
+        .Wild => { o.push_bytes("WILDCARD{"); o.push_bytes(x.text); o.push('}') }
+        .Fuzzy => { o.push_bytes("FUZZY{"); o.push_bytes(x.text); o.push('}') }
+        .Num => o.push_bytes("NUMERIC {${std.text.fmt_f64_fixed(x.lo, 6)} ${if x.lo_in { "<=" } else { "<" }} @$label ${if x.hi_in { "<=" } else { "<" }} ${std.text.fmt_f64_fixed(x.hi, 6)}}")
+        .Geo => o.push_bytes("GEO $label:{${std.text.fmt_f64_fixed(x.lo, 6)},${std.text.fmt_f64_fixed(x.hi, 6)} --> ${std.text.fmt_f64_fixed(x.far, 6)} ${unit_name(x.unit)}}")
+        .Tag => {
+            o.push_bytes("TAG:@$label {\n")
+            for k in x.kids {
+                if q.nodes[k.to_u64()].kind != .And { q.tell_node(f, k.to_u64(), deep + 1, mut o); continue }
+                pad(mut o, deep + 1)
+                let first = true
+                for w in q.nodes[k.to_u64()].kids {
+                    if !first { o.push(' ') }
+                    first = false
+                    if q.nodes[w.to_u64()].text.len() == 0 { o.push_bytes("\"\"") } else { o.push_bytes(q.nodes[w.to_u64()].text) }
+                }
+                o.push('\n')
+            }
+            pad(mut o, deep)
+            o.push('}')
+        }
+        .Missing => o.push_bytes("ISMISSING{$label}")
+        .All => o.push_bytes("<WILDCARD>")
+        .Ids => o.push_bytes("IDS {}")
+        .Nothing => o.push_bytes("<empty>")
+    }
+    if x.weight != 1.0 || x.slop != -1 || x.order {
+        o.push_bytes(" => {")
+        if x.weight != 1.0 { o.push_bytes(" $$weight: "); push_g(mut o, x.weight); o.push(';') }
+        if x.slop != -1 { o.push_bytes(" $$slop: ${x.slop};") }
+        if x.slop != -1 || x.order { o.push_bytes(" $$inorder: ${if x.order { "true" } else { "false" }};") }
+        o.push_bytes(" }")
+    }
+    o.push('\n')
+}

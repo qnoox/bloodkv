@@ -1,0 +1,585 @@
+/// The small language of `APPLY` and `FILTER` in `FT.AGGREGATE`: `upper(@name) == 'X' && @price * 2 < 10`.
+///
+/// A text is parsed once into nodes, each naming its parts by number, and then worked out for every row.
+/// Both are bounded: the nodes by how deep they go, and a row by the steps it may take (`Meter`), as
+/// `format('%s%s', @x, @x)` a few times over would otherwise fill the memory.
+namespace engine
+
+/// A value in a row. `Gone` is one that the document does not have, `Null` one that is known to be nothing;
+/// `Pairs` are rows inside a row, from `COLLECT`.
+enum Val { Gone, Null, Num(f64), Str(Vec<u8>), List(Vec<Val>), Pairs(Vec<(Vec<u8>, Val)>) }
+
+const NAN: f64 = std.f64.NAN
+
+/// Bytes in memory, roughly.
+fn Val.size(v: Val) -> u64 {
+    match v {
+        .Str(t) => 40 + t.len()
+        .List(l) => { let n: u64 = 40; for x in l { n += x.size() }; n }
+        .Pairs(l) => { let n: u64 = 40; for (k, x) in l { n += 40 + k.len() + x.size() }; n }
+        _ => 24
+    }
+}
+
+fn Val.none(v: Val) -> bool { match v { .Gone | .Null => true, _ => false } }
+
+/// Numbers have twelve digits here, and whole ones all of theirs.
+fn put_number(mut o: Vec<u8>, x: f64) {
+    if x == x.floor() && x.abs() < 9.2233720368547748e18 { o.push_bytes("${x.to_i64()}"); return }
+    if !x.is_finite() { o.push_bytes(if x.is_nan() { "nan" } else if x > 0.0 { "inf" } else { "-inf" }); return }
+    // d.ddddddddddde±dd
+    let t = std.text.fmt_f64_sci(x.abs(), 11)
+    let b: [u8] = t
+    let digits: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' { if b[i] != '.' { digits.push(b[i]) }; i += 1 }
+    let e: i64 = 0
+    for c in b[i..b.len()] { if c >= '0' && c <= '9' { e = e * 10 + (c - '0').to_i64() } }
+    if i + 1 < b.len() && b[i + 1] == '-' { e = 0 - e }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    if x < 0.0 { o.push('-') }
+    if e < -4 || e >= 12 {
+        o.push(digits[0])
+        if digits.len() > 1 { o.push('.'); o.push_bytes(digits.view_range(1, digits.len())) }
+        o.push('e')
+        o.push(if e < 0 { '-' } else { '+' })
+        put_digits(mut o, if e < 0 { 0 - e } else { e }, 2, '0')
+        return
+    }
+    if e < 0 { o.push_bytes("0."); for _ in 1..(0 - e) { o.push('0') }; o.push_bytes(digits); return }
+    for k in 0..digits.len() { if k.to_i64() == e + 1 { o.push('.') }; o.push(digits[k]) }
+    for _ in digits.len().to_i64()..e + 1 { o.push('0') }
+}
+
+/// The value as a text; that of a list is empty.
+fn Val.words(v: Val) -> Option<Vec<u8>> {
+    match v {
+        .Str(t) => .Some(own(t))
+        .Num(x) => { let o: Vec<u8> = []; put_number(mut o, x); .Some(o) }
+        .List(_) => .Some([])
+        _ => .None
+    }
+}
+
+/// A number from a text, as C reads it: `nan` is one, too.
+fn odd_float(t: [u8]) -> Option<f64> {
+    if parse_float(t) is .Some(x) { return .Some(x) }
+    let b = if t.len() > 0 && (t[0] == '-' || t[0] == '+') { t[1..t.len()] } else { t }
+    if ieq(b, b"nan") { .Some(std.f64.NAN) } else { .None }
+}
+
+fn Val.number(v: Val) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x)
+        .Str(t) => odd_float(t)
+        _ => .None
+    }
+}
+
+fn Val.yes(v: Val) -> bool {
+    match v {
+        .Num(x) => x != 0.0
+        .Str(t) => t.len() > 0
+        .List(l) => l.len() > 0
+        .Pairs(l) => l.len() > 0
+        _ => false
+    }
+}
+
+fn sign_of(a: f64, b: f64) -> i64 { if a > b { 1 } else if a < b { -1 } else { 0 } }
+
+/// Which of two comes first: -1, 0 or 1. A number and a text are compared as numbers; when the text is
+/// none `odd` says so, and both are compared as texts.
+fn cmp_vals(a: Val, b: Val, mut odd: bool) -> i64 {
+    match (a, b) {
+        (.Num(x), .Num(y)) => sign_of(x, y)
+        (.Str(x), .Str(y)) => sign_of(cmp_bytes(x, y).to_f64(), 0.0)
+        (.Num(x), .Str(t)) => if odd_float(t) is .Some(y) { sign_of(x, y) } else { odd = true; let w = a.words() ?? []; sign_of(cmp_bytes(w, t).to_f64(), 0.0) }
+        (.Str(t), .Num(y)) => if odd_float(t) is .Some(x) { sign_of(x, y) } else { odd = true; let w = b.words() ?? []; sign_of(cmp_bytes(t, w).to_f64(), 0.0) }
+        (.List(x), .List(y)) => {
+            if x.len() == 0 || y.len() == 0 { return sign_of(x.len().to_f64(), y.len().to_f64()) }
+            cmp_vals(x[0], y[0], mut odd)
+        }
+        _ => {
+            let (x, y) = (a.none(), b.none())
+            if x && y { return 0 }
+            if x || y { return if x { -1 } else { 1 } }
+            // A list and something else: it counts as an empty text.
+            match (a, b) {
+                (.Str(x), _) => if x.len() > 0 { 1 } else { 0 }
+                (_, .Str(y)) => if y.len() > 0 { -1 } else { 0 }
+                (.Num(_), _) => { odd = true; 1 }
+                (_, .Num(_)) => { odd = true; -1 }
+                _ => 0
+            }
+        }
+    }
+}
+
+// ---- reading ----
+
+@derive(Copy, Eq) enum Op { Lit, Col, Plus, Minus, Times, Over, Rest, Power, Same, Unlike, Less, Most, More, Least, Both, Either, Not, Call }
+
+struct FNode { op: Op, val: Val, col: u64, fun: u64, kids: Vec<u32>, deep: u32 }
+
+struct Formula { nodes: Vec<FNode>, root: u64 }
+
+/// Name, and the least and most arguments.
+const FUNCTIONS: [(str, u64, u64); 38] = [
+    ("log", 1, 1), ("log2", 1, 1), ("exp", 1, 1), ("abs", 1, 1), ("ceil", 1, 1), ("floor", 1, 1), ("sqrt", 1, 1),
+    ("lower", 1, 1), ("upper", 1, 1), ("substr", 3, 3), ("format", 1, 1024), ("split", 1, 3), ("to_number", 1, 1), ("to_str", 1, 1),
+    ("exists", 1, 1), ("case", 3, 3), ("startswith", 2, 2), ("contains", 2, 2), ("strlen", 1, 1), ("geodistance", 2, 4),
+    ("timefmt", 1, 2), ("time", 1, 2), ("parsetime", 2, 2), ("parse_time", 2, 2),
+    ("hour", 1, 1), ("minute", 1, 1), ("day", 1, 1), ("month", 1, 1), ("dayofmonth", 1, 1), ("dayofweek", 1, 1), ("dayofyear", 1, 1), ("year", 1, 1), ("monthofyear", 1, 1),
+    ("matched_terms", 0, 1), ("", 0, 0), ("", 0, 0), ("", 0, 0), ("", 0, 0)
+]
+const F_EXISTS: u64 = 14
+const F_CASE: u64 = 15
+const F_MATCHED: u64 = 33
+
+const FORMULA_DEEP: u32 = 200
+const FORMULA_NODES: u64 = 20_000
+const FORMULA_ODD: str = "SEARCH_NUMERIC_VALUE_INVALID Invalid numeric value"
+
+@derive(Copy, Eq) enum Glyph { Num, Name, Word, Prop, Op, Open, Close, Comma, End }
+
+/// Reads a formula. `near` is the last piece of text seen, which the module names in its errors.
+struct Speller { d: Vec<u8>, at: u64, bit: Glyph, op: Op, from: u64, to: u64, num: f64, pos: u64, near: Vec<u8>, deep: u32, f: Formula }
+
+fn punct(c: u8) -> bool { (c > 32 && c < 48) || (c > 57 && c < 65) || (c > 90 && c < 97) || (c > 122 && c < 127) }
+fn name_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+fn Speller.odd(p: Speller) -> Bad { Bad { msg: "SEARCH_EXPR Syntax error at offset ${p.pos} near '${shown(p.near)}'" } }
+
+/// Goes on to the next piece.
+fn Speller.step(mut p: Speller) fails { Bad } {
+    while p.at < p.d.len() && blank(p.d[p.at]) { p.at += 1 }
+    if p.at == p.d.len() { p.bit = .End; return }
+    p.pos = p.at
+    let n = p.d.len()
+    let c = p.d[p.at]
+    let c2: u8 = if p.at + 1 < n { p.d[p.at + 1] } else { 0 }
+    let digit = c >= '0' && c <= '9'
+    if digit || ((c == '-' || c == '+') && c2 >= '0' && c2 <= '9') || ((c == '-' || c == '+') && p.at + 4 <= n && ieq(p.d.view_range(p.at + 1, p.at + 4), b"inf")) {
+        let i = p.at + 1
+        if !digit && (p.d[i] < '0' || p.d[i] > '9') { i += 3 } else {
+            while i < n && p.d[i] >= '0' && p.d[i] <= '9' { i += 1 }
+            if i + 1 < n && p.d[i] == '.' && p.d[i + 1] >= '0' && p.d[i + 1] <= '9' { i += 1; while i < n && p.d[i] >= '0' && p.d[i] <= '9' { i += 1 } }
+            if i < n && (p.d[i] == 'e' || p.d[i] == 'E') {
+                let j = i + 1
+                if j < n && (p.d[j] == '-' || p.d[j] == '+') { j += 1 }
+                if j < n && p.d[j] >= '0' && p.d[j] <= '9' { while j < n && p.d[j] >= '0' && p.d[j] <= '9' { j += 1 }; i = j }
+            }
+        }
+        p.num = parse_float(p.d.view_range(p.at, i)) ?? fail p.odd()
+        p.take(.Num, i, p.at)
+        return
+    }
+    if c == '@' {
+        let i = p.at + 1
+        while i < n {
+            if p.d[i] == '\\' && i + 1 < n && (punct(p.d[i + 1]) || blank(p.d[i + 1])) { i += 2; continue }
+            if p.d[i] != '_' && (punct(p.d[i]) || p.d[i] <= 32 || p.d[i] == 127) { break }
+            i += 1
+        }
+        if i == p.at + 1 { fail p.odd() }
+        p.take(.Prop, i, p.at + 1)
+        return
+    }
+    if c == '\'' || c == '"' {
+        let i = p.at + 1
+        while i < n && p.d[i] != c { i += if p.d[i] == '\\' && i + 1 < n { 2 } else { 1 } }
+        if i >= n { p.near = own(p.d.view_range(p.at, n)); fail p.odd() }
+        p.take(.Word, i + 1, p.at)
+        return
+    }
+    if name_byte(c) {
+        let i = p.at
+        while i < n && name_byte(p.d[i]) { i += 1 }
+        p.take(.Name, i, p.at)
+        return
+    }
+    p.bit = .Op
+    let two = true
+    match (c, c2) {
+        ('&', '&') => p.op = .Both
+        ('|', '|') => p.op = .Either
+        ('=', '=') => p.op = .Same
+        ('!', '=') => p.op = .Unlike
+        ('<', '=') => p.op = .Most
+        ('>', '=') => p.op = .Least
+        _ => {
+            two = false
+            match c {
+                '+' => p.op = .Plus
+                '-' => p.op = .Minus
+                '*' => p.op = .Times
+                '/' => p.op = .Over
+                '%' => p.op = .Rest
+                '^' => p.op = .Power
+                '<' => p.op = .Less
+                '>' => p.op = .More
+                '!' => p.op = .Not
+                '(' => p.bit = .Open
+                ')' => p.bit = .Close
+                ',' => p.bit = .Comma
+                _ => { p.near = own(p.d.view_range(p.at, p.at + 1)); fail p.odd() }
+            }
+        }
+    }
+    p.at += if two { 2 } else { 1 }
+}
+
+fn Speller.take(mut p: Speller, bit: Glyph, to: u64, from: u64) {
+    p.bit = bit
+    p.from = from
+    p.to = to
+    p.at = to
+    p.near = own(p.d.view_range(from, to))
+}
+
+fn Speller.add(mut p: Speller, op: Op, move val: Val, col: u64, fun: u64, move kids: Vec<u32>) -> u32 fails { Bad } {
+    let deep: u32 = 0
+    for k in kids { deep = std.num.max(deep, p.f.nodes[k.to_u64()].deep) }
+    deep += 1
+    if deep > FORMULA_DEEP || p.f.nodes.len() >= FORMULA_NODES { fail Bad { msg: "SEARCH_EXPR The expression is too long" } }
+    p.f.nodes.push(FNode { op, val: move val, col, fun, kids: move kids, deep })
+    (p.f.nodes.len() - 1).to_u32()
+}
+
+/// How tightly a sign between two values binds.
+fn Op.tight(o: Op) -> u64 {
+    match o {
+        .Either => 1
+        .Both => 2
+        .Same | .Unlike | .Less | .Most | .More | .Least => 4
+        .Plus | .Minus => 5
+        .Times | .Over | .Rest => 6
+        .Power => 7
+        _ => 0
+    }
+}
+
+/// All from here on whose signs bind at least as tightly as `least`. `!` stands between `&&` and `==`.
+fn Speller.whole(mut p: Speller, mut s: Sight, least: u64) -> u32 fails { Bad } {
+    p.deep += 1
+    if p.deep > FORMULA_DEEP { fail Bad { msg: "SEARCH_EXPR The expression is too long" } }
+    let a = p.one(mut s)?
+    while p.bit == .Op && p.op.tight() >= least && p.op != .Not {
+        let op = p.op
+        let t = op.tight()
+        p.step()?
+        let b = p.whole(mut s, if op == .Power { t } else { t + 1 })?
+        // A long row of `||` or `&&` is one node.
+        if (op == .Both || op == .Either) && p.f.nodes[a.to_u64()].op == op { let d = p.f.nodes[b.to_u64()].deep + 1; let x = a.to_u64(); p.f.nodes[x].kids.push(b); if d > p.f.nodes[x].deep { p.f.nodes[x].deep = d; if d > FORMULA_DEEP { fail Bad { msg: "SEARCH_EXPR The expression is too long" } } }; continue }
+        a = p.add(op, .Null, 0, 0, [a, b])?
+        // `1 < 2 < 3` means nothing.
+        if t == 4 && p.bit == .Op && p.op.tight() == 4 { fail p.odd() }
+    }
+    p.deep -= 1
+    a
+}
+
+fn Speller.one(mut p: Speller, mut s: Sight) -> u32 fails { Bad } {
+    match p.bit {
+        .Num => { let x = p.num; p.step()?; p.add(.Lit, .Num(x), 0, 0, [])? }
+        .Word => {
+            let t: Vec<u8> = []
+            let i = p.from + 1
+            while i + 1 < p.to {
+                if p.d[i] == '\\' && i + 2 < p.to && (punct(p.d[i + 1]) || blank(p.d[i + 1])) { i += 1 }
+                t.push(p.d[i])
+                i += 1
+            }
+            p.step()?
+            p.add(.Lit, .Str(move t), 0, 0, [])?
+        }
+        .Prop => {
+            let name = own(p.near)
+            p.step()?
+            // A value of the document that is indexed for sorting may be named without being loaded.
+            let c = s.lookup(name, false) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property not loaded nor in pipeline: `${shown(name)}`" }
+            p.add(.Col, .Null, c, 0, [])?
+        }
+        .Open => {
+            p.step()?
+            let a = p.whole(mut s, 1)?
+            if p.bit != .Close { fail p.odd() }
+            p.step()?
+            a
+        }
+        .Op => {
+            if p.op != .Not { fail p.odd() }
+            p.step()?
+            let a = p.whole(mut s, 4)?
+            p.add(.Not, .Null, 0, 0, [a])?
+        }
+        .Name => p.call(mut s)?
+        _ => fail p.odd()
+    }
+}
+
+/// A name: `NULL`, or a function and what it is given.
+fn Speller.call(mut p: Speller, mut s: Sight) -> u32 fails { Bad } {
+    let name = own(p.near)
+    p.step()?
+    if p.bit != .Open {
+        if name.eq(b"NULL") { return p.add(.Lit, .Null, 0, 0, [])? }
+        fail Bad { msg: "SEARCH_EXPR Unknown symbol '${shown(name)}'" }
+    }
+    p.step()?
+    let kids: Vec<u32> = []
+    if p.bit != .Close {
+        loop {
+            kids.push(p.whole(mut s, 1)?)
+            if p.bit != .Comma { break }
+            p.step()?
+        }
+    }
+    if p.bit != .Close { fail p.odd() }
+    p.step()?
+    for i in 0..FUNCTIONS.len() {
+        let (n, least, most) = FUNCTIONS[i]
+        if n == "" || !ieq(name, n) { continue }
+        if i == F_MATCHED { fail Bad { msg: "SEARCH_EXPR matched_terms() is not supported" } }
+        if kids.len() < least || kids.len() > most {
+            let want = if least == most { "$least" } else { "between $least and $most" }
+            fail Bad { msg: "SEARCH_EXPR Function '${shown(name)}' expects $want arguments, but got ${kids.len()}" }
+        }
+        return p.add(.Call, .Null, 0, i, move kids)?
+    }
+    fail Bad { msg: "SEARCH_EXPR Unknown function name '${shown(name)}'" }
+}
+
+fn parse_formula(d: [u8], mut s: Sight) -> Formula fails { Bad } {
+    let p = Speller { d: own(d), at: 0, bit: .End, op: .Not, from: 0, to: 0, num: 0.0, pos: 0, near: [], deep: 0, f: Formula { nodes: [], root: 0 } }
+    p.step()?
+    let r = p.whole(mut s, 1)?
+    if p.bit != .End { fail p.odd() }
+    let Speller { f, .. } = move p
+    f.root = r.to_u64()
+    move f
+}
+
+// ---- working out ----
+
+/// Steps that are left, and the longest text or list that a formula may make.
+struct Meter { work: i64, late: bool }
+const VALUE_MAX: u64 = 16_777_216
+
+fn Meter.pay(mut m: Meter, n: u64) { m.work -= n.to_i64(); if m.work < 0 { m.late = true } }
+
+fn Formula.work(f: Formula, i: u64, row: [Val], cols: [Place], mut m: Meter) -> Val fails { Bad } {
+    let n = f.nodes[i]
+    m.pay(20)
+    if m.late { return .Null }
+    match n.op {
+        .Lit => n.val.clone()
+        .Col => {
+            if row[n.col] is .Gone { fail Bad { msg: "SEARCH_VALUE_NOT_FOUND Could not find the value for a parameter name, consider using EXISTS if applicable for ${shown(cols[n.col].name)}" } }
+            let v = row[n.col].clone()
+            m.pay(v.size() / 8)
+            v
+        }
+        .Both => { for k in n.kids { if !f.work(k.to_u64(), row, cols, mut m)?.yes() { return .Num(0.0) } }; .Num(1.0) }
+        .Either => { for k in n.kids { if f.work(k.to_u64(), row, cols, mut m)?.yes() { return .Num(1.0) } }; .Num(0.0) }
+        .Not => .Num(if f.work(n.kids[0].to_u64(), row, cols, mut m)?.yes() { 0.0 } else { 1.0 })
+        .Call => f.call(i, row, cols, mut m)?
+        .Same | .Unlike | .Less | .Most | .More | .Least => {
+            let a = f.work(n.kids[0].to_u64(), row, cols, mut m)?
+            let b = f.work(n.kids[1].to_u64(), row, cols, mut m)?
+            let odd = false
+            let c = cmp_vals(a, b, mut odd)
+            if odd {
+                if n.op == .Same { return .Num(0.0) }
+                if n.op == .Unlike { return .Num(1.0) }
+                fail Bad { msg: "Error converting string" }
+            }
+            let yes = match n.op { .Same => c == 0, .Unlike => c != 0, .Less => c < 0, .Most => c <= 0, .More => c > 0, _ => c >= 0 }
+            .Num(if yes { 1.0 } else { 0.0 })
+        }
+        _ => {
+            let x = f.work(n.kids[0].to_u64(), row, cols, mut m)?
+            let y = f.work(n.kids[1].to_u64(), row, cols, mut m)?
+            let a = x.number() ?? fail Bad { msg: FORMULA_ODD }
+            let b = y.number() ?? fail Bad { msg: FORMULA_ODD }
+            .Num(match n.op { .Plus => a + b, .Minus => a - b, .Times => a * b, .Over => a / b, .Rest => a % b, _ => a.pow(b) })
+        }
+    }
+}
+
+/// What a value is called in errors of the module.
+fn Val.kind(v: Val) -> u64 { match v { .Num(_) => 1, .Str(_) => 2, .Null => 4, .List(_) | .Pairs(_) => 5, .Gone => 0 } }
+
+fn wrong_kind(v: Val, i: u64, name: str) -> Bad { Bad { msg: "SEARCH_PARSE_ARGS Invalid type (${v.kind()}) for argument $i in function '$name'" } }
+
+fn words_of(v: Val, i: u64, name: str) -> Vec<u8> fails { Bad } { match v { .Str(t) => own(t), _ => fail wrong_kind(v, i, name) } }
+
+fn plain_case(d: [u8], up: bool) -> Vec<u8> {
+    let o: Vec<u8> = Vec.with_capacity(d.len())
+    for c in d { o.push(if up && c >= 'a' && c <= 'z' { c - 32 } else if !up && c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    o
+}
+
+fn Formula.call(f: Formula, i: u64, row: [Val], cols: [Place], mut m: Meter) -> Val fails { Bad } {
+    let n = f.nodes[i]
+    if n.fun == F_EXISTS {
+        let k = f.nodes[n.kids[0].to_u64()]
+        if k.op == .Col { return .Num(if row[k.col] is .Gone { 0.0 } else { 1.0 }) }
+        let _ = f.work(n.kids[0].to_u64(), row, cols, mut m)?
+        return .Num(1.0)
+    }
+    if n.fun == F_CASE {
+        let yes = f.work(n.kids[0].to_u64(), row, cols, mut m)?.yes()
+        return f.work(n.kids[if yes { 1 } else { 2 }].to_u64(), row, cols, mut m)?
+    }
+    let v: Vec<Val> = Vec.with_capacity(n.kids.len())
+    for k in n.kids { v.push(f.work(k.to_u64(), row, cols, mut m)?) }
+    if m.late { return .Null }
+    let (name, _, _) = FUNCTIONS[n.fun]
+    match name {
+        "log" | "log2" | "exp" | "abs" | "ceil" | "floor" | "sqrt" => {
+            let x = v[0].number() ?? NAN
+            .Num(match name { "log" => x.ln(), "log2" => x.log2(), "exp" => x.exp(), "abs" => x.abs(), "ceil" => x.ceil(), "floor" => x.floor(), _ => x.sqrt() })
+        }
+        "lower" => match v[0] { .Str(t) => .Str(plain_case(t, false)), _ => .Null }
+        "upper" => match v[0] { .Str(t) => .Str(plain_case(t, true)), _ => .Null }
+        "strlen" => .Num(words_of(v[0], 0, name)?.len().to_f64())
+        "to_str" => match v[0].words() { .Some(t) => .Str(move t), .None => .Str([]) }
+        "to_number" => {
+            if v[0].number() is .Some(x) { return .Num(x) }
+            fail Bad { msg: "SEARCH_PARSE_ARGS to_number: cannot convert string '${shown(v[0].words() ?? [])}'" }
+        }
+        "startswith" => { let t = words_of(v[0], 0, name)?; let p = words_of(v[1], 1, name)?; .Num(if t.view_of().starts_with(p) { 1.0 } else { 0.0 }) }
+        "contains" => {
+            let t = words_of(v[0], 0, name)?
+            let p = words_of(v[1], 1, name)?
+            if p.len() == 0 { return .Num((t.len() + 1).to_f64()) }
+            m.pay(t.len() * std.num.min(p.len(), 64))
+            let k: u64 = 0
+            if t.len() >= p.len() && !m.late { for j in 0..t.len() - p.len() + 1 { if t[j] == p[0] && t.view_range(j, j + p.len()).eq(p) { k += 1 } } }
+            .Num(k.to_f64())
+        }
+        "substr" => {
+            let .Str(t) = v[0] else { fail Bad { msg: "SEARCH_PARSE_ARGS Invalid type for substr. Expected string" } }
+            let .Num(a) = v[1] else { fail wrong_kind(v[1], 1, name) }
+            let .Num(b) = v[2] else { fail wrong_kind(v[2], 2, name) }
+            let len = t.len().to_i64()
+            // From the end when less than 0.
+            let from = clamped(a)
+            let much = clamped(b)
+            if from < 0 { from += len }
+            if from < 0 { return .Str([]) }
+            if from > len { from = len }
+            if much < 0 { much = std.num.max(len - from + much, 0) }
+            if from + much > len { much = len - from }
+            .Str(own(t.view_range(from.to_u64(), (from + much).to_u64())))
+        }
+        "format" => format_text(v, mut m)?
+        "split" => split_text(v, mut m)?
+        "geodistance" => far_apart(v)?
+        "timefmt" | "time" => {
+            let how: Vec<u8> = if v.len() > 1 { words_of(v[1], 1, "time")? } else { own("%Y-%m-%dT%H:%M:%SZ") }
+            let x = v[0].number() ?? return .Null
+            m.pay(200)
+            match moment(x) { .Some(t) => match t.text(how) { .Some(w) => .Str(move w), .None => .Null }, .None => .Null }
+        }
+        "parsetime" | "parse_time" => {
+            let t = words_of(v[0], 0, name)?
+            let how = words_of(v[1], 1, name)?
+            m.pay(200 + how.len())
+            match read_moment(t, how) { .Some(x) => .Num(x.to_f64()), .None => .Null }
+        }
+        _ => {
+            let x = v[0].number() ?? return .Null
+            // The one that does not mind what cannot be a time.
+            if name == "minute" && !(x <= 1.0e15) { return .Num(if x.is_finite() { x } else { std.f64.NAN }) }
+            if !(x >= 0.0) { return .Null }
+            let t = moment(x) ?? return .Null
+            .Num((match name {
+                "hour" => t.at - t.at % 3600
+                "minute" => t.at - t.at % 60
+                "day" => t.at - t.at % ONE_DAY
+                "month" => days_until(t.year, t.month, 1) * ONE_DAY
+                "dayofmonth" => t.day
+                "dayofweek" => t.week
+                "dayofyear" => t.nth
+                "year" => t.year
+                _ => t.month - 1
+            }).to_f64())
+        }
+    }
+}
+
+fn clamped(x: f64) -> i64 { if x.is_nan() { 0 } else { x.clamp(-1.0e15, 1.0e15).to_i64() } }
+
+/// `format('%s costs %s', @a, @b)`
+fn format_text(v: [Val], mut m: Meter) -> Val fails { Bad } {
+    let how = words_of(v[0], 0, "format")?
+    let o: Vec<u8> = []
+    let next: u64 = 1
+    let i: u64 = 0
+    while i < how.len() {
+        if how[i] != '%' { o.push(how[i]); i += 1; continue }
+        if i + 1 == how.len() { fail Bad { msg: "SEARCH_PARSE_ARGS Bad format string!" } }
+        let c = how[i + 1]
+        i += 2
+        if c == '%' { o.push('%'); continue }
+        if next >= v.len() { fail Bad { msg: "SEARCH_PARSE_ARGS Not enough arguments for format" } }
+        if c != 's' { fail Bad { msg: "SEARCH_PARSE_ARGS Unknown format specifier passed" } }
+        match v[next] {
+            .Str(t) => o.push_bytes(t)
+            .Num(x) => put_number(mut o, x)
+            .List(_) | .Pairs(_) => {}
+            _ => o.push_bytes("(null)")
+        }
+        next += 1
+        if o.len() > VALUE_MAX { fail Bad { msg: "ERR the text that format() makes is too long" } }
+    }
+    m.pay(o.len() / 8)
+    .Str(move o)
+}
+
+/// `split(text, separators, bytes to strip)`
+fn split_text(v: [Val], mut m: Meter) -> Val fails { Bad } {
+    let t = words_of(v[0], 0, "split")?
+    let seps: Vec<u8> = if v.len() > 1 { words_of(v[1], 1, "split")? } else { own(",") }
+    let strip: Vec<u8> = if v.len() > 2 { words_of(v[2], 2, "split")? } else { own(" ") }
+    m.pay(t.len() * (1 + (seps.len() + strip.len()) / 4))
+    let o: Vec<Val> = []
+    let i: u64 = 0
+    while i <= t.len() && o.len() < 1024 && !m.late {
+        let j = i
+        while j < t.len() && !seps.contains(t[j]) { j += 1 }
+        let (a, b) = (i, j)
+        while a < b && strip.contains(t[a]) { a += 1 }
+        while b > a && strip.contains(t[b - 1]) { b -= 1 }
+        if b > a { o.push(.Str(own(t.view_range(a, b)))) }
+        i = j + 1
+    }
+    .List(move o)
+}
+
+/// One end of `geodistance`: `'lon,lat'`, or two numbers.
+fn place_at(v: [Val], mut i: u64) -> (f64, f64) fails { Bad } {
+    if i < v.len() && v[i] is .Str(t) && (v.len() < 4) {
+        i += 1
+        let k: u64 = 0
+        while k < t.len() && t[k] != ',' && t[k] != ' ' { k += 1 }
+        if k == t.len() { fail Bad { msg: "SEARCH_PARSE_ARGS Invalid geo string: missing separator" } }
+        let a = parse_float(trimmed(t[0..k]))
+        let b = parse_float(trimmed(t[k + 1..t.len()]))
+        if a is .Some(x) && b is .Some(y) { return (x, y) }
+        fail Bad { msg: "SEARCH_PARSE_ARGS Invalid geo string" }
+    }
+    if i + 1 < v.len() && v[i].number() is .Some(x) && v[i + 1].number() is .Some(y) { i += 2; return (x, y) }
+    fail Bad { msg: "SEARCH_PARSE_ARGS Invalid arguments for function 'geodistance'" }
+}
+
+fn far_apart(v: [Val]) -> Val fails { Bad } {
+    let i: u64 = 0
+    let (a, b) = place_at(v, mut i)?
+    let (c, d) = place_at(v, mut i)?
+    if i != v.len() { fail Bad { msg: "SEARCH_PARSE_ARGS Invalid arguments for function 'geodistance'" } }
+    .Num((geo_dist(a, b, c, d) * 100.0).round() / 100.0)
+}

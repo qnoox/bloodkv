@@ -4,12 +4,12 @@ The server is one way to use the engine. It also comes without: as a C library t
 
 |  | Server | Library | WebAssembly |
 |---|---|---|---|
-| Data types, JSON, vectors, queues, locks, limits | ✓ | ✓ | ✓ |
+| Data types, JSON, vectors, search, queues, locks, limits | ✓ | ✓ | ✓ |
 | Transactions | ✓ | ✓ | ✓ |
 | Durable | ✓, files | ✓, the same ones | ✓, in the browser's storage |
 | `HISTORY`, `ASOF`, `REVERT` | ✓ | ✓ | ✓ |
 | Several programs at once, pub/sub, scripts, users, HTTP | ✓ | | |
-| Size | 4.3 MB | 1.9 MB | 570 KB compressed |
+| Size | 4.3 MB | 1.9 MB | 980 KB compressed |
 
 ## The C library
 

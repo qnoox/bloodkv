@@ -2,8 +2,9 @@
 /// whose links always go both ways, so members can leave without a rebuild.
 namespace engine
 
-/// How numbers are kept: whole floats, one byte each, or one bit each.
-@derive(Copy, Eq) enum Form { F32, Q8, Bin }
+/// How numbers are kept: whole floats, one byte each, or one bit each. The last two are for searches: floats as they
+/// came, compared by the way between two (`Gap`) or by their product (`Raw`).
+@derive(Copy, Eq) enum Form { F32, Q8, Bin, Gap, Raw }
 
 struct VName { m: Vec<u8>, id: u32 }
 impl Keyed for VName { @inline fn key(e: Self) -> [u8] { e.m } }
@@ -24,6 +25,7 @@ pub struct VecSet {
     mark: u32
     attrs: u64
     bytes: u64
+    count: u64 // of a search: the members
 }
 
 const MOST_DIMS: u64 = 65536
@@ -31,7 +33,7 @@ const HIGHEST: u64 = 16 // layers of the graph
 const SCAN_ALL: u64 = 1024 // up to this many members a search just looks at each of them
 
 pub fn VecSet.new() -> VecSet {
-    VecSet { names: Dict.new(), nodes: [], loose: [], form: .Q8, dim: 0, from: 0, m: 16, top: 0, marks: [], mark: 0, attrs: 0, bytes: 0 }
+    VecSet { names: Dict.new(), nodes: [], loose: [], form: .Q8, dim: 0, from: 0, m: 16, top: 0, marks: [], mark: 0, attrs: 0, bytes: 0, count: 0 }
 }
 
 fn VecSet.of(form: Form, dim: u64, from: u64, m: u64) -> VecSet {
@@ -67,6 +69,7 @@ fn pack(form: Form, x: [f32]) -> Node {
     let size = raw_size(form, x.len())
     n.raw = Vec.with_capacity(size)
     match form {
+        .Gap | .Raw => for a in x { push_f32(mut n.raw, a) }
         .F32 => for a in x { push_f32(mut n.raw, (a.to_f64() * by).to_f32()) }
         .Q8 => {
             // In f32 like Redis, so that what lies halfway between two steps goes the same way.
@@ -89,7 +92,7 @@ fn pack(form: Form, x: [f32]) -> Node {
 }
 
 fn raw_size(form: Form, dim: u64) -> u64 {
-    match form { .F32 => (dim + 7) / 8 * 32, .Q8 => (dim + 31) / 32 * 32, .Bin => (dim + 63) / 64 * 8 }
+    match form { .F32 | .Gap | .Raw => (dim + 7) / 8 * 32, .Q8 => (dim + 31) / 32 * 32, .Bin => (dim + 63) / 64 * 8 }
 }
 
 @inline
@@ -113,7 +116,32 @@ fn VecSet.alike(v: VecSet, a: u32, b: u32) -> f32 {
         .F32 => dot_f32(x, y)
         .Q8 => dot_i8(x, y).to_f32() * v.nodes[a.to_u64()].most * v.nodes[b.to_u64()].most * 0.000_062_000_124
         .Bin => 1.0 - 2.0 * differ(x, y).to_f32() / v.dim.to_f32()
+        .Gap | .Raw => likeness(v.form, x, y)
     }
+}
+
+/// The same for two vectors of a search. What is no number is the least alike of all.
+@inline
+fn likeness(form: Form, x: [u8], y: [u8]) -> f32 {
+    let s = if form == .Gap { 0.0 - gap_f32(x, y) } else { dot_f32(x, y) }
+    if s.is_nan() { 0.0 - std.f32.INFINITY } else { s }
+}
+
+/// The square of the way from one to the other.
+fn gap_f32(x: [u8], y: [u8]) -> f32 {
+    let s = std.simd.f32x8.splat(0.0)
+    let t = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    let n = std.num.min(x.len(), y.len())
+    while i + 64 <= n {
+        let a = std.simd.f32x8.load(x, i) - std.simd.f32x8.load(y, i)
+        let b = std.simd.f32x8.load(x, i + 32) - std.simd.f32x8.load(y, i + 32)
+        s = s + a * a
+        t = t + b * b
+        i += 64
+    }
+    while i + 32 <= n { let a = std.simd.f32x8.load(x, i) - std.simd.f32x8.load(y, i); s = s + a * a; i += 32 }
+    std.simd.f32x8.reduce_add(s + t)
 }
 
 fn dot_f32(x: [u8], y: [u8]) -> f32 {
@@ -153,6 +181,7 @@ fn VecSet.numbers(v: VecSet, id: u32) -> Vec<f32> {
     for i in 0..v.dim {
         out.push(match v.form {
             .F32 => f32_at(n.raw, i) * n.norm
+            .Gap | .Raw => f32_at(n.raw, i)
             .Q8 => n.raw[i].to_i8().to_f32() / 127.0 * n.most * n.norm
             .Bin => if (n.raw[i / 8] >> (i % 8).to_u8()) & 1 == 1 { 1.0 } else { -1.0 }
         })
@@ -228,10 +257,15 @@ fn VecSet.next_mark(mut v: VecSet) {
     v.mark += 1
 }
 
+/// Which members may be answered: all, those a filter lets through, or those of a set of rows (see `Index.closest`).
+enum Pass { All, Told(Test), Rows(Vec<u64>) }
+
+fn VecSet.lets(v: VecSet, id: u32, p: Pass) -> bool { match p { .All => true, .Told(t) => v.passes(id, t), .Rows(s) => bit_in(s, id.to_u64() - 1) } }
+
 /// Walks one layer from `from` towards member 0 and answers the `ef` best, most alike first. With a
 /// test only members that pass it are answered, though the way may lead over others; `looks` says
 /// how many the test may see.
-fn VecSet.seek(mut v: VecSet, from: u32, ef: u64, layer: u64, want: Option<Test>, looks: u64) -> Vec<Near> {
+fn VecSet.seek(mut v: VecSet, from: u32, ef: u64, layer: u64, want: Pass, looks: u64) -> Vec<Near> {
     v.next_mark()
     let mark = v.mark
     let next: Vec<Near> = []
@@ -240,7 +274,7 @@ fn VecSet.seek(mut v: VecSet, from: u32, ef: u64, layer: u64, want: Option<Test>
     v.marks[from.to_u64()] = mark
     heap_push(mut next, first, true)
     let left = looks
-    if want is .Some(t) { left = left.saturating_sub(1); if v.passes(from, t) { best.push(first) } } else { best.push(first) }
+    if want is .All { best.push(first) } else { left = left.saturating_sub(1); if v.lets(from, want) { best.push(first) } }
     while heap_pop(mut next, true) is .Some(x) {
         if best.len() >= ef && x.s < best[0].s { break }
         if left == 0 { break }
@@ -252,7 +286,7 @@ fn VecSet.seek(mut v: VecSet, from: u32, ef: u64, layer: u64, want: Option<Test>
             let near = Near { s: v.alike(0, id), id }
             if best.len() >= ef && near.s <= best[0].s { continue }
             heap_push(mut next, near, true)
-            if want is .Some(t) { if left == 0 { break }; left -= 1; if !v.passes(id, t) { continue } }
+            if !(want is .All) { if left == 0 { break }; left -= 1; if !v.lets(id, want) { continue } }
             heap_push(mut best, near, false)
             if best.len() > ef { let _ = heap_pop(mut best, false) }
         }
@@ -352,13 +386,19 @@ fn layers_of(name: [u8], m: u64) -> u64 {
 fn VecSet.insert(mut v: VecSet, sk: std.crypto.SipKey, name: [u8], move n: Node, ef: u64) -> u32 {
     let id = v.nodes.len().to_u32()
     if v.loose.try_pop() is .Some(i) { id = i } else { v.nodes.push(blank_node()); v.marks.push(0) }
-    let layers = layers_of(name, v.m)
+    n.at = v.names.add(sk, VName { m: own(name), id }).to_u32()
+    v.bytes += room(v.names.ents[n.at.to_u64()].m)
+    v.enter(id, move n, layers_of(name, v.m), ef)
+    id
+}
+
+/// Puts a node into the graph as number `id`, which is free.
+fn VecSet.enter(mut v: VecSet, id: u32, move n: Node, layers: u64, ef: u64) {
     v.nodes[0].raw = n.raw.clone()
     v.nodes[0].most = n.most
     for _ in 0..layers { n.links.push([]) }
     n.live = true
-    n.at = v.names.add(sk, VName { m: own(name), id }).to_u32()
-    v.bytes += room(v.names.ents[n.at.to_u64()].m) + n.mem()
+    v.bytes += n.mem()
     v.nodes[id.to_u64()] = move n
     if v.top == 0 { v.top = id } else {
         let high = v.nodes[v.top.to_u64()].links.len()
@@ -366,13 +406,12 @@ fn VecSet.insert(mut v: VecSet, sk: std.crypto.SipKey, name: [u8], move n: Node,
         let at = v.descend(l - 1)
         while l > 0 {
             l -= 1
-            let found = v.seek(at, ef, l, .None, 0xffff_ffff)
+            let found = v.seek(at, ef, l, .All, 0xffff_ffff)
             v.tie(id, found, l)
             if found.len() > 0 { at = found[0].id }
         }
         if layers > high { v.top = id }
     }
-    id
 }
 
 fn VecSet.remove(mut v: VecSet, sk: std.crypto.SipKey, i: u64) {
@@ -380,17 +419,22 @@ fn VecSet.remove(mut v: VecSet, sk: std.crypto.SipKey, i: u64) {
     v.bytes -= room(v.names.ents[i].m)
     let _ = v.names.remove(sk, i)
     if i < v.names.len() { v.nodes[v.names.ents[i].id.to_u64()].at = i.to_u32() }
+    if v.nodes[id.to_u64()].attr.len() > 0 { v.attrs -= 1 }
+    v.leave(id)
+    v.loose.push(id)
+}
+
+/// Takes a node out of the graph.
+fn VecSet.leave(mut v: VecSet, id: u32) {
     let n = std.mem.replace(mut v.nodes[id.to_u64()], blank_node())
     v.bytes -= n.mem()
-    if n.attr.len() > 0 { v.attrs -= 1 }
-    v.loose.push(id)
     for l in 0..n.links.len() { for x in n.links[l] { v.unhook(x, id, l) } }
     if v.top == id {
         v.top = 0
         let high: u64 = 0
         // Usually one of its neighbours is as high; else look everywhere.
         for x in n.links[n.links.len() - 1] { high = n.links.len(); v.top = x; break }
-        if high == 0 { for e in v.names.ents { let h = v.nodes[e.id.to_u64()].links.len(); if h > high { high = h; v.top = e.id } } }
+        if high == 0 { for e in 1..v.nodes.len() { let h = if v.nodes[e].live { v.nodes[e].links.len() } else { 0 }; if h > high { high = h; v.top = e.to_u32() } } }
     }
     // Neighbours that lost a link meet each other instead.
     for l in 0..n.links.len() {
@@ -412,21 +456,21 @@ fn VecSet.remove(mut v: VecSet, sk: std.crypto.SipKey, i: u64) {
             if l >= v.nodes[v.top.to_u64()].links.len() { continue }
             let at = v.descend(l)
             if at == a { at = v.top }
-            let found = v.seek(at, 64, l, .None, 0xffff_ffff)
+            let found = v.seek(at, 64, l, .All, 0xffff_ffff)
             v.tie(a, found, l)
         }
     }
 }
 
 /// The `k` members most like number 0.
-fn VecSet.search(mut v: VecSet, k: u64, ef: u64, all: bool, want: Option<Test>, looks: u64) -> Vec<Near> {
+fn VecSet.search(mut v: VecSet, k: u64, ef: u64, all: bool, want: Pass, looks: u64) -> Vec<Near> {
     if v.top == 0 || k == 0 { return [] }
     if all || v.names.len() <= SCAN_ALL {
         let best: Vec<Near> = []
         for e in v.names.ents {
             let near = Near { s: v.alike(0, e.id), id: e.id }
             if best.len() >= k && near.s <= best[0].s { continue }
-            if want is .Some(t) { if !v.passes(e.id, t) { continue } }
+            if !v.lets(e.id, want) { continue }
             heap_push(mut best, near, false)
             if best.len() > k { let _ = heap_pop(mut best, false) }
         }
@@ -453,7 +497,7 @@ fn VecSet.set_attr(mut v: VecSet, id: u32, a: [u8]) {
 // ---- on disk ----
 
 fn VecSet.dump(v: VecSet, mut b: std.bytes.Bytes) {
-    b.push_byte(match v.form { .F32 => 0, .Q8 => 1, .Bin => 2 })
+    b.push_byte(match v.form { .F32 => 0, .Q8 => 1, _ => 2 })
     b.push_u64_le(v.dim)
     b.push_u64_le(v.from)
     b.push_u64_le(v.m)

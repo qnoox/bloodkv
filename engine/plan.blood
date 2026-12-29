@@ -1,0 +1,410 @@
+/// Reads the steps of `FT.AGGREGATE` into a plan.
+///
+/// Rows are lists of values, and a plan names each value by its place in the row. Which names there are
+/// changes only at a `GROUPBY`, whose rows have nothing but what it was given and what it reduced: a
+/// `Sight` is what can be seen between two of them.
+namespace engine
+
+/// Where a value comes from: worked out by a step (`Sum`: by a `GROUPBY`), or taken from the document.
+enum From { Made, Sum, Far(u64), Guess, Key, Score, Sorted(u64), Field(u64), Raw(Vec<u8>) }
+
+/// A place in the row. One without a name is not shown.
+/// `made` when a formula has given it another value, which no `LOAD` takes away.
+struct Place { name: Vec<u8>, from: From, veil: bool, made: bool }
+
+/// The names that a step can use. In the first one, those of the schema are added as they are used.
+struct Sight { fields: Vec<Field>, json: bool, first: bool, cols: Vec<Place>, all: bool, lax: bool }
+
+const COLUMNS_MAX: u64 = 4096
+
+fn Sight.find(s: Sight, name: [u8]) -> Option<u64> {
+    for i in 0..s.cols.len() { if s.cols[i].name.len() > 0 && twin_bytes(s.cols[i].name, name) { return .Some(i) } }
+    .None
+}
+
+fn Sight.add(mut s: Sight, name: [u8], move from: From) -> u64 { s.cols.push(Place { name: own(name), from: move from, veil: false, made: false }); s.cols.len() - 1 }
+
+/// Whether a name can be used at a place in front of where it came up: one of the schema, or a distance.
+fn Sight.known(s: Sight, i: u64) -> bool {
+    if s.cols[i].from is .Guess { return true }
+    for f in s.fields { if twin_bytes(f.label, s.cols[i].name) { return true } }
+    false
+}
+
+/// The place of a name. A field of the schema that is not there yet is added when it is indexed for sorting,
+/// and with `load` in any case.
+fn Sight.lookup(mut s: Sight, name: [u8], load: bool) -> Option<u64> {
+    if s.find(name) is .Some(i) { return .Some(i) }
+    if !s.first || s.cols.len() >= COLUMNS_MAX { return .None }
+    for i in 0..s.fields.len() {
+        if !twin_bytes(s.fields[i].label, name) { continue }
+        // After `LOAD *` it is the text in the hash.
+        if s.all && !s.json { let raw = s.fields[i].name.clone(); return .Some(s.add(name, .Raw(move raw))) }
+        if s.fields[i].sorts { return .Some(s.add(name, .Sorted(i))) }
+        return if load { .Some(s.add(name, .Field(i))) } else { .None }
+    }
+    // It may be a distance that the query gives this name to.
+    if s.lax { return .Some(s.add(name, .Guess)) }
+    .None
+}
+
+@derive(Copy, Eq) enum Way { Count, Total, Mean, Least, Most, Spread, Unlike, List, Rank, First, Sample, Collect }
+
+const REDUCERS: [(str, Way); 13] = [
+    ("count", .Count), ("sum", .Total), ("avg", .Mean), ("min", .Least), ("max", .Most), ("stddev", .Spread), ("count_distinct", .Unlike), ("count_distinctish", .Unlike),
+    ("tolist", .List), ("quantile", .Rank), ("first_value", .First), ("random_sample", .Sample), ("collect", .Collect)
+]
+const SAMPLE_MAX: u64 = 1000
+
+/// A `REDUCE`: what it does with column `a`. `b` is what `FIRST_VALUE` goes by, `x` the quantile, `n` the
+/// size of the sample. The last ones are for `COLLECT`.
+struct Reduce { how: Way, a: u64, b: Option<u64>, down: bool, x: f64, n: u64, fields: Vec<u64>, every: bool, by: Vec<(u64, bool)>, off: u64, most: u64, unlike: bool, flat: bool }
+
+/// `SORTBY` and `LIMIT`, which are one step when they follow each other.
+struct Arrange { sorts: bool, by: Vec<(u64, bool)>, off: u64, num: u64, limited: bool, max: u64, cols: u64 }
+
+/// The steps. `next` names what can be seen after a `GROUPBY`, one of `Plan.sights`, and `Order` one of `Plan.orders`.
+enum Act { Apply { f: Formula, to: u64 }, Filter(Formula), Take { from: u64, to: u64 }, Group { by: Vec<u64>, sums: Vec<Reduce>, next: u64 }, Order(u64) }
+
+struct Plan { sights: Vec<Sight>, acts: Vec<Act>, orders: Vec<Arrange>, count: Option<bool>, score: bool, cursor: bool, chunk: u64, idle: i64 }
+
+const NUM_ALL: u64 = 0xffff_ffff_ffff
+const CHUNK: u64 = 1000
+const IDLE_MAX: i64 = 300_000
+const ARRANGE_NUM: u64 = 10  // of a SORTBY that does not say how many
+
+/// The places of a row that arrives at step `i`.
+fn Plan.places(p: Plan, i: u64) -> [Place] from { p } {
+    let k = i
+    while k > 0 { k -= 1; if p.acts[k] is .Group { next, .. } { return p.sights[next].cols } }
+    p.sights[0].cols
+}
+
+/// What the plan reader has at hand: the sight at this point, where the next step goes.
+struct Planner { acts: Vec<Act>, orders: Vec<Arrange>, sights: Vec<Sight>, now: Sight, grouped: bool, sorted: bool, count: Option<bool>, score: bool, cursor: bool, chunk: u64, idle: i64 }
+
+/// The step that sorts and cuts. There is one between two `GROUPBY`s, where the first `SORTBY` or `LIMIT` stands,
+/// and what comes later counts for that place, too: the module does so.
+fn Planner.arrange(mut p: Planner) -> u64 {
+    let n = p.acts.len()
+    while n > 0 { n -= 1; match p.acts[n] { .Order(i) => { return i }, .Group { .. } => break, _ => {} } }
+    p.acts.push(.Order(p.orders.len()))
+    p.orders.push(Arrange { sorts: false, by: [], off: 0, num: NUM_ALL, limited: false, max: 0, cols: p.now.cols.len() })
+    p.orders.len() - 1
+}
+
+fn prop(d: [u8]) -> [u8] from { d } { if d.len() > 0 && d[0] == '@' { d[1..d.len()] } else { d } }
+
+fn Planner.limit(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    let (from, n) = r.limit(a)?
+    if n > 2_147_483_648 { fail Bad { msg: "SEARCH_LIMIT_OVER LIMIT exceeds maximum of 2147483648" } }
+    if from > FOUND_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER OFFSET exceeds maximum of $FOUND_MAX" } }
+    let i = p.arrange()
+    p.orders[i].limited = true
+    p.orders[i].off = from
+    p.orders[i].num = n
+}
+
+/// `@name [ASC|DESC] ...` up to `to`.
+fn Planner.order(mut p: Planner, a: Args, from: u64, to: u64) -> Vec<(u64, bool)> fails { Bad } {
+    let v: Vec<(u64, bool)> = []
+    for j in from..to {
+        let t = a.get(j)
+        if t.len() > 0 && t[0] == '@' {
+            if v.len() == 8 { fail Bad { msg: "SEARCH_LIMIT_OVER Cannot sort by more than 8 fields" } }
+            v.push((p.now.lookup(prop(t), true) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(prop(t))}` not loaded nor in schema" }, false))
+            continue
+        }
+        let down = ieq(t, b"desc")
+        if !down && !ieq(t, b"asc") { fail bad_arg("MISSING ASC or DESC after sort field (${shown(t)})") }
+        if v.len() > 0 { let (c, _) = v[v.len() - 1]; v.truncate(v.len() - 1); v.push((c, down)) }
+    }
+    v
+}
+
+fn Planner.sortby(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    let (from, n) = r.list(a, "SORTBY")?
+    if p.sorted { fail bad_arg("Multiple SORTBY steps are not allowed. Sort multiple fields in a single step") }
+    let i = p.arrange()
+    let by = p.order(a, from, from + n)?
+    for (c, _) in by { if c >= p.orders[i].cols && !p.now.known(c) { fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(p.now.cols[c].name)}` not loaded nor in schema" } } }
+    let max: u64 = 0
+    p.sorted = by.len() > 0
+    if r.took(a, b"max") {
+        p.sorted = true
+        if r.left(a) == 0 { fail bad_arg("Bad arguments for MAX: $AC_ODD") }
+        max = std.num.max(int_like(a.get(r.at)) ?? fail bad_arg("Bad arguments for MAX: $AC_ODD"), 0).to_u64()
+        r.at += 1
+        if p.orders[i].limited { p.orders[i].num = max } // the last of the two counts
+    }
+    p.orders[i].sorts = true
+    p.orders[i].by = move by
+    p.orders[i].max = max
+}
+
+/// `LOAD n name [AS other] ...` or `LOAD *`
+fn Planner.load(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    if p.grouped { fail Bad { msg: "SEARCH_QUERY_BAD LOAD cannot be applied after projectors or reducers" } }
+    if r.left(a) == 0 { fail bad_arg("Bad arguments for LOAD: $AC_NONE") }
+    if a.get(r.at).eq(b"*") {
+        r.at += 1
+        if p.now.json { p.load_one("$$", "$$"); return }
+        p.now.all = true
+        for i in 0..p.now.cols.len() {
+            if p.now.cols[i].made { continue }
+            let k = match p.now.cols[i].from { .Sorted(k) => k, .Field(k) => k, _ => continue }
+            if twin_bytes(p.now.fields[k].name, p.now.fields[k].label) { let raw = p.now.fields[k].name.clone(); p.take(i, .Raw(move raw)) }
+        }
+        return
+    }
+    if int_like(a.get(r.at)).is_none() { fail bad_arg("Bad arguments for LOAD: Expected number of fields or `*`") }
+    let (i, n) = r.list(a, "LOAD")?
+    let to = i + n
+    while i < to {
+        let path = prop(a.get(i))
+        let name = path
+        i += 1
+        if i < to && a.is(i, b"as") {
+            if i + 1 >= to { fail bad_arg("LOAD path AS name - must be accompanied with NAME") }
+            if a.is(i + 1, b"as") { fail bad_arg("Alias for LOAD cannot be `AS`") }
+            name = a.get(i + 1)
+            i += 2
+        }
+        if name.len() > 0 { p.load_one(path, name) }
+    }
+    if p.now.cols.len() > COLUMNS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER Too many fields" } }
+}
+
+/// From this step on, column `i` has the value as the document has it.
+fn Planner.take(mut p: Planner, i: u64, move from: From) {
+    if p.acts.len() == 0 { p.now.cols[i].from = move from; return }
+    let k = p.now.add("", move from)
+    p.acts.push(.Take { from: k, to: i })
+}
+
+fn Planner.load_one(mut p: Planner, path: [u8], name: [u8]) {
+    let from: From = .Key
+    if !twin_bytes(path, "__key") {
+        from = .Raw(own(path))
+        for i in 0..p.now.fields.len() { if twin_bytes(p.now.fields[i].label, path) { from = if p.now.all && !p.now.json && p.now.fields[i].sorts && twin_bytes(name, path) { .Raw(p.now.fields[i].name.clone()) } else { .Field(i) } } }
+    }
+    match p.now.find(name) {
+        .None => { let _ = p.now.add(name, move from) }
+        // Used before as it is indexed. In a document of JSON that is what it stays.
+        .Some(i) => if p.now.cols[i].from is .Sorted(_) && !p.now.cols[i].made && !p.now.json { p.take(i, move from) }
+    }
+}
+
+fn Planner.apply(mut p: Planner, mut r: ArgWalk, a: Args, filter: bool) fails { Bad } {
+    if r.left(a) == 0 { fail bad_arg("Bad arguments for APPLY/FILTER: $AC_NONE") }
+    let text = a.get(r.at)
+    r.at += 1
+    let f = parse_formula(text, mut p.now)?
+    if filter { p.acts.push(.Filter(move f)); return }
+    let name = text
+    if r.took(a, b"as") { if r.left(a) == 0 { fail bad_arg("AS needs argument") }; name = a.get(r.at); r.at += 1 }
+    // A step in front of this one sees the value that a sortable field of this name has in the index.
+    let sorted: Option<u64> = .None
+    if p.now.first { for i in 0..p.now.fields.len() { if p.now.fields[i].sorts && twin_bytes(p.now.fields[i].label, name) { sorted = .Some(i) } } }
+    let to = p.now.find(name) ?? p.now.add(name, if sorted is .Some(k) { .Sorted(k) } else { .Made })
+    if sorted is .Some(k) && p.now.all && !p.now.json && p.now.cols[to].from is .Raw(_) { p.now.cols[to].from = .Sorted(k) }
+    if p.now.cols.len() > COLUMNS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER Too many fields" } }
+    p.now.cols[to].made = true
+    p.acts.push(.Apply { f: move f, to })
+}
+
+fn Planner.groupby(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    let (from, n) = r.list(a, "GROUPBY")?
+    let by: Vec<u64> = []
+    let next = Sight { fields: [], json: p.now.json, first: false, cols: [], all: false, lax: false }
+    for i in from..from + n {
+        let t = a.get(i)
+        if t.len() == 0 || t[0] != '@' { fail bad_arg("Bad arguments for GROUPBY: Unknown property `${shown(t)}`. Did you mean `@${shown(t)}`?") }
+        by.push(p.now.lookup(prop(t), true) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND No such property `${shown(prop(t))}`" })
+        if next.find(prop(t)).is_some() { fail named_twice(prop(t)) }
+        let _ = next.add(prop(t), .Sum)
+    }
+    let sums: Vec<Reduce> = []
+    while r.took(a, b"reduce") {
+        if r.left(a) == 0 { fail bad_arg("Bad arguments for REDUCE: $AC_NONE") }
+        let name = own(a.get(r.at))
+        r.at += 1
+        let (i, k) = r.list(a, shown(name))?
+        let as_name = own("__generated_alias")
+        as_name.push_bytes(plain_case(name, false))
+        for j in i..i + k { if j > i { as_name.push(',') }; as_name.push_bytes(plain_case(prop(a.get(j)), false)) }
+        if r.took(a, b"as") { if r.left(a) == 0 { fail bad_arg("Bad arguments for AS: $AC_NONE") }; as_name = own(a.get(r.at)); r.at += 1 }
+        sums.push(p.reduce(a, name, i, i + k)?)
+        if next.find(as_name).is_some() { fail named_twice(as_name) }
+        let _ = next.add(as_name, .Sum)
+        if sums.len() > 1024 { fail Bad { msg: "SEARCH_LIMIT_OVER Too many reducers" } }
+    }
+    let before = std.mem.replace(mut p.now, move next)
+    p.sights.push(move before)
+    p.acts.push(.Group { by: move by, sums: move sums, next: p.sights.len() })
+    p.grouped = true
+    p.sorted = false
+}
+
+fn named_twice(name: [u8]) -> Bad { Bad { msg: "SEARCH_FIELD_DUP Property `${shown(name)}` specified more than once" } }
+
+fn Planner.input(mut p: Planner, d: [u8]) -> u64 fails { Bad } { p.now.lookup(prop(d), true) ?? fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property not loaded nor in pipeline: `${shown(prop(d))}`" } }
+
+/// One `REDUCE`, whose arguments are `from..to`.
+fn Planner.reduce(mut p: Planner, a: Args, name: [u8], from: u64, to: u64) -> Reduce fails { Bad } {
+    let i = from
+    let up = shown(plain_case(name, true))
+    let how: Option<Way> = .None
+    for (n, s) in REDUCERS { if ieq(name, n) { how = .Some(s) } }
+    let x = Reduce { how: how ?? fail Bad { msg: "SEARCH_REDUCER_NOT_FOUND No such reducer: ${shown(name)}" }, a: 0, b: .None, down: false, x: 0.0, n: 0, fields: [], every: false, by: [], off: 0, most: NUM_ALL, unlike: false, flat: false }
+    if x.how == .Count { if to > i { fail Bad { msg: "SEARCH_ATTR_BAD Count accepts 0 values only" } }; return x }
+    if x.how == .Collect { p.collect(a, i, to, mut x)?; return x }
+    if i == to { fail bad_arg("Missing arguments for $up") }
+    x.a = p.input(a.get(i))?
+    x.flat = p.now.cols[x.a].from is .Sum
+    i += 1
+    if x.how == .Rank {
+        if i == to { fail bad_arg("Bad arguments for $up: $AC_NONE") }
+        x.x = parse_float(a.get(i)) ?? fail bad_arg("Bad arguments for $up: $AC_ODD")
+        if !(x.x >= 0.0 && x.x <= 1.0) { fail bad_arg("Percentage must be between 0.0 and 1.0") }
+        i += 1
+        if i < to { let n = int_like(a.get(i)) ?? fail bad_arg("Bad arguments for <resolution>: $AC_ODD"); if n < 1 { fail bad_arg("Invalid resolution") }; i += 1 }
+    }
+    if x.how == .Sample {
+        if i == to { fail bad_arg("Bad arguments for <sample size>: $AC_NONE") }
+        let n = int_like(a.get(i)) ?? fail bad_arg("Bad arguments for <sample size>: $AC_ODD")
+        if n < 0 { fail bad_arg("Bad arguments for <sample size>: $AC_OUT") }
+        if n.to_u64() > SAMPLE_MAX { fail bad_arg("Sample size too large") }
+        x.n = n.to_u64()
+        i += 1
+    }
+    if x.how == .First && i < to {
+        if !a.is(i, b"by") { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(a.get(i))}` at position 1 for $up" } }
+        if i + 1 == to { fail bad_arg("Missing arguments for $up") }
+        x.b = .Some(p.input(a.get(i + 1))?)
+        i += 2
+        if i < to {
+            x.down = a.is(i, b"desc")
+            if !x.down && !a.is(i, b"asc") { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(a.get(i))}` at position 3 for $up" } }
+        }
+    }
+    x
+}
+
+/// `COLLECT n FIELDS (* | n @name ...) [SORTBY n @name [ASC|DESC] ...] [LIMIT offset count] [DISTINCT]`
+fn Planner.collect(mut p: Planner, a: Args, from: u64, to: u64, mut x: Reduce) fails { Bad } {
+    let i = from
+    let odd = "Bad arguments for COLLECT"
+    if i == to || !a.is(i, b"fields") { fail bad_arg("$odd: FIELDS: Required positional argument missing or out of order") }
+    i += 1
+    if i < to && a.get(i).eq(b"*") { x.every = true; i += 1; for c in 0..p.now.cols.len() { if p.now.cols[c].name.len() > 0 { x.fields.push(c) } } } else {
+        let n = if i < to { int_like(a.get(i)) ?? -1 } else { -1 }
+        if n < 0 { fail bad_arg("Expected number of fields or `*` after FIELDS") }
+        if n < 1 || n.to_u64() > FIELDS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER FIELDS count must be in [1, $FIELDS_MAX]" } }
+        i += 1
+        if i + n.to_u64() > to { fail bad_arg("Not enough arguments were provided based on argument count for FIELDS") }
+        for j in i..i + n.to_u64() {
+            if a.get(j).len() == 0 || a.get(j)[0] != '@' { fail bad_arg("Missing prefix: name requires '@' prefix (${shown(a.get(j))})") }
+            x.fields.push(p.input(a.get(j))?)
+        }
+        i += n.to_u64()
+    }
+    while i < to {
+        if a.is(i, b"distinct") { x.unlike = true; i += 1; continue }
+        if a.is(i, b"limit") {
+            if i + 2 >= to { fail bad_arg("$odd: LIMIT: Not enough arguments") }
+            let off = int_like(a.get(i + 1)) ?? -1
+            let n = int_like(a.get(i + 2)) ?? -1
+            if off < 0 { fail bad_arg("LIMIT offset must be a non-negative integer") }
+            if n < 1 { fail bad_arg("LIMIT count must be a positive integer") }
+            x.off = std.num.min(off.to_u64(), NUM_ALL)
+            x.most = std.num.min(n.to_u64(), NUM_ALL)
+            i += 3
+            continue
+        }
+        if a.is(i, b"sortby") {
+            let n = if i + 1 < to { int_like(a.get(i + 1)) ?? 0 } else { 0 }
+            if n < 1 || i + 1 + n.to_u64() >= to { fail bad_arg("$odd: SORTBY: Not enough arguments") }
+            x.by = p.order(a, i + 2, i + 2 + n.to_u64())?
+            i += 2 + n.to_u64()
+            continue
+        }
+        fail bad_arg("$odd: Unknown argument: ${shown(a.get(i))}")
+    }
+}
+
+fn Planner.cursor(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    p.cursor = true
+    loop {
+        if r.took(a, b"maxidle") {
+            let n = r.whole(a, "MAXIDLE")?
+            p.idle = std.num.min(n, IDLE_MAX)
+        }
+        else if r.took(a, b"count") { p.chunk = r.whole(a, "COUNT")?.to_u64() }
+        else { return }
+    }
+}
+
+/// A whole number from 1 on.
+fn ArgWalk.whole(mut r: ArgWalk, a: Args, what: str) -> i64 fails { Bad } {
+    if r.left(a) == 0 { fail bad_arg("Bad arguments for $what: $AC_NONE") }
+    let n = int_like(a.get(r.at)) ?? fail bad_arg("Bad arguments for $what: $AC_ODD")
+    if n < 1 { fail bad_arg("Bad arguments for $what: $AC_OUT") }
+    r.at += 1
+    n
+}
+
+/// Reads `FT.AGGREGATE index query ...`. The query is read last, as it needs the parameters. When it may bring names
+/// of its own the steps may use names that nobody knows, and it is seen afterwards whether they are among those.
+fn read_plan(f: Def, a: Args, v3: bool) -> (Quarry, Query, Plan) fails { Bad } {
+    if !has_inside(a.get(2), b"=>") { return read_steps(f, a, v3, false)? }
+    let (k, q, p) = read_steps(f, a, v3, true)?
+    let good = true
+    for c in mut p.sights[0].cols {
+        if !(c.from is .Guess || c.from is .Raw(_)) { continue }
+        if k.far_no(c.name) is .Some(i) { c.from = .Far(i) } else if c.from is .Guess { good = false }
+    }
+    if !good { return read_steps(f, a, v3, false)? }
+    for i in 0..k.fars.len() { if p.sights[0].find(k.fars[i]).is_none() { let _ = p.sights[0].add(k.fars[i], .Far(i)) } }
+    (move k, move q, move p)
+}
+
+fn read_steps(f: Def, a: Args, v3: bool, lax: bool) -> (Quarry, Query, Plan) fails { Bad } {
+    let w = Wishes.new(f)
+    let r = ArgWalk { at: 3 }
+    let sight = Sight { fields: f.fields.clone(), json: f.json, first: true, cols: [], all: false, lax }
+    let p = Planner { acts: [], orders: [], sights: [], now: move sight, grouped: false, sorted: false, count: .None, score: false, cursor: false, chunk: CHUNK, idle: IDLE_MAX }
+    // First what the query is about, then the steps.
+    let steps = false
+    while r.left(a) > 0 {
+        if w.common(mut r, a)? { continue }
+        if r.took(a, b"limit") { p.limit(mut r, a)?; continue }
+        if r.took(a, b"sortby") { p.sortby(mut r, a)?; continue }
+        if r.took(a, b"withcursor") { p.cursor(mut r, a)?; continue }
+        if !steps {
+            if w.about(mut r, a)? { continue }
+            if r.took(a, b"withcount") { p.count = .Some(true); continue }
+            if r.took(a, b"withoutcount") { p.count = .Some(false); continue }
+            if r.took(a, b"addscores") { p.score = true; let _ = p.now.add("__score", .Score); continue }
+            for x in ["RETURN", "SUMMARIZE", "HIGHLIGHT"] { if r.is(a, lower(x)) { fail bad_arg("$x is not supported on FT.AGGREGATE") } }
+        }
+        steps = true
+        if r.took(a, b"groupby") { p.groupby(mut r, a)? }
+        else if r.took(a, b"apply") { p.apply(mut r, a, false)? }
+        else if r.took(a, b"filter") { p.apply(mut r, a, true)? }
+        else if r.took(a, b"load") { p.load(mut r, a)? }
+        else { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(a.get(r.at))}` at position ${r.at} for <main>" } }
+        if p.acts.len() > 1024 { fail Bad { msg: "SEARCH_LIMIT_OVER Too many steps" } }
+    }
+    // Some libraries always name one, also when nobody asks for scores.
+    if !p.score && !w.ask.scores && w.scorer is .Some(t) && other_scorer(shown(t)) { w.scorer = .None }
+    let (k, q) = Wishes.query(move w, f, a, v3, true)?
+    for i in 0..p.orders.len() {
+        if p.orders[i].sorts && !p.orders[i].limited { p.orders[i].off = 0; p.orders[i].num = if p.orders[i].max > 0 { std.num.min(p.orders[i].max, NUM_ALL) } else { ARRANGE_NUM } }
+    }
+    let Planner { acts, orders, sights, now, count, score, cursor, chunk, idle, .. } = move p
+    sights.push(move now)
+    // These can be used, but are not shown.
+    for x in mut sights[0].cols { if (x.from is .Raw(_) || x.from is .Field(_)) && f.hidden(x.name) { x.veil = true } }
+    (move k, move q, Plan { sights: move sights, acts: move acts, orders: move orders, count, score, cursor, chunk, idle })
+}

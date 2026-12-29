@@ -1,6 +1,11 @@
-import asyncio, os, threading, time
+import asyncio, os, struct, threading, time
 import redis, redis.asyncio
 from redis.cache import CacheConfig
+from redis.commands.search import reducers
+from redis.commands.search.aggregation import AggregateRequest, Desc
+from redis.commands.search.field import NumericField, TagField, TextField, VectorField
+from redis.commands.search.index_definition import IndexDefinition, IndexType
+from redis.commands.search.query import NumericFilter, Query
 
 port, n = int(os.environ["PORT"]), 0
 
@@ -45,6 +50,24 @@ for protocol in (2, 3):
     try: r.lpush("k", 1); eq(0, 1)
     except redis.ResponseError as e: eq(str(e).startswith("WRONGTYPE"), True)
     eq(sorted(r.scan_iter("[hl]")), ["h", "l"]); eq(int(r.info("clients")["connected_clients"]) >= 2, True); eq(r.config_get("maxmemory"), {"maxmemory": "0"})
+    shop = r.ft("shop"); r.hset("p:1", mapping={"name": "desk lamp", "price": 30, "tags": "light,small"})
+    eq(shop.create_index([TextField("name", weight=5), NumericField("price", sortable=True), TagField("tags")], definition=IndexDefinition(prefix=["p:"], index_type=IndexType.HASH)), "OK")
+    r.hset("p:2", mapping={"name": "floor lamp", "price": 90, "tags": "light"}); r.hset("p:3", mapping={"name": "desk", "price": 250, "tags": "wood"})
+    ids = lambda q, **k: (lambda a: (a.total, [d.id for d in a.docs]) if protocol == 2 else (a["total_results"], [d["id"] for d in a["results"]]))(shop.search(q, k or None))
+    eq(ids(Query("lamps").sort_by("price", asc=False)), (2, ["p:2", "p:1"])); eq(ids(Query("@tags:{light} @price:[$a $b]").dialect(2), a=0, b=50), (1, ["p:1"]))
+    eq(ids(Query("*").add_filter(NumericFilter("price", 50, NumericFilter.INF)).sort_by("price").paging(1, 1).no_content()), (2, ["p:3"]))
+    got = shop.search(Query("wood | floor").return_fields("price").with_scores()); eq(got.docs[0].price if protocol == 2 else got["results"][0]["extra_attributes"], "90" if protocol == 2 else {"price": "90"})
+    info = shop.info(); eq((int(info["num_docs"]), info["index_name"], len(info["attributes"])), (3, "shop", 3)); eq(set(shop.tagvals("tags")), {"light", "small", "wood"})
+    rows = lambda a: [x["extra_attributes"] for x in a["results"]] if protocol == 3 else [dict(zip(x[::2], x[1::2])) for x in a.rows]
+    eq(rows(shop.aggregate(AggregateRequest("*").load("tags").apply(tag="split(@tags)").group_by("@tag", reducers.count().alias("n"), reducers.avg("@price").alias("p")).sort_by(Desc("@n"), max=1))), [{"tag": "light", "n": "2", "p": "60"}])
+    got = shop.aggregate(AggregateRequest("*").sort_by("@price").cursor(count=2)); eq(rows(got if protocol == 2 else got[0]), [{"price": "30"}, {"price": "90"}])
+    if protocol == 2: rest = shop.aggregate(got.cursor); eq((rows(rest), rest.cursor.cid), ([{"price": "250"}], 0))
+    near = r.ft("near"); near.create_index([VectorField("v", "HNSW", {"TYPE": "FLOAT32", "DIM": 2, "DISTANCE_METRIC": "L2"})], definition=IndexDefinition(prefix=["v:"]))
+    for i in range(5): r.hset("v:%d" % i, "v", struct.pack("<2f", i, 0))
+    got = near.search(Query("*=>[KNN 2 @v $v AS far]").sort_by("far").return_fields("far").dialect(2), {"v": struct.pack("<2f", 3.25, 0)})
+    eq([(d.id, d.far) for d in got.docs] if protocol == 2 else [(d["id"], d["extra_attributes"]["far"]) for d in got["results"]], [("v:3", "0.0625"), ("v:4", "0.5625")]); eq(near.dropindex(), "OK")
+    r.json().set("j:1", "$", {"name": "chair", "of": ["oak", "steel"]}); eq(r.ft("j").create_index([TextField("$.name", as_name="name"), TagField("$.of[*]", as_name="of")], definition=IndexDefinition(prefix=["j:"], index_type=IndexType.JSON)), "OK")
+    got = r.ft("j").search("@of:{oak} chair"); eq(got.docs[0].id if protocol == 2 else got["results"][0]["id"], "j:1"); eq(shop.aliasadd("other"), "OK"); eq(r.ft("other").dropindex(), "OK"); eq(r.execute_command("FT._LIST") in (["j"], {"j"}), True)
     # What only this server has.
     r.set("price", 1); time.sleep(0.01); t = time.time_ns() // 1_000_000; time.sleep(0.01); r.set("price", 2)
     eq(r.execute_command("ASOF", t, "GET", "price"), "1"); eq(len(r.execute_command("HISTORY", "price", "COUNT", 2)), 2)
@@ -59,7 +82,8 @@ async def later():
     a = redis.asyncio.Redis(port=port, decode_responses=True)
     eq(sorted(await asyncio.gather(*(a.incr("async") for _ in range(100)))), list(range(1, 101)))
     async with a.pubsub() as s:
-        await s.subscribe("c"); await a.publish("c", "m")
+        # Only sends it: whoever publishes on another connection before the answer is there may be faster.
+        await s.subscribe("c"); eq((await s.get_message(timeout=5))["type"], "subscribe"); await a.publish("c", "m")
         async for m in s.listen():
             if m["type"] == "message": eq(m["data"], "m"); break
     await a.aclose()

@@ -131,10 +131,11 @@ pub struct Trash {
     jobs: Pool<Jobs>
     sketches: Sketches
     series: Pool<Series>
+    finds: Vec<Index>
 }
 
 pub fn Trash.new() -> Trash {
-    Trash { n: 0, tables: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new() }
+    Trash { n: 0, tables: [], finds: [], lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(), docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new() }
 }
 
 const LARGE: u64 = 16_384 // from this size on, values are freed later
@@ -170,6 +171,7 @@ pub struct Shard {
     leases: Dict<Lease>
     stale: Vec<Stale>
     aside: Vec<Shaded>
+    finder: Finder
     // log
     logging: bool
     silent: bool  // something has changed since there was a log last
@@ -211,7 +213,7 @@ pub fn Shard.new(id: u64, sk: std.crypto.SipKey, dbs: u64, seed: u64) -> Shard {
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(),
         mem: 0, cfg: Cfg {}, custom: Custom {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
-        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [],
+        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [], finder: Finder.new(),
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(),
         filming: false, looking: false, look: 0, look_ms: 0, seen: 0, unseen: 0, wants: [], kept: std.bytes.Bytes.new(),
@@ -255,6 +257,7 @@ pub struct Call {
     grew: i64     // change in memory held, added up until someone takes it
     changes: u64  // changes made, added up in the same way
     seen: Vec<u64> // scratch for reading several keys: shards and their counts of edits
+    gates: Option<Vec<Gate>> // for a search: the keys its user may use, if not all
     need: Vec<u64> // hashes of keys that the command turned out to need besides those it names
     custom: Option<Custom> // the settings for time series that a logged command ran under
     reads: Option<Vec<Vec<u8>>> // patterns of the only keys that this user may read
@@ -266,7 +269,7 @@ pub fn Call.new(us: i64) -> Call {
     Call {
         us, now: us / 1000, db: 0, h: 0, v3: false, nested: false, replay: false, led: false, still: false, frozen: false, block: false, wait: 0, retry: 0, dirty: 0,
         fx_on: false, fx: std.bytes.Bytes.new(), again: std.bytes.Bytes.new(), client: 0, epoch: 0, clk: 0, ready: [],
-        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: [], need: [], custom: .None, reads: .None, woken: .No
+        enlist: false, track: false, events: [], stale: [], grew: 0, changes: 0, seen: [], gates: .None, need: [], custom: .None, reads: .None, woken: .No
     }
 }
 
@@ -501,6 +504,7 @@ fn Shard.wake(s: Shard, mut c: Call, k: [u8]) {
 fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     let k = own(Keyed.key(s.ks[c.db].ents[i]))
     s.fire(mut c, k, class, name)
+    if c.db == 0 && s.finder.on() { s.follow_doc(mut c, i) }
 }
 
 /// Tells everyone who asked about this key: watchers, waiting clients, local caches, listeners.
@@ -529,13 +533,13 @@ pub fn Shard.also(s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
 }
 
 pub fn Shard.rehook(mut s: Shard) {
-    s.hooks = s.bcast || s.cfg.notify != 0 || s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 || s.aside.len() > 0
+    s.hooks = s.bcast || s.cfg.notify != 0 || s.watch.len() > 0 || s.wait.len() > 0 || s.track.len() > 0 || s.aside.len() > 0 || s.finder.on()
 }
 
 /// Deletes the key at `i`. Another key may take its index.
 pub fn Shard.drop_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     s.before(c.db, i)
-    let .Some(e) = s.ks[c.db].remove(s.sk, i) else { return }
+    let .Some(e) = s.pull(c.db, i) else { return }
     s.let_go(mut c, move e, class, name)
 }
 
@@ -644,16 +648,18 @@ pub fn Shard.keys(s: Shard, db: u64) -> u64 { s.ks[db].len() }
 
 /// Empties one database, or all of them.
 pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
+    if (db ?? 0) == 0 { s.drop_finder() }
     // Who keeps copies hears about this once, not key by key.
     let bcast = std.mem.replace(mut s.bcast, false)
     s.track.clear()
+    let heard = s.watch.len() > 0 || s.wait.len() > 0
     for d in 0..s.ks.len() {
         if db is .Some(x) && x != d { continue }
-        if s.hooks || s.filming {
+        if heard || s.snapping || s.filming {
             let n = s.ks[d].len()
             for i in 0..n {
                 s.before(d, i)
-                if s.hooks {
+                if heard {
                     let was = c.db
                     c.db = d
                     let k = own(Keyed.key(s.ks[d].ents[i]))

@@ -55,6 +55,7 @@ Not along come:
 
 - **Settings and users.** BloodKV reads the same config file, and the same `ACL SETUSER` lines.
 - **What does not exist here:** the data of modules other than JSON, vector sets, RedisBloom and RedisTimeSeries, and commands and kinds of values that Redis or Valkey got lately. The server names each of them once in its output, counts all of them, and goes on.
+- **Search indexes** of RediSearch. Send the same `FT.CREATE` once BloodKV is on its own; the documents are there, and an index of a million small ones is built in less than a minute, while others go on writing.
 - **What `VADD` changes in an element that is there already**, while BloodKV follows a Redis. Redis 8.12 does not tell its replicas about that, not even its own.
 - **When somebody read a t-digest.** That decides which of its points are merged, and Redis does not tell its replicas. So quantiles may differ a little, as they do between Redis and its own replicas.
 - **`SCRIPT LOAD`.** Client libraries send a script again by themselves when a server does not know it.

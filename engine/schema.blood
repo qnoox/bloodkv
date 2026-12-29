@@ -1,0 +1,304 @@
+/// What a search index is about: which keys, which of their fields, and how each field is taken. This is
+/// all of an index that is ever written down, as the commands that made it.
+namespace engine
+
+@derive(Copy, Eq) pub enum FieldKind { Text, Tag, Num, Geo, Vec }
+
+pub struct Field {
+    name: Vec<u8>   // in the hash, or the path in the document
+    label: Vec<u8>  // what queries call it
+    kind: FieldKind
+    path: Path
+    no: u64         // counts the TEXT fields, which bit of a mask, or NUMERIC and GEO ones, which list of numbers, or VECTOR ones
+    weight: f64
+    sep: u8         // 0: there is none, the whole text is one tag
+    cased: bool
+    stems: bool
+    sorts: bool
+    exact: bool     // UNF: sorted as it is, not in lower case
+    noindex: bool
+    empty: bool
+    missing: bool
+    suffix: bool
+    shape: Shape
+}
+
+pub struct Def {
+    id: u32                       // unique among the indexes there ever were
+    name: Vec<u8>
+    json: bool
+    prefixes: Vec<Vec<u8>>
+    lang: Vec<u8>
+    lang_field: Vec<u8>
+    score: f64
+    score_field: Vec<u8>
+    payload_field: Vec<u8>
+    own_stops: bool
+    stops: Vec<Vec<u8>>           // in lower case and in order
+    places: bool                  // positions are kept, so phrases can be found
+    freqs: bool
+    marks: bool                   // which field a word is in is kept
+    hl: bool
+    most_text: bool
+    all: bool                     // INDEXALL, only for FT.INFO
+    skip: bool                    // SKIPINITIALSCAN
+    fields: Vec<Field>
+    other: Vec<Vec<u8>>           // aliases
+    script: Vec<Vec<Vec<u8>>>     // the commands that lead here
+}
+
+const TEXTS_MAX: u64 = 64
+const FIELDS_MAX: u64 = 1024
+
+pub fn Def.none() -> Def {
+    Def {
+        id: 0, name: [], json: false, prefixes: [], lang: own(b"english"), lang_field: [], score: 1.0, score_field: [], payload_field: [],
+        own_stops: false, stops: [], places: true, freqs: true, marks: true, hl: true, most_text: false, all: false, skip: false, fields: [], other: [], script: []
+    }
+}
+
+fn no_path() -> Path { Path { hops: [], old: false, text: [] } }
+
+@inline fn twin_bytes(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+fn shown(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// Reads arguments one after another.
+struct ArgWalk { at: u64 }
+
+const AC_NONE: str = "Expected an argument, but none provided"
+const AC_ODD: str = "Could not convert argument to expected type"
+const AC_OUT: str = "Value is outside acceptable bounds"
+
+fn ArgWalk.left(r: ArgWalk, a: Args) -> u64 { if r.at < a.n() { a.n() - r.at } else { 0 } }
+fn ArgWalk.is(r: ArgWalk, a: Args, word: [u8]) -> bool { r.at < a.n() && ieq(a.get(r.at), word) }
+
+/// Steps over `word` if it is next.
+fn ArgWalk.took(mut r: ArgWalk, a: Args, word: [u8]) -> bool { if r.is(a, word) { r.at += 1; true } else { false } }
+
+/// A count, and as many arguments after it. Answers where they begin and how many they are.
+fn ArgWalk.list(mut r: ArgWalk, a: Args, what: str) -> (u64, u64) fails { Bad } {
+    let n = r.count(a, what)?
+    if n > r.left(a) { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for $what: $AC_NONE" } }
+    let from = r.at
+    r.at += n
+    (from, n)
+}
+
+fn ArgWalk.count(mut r: ArgWalk, a: Args, what: str) -> u64 fails { Bad } {
+    if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for $what: $AC_NONE" } }
+    let d = a.get(r.at)
+    r.at += 1
+    if parse_uint(d) is .Some(n) { return n }
+    let n = int_like(d)
+    if n is .Some(x) && x >= 0 { return x.to_u64() }
+    let why = if n.is_some() { AC_OUT } else { AC_ODD }
+    fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for $what: $why" }
+}
+
+/// A whole number, also when written as 1e3.
+fn int_like(d: [u8]) -> Option<i64> {
+    if parse_int(d) is .Some(n) { return .Some(n) }
+    let .Some(x) = parse_float(d) else { return .None }
+    if x == x.floor() && x.abs() < 9.0e15 { .Some(x.to_i64()) } else { .None }
+}
+
+const LANGUAGES: [str; 30] = [
+    "arabic", "armenian", "basque", "catalan", "danish", "dutch", "english", "finnish", "french", "german", "greek", "hindi", "hungarian", "indonesian", "irish",
+    "italian", "lithuanian", "nepali", "norwegian", "portuguese", "romanian", "russian", "serbian", "spanish", "swedish", "tamil", "turkish", "yiddish", "chinese", "porter"
+]
+
+/// The name of a language in lower case, nothing for one that is not known.
+fn language(d: [u8]) -> Option<Vec<u8>> {
+    for l in LANGUAGES { if ieq(d, l) { return .Some(own(l)) } }
+    .None
+}
+
+/// Reads `FT.CREATE name ...`.
+fn parse_def(a: Args) -> Def fails { Bad } {
+    let f = Def.none()
+    f.name = own(a.get(1))
+    let r = ArgWalk { at: 2 }
+    let found = false
+    while r.left(a) > 0 {
+        if r.took(a, b"schema") { found = true; break }
+        if r.took(a, b"on") {
+            if r.took(a, b"hash") { f.json = false }
+            else if r.took(a, b"json") { f.json = true }
+            else { fail Bad { msg: if r.left(a) == 0 { "SEARCH_PARSE_ARGS Bad arguments for ON: $AC_NONE" } else { "SEARCH_ADD_ARGS Invalid rule type: ${shown(a.get(r.at))}" } } }
+        }
+        else if r.took(a, b"prefix") {
+            let (from, n) = r.list(a, "PREFIX")?
+            if n > 1024 { fail Bad { msg: "SEARCH_LIMIT_OVER Number of prefixes ($n) exceeds maximum allowed (1024)" } }
+            f.prefixes = []
+            for i in from..from + n { f.prefixes.push(own(a.get(i))) }
+        }
+        else if r.took(a, b"filter") { fail Bad { msg: "SEARCH_ADD_ARGS FILTER is not supported" } }
+        else if r.took(a, b"language") {
+            if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for LANGUAGE: $AC_NONE" } }
+            f.lang = language(a.get(r.at)) ?? fail Bad { msg: "SEARCH_ADD_ARGS Invalid language" }
+            r.at += 1
+        }
+        else if r.took(a, b"language_field") { f.lang_field = r.text(a, "LANGUAGE_FIELD")? }
+        else if r.took(a, b"score") {
+            if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for SCORE: $AC_NONE" } }
+            f.score = parse_float(a.get(r.at)) ?? -1.0
+            if !(f.score >= 0.0 && f.score <= 1.0) { fail Bad { msg: "SEARCH_ADD_ARGS Invalid score" } }
+            r.at += 1
+        }
+        else if r.took(a, b"score_field") { f.score_field = r.text(a, "SCORE_FIELD")? }
+        else if r.took(a, b"payload_field") { f.payload_field = r.text(a, "PAYLOAD_FIELD")? }
+        else if r.took(a, b"indexall") {
+            if r.took(a, b"enable") { f.all = true } else if r.took(a, b"disable") { f.all = false } else { fail Bad { msg: "SEARCH_ADD_ARGS Invalid argument for `INDEXALL`, use ENABLE/DISABLE" } }
+        }
+        else if r.took(a, b"stopwords") {
+            let (from, n) = r.list(a, "STOPWORDS")?
+            f.own_stops = true
+            f.stops = []
+            for i in from..from + n { f.stops.push(folded(a.get(i))) }
+            f.stops.sort_by { x, y => let k = cmp_bytes(x, y); if k < 0 { .Less } else if k > 0 { .Greater } else { .Equal } }
+        }
+        else if r.took(a, b"nooffsets") { f.places = false }
+        else if r.took(a, b"nohl") { f.hl = false }
+        else if r.took(a, b"nofields") { f.marks = false }
+        else if r.took(a, b"nofreqs") { f.freqs = false }
+        else if r.took(a, b"maxtextfields") { f.most_text = true }
+        else if r.took(a, b"async") || r.took(a, b"noscoreidx") {}
+        else if r.took(a, b"skipinitialscan") { f.skip = true }
+        else if r.took(a, b"temporary") { let _ = r.count(a, "TEMPORARY")?; fail Bad { msg: "SEARCH_ADD_ARGS TEMPORARY is not supported" } }
+        else { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(a.get(r.at))}`" } }
+    }
+    if f.most_text && !f.marks { fail Bad { msg: "SEARCH_QUERY_BAD MAXTEXTFIELDS cannot be used with NOFIELDS" } }
+    if !found { fail Bad { msg: "SEARCH_PARSE_ARGS No schema found" } }
+    f.read_fields(a, r.at)?
+    f.note_script(a)
+    f
+}
+
+fn ArgWalk.text(mut r: ArgWalk, a: Args, what: str) -> Vec<u8> fails { Bad } {
+    if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for $what: $AC_NONE" } }
+    r.at += 1
+    own(a.get(r.at - 1))
+}
+
+fn Def.note_script(mut f: Def, a: Args) {
+    let v: Vec<Vec<u8>> = Vec.with_capacity(a.n())
+    for i in 0..a.n() { v.push(own(a.get(i))) }
+    f.script.push(move v)
+}
+
+pub fn Def.find(f: Def, label: [u8]) -> Option<u64> {
+    for i in 0..f.fields.len() { if twin_bytes(f.fields[i].label, label) { return .Some(i) } }
+    .None
+}
+
+fn Def.count(f: Def, k: FieldKind) -> u64 { let n: u64 = 0; for x in f.fields { if x.kind == k { n += 1 } }; n }
+
+/// The fields of a schema, `name [AS label] type options ...`, to the end of the arguments.
+fn Def.read_fields(mut f: Def, a: Args, from: u64) fails { Bad } {
+    let r = ArgWalk { at: from }
+    if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Fields arguments are missing" } }
+    while r.left(a) > 0 {
+        if f.fields.len() == FIELDS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER Schema is limited to $FIELDS_MAX fields" } }
+        let name = own(a.get(r.at))
+        r.at += 1
+        let label = name.clone()
+        if r.took(a, b"as") {
+            if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS AS requires an argument" } }
+            label = own(a.get(r.at))
+            r.at += 1
+        }
+        if name.len() == 0 || label.len() == 0 { fail Bad { msg: "SEARCH_QUERY_BAD Field name cannot be empty" } }
+        if name.contains(0) || label.contains(0) { fail Bad { msg: "SEARCH_QUERY_BAD Field name cannot contain null bytes" } }
+        if f.find(label).is_some() { fail Bad { msg: "SEARCH_QUERY_BAD Duplicate field in schema - ${shown(label)}" } }
+        if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Field `${shown(label)}` does not have a type" } }
+        let x = Field {
+            name: name.clone(), label: label.clone(), kind: .Text, path: no_path(), no: 0, weight: 1.0, sep: 0, cased: false, stems: true,
+            sorts: false, exact: f.json, noindex: false, empty: false, missing: false, suffix: false, shape: Shape.none()
+        }
+        let t = a.get(r.at)
+        r.at += 1
+        if ieq(t, b"text") { read_text_opts(mut x, mut r, a)? }
+        else if ieq(t, b"tag") { read_tag_opts(mut x, mut r, a, f.json)? }
+        else if ieq(t, b"numeric") { x.kind = .Num; x.exact = true; if r.took(a, b"indexmissing") { x.missing = true } }
+        else if ieq(t, b"geo") { x.kind = .Geo; if r.took(a, b"indexmissing") { x.missing = true } }
+        else if ieq(t, b"vector") { read_vector_opts(mut x, mut r, a)? }
+        else if ieq(t, b"geoshape") { fail Bad { msg: "SEARCH_PARSE_ARGS GEOSHAPE fields are not supported" } }
+        else { fail Bad { msg: "SEARCH_PARSE_ARGS Invalid field type for field `${shown(label)}`" } }
+        while x.kind != .Vec {
+            if r.took(a, b"sortable") { x.sorts = true; if r.took(a, b"unf") { x.exact = true } }
+            else if r.took(a, b"noindex") { x.noindex = true }
+            else { break }
+        }
+        if x.noindex && x.missing { fail Bad { msg: "SEARCH_PARSE_ARGS 'Field cannot be defined with both `NOINDEX` and `INDEXMISSING` `${shown(label)}` '" } }
+        x.no = if x.kind == .Num || x.kind == .Geo { f.count(.Num) + f.count(.Geo) } else { f.count(x.kind) }
+        if x.kind == .Text && x.no == TEXTS_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER Schema is limited to $TEXTS_MAX TEXT fields" } }
+        if f.json { x.path = try { parse_path(name)? } catch { Bad { .. } => fail Bad { msg: "SEARCH_PATH_BAD Invalid JSONPath '${shown(name)}' in attribute '${shown(label)}' in index '${shown(f.name)}'" } } }
+        f.fields.push(move x)
+    }
+}
+
+fn read_text_opts(mut x: Field, mut r: ArgWalk, a: Args) fails { Bad } {
+    loop {
+        if r.took(a, b"nostem") { x.stems = false }
+        else if r.took(a, b"weight") {
+            if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for weight: $AC_NONE" } }
+            let w = parse_float(a.get(r.at)) ?? std.f64.NAN
+            if !w.is_finite() { fail Bad { msg: "SEARCH_PARSE_ARGS Bad arguments for weight: $AC_ODD" } }
+            x.weight = w
+            r.at += 1
+        }
+        else if r.took(a, b"phonetic") { fail Bad { msg: if r.left(a) == 0 { "SEARCH_PARSE_ARGS PHONETIC requires an argument" } else { "SEARCH_PARSE_ARGS PHONETIC is not supported" } } }
+        else if r.took(a, b"withsuffixtrie") { x.suffix = true }
+        else if r.took(a, b"indexempty") { x.empty = true }
+        else if r.took(a, b"indexmissing") { x.missing = true }
+        else { return }
+    }
+}
+
+fn read_tag_opts(mut x: Field, mut r: ArgWalk, a: Args, json: bool) fails { Bad } {
+    x.kind = .Tag
+    x.sep = if json { 0 } else { ',' }
+    loop {
+        if r.took(a, b"separator") {
+            if r.left(a) == 0 { fail Bad { msg: "SEARCH_PARSE_ARGS SEPARATOR requires an argument" } }
+            let s = a.get(r.at)
+            if s.len() != 1 { fail Bad { msg: "SEARCH_PARSE_ARGS Tag separator must be a single character. Got `${shown(s)}`" } }
+            x.sep = s[0]
+            r.at += 1
+        }
+        else if r.took(a, b"casesensitive") { x.cased = true; x.exact = true }
+        else if r.took(a, b"withsuffixtrie") { x.suffix = true }
+        else if r.took(a, b"indexempty") { x.empty = true }
+        else if r.took(a, b"indexmissing") { x.missing = true }
+        else { return }
+    }
+}
+
+/// Whether a key is one of those the index is about, by its name.
+@inline
+fn Def.wants(f: Def, k: [u8]) -> bool {
+    if f.prefixes.len() == 0 { return true }
+    for p in f.prefixes { if k.len() >= p.len() && k[0..p.len()].eq(p) { return true } }
+    false
+}
+
+/// Whether a word is left out of texts and queries.
+fn Def.stop(f: Def, w: [u8]) -> bool {
+    if !f.own_stops { return everyday(w) }
+    let lo: u64 = 0
+    let hi = f.stops.len()
+    while lo < hi { let mid = (lo + hi) / 2; let k = cmp_bytes(f.stops[mid], w); if k == 0 { return true }; if k < 0 { lo = mid + 1 } else { hi = mid } }
+    false
+}
+
+fn Def.english(f: Def) -> bool { twin_bytes(f.lang, b"english") }
+
+fn Def.mem(f: Def) -> u64 {
+    let n = room(f.name) + block(f.fields.cap() * std.mem.size_of<Field>())
+    for p in f.prefixes { n += room(p) }
+    for x in f.fields { n += room(x.name) + room(x.label) }
+    for v in f.script { for x in v { n += room(x) } }
+    for x in f.stops { n += room(x) }
+    n
+}
