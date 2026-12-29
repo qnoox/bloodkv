@@ -25,6 +25,23 @@
   <a href="#help-wanted"><b>Help wanted</b></a>
 </p>
 
+<p align="center">
+  <a href="#what-is-in-it"><picture>
+    <source media="(max-width: 640px)" srcset="docs/images/features-narrow.svg">
+    <img src="docs/images/features.svg" alt="What BloodKV can do: 4 times the writes of Redis, more than 420 commands, no dependencies. Every key has a past that you can bring back. SQL on files and live keys. Search, vectors, queues, locks, memory for AI agents, failover, backups, a dashboard, and it runs anywhere.">
+  </picture></a>
+  <br>
+  <a href="docs/time-travel.md">Time travel</a> ·
+  <a href="docs/sql.md">SQL</a> ·
+  <a href="docs/search.md">Search</a> ·
+  <a href="docs/building-blocks.md">Queues, locks, limits</a> ·
+  <a href="docs/http.md">HTTP and AI agents</a> ·
+  <a href="docs/failover.md">Failover</a> ·
+  <a href="docs/backup.md">Backups</a> ·
+  <a href="docs/embedding.md">Embedding</a> ·
+  <a href="docs/speed.md">All the numbers</a>
+</p>
+
 BloodKV is a database in one file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)

@@ -276,6 +276,109 @@ iframe{flex:1;border:0;border-radius:12px;box-shadow:0 2px 14px #0003}#hand{poin
                             "fps=12,scale=1180:-1:flags=lanczos,split[x][y];[x]palettegen=max_colors=96:stats_mode=diff[p];[y][p]paletteuse=dither=none:diff_mode=rectangle", "-loop", "0", f"{OUT}/board-{scheme}.gif"], check=True)
 
 
+def features():
+    """What BloodKV can do, at a glance: a wide picture, and a narrow one for phones. The numbers come from the documentation."""
+    table = open("docs/speed.md").read().split("**32 at a time**")[1]
+    fast = {r[1]: [int(n.replace(",", "")) for n in r[2:]] for r in re.finditer(r"^\| (\w+) \| ([\d,]+)/s.*?\| ([\d,]+)/s.*?\| ([\d,]+)/s", table, re.M) for r in [[None, *r.groups()]]}
+    times = lambda what: f"{fast[what][0] / fast[what][1]:.1f}".removesuffix(".0") + "\u00d7"
+    commands = int(re.search(r"^(\d+) commands", open("docs/commands.md").read(), re.M)[1]) // 10 * 10
+    SOFT, CODE = "#bfb0b3", "#ff9a9e"
+    t = lambda x, y, s, size=13.5, fill=PALE, more="": f'<text x="{x:g}" y="{y:g}" font-size="{size}" fill="{fill}"{" " + more if more else ""}>{escape(s)}</text>'
+    bold, mid, mono = 'font-weight="700"', 'text-anchor="middle"', 'class="m"'
+    card = lambda x, y, w, h, more="": f'<rect x="{x + .5:g}" y="{y + .5:g}" width="{w - 1:g}" height="{h - 1:g}" rx="12" fill="#231418" stroke="#472b30"{more}/>'
+
+    def bars(x, y, wide):
+        o = [t(x, y + 12, "SET per second", 14, PALE, bold)]
+        for i, (name, n) in enumerate(zip(("BloodKV", "Redis", "Valkey"), fast["SET"])):
+            yy, b = y + 26 + i * 24, (wide - 166) * n / max(fast["SET"])
+            o.append(t(x, yy + 12, name, 13.5, PALE if i == 0 else SOFT, bold if i == 0 else ""))
+            o.append(f'<rect class="grow" style="animation-delay:{i * .15:.2f}s" x="{x + 74:g}" y="{yy:g}" width="{b:.1f}" height="15" rx="4" fill="{"url(#hot)" if i == 0 else "#6d5a5e"}"/>')
+            o.append(t(x + 82 + b, yy + 12, f"{n / 1e6:.1f} million" if n > 999_999 else f"{n / 1e3:.0f},000", 13.5, PALE if i == 0 else SOFT, bold if i == 0 else ""))
+        return "".join(o) + t(x, y + 114, "64 clients, 32 at a time, log on disk, 4 cores", 12, SOFT)
+
+    def big(x, y, n, says, size=46):
+        return f'<text x="{x:g}" y="{y:g}" font-size="{size}" font-weight="800" fill="url(#hot)" text-anchor="middle" letter-spacing="-1">{n}</text>' + "".join(t(x, y + 24 + i * 17, s, 13.5, PALE, mid) for i, s in enumerate(says))
+
+    def past(x, y, w, h):
+        """The one thing that others do not have. It plays in three scenes; whoever does not get to see it move gets the second."""
+        a, b, ty = x + 46, x + w - 40, y + h - 46
+        at = [a + (b - a) * k for k in (0, .27, .55, .8, 1)]
+        o = [f'<rect x="{x + .5:g}" y="{y + .5:g}" width="{w - 1:g}" height="{h - 1:g}" rx="12" fill="url(#deep)" stroke="#8f2a35"/>', t(x + 22, y + 38, "Every key has a past", 25, "#ffffff", bold),
+             t(x + 22, y + 61, "Look at it, query it, bring it back.", 15, "#ffd9da")]
+        o.append(f'<path d="M{a:g} {ty:g}H{b:g}" stroke="#ffb3b6" stroke-opacity=".45" stroke-width="2"/>')
+        for k, (px, when, what) in enumerate(zip(at, ("-9 min", "-7 min", "-5 min", "-2 min", "now"), ("2 items", "5 items", "7 items", "deleted", ""))):
+            o.append(f'<circle cx="{px:g}" cy="{ty:g}" r="5" fill="{"#ffb3b6" if k < 3 else "#3a0f15"}" stroke="#ffb3b6" stroke-width="2"/>' + t(px, ty + 24, when, 12.5, "#ffd9da", mid))
+            if what: o.append(t(px, ty - 16, what, 12.5, "#ffd9da", mid))
+        for k, (px, typed, reply) in enumerate(((at[4], "GET cart", "(nil)"), (at[2], "ASOF -5m GET cart", '"7 items"'), (at[4], "REVERT cart -5m", "OK, all 7 are back"))):
+            o.append(f'<g class="s s{k + 1}"><circle class="halo" cx="{px:g}" cy="{ty:g}" r="11" fill="none" stroke="#ffffff" stroke-width="2.5"/>'
+                     f'<rect x="{x + 22:g}" y="{y + 78:g}" width="{w - 44:g}" height="34" rx="8" fill="#14090c" fill-opacity=".72"/>'
+                     + t(x + 36, y + 100, typed, 15, "#ffffff", mono + ' font-weight="600"') + t(x + w - 36, y + 100, reply, 15, CODE if k else SOFT, mono + ' text-anchor="end"') + "</g>")
+        return "".join(o)
+
+    def sql(x, y, w, h):
+        o = [card(x, y, w, h), t(x + 20, y + 34, "SQL on files and live keys", 18, "#ffffff", bold)]
+        for i, line in enumerate(("SELECT city, sum(total)", "FROM 'sales.xlsx'", "GROUP BY ALL")): o.append(t(x + 20, y + 66 + i * 22, line, 15, CODE, mono))
+        for i, tall in enumerate((30, 52, 41, 64)): o.append(f'<rect class="rise" style="animation-delay:{.3 + i * .12:.2f}s" x="{x + w - 92 + i * 19:g}" y="{y + 116 - tall:g}" width="13" height="{tall}" rx="3" fill="url(#hot)"/>')
+        return "".join(o) + t(x + 20, y + h - 40, "Excel, CSV, Parquet, JSON, DuckDB,", 13.5, SOFT) + t(x + 20, y + h - 21, "folders and S3 are tables. So are keys.", 13.5, SOFT)
+
+    tiles = (("Speaks Redis", "Your client library just", "works. So does HTTP.", "M3 6h9v7H7l-4 3zM21 11h-6v5h3l3 3z"),
+             ("Search and vectors", "Words, tags, places,", "and what is similar.", "M10 4a6 6 0 1 1 0 12a6 6 0 1 1 0-12zM14.500 14.500L20 20M8 10h4M10 8v4"),
+             ("Queues and locks", "Retries, delays, rate", "limits. All built in.", "M6 11V8a6 6 0 0 1 12 0v3M4 11h16v9H4zM12 14v3"),
+             ("AI agent memory", "They connect over MCP.", "Mistakes can be undone.", "M12 3l2 6 6 2-6 2-2 6-2-6-6-2 6-2zM19 17v4M17 19h4"),
+             ("Stays up", "A replica takes over in", "seconds. Clusters, too.", "M2 12h5l2.500-7 4.500 14 2.500-7H22"),
+             ("Backups, encryption", "To S3, all by themselves.", "Back to any moment.", "M12 3l8 3v6c0 5-4 8-8 9c-4-1-8-4-8-9V6zM8.500 12l2.500 2.500 4.500-5"),
+             ("Dashboard inside", "Keys, charts, notebooks,", "part of the program.", "M3 4h18v16H3zM3 9h18M8 17v-4M12 17v-6M16 17v-3"),
+             ("Runs anywhere", "Server, C library, in the", "browser, at the edge.", "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18zM3 12h18M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18"))
+
+    def tile(x, y, w, h, title, one, two, icon):
+        return (card(x, y, w, h) + f'<path transform="translate({x + 14:g} {y + 16:g})" d="{icon}" fill="none" stroke="#ff5c66" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+                + t(x + 48, y + 30, title, 15, "#ffffff", bold) + (t(x + 48, y + 51, one + " " + two, 13.5, SOFT) if w > 300 else t(x + 48, y + 51, one, 13, SOFT) + t(x + 48, y + 69, two, 13, SOFT)))
+
+    kinds = ("Strings", "Hashes", "Lists", "Sets", "Sorted sets", "Streams", "JSON", "Time series", "Vectors", "Bloom filters", "Geo", "Pub/Sub", "Lua")
+    beat = lambda y, w: "".join(f'<path{c} d="M0 {y:g}H{w * .44:g}l7-9 8 9h9l6-34 11 58 9-40 6 16h10l8-7 8 7H{w:g}" fill="none" stroke-width="2" stroke-linejoin="round"/>' for c in (' stroke="#472b30"', ' class="beat" pathLength="100"'))
+
+    def whole(name, w, h, body):
+        says = (f"What BloodKV can do. {times('SET')} the writes of Redis, {times('GET')} the reads, {commands}+ commands, no dependencies. Every key has a past that can be looked at and brought back. SQL on files and live keys. "
+                + " ".join(f"{a}: {b} {c}" for a, b, c, _ in tiles))
+        with open(os.path.join(OUT, name + ".svg"), "w") as f:
+            f.write(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
+<title>{escape(says)}</title>
+<defs><linearGradient id="hot"><stop stop-color="#e5333f"/><stop offset="1" stop-color="#ff7a5c"/></linearGradient>
+<linearGradient id="deep" x2="1" y2="1"><stop stop-color="#a51d2d"/><stop offset="1" stop-color="#4a0f18"/></linearGradient>
+<radialGradient id="glow" cx=".5" cy="0" r=".8"><stop stop-color="#5a1420"/><stop offset="1" stop-color="#160a0d"/></radialGradient></defs>
+<style>
+.m{{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,DejaVu Sans Mono,monospace}}
+.s{{opacity:0}}.s2{{opacity:1}}.s1{{animation:s1 10s infinite}}.s2{{animation:s2 10s infinite}}.s3{{animation:s3 10s infinite}}
+.halo{{transform-box:fill-box;transform-origin:center;animation:halo 1.6s ease-in-out infinite}}
+.grow{{transform-box:fill-box;transform-origin:0 0;animation:grow 1.1s cubic-bezier(.2,.8,.2,1) backwards}}
+.rise{{transform-box:fill-box;transform-origin:0 100%;animation:rise .9s cubic-bezier(.2,.8,.2,1) backwards}}
+.beat{{stroke:#ff4d5a;stroke-dasharray:16 100;stroke-dashoffset:-41;stroke-linecap:round;animation:beat 3.6s linear infinite}}
+@keyframes s1{{0%,26%{{opacity:1}}30%,96%{{opacity:0}}100%{{opacity:1}}}}
+@keyframes s2{{0%,28%{{opacity:0}}32%,60%{{opacity:1}}64%,100%{{opacity:0}}}}
+@keyframes s3{{0%,62%{{opacity:0}}66%,94%{{opacity:1}}98%,100%{{opacity:0}}}}
+@keyframes halo{{50%{{transform:scale(1.25);opacity:.55}}}}
+@keyframes grow{{from{{transform:scaleX(0)}}}}
+@keyframes rise{{from{{transform:scaleY(0)}}}}
+@keyframes beat{{from{{stroke-dashoffset:16}}to{{stroke-dashoffset:-100}}}}
+@media (prefers-reduced-motion:reduce){{*{{animation:none!important}}}}
+</style>
+<rect x=".5" y=".5" width="{w - 1}" height="{h - 1}" rx="18" fill="url(#glow)" stroke="#472b30"/>
+{body}
+</svg>
+''')
+
+    facts = ((times("SET"), ("the writes", "of Redis")), (times("GET"), ("the reads", "of Redis")), (f"{commands}+", ("commands", "on board")), ("0", ("dependencies,", "no modules")))
+    o = [bars(28, 24, 420)] + [big(515 + i * 134, 78, *f) for i, f in enumerate(facts)] + [beat(166, 1000)]
+    o += [past(24, 196, 590, 196), sql(626, 196, 350, 196)]
+    o += [tile(24 + i % 4 * 239.5, 404 + i // 4 * 96, 233.5, 86, *x) for i, x in enumerate(tiles)]
+    o.append(t(500, 624, "  \u00b7  ".join(kinds), 13, SOFT, mid))
+    whole("features", 1000, 644, "\n".join(o))
+    o = [bars(22, 20, 416)] + [big(66 + i * 109, 186, *f, 39) for i, f in enumerate(facts)] + [beat(274, 460)]
+    o += [past(14, 304, 432, 196), sql(14, 510, 432, 196)] + [tile(14, 716 + i * 76, 432, 68, *x) for i, x in enumerate(tiles)]
+    o += [t(230, 1350 + i * 21, "  \u00b7  ".join(k), 13.5, SOFT, mid) for i, k in enumerate((kinds[:6], kinds[6:10], kinds[10:]))]
+    whole("features-narrow", 460, 1412, "\n".join(o))
+
+
 def social():
     """What others see when somebody posts a link. It has to be uploaded by hand: Settings, Social preview."""
     with tempfile.TemporaryDirectory() as d:
@@ -288,6 +391,6 @@ p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;backgrou
 
 
 if __name__ == "__main__":
-    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, notebook, seats, chat, board, social)}
+    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, sql, notebook, seats, chat, board, features, social)}
     for name in wanted or all_of_them:
         t = time.time(); all_of_them[name](); print(f"{name:12} {time.time() - t:5.1f}s", flush=True)
