@@ -301,9 +301,9 @@ def a_set(conn, c):
 def as_far(ours, theirs, c):
     """Whether both find the same with the same distances, but for the last digits, when nothing is left out."""
     i = c.index("LIMIT")
-    a, b = ({d["id"]: d.get("extra_attributes") for d in r["results"]} if isinstance(r, dict) else dict(zip(r[1::2], r[2::2])) if isinstance(r, list) else None
+    a, b = ({d["id"]: d.get("extra_attributes") for d in r["results"]} if isinstance(r, dict) else dict(zip(r[1::2], r[2::2])) if isinstance(r, list) and "NOCONTENT" not in c else None
             for r in (roughly(sorted_fields(c, flat(x.call(*c[:i], "LIMIT", 0, 1000, *c[i + 3:])))) for x in (ours, theirs)))
-    return bool(a) and a == b
+    return bool(a) and same_text(a) == same_text(b)
 
 
 def renew(*conns):
@@ -671,6 +671,10 @@ def same_rows(c, a, b):
     # A `null` that an expression gave counts as one there.
     if "APPLY" in c:
         odd += [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] == "COUNT_DISTINCT"]
+    # What is made of them is as odd.
+    for i in range(3, len(c) - 3):
+        if c[i] == "APPLY" and c[i + 2] == "AS" and any("@%s" % str(x, "utf8") in re.findall(r"@\w+", str(c[i + 1])) for x in odd):
+            odd.append(bytes(str(c[i + 3]), "utf8"))
     if odd:
         a, b = (without(odd, r) for r in (a, b))
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
@@ -912,8 +916,15 @@ def forgets(c, asked):
     return found[2] - right or len(found[2]) < min(k, len(right))
 
 
+def dumps_sorted(x):
+    try:
+        return js.dumps(js.loads(x), sort_keys=True)
+    except ValueError:
+        return repr(x)
+
+
 def same_text(x):
-    return "{%s}" % sorted((repr(k), same_text(v)) for k, v in x.items()) if isinstance(x, dict) else repr(x)
+    return "{%s}" % sorted((repr(k), same_text(v)) for k, v in x.items()) if isinstance(x, dict) else dumps_sorted(x) if isinstance(x, bytes) and x[:1] == b"{" else "[%s]" % ", ".join(map(same_text, x)) if isinstance(x, list) else repr(x)
 
 
 def close(a, b):
