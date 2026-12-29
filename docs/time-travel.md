@@ -25,7 +25,7 @@ OK
 | | |
 |---|---|
 | `HISTORY key [COUNT n] [SINCE time]` | The changes made to a key, newest first, each with its time in milliseconds. |
-| `ASOF time command key ...` | Any reading command, answered as it would have been back then: `ASOF -2h ZRANGE scores 0 9 REV`. |
+| `ASOF time command key ...` | Any reading command, answered as it would have been back then: `ASOF -2h ZRANGE scores 0 9 REV`. Also a [question in SQL](sql.md): `ASOF -1d SQL "SELECT count(*) FROM hashes('user:*')"`. |
 | `REVERT key time` | Puts one key back. That is an ordinary change, so it can be reverted too. |
 | `bloodkv rewind --to TIME` | Puts everything back, with the server stopped. What came after stays in the history: rewind forward again if you went too far. |
 | `bloodkv export --at TIME file.rdb` | Writes the data as it was, as a file Redis and Valkey can load. |

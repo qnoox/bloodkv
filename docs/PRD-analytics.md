@@ -40,8 +40,8 @@ What they have, and where BloodKV is with it. A ✓ below marks what is done:
 
 | | DuckDB 2.0 | DuckLocal 0.9 | BloodKV today | Plan |
 |---|---|---|---|---|
-| SQL | complete | DuckDB's | the parts in 6.2 ✓ | phases 1, 2 and 4 |
-| Tables with columns, compressed | yes | DuckDB's | in memory and in `.duckdb` files; as keys soon | phase 2 |
+| SQL | complete | DuckDB's | the parts in 6.2 ✓, checked against 1,647 of its own test files | phases 1, 2 and 4 |
+| Tables with columns, compressed | yes | DuckDB's | in memory, in `.duckdb` files, and as keys ✓ | phase 2 |
 | CSV, TSV, JSON, NDJSON, Parquet | read, write | read; writes CSV, Parquet | read, write ✓ | phase 1 |
 | Excel `.xlsx` | read, write | read | read, write ✓ | phase 1 |
 | `.xls`, `.ods` | no | read | read, write ✓ | phase 1, reading and writing |
@@ -92,11 +92,11 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 - P1 ✓ `COPY 'users.csv' TO hashes('user:{id}')`: a file becomes keys, and the other way round.
 - P0 ✓ The rights of the user hold: keys they may not read are not in the answer.
 
-### 6.4 Tables are keys (phase 2). Only here
+### 6.4 Tables are keys (phase 2) ✓. Only here
 
 A table is a value like a list or a hash, under a key, stored in columns and compressed. So everything that keys can do, tables can do without anything new to learn: `EXPIRE sales 86400`, `ASOF -1d SQL ...`, `HISTORY`, `REVERT`, rights by name, change events, replicas, encryption, backups.
 
-- P0 Rows go in one by one through `SQL INSERT` or thousands at once, and are in the log like every other change.
+- P0 ✓ Rows go in one by one through `SQL INSERT` or thousands at once, and are in the log like every other change.
 - P1 `CREATE MATERIALIZED VIEW` that is kept up to date while rows come in, as the rules of [time series](time-series.md) are.
 
 ### 6.5 Ways to ask (phase 1)

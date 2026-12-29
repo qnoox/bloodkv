@@ -65,7 +65,7 @@ JOIN hashes('user:*', as_of = '-1h') was USING (key)
 WHERE now.plan <> was.plan;
 ```
 
-`as_of` takes `'-10m'`, `'-1h'` or `'2026-01-31T12:00:00Z'`. The server builds the old state next to the current one, which takes a moment and as much memory as the keys need. How far back it goes depends on [how much history is kept](time-travel.md).
+`as_of` takes `'-10m'`, `'-1h'` or `'2026-01-31T12:00:00Z'`. The server builds the old state next to the current one, which takes a moment and as much memory as the keys need. `ASOF -1h SQL "..."` shows a whole question that time. How far back it goes depends on [how much history is kept](time-travel.md).
 
 ## Rows that become keys
 
