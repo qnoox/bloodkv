@@ -1,7 +1,7 @@
 // The playground in a real browser: the dashboard with the engine inside, as WebAssembly.
 //   node tests/embed/playground.js build/playground
 const { chromium } = require("playwright");
-const { createServer } = require("node:http"), { readFileSync } = require("node:fs"), { strictEqual: eq, match } = require("node:assert");
+const { createServer } = require("node:http"), { readFileSync } = require("node:fs"), assert = require("node:assert"), { strictEqual: eq, match } = assert;
 const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript", css: "text/css", svg: "image/svg+xml", wasm: "application/wasm" };
 
 (async () => {
@@ -10,7 +10,19 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     const f = q.url === "/kv/" ? "index.html" : q.url.replace(/^\/kv\//, "");
     try { const d = readFileSync(`${process.argv[2]}/${f}`); a.setHeader("Content-Type", TYPES[f.split(".").pop()]); a.end(d); } catch { wrong.push(q.url); a.writeHead(404).end(); }
   });
-  await new Promise((f) => files.listen(0, "127.0.0.1", f));
+  const asked = [], big = Buffer.from("id,v\n" + Array.from({ length: 100000 }, (_, i) => `${i},${i * 3}\n`).join(""));
+  const web = createServer((q, a) => {
+    const [, how, name] = q.url.split("/"), r = /bytes=(\d+)-(\d+)/.exec(q.headers.range ?? "");
+    if (how !== "closed") a.setHeader("Access-Control-Allow-Origin", "*");
+    a.setHeader("Access-Control-Allow-Headers", "range");
+    if (q.method === "OPTIONS") return a.end();
+    if (name !== "big.csv") return a.writeHead(404).end();
+    if (how === "parts") { asked.push(q.headers.range); a.setHeader("Access-Control-Expose-Headers", "content-range"); }
+    if (!r) return a.end(big);
+    const d = big.subarray(+r[1], +r[2] + 1);
+    a.writeHead(206, { "Content-Range": `bytes ${r[1]}-${+r[1] + d.length - 1}/${big.length}` }); a.end(d);
+  });
+  await new Promise((f) => files.listen(0, "127.0.0.1", f)); await new Promise((f) => web.listen(0, "127.0.0.1", f));
   const browser = await chromium.launch(), tabs = await browser.newContext(), page = await tabs.newPage();
   page.on("pageerror", (e) => wrong.push(e.message)); page.on("console", (m) => m.type() === "error" && wrong.push(m.text()));
   try {
@@ -45,6 +57,16 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await page.click('#b-tabs button[aria-label="New query"]');
     await page.fill("#b-text", "SELECT sum(age) AS years FROM 'people.csv'"); await page.press("#b-text", "Control+Enter");
     await page.locator("#b-got", { hasText: "42" }).waitFor();
+
+    // So are files on the web: in parts where the other side says how long they are, and as a whole where it does not.
+    const question = async (q, want) => { await page.fill("#b-text", q); await page.press("#b-text", "Control+Enter"); await page.locator("#b-got", { hasText: want }).waitFor(); };
+    const far = `http://127.0.0.1:${web.address().port}`;
+    await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/parts/big.csv'`, String(3 * 99999 * 50000));
+    assert(asked.length > 4 && asked.every((x) => /^bytes=\d+-\d+$/.test(x)), asked.join(" "));
+    await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/quiet/big.csv'`, String(3 * 99999 * 50000));
+    await question(`SELECT * FROM '${far}/closed/big.csv'`, "does not let pages read it");
+    await question(`SELECT * FROM '${far}/parts/none.csv'`, "not found");
+    wrong.splice(0, wrong.length, ...wrong.filter((x) => !/CORS policy|ERR_FAILED|status of 404/.test(x)));
 
     await page.click('a[href="#activity"]');
     await page.locator("#commands td", { hasText: "PTTL" }).waitFor();
@@ -82,6 +104,6 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await page.goto("about:blank"); await page.goto(at);
     eq(await page.evaluate(async () => { const db = await (await import("./bloodkv.mjs")).open({ name: "a" }); return db("GET", "late") + db("DBSIZE"); }), "13000");
     eq(wrong.join("\n"), "");
-  } finally { await browser.close(); files.close(); }
+  } finally { await browser.close(); files.close(); web.close(); }
   console.log("playground.js: ok");
 })().catch((e) => { console.error(e); process.exit(1); });
