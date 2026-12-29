@@ -13,7 +13,7 @@ FOR_CPU := $(if $(CPU),BLOOD_CPU=$(CPU))
 ARCH ?= $(if $(filter x86_64 amd64,$(shell uname -m)),x86_64,arm64)
 PLATFORM := linux-$(if $(filter x86_64,$(ARCH)),amd64,arm64)
 
-.PHONY: all lib wasm playground portable static test install clean FORCE
+.PHONY: all tuned lib wasm playground portable static test install clean FORCE
 all: build/bloodkv
 
 # changes when CPU does, so that everything gets built again
@@ -24,7 +24,17 @@ build/cpu: FORCE
 build/bloodkv: $(SRC) server/look.blood server/page.blood build/cpu
 	$(FOR_CPU) $(BLOOD) build server.main --lto thin -o $@
 
-# for other machines than this one, see docs/install.md
+# The same program, but 10 to 20 % faster with the usual commands: one that counts is built first and has to work for half a minute.
+# Then the compiler knows what runs all the time. Takes Clang's profile runtime and llvm-profdata, and about ten minutes.
+PROFDATA ?= $(or $(shell command -v llvm-profdata-18 || command -v llvm-profdata),llvm-profdata)
+tuned: build/tuned/bloodkv.profdata
+	$(FOR_CPU) $(BLOOD) build server.main --lto thin --pgo use=$< -o build/bloodkv
+build/tuned/bloodkv.profdata: $(SRC) server/look.blood server/page.blood build/cpu tools/train.py
+	@mkdir -p build/tuned
+	$(FOR_CPU) $(BLOOD) build server.main --lto thin --pgo generate=$(CURDIR)/build/tuned/raw -o build/tuned/bloodkv
+	PROFDATA=$(PROFDATA) python3 tools/train.py build/tuned/bloodkv build/tuned
+
+# for other machines than this one, see docs/install.md; with PGO=build/tuned/bloodkv.profdata they are tuned, too
 portable: server/look.blood server/page.blood
 	@mkdir -p build/$(PLATFORM)
 	BLOOD=$(BLOOD) tools/portable.sh glibc $(ARCH) build/$(PLATFORM)/bloodkv

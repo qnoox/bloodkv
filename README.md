@@ -25,7 +25,7 @@
   <a href="#help-wanted"><b>Help wanted</b></a>
 </p>
 
-BloodKV is a database in one 5 MB file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+BloodKV is a database in one file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -277,7 +277,7 @@ A board that several people move cards on at once, with a slider that shows it a
   <img src="docs/images/speed-light.svg" alt="Requests per second of BloodKV, Redis and Valkey in nine tests. The numbers are in docs/speed.md">
 </picture>
 
-With 32 commands at a time, simple writes run at about 1.9 to 3.4 times the speed of Redis and Valkey, and `GET` at 1.5 to 1.6 times. One at a time, `GET` is a tie and simple writes are 1.4 to 1.6 times as fast. It loses in two places: scripts run at 65 to 72 % of their speed, and long rows of `MSET` with ten keys at 75 to 84 %. All of this on one small machine with 4 cores, with a log on disk. [The numbers, and how to get your own.](docs/speed.md)
+With 32 commands at a time, simple writes run at about 3 to 4.5 times the speed of Redis and Valkey, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: up to five times slower. All of this on one small machine with 4 cores, with a log on disk. [The numbers, and how to get your own.](docs/speed.md)
 
 ## Can I trust it?
 

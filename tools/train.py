@@ -77,32 +77,21 @@ SCRIPTS = [
     "local n = tonumber(redis.call('get', KEYS[1]) or '0') if n > 5 then redis.call('set', KEYS[1], 0) return 'back' end redis.call('incr', KEYS[1]) return tostring(n) .. '!'",
     "local t = {} for w in string.gmatch(ARGV[1], '%a+') do t[#t + 1] = string.upper(w) end table.sort(t) return table.concat(t, ' ')",
 ]
-SQL = [
-    "SELECT land, count(*) AS n, sum(amount) AS sold, avg(amount) FROM '{d}/sales.csv' GROUP BY land ORDER BY sold DESC",
-    "COPY (SELECT * FROM '{d}/sales.csv') TO '{d}/sales.parquet'", "COPY (SELECT * FROM '{d}/sales.csv' LIMIT 3000) TO '{d}/sales.json'",
-    "SELECT day, max(amount), count(DISTINCT buyer) FROM '{d}/sales.parquet' WHERE amount > 20 GROUP BY day ORDER BY day LIMIT 10",
-    "SELECT s.land, h.name, sum(s.amount) FROM '{d}/sales.parquet' s JOIN hashes('shop:*') h ON h.price = s.buyer % 100 GROUP BY ALL ORDER BY 3 DESC LIMIT 5",
-    "SELECT buyer, amount, sum(amount) OVER (PARTITION BY land ORDER BY day, buyer) FROM '{d}/sales.json' ORDER BY amount DESC LIMIT 20",
-    "SELECT upper(land) || '-' || strftime(day, '%Y-%m') AS k, round(sum(amount), 1) FROM '{d}/sales.csv' WHERE land LIKE '%e%' OR land IN ('fr', 'it') GROUP BY k HAVING count(*) > 3 ORDER BY k",
-]
-
-
 def server(d, notes, do):
     """Starts a server that counts into the file `notes`, and has it work."""
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    env = {**os.environ, "LLVM_PROFILE_FILE": notes}
-    p = subprocess.Popen([BIN, "--port", str(port), "--dir", d + "/data", "--threads", "3"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    p = subprocess.Popen([BIN, "--port", str(port), "--dir", d + "/data", "--threads", "3"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**os.environ, "LLVM_PROFILE_FILE": notes})
     try:
         for _ in range(600):
             try: c = Conn(port); break
             except OSError: time.sleep(0.05)
-        do(port, c, env)
+        do(port, c)
     finally:
         p.send_signal(signal.SIGTERM); code = p.wait(120)
     if code != 0: sys.exit("the server ended with %d" % code)
 
 
-def keys(port, c, env):
+def keys(port, c):
     c.call("FT.CREATE", "docs", "ON", "HASH", "PREFIX", 1, "shop:", "SCHEMA", "name", "TEXT", "price", "NUMERIC", "SORTABLE")
     for f in SIMPLE: work(port, f, 32); work(port, f, 1, SECONDS / 2, 8)
     work(port, lambda: R.choice(MIXED)(), 16, 6); work(port, lambda: R.choice(SIMPLE + MIXED)(), 1, 3, 12)
@@ -112,23 +101,28 @@ def keys(port, c, env):
     c.call("DEBUG", "RELOAD"); c.call("INFO")
 
 
+def often(notes):
+    """Only what ran often. The compiler makes small what it is told hardly runs, and that can be three times slower. So it is not told
+    about what is missing in this training, like SQL and rare commands: all of that is built as always."""
+    head, *all = notes.split("\n\n")
+    first, name = head.split("\n:ir\n"); all.insert(0, name)
+    most = []
+    for x in all:
+        l = [y for y in x.split("\n") if y and y[0] != "#"]
+        most.append(max(map(int, l[3:3 + int(l[2])]), default=0) if len(l) > 3 else 0)
+    keep = [x for x, m in zip(all, most) if m > max(most) / 100000]
+    print("%d of %d functions run often" % (len(keep), len(all)))
+    return first + "\n:ir\n" + "\n\n".join(keep) + "\n"
+
+
 def main():
     out = os.path.realpath(sys.argv[2]); os.makedirs(out, exist_ok=True)
     d = tempfile.mkdtemp(prefix="bloodkv-train-")
-    with open(d + "/sales.csv", "w") as f:
-        f.write("day,land,buyer,amount\n")
-        for i in range(60000): f.write("2026-%02d-%02d,%s,%d,%.2f\n" % (1 + i % 12, 1 + i % 28, R.choice(("de", "fr", "se", "it", "\"us, west\"")), R.randrange(5000), R.random() * 100))
-
-    def sql(port, c, env):
-        for i in range(3000): c.call("HSET", "shop:%d" % i, "name", text(4), "price", R.randrange(100))
-        for x in ["CREATE TABLE sales AS SELECT * FROM '%s/sales.csv'" % d, "INSERT INTO sales SELECT * FROM sales LIMIT 100", "UPDATE sales SET amount = amount + 1 WHERE buyer < 9", "SELECT land, sum(amount) FROM sales GROUP BY land"]: c.call("SQL", x)
-        for q in SQL * 4: c.call("SQL", q.format(d=d))
-        for q in SQL: subprocess.run([BIN, "sql", "-p", str(port), q.format(d=d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**env, "LLVM_PROFILE_FILE": out + "/shell-%p.profraw"})
-    try: server(d, out + "/keys.profraw", keys); server(d, out + "/sql.profraw", sql)
+    try: server(d, out + "/keys.profraw", keys)
     finally: shutil.rmtree(d, ignore_errors=True)
-    # A question looks at a million rows in the time of one command. Without weights, what commands need would count as rarely used.
-    more = [x for x in os.listdir(out) if x.startswith("shell-")]
-    subprocess.run([PROFDATA, "merge", "-o", out + "/bloodkv.profdata", "-weighted-input=30,%s/keys.profraw" % out, out + "/sql.profraw", *(out + "/" + x for x in more)], check=True)
+    subprocess.run([PROFDATA, "merge", "--text", "-o", out + "/all.txt", out + "/keys.profraw"], check=True)
+    with open(out + "/all.txt") as f, open(out + "/often.txt", "w") as g: g.write(often(f.read()))
+    subprocess.run([PROFDATA, "merge", "-o", out + "/bloodkv.profdata", out + "/often.txt"], check=True)
 
 
 main()

@@ -133,7 +133,7 @@ Where it goes further: past states with one slider (`AS OF`), live data, several
 
 - P1 All cores work on one query. Data that does not fit into memory goes to disk.
 - P1 The order of joins is worked out from statistics. Parts of files and tables whose smallest and largest value rule them out are not read.
-- P0 The binary stays below 15 MB, and commands on keys are as fast as before while nobody asks questions in SQL.
+- P0 ✓ The binary stays below 20 MB, and commands on keys are as fast as before while nobody asks questions in SQL. (15 MB was the plan. The SQL engine is in there twice, once for the server and once, packed to 1.7 MB, for the browser.)
 
 ## 7. How it is built
 

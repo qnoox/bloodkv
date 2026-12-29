@@ -12,29 +12,29 @@ Requests per second, and the median time a client waits. The median of three run
 
 | | BloodKV 0.1.0 | Redis 7.0.15 | Valkey 8.0.6 |
 |---|---:|---:|---:|
-| GET | 177,344/s, 0.17 ms | 177,265/s, 0.27 ms | 177,265/s, 0.29 ms |
-| SET | 199,401/s, 0.17 ms | 145,111/s, 0.35 ms | 145,111/s, 0.37 ms |
-| INCR | 199,900/s, 0.17 ms | 145,402/s, 0.34 ms | 145,058/s, 0.35 ms |
-| HSET | 199,501/s, 0.16 ms | 133,023/s, 0.39 ms | 145,058/s, 0.36 ms |
-| LPUSH | 212,427/s, 0.16 ms | 133,023/s, 0.38 ms | 145,111/s, 0.36 ms |
-| ZADD | 212,370/s, 0.17 ms | 132,978/s, 0.40 ms | 133,023/s, 0.38 ms |
-| MGET of 10 | 176,991/s, 0.18 ms | 177,344/s, 0.21 ms | 177,344/s, 0.24 ms |
-| MSET of 10 | 96,700/s, 0.46 ms | 76,024/s, 0.73 ms | 76,024/s, 0.73 ms |
-| EVAL | 88,593/s, 0.49 ms | 122,756/s, 0.44 ms | 123,001/s, 0.44 ms |
+| GET | 177,186/s, 0.17 ms | 159,553/s, 0.34 ms | 159,553/s, 0.32 ms |
+| SET | 177,265/s, 0.17 ms | 113,992/s, 0.46 ms | 122,756/s, 0.42 ms |
+| INCR | 159,553/s, 0.20 ms | 132,978/s, 0.40 ms | 133,023/s, 0.41 ms |
+| HSET | 177,344/s, 0.18 ms | 113,927/s, 0.46 ms | 113,992/s, 0.45 ms |
+| LPUSH | 199,004/s, 0.16 ms | 132,978/s, 0.38 ms | 132,978/s, 0.40 ms |
+| ZADD | 177,699/s, 0.17 ms | 122,793/s, 0.44 ms | 132,890/s, 0.40 ms |
+| MGET of 10 | 159,489/s, 0.21 ms | 133,244/s, 0.38 ms | 145,111/s, 0.34 ms |
+| MSET of 10 | 132,934/s, 0.24 ms | 57,021/s, 1.05 ms | 61,401/s, 0.83 ms |
+| EVAL | 159,553/s, 0.20 ms | 93,885/s, 0.59 ms | 99,750/s, 0.56 ms |
 
 **32 at a time**
 
 | | BloodKV 0.1.0 | Redis 7.0.15 | Valkey 8.0.6 |
 |---|---:|---:|---:|
-| GET | 3,647,762/s, 0.29 ms | 2,433,462/s, 0.67 ms | 2,268,298/s, 0.73 ms |
-| SET | 1,965,457/s, 0.78 ms | 679,134/s, 2.68 ms | 579,186/s, 3.02 ms |
-| INCR | 2,127,836/s, 0.73 ms | 809,281/s, 2.17 ms | 797,013/s, 2.17 ms |
-| HSET | 1,362,433/s, 1.26 ms | 617,551/s, 2.85 ms | 637,868/s, 2.73 ms |
-| LPUSH | 1,200,808/s, 1.19 ms | 428,166/s, 4.33 ms | 435,800/s, 3.98 ms |
-| ZADD | 1,133,846/s, 1.64 ms | 531,034/s, 3.45 ms | 599,686/s, 2.97 ms |
-| MGET of 10 | 1,132,338/s, 1.15 ms | 1,120,354/s, 1.14 ms | 1,062,239/s, 1.37 ms |
-| MSET of 10 | 113,748/s, 16.69 ms | 150,905/s, 12.49 ms | 135,467/s, 14.29 ms |
-| EVAL | 245,254/s, 7.03 ms | 375,019/s, 5.18 ms | 354,051/s, 5.38 ms |
+| GET | 3,397,928/s, 0.32 ms | 1,824,667/s, 0.87 ms | 1,458,858/s, 1.14 ms |
+| SET | 1,962,886/s, 0.74 ms | 485,612/s, 3.07 ms | 566,585/s, 2.98 ms |
+| INCR | 2,433,462/s, 0.60 ms | 578,816/s, 3.54 ms | 629,161/s, 2.66 ms |
+| HSET | 2,126,950/s, 0.71 ms | 566,850/s, 2.85 ms | 637,453/s, 2.63 ms |
+| LPUSH | 1,501,112/s, 1.12 ms | 383,200/s, 4.23 ms | 489,972/s, 3.68 ms |
+| ZADD | 1,822,320/s, 0.85 ms | 404,461/s, 4.06 ms | 522,729/s, 3.23 ms |
+| MGET of 10 | 908,767/s, 1.06 ms | 708,279/s, 2.35 ms | 636,751/s, 2.59 ms |
+| MSET of 10 | 254,771/s, 7.10 ms | 132,642/s, 13.37 ms | 123,044/s, 13.55 ms |
+| EVAL | 850,927/s, 2.17 ms | 357,447/s, 5.40 ms | 318,364/s, 5.99 ms |
 
 <!-- end of numbers -->
 
@@ -45,7 +45,7 @@ Requests per second, and the median time a client waits. The median of three run
 - On one virtual machine with 4 cores, which the servers and `redis-benchmark` had to share. So the first set of numbers is mostly about the network stack and the benchmark itself. On a larger machine all of them get faster, and those that use several cores get more of it.
 - Valkey can spread its network traffic over several threads (`io-threads`). With only 4 cores that made it slower here, so it ran with its default settings. On a large machine, turn it on before you compare.
 
-Measure for yourself. `make CPU=native` builds for the machine at hand, which makes no difference to the numbers above, but searching vectors gets about a third faster and `BITCOUNT` three times.
+Measure for yourself. The numbers are from `make tuned`, which is how the programs of a release are built, too; just `make` is 10 to 20 % slower. `make CPU=native` builds for the machine at hand, which makes no difference to the numbers above, but searching vectors gets about a third faster and `BITCOUNT` three times.
 
 ```sh
 tools/compare.py build/bloodkv redis-server valkey-server
@@ -57,11 +57,9 @@ Redis and Valkey run commands on one thread. BloodKV runs them on all of them: e
 
 ## Where it is slower
 
-**Scripts.** The Lua interpreter here is written in Blood and walks through bytecode, while Redis and Valkey run the original in C. They ran at 65 to 72 % of the speed here. Scripts that only touch the keys they were given run at the same time as other commands and as each other, see [below](#scripts-that-run-side-by-side); all others run one at a time, as in Redis. If a script only does what `LOCK`, `THROTTLE`, `QPOP`, `SET ... IFEQ` or `FETCH` do, those are much faster than any script.
+**Scripts that calculate a lot.** The Lua interpreter here is written in Blood and walks through bytecode, while Redis and Valkey run the original in C. A script that adds up numbers in a loop three million times took 182 ms here, 35 ms in Redis and 51 ms in Valkey. One that calls `INCR` 300,000 times took twice as long as there, and one that sorts texts took a little over half as long. What people write are mostly short scripts around a few commands, like the one in the tables above. These come out ahead, because scripts that only touch the keys they were given run at the same time as other commands and as each other, see [below](#scripts-that-run-side-by-side). All others run one at a time, as in Redis. If a script only does what `LOCK`, `THROTTLE`, `QPOP`, `SET ... IFEQ` or `FETCH` do, those are much faster than any script.
 
-**Writes to many keys at once.** `MSET` with ten keys changes about ten of the 64 parts, and nobody may see half of it, so it has to hold all of them at the same time. Such commands wait for each other, and several threads do not help them. In long rows they ran at 75 to 84 % of the speed of the others.
-
-**Reads of many keys** are a tie. `MGET` holds nothing for longer than it takes to read one key. It checks at the end that nothing it read has changed, and starts over if something has.
+**Commands with many keys** gain the least from several threads. `MSET` with ten keys changes about ten of the 64 parts, and nobody may see half of it, so it has to hold all of them at the same time, and such commands wait for each other. When a client sends several of them without waiting for replies, they are done together. `MGET` holds nothing for longer than it takes to read one key. It checks at the end that nothing it read has changed, and starts over if something has.
 
 ## Scripts that run side by side
 

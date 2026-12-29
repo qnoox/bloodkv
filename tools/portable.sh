@@ -5,6 +5,8 @@
 #   tools/portable.sh static x86_64|arm64 OUT    any Linux at all, Alpine and empty containers too, but without TLS
 #   tools/portable.sh lib    x86_64|arm64 OUT    the C library; it needs glibc as well
 #
+# PGO=build/tuned/bloodkv.profdata, which `make tuned` leaves behind, makes a faster server.
+#
 # A program needs the C library that it was linked with, or a newer one, so this links with an old glibc, or
 # with musl, which then is a part of the program. They come from Debian as packages with known checksums and stay
 # in build/sysroot. Takes what every build takes, Blood, Clang and LLD, and curl, ar, tar and xz.
@@ -86,5 +88,5 @@ export BLOOD_CC="$root/bin/clang" BLOOD_MUSL_SYSROOT="$root" BLOOD_CPU=$cpu
 blood=${BLOOD-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 case $kind in
     lib) "$blood" build embed --target "$triple" --release --emit cdylib --emit-header "${out%/*}/bloodkv.h" --rt-prefix bkv -o "$out" ;;
-    *) "$blood" build server.main --target "$triple" --lto thin -o "$out" ;;
+    *) "$blood" build server.main --target "$triple" --lto thin ${PGO:+--pgo "use=$PGO"} -o "$out" ;;
 esac
