@@ -33,8 +33,13 @@ if made.exists() and "--without" not in sys.argv:
     lz = lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 23, "lc": 4, "lp": 0, "pb": 0}])
     lz = lz[:5] + struct.pack("<Q", len(raw)) + lz[13:]
     if not packed.exists() or packed.read_bytes() != lz: packed.write_bytes(lz)
-plain = "".join(chr(i) if 32 <= i < 127 and chr(i) not in '"\\${}' else "\\x%02x" % i for i in range(256))
-marks = [m for m in re.findall(r"\\x..|.", plain)]
-text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm; not part of the repository.\nnamespace server\n\nfn page_sql() -> Vec<u8> { std.slice.to_vec(b"%s") }\n' % "".join(marks[b] for b in lz)
+# Text that takes 7 bits of it with each character. The compiler needs far too much memory for bytes as they are.
+bits = int.from_bytes(lz, "big"); n = -(-len(lz) * 8 // 7); bits <<= n * 7 - len(lz) * 8
+seven = bytearray(n)
+# In pieces, because each step on one huge number takes as long as the number is.
+raw7 = bin(bits)[2:].zfill(n * 7) if n else ""
+for k in range(n): seven[k] = int(raw7[k * 7:k * 7 + 7], 2)
+marks = [chr(b) if 32 <= b < 127 and chr(b) not in '"\\${}' else "\\x%02x" % b for b in range(128)]
+text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm; not part of the repository.\nnamespace server\n\nconst PAGE_SQL: str = "%s"\n' % "".join(marks[b] for b in seven)
 to = root / "server" / "page.blood"
 if not to.exists() or to.read_bytes() != text.encode(): to.write_bytes(text.encode())
