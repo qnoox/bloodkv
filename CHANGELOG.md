@@ -24,6 +24,8 @@
 - `bloodkv cli -c` goes to the server of the cluster that has the key.
 - A server that was started with fewer `databases` than its files have, crashed. Now it says which one is missing. The same went for a replica with fewer than its primary.
 - `SELECT` with something that is no number says what Valkey says.
+- Numbers that are too large or too small for a double, like `1e400` and `1e-400`, are an error in `ZADD`, `ZINCRBY`, `GEOADD`, `SORT` and as `WEIGHTS`, as in Redis. They became infinite, or 0, without a word.
+- `ROLE` lists a replica once it has caught up, as `INFO` does. And a replica no longer drops a key that has run out before its primary does, so that both have the same number of keys at any time.
 - `SHUTDOWN FORCE` and `shutdown-on-sigterm force` wait for replicas, too, as in Redis and Valkey. `NOW` does not.
 - The server is gone within some milliseconds after it has said goodbye, instead of up to 0.2 seconds.
 - **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
