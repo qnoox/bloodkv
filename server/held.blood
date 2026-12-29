@@ -1,0 +1,82 @@
+/// Tables that are keys, for whoever asks about them: what the server holds on to until a question is answered.
+namespace server
+
+/// The parts of tables that a question is about. They stay as they are, whatever becomes of the keys. A part has its place here as its number.
+struct Held { v: Vec<engine.Hold> = [] }
+
+fn is_kept(w: desk.Wish) -> bool { w.name == "table" || w.name == "shape" || w.name == "tables" }
+
+/// Which table a call means, and in which database. Everybody may only see what they may read.
+fn kept_want(w: desk.Wish, db: u64, reads: Option<Vec<Vec<u8>>>) -> engine.Want fails { tables.Trouble } {
+    let key = if w.args.len() == 1 { if w.args[0] is .Text { v } { v.clone() } else { fail wrong("Binder Error: a table has a name") } } else { fail wrong("Binder Error: a table has one name") }
+    let from = db
+    for x in w.with.v { if tables.same_word(x.0, "db") { if x.1 is .Int { v } { if v >= 0 { from = v.to_u64(); continue } }; fail wrong("Binder Error: db is a number") } }
+    if !readable(reads, key) { fail wrong("NOPERM No permissions to read the key \"${std.text.from_utf8_lossy(key)}\"") }
+    engine.Want { db: from, like: move key, table: true }
+}
+
+/// The names of all tables that somebody may read. Those whose names are no text do not count.
+fn kept_names(db: engine.Db, no: u64, ms: i64, reads: Option<Vec<Vec<u8>>>, most: u64, until: i64) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { tables.Trouble } {
+    let s = look_at(db, [engine.Want { db: no, like: b"*".to_vec(), kind: .Some(.Table), bare: true }], ms, most, { => until != 0 && std.sys.Clock.wall().ns / 1000 > until })?
+    let v: Vec<Vec<u8>> = []
+    s.each(0, reads) { key, _x => if std.bytes.is_valid_utf8(key) { v.push(std.slice.to_vec(key)) } }
+    v.sort()
+    v
+}
+
+/// What a look has found at one name. With `bytes` the parts come along, and nobody holds on to them any more; with `held` they stay there.
+fn keep_of(db: engine.Db, t: engine.HeldTable, key: [u8], bare: bool, bytes: bool, mut held: Vec<engine.Hold>, mut left: u64) -> desk.Keep fails { tables.Trouble } {
+    let k = desk.Keep { key: std.text.from_utf8_lossy(key), there: t.kind.is_some(), bare }
+    if t.kind is .Some(x) { if x != .Table { k.other = engine.kind_name(x) } }
+    if std.bytes.is_valid_utf8(t.head) { k.head = std.text.from_utf8_lossy(t.head) }
+    let why = ""
+    for h in t.parts {
+        let p = desk.Slice { rows: h.rows, mark: h.mark, len: h.len }
+        if !bare && bytes && why.is_empty() {
+            if h.len > left { why = "Out of Memory Error: the table \"${k.key}\" is larger than what may be sent (sql-memory). Ask the server the whole question" } else {
+                left -= h.len
+                let b = std.bytes.Bytes.with_capacity(h.len)
+                if !db.read_part(h, 0, h.len, mut b) { why = GONE }
+                p.d = std.bytes.Bytes.into_vec(move b)
+            }
+        } else if !bare && !bytes { p.held = .Some(held.len()); held.push(h) }
+        k.parts.push(move p)
+    }
+    if bare || bytes { db.let_go(t.parts) }
+    if why.len() > 0 { fail wrong(why) }
+    k
+}
+
+const GONE: str = "all keys were replaced while this was being read. Ask once more"
+
+/// Puts many small parts of a table together, if it is time, after somebody has added rows to it. One table at a time, and if that is
+/// still going on for another one, those who add next will see to it. Nobody waits for it but whoever wrote.
+fn knit(srv: Server, mut cx: Cx, q: Query, key: str) -> u64 needs { store.Files, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, Abroad } {
+    let safe: u64 = 0
+    if std.sync.Atomic.swap(srv.disk.knits, 1, .AcqRel) == 1 { return 0 }
+    let v: Vec<engine.HeldTable> = []
+    let name = std.bytes.of_str(key)
+    srv.db.hold_one(q.db, name, std.sys.Clock.wall().ns / 1_000_000, mut v)
+    if v.len() == 1 && v[0].kind == .Some(.Table) {
+        let rows: Vec<u64> = []
+        for h in v[0].parts { rows.push(h.rows) }
+        if desk.knot(rows) is .Some(x) {
+            let left: u64 = 0
+            let held = std.sync.Shared.new_mutex(Held {})
+            let k = std.sync.Shared.with_mutex(held) { mut h => (try keep_of(srv.db, v[0], name, false, false, mut h.v, mut left)).ok() }
+            let room = desk.Room.new(desk.Gate { root: .Some(""), far: false, write: false }, false)
+            let told = Batched.shared(cx.conf.sql.memory)
+            let nowhere = Buckets.new(cx.conf.s3)
+            let done = try { provide { desk.Far.Batched(nowhere, told, srv.db, held) } { provide { tables.Files.Disk(room.d) } { if k is .Some(y) { room.keep(y.clone())?; room.knit(key, x.0, x.1)? } } } }
+            let t = Batched.taken(move told)
+            if done.is_ok() && t.n > 0 { let w = write_keys(srv, mut cx, q, t.d); safe = w.safe }
+            room.tidy()
+            room.close()
+            nowhere.close()
+            std.sync.Shared.with_mutex(held) { mut h => srv.db.let_go(h.v) }
+            std.sync.Shared.release_mutex(move held)
+        } else { srv.db.let_go(v[0].parts) }
+    }
+    std.sync.Atomic.store(srv.disk.knits, 0, .Release)
+    safe
+}
