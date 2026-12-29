@@ -265,7 +265,7 @@ def ukey():
 
 
 def score():
-    return pick(num(), R.randint(0, 9), R.randint(0, 200) / 2, R.randint(0, 100000), "inf", "-inf") if R.random() < 0.9 else 5
+    return pick(num(), R.randint(0, 9), R.randint(0, 200) / 2, R.randint(0, 100000), "inf", "-inf") if R.random() < 0.9 else pick(5, 5, 5, 5, 5, "1e400", "-1e400", "1e-400", "0e400", "5e-324")
 
 
 # Collections that stay small enough for the compact form, or just outgrow it.
@@ -429,7 +429,7 @@ ZSETS = [
 
 def zcombine(cmd, *dst):
     n = R.randint(1, 3)
-    return [cmd, *dst, n] + [key(pick("z", "z", "e")) for _ in range(n)] + opt("WEIGHTS", *[pick(1, 2, 0.5, -1) for _ in range(n)]) + opt("AGGREGATE", pick("SUM", "MIN", "MAX", "X"))
+    return [cmd, *dst, n] + [key(pick("z", "z", "e")) for _ in range(n)] + opt("WEIGHTS", *[pick(1, 2, 0.5, -1) if R.random() < 0.98 else "1e400" for _ in range(n)]) + opt("AGGREGATE", pick("SUM", "MIN", "MAX", "X"))
 
 
 GENERIC = [
