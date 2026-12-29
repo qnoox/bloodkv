@@ -22,9 +22,12 @@ Compatible with Redis 7.2 and Valkey 8 as clients see them. This is how that is 
 ## Coming from Redis or Valkey
 
 ```sh
-bloodkv --import dump.rdb                  # start with the data of a running system
+bloodkv --replicaof "old-server 6379"      # follow a running one, and switch when you like
+bloodkv --import dump.rdb                  # or start with its file
 bloodkv export dump.rdb                    # and take it back: Redis 7.2 and later, Valkey 7.2 and later
 ```
+
+[How to move without stopping anything](moving.md).
 
 `DUMP` and `RESTORE` use the same bytes, too. Config files are read as they are: settings that do nothing here are accepted, and the server says at the start which ones it ignores.
 
@@ -32,7 +35,7 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 
 | | |
 |---|---|
-| **Replication** | Between BloodKV servers only, with the same commands and settings: `REPLICAOF`, `FAILOVER`, `ROLE`, `WAIT`, `INFO replication`. [What is different](replication.md#what-is-different-from-redis). |
+| **Replication** | The same commands and settings: `REPLICAOF`, `FAILOVER`, `ROLE`, `WAIT`, `INFO replication`. BloodKV can [follow Redis and Valkey](moving.md), but not the other way round. [What else is different](replication.md#what-is-different-from-redis). |
 | **Sentinel** | [`bloodkv sentinel`](failover.md), or `--sentinel`, with the same config file, commands and events. It works together with those of Valkey and Redis, on either side. |
 | **Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |

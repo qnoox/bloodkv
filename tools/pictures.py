@@ -85,6 +85,12 @@ def failover():
              [(r"^\d\d:\d\d:\d\d\.\d+", DIM), (r"kill -9|writing fails", RED), (r"\b\d+ ms\b|\b\d{3,}\b", CYAN)], 100)
 
 
+def moving():
+    rows = record("examples/moving.sh", ["bash", "examples/moving.sh"], {"BASEPORT": str(min(free_port(), 60000))}, longest=1.6)
+    terminal("moving", "examples/moving.sh", "From Redis to BloodKV while somebody writes. Nothing that was confirmed is lost.", rows,
+             [(r"^\d\d:\d\d:\d\d\.\d+", DIM), (r"BloodKV", RED), (r"\b\d+ ms\b|\b\d{3,}\b", CYAN)], 100)
+
+
 def leaderboard():
     with Server() as s:
         subprocess.run(["go", "build", "-o", s.dir + "-board", "examples/leaderboard.go"], check=True)
@@ -244,6 +250,6 @@ p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;backgrou
 
 
 if __name__ == "__main__":
-    all_of_them = {f.__name__: f for f in (failover, leaderboard, search, orders, agent, dashboard, seats, chat, board, social)}
+    all_of_them = {f.__name__: f for f in (failover, moving, leaderboard, search, orders, agent, dashboard, seats, chat, board, social)}
     for name in wanted or all_of_them:
         t = time.time(); all_of_them[name](); print(f"{name:12} {time.time() - t:5.1f}s", flush=True)

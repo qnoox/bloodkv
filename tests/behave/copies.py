@@ -304,8 +304,16 @@ def test_what_goes_wrong_is_said():
             s.bind(("127.0.0.1", 0)); s.listen()
             y.call("REPLICAOF", "127.0.0.1", s.getsockname()[1])
             c, _ = s.accept()
-            c.recv(1000); c.sendall(b"-ERR unknown command 'FOLLOW', with args beginning with: '1' \r\n")
+            # It may be Redis, so it tries again as one of its replicas would. This one is not.
+            got = b""
+            for word, answers in ((b"FOLLOW", 1), (b"9.0.255\r\n", 3), (b"PSYNC", 1)):
+                while word not in got: got += c.recv(1000)
+                c.sendall(b"-ERR unknown command\r\n" * answers)
             until(lambda: "it is no BloodKV server" in b.output())
+        # and one that is none at all; the last one is only asked again after a minute
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0)); s.listen()
+            y.call("REPLICAOF", "127.0.0.1", s.getsockname()[1])
             c, _ = s.accept()
             c.recv(1000); c.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
             until(lambda: "makes no sense" in b.output())

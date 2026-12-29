@@ -1,0 +1,439 @@
+/// Following a server of another kind: Redis, Valkey, or whatever replicates like them. That is how
+/// data moves here while the old server goes on working, see `docs/moving.md`.
+///
+/// `REPLICAOF` finds out by itself what it has to do with: a server that does not know `FOLLOW` is
+/// asked with `PSYNC`. It sends a copy of everything as an `.rdb` file, and from then on each command
+/// that has changed something. To clients this server looks like any other replica. But inside it is
+/// one that writes a log of its own, and it can have replicas of its own.
+///
+/// The one difference is time. The old server says when a key has run out, and until it does, the key
+/// is there for all other commands that come from it. So these run as of a moment before that. No
+/// client sees such a key any more, though.
+namespace server
+
+/// What there is to tell of the old server.
+pub struct Elder {
+    id: str       // of its history, when the data here is what it had at some point: `Pair.heeded`
+    name: str     // Redis 7.0.15
+    skipped: u64  // commands that could not be done here
+    last: str     // the last one of them
+    gaps: str     // values left out of its copy
+}
+
+pub fn Elder.new() -> Elder { Elder { id: "", name: "", skipped: 0, last: "", gaps: "" } }
+
+/// Whether the data here comes from such a server.
+@inline
+pub fn led(srv: Server) -> bool { std.sync.Atomic.load(srv.pair.led, .Acquire) != 0 }
+
+/// The data here is not what the old server had any more.
+pub fn forget_elder(srv: Server) { std.sync.Mutex.with(srv.pair.elder) { mut e => e.id = "" } }
+
+/// Lets the replicas of this server know whether they may throw out themselves what has run out: they
+/// hear that when they come back.
+pub fn set_lax(srv: Server, on: bool) {
+    let x: u64 = if on { 1 } else { 0 }
+    if std.sync.Atomic.swap(srv.pair.lax, x, .AcqRel) != x { scatter(srv) }
+}
+
+// ---- the thread that writes ----
+
+/// What the thread that writes needs to do what the old server says.
+pub struct Pupil {
+    cx: Cx
+    cn: Conn                // a client that nobody sees
+    rx: std.bytes.Bytes     // not done yet
+    v: Vec<engine.Span>
+    keys: Vec<u64>
+    heard: u64              // how far everything goes that has been looked at
+    told: Vec<str>          // commands that have been complained about
+    clock: i64
+    halt: str               // why it cannot go on
+}
+
+pub fn Pupil.new(srv: Server, id: u64) -> Pupil needs { std.sys.Clock } {
+    let cx = Cx.new(srv, id)
+    cx.at_large = true
+    cx.c.replay = true
+    let cn = Conn.new(0, 0)
+    cn.led = true
+    cn.authed = true
+    cn.free = true
+    cn.talk = .Resp
+    Pupil { cx: move cx, cn: move cn, rx: std.bytes.Bytes.new(), v: [], keys: [], heard: 0, told: [], clock: 0, halt: "" }
+}
+
+/// Goes on after what has been done for good.
+fn Pupil.resume(mut g: Pupil, srv: Server) {
+    g.rx = std.bytes.Bytes.new()
+    g.cn.unqueue()
+    g.halt = ""
+    g.heard = std.sync.Atomic.load(srv.pair.heeded, .Acquire)
+}
+
+/// Does what has come in, for as long as there is time. True when there is more that could be done now.
+fn Pupil.heed(mut g: Pupil, srv: Server, from: u64) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    // A script that is reading must not see this come in.
+    if !enter(srv, g.cx.id) { std.sys.Clock.sleep(std.time.Duration { ns: 100_000 }); return true }
+    g.cx.refresh(srv)
+    g.cx.tick()
+    // How long ago a key was used is counted from here.
+    if g.cx.c.now - g.clock >= 1000 { g.clock = g.cx.c.now; srv.db.arrived(g.clock) }
+    let l = engine.Limits { args: std.i32.MAX.to_u64(), bulk: std.i32.MAX.to_u64(), inline: 65536, guest: false }
+    let rx = std.mem.take(mut g.rx)
+    let v = std.mem.take(mut g.v)
+    let at: u64 = 0
+    let more = false
+    let n: u64 = 0
+    while at < rx.len() {
+        let was = at
+        let why = ""
+        match engine.parse(rx, mut at, mut v, l, mut why) {
+            .Whole => {}
+            .More => { at = was; break }
+            .Refused => { g.halt = "it makes no sense"; break }
+        }
+        g.heard += at - was
+        if v.len() > 0 { g.obey(srv, engine.Args { d: rx, v }) }
+        if g.halt.len() > 0 { break }
+        // Half a transaction would come again.
+        if !g.cn.multi { std.sync.Atomic.store(srv.pair.heeded, g.heard, .Release) }
+        n += 1
+        if n % 16 == 0 && std.sys.Clock.now() - from > 3_000_000 { more = at < rx.len(); break }
+    }
+    step_out(srv, g.cx.id)
+    rx.consume(at)
+    if rx.len() == 0 && rx.cap() > 4_194_304 { rx = std.bytes.Bytes.new() }
+    g.rx = move rx
+    g.v = move v
+    more
+}
+
+/// Does one command.
+fn Pupil.obey(mut g: Pupil, srv: Server, a: engine.Args) needs { std.sys.Clock, std.sys.Stdio } {
+    if a.is(0, b"ping") || a.is(0, b"select") && a.n() == 2 && a.is(1, "${g.cn.db}") && !g.cn.multi { return }
+    if a.is(0, b"replconf") {
+        if a.n() > 1 && a.is(1, b"getack") { std.sync.Atomic.store(srv.pair.nod, 1, .Release); wake_follower(srv) }
+        return
+    }
+    // What comes next would end up in the wrong place.
+    if a.is(0, b"select") && a.n() == 2 && (engine.parse_uint(a.get(1)) ?? std.u64.MAX) >= srv.db.databases() { g.halt = "it uses database ${std.text.from_utf8_lossy(a.get(1))}: start with more --databases"; return }
+    let .Some(row) = srv.db.lookup(a.get(0)) else { g.skip(srv, a, "it does not exist here"); return }
+    let sp = engine.spec(row)
+    let fits = match sp.id { .Multi | .Exec | .Discard | .Select => true, .Script => a.n() > 1 && (a.is(1, b"load") || a.is(1, b"flush")), _ => may_change(srv, sp, a) }
+    if !fits || ((sp.flags & engine.BLK) != 0 && !g.cn.multi) { g.skip(srv, a, "it makes no sense from there"); return }
+    g.cx.tick()
+    let real = g.cx.c.us
+    let t = g.cx.c.now
+    if sp.id == .Exec {
+        let no = g.cn.db
+        let at: u64 = 0
+        // When two databases change places on the way, any of them may be meant.
+        let swaps = false
+        for n in g.cn.qn { if (engine.Args { d: g.cn.qd, v: g.cn.qv[at..at + n] }).is(0, b"swapdb") { swaps = true }; at += n }
+        at = 0
+        for n in g.cn.qn {
+            let q = engine.Args { d: g.cn.qd, v: g.cn.qv[at..at + n] }
+            at += n
+            if q.is(0, b"select") { no = engine.parse_uint(q.get(1)) ?? no }
+            else if swaps { for d in 0..srv.db.databases() { before_end(srv, mut g.keys, d, q, mut t) } }
+            else { before_end(srv, mut g.keys, no, q, mut t) }
+        }
+    } else if !g.cn.multi { before_end(srv, mut g.keys, g.cn.db, a, mut t) }
+    if t < g.cx.c.now { g.cx.c.now = std.num.max(t, 1); g.cx.c.us = g.cx.c.now * 1000 }
+    g.cx.skew = real - g.cx.c.us
+    g.cn.faults = 0
+    provide { Relief.None } { handle(srv, mut g.cx, mut g.cn, a) }
+    g.cx.skew = 0
+    if g.cn.o.b.len() > 0 && g.cn.o.b.view_of()[0] == '-' {
+        let why = std.text.from_utf8_lossy(g.cn.o.b.view_of()[1..g.cn.o.b.len()]).trim().clone()
+        // The rest of the transaction counts all the same.
+        if g.cn.multi { g.cn.bad = false }
+        g.skip(srv, a, why)
+    }
+    if g.cn.faults > 0 { let n = g.cn.faults; let why = g.cn.fault.clone(); for _ in 0..n { g.skip(srv, a, why) } }
+    g.cn.o.b.clear()
+    g.cn.steps.clear()
+    g.cn.hold = 0
+    g.cn.blocked = false
+}
+
+/// Moves `t` to just before the first of what a command touches runs out, if that would be over at `t`.
+fn before_end(srv: Server, mut keys: Vec<u64>, no: u64, a: engine.Args, mut t: i64) {
+    let sp = engine.spec(srv.db.lookup(a.get(0)) ?? return)
+    if no >= srv.db.databases() || (try engine.keys_of(sp, a, mut keys)).is_err() { return }
+    for i in keys { if i < a.n() { let e = srv.db.first_end(no, a.get(i)); if e != 0 && e <= t { t = e - 1 } } }
+    // So that what is to run out at a time that has just passed does not do so before it is there.
+    let from: u64 = match sp.id {
+        .Expireat | .Pexpireat | .Hexpireat | .Hpexpireat | .Restore => 2
+        .Set => 3
+        .Getex | .Hsetex | .Hgetex => 2
+        _ => return
+    }
+    let e: i64 = 0
+    match sp.id {
+        .Pexpireat | .Hpexpireat => e = engine.parse_int(a.get(2)) ?? 0
+        .Expireat | .Hexpireat => e = (engine.parse_int(a.get(2)) ?? 0).saturating_mul(1000)
+        .Restore => for i in 4..a.n() { if a.is(i, b"absttl") { e = engine.parse_int(a.get(2)) ?? 0 } }
+        _ => {
+            let i = from
+            while i + 1 < a.n() && !a.is(i, b"fields") {
+                if a.is(i, b"pxat") { e = engine.parse_int(a.get(i + 1)) ?? 0 }
+                if a.is(i, b"exat") { e = (engine.parse_int(a.get(i + 1)) ?? 0).saturating_mul(1000) }
+                i += 1
+            }
+        }
+    }
+    if e > 0 && e <= t { t = e - 1 }
+}
+
+/// Notes that something the old server did cannot be done here.
+@cold
+fn Pupil.skip(mut g: Pupil, srv: Server, a: engine.Args, why: str) needs { std.sys.Stdio } {
+    let name = engine.lower(a.get(0))
+    std.sync.Mutex.with(srv.pair.elder) { mut e => e.skipped += 1; e.last = "$name: $why" }
+    if g.told.len() >= 64 || g.told.contains(name) { return }
+    complain("${goal_name(srv)} sent $name, which is left out here: $why")
+    g.told.push(move name)
+}
+
+/// The copy from the old server is complete: it takes the place of all data. `at` is how far it goes in
+/// what that server has to say.
+fn learn_all(srv: Server, mut cx: Cx, mut s: store.Store, mut g: Pupil, ver: u64, id: str, at: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let from = std.sys.Clock.now()
+    // Nobody may see half of it: wait until all are done with what they do.
+    std.sync.Atomic.store(srv.pair.stand, BUSY, .SeqCst)
+    while !claim(srv, cx.id, cx.clock.us()) { std.sys.Clock.sleep(std.time.Duration { ns: 200_000 }) }
+    release(srv, cx.id)
+    step_out(srv, cx.id)
+    forget_elder(srv)
+    std.sync.Atomic.store(srv.pair.led, 1, .Release)
+    set_lax(srv, true)
+    scatter(srv)
+    s.renew(srv.db, cx.c.us)
+    std.sync.Atomic.store(srv.disk.on, 0, .Release)
+    std.sync.Mutex.with(srv.pair.origin) { mut x => x = "" }
+    set_libs(srv, [])
+    let im = engine.Import.new()
+    let c = engine.Call.new(0)
+    c.replay = true
+    let path = store.copy_name(cx.conf.dir)
+    let why = ""
+    let stopped = false
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let size = (try std.sys.Fs.size(fd)).ok() ?? 0
+        let bad: Option<std.sys.IoError> = .None
+        let off: u64 = 0
+        let buf = std.bytes.Bytes.new()
+        loop {
+            buf.clear()
+            let n = try { std.sys.Fs.read_at(fd, off, 1_048_576, mut buf)? } catch { std.sys.IoError { kind, path: p } => { bad = .Some(std.sys.IoError { kind, path: p }); break } }
+            off += n
+            let last = n == 0 || off >= size
+            if !im.feed(srv.db, mut c, buf, last) || last { break }
+            c.ready.clear()
+            c.events.clear()
+            c.stale.clear()
+            if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 || std.sync.Atomic.load(srv.pair.ver, .Acquire) != ver { stopped = true; break }
+        }
+        let _ = try std.sys.Fs.close(move fd)
+        if bad is .Some(e) { fail e }
+        why = im.why.clone()
+    } catch { std.sys.IoError { kind, path: p } => why = "$p: $kind" }
+    let _ = try std.sys.Fs.remove(path)
+    let good = why.len() == 0 && !stopped
+    let name = if im.from.len() > 0 { im.from.clone() } else { "Redis" }
+    if good {
+        let libs: Vec<Lib> = []
+        for l in im.libs { if (provide { Relief.None } { try add_lib(srv, cx, mut libs, l, true) }).is_err() { complain("a library of functions from ${goal_name(srv)} does not load here and is left out") } }
+        if libs.len() > 0 { set_libs(srv, move libs) }
+        std.sync.Atomic.store(srv.pair.heeded, at, .Release)
+        g.resume(srv)
+        g.cn.db = std.num.min(im.stream_db, cx.conf.databases - 1)
+        g.told.clear()
+        let _ = std.sync.Atomic.fetch_add(srv.pair.copies, 1, .AcqRel)
+    } else { s.renew(srv.db, cx.c.us) } // half of it is worse than nothing
+    count_anew(srv)
+    cx.c.epoch = 0
+    cx.tick()
+    if cx.conf.persist || std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0 { begin_log(srv, cx, mut s) }
+    std.sync.Atomic.store(srv.pair.stand, BEHIND, .SeqCst)
+    if good {
+        let gaps = im.gaps()
+        std.sync.Mutex.with(srv.pair.elder) { mut e => e = Elder { id: id.clone(), name: name.clone(), skipped: 0, last: "", gaps: gaps.clone() } }
+        let _ = std.sync.Atomic.compare_exchange(srv.pair.link, 2, 4, .AcqRel, .Relaxed)
+        say("took over ${im.keys} keys from $name at ${goal_name(srv)} in ${(std.sys.Clock.now() - from) / 1_000_000} ms, and follow it from now on")
+        if gaps.len() > 0 { complain("left out what does not exist here: $gaps") }
+    } else if !stopped {
+        complain("cannot take over the copy from ${goal_name(srv)}: $why. There is no data here now. Trying again in a minute")
+    }
+    all_stale(srv)
+    cx.tick()
+    wake_waiting(srv, mut cx)
+    good
+}
+
+/// The old server goes on where it stopped. `id` is the new name of its history, if it has one.
+fn learn_rest(srv: Server, cx: Cx, mut s: store.Store, mut g: Pupil, id: str) needs { std.sys.Fs } {
+    if s.follows {
+        s.lead(srv.db, cx.c.us, true)
+        std.sync.Atomic.store(srv.pair.led, 1, .Release)
+        std.sync.Mutex.with(srv.pair.origin) { mut x => x = "" }
+        set_lax(srv, true)
+    }
+    if id.len() > 0 { std.sync.Mutex.with(srv.pair.elder) { mut e => e.id = id.clone() } }
+    g.resume(srv)
+    let _ = std.sync.Atomic.compare_exchange(srv.pair.link, 1, 4, .AcqRel, .Relaxed)
+}
+
+/// Another server leads from now on, one that speaks for its log. What was here up to now is written down.
+pub fn stop_learning(srv: Server, cx: Cx, mut s: store.Store) needs { std.sys.Fs } {
+    if !led(srv) { return }
+    s.follow(srv.db, cx.c.us, false)
+    std.sync.Atomic.store(srv.pair.led, 0, .Release)
+    std.sync.Atomic.store(srv.pair.applied, s.next - 1, .Release)
+}
+
+// ---- staying away ----
+
+// Sentinels that watched over the old server know this one as a replica. When it stands on its own they make it one
+// again a few seconds later, and everything that was written here since would be gone. No BloodKV server leads any
+// that are Redis, so when they want one on its own to follow Redis, it can only be that.
+
+const SHUNNED: str = "ERR this server has moved away from that one. Following it again would cost what was written here since. REPLICAOF from anybody but a Sentinel does it"
+
+/// Whether a Sentinel is at the other end: that of Redis, of Valkey and ours give themselves this name.
+fn from_sentinel(cn: Conn) -> bool { cn.now.name.starts_with("sentinel-") && cn.now.name.ends_with("-cmd") }
+
+/// Whether this `REPLICAOF` is one not to listen to. Said while it is queued, it stops the transaction it is part of,
+/// which would cut off all clients, too.
+pub fn shuns(srv: Server, cn: Conn, a: engine.Args) -> bool {
+    if !from_sentinel(cn) || stand(srv) != ALONE { return false }
+    let to = "${std.text.from_utf8_lossy(a.get(1))} ${std.text.from_utf8_lossy(a.get(2))}"
+    let so = false
+    std.sync.Mutex.with(srv.pair.goal) { mut g => so = g.shunned == to }
+    if so { let _ = std.sync.Atomic.compare_exchange(srv.pair.lure, 0, 1, .AcqRel, .Relaxed) }
+    so
+}
+
+/// The server to follow is Redis. Goes back to standing alone if only a Sentinel wants this.
+fn resists(srv: Server, ver: u64) -> bool {
+    let so = false
+    std.sync.Mutex.with(srv.pair.goal) { mut g =>
+        // Somebody else may have said something new by now.
+        so = g.lured && std.sync.Atomic.load(srv.pair.ver, .Acquire) == ver
+        if so { g.shunned = "${g.host} ${g.port}"; g.host = ""; g.port = 0; let _ = std.sync.Atomic.fetch_add(srv.pair.ver, 1, .AcqRel) }
+    }
+    if !so { return false }
+    std.sync.Mutex.with(srv.params) { mut v => set_goal(mut v, "", 0) }
+    let _ = std.sync.Atomic.fetch_add(srv.ver, 1, .AcqRel)
+    std.sync.Atomic.store(srv.pair.lure, 1, .Release)
+    ring(srv)
+    true
+}
+
+fn warn_of(srv: Server) needs { std.sys.Stdio } {
+    let to = ""
+    std.sync.Mutex.with(srv.pair.goal) { mut g => to = g.shunned.clone() }
+    complain("a Sentinel wants this server to follow $to, which is Redis or something like it. That would cost everything written here since it moved away, so it stays on its own. Tell the Sentinels to forget that server: SENTINEL REMOVE. To follow it all the same: REPLICAOF $to")
+}
+
+// ---- the thread that listens ----
+
+/// How much of what the old server says may wait here to be done. The rest waits there.
+const PILE: u64 = 268_435_456
+
+/// Whether it is no BloodKV server that has just refused `FOLLOW`.
+fn Stay.is_foreign(t: Stay, msg: str) -> bool { t.step == .Follow && !t.over && msg.starts_with("ERR unknown command") }
+
+/// Introduces this server the way a replica of Redis does.
+fn Stay.introduce(mut t: Stay, port: u64, ip: str) {
+    t.step = .Greet
+    t.due = 3
+    t.ask(["REPLCONF", "listening-port", "$port"])
+    if ip.len() > 0 { t.ask(["REPLCONF", "ip-address", ip.clone()]); t.due += 1 }
+    t.ask(["REPLCONF", "capa", "eof", "capa", "psync2"])
+    // Valkey sends less than it could to those that do not say this.
+    t.ask(["REPLCONF", "version", "9.0.255"])
+}
+
+/// Reads one line of what the old server answers before the copy or the commands begin.
+fn Stay.hear_line(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, line: str, name: str, mut told: str, mut copy: Vec<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } {
+    // An empty one says that it is still there.
+    if line.len() == 0 { return }
+    let bad = line.starts_with("-")
+    let msg = if bad { line[1..line.len()].clone() } else { "" }
+    if msg.starts_with("NOAUTH") { t.why = "it wants a password: set masterauth"; return }
+    if t.step == .Greet {
+        if msg.starts_with("NOPERM") { t.why = "the user it knows us as may not follow it: $msg"; t.wait = 5000; return }
+        t.due -= 1
+        if t.due > 0 { return }
+        let id = ""
+        std.sync.Mutex.with(srv.pair.elder) { mut e => id = e.id.clone() }
+        t.base = std.sync.Atomic.load(srv.pair.heeded, .Acquire)
+        if id.len() > 0 { t.ask(["PSYNC", id, "${t.base + 1}"]) } else { t.ask(["PSYNC", "?", "-1"]) }
+        t.step = .Psync
+        return
+    }
+    let w = words(line)
+    if t.step == .Psync {
+        if bad {
+            if msg.starts_with("NOMASTERLINK") || msg.starts_with("LOADING") || msg.starts_with("MASTERDOWN") || msg.starts_with("BUSY") { t.why = move msg; return }
+            t.why = "it is no BloodKV server, and does not let us follow it as a replica of Redis: $msg. Hosted servers often forbid that. An .rdb file of its data can be brought over with --import"
+            t.wait = 60_000
+        } else if w[0] == "+FULLRESYNC" && w.len() > 2 && engine.parse_uint(w[2]).is_some() {
+            t.id = w[1].clone()
+            t.base = engine.parse_uint(w[2]) ?? 0
+            t.step = .Size
+        } else if w[0] == "+CONTINUE" {
+            say("connected to $name, which is Redis or something like it: going on where it was")
+            told = ""
+            let id = engine.own(if w.len() > 1 { w[1].clone() } else { "" })
+            t.step = .Talk
+            hand_in(srv, ver, session, .Rest, move id)
+        } else { t.why = "it answers in a way that makes no sense"; t.wait = 5000 }
+        return
+    }
+    if bad { t.why = "it cannot make a copy for us: $msg"; t.wait = 5000; return }
+    if line.starts_with("$$EOF:") && line.len() == 45 { let m: [u8] = line[5..45]; t.mark = engine.own(m); t.size = 0 }
+    else if line.starts_with("$$") && engine.parse_uint(line[1..line.len()]) is .Some(n) { t.mark = []; t.size = n }
+    else { t.why = "it answers in a way that makes no sense"; t.wait = 5000; return }
+    say("connected to $name, which is Redis or something like it: getting a copy of everything${if t.size > 0 { ", ${size_text(t.size)}" } else { "" }}")
+    told = ""
+    std.sync.Atomic.store(srv.pair.left, t.size.to_i64(), .Relaxed)
+    std.sync.Atomic.store(srv.pair.link, 2, .Release)
+    t.drop_copy(mut copy)
+    try { copy.push_linear(std.sys.Fs.open(store.copy_name(cx.conf.dir), .Truncate)?) } catch { std.sys.IoError { kind, path } => { t.why = "cannot write the copy to $path: $kind"; t.wait = 5000 } }
+    t.step = .Load
+}
+
+/// Takes in what has come after that. True when more has to wait until this is done.
+fn Stay.hear_redis(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, mut copy: Vec<std.os.Fd>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if t.step == .Load {
+        // Either it said how much comes, or what comes at the very end.
+        let n = if t.mark.len() > 0 { t.rx.len().saturating_sub(t.mark.len()) } else { std.num.min(t.rx.len(), t.size - t.got) }
+        let end = if t.mark.len() > 0 { t.rx.len() >= t.mark.len() && t.rx.view_of()[n..t.rx.len()].eq(t.mark) } else { t.got + n == t.size }
+        if n > 0 {
+            let v = copy.view_linear()
+            if v.len() == 0 { t.why = "there is nowhere to put the copy"; return false }
+            try { std.sys.Fs.write_all(v[0], t.rx.view_of()[0..n])? } catch { std.sys.IoError { kind, .. } => { t.why = "cannot write the copy to ${cx.conf.dir}: $kind"; t.wait = 5000; return false } }
+            t.got += n
+            if t.size > 0 { std.sync.Atomic.store(srv.pair.left, (t.size - t.got).to_i64(), .Relaxed) }
+        }
+        t.rx.consume(if end { n + t.mark.len() } else { n })
+        if !end { return false }
+        t.drop_copy(mut copy)
+        t.got = 0
+        t.step = .Talk
+        let id: [u8] = t.id
+        hand_in(srv, ver, session, .All { at: t.base }, engine.own(id))
+    }
+    if t.rx.len() > 0 {
+        t.got += t.rx.len()
+        std.sync.Atomic.store(srv.pair.read, t.base + t.got, .Release)
+        let d = std.bytes.Bytes.into_vec(std.mem.take(mut t.rx))
+        hand_in(srv, ver, session, .Talk, move d)
+    }
+    std.sync.Atomic.load(srv.pair.owing, .Acquire) > PILE
+}

@@ -11,6 +11,11 @@ pub struct Parcel { ver: u64, session: u64, what: What, d: Vec<u8> }
     Copy { epoch: u64, parted: bool } // the file with the copy is complete
     Beat { us: i64, epoch: u64 }
     Word                              // something was published
+    Met { led: bool }                 // it is a BloodKV server; whether somebody else leads it, see `redis.blood`
+    // from Redis or Valkey
+    All { at: u64 }                   // the file with the copy is complete
+    Rest                              // no copy is needed
+    Talk                              // commands
 }
 
 /// `mark` is the last frame the data holds, when nothing is in the list and nobody is `busy` with it.
@@ -97,23 +102,27 @@ pub fn cmd_replicaof(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut 
     }
     if cx.c.nested && cn.talk != .Resp { fail engine.Bad { msg: "ERR Command not allowed inside a transaction" } }
     if swapping(srv) != 0 { fail engine.Bad { msg: "ERR REPLICAOF not allowed while failing over." } }
+    if shuns(srv, cn, a) { fail engine.Bad { msg: SHUNNED } }
+    let lure = host.len() > 0 && from_sentinel(cn) && stand(srv) == ALONE
     let same = false
     std.sync.Mutex.with(srv.pair.goal) { mut g => same = g.host == host && (g.port == port || host.len() == 0) }
     if same { if host.len() > 0 { o.simple("OK Already connected to specified master") } else { o.ok() }; return }
     // In a transaction all data is held, so this comes after it. What follows waits for that.
-    let _ = aim(srv, host, port, .Some(Asker { to: cn.to, ver: 0, told: cx.c.nested }))
+    let _ = aim(srv, host, port, .Some(Asker { to: cn.to, ver: 0, told: cx.c.nested }), lure)
     if cx.c.nested { cn.turning = true; o.ok() } else { cn.blocked = true }
     ring(srv)
 }
 
 /// Sets whom this server is to follow, nobody when `host` is empty. The thread that writes sees to it.
-/// Answers the number of this goal.
-pub fn aim(srv: Server, host: str, port: u64, who: Option<Asker>) -> u64 {
+/// Answers the number of this goal. `lure` when it is a Sentinel that wants this, and nobody was followed until now.
+pub fn aim(srv: Server, host: str, port: u64, who: Option<Asker>, lure: bool) -> u64 {
     let ver: u64 = 0
     std.sync.Mutex.with(srv.pair.goal) { mut g =>
+        if host.len() == 0 && led(srv) { g.shunned = "${g.host} ${g.port}"; std.sync.Atomic.store(srv.pair.lure, 0, .Release) }
         g.host = host.clone()
         g.port = port
         ver = std.sync.Atomic.fetch_add(srv.pair.ver, 1, .AcqRel) + 1
+        g.lured = lure
         if who is .Some(x) { g.asked.push(Asker { to: x.to, ver, told: x.told }) }
     }
     std.sync.Mutex.with(srv.params) { mut v => set_goal(mut v, host, port) }
@@ -132,7 +141,7 @@ pub fn names_host(t: str) -> bool {
 }
 
 pub fn cmd_role(srv: Server, mut w: engine.World, mut o: engine.Out) {
-    let at = offset(srv, mut w)
+    let at = if led(srv) { std.sync.Atomic.load(srv.pair.heeded, .Acquire) } else { offset(srv, mut w) }
     if stand(srv) == ALONE {
         o.arr(3)
         o.bulk(b"master")
@@ -162,10 +171,14 @@ pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Byte
         std.sync.Mutex.with(srv.pair.goal) { mut g => t.push_bytes("master_host:${g.host}\r\nmaster_port:${g.port}\r\n") }
         let heard = std.sync.Atomic.load(srv.pair.heard, .Relaxed)
         t.push_bytes("master_link_status:${if link == 4 { "up" } else { "down" }}\r\nmaster_last_io_seconds_ago:${if link == 0 || heard == 0 { -1 } else { std.num.max(cx.c.now - heard, 0) / 1000 }}\r\nmaster_sync_in_progress:${if link == 2 { "1" } else { "0" }}\r\n")
-        t.push_bytes("slave_read_repl_offset:${std.num.max(at, std.sync.Atomic.load(srv.pair.read, .Acquire))}\r\nslave_repl_offset:$at\r\n")
+        // Seen from the server it follows. What it has for its own replicas is counted in frames of its log.
+        let done = if led(srv) { std.sync.Atomic.load(srv.pair.heeded, .Acquire) } else { at }
+        t.push_bytes("slave_read_repl_offset:${std.num.max(done, std.sync.Atomic.load(srv.pair.read, .Acquire))}\r\nslave_repl_offset:$done\r\n")
+        if led(srv) { std.sync.Mutex.with(srv.pair.elder) { mut e => t.push_bytes("master_software:${if e.name.len() > 0 { e.name.clone() } else { "Redis" }}\r\nmaster_replid_followed:${e.id}\r\nmaster_commands_left_out:${e.skipped}\r\n${if e.last.len() > 0 { "master_last_left_out:${e.last}\r\n" } else { "" }}${if e.gaps.len() > 0 { "master_values_left_out:${e.gaps}\r\n" } else { "" }}") } }
         if link == 2 { t.push_bytes("master_sync_left_bytes:${std.num.max(std.sync.Atomic.load(srv.pair.left, .Relaxed), 0)}\r\n") }
         if link != 4 { t.push_bytes("master_link_down_since_seconds:${std.num.max(cx.c.now - std.sync.Atomic.load(srv.pair.since, .Relaxed), 0) / 1000}\r\n") }
-        t.push_bytes("slave_priority:${cx.conf.priority}\r\nslave_read_only:1\r\nreplica_announced:${if cx.conf.announced { 1u64 } else { 0u64 }}\r\n")
+        // One that Redis servers cannot follow should not take over from Redis, unless somebody wants just that.
+        t.push_bytes("slave_priority:${if led(srv) && !cx.conf.priority_set { 0 } else { cx.conf.priority }}\r\nslave_read_only:1\r\nreplica_announced:${if cx.conf.announced { 1u64 } else { 0u64 }}\r\n")
     }
     std.sync.Mutex.with(srv.pair.flock) { mut f =>
         t.push_bytes("connected_slaves:${f.len()}\r\n")
@@ -194,29 +207,33 @@ pub struct Reins {
     words: Vec<Vec<u8>> // published, but what came before it is still missing here
     word: u64           // the first of them that has not been passed on
     wordy: u64          // bytes in the rest
+    pupil: Pupil
 }
 
-pub fn Reins.new(srv: Server) -> Reins {
-    Reins { ver: std.sync.Atomic.load(srv.pair.done, .Acquire), hand: [], i: 0, at: 0, c: engine.Call.new(0), v: [], o: engine.Out.new(false), clock: 0, beat: 0, words: [], word: 0, wordy: 0 }
+pub fn Reins.new(srv: Server, id: u64) -> Reins needs { std.sys.Clock } {
+    Reins { pupil: Pupil.new(srv, id), ver: std.sync.Atomic.load(srv.pair.done, .Acquire), hand: [], i: 0, at: 0, c: engine.Call.new(0), v: [], o: engine.Out.new(false), clock: 0, beat: 0, words: [], word: 0, wordy: 0 }
 }
 
 /// Makes this server follow another one, or stand on its own, if somebody asked for that.
 pub fn change_role(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if std.sync.Atomic.load(srv.pair.lure, .Relaxed) == 1 { std.sync.Atomic.store(srv.pair.lure, 2, .Relaxed); warn_of(srv) }
     if std.sync.Atomic.load(srv.pair.ver, .Acquire) == r.ver { return }
     let host = ""
     let port: u64 = 0
     let ver: u64 = 0
     std.sync.Mutex.with(srv.pair.goal) { mut g => host = g.host.clone(); port = g.port; ver = std.sync.Atomic.load(srv.pair.ver, .Acquire) }
-    if s.follows {
+    if s.follows || led(srv) {
         // What has arrived counts, whatever comes next.
         while take_in(srv, mut cx, mut s, mut r, host.len() == 0) {}
     }
     if host.len() > 0 {
-        if !s.follows {
+        if led(srv) { stop_learning(srv, cx, mut s) } else if !s.follows {
             std.sync.Atomic.store(srv.pair.applied, srv.db.newest(), .Release)
             std.sync.Atomic.store(srv.pair.stand, BEHIND, .SeqCst)
             std.sync.Atomic.store(srv.pair.since, cx.c.now, .Relaxed)
             s.follow(srv.db, cx.c.us, false)
+            srv.db.led(true)
+            forget_elder(srv)
             std.sync.Atomic.store(srv.pair.applied, s.next - 1, .Release)
             send_away(srv, "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)")
         }
@@ -224,19 +241,28 @@ pub fn change_role(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins) ne
     } else if s.follows {
         // The one that led until now may come, and the others that followed it: they are to go on where they are.
         if !s.logging && s.last != store.NOWHERE { std.sync.Atomic.store(srv.pair.tape, 1, .Release); begin_log(srv, cx, mut s) }
-        s.lead(srv.db, cx.c.us)
+        s.lead(srv.db, cx.c.us, false)
+        set_lax(srv, false)
+        forget_elder(srv)
         let was = ""
         std.sync.Mutex.with(srv.pair.origin) { mut x => std.mem.swap(mut x, mut was) }
         std.sync.Mutex.with(srv.pair.former) { mut x => x = was.clone() }
         std.sync.Atomic.store(srv.pair.stand, ALONE, .SeqCst)
         say("on its own from now on, with everything up to frame ${s.next - 1}")
+    } else if led(srv) {
+        srv.db.free()
+        std.sync.Atomic.store(srv.pair.led, 0, .Release)
+        set_lax(srv, false)
+        forget_elder(srv)
+        std.sync.Atomic.store(srv.pair.stand, ALONE, .SeqCst)
+        say("on its own from now on, with everything the other server sent")
     }
     // Anything that is left, or still comes in from the last one, no longer counts.
     r.ver = ver
     r.words.clear()
     r.word = 0
     r.wordy = 0
-    if s.follows { while take_in(srv, mut cx, mut s, mut r, false) {} }
+    if s.follows || led(srv) { while take_in(srv, mut cx, mut s, mut r, false) {} }
     std.sync.Atomic.store(srv.pair.done, ver, .Release)
     wake_follower(srv)
     answer_askers(srv, ver, b"+OK\r\n")
@@ -273,7 +299,8 @@ pub fn take_in(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, partin
             r.hand.clear()
             r.i = 0
             r.at = 0
-            let last = s.last
+            // A BloodKV server could make nothing of a history that Redis wrote.
+            let last = if led(srv) { store.NOWHERE } else { s.last }
             std.sync.Mutex.with(srv.pair.inbox) { mut b => std.mem.swap(mut b.list, mut r.hand); b.busy = r.hand.len() > 0; if !b.busy { b.mark = last } }
             if r.hand.len() == 0 { if any { wake_follower(srv) }; return false }
         }
@@ -312,6 +339,21 @@ pub fn take_in(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, partin
                     if us > r.clock { srv.db.arrived(us / 1000); r.clock = us }
                 }
                 .Word => { r.wordy += size; r.words.push(std.mem.take(mut r.hand[r.i].d)) }
+                .Met { led } => {
+                    stop_learning(srv, cx, mut s)
+                    forget_elder(srv)
+                    srv.db.led(led)
+                    set_lax(srv, led)
+                }
+                .All { at } => { let id = std.text.from_utf8_lossy(r.hand[r.i].d); if !learn_all(srv, mut cx, mut s, mut r.pupil, r.ver, id, at) { give_up_on(srv, session) } }
+                .Rest => { let id = std.text.from_utf8_lossy(r.hand[r.i].d); learn_rest(srv, cx, mut s, mut r.pupil, id) }
+                .Talk => {
+                    // A full disk holds nobody up for whom it is the last time.
+                    if !parting && no_room(srv, cx) { wake_follower(srv); return false }
+                    if r.at == 0 { r.pupil.rx.push_bytes(r.hand[r.i].d); r.at = size; let _ = std.sync.Atomic.fetch_sub(srv.pair.owing, size, .AcqRel) }
+                    if r.pupil.heed(srv, from) { return true }
+                    if r.pupil.halt.len() > 0 { complain("cannot go on with what ${goal_name(srv)} sends: ${r.pupil.halt}. Beginning again with a copy in a minute"); forget_elder(srv); give_up_on(srv, session) }
+                }
                 .Copy { epoch, parted } => if !take_over(srv, mut cx, mut s, mut r, epoch, parted) { give_up_on(srv, session) }
             }
         }
@@ -424,12 +466,15 @@ fn take_over(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, epoch: u
     if why.len() == 0 { let _ = std.sync.Atomic.compare_exchange(srv.pair.link, 2, 3, .AcqRel, .Relaxed) }
     all_stale(srv)
     cx.tick()
-    // What a client waits for may just have come with the copy.
-    if std.sync.Atomic.load(srv.waiting, .Relaxed) > 0 {
-        for i in 0..srv.db.shards() { srv.db.on(i) { mut x => for w in x.wait.ents { cx.c.ready.push(w.k.clone()) } } }
-        serve(srv, mut cx)
-    }
+    wake_waiting(srv, mut cx)
     why.len() == 0
+}
+
+/// What a client waits for may just have come with the copy.
+fn wake_waiting(srv: Server, mut cx: Cx) needs { std.sys.Clock } {
+    if std.sync.Atomic.load(srv.waiting, .Relaxed) == 0 { return }
+    for i in 0..srv.db.shards() { srv.db.on(i) { mut x => for w in x.wait.ents { cx.c.ready.push(w.k.clone()) } } }
+    serve(srv, mut cx)
 }
 
 /// Lets the followers of this server know up to when everything is in the files, about ten times a
@@ -535,8 +580,9 @@ fn reach(host: str, port: u64, mut why: str) -> Vec<std.os.Fd> needs { std.sys.N
     out
 }
 
-/// Whose answer is waited for. `Hear`: from now on there are messages.
-@derive(Copy, Eq) enum Phase { Auth, Over, Now, Follow, Hear }
+/// Whose answer is waited for. `Hear`: from now on there are messages. After `Greet` it is a server of
+/// another kind; `Load`: its copy comes, `Talk`: its commands.
+@derive(Copy, Eq) enum Phase { Auth, Over, Now, Follow, Hear, Greet, Psync, Size, Load, Talk }
 
 /// One stay with the other server.
 struct Stay {
@@ -553,6 +599,10 @@ struct Stay {
     parted: bool
     why: str
     wait: i64
+    due: u64 = 0           // answers still to come before the next step
+    id: str = ""           // the history a copy belongs to
+    base: u64 = 0          // where `got` begins in what it says
+    mark: Vec<u8> = []     // what ends a copy whose size nobody knows
 }
 
 fn Stay.ask(mut t: Stay, a: [str]) {
@@ -579,7 +629,8 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         if t.step == .Follow { t.step = .Over }
         t.ask(["FOLLOW", "OVER", origin(srv), "${mark.epoch}", if force { "1" } else { "0" }])
     }
-    let hello: Vec<str> = ["FOLLOW", "1", "${if cx.conf.announce_port > 0 { cx.conf.announce_port } else if cx.conf.tls.links && cx.conf.tls.port > 0 { cx.conf.tls.port } else { cx.conf.port }}", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
+    let port = if cx.conf.announce_port > 0 { cx.conf.announce_port } else if cx.conf.tls.links && cx.conf.tls.port > 0 { cx.conf.tls.port } else { cx.conf.port }
+    let hello: Vec<str> = ["FOLLOW", "1", "$port", "${mark.epoch}", "${mark.us}", "${mark.sum}"]
     if cx.conf.announce_ip.len() > 0 { hello.push(cx.conf.announce_ip.clone()) }
     if !t.over { t.ask(hello) }
     let events: Vec<std.sys.PollEvent> = []
@@ -591,7 +642,7 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
     let stuck = false
     loop {
         if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 || std.sync.Atomic.load(srv.pair.ver, .Acquire) != ver { return Visit { why: "", wait: 0 } }
-        if std.sync.Atomic.load(srv.pair.bad, .Acquire) >= session { return Visit { why: "", wait: 1000 } }
+        if std.sync.Atomic.load(srv.pair.bad, .Acquire) >= session { return Visit { why: "", wait: if t.step == .Talk { 60_000 } else { 1000 } } }
         cx.refresh(srv)
         cx.tick()
         if t.step == .Hear {
@@ -602,6 +653,13 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
             if t.tx.len() == 0 && (veil.len() == 0 || veil[0].wire.len() == 0) && (ack.1 != last.1 || ack.2 != last.2 || ack.0.saturating_sub(last.0) >= PIECE || cx.c.now - acked >= 500) {
                 t.ask(["FOLLOW", "ACK", "${ack.0}", "${ack.1}", "${ack.2}"])
                 last = ack
+                acked = cx.c.now
+            }
+        } else if t.step == .Talk && t.tx.len() == 0 && (veil.len() == 0 || veil[0].wire.len() == 0) {
+            // Redis lets go of a replica that does not say this every now and then. And after a copy it says nothing
+            // before it has heard this, but it may not be listening yet.
+            if std.sync.Atomic.swap(srv.pair.nod, 0, .AcqRel) != 0 || cx.c.now - acked >= (if t.got == 0 { 100 } else { 1000 }) {
+                t.ask(["REPLCONF", "ACK", "${if std.sync.Atomic.load(srv.pair.link, .Acquire) < 4 { 0 } else { std.sync.Atomic.load(srv.pair.heeded, .Acquire) }}"])
                 acked = cx.c.now
             }
         }
@@ -617,7 +675,8 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         }
         events.clear()
         if stuck {
-            // The next thing has to wait for the thread that writes.
+            // The next thing has to wait for the thread that writes. That is not the other server's fault.
+            heard = cx.c.now
             let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000))
         } else {
             let _ = try std.sys.Poll.wait(mut p, mut events, .Some(if t.tx.len() > 0 || (veil.len() > 0 && veil[0].wire.len() > 0) { 5_000_000 } else { 100_000_000 }))
@@ -643,7 +702,7 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
             }
         }
         if cx.c.now - heard > cx.conf.link_ms { return Visit { why: "nothing heard for ${cx.conf.link_ms / 1000} seconds", wait: 1000 } }
-        while t.step != .Hear && t.why.len() == 0 {
+        while t.step != .Hear && t.step != .Load && t.step != .Talk && t.why.len() == 0 {
             let .Some(end) = std.bytes.find_byte_opt(t.rx, '\n') else { break }
             let line = std.text.from_utf8_lossy(t.rx.view_of()[0..end]).trim()
             t.rx.consume(end + 1)
@@ -656,9 +715,16 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
                 }
                 continue
             }
+            if t.step == .Greet || t.step == .Psync || t.step == .Size { t.hear_line(srv, cx, ver, session, line, name, mut told, mut copy); continue }
+            if line.starts_with("-") && t.is_foreign(line[1..line.len()]) {
+                if resists(srv, ver) { return Visit { why: "", wait: 0 } }
+                t.introduce(port, cx.conf.announce_ip)
+                continue
+            }
             t.greet(srv, line, mut told, name, mark)
+            if t.step == .Hear { hand_in(srv, ver, session, .Met { led: words(line).contains("led") }, []) }
         }
-        stuck = t.step == .Hear && t.why.len() == 0 && t.listen(srv, cx, ver, session, mut copy)
+        stuck = t.why.len() == 0 && match t.step { .Hear => t.listen(srv, cx, ver, session, mut copy), .Load | .Talk => t.hear_redis(srv, cx, ver, session, mut copy), _ => false }
         if t.why.len() > 0 { return Visit { why: t.why.clone(), wait: t.wait } }
     }
 }
@@ -668,7 +734,6 @@ fn Stay.greet(mut t: Stay, srv: Server, line: str, mut told: str, name: str, mar
     if line.starts_with("-") {
         let msg = line[1..line.len()].clone()
         t.why = if msg.starts_with("NOAUTH") { "it wants a password: set masterauth" }
-            else if msg.starts_with("ERR unknown command") { "it does not know FOLLOW, so it is no BloodKV server. Its data can be brought over with --import" }
             else if t.step == .Auth { "Unable to AUTH to PRIMARY: $msg" }
             else { msg.clone() }
         return

@@ -104,7 +104,7 @@ The names with `slave` and, for the password, `primary` work as well.
 
 ## What is different from Redis
 
-- Both sides have to be BloodKV. To move over from Redis or Valkey, use `bloodkv --import dump.rdb`.
+- Redis and Valkey cannot follow BloodKV. BloodKV can follow them, [to move over](moving.md).
 - Replicas never take changes: `replica-read-only no` is refused.
 - Users and settings are not copied. Functions are.
 - A replica clears away keys whose time is up by itself, as soon as it has every change from before that time. It does not wait for the primary to do so.

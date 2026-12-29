@@ -21,6 +21,10 @@ def clean_up():
             shutil.rmtree(s.dir, ignore_errors=True)
 
 
+# The same when somebody has had enough, as `timeout` does.
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))

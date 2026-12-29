@@ -1,0 +1,121 @@
+/// `.rdb` files on their way in.
+namespace engine
+
+/// Reads a file handed over in pieces of up to `most` bytes.
+fn feed_all(mut g: Rig, d: [u8], mut r: std.rand.Rng, most: u64) -> Import {
+    let im = Import.new()
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(1 + r.below(most), d.len() - at)
+        at += n
+        if !im.feed(g.db, mut g.c, d[at - n..at], at == d.len()) || at == d.len() { return move im }
+    }
+}
+
+/// A database with a bit of everything that Redis has, too, and its file.
+fn some_file(mut r: std.rand.Rng, mut now: i64, mut sum: (u64, u64), mut n: u64) -> std.bytes.Bytes {
+    let g = Rig.new([1u64, 16][r.below(2)])
+    for i in 0..(50 + r.below(400)) {
+        if i % 100 == 0 { let _ = g.run("SELECT ${r.below(3)}") }
+        let _ = g.run(change(mut r))
+        g.later(r.below(9).to_i64())
+    }
+    let _ = g.run("SET big ${"b".repeat(1 + r.below(90_000))}")
+    // A hash some of whose fields are still to run out is left out.
+    for i in 0..5 { let _ = g.run("DEL q$i"); let _ = g.run("HPERSIST h$i FIELDS 4 f1 f3 f5 f7"); if r.below(2) == 0 { let _ = g.run("HPERSIST h$i FIELDS 4 f0 f2 f4 f6") } else { let _ = g.run("HDEL h$i f0 f2 f4 f6") } }
+    if r.below(2) == 0 { let _ = g.run("HPEXPIRE h0 30 FIELDS 2 f1 f3"); g.later(30) }
+    now = g.c.now
+    sum = g.db.digest(now)
+    let left: u64 = 0
+    let b = std.bytes.Bytes.new()
+    n = g.db.export_rdb(now, mut b, mut left)
+    Db.close(move g.db)
+    b
+}
+
+test "an .rdb file may come in pieces of any size" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..12 {
+        let now: i64 = 0
+        let sum: (u64, u64) = (0, 0)
+        let n: u64 = 0
+        let b = some_file(mut r, mut now, mut sum, mut n)
+        for most in [40u64, 5000, 1_000_000] {
+            let g = Rig.new([1u64, 64][r.below(2)])
+            g.c.now = now
+            let im = feed_all(mut g, b, mut r, most)
+            assert im.why == ""
+            assert im.done && im.read == b.len() && im.keys == n
+            assert "${g.db.digest(now)}" == "$sum"
+            Db.close(move g.db)
+        }
+    }
+}
+
+test "a damaged .rdb file is never taken for a good one" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let now: i64 = 0
+    let sum: (u64, u64) = (0, 0)
+    let n: u64 = 0
+    let b = some_file(mut r, mut now, mut sum, mut n)
+    for _ in 0..60 {
+        let d = std.bytes.Bytes.into_vec(b.clone())
+        if r.below(3) == 0 { let k = 1 + r.below(d.len() - 1); d.truncate(k) }
+        else { for _ in 0..(1 + r.below(4)) { let i = r.below(d.len()); d[i] = d[i] ^ (1 + r.below(255)).to_u8() } }
+        // Two of them may have undone each other.
+        if d.len() == b.len() && b.view_of().eq(d) { continue }
+        let g = Rig.new(4)
+        g.c.now = now
+        let im = feed_all(mut g, d, mut r, 30_000)
+        assert im.why != ""
+        Db.close(move g.db)
+    }
+}
+
+test "when the first of a key runs out" {
+    let g = Rig.new(4)
+    let now = g.c.now
+    g.is("MSET a 1 b 2", "+OK")
+    g.is("PEXPIRE b 500", ":1")
+    g.is("HSET h x 1 y 2 z 3", ":3")
+    assert g.db.first_end(0, b"none") == 0 && g.db.first_end(0, b"a") == 0 && g.db.first_end(0, b"h") == 0
+    assert g.db.first_end(0, b"b") == now + 500 && g.db.first_end(1, b"b") == 0
+    g.is("HPEXPIRE h 700 FIELDS 1 x", "*1|:1")
+    g.is("HPEXPIRE h 600 FIELDS 1 y", "*1|:1")
+    assert g.db.first_end(0, b"h") == now + 600
+    g.is("PEXPIRE h 900", ":1")
+    assert g.db.first_end(0, b"h") == now + 600
+    g.is("PEXPIRE h 100", ":1")
+    assert g.db.first_end(0, b"h") == now + 100
+    Db.close(move g.db)
+}
+
+test "a server that is led keeps what has run out, and shows it to nobody" {
+    let g = Rig.new(4)
+    let now = g.c.now
+    g.is("SET a 1 PX 500", "+OK")
+    g.is("SET gone 1 PX 500", "+OK")
+    g.is("HSET h x 1 y 2", ":2")
+    g.is("HPEXPIRE h 500 FIELDS 1 x", "*1|:1")
+    g.db.lead(true, 1, true)
+    g.later(1000)
+    g.is("GET a", "$$-1")
+    g.is("HGETALL h", "*2|$$1|y|$$1|2")
+    assert g.sweep(g.c.now) == 0
+    // What comes from the other server runs as of a time when it was all there.
+    g.c.replay = true
+    g.c.now = now + 499
+    g.is("INCR a", ":2")
+    g.is("HINCRBY h x 1", ":2")
+    g.is("PERSIST a", ":1")
+    g.c.replay = false
+    g.c.now = now + 1000
+    g.is("GET a", "$$1|2")
+    g.is("HLEN h", ":1")
+    g.is("SET b 1", "-$READONLY")
+    g.db.free()
+    assert g.sweep(g.c.now) == 1
+    g.is("HLEN h", ":1")
+    g.is("SET b 1", "+OK")
+    Db.close(move g.db)
+}

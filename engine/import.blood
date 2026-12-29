@@ -1,0 +1,242 @@
+/// Reads `.rdb` files, the way Redis and Valkey hand over all they have: from a disk or from the
+/// connection to one of them, in pieces of any size.
+namespace engine
+
+pub struct Import {
+    keys: u64
+    expired: u64
+    libs: Vec<Vec<u8>>     // functions
+    from: str              // what wrote it, and which version
+    stream_db: u64         // the database that what comes after it is about, until it says otherwise
+    left: Vec<(str, u64)>  // kinds of values there are none of here, and how many were left out for that
+    why: str               // what went wrong; what was read before that stays
+    done: bool
+    read: u64              // bytes
+    // on the way
+    ends: bool             // only its sum is missing
+    buf: std.bytes.Bytes
+    need: u64              // with less than this it is no use to look again
+    sum: u64
+    theirs: bool           // Valkey's: since it went its own way, some numbers mean something else
+    ver: u64               // of the format; between two versions of Redis some numbers moved
+    exp: i64
+    molds: Map<u64, Vec<Vec<u8>>> // names of fields that many hashes share, by number
+}
+
+pub fn Import.new() -> Import {
+    Import { keys: 0, expired: 0, libs: [], from: "", stream_db: 0, left: [], why: "", done: false, ends: false, read: 0, buf: std.bytes.Bytes.new(), need: 0, sum: 0, theirs: false, ver: 0, exp: 0, molds: Map.new() }
+}
+
+/// What was left out, in words. Empty when nothing was.
+pub fn Import.gaps(r: Import) -> str {
+    let t = ""
+    for x in r.left { t = "$t${if t.len() > 0 { ", " } else { "" }}${x.1} of the kind ${x.0}" }
+    t
+}
+
+fn Import.leave_out(mut r: Import, kind: str) {
+    for x in mut r.left { if x.0 == kind { x.1 += 1; return } }
+    r.left.push((kind.clone(), 1))
+}
+
+/// Takes the next piece. `last` says that there is nothing after it. Keys whose time is up at `c.now`
+/// are left out. False when it makes no sense: `why` says more.
+pub fn Import.feed(mut r: Import, db: Db, mut c: Call, d: [u8], last: bool) -> bool {
+    r.buf.push_bytes(d)
+    if r.done || r.why.len() > 0 { r.buf.clear(); return r.why.len() == 0 }
+    if !last && r.buf.len() < r.need { return true }
+    let b = std.mem.take(mut r.buf)
+    let at: u64 = 0
+    while !r.ends && r.why.len() == 0 {
+        let from = at
+        if (try r.next(db, mut c, b, mut at)).is_err() { at = from; break }
+    }
+    r.sum = crc64(r.sum, b.view_of()[0..at])
+    r.read += at
+    b.consume(at)
+    // Very old files end without a sum.
+    if r.ends && (r.ver < 5 || b.len() >= 8) {
+        r.done = true
+        if r.ver >= 5 {
+            let sum = std.bytes.load_u64_le(b, 0)
+            r.read += 8
+            if sum != 0 && sum != r.sum { r.why = "the checksum is wrong" }
+        }
+    } else if r.why.len() == 0 {
+        if last { r.why = "the file is damaged or of an unknown kind at byte ${r.read}" }
+        else { r.need = b.len() * 2; r.buf = move b }
+    }
+    r.why.len() == 0
+}
+
+fn Import.next(mut r: Import, db: Db, mut c: Call, d: [u8], mut at: u64) fails { Cut } {
+    let odd = false
+    if r.read == 0 && at == 0 {
+        let h = rdb_part(d, mut at, 9)?
+        r.theirs = h.starts_with(b"VALKEY")
+        if !r.theirs && !h.starts_with(b"REDIS") { r.why = "this is no .rdb file" }
+        for x in h { if x >= '0' && x <= '9' { r.ver = r.ver * 10 + (x - '0').to_u64() } }
+        c.db = 0
+        return
+    }
+    let op = rdb_byte(d, mut at)?
+    match op {
+        // Redis promises never to throw the next key out for want of memory.
+        241 => { if r.theirs { fail Cut {} } }
+        242 => {
+            if r.theirs { fail Cut {} }
+            let id = rdb_len(d, mut at, mut odd)?
+            r.molds.insert(id, read_texts(d, mut at)?)
+        }
+        // What modules keep about the next key.
+        243 => {
+            if r.theirs { fail Cut {} }
+            for _ in 0..rdb_len(d, mut at, mut odd)? { let _ = rdb_part(d, mut at, 4)?; skip_module(d, mut at)? }
+        }
+        244 => { for _ in 0..3 { let _ = rdb_len(d, mut at, mut odd)? } }
+        245 => r.libs.push(rdb_text(d, mut at)?)
+        247 => { let _ = rdb_len(d, mut at, mut odd)?; skip_module(d, mut at)? }
+        248 => { let _ = rdb_len(d, mut at, mut odd)? }
+        249 => { let _ = rdb_byte(d, mut at)? }
+        250 => {
+            let name = rdb_text(d, mut at)?
+            let val = rdb_text(d, mut at)?
+            if name == b"redis-ver" || name == b"valkey-ver" { r.from = "${if name == b"redis-ver" { "Redis" } else { "Valkey" }} ${std.text.from_utf8_lossy(val)}" }
+            if name == b"repl-stream-db" { r.stream_db = parse_uint(val) ?? 0 }
+        }
+        251 => { for _ in 0..2 { let _ = rdb_len(d, mut at, mut odd)? } }
+        252 => r.exp = rdb_u64(d, mut at)?.to_i64()
+        253 => r.exp = std.bytes.load_u32_le(rdb_part(d, mut at, 4)?, 0).to_i64() * 1000
+        254 => { c.db = rdb_len(d, mut at, mut odd)?; if c.db >= db.databases() { r.why = "it has a database ${c.db}: start with more --databases" } }
+        255 => r.ends = true
+        _ => {
+            if op > 36 { fail Cut {} }
+            let name = rdb_text(d, mut at)?
+            r.bring(db, mut c, op, name, d, mut at)?
+            r.exp = 0
+        }
+    }
+}
+
+/// Reads one value and puts it in under its name.
+fn Import.bring(mut r: Import, db: Db, mut c: Call, op: u8, name: Vec<u8>, d: [u8], mut at: u64) fails { Cut } {
+    let kind = op
+    let more: Vec<u8> = []
+    let doc: Option<Doc> = .None
+    let vecs: Option<VecSet> = .None
+    let odd = false
+    if op == 7 {
+        let id = rdb_len(d, mut at, mut odd)?
+        let what = module_name(id)
+        if what == "vectorset" { vecs = read_vset(db.sk, d, mut at)? } else {
+            if what == "ReJSON-RL" { doc = (try parse_doc(bit_text(d, mut at)?)).ok() }
+            skip_module(d, mut at)?
+        }
+        if doc.is_none() && vecs.is_none() { r.leave_out(what); return }
+    } else if op == 28 && !r.theirs { skip_array(d, mut at)?; r.leave_out("array"); return }
+    else if !r.theirs && op == (if r.ver < 15 { 29 } else if r.ver == 15 { 33 } else { 36 }) { let _ = rdb_len(d, mut at, mut odd)?; r.leave_out("gcra"); return }
+    else if op == 30 || op == 32 {
+        let vals = if op == 30 { read_listpack(rdb_text(d, mut at)?)? } else { [] }
+        let id = if op == 32 { rdb_len(d, mut at, mut odd)? } else if vals.len() > 0 { parse_uint(vals[0]) ?? fail Cut {} } else { fail Cut {} }
+        let .Some(names) = r.molds.get_cloned(id) else { fail Cut {} }
+        if op == 32 { vals = some_texts(d, mut at, names.len())? }
+        let b = std.bytes.Bytes.new()
+        put_rdb_len(mut b, names.len())
+        for x in pairs(names, vals, if op == 30 { 1 } else { 0 })? { put_rdb_text(mut b, x) }
+        more = std.bytes.Bytes.into_vec(move b)
+        kind = 4
+    }
+    // There is no such thing here: the members stay until the other server says that they are gone.
+    if op == 34 || op == 35 { r.leave_out("time for a member of a set") }
+    let made: Option<u64> = .None
+    let bad = false
+    let dead = r.exp != 0 && r.exp <= c.now
+    let k = K { k: name, h: db.sk.hash13(name) }
+    db.on(db.shard_of(name)) { mut s =>
+        if s.find(mut c, k) is .Some(e) { s.replace_at(mut c, e) }
+        if doc.take() is .Some(x) { let id = s.docs.put(move x); made = .Some(s.make(mut c, k, .Json, b"", id)) }
+        else if vecs.take() is .Some(x) { let id = s.vecs.put(move x); made = .Some(s.make(mut c, k, .Vectors, b"", id)) }
+        else {
+            let from: u64 = 0
+            match try { if more.len() > 0 { s.load_rdb(mut c, k, kind, more, mut from)? } else { s.load_rdb(mut c, k, kind, d, mut at)? } } { .Ok(x) => made = x, .Err(_) => bad = true }
+        }
+        if made is .Some(i) {
+            if r.exp != 0 { s.set_exp(c.db, i, r.exp) }
+            s.changed(mut c, i, 0, "")
+            if dead { s.expire_at(mut c, i) }
+        }
+    }
+    if bad { fail Cut {} }
+    if dead || made.is_none() { r.expired += 1 } else { r.keys += 1 }
+}
+
+// ---- values of modules ----
+
+enum Bit { Num(u64), Real, Text(Vec<u8>) }
+
+/// A module says what it writes, so that others can read past it. Nothing at the end of its value.
+fn read_bit(d: [u8], mut at: u64) -> Option<Bit> fails { Cut } {
+    let odd = false
+    match rdb_len(d, mut at, mut odd)? {
+        0 => .None
+        1 | 2 => .Some(.Num(rdb_len(d, mut at, mut odd)?))
+        3 => { let _ = rdb_part(d, mut at, 4)?; .Some(.Real) }
+        4 => { let _ = rdb_part(d, mut at, 8)?; .Some(.Real) }
+        5 => .Some(.Text(rdb_text(d, mut at)?))
+        _ => fail Cut {}
+    }
+}
+
+fn skip_module(d: [u8], mut at: u64) fails { Cut } { while read_bit(d, mut at)?.is_some() {} }
+
+fn bit_num(d: [u8], mut at: u64) -> u64 fails { Cut } { if read_bit(d, mut at)? is .Some(.Num(x)) { x } else { fail Cut {} } }
+fn bit_text(d: [u8], mut at: u64) -> Vec<u8> fails { Cut } { if read_bit(d, mut at)? is .Some(.Text(x)) { x.clone() } else { fail Cut {} } }
+
+/// The vector sets of Redis 8. The vectors come as they were kept there; the links between them are
+/// made anew. Nothing when they went through a random matrix (`REDUCE`): searches would have to, too.
+fn read_vset(sk: std.crypto.SipKey, d: [u8], mut at: u64) -> Option<VecSet> fails { Cut } {
+    let dim = bit_num(d, mut at)?
+    let n = bit_num(d, mut at)?
+    let how = bit_num(d, mut at)?
+    let flags = bit_num(d, mut at)?
+    if (flags & 1) != 0 { skip_module(d, mut at)?; return .None }
+    let form: Form = match how & 255 { 0 => .F32, 1 => .Q8, 2 => .Bin, _ => fail Cut {} }
+    let m = (how >> 8) & 0xffff
+    if dim == 0 || dim > MOST_DIMS || n == 0 { fail Cut {} }
+    let v = VecSet.of(form, dim, 0, if m == 0 { 16 } else { std.num.clamp(m, 4, 4096) })
+    for _ in 0..n {
+        let name = bit_text(d, mut at)?
+        let attr = if (flags & 2) != 0 { bit_text(d, mut at)? } else { [] }
+        let x = blank_node()
+        x.raw = bit_text(d, mut at)?
+        if x.raw.len() != (match form { .F32 => dim * 4, .Q8 => dim, .Bin => (dim + 63) / 64 * 8 }) || v.names.find(sk, name).is_some() { fail Cut {} }
+        while x.raw.len() < raw_size(form, dim) { x.raw.push(0) }
+        // Its links; the last number holds its length and its largest part.
+        let last: u64 = 0
+        for _ in 0..bit_num(d, mut at)? { last = bit_num(d, mut at)? }
+        x.norm = std.f32.from_bits(last.to_u32())
+        x.most = std.f32.from_bits((last >> 32).to_u32())
+        let id = v.insert(sk, name, move x, 200)
+        if attr.len() > 0 { v.set_attr(id, attr) }
+    }
+    if read_bit(d, mut at)?.is_some() { fail Cut {} }
+    .Some(v)
+}
+
+/// The name a module gives its kind of values: nine letters in six bits each, then ten for a version.
+fn module_name(id: u64) -> str {
+    let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let t = std.bytes.Bytes.new()
+    for i in 0..9 { t.push_byte(set[(id >> (58 - i * 6)) & 63]) }
+    std.bytes.Bytes.into_str_lossy(move t)
+}
+
+fn skip_array(d: [u8], mut at: u64) fails { Cut } {
+    let odd = false
+    let n = rdb_count(d, mut at)?
+    if rdb_len(d, mut at, mut odd)? != 0 { let _ = rdb_len(d, mut at, mut odd)? }
+    for _ in 0..n {
+        let _ = rdb_len(d, mut at, mut odd)?
+        match rdb_len(d, mut at, mut odd)? { 0 | 3 => { let _ = rdb_text(d, mut at)? }, 1 | 2 => { let _ = rdb_u64(d, mut at)? }, _ => fail Cut {} }
+    }
+}

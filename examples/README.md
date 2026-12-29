@@ -31,6 +31,16 @@ Three servers, three Sentinels, somebody who writes all the time, and a `kill -9
 <tr>
 <td valign="top">
 
+**[`moving.sh`](moving.sh)** · a shell
+
+From Redis or Valkey to BloodKV, while somebody writes all the time. How it works: [moving](../docs/moving.md).
+
+</td>
+<td valign="top"><img src="../docs/images/moving.svg" alt="BloodKV follows Redis, takes over, and writing goes on after a few milliseconds. No number is lost."></td>
+</tr>
+<tr>
+<td valign="top">
+
 **[`seats.php`](seats.php)** · PHP, no packages
 
 Seats in a cinema. Nobody gets one twice, and one that somebody took but never paid for is free again by itself.

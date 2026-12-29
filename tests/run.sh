@@ -8,8 +8,8 @@
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
 #   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
-#   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), and a
-#            replica that has to end up with the same data
+#   fuzz     random commands sent to us and to a real Redis or Valkey, every reply compared (REFERENCE=path), a
+#            replica that has to end up with the same data, and moving over from that server while it is written to
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   clients  client libraries in eight languages, and a shell
@@ -54,7 +54,9 @@ fuzz() {
     'f=$2; printf "%-8s %s\n" $f "$(file "fuzz-$f" python3 tests/fuzz.py '"$a $b"' --seconds '"${SECONDS_EACH:-10}"' --workers 1 --db $1 --only $f '"${loose[*]:-}"')"; grep -q " 0 kinds" "$out/fuzz-$f.txt"' _
   r=$?
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
-  kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null; return $r
+  kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null
+  file moving python3 tests/moving.py "$bin" "$ref" "${MOVING_SECONDS:-20}" || r=1
+  return $r
 }
 valkey() { tests/valkey/run.sh "$bin"; }
 valkey-tls() {

@@ -62,9 +62,12 @@ docker run -p 6379:6379 -v bloodkv:/data bloodkv --requirepass secret
 <details><summary>With the data of your Redis or Valkey</summary>
 
 ```sh
-bloodkv --import dump.rdb          # move in
-bloodkv export dump.rdb            # and out again, whenever you like
+bloodkv --replicaof "old-server 6379"   # move in while it runs
+bloodkv --import dump.rdb               # or with its file
+bloodkv export dump.rdb                 # and out again, whenever you like
 ```
+
+[How to switch without stopping anything](docs/moving.md)
 
 </details>
 
@@ -180,6 +183,10 @@ curl localhost:6379/json.get/user:1/name
 
 ![The first server is killed while somebody writes. After three seconds writing goes on with another one, and nothing that was confirmed is lost.](docs/images/failover.svg)
 
+**[Moving in without a standstill.](docs/moving.md)** BloodKV follows your running Redis or Valkey like one of its replicas, for as long as you want to look at it. Then you switch, and writing pauses for a few milliseconds.
+
+![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
+
 **[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1 MB, 390 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
 ```js
@@ -264,6 +271,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Queues, locks, limits, caches](docs/building-blocks.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
+- [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
 - [Encrypted connections](docs/tls.md)
 - [Settings](docs/configuration.md)

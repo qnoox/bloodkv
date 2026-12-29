@@ -179,5 +179,11 @@ def test_failover():
     assert got.returncode == 0 and "writing goes on" in got.stdout and "what it missed" in got.stdout, got
 
 
+def test_moving():
+    if not (shutil.which("valkey-server") or shutil.which("redis-server")): return print("left out: neither valkey-server nor redis-server found")
+    got = subprocess.run([EXAMPLES + "/moving.sh", rig.BIN], env=dict(os.environ, BASEPORT=str(random.randrange(12000, 30000, 10))), capture_output=True, text=True, timeout=100)
+    assert got.returncode == 0 and "writing goes on" in got.stdout and "Left out: 0" in got.stdout, got
+
+
 if __name__ == "__main__":
     main(globals())

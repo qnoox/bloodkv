@@ -56,6 +56,13 @@ pub struct Pair {
     read: std.sync.Atomic<u64>         // the last frame that has come in, whether applied yet or not
     copies: std.sync.Atomic<u64>       // taken over since the start
     waker: std.sync.Mutex<Vec<std.sys.Waker>>
+    // and when the other one is Redis or Valkey, see `redis.blood`
+    led: std.sync.Atomic<u64>          // 1 when the data here comes from there
+    lax: std.sync.Atomic<u64>          // 1 when it does, maybe through other servers: they say what has run out
+    elder: std.sync.Mutex<Elder>
+    heeded: std.sync.Atomic<u64>       // how far everything it said has been done, in its own count of bytes
+    nod: std.sync.Atomic<u64>          // it wants to know that now
+    lure: std.sync.Atomic<u64>     // 1 when somebody has to be told that a Sentinel wants it back, 2 afterwards
     // for the two that swap roles
     swapping: std.sync.Atomic<u64>     // 0, WAITS or HANDS
     swap: std.sync.Mutex<Swap>
@@ -68,7 +75,13 @@ pub const BEHIND: u64 = 1  // follows another server
 pub const BUSY: u64 = 2    // and is just exchanging all its data
 
 /// Whom to follow; nobody when `host` is empty. `asked` holds the clients that wait for the change.
-pub struct Goal { host: str, port: u64, asked: Vec<Asker> }
+pub struct Goal {
+    host: str
+    port: u64
+    asked: Vec<Asker>
+    lured: bool = false    // a Sentinel wants this, and until then this server stood on its own
+    shunned: str = ""      // the Redis server it moved away from, which it does not follow again on their word
+}
 
 /// `told` when it has its answer already, and only goes on afterwards.
 @derive(Copy) pub struct Asker { to: u64, ver: u64, told: bool }
@@ -97,12 +110,13 @@ pub fn Pair.new() -> Pair {
         flock: std.sync.Mutex.new([]), count: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0), whole: std.sync.Atomic.new(0), rest: std.sync.Atomic.new(0), parted: std.sync.Atomic.new(0), good: std.sync.Atomic.new(0), wishes: std.sync.Atomic.new(0), tape: std.sync.Atomic.new(0), beat: std.sync.Mutex.new(Beat { clock: 0, epoch: 0, at: 0 }), eager: std.sync.Atomic.new(0),
         inbox: std.sync.Mutex.new(Inbox { list: [], busy: false, mark: store.NOWHERE }), origin: std.sync.Mutex.new(""), link: std.sync.Atomic.new(0), heard: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0),
         left: std.sync.Atomic.new(0), owing: std.sync.Atomic.new(0), bad: std.sync.Atomic.new(0), applied: std.sync.Atomic.new(0), read: std.sync.Atomic.new(0), copies: std.sync.Atomic.new(0), waker: std.sync.Mutex.new(Vec.new_linear()),
+        led: std.sync.Atomic.new(0), lax: std.sync.Atomic.new(0), elder: std.sync.Mutex.new(Elder.new()), heeded: std.sync.Atomic.new(0), nod: std.sync.Atomic.new(0), lure: std.sync.Atomic.new(0),
         swapping: std.sync.Atomic.new(0), swap: std.sync.Mutex.new(Swap { no: 0, host: "", port: 0, force: false, until: 0, ver: 0, late: 0, told: false }), news: std.sync.Mutex.new([]), former: std.sync.Mutex.new("")
     }
 }
 
 pub fn Pair.close(move p: Pair) {
-    let Pair { stand, goal, ver, done, flock, count, bell, rung, whole, rest, parted, good, wishes, tape, beat, eager, inbox, origin, link, heard, since, left, owing, bad, applied, read, copies, waker, swapping, swap, news, former } = move p
+    let Pair { stand, goal, ver, done, flock, count, bell, rung, whole, rest, parted, good, wishes, tape, beat, eager, inbox, origin, link, heard, since, left, owing, bad, applied, read, copies, waker, led, lax, elder, heeded, nod, swapping, swap, news, former } = move p
     let _ = std.sync.Atomic.into_inner(move stand)
     let _ = std.sync.Mutex.into_inner(move goal)
     let _ = std.sync.Atomic.into_inner(move ver)
@@ -130,6 +144,11 @@ pub fn Pair.close(move p: Pair) {
     let _ = std.sync.Atomic.into_inner(move read)
     let _ = std.sync.Atomic.into_inner(move copies)
     { let v = std.sync.Mutex.into_inner(move waker); v.drain_with { move w => std.sys.Waker.release(move w) } }
+    let _ = std.sync.Atomic.into_inner(move led)
+    let _ = std.sync.Atomic.into_inner(move lax)
+    let _ = std.sync.Mutex.into_inner(move elder)
+    let _ = std.sync.Atomic.into_inner(move heeded)
+    let _ = std.sync.Atomic.into_inner(move nod)
     let _ = std.sync.Atomic.into_inner(move swapping)
     let _ = std.sync.Mutex.into_inner(move swap)
     let _ = std.sync.Mutex.into_inner(move news)
@@ -149,7 +168,7 @@ pub fn origin(srv: Server) -> str {
 
 /// How far the data here has got, counted in log frames.
 pub fn offset(srv: Server, mut w: engine.World) -> u64 {
-    if stand(srv) != ALONE { return std.sync.Atomic.load(srv.pair.applied, .Acquire) }
+    if stand(srv) != ALONE && !led(srv) { return std.sync.Atomic.load(srv.pair.applied, .Acquire) }
     let n: u64 = 0
     each_shard(srv, mut w) { mut s => n = std.num.max(n, s.newest()) }
     n
@@ -191,7 +210,8 @@ pub fn cmd_follow(srv: Server, cx: Cx, mut cn: Conn, a: engine.Args, mut o: engi
     let x = Sheep { to: cn.to, addr: ip.replace("[", "").replace("]", ""), port: n[0], mark, got: 0, need: 0, applied: 0, synced: 0, seen: cx.c.now, next: mark.epoch + 1, stage: .New, good: false }
     std.sync.Mutex.with(srv.pair.flock) { mut f => f.push(move x); std.sync.Atomic.store(srv.pair.count, f.len(), .Release) }
     if !cx.conf.persist { std.sync.Atomic.store(srv.pair.tape, 1, .Release); ring(srv) }
-    o.simple("BLOODKV 1 ${srv.run_id} ${origin(srv)}")
+    // `led` says that what has run out stays until this server says otherwise.
+    o.simple("BLOODKV 1 ${srv.run_id} ${origin(srv)}${if std.sync.Atomic.load(srv.pair.lax, .Acquire) != 0 { " led" } else { "" }}")
     ring_herald(srv)
 }
 

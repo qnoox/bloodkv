@@ -63,6 +63,9 @@ pub struct Conn {
     now: Info
     fresh: bool    // `now` changed in more than its counters
     veil: Vec<Veil> // what encrypts it, if anything does
+    led: bool = false // stands for Redis, which leads this server: what it says is done, whatever speaks against it
+    faults: u64 = 0 // how many commands of its last transaction could not be done, and why
+    fault: str = ""
     heir: str = ""  // a server that hands over: whose data it is, see `cmd_take_over`
     turning: bool = false // the server changes its role once this transaction is over
     sends: bool = false // CLIENT CAPA REDIRECT: wants to hear which server to go to
@@ -193,6 +196,7 @@ pub struct Cx {
     libs_new: bool  // functions changed: write them down once no shard is held
     in_script: bool
     at_large: bool  // nothing of the reactor is locked: scripts may run
+    skew: i64 = 0   // how far the clock was put back for the command at hand, µs
 }
 
 /// Stands in while the real one is lent out.
@@ -598,17 +602,17 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if !cn.multi || runs_in_multi(sp.id) { show_monitors(srv, started, cn.db, cn.now.addr, a) }
     }
     // PING says it, too, so that whoever looks after this server hears of it.
-    if no_room(srv, cx) && (sp.id == .Ping || alters_any(srv, cn, sp, full, a)) { call_off(srv, mut cn, sp, room_text(srv)); bump(m[cx.id], each + 2, 1); return }
+    if no_room(srv, cx) && !cn.led && (sp.id == .Ping || alters_any(srv, cn, sp, full, a)) { call_off(srv, mut cn, sp, room_text(srv)); bump(m[cx.id], each + 2, 1); return }
     if cx.conf.min_copies > 0 && too_few(srv, cx) && alters_any(srv, cn, sp, full, a) { call_off(srv, mut cn, sp, TOO_FEW); bump(m[cx.id], each + 2, 1); return }
-    let clear = std.sync.Atomic.load(srv.running, .SeqCst) == 0 || wait_turn(srv, cx.id, cn, sp, a)
+    let clear = std.sync.Atomic.load(srv.running, .SeqCst) == 0 || cn.led || wait_turn(srv, cx.id, cn, sp, a)
     // Whoever has got to here may touch the data. A server that exchanges all of it waits for them
     // first, and those who come later see that.
     let where = stand(srv)
-    if where != ALONE && clear && turned_off(srv, cx, mut cn, sp, full, a, where) { bump(m[cx.id], each + 2, 1); return }
+    if where != ALONE && clear && !cn.led && turned_off(srv, cx, mut cn, sp, full, a, where) { bump(m[cx.id], each + 2, 1); return }
     if script && clear {
         if !cx.at_large { cn.parked = true; return }
-        while clear && !claim(srv, cx.id, cx.clock.us()) { clear = wait_turn(srv, cx.id, cn, sp, a) }
-        if clear && where != ALONE && stand(srv) == BUSY && turned_off(srv, cx, mut cn, sp, full, a, BUSY) { release(srv, cx.id); bump(m[cx.id], each + 2, 1); return }
+        while clear && !claim(srv, cx.id, cx.clock.us()) { clear = wait_turn(srv, cx.id, cn, sp, a) || cn.led }
+        if clear && where != ALONE && !cn.led && stand(srv) == BUSY && turned_off(srv, cx, mut cn, sp, full, a, BUSY) { release(srv, cx.id); bump(m[cx.id], each + 2, 1); return }
     }
     if !clear {
         if sp.id == .Exec && cn.multi { cn.unqueue(); cn.stray = cn.eyes.len() > 0; cn.o.err("EXECABORT Transaction discarded because of: ${busy_msg(srv)}") } else { refuse(mut cn, busy_msg(srv)) }
@@ -616,6 +620,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     if cn.multi && !runs_in_multi(sp.id) {
         if (match sp.id { .Watch | .Save | .Shutdown | .History | .Asof | .Revert | .Failover | .Follow => true, _ => false }) { refuse(mut cn, "ERR Command not allowed inside a transaction"); return }
         if (sp.flags & engine.OOM) != 0 && over(srv, cx) && !make_room(srv, mut cx) { refuse(mut cn, OOM_MSG); return }
+        if (sp.id == .Replicaof || sp.id == .Slaveof) && shuns(srv, cn, a) { refuse(mut cn, SHUNNED); return }
         cn.queue(a)
         if (sp.flags & engine.SCR) != 0 { cn.heavy = true }
         cn.o.simple("QUEUED")
@@ -660,7 +665,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
     cn.owe(srv, cx.c.epoch, mark)
     let failed = cn.o.b.len() > start && cn.o.b.view_of()[start] == '-'
     cx.tick()
-    ran(srv, cx, cn, full, sp, cx.c.us - started, failed, a)
+    ran(srv, cx, cn, full, sp, cx.c.us - started - cx.skew, failed, a)
 }
 
 /// Honors CLIENT REPLY OFF and SKIP.
@@ -873,6 +878,7 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
         cx.told.clear()
         // Without its line end: a script adds where it happened.
         cx.told.push_bytes(d[0..d.len() - 2])
+        if cn.led && !cx.in_script { cn.faults += 1; cn.fault = "${engine.lower(a.get(0))}: ${std.text.from_utf8_lossy(d[1..d.len() - 2])}" }
     }
     ran(srv, cx, cn, full, sp, cx.clock.us() - from, failed, a)
 }
