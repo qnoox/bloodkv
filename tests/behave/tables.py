@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tables that are keys: everything SQL does with them, everything that keys do, and many who change one at the same time."""
-import json, os, subprocess, sys, tempfile, threading, time
+import base64, json, os, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from rig import Conn, Err, Server, eq, fails, main, until
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else None
@@ -17,6 +17,9 @@ def table(r):
 
 
 def ask(c, q, *params): return table(c.call("SQL", q, *params))
+
+
+def safe(c): eq(c.call("WAITAOF", 1, 0, 5000)[0], 1)
 
 
 def bad(c, q, start="ERR "): fails(c.call("SQL", q), start)
@@ -124,7 +127,7 @@ def test_types():
                 c.call("RENAME", "x", "keep:%d:%d" % (n, k))
         all_of = lambda: [ask(c, 'SELECT count(*), max(COLUMNS(*))::VARCHAR FROM "%s"' % x) for x in sorted(text(c.call("KEYS", "keep:3:*")))]
         was = all_of()
-        s.kill(); s.start(); c = s.conn(True)
+        safe(c); s.kill(); s.start(); c = s.conn(True)
         eq(all_of(), was)
 
 
@@ -148,7 +151,7 @@ def test_as_keys():
         eq(ask(c, json.dumps({"query": "SELECT count(*) FROM sales", "as_of": t})), [[4]])
         eq(ask(c, "SELECT (SELECT count(*) FROM tables('sales', as_of := '%s')), (SELECT count(*) FROM sales)" % t), [[4, 0]])
         h = c.call("HISTORY", "sales"); assert len(h) >= 4, h
-        eq(c.call("REVERT", "sales", t), 1); eq(ask(c, "SELECT count(*) FROM sales"), [[4]])
+        eq(c.call("REVERT", "sales", t), "OK"); eq(ask(c, "SELECT count(*) FROM sales"), [[4]])
         # A database of its own.
         c.call("SELECT", 1); bad(c, "FROM sales", "ERR Catalog Error"); eq(ask(c, "SELECT count(*) FROM tables('sales', db := 0)"), [[4]])
         ask(c, "CREATE TABLE one (a INT)"); c.call("SELECT", 0); eq([x[0] for x in ask(c, "SHOW TABLES")], ["sales"])
@@ -157,7 +160,7 @@ def test_as_keys():
         # The log is written anew, and more comes behind it.
         c.call("BGREWRITEAOF"); ask(c, "INSERT INTO sales (land) VALUES ('y')"); time.sleep(0.3)
         n = ask(c, "SELECT count(*), max(land) FROM sales")
-        s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
+        safe(c); s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
         s.stop(); s.start(); c = s.conn(True); eq(ask(c, "SELECT count(*), max(land) FROM sales"), n)
 
 
@@ -196,7 +199,7 @@ def test_many_at_once():
         for x in r: x.join()
         eq(wrong, []); eq(ask(c, "SELECT count(*), count(DISTINCT (who, n)) FROM t"), [[1600, 320]])
         n = ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t")
-        s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t"), n)
+        safe(c); s.kill(); s.start(); c = s.conn(True); eq(ask(c, "SELECT sum(k)::INT, sum(who * n)::INT FROM t"), n)
         # The small parts have become few.
         v = s.conn(True)
         eq(ask(v, "SELECT count(*) FROM t"), [[1600]]); assert parts(c, "t") < 80, parts(c, "t")
@@ -281,7 +284,30 @@ def test_large():
         eq(ask(c, "UPDATE x SET amount = -1 WHERE id = 150000"), [[1]]); eq(ask(c, "DELETE FROM x WHERE id % 1000 = 999"), [[300]])
         eq(ask(c, "SELECT count(*), min(amount), sum(id)::VARCHAR FROM x"), [[299700, -1, str(sum(i for i in range(300000) if i % 1000 != 999))]])
         eq(ask(c, "COPY (SELECT * FROM x ORDER BY id) TO 'out.parquet'") if c.call("CONFIG", "SET", "sql-write", "yes") == "OK" else [[299700]], [[299700]])
-        s.kill(); s.start(); c = s.conn(True, 60); eq(ask(c, "SELECT count(*), min(amount) FROM x"), [[299700, -1]])
+        safe(c); s.kill(); s.start(); c = s.conn(True, 60); eq(ask(c, "SELECT count(*), min(amount) FROM x"), [[299700, -1]])
+
+
+def web(s, body):
+    q = urllib.request.Request("http://127.0.0.1:%d/sql" % s.port, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    try: return json.load(urllib.request.urlopen(q))
+    except urllib.error.HTTPError as e: return json.load(e)
+
+
+def test_over_http():
+    """What a program that has the engine itself does, like the page: it takes the parts, and brings new ones."""
+    with Server("--enable-debug-command", "yes") as s:
+        c = s.conn(True); ask(c, SALES); ask(c, THREE)
+        eq(web(s, {"query": "SELECT count(*) AS n FROM sales"})["result"]["rows"], [[3]])
+        r = web(s, {"tables": [{"name": "table", "args": ["sales"]}, {"name": "tables", "args": []}, {"name": "table", "args": ["x"]}]})["result"]
+        head = r[0]["rows"][0]; eq(head[:2], ["sales", "table"]); eq(len(r[0]["rows"]), 2); eq(r[0]["rows"][1][3], 3)
+        assert base64.b64decode(r[0]["rows"][1][5]).startswith(b"BKS"); eq([x[0] for x in r[1]["rows"] if x[0]], ["sales"]); eq(r[2]["rows"][0][:2], ["x", "none"])
+        said = lambda *w: base64.b64encode(b"*%d\r\n" % len(w) + b"".join(b"$%d\r\n%s\r\n" % (len(x), x) for x in w)).decode()
+        # A command that is not complete, one that comes too late, and one about something else.
+        assert "error" in web(s, {"commands": said(b"TABLE._CHANGE", b"sales", b"1", b"ADD", b"1", b"3")}); eq(ask(c, "SELECT count(*) FROM sales"), [[3]])
+        assert "Conflict" in web(s, {"commands": said(b"TABLE._CHANGE", b"sales", b"1", b"ADD", b"0")})["error"], web(s, {"commands": said(b"TABLE._CHANGE", b"sales", b"1", b"ADD", b"0")})
+        assert "error" in web(s, {"commands": "%%%"})
+        for x in (said(b"FLUSHALL"), said(b"DEL", b"sales")[:-4], base64.b64encode(b"DEL sales\r\n" * 2).decode()): assert "error" in web(s, {"commands": x})
+        eq(ask(c, "SELECT count(*) FROM sales"), [[3]])
 
 
 def test_from_elsewhere():
@@ -304,6 +330,15 @@ def test_from_elsewhere():
         eq(go("CREATE TABLE y AS SELECT 1 AS a; SELECT count(*) AS n FROM y, sales").splitlines()[-1], "5")
         go("DROP TABLE server.y"); eq(c.call("EXISTS", "y"), 0)
         assert "BEGIN" in go("BEGIN; DELETE FROM sales; COMMIT", bad=True); eq(ask(c, "SELECT count(*) FROM sales"), [[5]])
+        # A view and a WITH of the same name are here as well.
+        eq(go("CREATE VIEW sales AS SELECT 1 AS a; SELECT count(*) AS n FROM sales").splitlines()[-1], "1")
+        eq(go("WITH sales AS (SELECT 1 AS a) SELECT count(*) AS n FROM sales"), "n\n1\n")
+        c.call("CONFIG", "SET", "requirepass", "p")
+        assert "NOAUTH" in go("SELECT * FROM sales", bad=True); eq(go("CREATE TABLE here (a INT); SHOW TABLES").splitlines()[-1], "here")
+    # Nor is a server needed for what is here.
+    go = lambda *a, **k: tool(s.port, *a, **k)
+    eq(go("CREATE TABLE here (a INT); SHOW TABLES").splitlines()[-1], "here"); go("DROP TABLE IF EXISTS nothing")
+    x = go("SELECT * FROM nothing", bad=True); assert "does not exist" in x and "No server was asked" in x, x
 
 
 if __name__ == "__main__": main(globals())
