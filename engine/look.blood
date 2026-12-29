@@ -1,0 +1,187 @@
+/// Looking at many keys as they are at one moment, while commands go on. This is what SQL about live data stands on.
+///
+/// It works as a snapshot does, with a mark of its own in every entry: a key that changes before it has been looked at
+/// puts aside what it was, but only if somebody wants to see it. There is one look at a time; it takes as long as it
+/// takes to copy what is wanted, not as long as the question.
+namespace engine
+
+/// Which keys to look at. `like` is a pattern as for `KEYS`, and empty for all.
+pub struct Want {
+    db: u64
+    like: Vec<u8> = []
+    kind: Option<Kind> = .None  // only these
+    bare: bool = false          // without what is in them
+}
+
+/// Where the look has got to in one shard.
+@derive(Copy) pub struct LookAt { db: u64 = 0, at: u64 = 0, fresh: bool = true }
+
+@derive(Copy, Eq) pub enum Looked { More, Done, Lost }
+
+/// Begins to look at this instant, and gives up one that is still going on. Answers its number.
+pub fn Db.look(db: Db, wants: [Want], ms: i64) -> u64 {
+    let no: u64 = 0
+    std.sync.Mutex.with(db.solo) { mut _x => db.hold_all { mut w =>
+        no = w.held[0][0].look + 1
+        for v in mut w.held {
+            v[0].look = no
+            v[0].wants = std.slice.to_vec(wants)
+            v[0].kept.clear()
+            if ms > v[0].now { v[0].look_ms = ms } else { v[0].look_ms = v[0].now }
+            v[0].open_eyes()
+        }
+    } }
+    no
+}
+
+fn Shard.open_eyes(mut s: Shard) {
+    // As for snapshots: before the count comes round to what old marks say, all are made to say the same.
+    if s.unseen >= 250 { for d in mut s.ks { for e in mut d.ents { e.seen = s.seen } }; s.unseen = 0 }
+    s.unseen += 1
+    s.seen = s.seen.wrapping_add(1)
+    s.looking = true
+    s.refilm()
+}
+
+/// Copies up to about `budget` bytes of what is wanted from a shard to `out`. `Lost` when look `no` is no longer going on.
+pub fn Db.look_some(db: Db, no: u64, shard: u64, mut p: LookAt, budget: u64, mut out: std.bytes.Bytes) -> Looked {
+    let r: Looked = .More
+    db.on(shard) { mut s =>
+        if s.look != no || !s.looking { r = .Lost } else {
+            let stop = out.len() + budget
+            // Keys that nobody wants cost time, too.
+            let left: u64 = 20_000
+            while p.db < s.ks.len() && out.len() < stop && left > 0 {
+                if !s.wanted(p.db) { p.db += 1; p.fresh = true; continue }
+                if p.fresh || p.at > s.ks[p.db].len() { p.at = s.ks[p.db].len(); p.fresh = false }
+                if p.at == 0 { p.db += 1; p.fresh = true; continue }
+                p.at -= 1
+                left -= 1
+                let i = p.at
+                if s.ks[p.db].ents[i].seen == s.seen { continue }
+                s.ks[p.db].ents[i].seen = s.seen
+                s.show(p.db, i, mut out)
+            }
+            if s.kept.len() > 0 { out.push_bytes(s.kept); s.kept.clear() }
+            if p.db == s.ks.len() { s.looked(); s.unseen = 0; r = .Done }
+        }
+    }
+    r
+}
+
+/// Gives a look up, if it is still going on.
+pub fn Db.look_away(db: Db, no: u64) { for i in 0..db.shards() { db.on(i) { mut s => if s.look == no && s.looking { s.looked() } } } }
+
+fn Shard.looked(mut s: Shard) { s.looking = false; s.kept = std.bytes.Bytes.new(); s.wants = []; s.refilm() }
+
+fn Shard.refilm(mut s: Shard) { s.filming = s.snapping || s.looking }
+
+fn Shard.wanted(s: Shard, db: u64) -> bool { for w in s.wants { if w.db == db { return true } }; false }
+
+/// What a key was, for a look that has not got to it yet.
+fn Shard.keep_seen(mut s: Shard, db: u64, i: u64) {
+    let kept = std.mem.take(mut s.kept)
+    s.show(db, i, mut kept)
+    s.kept = move kept
+    s.ks[db].ents[i].seen = s.seen
+}
+
+/// One entry for everybody who wants the key: length, number of the want, kind, expiry, memory, number of items, key, number of cells,
+/// and those. A cell is two texts: field and value of a hash, member and score, id and fields of a message, time and value of a sample.
+fn Shard.show(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
+    let kind = s.ks[db].ents[i].kind
+    let exp = s.ks[db].ents[i].exp
+    if exp != 0 && exp <= s.look_ms { return }
+    for j in 0..s.wants.len() {
+        let w = s.wants[j]
+        if w.db != db || (w.kind.is_some() && w.kind != .Some(kind)) { continue }
+        let key = Keyed.key(s.ks[db].ents[i])
+        if w.like.len() > 0 && !glob(w.like, key, false) { continue }
+        let at = b.len()
+        b.push_u64_le(0)
+        b.push_byte(j.to_u8())
+        b.push_byte(kind_tag(kind))
+        b.push_u64_le(exp.to_u64())
+        push_varint(mut b, s.ks[db].ents[i].size)
+        push_varint(mut b, s.items(db, i))
+        put_bytes(mut b, key)
+        if w.bare { push_varint(mut b, 0) } else { s.show_cells(db, i, mut b) }
+        let n = b.len() - at - 8
+        b.put_u64_le(at, n)
+    }
+}
+
+/// How many items a value has; 1 where that makes no sense.
+fn Shard.items(s: Shard, db: u64, i: u64) -> u64 {
+    let id = s.ks[db].ents[i].id.to_u64()
+    match s.ks[db].ents[i].kind { .List => s.l_len(db, i), .Hash => s.fields(db, i), .Set => s.s_len(db, i), .ZSet => s.z_len(db, i), .Stream => s.streams.items[id].n, .Series => s.series.items[id].n, _ => 1 }
+}
+
+fn Shard.show_cells(s: Shard, db: u64, i: u64, mut b: std.bytes.Bytes) {
+    let id = s.ks[db].ents[i].id.to_u64()
+    match s.ks[db].ents[i].kind {
+        .Str => { push_varint(mut b, 1); put_bytes(mut b, b""); put_bytes(mut b, s.ks[db].ents[i].val()) }
+        .List => { push_varint(mut b, s.l_len(db, i)); s.l_each(db, i, 0, s.l_len(db, i)) { x => put_bytes(mut b, b""); put_bytes(mut b, x) } }
+        .Hash => {
+            let n: u64 = 0
+            s.each_field(db, i) { _f, _v, exp => if exp == 0 || exp > s.look_ms { n += 1 } }
+            push_varint(mut b, n)
+            s.each_field(db, i) { f, v, exp => if exp == 0 || exp > s.look_ms { put_bytes(mut b, f); put_bytes(mut b, v) } }
+        }
+        .Set => { push_varint(mut b, s.s_len(db, i)); s.each_in(db, i) { x => put_bytes(mut b, b""); put_bytes(mut b, x) } }
+        .ZSet => { push_varint(mut b, s.z_len(db, i)); s.each_member(db, i) { m, x => put_bytes(mut b, m); push_varint(mut b, 8); b.push_u64_le(x.to_bits()) } }
+        .Json => {
+            let t = std.bytes.Bytes.new()
+            let d = s.docs.items[id]
+            d.write(d.root, mut t, Style { indent: [], line: [], space: [] }, 0)
+            push_varint(mut b, 1)
+            put_bytes(mut b, b"")
+            put_bytes(mut b, t)
+        }
+        .Stream => {
+            push_varint(mut b, s.streams.items[id].n)
+            for k in s.streams.items[id].b { for j in 0..k.ids.len() { push_varint(mut b, 16); put_sid(mut b, k.ids[j]); put_bytes(mut b, k.vals[j]) } }
+        }
+        .Series => {
+            push_varint(mut b, s.series.items[id].n)
+            s.series.items[id].each(Ask {}, 0, std.u64.MAX, false) { x => push_varint(mut b, 8); b.push_u64_le(x.ts); push_varint(mut b, 8); b.push_u64_le(x.v.to_bits()); true }
+        }
+        _ => push_varint(mut b, 0)
+    }
+}
+
+/// Where something lies in what a look has copied.
+@derive(Copy) pub struct Stretch { at: u64, len: u64 }
+
+/// A key as it was. Its cells are read with `cell`, from `at` on.
+@derive(Copy) pub struct Shown { want: u64, kind: Kind, exp: i64, size: u64, items: u64, key: Stretch, cells: u64, at: u64 }
+
+/// The next one in what a look has copied. Nothing at the end.
+pub fn next_shown(d: [u8], mut at: u64) -> Option<Shown> {
+    if at + 8 > d.len() { return .None }
+    let end = at + 8 + std.bytes.load_u64_le(d, at)
+    let p = at + 8
+    let want = d[p].to_u64()
+    let kind = tag_kind(d[p + 1]) ?? return .None
+    p += 2
+    let exp = take_u64(d, mut p).to_i64()
+    let size = read_varint(d, mut p)
+    let items = read_varint(d, mut p)
+    let key = stretch_of(d, mut p)
+    let cells = read_varint(d, mut p)
+    at = end
+    .Some(Shown { want, kind, exp, size, items, key, cells, at: p })
+}
+
+fn stretch_of(d: [u8], mut at: u64) -> Stretch { let n = take_bytes(d, mut at).len(); Stretch { at: at - n, len: n } }
+
+/// The next cell of a key.
+pub fn cell(d: [u8], mut at: u64) -> (Stretch, Stretch) { let a = stretch_of(d, mut at); let b = stretch_of(d, mut at); (a, b) }
+
+/// The fields of a message in a stream, from the second text of its cell: names and values in turn.
+pub fn message_fields(d: [u8], x: Stretch, mut out: Vec<Stretch>) {
+    out.clear()
+    let at = x.at
+    let n = read_varint(d, mut at)
+    for _ in 0..n { out.push(stretch_of(d, mut at)) }
+}
