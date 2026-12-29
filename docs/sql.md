@@ -130,4 +130,10 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - An expression or a query can be nested 500 deep, in DuckDB 1000.
 - `0xFF` and `0b101` are numbers.
 - Both ways to write a lambda work: `lambda x: x + 1` and `x -> x + 1`.
+- Time zones are UTC and fixed offsets (`+02:00`, `Etc/GMT-2`), and names such as `Europe/Berlin` if the system knows them.
+- `hash(x)` gives other numbers, `version()` says BloodKV, and `current_setting` always gives text. `random()` and `uuid()` are not for secrets.
+- The format of `strftime` and `strptime` and separators may be columns, not only constants.
+- `avg` of intervals spreads the last microseconds, too. Which of several equal rows `arg_max(x, y, n)` takes can differ, and so can the order that `list_distinct` gives.
+- `damerau_levenshtein` refuses texts whose lengths multiply to more than 100 million.
+- Also not there: `VARIANT`, `GEOMETRY`, collations by language, and `pg_sleep`, with which a question could hold a thread for nothing.
 - Not there, and said so: triggers, secure views, extensions, `PARTITIONED BY` and `SORTED BY` for tables, `ALTER SEQUENCE`, `ALTER SCHEMA`, `DROP CONSTRAINT`, `ASOF SEMI` and `ASOF ANTI` joins.
