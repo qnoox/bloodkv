@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
 runs twice, once with io_uring and once with plain polling."""
-import json, math, os, random, re, signal, socket, threading, time, urllib.request
+import json, math, os, random, re, signal, socket, sys, threading, time, urllib.request
 import rig
 from rig import Err, eq, fails, main, until
 
