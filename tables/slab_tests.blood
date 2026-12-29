@@ -1,0 +1,145 @@
+namespace tables
+
+const SL_PLAIN: [Kind; 29] = [.Bool, .I8, .I16, .I32, .I64, .I128, .U8, .U16, .U32, .U64, .U128, .F32, .F64, .Decimal, .Text, .Json, .Blob, .Bits, .Uuid, .Date, .Time, .TimeNs, .TimeTz, .StampS, .StampMs, .Stamp, .StampNs, .StampTz, .Interval]
+
+fn sl_some_type(mut d: PqDice, deep: u64) -> Type {
+    let k = d.roll(if deep == 0 { 30 } else { 36 })
+    if k < 29 { let t = of(SL_PLAIN[k]); if t.kind == .Decimal { t.width = (1 + d.roll(38)).to_u8(); t.scale = d.roll(t.width.to_u64() + 1).to_u8() }; return t }
+    if k == 29 { return Type { kind: .Enum, names: ["low", "", "very high"] } }
+    match k {
+        30 | 31 => list(sl_some_type(mut d, deep - 1))
+        32 => Type { kind: .Array, size: 1 + d.roll(4), kids: [sl_kid(mut d, "", deep)] }
+        33 => map(sl_some_type(mut d, 0), sl_some_type(mut d, deep - 1))
+        34 => record([sl_kid(mut d, "a", deep), sl_kid(mut d, "b c", deep)])
+        _ => Type { kind: .Union, kids: [sl_kid(mut d, "x", deep), sl_kid(mut d, "y", deep)] }
+    }
+}
+fn sl_kid(mut d: PqDice, name: str, deep: u64) -> Field { Field { name: name.clone(), type: sl_some_type(mut d, deep - 1) } }
+@overflow(wrap)
+fn sl_some_value(mut d: PqDice, t: Type, whole: bool) -> Value {
+    if !whole && d.roll(5) == 0 { return .Null }
+    match t.kind {
+        .List => { let v: Vec<Value> = []; for _ in 0..d.roll(4) { v.push(sl_some_value(mut d, t.kids[0].type, false)) }; .Many { v: move v } }
+        .Array => { let v: Vec<Value> = []; for _ in 0..t.size { v.push(sl_some_value(mut d, t.kids[0].type, false)) }; .Many { v: move v } }
+        .Map => { let v: Vec<Value> = []; for _ in 0..d.roll(3) { v.push(.Many { v: [sl_some_value(mut d, t.kids[0].type, true), sl_some_value(mut d, t.kids[1].type, false)] }) }; .Many { v: move v } }
+        .Struct => .Many { v: [sl_some_value(mut d, t.kids[0].type, false), sl_some_value(mut d, t.kids[1].type, false)] }
+        .Union => { let k = d.roll(2); .Many { v: [.Int { v: k.to_i64() }, sl_some_value(mut d, t.kids[k].type, false)] } }
+        .TimeTz => .Int { v: time_tz(d.roll(86_400_000_000).to_i64(), d.roll(1000).to_i64() * 60 - 30_000) }
+        .Interval => .Wide { v: span3(d.roll(100).to_i32(), d.roll(100).to_i32() - 50, d.roll(1 << 40).to_i64()) }
+        _ => match t.store() {
+            .Ints => { let (low, high) = sl_range(t); let top = if t.kind == .Date { 1_000_000u64 } else if low < -1_000_000_000_000_000 { 1_000_000_000_000 } else { high.to_u64() - std.num.max(low, 0).to_u64() + 1 }; .Int { v: std.num.max(low, 0) + (if d.roll(3) == 0 { d.roll(std.num.min(top, 3)) } else { d.roll(top) }).to_i64() } }
+            .Wides => .Wide { v: match t.kind { .U64 => Wide { hi: 0, lo: d.roll(1 << 50) << 10 }, .Decimal => wide(d.roll(100_000_000_000_000_000).to_i64() - 5000), _ => Wide { hi: (d.roll(1 << 50) << 13).to_i64() - (1i64 << 60), lo: d.roll(1 << 50) << 14 } } }
+            .Reals => .Real { v: if t.kind == .F32 { (d.roll(1_000_000).to_f64() / 7.0).to_f32().to_f64() } else { d.roll(1_000_000).to_f64() / 7.0 } }
+            _ => .Text { v: match t.kind {
+                .Bits => { let v: Vec<u8> = []; for _ in 0..1 + d.roll(20) { v.push('0' + d.roll(2).to_u8()) }; v }
+                .Json => std.bytes.of_str("{\"a\":[${d.roll(100)},null]}")
+                .Blob => pq_stuff(mut d, d.roll(30), 1)
+                _ => std.bytes.of_str(["", "word", "zwölf Boxkämpfer", "a longer text that comes up again and again", "${d.roll(1000)}"][d.roll(5)])
+            } }
+        }
+    }
+}
+/// `n` rows of anything, written in batches of any size.
+fn sl_made(mut d: PqDice, fields: [Field], n: u64, f: Format, mut told: Vec<str>) -> Vec<u8> fails { Trouble } {
+    let s = Shelf.new()
+    let file = s.put([])
+    let done = provide { Files.Memory(s) } { try {
+        let w = Writer.open(file, f, Options {})?
+        w.sheet(Sheet { fields: fields.to_vec() })?
+        let left = n
+        while left > 0 {
+            let k = std.num.min(left, 1 + d.roll(700))
+            let b = Batch.new(fields)
+            for _ in 0..k { for c in mut b.cols { let t = c.type.clone(); c.put(sl_some_value(mut d, t, false)) } }
+            b.n = k
+            sl_tell(b, mut told)
+            w.add(b)?
+            left -= k
+        }
+        w.finish()?
+    } }
+    let r = s.get(file)
+    s.close()
+    done?
+    r
+}
+fn sl_tell(b: Batch, mut told: Vec<str>) {
+    let o = std.bytes.Bytes.new()
+    for i in 0..b.n { o.clear(); for c in b.cols { if c.is_null(i) { o.push_bytes(b"-") } else { c.show(i, mut o) }; o.push_byte('|') }; told.push(std.text.from_utf8_lossy(o)) }
+}
+fn sl_seen(d: [u8], f: Format, want: [u64], numbers: bool) -> (Vec<Field>, Vec<str>) fails { Trouble } {
+    let s = Shelf.new()
+    let file = s.put(d)
+    let told: Vec<str> = []
+    let fields: Vec<Field> = []
+    let done = provide { Files.Memory(s) } { try {
+        let o = Options {}
+        if numbers { o.v.push((PQ_ROW_NUMBER, .Int { v: 1 })) }
+        let t = sheets(file, f, o)?
+        fields = t[0].fields.clone()
+        let r = Reader.open(file, f, t[0], o)?
+        let some: Vec<Field> = []
+        for i in want { if i >= fields.len() { fail sl_bad("it has other columns") }; some.push(fields[i].clone()) }
+        let b = Batch.new(some)
+        for p in 0..r.parts() { r.seek(p)?; while r.next(want, [], mut b)? { sl_tell(b, mut told) } }
+    } }
+    s.close()
+    done?
+    (move fields, move told)
+}
+
+test "a few rows of any types come back as they were" {
+    let d = PqDice {}
+    for round in 0..150u64 {
+        let fields: Vec<Field> = []
+        for i in 0..1 + d.roll(6) { fields.push(Field { name: "$i", type: sl_some_type(mut d, 3) }) }
+        let n = if round % 10 == 0 { 2000 + d.roll(4000) } else { d.roll(60) }
+        let told: Vec<str> = []
+        let v = sl_made(mut d, fields, n, .Slab, mut told)?
+        assert part_format(v) == .Slab
+        let every: Vec<u64> = []
+        for i in 0..fields.len() { every.push(i) }
+        let (f, got) = sl_seen(v, .Slab, every, false) catch { Trouble { msg } => { let all = record(fields).text(); assert "$msg $all" == ""; return } }
+        assert f == fields && got == told
+        // One column alone, and the number of the row.
+        let (_, two) = sl_seen(v, .Slab, [fields.len(), fields.len() - 1], true)?
+        assert two.len() == n
+        for i in 0..n { assert two[i].starts_with("$i|") && told[i].ends_with(two[i]["$i|".len()..two[i].len()]) }
+    }
+}
+
+test "what may go into Parquet comes back as it was" {
+    let d = PqDice {}
+    let n: u64 = 0
+    while n < 250 {
+        let t = sl_some_type(mut d, 3)
+        if !in_parquet(t) { continue }
+        n += 1
+        let fields = [Field { name: "0", type: move t }]
+        let told: Vec<str> = []
+        let v = sl_made(mut d, fields, 1 + d.roll(300), .Parquet, mut told)?
+        let (f, got) = sl_seen(v, .Parquet, [0], false)?
+        assert "${f[0].type.text()}" == "${fields[0].type.text()}"
+        assert f == fields && got == told
+    }
+}
+
+test "a broken part does no harm" {
+    let d = PqDice {}
+    let failed: u64 = 0
+    for i in 0..400u64 {
+        let fields: Vec<Field> = []
+        for i in 0..1 + d.roll(4) { fields.push(Field { name: "$i", type: sl_some_type(mut d, 2) }) }
+        let told: Vec<str> = []
+        let good = sl_made(mut d, fields, d.roll(30), .Slab, mut told)?
+        let every: Vec<u64> = []
+        for i in 0..fields.len() { every.push(i) }
+        for _ in 0..40 {
+            let v = good.clone()
+            for _ in 0..1 + d.roll(3) { let k = if d.roll(2) == 0 { d.roll(v.len()) } else { d.roll(std.num.min(v.len(), 40)) }; v[k] = if d.roll(2) == 0 { d.roll(256).to_u8() } else { v[k] ^ (1u8 << d.roll(8).to_u8()) } }
+            if d.roll(6) == 0 { v.truncate(d.roll(v.len())) }
+            if (try sl_seen(v, .Slab, every, false)).is_err() { failed += 1 }
+        }
+    }
+    assert failed > 3000
+}
