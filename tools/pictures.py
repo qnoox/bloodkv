@@ -212,7 +212,7 @@ def notebook():
     """Text, questions and charts in one plain .sql file."""
     with Server() as s:
         browser("""for (const scheme of ["light", "dark"]) {
-    const p = await see(a[0] + "/#sql", 1280, 1060, scheme);
+    const p = await see(a[0] + "/#sql", 1080, 1110, scheme);
     await p.setInputFiles("#b-file", a[2]); await p.getByRole("button", { name: "Run all" }).click();
     await p.locator("#b-note td", { hasText: "espresso" }).waitFor(); await rest(900);
     await p.screenshot({ path: `${a[1]}/notebook-${scheme}.png` }); }""", f"http://127.0.0.1:{s.port}", OUT, os.path.join(ROOT, "examples/coffee.sql"))
@@ -254,16 +254,16 @@ def workbench():
         browser("""const [url, out, board, ...files] = a;
   const ask = async (p, q, says) => { await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); await p.locator("#b-state", { hasText: says }).waitFor(); };
   await Promise.all(["light", "dark"].map(async (scheme) => {
-    const p = await see(url + "/#sql", 1280, 760, scheme), shot = async (name) => { await p.mouse.move(5, 750); await rest(700); await p.screenshot({ path: `${out}/${name}-${scheme}.png` }); };
+    const p = await see(url + "/#sql", 1080, 770, scheme), shot = async (name) => { await p.mouse.move(5, 750); await rest(700); await p.screenshot({ path: `${out}/${name}-${scheme}.png` }); };
     await p.setInputFiles("#b-file", files); await p.locator("#b-state", { hasText: "rows" }).waitFor(); await rest(800);
     await ask(p, `-- A CSV file and an Excel sheet
 SELECT s.sold, s.city, s.drink, c.origin, s.cups, s.paid,
        round(s.paid - s.cups * c.cost, 2) AS earned
 FROM 'sales.csv' s
 JOIN 'costs.xlsx' c USING (drink)
-ORDER BY earned DESC, sold;`, "60,000 rows"); await shot("files");
+ORDER BY s.sold;`, "60,000 rows"); await shot("files");
     await ask(p, `FROM 'sales.csv';`, "60,000 rows"); await p.click('#b-looks button[value="overview"]'); await rest(1500); await shot("overview");
-    await p.setInputFiles("#b-file", board); await p.locator("#b-board svg.chart").nth(1).waitFor(); await p.locator("#b-board td", { hasText: "ada" }).waitFor(); await shot("figures"); }));""",
+    await p.setViewportSize({ width: 1180, height: 1060 }); await p.setInputFiles("#b-file", board); await p.locator("#b-board svg.chart").nth(1).waitFor(); await p.locator("#b-board td", { hasText: "ada" }).waitFor(); await shot("figures"); }));""",
                 f"http://127.0.0.1:{s.port}", OUT, d + "/cafes.board.json", *files)
 
 

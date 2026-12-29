@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="#a-look-around">A look around</a> ·
   <a href="#start">Start</a> ·
   <a href="#any-language">Any language</a> ·
   <a href="#what-is-in-it">What is in it</a> ·
@@ -48,6 +49,46 @@ BloodKV is a database in one file. Every Redis client can talk to it, and so can
 
 > [!IMPORTANT]
 > **Help is wanted!** BloodKV is young, and there is more to do than one pair of hands can. Ten minutes are enough to be of use, and much of it needs no code: [here is what you could do](#help-wanted).
+
+## A look around
+
+The dashboard is part of the binary: start the server, and open <http://localhost:6379> in a browser. Or `bloodkv open sales.csv`, and look at a file without any server.
+
+**Ask files and live keys in SQL, and see the answer as a chart:**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sql-dark.png">
+  <img src="docs/images/sql-light.png" alt="The workbench: files and keys on the left, a question in SQL, and its answer as a chart">
+</picture>
+
+<table>
+<tr>
+<td width="50%" valign="top"><a href="docs/images/files-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.png">
+  <img src="docs/images/files-light.png" alt="A question in SQL that joins a CSV file with an Excel sheet, and its answer: 60,000 rows">
+</picture></a><br><b>Files are tables</b><br>Drop CSV, Parquet, JSON, Excel, OpenDocument or DuckDB files on the page, and join one with another, or with your keys. They stay on your computer: an engine within the page reads them.</td>
+<td width="50%" valign="top"><a href="docs/images/overview-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview-light.png" alt="For every column its type, how many different values and gaps it has, and how they are spread">
+</picture></a><br><b>What is in it?</b><br>One click, and every column shows its range, its gaps, and how its values are spread, over all rows.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><a href="docs/images/notebook-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/notebook-dark.png">
+  <img src="docs/images/notebook-light.png" alt="A notebook: a text, a number, and a question in SQL with a chart of what sells month by month">
+</picture></a><br><b>Notebooks</b><br>Text, questions and charts on one page. A notebook is a plain <code>.sql</code> file, and also runs on the command line.</td>
+<td width="50%" valign="top"><a href="docs/images/figures-light.png"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/figures-dark.png">
+  <img src="docs/images/figures-light.png" alt="A board with two numbers, a chart over months, one by city, and a table of the best guests that comes from live keys">
+</picture></a><br><b>Boards</b><br>The figures that you look at every morning, from files and from live keys, fresh every few seconds.</td>
+</tr>
+</table>
+
+**Or without opening anything:** the same questions on the command line, and any answer into a file of any of these kinds.
+
+![Three questions on the command line: a CSV file joined with an Excel sheet, a folder of JSON files turned into Parquet, and the keys of a running server.](docs/images/ask.svg)
+
+There is more to see: [the past of a key, the console, and what the server is up to](#what-is-in-it).
 
 ## Start
 
@@ -201,19 +242,7 @@ JOIN hashes('user:*') u ON u.key = 'user:' || s.customer
 GROUP BY ALL ORDER BY sold DESC;
 ```
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sql-dark.png">
-  <img src="docs/images/sql-light.png" alt="The workbench: files and keys on the left, a question in SQL, and its answer as a chart">
-</picture>
-
-Files that you drop there are read by an engine within the page: they stay on your computer.
-
-**Notebooks** are plain `.sql` files: text, questions and charts on one page, which also run as a whole on the command line. Try `bloodkv open examples/coffee.sql`.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/notebook-dark.png">
-  <img src="docs/images/notebook-light.png" alt="A notebook: a text, a number, and a question in SQL with a chart of what sells month by month">
-</picture>
+**Notebooks** are plain `.sql` files: text, questions and charts on one page, which also run as a whole on the command line. Try `bloodkv open examples/coffee.sql`. [This is what it looks like.](#a-look-around)
 
 **A dashboard,** part of the binary, with a timeline next to every key:
 

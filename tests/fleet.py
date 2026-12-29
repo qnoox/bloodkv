@@ -27,9 +27,10 @@ TAKEN = set()
 
 
 def free_port():
-    """One where the port for the other members, 10000 above, is free as well."""
+    """One where the port for the other members, 10000 above, is free as well. Whatever the seed is: two runs side by side
+    must not take the same ones."""
     while True:
-        p = random.randrange(20000, 32000)
+        p = random.SystemRandom().randrange(20000, 32000)
         if p in TAKEN: continue
         try:
             for x in (p, p + 10000):
