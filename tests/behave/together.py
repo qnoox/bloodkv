@@ -104,6 +104,22 @@ def test_waiting_to_move_is_waiting_for_the_source(r):
     eq((w.read(), r.call("LRANGE", "to", 0, -1)), (b"2", [b"1", b"2"]))
 
 
+def test_who_waited_hears_the_answer_first(r):
+    """That it changed something it has a copy of comes after it, however long the wait was."""
+    other = beside(r)
+    r.call("HELLO", 3)
+    r.call("CLIENT", "TRACKING", "ON")
+    for safe in ("everysec", "always"):
+        r.call("CONFIG", "SET", "appendfsync", safe)
+        r.call("RPUSH", "to", 1)
+        r.call("LRANGE", "to", 0, -1)
+        r.send("BLMOVE", "from", "to", "LEFT", "LEFT", 0)
+        until(lambda: b" cmd=blmove" in other.call("CLIENT", "LIST"))
+        other.call("RPUSH", "from", "x")
+        eq(heard(r, 2), [b"x", [b"invalidate", [b"to"]]])
+    r.call("CLIENT", "TRACKING", "OFF")
+
+
 def test_who_read_what_of_a_stream_makes_no_copy_stale(r):
     other = beside(r)
     other.call("XADD", "s", "1-1", "f", "v")

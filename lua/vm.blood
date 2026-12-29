@@ -41,7 +41,7 @@ struct VmState {
     pub max_tables: u64
     pub rng: std.rand.Rng
     pub error_val: Option<Val>
-    pub last_nil: Option<NilFieldHint>
+    pub blame: u8 = 0     // the error on its way up is about a value the instruction found: 1 the last one, 2 the one before
     pub output: Vec<str>
     pub output_bytes: u64
     pub last_chunk_hash: u64
@@ -91,25 +91,14 @@ priv fn VmState.push_val(mut vm: VmState, v: Val) fails { LuaErr } {
     vm.stack.push(v)
 }
 
-priv fn VmState.clear_nil_hint_from(mut vm: VmState, stack_length: u64) {
-    if vm.last_nil is .Some(hint) {
-        if hint.slot >= stack_length {
-            vm.last_nil = .None
-        }
-    }
-}
-
 fn VmState.truncate_stack(mut vm: VmState, new_length: u64) {
     vm.stack.truncate(new_length)
-    vm.clear_nil_hint_from(new_length)
 }
 
 priv fn VmState.pop_val(mut vm: VmState) -> Val fails { LuaErr } {
-    let value = try { vm.stack.pop()? } catch {
+    try { vm.stack.pop()? } catch {
         std.NotFound => fail runtime_err("internal VM error: stack underflow"),
     }
-    vm.clear_nil_hint_from(vm.stack.len())
-    value
 }
 
 fn VmState.close_upvals(mut vm: VmState, abs_slot: u64) {
@@ -233,7 +222,7 @@ priv fn VmState.get_mm_comp(
 
 priv fn get_table(mut vm: VmState, obj_in: Val, key: Val) -> Val needs { Host } fails { LuaErr } {
     let obj: Val = obj_in
-    for _ in 0..MAX_META_CHAIN {
+    for depth in 0..MAX_META_CHAIN {
         let is_tbl: bool = false
         if obj is .Table(tid) {
             is_tbl = true
@@ -247,6 +236,7 @@ priv fn get_table(mut vm: VmState, obj_in: Val, key: Val) -> Val needs { Host } 
             if is_tbl {
                 return .Nil
             }
+            if depth == 0 { vm.blame = 1 }
             fail runtime_err("attempt to index a ${value_type_name(obj)} value")
         }
         if mm is .Closure(_) || mm is .Native(_) {
@@ -264,7 +254,7 @@ priv fn VmState.set_table(
     val: Val,
 ) needs { Host } fails { LuaErr } {
     let obj: Val = obj_in
-    for _ in 0..MAX_META_CHAIN {
+    for depth in 0..MAX_META_CHAIN {
         if obj is .Table(tid) {
             let raw: Val = table_rawget(mut vm, tid, key)?
             if !(raw is .Nil) {
@@ -278,6 +268,7 @@ priv fn VmState.set_table(
                 table_rawset(mut vm, tid, key, val)?
                 return
             }
+            if depth == 0 { vm.blame = 1 }
             fail runtime_err("attempt to index a ${value_type_name(obj)} value")
         }
         if mm is .Closure(_) || mm is .Native(_) {
@@ -333,6 +324,7 @@ priv fn VmState.arith(
     let mm: Val = vm.get_mm_bin(a, b, arith_metamethod(op))?
     if mm is .Nil {
         let bad: Val = if ax is .None { a } else { b }
+        vm.blame = if ax is .None { 2 } else { 1 }
         fail runtime_err("attempt to perform arithmetic on a ${value_type_name(bad)} value")
     }
     call_for_one(mut vm, mm, [a, b])?
@@ -388,6 +380,7 @@ priv fn VmState.concat(mut vm: VmState, a: Val, b: Val) -> Val needs { Host } fa
     let mm: Val = vm.get_mm_bin(a, b, "__concat")?
     if mm is .Nil {
         let tn: str = value_type_name(if !a_ok { a } else { b })
+        vm.blame = if !a_ok { 2 } else { 1 }
         fail runtime_err("attempt to concatenate a $tn value")
     }
     call_for_one(mut vm, mm, [a, b])?
@@ -501,7 +494,6 @@ fn VmState.place_results(
 priv fn VmState.move_stack_to(mut vm: VmState, dst: u64, src: u64, count: u64, total: u64) {
     vm.stack.copy_within(dst, src, count)
     vm.stack.truncate(dst + count)
-    vm.clear_nil_hint_from(dst)
     for _ in count..total {
         vm.stack.push(.Nil)
     }
@@ -687,6 +679,7 @@ priv fn VmState.resolve_call_target(
     mut vm: VmState,
     fn_slot: u64,
     argc: u64,
+    by_code: bool,
 ) -> (CallTarget, u64) fails { LuaErr } {
     let callee = vm.stack[fn_slot]
     let receivers: Vec<Val> = []
@@ -697,17 +690,8 @@ priv fn VmState.resolve_call_target(
             budget_charge_steps(mut vm.budget, 1)?
             let metamethod = vm.get_mm(callee, "__call")?
             if metamethod is .Nil {
-                if depth == 0 && callee is .Nil {
-                    if vm.last_nil is .Some(hint) {
-                        if hint.slot == fn_slot && hint.frame == vm.frames.len() {
-                            let raw = vm.strings[hint.field.to_u64()]
-                            let field_name = decode_utf8_bounded(raw, MAX_FIELD_ERR_BYTES)
-                            vm.last_nil = .None
-                            fail runtime_err("attempt to call field '$field_name' (a nil value)")
-                        }
-                    }
-                }
-                fail runtime_err("attempt to call a ${value_type_name(callee)} value")
+                if by_code { vm.blame = 1 }
+                fail runtime_err("attempt to call a ${value_type_name(if depth == 0 { callee } else { receivers[0] })} value")
             }
             budget_charge_mem(mut vm.budget, 16)?
             receiver_bytes += 16
@@ -743,7 +727,6 @@ priv fn VmState.resolve_call_target(
             vm.stack[fn_slot + 1 + index] = receivers[extra - 1 - index]
         }
         vm.stack[fn_slot] = callee
-        vm.clear_nil_hint_from(fn_slot)
         (found, total_args)
     }
     if receiver_bytes > 0 {
@@ -757,12 +740,13 @@ priv fn VmState.enter_call(
     argc: u64,
     retc: u16,
     mode: CallMode,
+    by_code: bool,
 ) needs { Host } fails { LuaErr } {
     let fn_slot = vm.stack.len() - argc - 1
     let (target, total_args): (CallTarget, u64) = match vm.stack[fn_slot] {
         .Native(native) => (.Native(native), argc),
         .Closure(closure_id) => (.Closure(closure_id), argc),
-        .Nil | .Bool | .Num | .Str | .Table | .Thread => vm.resolve_call_target(fn_slot, argc)?,
+        .Nil | .Bool | .Num | .Str | .Table | .Thread => vm.resolve_call_target(fn_slot, argc, by_code)?,
     }
     match target {
         .Native(native) => vm.call_native_at(native, 0, fn_slot, total_args, retc, mode)?,
@@ -814,7 +798,7 @@ priv fn VmState.run_call(mut vm: VmState, fn_slot: u64, argc: u64) needs { Host 
     if by_native { vm.sync_at = target_depth }
     vm.host_depth += 1
     let run_res: Result<(), LuaErr> = try {
-        vm.enter_call(argc, 0, .Normal)?
+        vm.enter_call(argc, 0, .Normal, false)?
         if vm.frames.len() > target_depth {
             vm.run_until(target_depth)?
         }
@@ -884,22 +868,6 @@ priv fn pcall_sync(
     }
 }
 
-priv fn VmState.record_nil_field(mut vm: VmState, val: Val, key: Val) {
-    if val is .Nil {
-        if key is .Str(ks) {
-            vm.last_nil = .Some(NilFieldHint {
-                slot: vm.stack.len(),
-                frame: vm.frames.len(),
-                field: ks,
-            })
-        }
-    } else if vm.last_nil is .Some(hint) {
-        if hint.slot == vm.stack.len() {
-            vm.last_nil = .None
-        }
-    }
-}
-
 priv fn VmState.return_top(mut vm: VmState, n: u64) fails { LuaErr } {
     let (dst, retc) = vm.pop_frame()?
     let start: u64 = vm.stack.len() - n
@@ -920,24 +888,6 @@ priv fn line_of(vm: VmState, level: u64) -> u32 {
     let at = vm.frames[f].pc
     let p = vm.frames[f].proto.to_u64()
     if at == 0 || at > vm.protos[p].lines.len() { 0 } else { vm.protos[p].lines[at - 1] }
-}
-
-/// "attempt to index a nil value" says little: names what was nil, from the instruction before.
-priv fn named(vm: VmState, msg: str) -> str {
-    if !msg.starts_with("attempt to index a ") || vm.frames.len() == 0 { return msg.clone() }
-    let f = vm.frames.len() - 1
-    let at = vm.frames[f].pc
-    let p = vm.frames[f].proto.to_u64()
-    if at < 2 || at > vm.protos[p].code.len() || !(vm.protos[p].code[at - 1] is .GetField(_)) { return msg.clone() }
-    let (what, c) = match vm.protos[p].code[at - 2] {
-        .GetField(c) => ("field", c)
-        .GetGlobal(c) => ("global", c)
-        _ => return msg.clone()
-    }
-    let .Str(id) = vm.protos[p].consts[c] else { return msg.clone() }
-    let name = std.text.from_utf8_lossy(vm.strings[id.to_u64()])
-    let d: [u8] = msg
-    "attempt to index $what '$name' (${std.text.from_utf8_lossy(d[17..d.len()])})"
 }
 
 /// `name:line: ` of the code `level` calls up, as messages begin; nothing where that is a built-in function
@@ -973,10 +923,11 @@ fn VmState.mark_place(mut vm: VmState, level: u64) {
 
 /// Says in the error where it happened, unless it does already.
 priv fn VmState.placed_err(mut vm: VmState, move e: LuaErr) -> LuaErr {
+    if vm.blame != 0 { e.msg = vm.with_name(e.msg); vm.blame = 0 }
     if vm.chunk_name.is_empty() || vm.placed { return e }
     vm.mark_place(1)
     if vm.error_val is .Some(_) || !(e.kind is .Runtime) { return e }
-    LuaErr { kind: e.kind, msg: "${place(vm, 1)}${named(vm, e.msg)}" }
+    LuaErr { kind: e.kind, msg: "${place(vm, 1)}${e.msg}" }
 }
 
 /// Runs until only `target_depth` frames are left. An error ends the coroutines above that one after the
@@ -1108,14 +1059,12 @@ priv fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails
                 let obj: Val = vm.pop_val()?
                 let key: Val = vm.protos[pi].consts[ci.to_u64()]
                 let v: Val = get_table(mut vm, obj, key)?
-                vm.record_nil_field(v, key)
                 vm.push_val(v)?
             },
             .SelfCall(ci) => {
                 let obj: Val = vm.pop_val()?
                 let key: Val = vm.protos[pi].consts[ci.to_u64()]
                 let method: Val = get_table(mut vm, obj, key)?
-                vm.record_nil_field(method, key)
                 vm.push_val(method)?
                 vm.push_val(obj)?
             },
@@ -1170,6 +1119,7 @@ priv fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails
                     let mm: Val = vm.get_mm(a, "__unm")?
                     if mm is .Nil {
                         let tn: str = value_type_name(a)
+                        vm.blame = 1
                         fail runtime_err("attempt to perform arithmetic on a $tn value")
                     }
                     vm.push_val(call_for_one(mut vm, mm, [a, a])?)?
@@ -1187,7 +1137,7 @@ priv fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails
                         let n: u64 = table_rawlen(mut vm, tid)?
                         vm.push_val(.Num(n.to_f64()))?
                     },
-                    _ => fail runtime_err("attempt to get length of a ${value_type_name(a)} value"),
+                    _ => { vm.blame = 1; fail runtime_err("attempt to get length of a ${value_type_name(a)} value") },
                 }
             },
             .Eq => {
@@ -1245,12 +1195,12 @@ priv fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails
                     let _ = vm.pop_val()?
                 }
             },
-            .Call { argc, retc } => vm.enter_call(argc.to_u64(), retc, .Normal)?,
+            .Call { argc, retc } => vm.enter_call(argc.to_u64(), retc, .Normal, true)?,
             .CallOpen { fixed, retc } => {
-                vm.enter_call(fixed.to_u64() + vm.last_ret, retc, .Normal)?
+                vm.enter_call(fixed.to_u64() + vm.last_ret, retc, .Normal, true)?
             },
-            .TailCall(argc) => vm.enter_call(argc.to_u64(), 0, .Tail)?,
-            .TailCallOpen(fixed) => vm.enter_call(fixed.to_u64() + vm.last_ret, 0, .Tail)?,
+            .TailCall(argc) => vm.enter_call(argc.to_u64(), 0, .Tail, true)?,
+            .TailCallOpen(fixed) => vm.enter_call(fixed.to_u64() + vm.last_ret, 0, .Tail, true)?,
             .Return(count) => vm.return_top(count.to_u64())?,
             .ReturnOpen(fixed) => vm.return_top(fixed.to_u64() + vm.last_ret)?,
             .Vararg(retc) => {
@@ -1364,6 +1314,8 @@ priv fn empty_proto() -> LoadedProto {
         consts: [],
         upvals: [],
         lines: [],
+        vars: [],
+        upval_names: [],
         source: .None,
     }
 }
@@ -1828,7 +1780,6 @@ priv fn collect_running(mut vm: VmState) -> u64 {
     for v in vm.stack { marks.value(v) }
     for v in vm.kept { marks.value(v) }
     vm.err_source = .None
-    if vm.last_nil is .Some(hint) { marks.str_id(hint.field) }
     for f in vm.frames { marks.frame(f) }
     marks.drain(vm)
 
@@ -1895,7 +1846,6 @@ priv fn collect_running(mut vm: VmState) -> u64 {
         for i in 0..vm.stack.len() { vm.stack[i] = r.value(vm.stack[i]) }
         for i in 0..vm.kept.len() { vm.kept[i] = r.value(vm.kept[i]) }
     }
-    if vm.last_nil is .Some(hint) { vm.last_nil = .Some(NilFieldHint { slot: hint.slot, frame: hint.frame, field: r.str_r[hint.field.to_u64()] }) }
     for f in mut vm.frames {
         bytes = std.u64.saturating_add(bytes, f.vararg_bytes)
         r.frame(mut f)
@@ -1955,7 +1905,6 @@ priv fn VmState.empty(limits: Limits, root_key: std.crypto.SipKey) -> VmState {
         max_tables: limits.max_tables,
         rng: std.rand.seeded(0),
         error_val: .None,
-        last_nil: .None,
         output: [],
         output_bytes: 0,
         last_chunk_hash: 0,
@@ -1995,7 +1944,7 @@ priv fn VmState.reset_quiescent(mut vm: VmState) {
     vm.stack_peak = 0
     vm.frame_peak = 0
     vm.error_val = .None
-    vm.last_nil = .None
+    vm.blame = 0
 }
 
 priv fn bound_err_msg(msg: str, cap: u64) -> str {
@@ -2215,6 +2164,8 @@ priv fn chunk_matches_loaded(mut vm: VmState, chunk: Chunk, start: u32) -> bool 
         for ui in 0..ulen {
             if chunk.protos[i].upvals[ui] != vm.protos[s + i].upvals[ui] { return false }
         }
+        // Messages speak of lines and names.
+        if chunk.protos[i].lines != vm.protos[s + i].lines || chunk.protos[i].vars != vm.protos[s + i].vars || chunk.protos[i].upval_names != vm.protos[s + i].upval_names { return false }
     }
     true
 }
@@ -2253,7 +2204,7 @@ priv fn add_protos(mut vm: VmState, chunk: Chunk, source: Option<u32>) -> u32 fa
         let klen: u64 = chunk.protos[i].consts.len()
         let ulen: u64 = chunk.protos[i].upvals.len()
         budget_charge_steps(mut vm.budget, std.u64.saturating_add(1, klen))?
-        let pb: u64 = proto_storage_bytes(clen, klen, ulen)
+        let pb: u64 = proto_storage_bytes(clen, klen, ulen, names_bytes(chunk.protos[i].vars, chunk.protos[i].upval_names))
         proto_only_bytes = std.u64.saturating_add(proto_only_bytes, pb)
         for ki in 0..klen {
             if chunk.protos[i].consts[ki] is .Str(bs) {
@@ -2289,7 +2240,7 @@ priv fn add_protos(mut vm: VmState, chunk: Chunk, source: Option<u32>) -> u32 fa
             let const_len: u64 = chunk.protos[i].consts.len()
             let uv_len: u64 = chunk.protos[i].upvals.len()
             budget_charge_steps(mut vm.budget, std.u64.saturating_add(1, std.u64.saturating_add(code_len, uv_len)))?
-            let proto_bytes = proto_storage_bytes(code_len, const_len, uv_len)
+            let proto_bytes = proto_storage_bytes(code_len, const_len, uv_len, names_bytes(chunk.protos[i].vars, chunk.protos[i].upval_names))
             budget_charge_mem(mut vm.budget, proto_bytes)?
             loaded_bytes += proto_bytes
             let code: Vec<Op> = Vec.with_capacity(code_len)
@@ -2320,6 +2271,8 @@ priv fn add_protos(mut vm: VmState, chunk: Chunk, source: Option<u32>) -> u32 fa
                 consts: move consts,
                 upvals: move upvals,
                 lines: chunk.protos[i].lines.clone(),
+                vars: chunk.protos[i].vars.clone(),
+                upval_names: chunk.protos[i].upval_names.clone(),
                 source,
             }
             vm.protos.push(move lp)

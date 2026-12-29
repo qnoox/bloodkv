@@ -846,7 +846,7 @@ def lua_statement(dots, deep):
     if x < 0.92:
         return "error(%s)" % pick(lua_value(dots), "'bad'", "'bad', 0", "'bad', 2", "{'t'}")
     if x < 0.94:
-        return "say(assert(loadstring(%s%s))(%s))" % (pick("'coroutine.yield(...) return 5, ...'", "'error(...)'", "'return ...'", "'local x = ... return x.y.z'", "'x ='"), pick("", ", '=text'"), v())
+        return "say(assert(loadstring(%s%s))(%s))" % (pick("'coroutine.yield(...) return 5, ...'", "'error((...))'", "'return ...'", "'local x = ... return x.y.z'", "'x ='"), pick("", ", '=text'"), v())
     return "say(%s)" % v()
 
 
@@ -868,9 +868,6 @@ def program():
 
 
 LUA = [lambda: ["DEL", "n"], lambda: ["EVAL", program(), 0]]
-# Real Lua says which variable it was, except for a few; and what a script is called at the end of a message differs.
-NAMED = re.compile(rb"(?:local|global|field|upvalue|method) '[^']*' \(a (\w+) value\)")
-
 
 # In real Lua these two are the same here: it compares only the third letter of their names.
 UNEQUAL = re.compile(rb"compare (two (thread|string) values|thread with string|string with thread)")
@@ -886,7 +883,7 @@ def lua_reply(r):
     if not isinstance(r, bytes):
         return r
     r = re.sub(rb"(table|function|thread): (0x\w+|<opaque>)|unknown error", lambda m: m[1] or b"table", r)
-    r = re.sub(rb"to '[^']*' \(", b"to '?' (", NAMED.sub(rb"a \1 value", UNEQUAL.sub(b"compare", r)))
+    r = re.sub(rb"to '[^']*' \(", b"to '?' (", UNEQUAL.sub(b"compare", r))
     return r.replace(b"Redis command", b"command")
 
 
@@ -1357,7 +1354,7 @@ def alike(c, p, q):
     name = str(c[0]).upper()
     if name == "VSIM":  # what is equally near comes in any order, and so do the elements without attributes
         p, q = ((s[0], sorted(map(repr, s[1]))) if isinstance(s, tuple) else s for s in (p, q))
-    if p == q or isinstance(c, Script) or name in ("COMMAND", "XINFO"): return True
+    if p == q or isinstance(c, Script) or name in ("COMMAND", "XINFO", "EVAL"): return True  # those of `program` answer with text only
     if p == "-" or q == "-": return True  # `same` has had its say about those
     return form(p, name not in UNORDERED and name not in PAIRED) == form(q, name not in UNORDERED and name not in PAIRED)
 
@@ -1539,6 +1536,8 @@ def in_script(c, a, b):
     """A key of another type can be one of several things that are wrong, and each server looks in its own order."""
     # What comes from a set is in no order, and a zero byte ends a text there, so that several are the same.
     if c[0] == "SORT" and isinstance(a, list) and isinstance(b, list): return len(a) == len(b) and ("LIMIT" in c or sorted(a, key=repr) == sorted(b, key=repr))
+    # Which of two commands like this one ran depends on what was there.
+    if c[0] == "XINFO" and len(c) > 2 and isinstance(a, list) and a[:1] == [b"length"]: c = ["XINFO", "STREAM"] + c[2:]
     if "EXPIRE" in c[0] and c[-1] in ("GT", "LT"): return True  # than a time that was set in the same millisecond, or not
     return same(c, a, b) or (isinstance(a, Err) and isinstance(b, Err)) or [str(x) for x in c[:2]] == ["OBJECT", "REFCOUNT"] or norm(c, plain(a)) == norm(c, plain(b))
 
