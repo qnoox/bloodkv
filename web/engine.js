@@ -50,12 +50,28 @@ async function start({ module, flag }) {
 const read = (d) => JSON.parse(out.decode(d), (k, v, c) => (typeof v === "number" && Number.isInteger(v) && !Number.isSafeInteger(v) && /^-?\d+$/.test(c?.source) ? c.source : v));
 
 /** Asks the server. `null` when there is none. */
-async function there(body) {
+async function there(body, to = "sql") {
   if (!server) return null;
   let r;
-  try { r = await fetch(server.url, { method: "POST", headers: { "Content-Type": "application/json", ...server.headers }, body }); } catch { throw new Error("The server does not answer."); }
+  try { r = await fetch(server.url.replace(/sql$/, to), { method: "POST", headers: { "Content-Type": "application/json", ...server.headers }, body }); } catch { throw new Error("The server does not answer."); }
   if (r.status === 401) throw new Error("NOAUTH the server wants a password");
   return new Uint8Array(await r.arrayBuffer());
+}
+/** Commands that rows have become, as a Redis client would send them: done by the server, a thousand at a time. */
+async function hand_on() {
+  const d = take(lend("$commands", (p, n) => m.page_file(den, p, n, 1)));
+  if (!d.length) return;
+  if (!server) throw new Error("Permission Error: there is no server here whose keys could be written");
+  const next = (i) => d.indexOf(13, i), v = [];
+  for (let i = 0; i < d.length;) {
+    let e = next(i), c = []; const n = Number(out.decode(d.subarray(i + 1, e))); i = e + 2;
+    for (let k = 0; k < n; k++) { e = next(i); const l = Number(out.decode(d.subarray(i + 1, e))); c.push(out.decode(d.subarray(e + 2, e + 2 + l))); i = e + 4 + l; }
+    v.push(c);
+  }
+  for (let i = 0; i < v.length; i += 1000) {
+    const all = read(await there(JSON.stringify(v.slice(i, i + 1000)), "pipeline")), bad = Array.isArray(all) ? all.find((x) => x?.error) : all;
+    if (bad?.error) throw new Error(bad.error.replace(/^ERR /, ""));
+  }
 }
 const only = (e) => /Permission Error|Catalog Error|Binder Error|IO Error/.test(e);
 
@@ -65,7 +81,7 @@ async function ask({ query, params, rows, ms, as_of, here, readonly }) {
   for (;;) {
     const a = JSON.parse(out.decode(take(lend(JSON.stringify(q), (p, n) => m.page_ask(den, p, n)))));
     const lost = a.error && /cannot be read from here|No files found|cannot be listed/.test(a.error);
-    if (!a.tables && !lost) { if (a.error) throw new Error(a.error); return { ...a, live: asked }; }
+    if (!a.tables && !lost) { if (a.error) throw new Error(a.error); await hand_on(); return { ...a, live: asked }; }
     if (here) throw new Error("This is shown when it is run: it asks the server.");
     if (!server) throw new Error(lost ? a.error : "Catalog Error: there is no server here whose keys could be shown");
     if (!asked) {
@@ -96,7 +112,7 @@ const does = {
   },
   pretty({ text }) { return out.decode(take(lend(text, (p, n) => m.page_pretty(den, p, n)))); },
   /** The files that COPY has written, as names and lengths. */
-  made() { return out.decode(take(m.page_made(den))).split("\n").filter(Boolean).map((l) => { const i = l.indexOf("\t"); return { name: l.slice(i + 1), size: Number(l.slice(0, i)) }; }); },
+  made() { return out.decode(take(m.page_made(den))).split("\n").filter((l) => l && !l.endsWith("\t$commands")).map((l) => { const i = l.indexOf("\t"); return { name: l.slice(i + 1), size: Number(l.slice(0, i)) }; }); },
   file({ name, drop }) { return take(lend(name, (p, n) => m.page_file(den, p, n, drop ? 1 : 0))); },
 };
 // One after the other: a question that waits for the server must not be overtaken.
