@@ -1,0 +1,339 @@
+/// Keys as tables: `hashes('user:*')` in SQL is a table with a row for each hash and a column for each field.
+///
+/// All that a statement asks for is looked at once, so that it sees one moment, and copied. The copy becomes columns here.
+namespace server
+
+/// What a look has copied, in pieces, so that no single one gets too large.
+pub struct Sight { v: Vec<std.bytes.Bytes> = [], bytes: u64 = 0 }
+
+const SIGHT: u64 = 16_777_216
+
+/// How a function shows keys.
+@derive(Copy, Eq) enum View { Keys, Strings, Hashes, Fields, Json, ZSet, Stream, Series, List, Set }
+
+fn view_of(name: str) -> Option<(View, Option<engine.Kind>)> {
+    let v: Vec<(str, View, Option<engine.Kind>)> = [("keys", .Keys, .None), ("strings", .Strings, .Some(.Str)), ("hashes", .Hashes, .Some(.Hash)), ("fields", .Fields, .Some(.Hash)), ("json", .Json, .Some(.Json)), ("zset", .ZSet, .Some(.ZSet)), ("stream", .Stream, .Some(.Stream)), ("series", .Series, .Some(.Series)), ("list", .List, .Some(.List)), ("set", .Set, .Some(.Set))]
+    for x in v { if tables.same_word(name, x.0) { return .Some((x.1, x.2)) } }
+    .None
+}
+
+fn wrong(msg: str) -> tables.Trouble { tables.Trouble { msg: msg.clone() } }
+
+/// What a call wants to see.
+fn want_of(w: desk.Wish, db: u64) -> engine.Want fails { tables.Trouble } {
+    let (v, kind) = view_of(w.name) ?? fail wrong("Catalog Error: there is no function ${w.name}")
+    let like: Vec<u8> = []
+    if w.args.len() > 1 { fail wrong("Binder Error: ${w.name}() takes one pattern, like ${w.name}('user:*')") }
+    if w.args.len() == 1 { if w.args[0] is .Text { v } { like = v.clone() } else { fail wrong("Binder Error: ${w.name}() takes a pattern as text, like ${w.name}('user:*')") } }
+    let from = db
+    for x in w.with.v {
+        if tables.same_word(x.0, "db") { if x.1 is .Int { v } { if v >= 0 { from = v.to_u64(); continue } }; fail wrong("Binder Error: db is a number") }
+        if tables.same_word(x.0, "all_varchar") && (v == .Hashes || v == .Stream) { continue }
+        fail wrong("Binder Error: ${w.name}() has no option \"${x.0}\"")
+    }
+    engine.Want { db: from, like, kind, bare: v == .Keys }
+}
+
+/// Looks at everything that these calls want, at one moment.
+fn look_at(db: engine.Db, wants: [engine.Want], ms: i64, most: u64, stop: () -> bool) -> Sight fails { tables.Trouble } {
+    for w in wants { if w.db >= db.databases() { fail wrong("Binder Error: there is no database ${w.db}") } }
+    let r = Sight {}
+    let no = db.look(wants, ms)
+    let b = std.bytes.Bytes.new()
+    for i in 0..db.shards() {
+        let at = engine.LookAt {}
+        loop {
+            let was = b.len()
+            let how = db.look_some(no, i, mut at, 262_144, mut b)
+            r.bytes += b.len() - was
+            if b.len() >= SIGHT { r.v.push(std.mem.take(mut b)) }
+            let why = if how == .Lost { "another look came in between" } else if r.bytes > most { "Out of Memory Error: the keys that this asks for take more than ${most / 1_048_576} MB (sql-memory)" } else if stop() { "INTERRUPT Error: this takes longer than it may (sql-timeout)" } else { "" }
+            if why.len() > 0 { db.look_away(no); fail wrong(why) }
+            if how == .Done { break }
+        }
+    }
+    if b.len() > 0 { r.v.push(move b) }
+    r
+}
+
+/// Text in tables is UTF-8. What is not appears as `\xFF`, as DuckDB shows such bytes.
+fn push_clean(mut c: tables.Col, d: [u8]) {
+    if std.bytes.is_valid_utf8(d) { c.push_text(d); return }
+    let o = std.bytes.Bytes.with_capacity(d.len() * 2)
+    let i: u64 = 0
+    while i < d.len() {
+        if (try std.bytes.utf8_step(d, i)) is .Ok(n) { if n > i && n <= d.len() { o.push_bytes(d[i..n]); i = n; continue } }
+        o.push_bytes(b"\\x")
+        let hex = b"0123456789ABCDEF"
+        o.push_byte(hex[(d[i] >> 4).to_u64()])
+        o.push_byte(hex[(d[i] & 15).to_u64()])
+        i += 1
+    }
+    c.push_text(o)
+}
+
+// ---- what the texts in a column have in common ----
+
+const G_INT: u8 = 1
+const G_REAL: u8 = 2
+const G_BOOL: u8 = 4
+const G_DATE: u8 = 8
+const G_STAMP: u8 = 16
+const G_ZONED: u8 = 32
+const G_ALL: u8 = 63
+
+/// What a text can be without losing anything: 007 and +5 are no numbers here.
+fn guess(d: [u8]) -> u8 {
+    if d.len() == 0 || d.len() > 40 { return 0 }
+    let c = d[0]
+    if c == 't' || c == 'f' { return if d.eq(b"true") || d.eq(b"false") { G_BOOL } else { 0 } }
+    if !(c >= '0' && c <= '9' || c == '-') { return 0 }
+    let first: u64 = if c == '-' { 1 } else { 0 }
+    let i = first
+    let digits: u64 = 0
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1; digits += 1 }
+    if digits == 0 { return 0 }
+    if i == d.len() {
+        if d[first] == '0' && (digits > 1 || first == 1) { return 0 }
+        return if tables.read_int(d).is_some() { G_INT | G_REAL } else { 0 }
+    }
+    if d[i] == '.' || d[i] == 'e' || d[i] == 'E' {
+        if d[first] == '0' && digits > 1 { return 0 }
+        // More digits than a DOUBLE holds would be lost.
+        let n: u64 = 0
+        for x in d { if x >= '0' && x <= '9' { n += 1 } else if x == 'e' || x == 'E' { break } }
+        return if n <= 17 && tables.read_real(d).is_some() { G_REAL } else { 0 }
+    }
+    if first == 1 || digits != 4 || d[i] != '-' { return 0 }
+    if d.len() == 10 { return if tables.read_date(d).is_some() { G_DATE | G_STAMP } else { 0 } }
+    if d.len() < 19 { return 0 }
+    let zoned = d[d.len() - 1] == 'Z' || d[d.len() - 6] == '+' || d[d.len() - 6] == '-'
+    if tables.read_stamp(d, 6, zoned).is_some() { if zoned { G_ZONED } else { G_STAMP } } else { 0 }
+}
+
+fn type_for(g: u8) -> tables.Type {
+    if g == G_ALL || g == 0 { return tables.of(.Text) }
+    tables.of(if (g & G_INT) != 0 { .I64 } else if (g & G_REAL) != 0 { .F64 } else if (g & G_BOOL) != 0 { .Bool } else if (g & G_DATE) != 0 { .Date } else if (g & G_STAMP) != 0 { .Stamp } else if (g & G_ZONED) != 0 { .StampTz } else { .Text })
+}
+
+/// A text as what its column holds.
+fn push_as(mut c: tables.Col, d: [u8]) {
+    let n: Option<i64> = match c.type.kind {
+        .I64 => tables.read_int(d)
+        .Bool => .Some(if d.eq(b"true") { 1 } else { 0 })
+        .Date => tables.read_date(d)
+        .Stamp => tables.read_stamp(d, 6, false)
+        .StampTz => tables.read_stamp(d, 6, true)
+        .F64 => { if tables.read_real(d) is .Some(x) { c.push_real(x) } else { c.push_null() }; return }
+        _ => { push_clean(mut c, d); return }
+    }
+    if n is .Some(x) { c.push_int(x) } else { c.push_null() }
+}
+
+/// Columns whose names come from the data, in the order in which they first appear.
+struct Heads { at: std.Map<Vec<u8>, u64>, names: Vec<Vec<u8>>, can: Vec<u8>, last: u64 }
+
+const WIDE: u64 = 4_096
+
+fn Heads.new() -> Heads { Heads { at: std.Map.new(), names: [], can: [], last: 0 } }
+
+fn Heads.place(mut h: Heads, name: [u8]) -> u64 {
+    // Mostly the one after the last one: many hashes have the same fields in the same order.
+    let next = if h.last + 1 < h.names.len() { h.last + 1 } else { 0 }
+    if next < h.names.len() && h.names[next].view_of().eq(name) { h.last = next; return next }
+    let k = std.slice.to_vec(name)
+    let i = try { h.at.get(k)? } catch { std.NotFound { .. } => { let n = h.names.len(); h.names.push(k.clone()); h.can.push(G_ALL); h.at.insert(move k, n); n } }
+    h.last = i
+    i
+}
+
+/// No two columns have the same name: the second `key` is `key_1`, as DuckDB does it.
+fn field_named(mut v: Vec<tables.Field>, name: [u8], move t: tables.Type) {
+    let c = tables.Col.new(tables.of(.Text))
+    push_clean(mut c, name)
+    let first = std.text.from_utf8_lossy(c.text(0))
+    let n = first.clone()
+    let i: u64 = 0
+    loop {
+        let twice = false
+        let nd: [u8] = n
+        for f in v { let fd: [u8] = f.name; if engine.ieq(fd, nd) { twice = true; break } }
+        if !twice { break }
+        i += 1
+        n = "${first}_$i"
+    }
+    v.push(tables.Field { name: move n, type: move t })
+}
+
+fn readable(reads: Option<Vec<Vec<u8>>>, key: [u8]) -> bool {
+    let .Some(v) = reads else { return true }
+    for p in v { if engine.glob(p, key, false) { return true } }
+    false
+}
+
+/// Every key for call `j` that the user may read.
+fn Sight.each(s: Sight, j: u64, reads: Option<Vec<Vec<u8>>>, f: ([u8], engine.Shown) -> ()) {
+    for b in s.v {
+        let d = b.view_of()
+        let at: u64 = 0
+        while engine.next_shown(d, mut at) is .Some(x) { if x.want == j && readable(reads, d[x.key.at..x.key.at + x.key.len]) { f(d, x) } }
+    }
+}
+
+fn col(name: str, k: tables.Kind) -> tables.Field { tables.Field { name: name.clone(), type: tables.of(k) } }
+
+struct Pile { fields: Vec<tables.Field>, b: tables.Batch, done: Vec<tables.Batch> }
+
+fn Pile.new(move fields: Vec<tables.Field>) -> Pile { let b = tables.Batch.new(fields); Pile { fields: move fields, b, done: [] } }
+
+/// A row is complete.
+fn Pile.next(mut p: Pile) {
+    p.b.n += 1
+    if p.b.n == tables.ROWS { let b = tables.Batch.new(p.fields); std.mem.swap(mut b, mut p.b); p.done.push(move b) }
+}
+
+/// Puts a value into column `i` after the first `lead`. One that is named twice in a message counts once.
+fn Pile.set(mut p: Pile, lead: u64, i: u64, d: [u8]) { if p.b.cols[lead + i].n == p.b.n { push_as(mut p.b.cols[lead + i], d) } }
+
+/// The row is complete; what has not been named is NULL.
+fn Pile.fill(mut p: Pile, lead: u64) { for i in lead..p.b.cols.len() { if p.b.cols[i].n == p.b.n { p.b.cols[i].push_null() } }; p.next() }
+
+fn time_of(ms: u64) -> i64 { if ms > 9_000_000_000_000_000 { 9_000_000_000_000_000_000 } else { ms.to_i64() * 1000 } }
+
+/// What call `j` gets to see: columns and rows.
+fn Sight.table(s: Sight, w: desk.Wish, j: u64, reads: Option<Vec<Vec<u8>>>) -> (Vec<tables.Field>, Vec<tables.Batch>) fails { tables.Trouble } {
+    let (v, _) = view_of(w.name) ?? fail wrong("Catalog Error: there is no function ${w.name}")
+    if v == .Hashes || v == .Stream { return s.wide(j, v == .Stream, reads, w.with.flag("all_varchar")? ?? false)? }
+    if v == .Json { return s.documents(j, reads)? }
+    let p = Pile.new(match v {
+        .Keys => [col("key", .Text), col("type", .Text), col("expires", .StampTz), col("bytes", .I64), col("items", .I64)]
+        .Strings => [col("key", .Text), col("value", .Text)]
+        .Fields => [col("key", .Text), col("field", .Text), col("value", .Text)]
+        .ZSet => [col("key", .Text), col("member", .Text), col("score", .F64)]
+        .Series => [col("key", .Text), col("time", .StampTz), col("value", .F64)]
+        .List => [col("key", .Text), col("index", .I64), col("value", .Text)]
+        _ => [col("key", .Text), col("member", .Text)]
+    })
+    s.each(j, reads) { d, x =>
+        let key = d[x.key.at..x.key.at + x.key.len]
+        if v == .Keys {
+            push_clean(mut p.b.cols[0], key)
+            p.b.cols[1].push_text(engine.kind_name(x.kind))
+            if x.exp == 0 { p.b.cols[2].push_null() } else { p.b.cols[2].push_int(time_of(x.exp.to_u64())) }
+            p.b.cols[3].push_int(x.size.to_i64())
+            p.b.cols[4].push_int(x.items.to_i64())
+            p.next()
+            return
+        }
+        let at = x.at
+        for i in 0..x.cells {
+            let (a, b) = engine.cell(d, mut at)
+            let left = d[a.at..a.at + a.len]
+            let right = d[b.at..b.at + b.len]
+            push_clean(mut p.b.cols[0], key)
+            match v {
+                .Fields => { push_clean(mut p.b.cols[1], left); push_clean(mut p.b.cols[2], right) }
+                .ZSet => { push_clean(mut p.b.cols[1], left); p.b.cols[2].push_real(std.f64.from_bits(std.bytes.load_u64_le(right, 0))) }
+                .Series => { p.b.cols[1].push_int(time_of(std.bytes.load_u64_le(left, 0))); p.b.cols[2].push_real(std.f64.from_bits(std.bytes.load_u64_le(right, 0))) }
+                .List => { p.b.cols[1].push_int(i.to_i64()); push_clean(mut p.b.cols[2], right) }
+                _ => push_clean(mut p.b.cols[1], right)
+            }
+            p.next()
+        }
+    }
+    p.end()
+}
+
+fn Pile.end(move p: Pile) -> (Vec<tables.Field>, Vec<tables.Batch>) {
+    let Pile { fields, b, done } = move p
+    if b.n > 0 { done.push(move b) }
+    (move fields, move done)
+}
+
+/// Hashes, or the messages of streams: a column for each field that any of them has.
+fn Sight.wide(s: Sight, j: u64, stream: bool, reads: Option<Vec<Vec<u8>>>, plain: bool) -> (Vec<tables.Field>, Vec<tables.Batch>) fails { tables.Trouble } {
+    let h = Heads.new()
+    let parts: Vec<engine.Stretch> = []
+    s.each(j, reads) { d, x =>
+        if h.names.len() > WIDE { return }
+        let at = x.at
+        h.last = std.u64.MAX - 1
+        for _ in 0..x.cells {
+            let (a, b) = engine.cell(d, mut at)
+            if !stream { let i = h.place(d[a.at..a.at + a.len]); if h.can[i] != 0 { h.can[i] &= guess(d[b.at..b.at + b.len]) }; continue }
+            engine.message_fields(d, b, mut parts)
+            h.last = std.u64.MAX - 1
+            for k in 0..parts.len() / 2 { let n = parts[2 * k]; let y = parts[2 * k + 1]; let i = h.place(d[n.at..n.at + n.len]); if h.can[i] != 0 { h.can[i] &= guess(d[y.at..y.at + y.len]) } }
+        }
+    }
+    if h.names.len() > WIDE { fail wrong("Binder Error: these have more than $WIDE different fields. fields('...') gives a row for each field instead of a column") }
+    let f: Vec<tables.Field> = [tables.Field { name: "key", type: tables.of(.Text) }]
+    if stream { f.push(tables.Field { name: "id", type: tables.of(.Text) }); f.push(tables.Field { name: "time", type: tables.of(.StampTz) }) }
+    let lead = f.len()
+    for i in 0..h.names.len() { field_named(mut f, h.names[i], if plain { tables.of(.Text) } else { type_for(h.can[i]) }) }
+    let p = Pile.new(move f)
+    s.each(j, reads) { d, x =>
+        let key = d[x.key.at..x.key.at + x.key.len]
+        let at = x.at
+        h.last = std.u64.MAX - 1
+        if !stream { push_clean(mut p.b.cols[0], key) }
+        for _ in 0..x.cells {
+            let (a, b) = engine.cell(d, mut at)
+            if !stream { p.set(lead, h.place(d[a.at..a.at + a.len]), d[b.at..b.at + b.len]); continue }
+            let ms = std.bytes.load_u64_le(d, a.at)
+            push_clean(mut p.b.cols[0], key)
+            p.b.cols[1].push_text("$ms-${std.bytes.load_u64_le(d, a.at + 8)}")
+            p.b.cols[2].push_int(time_of(ms))
+            engine.message_fields(d, b, mut parts)
+            h.last = std.u64.MAX - 1
+            for k in 0..parts.len() / 2 { let n = parts[2 * k]; let y = parts[2 * k + 1]; p.set(lead, h.place(d[n.at..n.at + n.len]), d[y.at..y.at + y.len]) }
+            p.fill(lead)
+        }
+        if !stream { p.fill(lead) }
+    }
+    p.end()
+}
+
+/// JSON documents, as `read_json` would see them in a file: a column for each member, if all are objects.
+fn Sight.documents(s: Sight, j: u64, reads: Option<Vec<Vec<u8>>>) -> (Vec<tables.Field>, Vec<tables.Batch>) fails { tables.Trouble } {
+    let objects = true
+    let n: u64 = 0
+    s.each(j, reads) { d, x =>
+        let at = x.at
+        let (_, b) = engine.cell(d, mut at)
+        n += 1
+        if d[b.at] != '{' { objects = false }
+    }
+    let t = std.bytes.Bytes.new()
+    s.each(j, reads) { d, x =>
+        let at = x.at
+        let (_, b) = engine.cell(d, mut at)
+        t.push_bytes(b"{\"key\":")
+        let c = tables.Col.new(tables.of(.Text))
+        push_clean(mut c, d[x.key.at..x.key.at + x.key.len])
+        std.json.push_str(mut t, std.text.from_utf8_lossy(c.text(0)))
+        let body = d[b.at..b.at + b.len]
+        if !objects { t.push_bytes(b",\"value\":"); t.push_bytes(body); t.push_bytes(b"}\n"); return }
+        if body.len() > 2 { t.push_byte(',') }
+        t.push_bytes(body[1..body.len()])
+        t.push_byte('\n')
+    }
+    if n == 0 { return ([tables.Field { name: "key", type: tables.of(.Text) }, tables.Field { name: "value", type: tables.of(.Json) }], []) }
+    let shelf = tables.Shelf.new()
+    let file = shelf.put(t)
+    let done: Vec<tables.Batch> = []
+    let fields: Vec<tables.Field> = []
+    let r = try { provide { tables.Files.Memory(shelf) } {
+        let o = tables.Options { v: [("sample_size", .Int { v: -1 }), ("maximum_object_size", .Int { v: std.num.max(16_777_216, t.len()).to_i64() })] }
+        let all = tables.sheets(file, .Ndjson, o)?
+        let rd = tables.Reader.open(file, .Ndjson, all[0], o)?
+        fields = rd.fields()
+        let want: Vec<u64> = []
+        for i in 0..fields.len() { want.push(i) }
+        let b = tables.Batch.new(fields)
+        for q in 0..rd.parts() { rd.seek(q)?; while rd.next(want, [], mut b)? { if b.n > 0 { done.push(b.clone()) } } }
+    } }
+    shelf.close()
+    r?
+    (move fields, move done)
+}

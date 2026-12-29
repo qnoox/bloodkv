@@ -1,0 +1,165 @@
+/// Files in buckets, for SQL: what `s3://bucket/some/file.parquet` means there.
+///
+/// Only the parts that are needed are fetched. Small ones come with what is around them and are kept for a while:
+/// asking takes longer than sending.
+namespace server
+
+/// Connections that are open, and what is known already.
+pub struct Buckets { v: std.sync.Shared<std.sync.Mutex<Known>>, conf: S3Conf }
+
+struct Known {
+    wires: Vec<Wire3>
+    buckets: Vec<Bucket> = []           // by name; with the region where it turned out to be
+    files: Vec<FarFile> = []
+    blocks: Vec<Block> = []
+    turn: u64 = 0
+}
+
+struct FarFile { address: str, size: u64, tag: str }
+struct Block { address: str, tag: str, at: u64, used: u64, d: std.bytes.Bytes }
+
+const FETCH: u64 = 262_144       // how much is fetched at least
+const KEPT: u64 = 64            // how many such blocks are kept
+const AT_ONCE: u64 = 33_554_432 // how much is asked for in one go
+
+pub fn Buckets.new(conf: S3Conf) -> Buckets { Buckets { v: std.sync.Shared.new_mutex(Known { wires: Vec.new_linear() }), conf: conf.clone() } }
+pub fn Buckets.share(b: Buckets) -> Buckets { Buckets { v: b.v.share(), conf: b.conf.clone() } }
+pub fn Buckets.close(move b: Buckets) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    b.rest()
+    let Buckets { v, .. } = move b
+    std.sync.Shared.release_mutex_with(move v) { move k => let Known { wires, .. } = move k; wires.drain_with { move _w => () } }
+}
+
+/// Closes the connections that nobody uses just now.
+pub fn Buckets.rest(b: Buckets) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let old: Vec<Wire3> = Vec.new_linear()
+    std.sync.Shared.with_mutex(b.v) { mut k => std.mem.swap(mut old, mut k.wires) }
+    old.drain_with { move w => w.close() }
+}
+
+/// `s3://bucket/key`: the bucket, and the key as it is.
+fn split_address(t: str) -> (str, str) fails { tables.Trouble } {
+    let d: [u8] = t
+    let i: u64 = 5
+    while i < d.len() && d[i] != '/' { i += 1 }
+    if d.len() < 6 || i == 5 { fail tables.Trouble { msg: "IO Error: ${shown(t)} names no bucket. It should look like s3://bucket/path" } }
+    (t[5..i].clone(), if i + 1 < d.len() { t[i + 1..d.len()].clone() } else { "" })
+}
+
+fn Buckets.bucket(b: Buckets, name: str) -> Bucket fails { tables.Trouble } {
+    let hit: Option<Bucket> = std.sync.Shared.with_mutex(b.v) { mut k => for x in k.buckets { if x.name == name { return .Some(x.clone()) } }; .None }
+    if hit is .Some(x) { return x }
+    if b.conf.id.is_empty() || b.conf.secret.is_empty() { fail tables.Trouble { msg: "Permission Error: s3://$name: there is no key for buckets. Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY" } }
+    try { read_bucket("s3://$name", b.conf)? } catch { engine.Bad { msg } => fail tables.Trouble { msg: "IO Error: $msg" } }
+}
+
+/// Asks with a connection of its own, and keeps what was learned about the bucket.
+fn Buckets.ask(b: Buckets, address: str, method: str, heads: Vec<(str, str)>, runs: [store.Run]) -> Echo needs { Abroad } fails { tables.Trouble } {
+    let (name, key) = split_address(address)?
+    let bucket = b.bucket(name)?
+    let zone = bucket.zone.clone()
+    try {
+        let w = b.wire()?
+        let none: Vec<std.os.Fd> = Vec.new_linear()
+        let r = try { provide { Halt.Never } { w.insist(mut bucket, method, key, [], heads, runs, if runs.len() > 0 { sum_runs(runs)? } else { NO_BODY }, mut none, 0)? } }
+        none.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+        b.back(move w, bucket, zone)
+        r?
+    } catch { Woe { msg, code, .. } => fail tables.Trouble { msg: if code == 412 { "IO Error: $address has been changed while it was read" } else { "IO Error: $address: $msg" } } }
+}
+
+fn Buckets.wire(b: Buckets) -> Wire3 needs { std.sys.Poll } fails { Woe } {
+    let one: Vec<Wire3> = Vec.new_linear()
+    std.sync.Shared.with_mutex(b.v) { mut k => if (try k.wires.pop()) is .Ok(w) { one.push(move w) } }
+    let r: Option<Wire3> = try { .Some(one.pop()?) } catch { std.NotFound { .. } => .None }
+    one.drain_with { move _w => () }
+    match move r { .Some(w) => w, .None => Wire3.new()? }
+}
+
+fn Buckets.back(b: Buckets, move w: Wire3, bucket: Bucket, zone: str) needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let one: Vec<Wire3> = Vec.new_linear()
+    one.push(move w)
+    std.sync.Shared.with_mutex(b.v) { mut k =>
+        if k.wires.len() < 16 { if (try one.pop()) is .Ok(x) { k.wires.push(move x) } }
+        if bucket.zone != zone || k.buckets.len() == 0 { k.buckets.retain { x => x.name != bucket.name }; k.buckets.push(bucket.clone()) }
+    }
+    one.drain_with { move x => x.close() }
+}
+
+fn Buckets.look_up(b: Buckets, address: str) -> FarFile needs { Abroad } fails { tables.Trouble } {
+    let e = b.ask(address, "HEAD", [], [])?
+    let size = engine.parse_uint(e.head("content-length")) ?? fail tables.Trouble { msg: "IO Error: $address: the other side does not say how long it is" }
+    let r = FarFile { address: address.clone(), size, tag: e.head("etag") }
+    std.sync.Shared.with_mutex(b.v) { mut k => k.files.retain { x => x.address != address }; if k.files.len() > 10_000 { k.files.clear() }; k.files.push(r.clone()) }
+    r
+}
+
+fn Buckets.piece(b: Buckets, r: FarFile, at: u64, n: u64) -> std.bytes.Bytes needs { Abroad } fails { tables.Trouble } {
+    let heads: Vec<(str, str)> = [("range", "bytes=$at-${at + n - 1}")]
+    if r.tag.len() > 0 { heads.push(("if-match", r.tag.clone())) }
+    let e = b.ask(r.address, "GET", heads, [])?
+    // Some do not know ranges and send everything.
+    if e.code == 200 && e.body.len() >= at + n { let d = std.bytes.Bytes.new(); d.push_bytes(e.body.view_range(at, at + n)); return d }
+    if e.body.len() != n { fail tables.Trouble { msg: "IO Error: ${r.address}: $n bytes were wanted and ${e.body.len()} came" } }
+    let Echo { body, .. } = move e
+    body
+}
+
+pub layer desk.Far.Buckets(b: Buckets): desk.Far needs { Abroad } {
+    fn list(under: str) -> Vec<(str, u64)> fails { tables.Trouble } { b.list_far(under)? }
+    fn size(address: str) -> u64 fails { tables.Trouble } { b.size_far(address)? }
+    fn read(address: str, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } { b.read_far(address, at, n, mut out)? }
+    fn put(address: str, path: str) fails { tables.Trouble } { b.put_far(address, path)? }
+}
+
+fn Buckets.list_far(b: Buckets, under: str) -> Vec<(str, u64)> needs { Abroad } fails { tables.Trouble } {
+    let (name, key) = split_address(under)?
+    let bucket = b.bucket(name)?
+    let zone = bucket.zone.clone()
+    try {
+        let w = b.wire()?
+        let r = try { provide { Halt.Never } { w.list(mut bucket, key, false)? } }
+        b.back(move w, bucket, zone)
+        let v: Vec<(str, u64)> = []
+        for x in r? { if !x.0.ends_with("/") && (x.0.len() > 0 || key.len() > 0) { v.push(("s3://$name/$key${x.0}", x.1)) } }
+        v
+    } catch { Woe { msg, .. } => fail tables.Trouble { msg: "IO Error: $under: $msg" } }
+}
+
+fn Buckets.size_far(b: Buckets, address: str) -> u64 needs { Abroad } fails { tables.Trouble } { b.look_up(address)?.size }
+
+fn Buckets.read_far(b: Buckets, address: str, at: u64, n: u64, mut out: std.bytes.Bytes) needs { Abroad } fails { tables.Trouble } {
+    let hit: Option<FarFile> = std.sync.Shared.with_mutex(b.v) { mut k => for x in k.files { if x.address == address { return .Some(x.clone()) } }; .None }
+    let r = hit ?? b.look_up(address)?
+    if at >= r.size { return }
+    let end = at + std.num.min(n, r.size - at)
+    let i = at
+    if n >= FETCH { while i < end { let k = std.num.min(AT_ONCE, end - i); out.push_bytes(b.piece(r, i, k)?); i += k }; return }
+    while i < end {
+        let from = i / FETCH * FETCH
+        let to = std.num.min(end, from + FETCH)
+        let had = std.sync.Shared.with_mutex(b.v) { mut k =>
+            k.turn += 1
+            let turn = k.turn
+            for x in mut k.blocks { if x.at == from && x.address == address && x.tag == r.tag { x.used = turn; out.push_bytes(x.d.view_range(i - from, to - from)); return true } }
+            false
+        }
+        if !had {
+            let d = b.piece(r, from, std.num.min(FETCH, r.size - from))?
+            out.push_bytes(d.view_range(i - from, to - from))
+            std.sync.Shared.with_mutex(b.v) { mut k =>
+                if k.blocks.len() >= KEPT { let old: u64 = 0; for j in 0..k.blocks.len() { if k.blocks[j].used < k.blocks[old].used { old = j } }; let _ = try k.blocks.swap_remove(old) }
+                let used = k.turn
+                k.blocks.push(Block { address: address.clone(), tag: r.tag.clone(), at: from, used, d: move d })
+            }
+        }
+        i = to
+    }
+}
+
+fn Buckets.put_far(b: Buckets, address: str, path: str) needs { Abroad } fails { tables.Trouble } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => fail tables.Trouble { msg: "IO Error: $path: it cannot be read" } }
+    if size > 5_368_709_120 { fail tables.Trouble { msg: "IO Error: $address: more than 5 GB cannot be sent as one file. Write several" } }
+    let _ = b.ask(address, "PUT", [("content-type", "application/octet-stream")], [store.Run { path: path.clone(), from: 0, to: size }])?
+    std.sync.Shared.with_mutex(b.v) { mut k => k.files.retain { x => x.address != address } }
+}
