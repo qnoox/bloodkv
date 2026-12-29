@@ -174,6 +174,22 @@ curl localhost:6379/json.get/user:1/name
 { "mcpServers": { "bloodkv": { "type": "http", "url": "http://localhost:6379/mcp" } } }
 ```
 
+**[SQL, over files and live keys.](docs/sql.md)** CSV, Parquet, JSON, Excel, DuckDB files, whole folders and buckets are tables, and so are your keys, now or an hour ago. In the dialect of DuckDB, on the command line, from every client, and in the browser:
+
+```sql
+SELECT u.plan, sum(s.amount) AS sold
+FROM 's3://shop/sales/2026-*.parquet' s
+JOIN hashes('user:*') u ON u.key = 'user:' || s.customer
+GROUP BY ALL ORDER BY sold DESC;
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/sql-dark.png">
+  <img src="docs/images/sql-light.png" alt="The workbench: files and keys on the left, a question in SQL, and its answer as a chart">
+</picture>
+
+Files that you drop there are read by an engine within the page: they stay on your computer.
+
 **A dashboard,** part of the binary, with a timeline next to every key:
 
 <picture>
@@ -292,6 +308,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Backups](docs/backup.md)
 - [Queues, locks, limits, caches](docs/building-blocks.md)
 - [Time series](docs/time-series.md)
+- [SQL and the workbench](docs/sql.md), [files as tables](docs/formats.md)
 - [HTTP, live events, metrics, agents](docs/http.md)
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
