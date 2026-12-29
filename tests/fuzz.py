@@ -1430,6 +1430,12 @@ def rough(x):
     return number(x)
 
 
+def by_value(x):
+    """The same with numbers of so many digits that two spellings can mean the same one."""
+    if isinstance(x, list): return [by_value(y) for y in x]
+    return ("f", float(x)) if isinstance(x, bytes) and len(x) > 16 and re.fullmatch(rb"-?\d+\.\d+(e[+-]?\d+)?", x) else x
+
+
 def number(x):
     """By value where it looks like a number."""
     if x == b"-0":
@@ -1510,6 +1516,7 @@ def same(c, a, b):
             a, b = json.loads(a), json.loads(b)
             return a == b if len(c) > 3 else repr(a) == repr(b)
         if name.startswith("JSON.NUM") and isinstance(a, list) and isinstance(b, list): a, b = [rough(x) for x in a], [rough(x) for x in b]
+        if name == "JSON.RESP": a, b = by_value(a), by_value(b)  # when a number is in the middle of two spellings, either will do
         if "$.*" in c and isinstance(a, list) and isinstance(b, list):  # the members of an object have no order there
             return sorted(map(repr, a)) == sorted(map(repr, b))
         return a == b
