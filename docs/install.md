@@ -4,8 +4,8 @@
 
 | You have | Take | |
 |---|---|---|
-| Linux with glibc 2.27 or newer: Ubuntu 18.04, Debian 10, RHEL 8, Amazon Linux 2023 and everything later | `make portable` | Full speed, and TLS with the OpenSSL of the system |
-| Any other Linux: Alpine, an empty container, a small device, something very old | `make static` | One file that needs nothing at all. No [TLS](tls.md), and changes cost 10 to 30 % more processor time, because memory is managed by musl instead of glibc |
+| Linux with glibc 2.27 or newer: Ubuntu 18.04, Debian 10, RHEL 8, Amazon Linux 2023 and everything later | `make portable` | Full speed, and TLS and [encrypted files](encryption.md) with the OpenSSL of the system |
+| Any other Linux: Alpine, an empty container, a small device, something very old | `make static` | One file that needs nothing at all. No [TLS](tls.md), no [encrypted files](encryption.md), and changes cost 10 to 30 % more processor time, because memory is managed by musl instead of glibc |
 | A Mac with Apple silicon | `make` | |
 | The machine you build on | `make CPU=native` | Uses all that its processor can do |
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kills the server with SIGKILL while clients write, starts it again, and checks that nothing is lost that was
-acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]"""
+acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]
+MORE="--encryption no" has more arguments for the server; with BLOODKV_ENCRYPTION_KEY its files are encrypted."""
 import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn
@@ -8,6 +9,7 @@ from resp import Conn
 BIN = os.path.abspath(sys.argv[1])
 ROUNDS = int(sys.argv[2]) if len(sys.argv) > 2 else 6
 PORT = int(sys.argv[3]) if len(sys.argv) > 3 else 7391
+MORE = os.environ.get("MORE", "").split()
 
 
 def slowly():
@@ -21,7 +23,7 @@ SLOWLY = slowly()
 
 
 def start(d, fsync, within=()):
-    p = subprocess.Popen([*within, BIN, "--port", str(PORT), "--dir", d, "--threads", "4", "--appendfsync", fsync], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([*within, BIN, "--port", str(PORT), "--dir", d, "--threads", "4", "--appendfsync", fsync, *MORE], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for _ in range(400):
         try:
             socket.create_connection(("127.0.0.1", PORT), 1).close()

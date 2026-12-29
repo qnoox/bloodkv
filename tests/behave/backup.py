@@ -483,6 +483,19 @@ def test_old_ones_go():
     d = new() + "/d"; run("restore", to, d); eq(digest(d)[1], want)
 
 
+def test_between_one_server_and_the_next():
+    to = new("dest"); at = []
+    for i in range(2):
+        with Server("--backup", to, "--backup-interval", "1") as s:
+            s.conn().call("set", "a", i); s.caught_up()
+        at.append(int(time.time()) + 1); time.sleep(2.1)
+    between = "does not know what happened between"
+    for t, want, says in ((at[0], "0", True), (at[1], "1", False)):
+        d = new() + "/d"; said = run("restore", to, d, "--at", t)
+        eq(between in said, says)
+        with Server(dir=d) as s: eq(s.conn().call("get", "a"), want.encode())
+
+
 def pieces_in(d): return sorted(p for p in glob.glob(d + "/*") if re.search(r"/(log|snap)-[0-9a-f]{16}-", p))
 
 

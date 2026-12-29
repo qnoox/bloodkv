@@ -152,7 +152,7 @@ curl localhost:6379/json.get/user:1/name
 
 ## What is in it
 
-**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [401 commands](docs/commands.md), no modules to install for JSON, vectors, Bloom filters or time series.
+**Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [402 commands](docs/commands.md), no modules to install for JSON, vectors, Bloom filters or time series.
 
 **[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
@@ -205,6 +205,8 @@ curl localhost:6379/json.get/user:1/name
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
 
 **[Backups that make themselves.](docs/backup.md)** `--backup s3://bucket/path`, or a folder on another disk, and everything is there a minute later, history included. `bloodkv restore` brings back any moment of it.
+
+**[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
 **[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (1.6 MB, 570 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
 
@@ -263,7 +265,7 @@ It is new, and so is the language it is written in. So do not take my word for i
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
 | **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
 
-By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) are one setting away and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
+By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
 **What is missing:** clustering, so all data has to fit on one machine. If you need that today, use [Valkey](https://valkey.io). [What else is different](docs/compatibility.md#what-is-different).
 
@@ -294,7 +296,7 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 - [Inside your program: C, Python, WebAssembly](docs/embedding.md)
 - [Moving from Redis or Valkey](docs/moving.md) without a standstill
 - [Replicas](docs/replication.md), and [what happens when a server fails](docs/failover.md)
-- [Encrypted connections](docs/tls.md)
+- [Encrypted connections](docs/tls.md), [encrypted files](docs/encryption.md)
 - [Which build runs where](docs/install.md), containers and health checks
 - [Settings](docs/configuration.md)
 - [Compatibility](docs/compatibility.md)

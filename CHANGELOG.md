@@ -2,6 +2,13 @@
 
 ## Next
 
+- **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
+- `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
+- A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.
+- `ASOF` with a time between the last change and the moment when the log was turned off, or when the server began to follow a Redis, answered that the log has a gap. Now it knows until when nothing else happened.
+- `bloodkv restore --at` with a time after the end of one server's backup and before the beginning of the next one's says that nobody knows what happened in between. It brought back the end of the first without a word.
+- After `bloodkv rewind`, `bloodkv check` complained about a missing log until the server had been started once.
+- The dashboard shows Bloom filters, sketches and digests also when it is built anew. That part was only in a generated file.
 - **Builds for every Linux.** `make portable` makes one for everything since Ubuntu 18.04, Debian 10 and RHEL 8, and `make static` a single file that needs nothing at all, for Alpine and empty containers. Before, glibc 2.34 was needed. [Which one to take](docs/install.md)
 - **Packages.** Every release comes with a `.deb`, an `.rpm`, a Homebrew formula and [an install script](docs/install.md#without-building), and with packages for Python and JavaScript that have the engine inside.
 - **In the browser, data stays and has a past.** `open({ name: "app" })` keeps everything in IndexedDB, and `HISTORY`, `ASOF` and `REVERT` work there as on the server, also in memory with `history: true`. [How](docs/embedding.md#data-that-survives-a-reload)

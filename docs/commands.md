@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-401 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+402 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -518,6 +518,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **SAVE** | Synchronously saves the database(s) to disk. |
 | **BGSAVE** [SCHEDULE] | Asynchronously saves the database(s) to disk. |
 | **BGREWRITEAOF** | Asynchronously rewrites the append-only file to disk. |
+| **REKEY** | Ends a change of the main key: from then on only the one that the settings name opens the encrypted files. |
 | **LASTSAVE** | Returns the Unix timestamp of the last successful save to disk. |
 | **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
 | **DEBUG** | A container for debugging commands. |

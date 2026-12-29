@@ -377,6 +377,7 @@ time 1 F 0 0 0 server s
 save 1 an 0 0 0 server s
 bgsave -1 an 0 0 0 server s
 bgrewriteaof 1 an 0 0 0 server s
+rekey 1 an 0 0 0 server s
 lastsave 1 F 0 0 0 server s
 shutdown -1 an 0 0 0 server s
 debug -2 an 0 0 0 server s

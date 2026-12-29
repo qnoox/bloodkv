@@ -3,11 +3,33 @@
 /// `log-E` holds the frames of epoch E and later, up to where the next file begins. `snap-E` holds
 /// all data as it was just before epoch E. A frame is magic, checksum, length, epoch and time, then
 /// the body; it counts only as a whole.
+///
+/// In a file that is encrypted, the magic is another one, and the body consists of the id of the key, the count
+/// that makes the nonce, the tie of the frame before, the encrypted body and 16 bytes that vouch for it and for
+/// everything in front of it, without the checksum. Those 16 bytes are the tie of this frame. So every frame holds
+/// on to the one before it, from one file to the next, and none can be left out, repeated, or taken from elsewhere.
+/// The checksum is there as well: it tells damage from changes, and whoever has no key can still copy whole frames.
 namespace store
 
 const LOG_MAGIC: u32 = 0x3146_4b42  // BKF1
 const SNAP_MAGIC: u32 = 0x3153_4b42 // BKS1
+const SAFE_LOG: u32 = 0x3145_4b42   // BKE1
+const SAFE_SNAP: u32 = 0x3154_4b42  // BKT1
 const HEAD: u64 = 32
+/// What comes in front of an encrypted body, and what an encrypted frame has more than one in the clear.
+const SAFE_HEAD: u64 = 64
+const EXTRA: u64 = 48
+
+/// What the next frame says about the one before it. For one in the clear that is its checksum.
+@derive(Copy, Eq) pub struct Tie { epoch: u64, d: [u8; 16] }
+
+const NO_TIE: Tie = Tie { epoch: 0, d: [0; 16] }
+
+fn tie_from(epoch: u64, d: [u8]) -> Tie { let t: [u8; 16] = [0; 16]; for i in 0..16 { t[i] = d[i] }; Tie { epoch, d: t } }
+fn clear_tie(epoch: u64, sum: u32) -> Tie { let t: [u8; 16] = [0; 16]; for i in 0..4 { t[i] = ((sum >> (i * 8).to_u32()) & 255).to_u8() }; Tie { epoch, d: t } }
+/// Its beginning, which stands for it in the names of a backup.
+fn Tie.sum(t: Tie) -> u32 { std.bytes.load_u32_le(t.d, 0) }
+fn Tie.known(t: Tie) -> bool { for x in t.d { if x != 0 { return true } }; false }
 
 /// Tells a frame from any other, also from one with the same number that another server wrote. Two
 /// servers that both hold it have the same history up to there. Without a frame, `epoch` is 0.
@@ -71,18 +93,79 @@ fn seal(mut b: std.bytes.Bytes, at: u64) {
     b.put_u32_le(at + 4, x)
 }
 
+/// Whether a file is encrypted, by the way it begins.
+pub fn is_safe(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let b = std.bytes.Bytes.new()
+    let got = try std.sys.Fs.read_at(fd, 0, 4, mut b)
+    let _ = try std.sys.Fs.close(move fd)
+    let _ = got?
+    if b.len() < 4 { return false }
+    let m = std.bytes.load_u32_le(b, 0)
+    m == SAFE_LOG || m == SAFE_SNAP
+}
+
+/// Where the frame ends that begins at `at`, if it is all there.
+fn span_at(d: [u8], at: u64) -> Option<u64> {
+    if at + HEAD > d.len() { return .None }
+    let len = std.bytes.load_u64_le(d, at + 8)
+    if len > d.len() - at - HEAD { .None } else { .Some(at + HEAD + len) }
+}
+
+/// Adds the frame `d` to `out`, encrypted. `link` is the tie of the one before. Answers its own.
+fn seal_frame(d: [u8], link: Tie, mut out: std.bytes.Bytes) -> Tie needs { Safe } fails { std.sys.IoError } {
+    let epoch = std.bytes.load_u64_le(d, 16)
+    let h = std.bytes.Bytes.new()
+    h.push_u32_le(if std.bytes.load_u32_le(d, 0) == SNAP_MAGIC { SAFE_SNAP } else { SAFE_LOG })
+    h.push_u32_le(0)
+    h.push_u64_le(d.len() - HEAD + EXTRA)
+    h.push_u64_le(epoch)
+    h.push_u64_le(std.bytes.load_u64_le(d, 24))
+    h.push_u64_le(0)
+    h.push_u64_le(0)
+    h.push_bytes(link.d)
+    let at = out.len()
+    try { Safe.seal(mut h, d[HEAD..d.len()], mut out)? } catch { std.sys.IoError { kind, path } => { out.truncate(at); fail std.sys.IoError { kind, path } } }
+    let x = std.hash.crc32c(out.view_of()[at + 8..out.len()])
+    out.put_u32_le(at + 4, x)
+    tie_from(epoch, out.view_of()[out.len() - 16..out.len()])
+}
+
 /// Reads the frames of one file in turn.
-pub linear struct Reader { fd: std.os.Fd, size: u64, magic: u32, buf: std.bytes.Bytes, base: u64, at: u64, body: u64, len: u64, epoch: u64, us: i64, sum: u32 }
+pub linear struct Reader {
+    fd: std.os.Fd
+    size: u64
+    snap: bool
+    magic: u32              // that of the first frame found; 0 before
+    buf: std.bytes.Bytes    // of the file, from `base` on
+    base: u64
+    at: u64
+    plain: std.bytes.Bytes  // the frame as it would be in the clear, when it is not
+    body: u64
+    len: u64
+    epoch: u64
+    us: i64
+    sum: u32                // of the frame in the clear
+    tie: Tie                // of the frame just read,
+    tied: u64               // which ended here,
+    link: Tie               // and of the one before
+    clear_to: u64
+    raw: bool = false       // leaves the body alone: that takes no key
+    why: str = ""           // with `.Locked`
+}
 
 const BLOCK: u64 = 1_048_576
 
-pub fn Reader.open(dir: str, f: File) -> Reader needs { std.sys.Fs } fails { std.sys.IoError } { Reader.at_path(path_of(dir, f.name()), f.snap)? }
+pub fn Reader.open(dir: str, f: File) -> Reader needs { Files } fails { std.sys.IoError } { Reader.at_path(path_of(dir, f.name()), f.snap)? }
 
-fn Reader.at_path(name: str, snap: bool) -> Reader needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Reader.at_path(name: str, snap: bool) -> Reader needs { Files } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(name, .Read)?
     let size = try { std.sys.Fs.size(fd)? } catch { std.sys.IoError { kind, path } => { let _ = try std.sys.Fs.close(move fd); fail std.sys.IoError { kind, path } } }
-    Reader { fd: move fd, size, magic: if snap { SNAP_MAGIC } else { LOG_MAGIC }, buf: std.bytes.Bytes.new(), base: 0, at: 0, body: 0, len: 0, epoch: 0, us: 0, sum: 0 }
+    Reader { fd: move fd, size, snap, magic: 0, buf: std.bytes.Bytes.new(), base: 0, at: 0, plain: std.bytes.Bytes.new(), body: 0, len: 0, epoch: 0, us: 0, sum: 0, tie: NO_TIE, tied: 0, link: NO_TIE, clear_to: Safe.clear_to() }
 }
+
+/// The same for somebody who does not look at what is in the frames.
+pub fn Reader.raw(dir: str, f: File) -> Reader needs { Files } fails { std.sys.IoError } { let r = Reader.open(dir, f)?; r.raw = true; r }
 
 pub fn Reader.close(move r: Reader) needs { std.sys.Fs } {
     let Reader { fd, .. } = move r
@@ -103,16 +186,23 @@ fn Reader.fill(mut r: Reader, n: u64) needs { std.sys.Fs } fails { std.sys.IoErr
     }
 }
 
-@derive(Copy, Eq) pub enum Next { Frame, End, Broken }
+/// `.Broken` is what a power cut or a bad disk leaves. `.Locked`: the frame is just as somebody wrote it, but that
+/// was not this server, or the key to it is missing; `why` says which.
+@derive(Copy, Eq) pub enum Next { Frame, End, Broken, Locked }
 
-/// Moves to the next frame. `.Broken` leaves the place where it was.
-pub fn Reader.next(mut r: Reader) -> Next needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Reader.starts(r: Reader, m: u32) -> bool { if r.magic != 0 { m == r.magic } else if r.snap { m == SNAP_MAGIC || m == SAFE_SNAP } else { m == LOG_MAGIC || m == SAFE_LOG } }
+
+pub fn Reader.sealed(r: Reader) -> bool { r.magic == SAFE_LOG || r.magic == SAFE_SNAP }
+
+/// Moves to the next frame. `.Broken` and `.Locked` leave the place where it was.
+pub fn Reader.next(mut r: Reader) -> Next needs { Files } fails { std.sys.IoError } {
     if r.at == r.size { return .End }
     if r.at + HEAD > r.size { return .Broken }
     r.fill(HEAD)?
     let p = r.at - r.base
     if p + HEAD > r.buf.len() { return .Broken }
-    if std.bytes.load_u32_le(r.buf, p) != r.magic { return .Broken }
+    let magic = std.bytes.load_u32_le(r.buf, p)
+    if !r.starts(magic) { return .Broken }
     let sum = std.bytes.load_u32_le(r.buf, p + 4)
     let len = std.bytes.load_u64_le(r.buf, p + 8)
     if len > r.size - r.at - HEAD { return .Broken }
@@ -122,19 +212,61 @@ pub fn Reader.next(mut r: Reader) -> Next needs { std.sys.Fs } fails { std.sys.I
     if std.hash.crc32c(r.buf.view_of()[p + 8..p + HEAD + len]) != sum { return .Broken }
     r.epoch = std.bytes.load_u64_le(r.buf, p + 16)
     r.us = std.bytes.load_u64_le(r.buf, p + 24).to_i64()
-    r.sum = sum
-    r.body = p + HEAD
-    r.len = len
+    r.magic = magic
+    if r.sealed() { if !r.unseal(p, len) { return .Locked } } else {
+        if r.epoch >= r.clear_to && (!r.snap || r.epoch > r.clear_to) { r.why = "is not encrypted, although everything here has to be: somebody has put it here"; return .Locked }
+        r.sum = sum
+        r.body = p + HEAD
+        r.len = len
+    }
     r.at += HEAD + len
+    r.tied = r.at
     .Frame
 }
 
+/// The same for an encrypted frame, whose checksum is right: it begins at `p` in the buffer.
+fn Reader.unseal(mut r: Reader, p: u64, len: u64) -> bool needs { Safe } {
+    if len < EXTRA { r.why = "holds a frame that cannot be read"; return false }
+    let d = r.buf.view_of()[p..p + HEAD + len]
+    let link = tie_from(0, d[48..64])
+    if r.at > 0 && r.tied == r.at && link.d != r.tie.d { r.why = "holds a frame that does not belong there: one is missing, or somebody has exchanged them"; return false }
+    let tie = tie_from(r.epoch, d[d.len() - 16..d.len()])
+    r.len = len - EXTRA
+    if !r.raw {
+        let h = std.bytes.Bytes.new()
+        h.push_bytes(d[0..SAFE_HEAD])
+        h.put_u32_le(4, 0)
+        r.plain.clear()
+        let at = begin_frame(mut r.plain, if r.snap { SNAP_MAGIC } else { LOG_MAGIC }, r.epoch, r.us)
+        r.why = Safe.unseal(h, d[SAFE_HEAD..d.len()], mut r.plain)
+        if r.why.len() > 0 { return false }
+        seal(mut r.plain, at)
+        r.sum = std.bytes.load_u32_le(r.plain, 4)
+        r.body = HEAD
+    }
+    r.link = Tie { epoch: if r.epoch > 0 { r.epoch - 1 } else { 0 }, d: link.d }
+    r.tie = tie
+    true
+}
+
 /// The body of the frame `next` found.
-pub fn body_of(r: Reader) -> [u8] from { r } { r.buf.view_range(r.body, r.body + r.len) }
+pub fn body_of(r: Reader) -> [u8] from { r } { if r.sealed() { r.plain.view_range(r.body, r.body + r.len) } else { r.buf.view_range(r.body, r.body + r.len) } }
+
+/// Whether the frame just read goes on from one in another file: `t` is the tie of that, if there is one, and `clear`
+/// says that it was in the clear. Where nobody knew the one before, the link is zero; that happens only after those.
+fn Reader.goes_on(mut r: Reader, t: Tie, clear: bool) -> bool {
+    if !r.sealed() || t == NO_TIE || t.epoch + 1 != r.epoch || r.link.d == t.d || (clear && !r.link.known()) { return true }
+    r.why = "does not go on from the file before it: something is missing, or somebody has exchanged one of them"
+    false
+}
+
+/// What the next frame says about the one just read.
+fn Reader.knot(r: Reader) -> Tie { if r.sealed() { r.tie } else { clear_tie(r.epoch, r.sum) } }
 
 /// The times of the first and the last good frame after `r.at`, if any: tells a torn end from damage.
-fn Reader.later(mut r: Reader) -> Option<(i64, i64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Reader.later(mut r: Reader) -> Option<(i64, i64)> needs { Files } fails { std.sys.IoError } {
     let hit: Option<(i64, i64)> = .None
+    r.raw = true
     let at = r.at + 1
     while at + HEAD <= r.size {
         r.at = at
@@ -144,7 +276,7 @@ fn Reader.later(mut r: Reader) -> Option<(i64, i64)> needs { std.sys.Fs } fails 
         let found = false
         let i = lo
         while i + HEAD <= hi {
-            if r.buf.view_of()[i] == 'B' && std.bytes.load_u32_le(r.buf, i) == r.magic { found = true; break }
+            if r.buf.view_of()[i] == 'B' && r.starts(std.bytes.load_u32_le(r.buf, i)) { found = true; break }
             i += 1
         }
         at = r.base + i
@@ -158,10 +290,13 @@ fn Reader.later(mut r: Reader) -> Option<(i64, i64)> needs { std.sys.Fs } fails 
     hit
 }
 
-/// The whole frame, as it is in the file.
-fn frame_of(r: Reader) -> [u8] from { r } { r.buf.view_range(r.body - HEAD, r.body + r.len) }
+/// The whole frame, as it is in the file, or would be in the clear.
+fn frame_of(r: Reader) -> [u8] from { r } { if r.sealed() { r.plain.view_range(r.body - HEAD, r.body + r.len) } else { r.buf.view_range(r.body - HEAD, r.body + r.len) } }
 
 fn Reader.mark(r: Reader) -> Mark { Mark { epoch: r.epoch, us: r.us, sum: r.sum } }
+
+/// The same as the names in a backup tell it, for which no key is needed.
+fn Reader.outer(r: Reader) -> Mark { Mark { epoch: r.epoch, us: r.us, sum: if r.sealed() { r.tie.sum() } else { r.sum } } }
 
 /// When the frame just read was written.
 pub fn time_of(r: Reader) -> i64 { r.us }

@@ -36,7 +36,7 @@ fn each_command(d: [u8], r: engine.Rec, mut v: Vec<engine.Span>, f: (u64, engine
 }
 
 /// The last `count` changes to a key since `since`, newest first.
-pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i64) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i64) -> Vec<Event> needs { Files } fails { std.sys.IoError, Damaged } {
     let all = files_in(dir)?
     let name = engine.scoped(no, key)
     let got: Vec<Event> = []
@@ -50,9 +50,12 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
         let here: Vec<Event> = []
         let r = Reader.open(dir, all[i])?
         let late = false
+        let why = ""
         loop {
             // The file being written may end in half a frame.
-            if ((try r.next()).ok() ?? .Broken) != .Frame { break }
+            let x = (try r.next()).ok() ?? .Broken
+            if x == .Locked { why = "${all[i].name()} ${r.why}" }
+            if x != .Frame { break }
             if r.us < since { continue }
             late = true
             let d = body_of(r)
@@ -74,6 +77,7 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
             }
         }
         r.close()
+        if why.len() > 0 { fail Damaged { msg: why } }
         while here.len() > 0 && got.len() < count { if here.try_pop() is .Some(x) { got.push(move x) } }
         if !late && all[i].len > 0 { break }
     }
@@ -81,14 +85,14 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
 }
 
 /// The time of the oldest state that can still be had, or 0 when all of the past is there.
-pub fn earliest(dir: str) -> i64 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn earliest(dir: str) -> i64 needs { Files } fails { std.sys.IoError } {
     for f in files_in(dir)? { return if f.snap { snap_time(dir, f)? } else if f.epoch == 1 { 0 } else { std.i64.MAX } }
     0
 }
 
 /// Fills `out`, an empty database, with what `keys` were at time `t`. The keys come with their
 /// database in front. Only they, and what they were made from, are brought back.
-pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { std.sys.Fs } fails { std.sys.IoError, Damaged, NoPast } {
+pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
     let all = files_in(dir)?
     let base: Option<u64> = .None
     for i in 0..all.len() { if all[i].snap { if snap_time(dir, all[i])? <= t { base = .Some(i) } } }
@@ -165,22 +169,31 @@ fn made_of(links: Vec<Vec<Vec<u8>>>, keys: Vec<Vec<u8>>) -> Set<Vec<u8>> {
 }
 
 /// Calls `f` with every record from epoch `expect` on, up to time `t`.
-fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8], engine.Rec) -> ()) needs { std.sys.Fs } fails { std.sys.IoError, NoPast } {
+fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8], engine.Rec) -> ()) needs { Files } fails { std.sys.IoError, NoPast, Damaged } {
     let next = expect
+    let tie = NO_TIE
+    let clear = false
     for i in logs {
         let r = Reader.open(dir, all[i])?
         let over = false
         let gap = false
+        let why = ""
         loop {
-            if ((try r.next()).ok() ?? .Broken) != .Frame { break }
+            let x = (try r.next()).ok() ?? .Broken
+            if x == .Locked { why = "${all[i].name()} ${r.why}" }
+            if x != .Frame { break }
             if r.epoch < next { continue }
             if r.epoch > next { gap = true; break }
+            if !r.goes_on(tie, clear) { why = "${all[i].name()} ${r.why}"; break }
             next += 1
+            tie = r.knot()
+            clear = !r.sealed()
             let d = body_of(r)
             for e in engine.records(d) ?? [] { if e.us <= t { f(d, e) } }
             if r.us > t { over = true; break }
         }
         r.close()
+        if why.len() > 0 { fail Damaged { msg: why } }
         if gap { fail NoPast { msg: "the log has a gap before that time" } }
         if over { return }
     }
@@ -188,13 +201,13 @@ fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8],
 
 /// Rewrites history's end: makes the state at time `t` the current one. Nothing is deleted; the
 /// state becomes a new snapshot after all that happened since.
-pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { std.sys.Fs } fails { std.sys.IoError, Damaged, NoPast } {
+pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
     if earliest(dir)? > t { fail NoPast { msg: "history does not go back that far" } }
     let lock = claim(dir)?
     let bad: Option<Damaged> = .None
     let io: Option<std.sys.IoError> = .None
     let f = Found { next: 0, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
-    try { f = recover(dir, db, .Some(t), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    try { Safe.ready(dir, true)?; f = recover(dir, db, .Some(t), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
     let st = Store.new(dir, move lock, f)
     if bad.is_none() && io.is_none() {
         st.turn(db, now, true, true)
@@ -202,10 +215,19 @@ pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { std.sy
         while st.snapping() && !st.snap_step(db, now, note) {}
         if st.broken.len() + st.snap_bad.len() > 0 { bad = .Some(Damaged { msg: if st.broken.len() > 0 { st.broken.clone() } else { st.snap_bad.clone() } }) }
     }
+    // With every snapshot a log begins. Without one it would look as if that had been lost.
+    if bad.is_none() && io.is_none() { try { begin_after(dir)? } catch { std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) } }
     st.close()
     if io is .Some(e) { fail e }
     if bad is .Some(e) { fail e }
     f
+}
+
+fn begin_after(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = files_in(dir)?
+    if all.len() == 0 || !all[all.len() - 1].snap { return }
+    keep_or_close(std.sys.Fs.open(path_of(dir, File { epoch: all[all.len() - 1].epoch, snap: false, len: 0 }.name()), .Append)?)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
 }
 
 // ---- commands ----
@@ -224,7 +246,7 @@ pub fn fits_past(db: engine.Db, a: engine.Args) -> u64 fails { engine.Bad } {
 
 /// Answers HISTORY, ASOF or REVERT, whose arguments are `d`, from the files in `dir`. What REVERT
 /// comes down to is handed back, to be run like any other command.
-pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } {
+pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } {
     let mark = o.b.len()
     let why = ""
     try { return past_reply(dir, db, no, now, d, mut o)? } catch {
@@ -238,7 +260,7 @@ pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o
     []
 }
 
-fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
     if engine.ieq(d[0], b"history") {
         let count: u64 = 10
         let since: i64 = 0
@@ -278,7 +300,7 @@ fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: e
 }
 
 /// Brings the keys of one question back into `twin`, then reads them or tells how to put them in place.
-fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
     let c = engine.Call.new(at)
     c.db = no
     c.v3 = o.v3

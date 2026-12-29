@@ -3,7 +3,8 @@
 them swap roles with FAILOVER. What may not happen: servers that differ once they are up to date, data that is torn, a
 replica that has something its primary never had, changes lost that a replica had confirmed before it took over, and any
 change at all lost when the roles were swapped on purpose.
-Usage: failover.py path/to/bloodkv [seconds] [seed]"""
+Usage: failover.py path/to/bloodkv [seconds] [seed]
+MORE has more arguments for the servers, MORE_b those for server b; with BLOODKV_ENCRYPTION_KEY their files are encrypted."""
 import os, random, signal, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn, Err
@@ -28,6 +29,7 @@ class Node:
 
     def start(self):
         args = [BIN, "--port", str(self.port), "--dir", self.dir, "--threads", "2", "--appendfsync", "always", "--enable-debug-command", "yes"]
+        args += os.environ.get("MORE_" + self.name, os.environ.get("MORE", "")).split()
         if self.leader:
             args += ["--replicaof", "127.0.0.1", str(self.leader.port)]
         self.p = subprocess.Popen(args, stdout=open(self.dir + "/out.txt", "ab"), stderr=subprocess.STDOUT)

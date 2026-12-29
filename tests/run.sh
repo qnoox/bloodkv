@@ -42,6 +42,14 @@ crash() {
   local r=0
   file crash python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)" || r=1
   file failover python3 tests/failover.py "$bin" "${FAILOVER_SECONDS:-30}" || r=1
+  export BLOODKV_ENCRYPTION_KEY; BLOODKV_ENCRYPTION_KEY=$(python3 -c 'import os; print(os.urandom(32).hex())')
+  if "$bin" check "$(mktemp -d)" 2>&1 | grep -q "the static one"; then echo "encrypted: left out, the static build cannot"
+  else
+    echo "encrypted, server b of the second one not:"
+    file crash-encrypted python3 tests/crash.py "$bin" "${ROUNDS:-6}" "$(port)" || r=1
+    file failover-encrypted env MORE_b="--encryption no" python3 tests/failover.py "$bin" "${FAILOVER_SECONDS:-30}" || r=1
+  fi
+  unset BLOODKV_ENCRYPTION_KEY
   return $r
 }
 fuzz() {
