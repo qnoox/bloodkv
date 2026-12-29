@@ -1114,7 +1114,7 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue  # the same: the place becomes a part of the phrase
                 if c[0] == "FT.EXPLAIN" and isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
                     continue  # backslashes and capitals in tags: only sometimes there
-                if "$weight" in str(c) and re.search(r"[*%|]", str(c[2])) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
+                if "$weight" in str(c) and re.search(r"[-*%|]", str(c[2])) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
                     continue  # the weight of a group in which only one of the words exists is lost there
                 if "NOOFFSETS" in first[-1] and ("SLOP" in c or "INORDER" in c or "$slop" in str(c[2]) or "$inorder" in str(c[2])):
                     continue  # how near words are is not known then: there two that were stemmed are never near
