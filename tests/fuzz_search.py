@@ -699,6 +699,9 @@ def same_rows(c, a, b):
         used = [] if c[i + 2] != "AS" else c[i + 1:i + 2] if c[i] == "APPLY" else c[max(0, i - 3):i + 2] if "REDUCE" in c[max(0, i - 3):i + 1] else []
         if any("@%s" % str(x, "utf8") in re.findall(r"@\w+", " ".join(map(str, used))) for x in odd):
             odd.append(bytes(str(c[i + 3]), "utf8"))
+    # Then groups by one of these are others, too, and there can be more or fewer of them.
+    if any("@" + str(x, "utf8") in map(str, c[i + 2:i + 2 + int(c[i + 1])]) for x in odd for i in range(len(c) - 1) if c[i] == "GROUPBY"):
+        return True
     if odd:
         a, b = (without(odd, r) for r in (a, b))
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
