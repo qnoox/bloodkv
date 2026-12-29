@@ -1,0 +1,515 @@
+/// What a search index is made of: words with the documents they are in, numbers in order, and sets of
+/// documents as bits. Documents are small numbers here, handed out by the index, see `index.blood`.
+namespace engine
+
+// ---- sets of documents ----
+
+@inline
+fn bit_in(w: [u64], i: u64) -> bool { (i >> 6) < w.len() && ((w[i >> 6] >> (i & 63)) & 1) == 1 }
+
+@inline
+fn bit_add(mut w: Vec<u64>, i: u64) { w[i >> 6] = w[i >> 6] | (1 << (i & 63)) }
+
+@inline
+fn bit_cut(mut w: Vec<u64>, i: u64) { w[i >> 6] = w[i >> 6] & ~(1 << (i & 63)) }
+
+fn bits_len(w: [u64]) -> u64 { let n: u64 = 0; for x in w { n += x.popcount() }; n }
+
+// ---- the documents of a word ----
+
+/// Up to about `POSTS_MAX` bytes of documents, in rising order. Each is the distance to the one before,
+/// shifted up by two; the low bits say whether how often the word is in it (else once) and in which
+/// text fields (else the first one) follow.
+struct Run { first: u32, last: u32, n: u32, b: Vec<u8> }
+
+const POSTS_MAX: u64 = 512
+const POSTS_FEW: u64 = 128 // up to here they stay with the word's name, in one block
+
+/// A word. The first `name` bytes of `b` are the word itself; its documents follow, or are in a list of
+/// their own when there are many. The byte in front of the word says what kind of word it is.
+struct Term { b: Vec<u8>, name: u32, n: u32, first: u32, last: u32, far: u32 }
+
+const T_TEXT: u8 = 0  // a word of a text; its stem has a `+` in front
+const T_TAG: u8 = 1   // a tag, after two bytes for the field
+const T_NONE: u8 = 2  // two bytes for a field: the documents that do not have it
+const NO_TERM: u32 = 0xffff_ffff
+
+/// One word in one document.
+@derive(Copy) struct Post { row: u32, freq: u32, mask: u64 }
+
+/// Goes through documents one after another.
+struct Posts { at: u64, row: u32, fresh: bool }
+
+@inline
+fn Posts.start() -> Posts { Posts { at: 0, row: 0, fresh: true } }
+
+@inline
+fn post_varint(d: [u8], mut at: u64) -> u64 {
+    let c = d[at]
+    at += 1
+    if c < 128 { return c.to_u64() }
+    let v = (c & 127).to_u64()
+    let sh: u64 = 7
+    loop {
+        let c = d[at]
+        at += 1
+        v = v | ((c & 127).to_u64() << sh)
+        if c < 128 { return v }
+        sh += 7
+    }
+}
+
+/// The next document in `d`, which must have one. The first one is counted from `first`.
+@inline
+fn Posts.next(mut p: Posts, d: [u8], first: u32) -> Post {
+    let x = post_varint(d, mut p.at)
+    p.row = if p.fresh { first } else { p.row + (x >> 2).to_u32() }
+    p.fresh = false
+    let freq: u32 = if (x & 1) != 0 { post_varint(d, mut p.at).to_u32() } else { 1 }
+    let mask: u64 = if (x & 2) != 0 { post_varint(d, mut p.at) } else { 1 }
+    Post { row: p.row, freq, mask }
+}
+
+fn vec_varint(mut b: Vec<u8>, v: u64) {
+    let x = v
+    while x >= 128 { b.push((x & 127).to_u8() | 128); x = x >> 7 }
+    b.push(x.to_u8())
+}
+
+fn put_post(mut b: Vec<u8>, gap: u32, p: Post) {
+    vec_varint(mut b, (gap.to_u64() << 2) | (if p.freq != 1 { 1 } else { 0 }) | (if p.mask != 1 { 2 } else { 0 }))
+    if p.freq != 1 { vec_varint(mut b, p.freq.to_u64()) }
+    if p.mask != 1 { vec_varint(mut b, p.mask) }
+}
+
+/// Reads `n` documents, for a change in the middle.
+fn unpost(d: [u8], first: u32, n: u32) -> Vec<Post> {
+    let v: Vec<Post> = Vec.with_capacity(n.to_u64() + 1)
+    let p = Posts.start()
+    for _ in 0..n.to_u64() { v.push(p.next(d, first)) }
+    v
+}
+
+fn repost(v: [Post], mut b: Vec<u8>) {
+    let last: u32 = 0
+    for i in 0..v.len() { put_post(mut b, if i == 0 { 0 } else { v[i].row - last }, v[i]); last = v[i].row }
+}
+
+/// A copy no larger than it has to be.
+fn snug(d: [u8]) -> Vec<u8> { let v: Vec<u8> = Vec.with_capacity(d.len()); v.push_bytes(d); v }
+
+fn vec_in<T>(mut v: Vec<T>, i: u64, move x: T) { try { v.insert(i, move x)? } catch { _ => {} } }
+fn vec_out<T>(mut v: Vec<T>, i: u64) { let _ = v.try_remove(i) }
+
+fn put_sorted(mut v: Vec<Post>, p: Post) {
+    let i = v.len()
+    while i > 0 && v[i - 1].row >= p.row { i -= 1 }
+    if i < v.len() && v[i].row == p.row { v[i] = p } else { vec_in(mut v, i, p) }
+}
+
+fn run_of(v: [Post]) -> Run {
+    let b: Vec<u8> = []
+    repost(v, mut b)
+    let n = v.len()
+    Run { first: if n > 0 { v[0].row } else { 0 }, last: if n > 0 { v[n - 1].row } else { 0 }, n: n.to_u32(), b: snug(b) }
+}
+
+fn Run.posts(r: Run) -> Vec<Post> { unpost(r.b, r.first, r.n) }
+
+/// The documents of a word that has many.
+struct Runs { v: Vec<Run>, bytes: u64 }
+
+fn Runs.mem(r: Runs) -> u64 { r.bytes + block(r.v.cap() * std.mem.size_of<Run>()) }
+
+/// The run that `row` belongs into.
+fn Runs.place(r: Runs, row: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = r.v.len()
+    while lo < hi { let mid = (lo + hi) / 2; if r.v[mid].last < row { lo = mid + 1 } else { hi = mid } }
+    if lo == r.v.len() { lo - 1 } else { lo }
+}
+
+fn Runs.set(mut r: Runs, i: u64, move x: Run) { r.bytes = r.bytes + room(x.b) - room(r.v[i].b); r.v[i] = move x }
+fn Runs.add(mut r: Runs, i: u64, move x: Run) { r.bytes += room(x.b); vec_in(mut r.v, i, move x) }
+fn Runs.drop(mut r: Runs, i: u64) { r.bytes -= room(r.v[i].b); vec_out(mut r.v, i) }
+
+fn Runs.put(mut r: Runs, p: Post) {
+    let i = r.place(p.row)
+    if p.row > r.v[i].last {
+        // Behind everything: documents mostly come in order. Then runs are left full, and as large as they have to be.
+        if r.v[i].b.len() + 12 <= POSTS_MAX {
+            let was = room(r.v[i].b)
+            put_post(mut r.v[i].b, p.row - r.v[i].last, p)
+            r.v[i].last = p.row
+            r.v[i].n += 1
+            r.bytes = r.bytes + room(r.v[i].b) - was
+            return
+        }
+        let x = Run { first: r.v[i].first, last: r.v[i].last, n: r.v[i].n, b: snug(r.v[i].b) }
+        r.set(i, move x)
+        let b: Vec<u8> = Vec.with_capacity(24)
+        put_post(mut b, 0, p)
+        r.add(i + 1, Run { first: p.row, last: p.row, n: 1, b: move b })
+        return
+    }
+    let v = r.v[i].posts()
+    put_sorted(mut v, p)
+    let x = run_of(v)
+    if x.b.len() <= POSTS_MAX { r.set(i, move x); return }
+    let half = v.len() / 2
+    r.set(i, run_of(v[0..half]))
+    r.add(i + 1, run_of(v[half..v.len()]))
+}
+
+fn Runs.cut(mut r: Runs, row: u32) {
+    let i = r.place(row)
+    let v = r.v[i].posts()
+    let k: u64 = 0
+    while k < v.len() && v[k].row != row { k += 1 }
+    if k == v.len() { return }
+    vec_out(mut v, k)
+    if v.len() == 0 && r.v.len() > 1 { r.drop(i); return }
+    if i + 1 < r.v.len() && r.v[i].b.len() + r.v[i + 1].b.len() < POSTS_MAX / 2 {
+        for p in r.v[i + 1].posts() { v.push(p) }
+        r.drop(i + 1)
+    }
+    r.set(i, run_of(v))
+}
+
+// ---- all words ----
+
+/// The words of an index. A word keeps its number for as long as a document has it.
+struct Terms {
+    v: Vec<Term>
+    free: Vec<u32>
+    slots: Vec<u64>  // as in `Dict`
+    live: u64
+    far: Pool<Runs>
+    order: Vec<Vec<u32>> // by name, in pieces of at most `ORDER_MAX`
+    bytes: u64           // what the words, the far lists and the pieces of `order` take
+    posts: u64           // pairs of a word and a document
+}
+
+const ORDER_MAX: u64 = 256
+
+fn Terms.new() -> Terms { Terms { v: [], free: [], slots: [], live: 0, far: Pool.new(), order: [], bytes: 0, posts: 0 } }
+
+fn Terms.mem(t: Terms) -> u64 {
+    t.bytes + block(t.v.cap() * std.mem.size_of<Term>()) + block(t.free.cap() * 4) + block(t.slots.cap() * 8)
+        + block(t.far.items.cap() * std.mem.size_of<Runs>()) + block(t.far.free.cap() * 4) + block(t.order.cap() * std.mem.size_of<Vec<u32>>())
+}
+
+@inline
+fn Terms.name(t: Terms, id: u32) -> [u8] from { t } { t.v[id.to_u64()].b.view_range(0, t.v[id.to_u64()].name.to_u64()) }
+
+@inline
+fn Terms.docs(t: Terms, id: u32) -> u64 { t.v[id.to_u64()].n.to_u64() }
+
+fn Terms.find(t: Terms, sk: std.crypto.SipKey, name: [u8]) -> u32 {
+    if t.slots.len() == 0 { return NO_TERM }
+    let mask = t.slots.len() - 1
+    let tag = sk.hash13(name) & 0xffff_ffff
+    let p = tag & mask
+    loop {
+        let s = t.slots[p]
+        if s == 0 { return NO_TERM }
+        if (s >> 32) == tag {
+            let id = ((s & 0xffff_ffff) - 1).to_u32()
+            if t.name(id).eq(name) { return id }
+        }
+        p = (p + 1) & mask
+    }
+}
+
+/// The number of a word, a new one if it is new.
+fn Terms.enter(mut t: Terms, sk: std.crypto.SipKey, name: [u8]) -> u32 {
+    let had = t.find(sk, name)
+    if had != NO_TERM { return had }
+    let x = Term { b: snug(name), name: name.len().to_u32(), n: 0, first: 0, last: 0, far: NO_TERM }
+    t.bytes += room(x.b)
+    let id: u32 = 0
+    if t.free.try_pop() is .Some(i) { id = i; t.v[i.to_u64()] = move x } else { id = t.v.len().to_u32(); t.v.push(move x) }
+    t.live += 1
+    if t.live * 4 > t.slots.len() * 3 {
+        let old = std.mem.take(mut t.slots)
+        t.slots = Vec.filled(if old.len() == 0 { 16 } else { old.len() * 2 }, 0)
+        for s in old { if s != 0 { put_slot(mut t.slots, s) } }
+    }
+    put_slot(mut t.slots, ((sk.hash13(name) & 0xffff_ffff) << 32) | (id.to_u64() + 1))
+    t.line_up(id)
+    id
+}
+
+/// Takes a word out that no document has any more.
+fn Terms.forget(mut t: Terms, sk: std.crypto.SipKey, id: u32) {
+    let mask = t.slots.len() - 1
+    let tag = sk.hash13(t.name(id)) & 0xffff_ffff
+    let want = (tag << 32) | (id.to_u64() + 1)
+    let p = tag & mask
+    while t.slots[p] != want { p = (p + 1) & mask }
+    let hole = p
+    p = (p + 1) & mask
+    while t.slots[p] != 0 {
+        let at = home(t.slots[p], mask)
+        if (p.wrapping_sub(at) & mask) >= (p.wrapping_sub(hole) & mask) { t.slots[hole] = t.slots[p]; hole = p }
+        p = (p + 1) & mask
+    }
+    t.slots[hole] = 0
+    t.step_out(id)
+    t.bytes -= room(t.v[id.to_u64()].b)
+    t.v[id.to_u64()] = Term { b: [], name: 0, n: 0, first: 0, last: 0, far: NO_TERM }
+    t.free.push(id)
+    t.live -= 1
+    if t.live == 0 { t.v = []; t.free = []; t.slots = []; t.order = []; t.far = Pool.new(); t.bytes = 0 }
+}
+
+/// Where in `order` the first word is that does not come before `name`.
+fn Terms.seek(t: Terms, name: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = t.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cmp_bytes(t.name(t.order[mid][t.order[mid].len() - 1]), name) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == t.order.len() { return (lo, 0) }
+    let a: u64 = 0
+    let b = t.order[lo].len()
+    while a < b { let mid = (a + b) / 2; if cmp_bytes(t.name(t.order[lo][mid]), name) < 0 { a = mid + 1 } else { b = mid } }
+    (lo, a)
+}
+
+/// The word at a place in `order`; the place moves on.
+fn Terms.step(t: Terms, mut at: (u64, u64)) -> Option<u32> {
+    let (p, i) = at
+    if p >= t.order.len() { return .None }
+    let id = t.order[p][i]
+    at = if i + 1 < t.order[p].len() { (p, i + 1) } else { (p + 1, 0) }
+    .Some(id)
+}
+
+fn Terms.line_up(mut t: Terms, id: u32) {
+    let (p, i) = t.seek(t.name(id))
+    if p == t.order.len() {
+        if p > 0 && t.order[p - 1].len() < ORDER_MAX { t.order_put(p - 1, t.order[p - 1].len(), id); return }
+        let v: Vec<u32> = Vec.with_capacity(4)
+        v.push(id)
+        t.bytes += block(v.cap() * 4)
+        t.order.push(move v)
+        return
+    }
+    t.order_put(p, i, id)
+    if t.order[p].len() > ORDER_MAX {
+        t.bytes -= block(t.order[p].cap() * 4)
+        let n = t.order[p].len()
+        let a: Vec<u32> = Vec.with_capacity(n)
+        let b: Vec<u32> = Vec.with_capacity(n)
+        for k in 0..n { if k < n / 2 { a.push(t.order[p][k]) } else { b.push(t.order[p][k]) } }
+        t.bytes += block(a.cap() * 4) + block(b.cap() * 4)
+        t.order[p] = move a
+        vec_in(mut t.order, p + 1, move b)
+    }
+}
+
+fn Terms.order_put(mut t: Terms, p: u64, i: u64, id: u32) {
+    t.bytes -= block(t.order[p].cap() * 4)
+    vec_in(mut t.order[p], i, id)
+    t.bytes += block(t.order[p].cap() * 4)
+}
+
+fn Terms.step_out(mut t: Terms, id: u32) {
+    let (p, i) = t.seek(t.name(id))
+    vec_out(mut t.order[p], i)
+    if t.order[p].len() == 0 { t.bytes -= block(t.order[p].cap() * 4); vec_out(mut t.order, p) }
+}
+
+/// Notes a word in a document that did not have it.
+fn Terms.put(mut t: Terms, id: u32, p: Post) {
+    let i = id.to_u64()
+    t.posts += 1
+    t.v[i].n += 1
+    if t.v[i].far != NO_TERM { t.far_put(t.v[i].far.to_u64(), p); return }
+    let was = room(t.v[i].b)
+    let n = t.v[i].n - 1
+    if n == 0 || p.row > t.v[i].last {
+        put_post(mut t.v[i].b, if n == 0 { 0 } else { p.row - t.v[i].last }, p)
+        if n == 0 { t.v[i].first = p.row }
+        t.v[i].last = p.row
+    } else {
+        let v = t.near(id, n)
+        put_sorted(mut v, p)
+        t.near_set(id, v)
+    }
+    t.bytes = t.bytes + room(t.v[i].b) - was
+    if t.v[i].b.len() - t.v[i].name.to_u64() > POSTS_FEW {
+        let v = t.near(id, t.v[i].n)
+        let x = run_of(v)
+        let r = Runs { v: [], bytes: 0 }
+        r.add(0, move x)
+        t.bytes = t.bytes + r.mem() - room(t.v[i].b)
+        t.v[i].b = snug(t.name(id))
+        t.bytes += room(t.v[i].b)
+        t.v[i].far = t.far.put(move r)
+    }
+}
+
+/// The documents of a word that has few.
+fn Terms.near(t: Terms, id: u32, n: u32) -> Vec<Post> {
+    let x = t.v[id.to_u64()]
+    unpost(x.b.view_range(x.name.to_u64(), x.b.len()), x.first, n)
+}
+
+fn Terms.near_set(mut t: Terms, id: u32, v: [Post]) {
+    let b: Vec<u8> = Vec.with_capacity(t.v[id.to_u64()].b.len() + 4)
+    b.push_bytes(t.name(id))
+    repost(v, mut b)
+    t.v[id.to_u64()].b = snug(b)
+    if v.len() > 0 { t.v[id.to_u64()].first = v[0].row; t.v[id.to_u64()].last = v[v.len() - 1].row }
+}
+
+fn Terms.far_put(mut t: Terms, f: u64, p: Post) {
+    let was = t.far.items[f].mem()
+    t.far.items[f].put(p)
+    t.bytes = t.bytes + t.far.items[f].mem() - was
+}
+
+/// Changes how often and where a word is in a document that has it.
+fn Terms.change(mut t: Terms, id: u32, p: Post) {
+    let i = id.to_u64()
+    if t.v[i].far != NO_TERM { t.far_put(t.v[i].far.to_u64(), p); return }
+    let was = room(t.v[i].b)
+    let v = t.near(id, t.v[i].n)
+    put_sorted(mut v, p)
+    t.near_set(id, v)
+    t.bytes = t.bytes + room(t.v[i].b) - was
+}
+
+/// Takes a document from a word, which goes with its last one.
+fn Terms.cut(mut t: Terms, sk: std.crypto.SipKey, id: u32, row: u32) {
+    let i = id.to_u64()
+    t.posts -= 1
+    t.v[i].n -= 1
+    if t.v[i].far != NO_TERM {
+        let f = t.v[i].far.to_u64()
+        let was = t.far.items[f].mem()
+        t.far.items[f].cut(row)
+        t.bytes = t.bytes + t.far.items[f].mem() - was
+        if t.v[i].n == 0 {
+            t.bytes -= t.far.items[f].mem()
+            let _ = t.far.take(t.v[i].far, Runs { v: [], bytes: 0 })
+        }
+    } else if t.v[i].n > 0 {
+        let was = room(t.v[i].b)
+        let v = t.near(id, t.v[i].n + 1)
+        let k: u64 = 0
+        while k < v.len() && v[k].row != row { k += 1 }
+        vec_out(mut v, k)
+        t.near_set(id, v)
+        t.bytes = t.bytes + room(t.v[i].b) - was
+    }
+    if t.v[i].n == 0 { t.forget(sk, id) }
+}
+
+/// In how many pieces the documents of a word lie.
+@inline
+fn Terms.parts(t: Terms, id: u32) -> u64 {
+    let far = t.v[id.to_u64()].far
+    if far == NO_TERM { 1 } else { t.far.items[far.to_u64()].v.len() }
+}
+
+/// Hands over the documents of a word, in rising order.
+@inline
+fn Terms.each(t: Terms, id: u32, f: (Post) -> ()) {
+    let i = id.to_u64()
+    let far = t.v[i].far
+    for k in 0..t.parts(id) {
+        let near = far == NO_TERM
+        let d: [u8] = if near { t.v[i].b.view_range(t.v[i].name.to_u64(), t.v[i].b.len()) } else { t.far.items[far.to_u64()].v[k].b }
+        let first = if near { t.v[i].first } else { t.far.items[far.to_u64()].v[k].first }
+        let n = if near { t.v[i].n } else { t.far.items[far.to_u64()].v[k].n }
+        let p = Posts.start()
+        for _ in 0..n.to_u64() { f(p.next(d, first)) }
+    }
+}
+
+/// What is wrong with the counts, for tests.
+fn Terms.recount(t: Terms) -> u64 {
+    let n: u64 = 0
+    for x in t.v { n += room(x.b) }
+    for r in t.far.items { for x in r.v { n += room(x.b) }; n += block(r.v.cap() * std.mem.size_of<Run>()) }
+    for p in t.order { n += block(p.cap() * 4) }
+    n
+}
+
+// ---- numbers in order ----
+
+/// Numbers with the documents they are in, in order. A document can be there more than once.
+struct Ranks { v: Vec<Rank>, n: u64, bytes: u64 }
+struct Rank { x: Vec<f64>, row: Vec<u32> }
+
+const RANK_MAX: u64 = 256
+
+fn Ranks.new() -> Ranks { Ranks { v: [], n: 0, bytes: 0 } }
+fn Rank.mem(r: Rank) -> u64 { block(r.x.cap() * 8) + block(r.row.cap() * 4) }
+fn Ranks.mem(r: Ranks) -> u64 { r.bytes + block(r.v.cap() * std.mem.size_of<Rank>()) }
+
+/// Where the first number is that is not below `x`, or not below the pair of `x` and `row`.
+fn Ranks.seek(r: Ranks, x: f64, row: u32) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = r.v.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = r.v[mid].x.len() - 1
+        let y = r.v[mid].x[e]
+        if y < x || (y == x && r.v[mid].row[e] < row) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == r.v.len() { return (lo, 0) }
+    let a: u64 = 0
+    let b = r.v[lo].x.len()
+    while a < b {
+        let mid = (a + b) / 2
+        let y = r.v[lo].x[mid]
+        if y < x || (y == x && r.v[lo].row[mid] < row) { a = mid + 1 } else { b = mid }
+    }
+    (lo, a)
+}
+
+fn Ranks.put(mut r: Ranks, x: f64, row: u32) {
+    r.n += 1
+    let (p, i) = r.seek(x, row)
+    if p == r.v.len() {
+        if p > 0 && r.v[p - 1].x.len() < RANK_MAX { p -= 1; i = r.v[p].x.len() }
+        else { r.v.push(Rank { x: [], row: [] }) }
+    }
+    r.bytes -= r.v[p].mem()
+    vec_in(mut r.v[p].x, i, x)
+    vec_in(mut r.v[p].row, i, row)
+    r.bytes += r.v[p].mem()
+    let n = r.v[p].x.len()
+    if n <= RANK_MAX { return }
+    r.bytes -= r.v[p].mem()
+    let a = Rank { x: Vec.with_capacity(n), row: Vec.with_capacity(n) }
+    let b = Rank { x: Vec.with_capacity(n), row: Vec.with_capacity(n) }
+    for k in 0..n { if k < n / 2 { a.x.push(r.v[p].x[k]); a.row.push(r.v[p].row[k]) } else { b.x.push(r.v[p].x[k]); b.row.push(r.v[p].row[k]) } }
+    r.bytes = r.bytes + a.mem() + b.mem()
+    r.v[p] = move a
+    vec_in(mut r.v, p + 1, move b)
+}
+
+fn Ranks.cut(mut r: Ranks, x: f64, row: u32) {
+    let (p, i) = r.seek(x, row)
+    if p == r.v.len() || r.v[p].x[i] != x || r.v[p].row[i] != row { return }
+    r.n -= 1
+    vec_out(mut r.v[p].x, i)
+    vec_out(mut r.v[p].row, i)
+    if r.v[p].x.len() == 0 { r.bytes -= r.v[p].mem(); vec_out(mut r.v, p); return }
+    // Two that are nearly empty become one.
+    if p + 1 < r.v.len() && r.v[p].x.len() + r.v[p + 1].x.len() < RANK_MAX / 2 {
+        r.bytes = r.bytes - r.v[p].mem() - r.v[p + 1].mem()
+        let n = r.v[p].x.len() + r.v[p + 1].x.len()
+        let a = Rank { x: Vec.with_capacity(n), row: Vec.with_capacity(n) }
+        for q in p..p + 2 { for k in 0..r.v[q].x.len() { a.x.push(r.v[q].x[k]); a.row.push(r.v[q].row[k]) } }
+        r.bytes += a.mem()
+        r.v[p] = move a
+        vec_out(mut r.v, p + 1)
+    }
+}

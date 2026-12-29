@@ -7,6 +7,9 @@ import redis.clients.jedis.*;
 import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.params.*;
 import redis.clients.jedis.resps.*;
+import redis.clients.jedis.args.SortingOrder;
+import redis.clients.jedis.search.*;
+import redis.clients.jedis.search.schemafields.*;
 
 public class Check {
     static int n;
@@ -58,6 +61,11 @@ public class Check {
             try { r.lpush("k", "1"); eq(0, 1); } catch (JedisDataException e) { eq(e.getMessage().startsWith("WRONGTYPE"), true); }
             r.jsonSetWithEscape("doc", Map.of("a", List.of(1, 2)));
             eq(r.jsonGetAsPlainString("doc", new redis.clients.jedis.json.Path(".a")), "[1,2]");
+            eq(r.ftCreate("shop", FTCreateParams.createParams().on(IndexDataType.HASH).prefix("p:"), TextField.of("name"), NumericField.of("price").sortable(), TagField.of("tags")), "OK");
+            r.hset("p:1", Map.of("name", "desk lamp", "price", "30", "tags", "light,small")); r.hset("p:2", Map.of("name", "floor lamp", "price", "90", "tags", "light"));
+            var found = r.ftSearch("shop", "lamps @price:[$a 100]", FTSearchParams.searchParams().sortBy("price", SortingOrder.DESC).limit(0, 5).addParam("a", 5).returnFields("name").dialect(2));
+            eq(found.getTotalResults(), 2L); eq(found.getDocuments().stream().map(d -> d.getId() + " " + d.getString("name")).toList(), List.of("p:2 floor lamp", "p:1 desk lamp"));
+            eq(r.ftInfo("shop").get("index_name"), "shop"); eq(r.ftTagVals("shop", "tags"), Set.of("light", "small")); eq(r.ftDropIndex("shop"), "OK");
             eq(((List<?>) r.sendCommand(() -> "HISTORY".getBytes(), "k")).size() >= 1, true);
         }
     }

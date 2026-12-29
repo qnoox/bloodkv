@@ -77,7 +77,7 @@ const clock = (ms) => { const d = new Date(ms), t = d.toLocaleTimeString([], { h
 
 // ---- keys ----
 
-const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors", jobs: "job queue", lock: "lock" };
+const WORDS = { string: "text", hash: "hash", list: "list", set: "set", zset: "sorted set", stream: "stream", "ReJSON-RL": "JSON", vectorset: "vectors", jobs: "job queue", lock: "lock", "MBbloom--": "Bloom filter", MBbloomCF: "cuckoo filter", "CMSk-TYPE": "counts", "TopK-TYPE": "top list", "TDIS-TYPE": "t-digest" };
 
 async function load_keys(more) {
   if (!more) { state.cursor = "0"; state.names = 0; }
@@ -126,6 +126,11 @@ const READ = {
   vectorset: { ask: (k) => ["VINFO", k], count: "VCARD" },
   jobs: { ask: (k) => ["QINFO", k] },
   lock: { ask: (k) => ["LOCKINFO", k] },
+  "MBbloom--": { ask: (k) => ["BF.INFO", k] },
+  MBbloomCF: { ask: (k) => ["CF.INFO", k] },
+  "CMSk-TYPE": { ask: (k) => ["CMS.INFO", k] },
+  "TopK-TYPE": { ask: (k) => ["TOPK.LIST", k, "WITHCOUNT"] },
+  "TDIS-TYPE": { ask: (k) => ["TDIGEST.INFO", k] },
 };
 
 /** Reads one page more of what `got` holds so far. */

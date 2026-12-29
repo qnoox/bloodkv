@@ -1,0 +1,497 @@
+/// The `FT.` commands.
+///
+/// Those that make, change and drop indexes hold every shard and are logged as they came. The others only
+/// ask, one shard after another, so nobody waits for long: see `Quest`.
+namespace engine
+
+const FT_NO_INDEX: str = "SEARCH_INDEX_NOT_FOUND Index not found"
+const FT_DENIED: str = "NOPERM User does not have the required permissions to query the index"
+
+/// Keys that a user may read or write. All prefixes of an index have to be allowed by one `set` of rules.
+pub struct Gate { pat: Vec<u8>, read: bool, write: bool, set: u64 }
+
+/// Whether the client may see all documents of an index, and with `write` also change them.
+fn Call.may_see(c: Call, d: Def, write: bool) -> bool {
+    let .Some(gates) = c.gates else { return true }
+    let sets: u64 = 0
+    for g in gates { sets = std.num.max(sets, g.set + 1) }
+    for n in 0..sets {
+        let good = covers(gates, n, "", write)
+        if !good && d.prefixes.len() > 0 { good = true; for p in d.prefixes { if !covers(gates, n, p, write) { good = false } } }
+        if good { return true }
+    }
+    false
+}
+
+/// Whether one of the patterns takes in every key that begins with `p`.
+fn covers(gates: [Gate], set: u64, p: [u8], write: bool) -> bool {
+    let (rd, wr) = (false, !write)
+    for g in gates {
+        if g.set != set || g.pat.len() == 0 || g.pat[g.pat.len() - 1] != '*' { continue }
+        if !glob(g.pat, p, false) { continue }
+        if g.read { rd = true }
+        if g.write { wr = true }
+    }
+    rd && wr
+}
+
+/// The place of an index in every shard.
+fn World.index_at(w: World, c: Call, name: [u8], write: bool) -> u64 fails { Bad } {
+    let k = w.held[0][0].finder.find(name) ?? fail Bad { msg: "$FT_NO_INDEX: ${shown(name)}" }
+    if !c.may_see(w.held[0][0].finder.list[k].def, write) { fail Bad { msg: FT_DENIED } }
+    k
+}
+
+/// How much of each shard `FT.CREATE` looks at itself, see `Shard.index_some`: some twenty small documents.
+const AT_ONCE: u64 = 16
+
+/// `FT.CREATE`. With `quiet` it does nothing when there is such an index.
+fn cmd_ft_create(mut w: World, mut c: Call, a: Args, mut o: Out, quiet: bool) fails { Bad } {
+    if c.db != 0 { fail Bad { msg: "Cannot create index on db != 0" } }
+    for x in w.held[0][0].finder.list {
+        if alike(x.def.name, a.get(1)) { if quiet { o.ok(); return }; fail Bad { msg: "SEARCH_INDEX_EXISTS Index already exists" } }
+    }
+    let d = parse_def(a)?
+    // A log or snapshot is being read: the index is made once all of the data is there.
+    let later = c.replay && !w.held[0][0].follow && (w.held[0][0].finder.list.len() == 0 || w.held[0][0].finder.asleep)
+    d.id = w.held[0][0].finder.next_id
+    for v in mut w.held {
+        v[0].finder.next_id = d.id + 1
+        v[0].finder.asleep = later
+        let x = Index.new(d.clone())
+        x.todo = if d.skip { 0 } else { v[0].ks[0].len() }
+        v[0].finder.list.push(move x)
+        v[0].weigh_finder()
+        v[0].rehook()
+        // What is quickly done is done at once, so that a few documents are found right away.
+        if !later { let _ = v[0].index_some(mut c, AT_ONCE) }
+    }
+    c.dirty = 1
+    o.ok()
+}
+
+/// `FT.ALTER index [SKIPINITIALSCAN] SCHEMA ADD field ...`
+fn cmd_ft_alter(mut w: World, mut c: Call, a: Args, mut o: Out, quiet: bool) fails { Bad } {
+    let k = w.index_at(c, a.get(1), false)?
+    let r = Reader { at: 2 }
+    let skip = r.took(a, b"skipinitialscan")
+    if !r.took(a, b"schema") { fail Bad { msg: "ALTER must be followed by SCHEMA" } }
+    if !r.took(a, b"add") { fail Bad { msg: "Unknown action passed to ALTER SCHEMA" } }
+    if r.left(a) == 0 { fail Bad { msg: "No fields provided" } }
+    let d = w.held[0][0].finder.list[k].def.clone()
+    if quiet && d.find(a.get(r.at)).is_some() { o.ok(); return }
+    d.read_fields(a, r.at)?
+    d.note_script(a)
+    for v in mut w.held {
+        v[0].finder.list[k].widen(d.clone())
+        if !skip { v[0].finder.list[k].todo = v[0].ks[0].len(); v[0].finder.list[k].again = true }
+        v[0].weigh_finder()
+        if !v[0].finder.asleep { let _ = v[0].index_some(mut c, AT_ONCE) }
+    }
+    c.dirty = 1
+    o.ok()
+}
+
+/// `FT.DROPINDEX index [DD]`. With `DD` the documents go too.
+fn cmd_ft_dropindex(mut w: World, mut c: Call, a: Args, mut o: Out, quiet: bool) fails { Bad } {
+    if a.n() > 3 { fail Bad { msg: "ERR wrong number of arguments for '${shown(a.get(0))}' command" } }
+    let all = a.n() == 3
+    if quiet && w.held[0][0].finder.find(a.get(1)).is_none() { o.ok(); return }
+    let k = w.index_at(c, a.get(1), all)?
+    if all && !a.is(2, b"dd") { fail Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument" } }
+    let names: Vec<Vec<u8>> = []
+    if all {
+        for j in 0..w.held.len() {
+            if w.held[j][0].finder.asleep { w.held[j][0].reindex(); while w.held[j][0].index_some(mut c, 1000) {} }
+            w.held[j][0].names_in(k, mut names)
+        }
+    }
+    for v in mut w.held {
+        v[0].trash.n += 1
+        let x = std.mem.replace(mut v[0].finder.list[k], Index.none())
+        v[0].trash.finds.push(move x)
+        vec_out(mut v[0].finder.list, k)
+        // The links of its rows are taken out as their keys change; without any index none is needed.
+        if v[0].finder.list.len() == 0 { v[0].finder.list = []; v[0].finder.heads = []; v[0].finder.links = []; v[0].finder.loose = []; v[0].finder.asleep = false }
+        v[0].weigh_finder()
+        v[0].rehook()
+    }
+    if all {
+        let db = c.db
+        c.db = 0
+        for n in names { let y = hashed(w.sk, n); let j = w.pick(y.h); if w.held[j][0].ks[0].find_h(y.k, y.h) is .Some(e) { w.held[j][0].drop_at(mut c, e, N_GENERIC, "del") } }
+        // What went is logged by name, a good handful at a time.
+        let from: u64 = 0
+        while from < names.len() && w.held[0][0].logging {
+            let to = std.num.min(from + 1000, names.len())
+            c.fx_begin(to - from + 1)
+            c.fx_arg(b"del")
+            for n in names[from..to] { c.fx_arg(n) }
+            w.record(mut c, a)
+            from = to
+        }
+        c.db = db
+        c.fx_begin(2)
+        c.fx_arg(b"ft.dropindex")
+        c.fx_arg(a.get(1))
+    }
+    c.dirty = 1 + names.len()
+    o.ok()
+}
+
+/// The keys of all documents of an index.
+fn Shard.names_in(s: Shard, k: u64, mut out: Vec<Vec<u8>>) {
+    for i in 0..s.finder.list[k].rows.len() {
+        if bit_in(s.finder.list[k].live, i) { out.push(own(Keyed.key(s.ks[0].ents[s.finder.list[k].rows[i].at.to_u64()]))) }
+    }
+}
+
+/// `FT.ALIASADD alias index`, and with `anew` `FT.ALIASUPDATE`.
+fn cmd_ft_alias(mut w: World, mut c: Call, a: Args, mut o: Out, anew: bool, quiet: bool) fails { Bad } {
+    let k = w.index_at(c, a.get(2), false)?
+    let name = a.get(1)
+    for x in w.held[0][0].finder.list { if alike(x.def.name, name) { fail Bad { msg: if anew { "SEARCH_INDEX_NOT_FOUND Alias does not belong to provided spec" } else { "SEARCH_ALIAS_CONFLICT Alias conflicts with an existing index name" } } } }
+    if w.held[0][0].finder.find(name) is .Some(i) {
+        if quiet && i == k { o.ok(); return }
+        if !anew { fail Bad { msg: "SEARCH_INDEX_EXISTS Alias already exists" } }
+        if !c.may_see(w.held[0][0].finder.list[i].def, false) { fail Bad { msg: FT_DENIED } }
+        for v in mut w.held { v[0].finder.forget_alias(name) }
+    }
+    for v in mut w.held { v[0].finder.list[k].def.other.push(own(name)) }
+    c.dirty = 1
+    o.ok()
+}
+
+fn Finder.forget_alias(mut f: Finder, name: [u8]) {
+    for k in 0..f.list.len() { for i in 0..f.list[k].def.other.len() { if alike(f.list[k].def.other[i], name) { vec_out(mut f.list[k].def.other, i); return } } }
+}
+
+fn cmd_ft_aliasdel(mut w: World, mut c: Call, a: Args, mut o: Out, quiet: bool) fails { Bad } {
+    let hit = false
+    for x in w.held[0][0].finder.list { for y in x.def.other { if alike(y, a.get(1)) { hit = true } } }
+    if !hit { if quiet { o.ok(); return }; fail Bad { msg: "Alias does not exist" } }
+    let _ = w.index_at(c, a.get(1), false)?
+    for v in mut w.held { v[0].finder.forget_alias(a.get(1)) }
+    c.dirty = 1
+    o.ok()
+}
+
+// ---- questions ----
+
+/// A question to all shards. `next` says which one is wanted, `visit` is called with it, and in the end
+/// `answer`. Whoever asks holds one shard at a time, or all of them in a transaction.
+struct Quest { id: Cmd, name: Vec<u8>, def: Def, shards: u64, at: u64, hunt: Vec<Hunt>, sum: Sum, tags: Vec<Vec<u8>>, field: u64, from: Vec<u8>, gone: bool }
+
+/// What `FT.INFO` adds up.
+struct Sum { docs: u64, last: u64, words: u64, posts: u64, terms: u64, nums: u64, rows: u64, cols: u64, all: u64, todo: u64, keys: u64, trouble: Trouble, each: Vec<Trouble> }
+
+fn Sum.new() -> Sum { Sum { docs: 0, last: 0, words: 0, posts: 0, terms: 0, nums: 0, rows: 0, cols: 0, all: 0, todo: 0, keys: 0, trouble: Trouble { n: 0, why: "", key: [] }, each: [] } }
+
+fn Def.slim(d: Def) -> Def {
+    Def {
+        id: d.id, name: d.name.clone(), json: d.json, prefixes: d.prefixes.clone(), lang: d.lang.clone(), lang_field: d.lang_field.clone(), score: d.score, score_field: d.score_field.clone(),
+        payload_field: d.payload_field.clone(), own_stops: d.own_stops, stops: d.stops.clone(), places: d.places, freqs: d.freqs, marks: d.marks, hl: d.hl, most_text: d.most_text, all: d.all,
+        skip: d.skip, fields: d.fields.clone(), other: d.other.clone(), script: []
+    }
+}
+
+fn Shard.def_of(s: Shard, c: Call, name: [u8]) -> Def fails { Bad } {
+    let k = s.finder.find(name) ?? fail Bad { msg: "$FT_NO_INDEX: ${shown(name)}" }
+    if !c.may_see(s.finder.list[k].def, false) { fail Bad { msg: FT_DENIED } }
+    s.finder.list[k].def.slim()
+}
+
+fn Quest.new(id: Cmd, move def: Def, a: Args, c: Call, shards: u64) -> Quest fails { Bad } {
+    let q = Quest { id, name: own(def.name), def: move def, shards, at: 0, hunt: [], sum: Sum.new(), tags: [], field: 0, from: [], gone: false }
+    match id {
+        .FtSearch => { let (ask, y) = read_ask(q.def, a, c.v3, true)?; q.hunt.push(Hunt.new(move ask, move y, q.name, q.def.id, c.v3, shards)) }
+        .FtTagvals => {
+            q.field = q.def.find(a.get(2)) ?? fail Bad { msg: "SEARCH_ATTR_BAD No such field" }
+            if q.def.fields[q.field].kind != .Tag { fail Bad { msg: "SEARCH_ATTR_BAD Not a tag field" } }
+            q.from = tag_name_of(T_TAG, q.field, "")
+        }
+        _ => {}
+    }
+    q
+}
+
+fn Quest.next(mut q: Quest) -> Option<u64> {
+    if q.hunt.len() > 0 { return q.hunt[0].next() }
+    if q.gone || q.at == q.shards { return .None }
+    .Some(q.at)
+}
+
+fn Quest.visit(mut q: Quest, mut s: Shard, mut c: Call, j: u64) {
+    let mem = s.mem
+    if q.hunt.len() > 0 { q.hunt[0].visit(mut s, mut c, j) } else { q.look(mut s, mut c) }
+    c.grew += s.mem.to_i64() - mem.to_i64()
+    if s.hooks { s.hand_over(mut c) }
+}
+
+fn Quest.look(mut q: Quest, mut s: Shard, mut c: Call) {
+    s.meet(mut c)
+    if s.finder.asleep { s.reindex() }
+    let k = s.finder.find(q.name) ?? s.finder.list.len()
+    if k == s.finder.list.len() || s.finder.list[k].def.id != q.def.id { q.gone = true; return }
+    let _ = s.follow_time(mut c, k, 1000)
+    if q.id == .FtTagvals { q.more_tags(s.finder.list[k]); return }
+    q.at += 1
+    let x = s.finder.list[k]
+    q.sum.docs += x.n
+    q.sum.last += x.rows.len()
+    let at = x.terms.seek([T_TEXT])
+    q.sum.words += x.terms.count_from([T_TEXT], [T_TAG])
+    q.sum.posts += x.terms.posts
+    q.sum.terms += x.terms.mem()
+    for r in x.ranks { q.sum.nums += r.mem(); q.sum.posts += r.n }
+    q.sum.all += x.mem()
+    q.sum.todo += x.todo
+    q.sum.keys += s.ks[0].len()
+    for v in x.cols { q.sum.cols += block(v.cap() * 8) }
+    if x.trouble.n > 0 { q.sum.trouble = Trouble { n: q.sum.trouble.n + x.trouble.n, why: x.trouble.why.clone(), key: x.trouble.key.clone() } }
+    while q.sum.each.len() < x.each.len() { q.sum.each.push(Trouble { n: 0, why: "", key: [] }) }
+    for i in 0..x.each.len() { if x.each[i].n > 0 { q.sum.each[i] = Trouble { n: q.sum.each[i].n + x.each[i].n, why: x.each[i].why.clone(), key: x.each[i].key.clone() } } }
+}
+
+/// How many words there are from `lo` on and before `hi`.
+fn Terms.count_from(t: Terms, lo: [u8], hi: [u8]) -> u64 {
+    let (a, i) = t.seek(lo)
+    let (b, j) = t.seek(hi)
+    let n: u64 = 0
+    for p in a..b { n += t.order[p].len() }
+    n + j - i
+}
+
+/// Tags of a field from where it was left, a few thousand at a time.
+fn Quest.more_tags(mut q: Quest, x: Index) {
+    let at = x.terms.seek(q.from)
+    for _ in 0..4096 {
+        let id = x.terms.step(mut at) ?? NO_TERM
+        if id == NO_TERM { break }
+        let t = x.terms.name(id)
+        if t.len() < 3 || !t[0..3].eq(q.from.view_range(0, 3)) { break }
+        q.tags.push(own(t[3..t.len()]))
+        q.from = own(t)
+        q.from.push(0)
+    }
+    // Fewer than that: this was all of them here.
+    let more = false
+    if x.terms.step(mut at) is .Some(id) { let t = x.terms.name(id); more = t.len() >= 3 && t[0..3].eq(q.from.view_range(0, 3)) && cmp_bytes(t, q.from) >= 0 }
+    if !more { q.at += 1; q.from.truncate(3) }
+}
+
+fn Quest.answer(mut q: Quest, c: Call, mut o: Out) fails { Bad } {
+    if q.hunt.len() > 0 { q.hunt[0].answer(mut o)?; return }
+    if q.gone { fail Bad { msg: "$FT_NO_INDEX: ${shown(q.name)}" } }
+    if q.id == .FtTagvals {
+        q.tags.sort_by { a, b => let k = cmp_bytes(a, b); if k < 0 { .Less } else if k > 0 { .Greater } else { .Equal } }
+        q.tags.dedup()
+        o.set(q.tags.len())
+        for t in q.tags { o.bulk(t) }
+        return
+    }
+    q.tell(mut o)
+}
+
+fn mb(n: u64) -> f64 { n.to_f64() / 1_048_576.0 }
+
+/// Name and value, as `FT.INFO` has them.
+fn Out.size(mut o: Out, name: str, x: f64) { o.simple(name); if o.v3 { o.float(x) } else if x.is_nan() { o.bulk("nan") } else { o.bulk(float_text(x)) } }
+fn Out.much(mut o: Out, name: str, n: u64) { o.simple(name); o.int(n.to_i64()) }
+fn Out.word(mut o: Out, name: str, d: [u8]) { o.simple(name); o.simple(d) }
+
+fn Quest.tell(q: Quest, mut o: Out) {
+    let d = q.def
+    let s = q.sum
+    o.map(if d.own_stops { 36 } else { 35 })
+    o.word("index_name", d.name)
+    o.simple("index_options")
+    let n: u64 = 0
+    for x in [!d.freqs, !d.marks, !d.places, !d.hl, d.most_text] { if x { n += 1 } }
+    o.arr(n)
+    if d.most_text { o.simple("MAXTEXTFIELDS") }
+    if !d.freqs { o.simple("NOFREQS") }
+    if !d.marks { o.simple("NOFIELDS") }
+    if !d.places { o.simple("NOOFFSETS") }
+    if !d.hl { o.simple("NOHL") }
+    o.simple("index_definition")
+    let plain = d.english()
+    n = 4
+    if !plain { n += 1 }
+    for x in [d.lang_field.len(), d.score_field.len(), d.payload_field.len()] { if x > 0 { n += 1 } }
+    o.map(n)
+    o.word("key_type", if d.json { "JSON" } else { "HASH" })
+    o.simple("prefixes")
+    o.arr(std.num.max(d.prefixes.len(), 1))
+    if d.prefixes.len() == 0 { o.simple("") }
+    for p in d.prefixes { o.simple(p) }
+    if !plain { o.word("default_language", d.lang) }
+    if d.lang_field.len() > 0 { o.word("language_field", d.lang_field) }
+    o.size("default_score", d.score)
+    if d.score_field.len() > 0 { o.word("score_field", d.score_field) }
+    if d.payload_field.len() > 0 { o.word("payload_field", d.payload_field) }
+    o.word("indexes_all", if d.all { "true" } else { "false" })
+    o.simple("attributes")
+    o.arr(d.fields.len())
+    for f in d.fields { f.tell(mut o) }
+    o.much("num_docs", s.docs)
+    o.much("max_doc_id", s.last)
+    o.much("num_terms", s.words)
+    o.much("num_records", s.posts)
+    o.size("inverted_sz_mb", mb(s.terms + s.nums))
+    o.size("vector_index_sz_mb", 0.0)
+    o.much("total_inverted_index_blocks", 0)
+    o.size("offset_vectors_sz_mb", 0.0)
+    o.size("doc_table_size_mb", mb(s.all - s.terms - s.nums - s.cols))
+    o.size("sortable_values_size_mb", mb(s.cols))
+    o.size("key_table_size_mb", 0.0)
+    o.size("tag_overhead_sz_mb", 0.0)
+    o.size("text_overhead_sz_mb", 0.0)
+    o.size("total_index_memory_sz_mb", mb(s.all))
+    o.size("geoshapes_sz_mb", 0.0)
+    o.size("records_per_doc_avg", s.posts.to_f64() / s.docs.to_f64())
+    o.size("bytes_per_record_avg", (s.terms + s.nums).to_f64() / s.posts.to_f64())
+    o.size("offsets_per_term_avg", std.f64.NAN)
+    o.size("offset_bits_per_record_avg", std.f64.NAN)
+    o.much("hash_indexing_failures", s.trouble.n)
+    o.size("total_indexing_time", 0.0)
+    o.much("indexing", if s.todo > 0 { 1 } else { 0 })
+    o.size("percent_indexed", if s.keys == 0 { 1.0 } else { 1.0 - s.todo.to_f64() / s.keys.to_f64() })
+    o.much("number_of_uses", 0)
+    o.much("number_of_admin_ops", 0)
+    o.much("cleaning", 0)
+    o.simple("gc_stats")
+    o.map(7)
+    for x in ["bytes_collected", "total_ms_run", "total_cycles", "average_cycle_time_ms", "last_run_time_ms", "gc_numeric_trees_missed", "gc_blocks_denied"] { o.size(x, 0.0) }
+    o.simple("cursor_stats")
+    o.map(5)
+    for x in ["global_idle", "global_total", "index_capacity", "index_total", "index_total_internal"] { o.much(x, if x == "index_capacity" { 128 } else { 0 }) }
+    if d.own_stops { o.simple("stopwords_list"); o.arr(d.stops.len()); for x in d.stops { o.bulk(x) } }
+    o.simple("dialect_stats")
+    o.map(4)
+    for x in ["dialect_1", "dialect_2", "dialect_3", "dialect_4"] { o.much(x, if x == "dialect_2" { 1 } else { 0 }) }
+    s.trouble.tell(mut o, true)
+    o.simple("field statistics")
+    o.arr(d.fields.len())
+    for i in 0..d.fields.len() {
+        o.map(3)
+        o.word("identifier", d.fields[i].name)
+        o.word("attribute", d.fields[i].label)
+        if i < s.each.len() { s.each[i].tell(mut o, false) } else { Trouble { n: 0, why: "", key: [] }.tell(mut o, false) }
+    }
+}
+
+fn Trouble.tell(t: Trouble, mut o: Out, whole: bool) {
+    o.simple("Index Errors")
+    o.map(if whole { 4 } else { 3 })
+    o.much("indexing failures", t.n)
+    o.word("last indexing error", if t.n == 0 { "N/A" } else { t.why })
+    o.simple("last indexing error key")
+    if t.n == 0 { o.bulk("N/A") } else { o.bulk(t.key) }
+    if whole { o.word("background indexing status", "OK") }
+}
+
+fn Field.tell(f: Field, mut o: Out) {
+    let v: Vec<str> = []
+    if f.kind == .Tag && f.cased { v.push("CASESENSITIVE") }
+    if f.sorts { v.push("SORTABLE"); if f.exact { v.push("UNF") } }
+    if f.kind == .Text && !f.stems { v.push("NOSTEM") }
+    if f.noindex { v.push("NOINDEX") }
+    if f.suffix { v.push("WITHSUFFIXTRIE") }
+    if f.empty { v.push("INDEXEMPTY") }
+    if f.missing { v.push("INDEXMISSING") }
+    let extra = f.kind == .Text || f.kind == .Tag
+    if o.v3 { o.map(if extra { 5 } else { 4 }) } else { o.arr((if extra { 8 } else { 6 }) + v.len()) }
+    o.word("identifier", f.name)
+    o.word("attribute", f.label)
+    o.word("type", sort_name(f.kind))
+    if f.kind == .Text { o.size("WEIGHT", f.weight) }
+    if f.kind == .Tag { let t: Vec<u8> = if f.sep == 0 { [] } else { [f.sep] }; o.word("SEPARATOR", t) }
+    if o.v3 { o.simple("flags"); o.arr(v.len()) }
+    for x in v { o.simple(x) }
+}
+
+/// Finishes all indexes that are still being built, for those who have nobody to do it in the background.
+pub fn Db.index_all(db: Db, mut c: Call) { for i in 0..db.shards() { db.on(i) { mut s => while s.finder.list.len() > 0 && s.index_some(mut c, 1000) {} } } }
+
+/// Runs a command that asks something, one shard after another.
+pub fn Db.quest(db: Db, mut c: Call, id: Cmd, a: Args, mut o: Out) {
+    let mark = o.b.len()
+    c.dirty = 0
+    c.fx_on = false
+    try {
+        if ft_alone(c, id, a, mut o)? { return }
+        let bad = ""
+        let def = Def.none()
+        db.on(0) { mut s => if id == .FtList { s.list_indexes(mut o) } else { match (try { s.def_of(c, a.get(1))? }) { .Ok(d) => def = move d, .Err(e) => bad = e.msg.clone() } } }
+        if bad != "" { fail Bad { msg: bad } }
+        if id == .FtList { return }
+        if ft_explain(def, c, id, a, mut o)? { return }
+        let q = Quest.new(id, move def, a, c, db.shards())?
+        while q.next() is .Some(j) { db.on(j) { mut s => q.visit(mut s, mut c, j) } }
+        q.answer(c, mut o)?
+    } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+/// The same, in a transaction or script that already holds every shard.
+pub fn World.quest(mut w: World, mut c: Call, id: Cmd, a: Args, mut o: Out) {
+    let mark = o.b.len()
+    c.dirty = 0
+    c.fx_on = false
+    try {
+        if ft_alone(c, id, a, mut o)? { return }
+        let k = w.at[0].to_u64()
+        if id == .FtList { w.held[k][0].list_indexes(mut o); return }
+        let def = w.held[k][0].def_of(c, a.get(1))?
+        if ft_explain(def, c, id, a, mut o)? { return }
+        let q = Quest.new(id, move def, a, c, w.mask + 1)?
+        while q.next() is .Some(j) { let i = w.at[j].to_u64(); q.visit(mut w.held[i][0], mut c, j) }
+        q.answer(c, mut o)?
+    } catch { Bad { msg } => { o.b.truncate(mark); o.err(msg) } }
+}
+
+fn Shard.list_indexes(s: Shard, mut o: Out) { o.set(s.finder.list.len()); for x in s.finder.list { o.simple(x.def.name) } }
+
+const SETTINGS: [(str, str); 6] = [
+    ("MINPREFIX", "2"), ("MAXSEARCHRESULTS", "1000000"), ("MAXEXPANSIONS", "200"), ("TIMEOUT", "500"), ("ON_TIMEOUT", "return"), ("DEFAULT_DIALECT", "2")
+]
+
+/// What needs no index at all: `FT.CONFIG`. There is nothing to set, but clients ask for the dialect.
+fn ft_alone(c: Call, id: Cmd, a: Args, mut o: Out) -> bool fails { Bad } {
+    if id != .FtConfig { return false }
+    if a.is(1, b"set") && a.n() >= 4 {
+        if !a.is(2, b"default_dialect") { for (n, _) in SETTINGS { if ieq(a.get(2), lower(n)) { fail Bad { msg: "SEARCH_VALUE_BAD $n cannot be changed" } } }; fail Bad { msg: "SEARCH_OPTION_INVALID Invalid option" } }
+        let n = parse_int(a.get(3)) ?? 0
+        if n < 1 { fail Bad { msg: "SEARCH_PARSE_ARGS Value is outside acceptable bounds" } }
+        if n > 4 { fail Bad { msg: "SEARCH_VALUE_BAD Default dialect version cannot be higher than 4" } }
+        o.ok()
+        return true
+    }
+    if !a.is(1, b"get") || a.n() < 3 { fail Bad { msg: "ERR wrong number of arguments for 'FT.CONFIG' command" } }
+    let n: u64 = 0
+    let any = a.get(2).eq(b"*")
+    for (k, _) in SETTINGS { if any || ieq(a.get(2), lower(k)) { n += 1 } }
+    if c.v3 { o.map(n) } else { o.arr(n) }
+    for (k, v) in SETTINGS { if any || ieq(a.get(2), lower(k)) { if !c.v3 { o.arr(2) }; o.simple(k); o.bulk(v) } }
+    true
+}
+
+fn ft_explain(d: Def, c: Call, id: Cmd, a: Args, mut o: Out) -> bool fails { Bad } {
+    if id == .FtAliaslist {
+        if !alike(d.name, a.get(1)) { fail Bad { msg: "$FT_NO_INDEX: ${shown(a.get(1))}" } }
+        o.arr(d.other.len())
+        for x in d.other { o.bulk(x) }
+        return true
+    }
+    if id != .FtExplain && id != .FtExplaincli { return false }
+    let (_, q) = read_ask(d, a, c.v3, false)?
+    let t = q.explain(d)
+    if id == .FtExplain { o.bulk(t); return true }
+    let n: u64 = 1
+    for x in t { if x == '\n' { n += 1 } }
+    o.arr(n)
+    let from: u64 = 0
+    for i in 0..t.len() { if t[i] == '\n' { o.simple(t.view_range(from, i)); from = i + 1 } }
+    o.simple(t.view_range(from, t.len()))
+    true
+}

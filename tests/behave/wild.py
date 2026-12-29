@@ -34,7 +34,11 @@ QPUSH queue a
 QPUSH queue b PRIORITY 5
 QPOP queue
 PFADD hll a b c
-LOCK lock me 100000""".split("\n")]
+LOCK lock me 100000
+FT.CREATE idx SCHEMA a TEXT b TAG n NUMERIC SORTABLE f NUMERIC t TEXT SORTABLE g GEO
+FT.CREATE docs ON JSON SCHEMA $.a[*] AS a NUMERIC $.b AS b TAG $.c AS c TEXT
+HSET words a hello t world b red,blue n 5 g 13.36,38.11""".split("\n")]
+BITS = "a b hello wor* *l* %helo% w'h?l*' \"a b\" @a:x @b:{red|b*} @n:[N N] @n:[(N N] @n>=N @n==N @g:[N N N km] @t|a:( ( ) | - ~ : = > < >= $p $ { } [ ] \" ' * % => =>{$weight:N;} =>{$slop:N;$inorder:true;} =>[KNN @ isempty(@a) ismissing(@b) \\ ; , + N".split()
 
 
 def arg():
@@ -59,6 +63,8 @@ QPUSH K a DELAY N|QPUSH K a PRIORITY N ID N|QPUSH K a RETRIES N|QPUSH K a AT N|Q
 JSON.NUMINCRBY K $..* N|JSON.NUMMULTBY K $..* N|JSON.ARRPOP K $.a N|JSON.ARRINSERT K $.a N 1|JSON.ARRTRIM K $.a N N|JSON.ARRINDEX K $.a 1 N N|JSON.GET K $.a[N:N:N]|JSON.GET K $.a[N,N]|JSON.SET K $.a[N] N
 VADD K VALUES 2 N N x|VADD K VALUES N 1 2 x EF N M N|VADD K REDUCE N VALUES 2 1 2 x|VSIM K VALUES 2 N N COUNT N EF N FILTER .a%N==N WITHSCORES|VSIM K ELE a COUNT N EPSILON N FILTER-EF N|VRANDMEMBER K N|VRANGE K - + N
 RESTORE new N abc|OBJECT FREQ K|SETBIT new N 1|COPY K new DB N|MOVE K N|SELECT N|SWAPDB N N|HISTORY K N N|HISTORY K LIMIT N|ASOF N GET K|REVERT K N|GETAT K N|WAIT N 1|WAITAOF N N 1|SLOWLOG GET N|MEMORY USAGE K SAMPLES N|COMMAND GETKEYS EVAL x N a|COMMAND GETKEYS ZUNIONSTORE a N b
+FT.SEARCH I Q|FT.SEARCH I Q LIMIT N N|FT.SEARCH I Q SORTBY n DESC LIMIT 0 N|FT.SEARCH I Q PARAMS 2 p N|FT.SEARCH I Q RETURN N a b AS c n|FT.SEARCH I Q INKEYS N words hash|FT.SEARCH I Q SLOP N INORDER WITHSCORES|FT.SEARCH I Q FILTER n N N|FT.SEARCH I Q GEOFILTER g N N N km|FT.SEARCH I Q TIMEOUT N INFIELDS N a t|FT.SEARCH I Q SCORER BM25STD.TANH BM25STD_TANH_FACTOR N
+FT.EXPLAIN I Q|FT.EXPLAINCLI I Q|FT.TAGVALS I b|FT.INFO I|FT.CREATE new PREFIX N a b SCHEMA a TEXT WEIGHT N|FT.CREATE new STOPWORDS N a b SCHEMA a TAG SEPARATOR N|FT.CREATE new SCORE N SCHEMA n NUMERIC|FT.ALTER I SCHEMA ADD N TAG|FT.ALIASADD N I|FT.DROPINDEX new DD|FT.DROPINDEX I|HSET words n N g N,N t N a N
 SET K v IFEQ N|CAS K a N|CAD K N|DELIFEQ K N|LCS str K MINMATCHLEN N IDX|OBJECT IDLETIME K|DUMP K|TOUCH K|RENAME K new|PFMERGE new K|SETRANGE new N y""".replace("\n", "|").split("|")]
 
 
@@ -67,6 +73,8 @@ def command(table):
         s = []
         for w in rnd.choice(SHAPES):
             if w == "K": w = rnd.choice(KEYS)
+            if w == "I": w = rnd.choice(["idx", "docs"])
+            if w == "Q": w = rnd.choice(["", " "]).join(rnd.choice(BITS) for _ in range(rnd.randrange(1, 9)))
             while "N" in w and w not in WORDS and not w.isalpha() or w == "N": w = w.replace("N", str(rnd.choice(NUMS)), 1)
             s.append(w)
         return s

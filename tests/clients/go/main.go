@@ -116,6 +116,18 @@ func main() {
 		eq(must(r.XAck(ctx, "st", "g", id).Result()), int64(1))
 		eq(must(r.JSONSet(ctx, "doc", "$", `{"a":[1,2]}`).Result()), "OK")
 		eq(must(r.JSONGet(ctx, "doc", "$.a[1]").Result()), "[2]")
+		eq(must(r.FTCreate(ctx, "shop", &redis.FTCreateOptions{OnHash: true, Prefix: []any{"p:"}}, &redis.FieldSchema{FieldName: "name", FieldType: redis.SearchFieldTypeText},
+			&redis.FieldSchema{FieldName: "price", FieldType: redis.SearchFieldTypeNumeric, Sortable: true}, &redis.FieldSchema{FieldName: "tags", FieldType: redis.SearchFieldTypeTag}).Result()), "OK")
+		r.HSet(ctx, "p:1", "name", "desk lamp", "price", 30, "tags", "light,small")
+		r.HSet(ctx, "p:2", "name", "floor lamp", "price", 90, "tags", "light")
+		if protocol == 2 { // this library only hands on what a server says in RESP 3
+			found := must(r.FTSearchWithArgs(ctx, "shop", "lamps @price:[$a 100]", &redis.FTSearchOptions{SortBy: []redis.FTSearchSortBy{{FieldName: "price", Desc: true}}, LimitOffset: 0, Limit: 5, Params: map[string]any{"a": 5}, DialectVersion: 2}).Result())
+			eq([]any{found.Total, found.Docs[0].ID, found.Docs[1].Fields["name"]}, []any{2, "p:2", "desk lamp"})
+			info := must(r.FTInfo(ctx, "shop").Result())
+			eq([]any{info.IndexName, info.NumDocs, len(info.Attributes)}, []any{"shop", 2, 3})
+			eq(len(must(r.FTTagVals(ctx, "shop", "tags").Result())), 2)
+		}
+		eq(must(r.FTDropIndex(ctx, "shop").Result()), "OK")
 		eq(strings.HasPrefix(r.LPush(ctx, "k", 1).Err().Error(), "WRONGTYPE"), true)
 		keys := 0
 		for it := r.Scan(ctx, 0, "?", 0).Iterator(); it.Next(ctx); {

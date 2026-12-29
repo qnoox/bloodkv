@@ -1,0 +1,470 @@
+"""Searches for fuzz.py: random indexes, documents and queries, sent to BloodKV and to a Redis with the RediSearch module.
+
+The module counts words of documents that are gone until it has cleaned up. So it is told to before scores are compared."""
+import json as js
+import random
+import re
+import time
+
+from resp import Err
+
+R = random.Random()
+P = R.random
+
+NOUNS = "hello world shop red shoe shoes running run runner lamp lamps the a of is café naïve zoo x1 42 3.5 foo-bar l'eau organisation organize easily happiness".split()
+TAGS = ["red", "Red", "blue", "green sea", "a-b", "x", "", "ÄÖ", "one two", "r", "re"]
+WHERE = ["13.361389,38.115556", "15.087269,37.502669", "13.4,38.2", "0,0", "-122.4,37.7", "13.361389,38.2", "junk", "200,10"]
+
+
+def pick(*xs):
+    return R.choice(xs)
+
+
+def few(f, lo=1, hi=3):
+    return [f() for _ in range(R.randint(lo, hi))]
+
+
+def words(lo=1, hi=8):
+    return pick(" ", " ", " ", ", ", " - ", "\n").join(few(lambda: R.choice(NOUNS), lo, hi)) + pick("", "", ".", "!")
+
+
+def num():
+    return pick(0, 1, 2, 3, 5, 5, 8, -1, -3, 2.5, 1e3, 0.1, 100000, -0.5, 7, R.randint(-20, 20))
+
+
+def schema(json):
+    """The same fields every time, with other options."""
+    at = (lambda f, n: ["$." + f, "AS", n]) if json else (lambda f, n: [f] if f == n else [f, "AS", n])
+    tag = lambda *o: ["TAG"] + ([] if json and not o else list(o))
+    out = at("t", "t") + ["TEXT"] + pick([], [], ["WEIGHT", 3], ["SORTABLE"])
+    out += at("u", "u") + ["TEXT"] + pick([], ["NOSTEM"], ["WEIGHT", 0.5, "NOSTEM"])
+    out += at("s", "s") + ["TEXT"] + pick(["SORTABLE"], ["SORTABLE", "UNF"], ["NOSTEM", "SORTABLE", "NOINDEX"] if P() < 0.2 else ["SORTABLE"])
+    out += at("n", "n") + ["NUMERIC"] + pick(["SORTABLE"], ["SORTABLE"], [])
+    out += at("m", "m") + ["NUMERIC"]
+    out += at("g", "g") + tag() + pick([], ["SORTABLE"], ["SORTABLE", "UNF"])
+    out += at("c", "c") + (["TAG"] if json else tag("SEPARATOR", ";")) + ["CASESENSITIVE"] + pick([], ["INDEXEMPTY"], ["INDEXMISSING"], ["INDEXEMPTY", "INDEXMISSING", "SORTABLE"])
+    out += at("z", "z") + ["NUMERIC"]
+    out += at("p", "p") + ["GEO"]
+    out += at("e", "e") + ["TEXT"] + pick(["INDEXEMPTY"], ["INDEXMISSING"], ["INDEXEMPTY", "INDEXMISSING"], [])
+    out += at("k", "k") + ["TAG", "INDEXMISSING"]
+    return out
+
+
+def create(name, json):
+    o = pick([], [], [], ["SCORE", 0.5], ["SCORE_FIELD", "q"], ["LANGUAGE_FIELD", "lang"], ["STOPWORDS", 0], ["STOPWORDS", 2, "red", "a"], ["PAYLOAD_FIELD", "x"], ["NOFREQS"], ["NOOFFSETS"], ["NOHL"])
+    if json and o[:1] == ["SCORE_FIELD"]:
+        o = ["SCORE_FIELD", "$.q"]
+    if json and o[:1] in (["LANGUAGE_FIELD"], ["PAYLOAD_FIELD"]):
+        o = []
+    return ["FT.CREATE", name, "ON", "JSON" if json else "HASH", "PREFIX", *pick([1, "d:"], [2, "d:", "e:"], [1, ""]), *o, "SCHEMA", *schema(json)]
+
+
+def value(f):
+    if P() < 0.03:
+        return R.choice(["", "junk", "5", "red,blue"])
+    if f in "tuse":
+        return words() if P() < 0.95 else ""
+    if f in "nm":
+        return str(num())
+    if f == "g":
+        return ",".join(few(lambda: R.choice(TAGS)))
+    if f == "c":
+        return pick(";", "; ", ";;").join(few(lambda: R.choice(TAGS)))
+    if f == "p":
+        return R.choice(WHERE)
+    if f == "q":
+        return pick("0.5", "1", "0.25", "2", "junk")
+    if f == "lang":
+        return "english"
+    return R.choice(["a", "b", "x y"])
+
+
+def typed(f):
+    """The same for a JSON document."""
+    if P() < 0.05:
+        return R.choice([None, True, 5, "junk", ["red", "blue"]])
+    if f in "nm":
+        return num()
+    if f == "q":
+        return pick(0.5, 1, 0.25)
+    if f == "g" and P() < 0.4:
+        return few(lambda: R.choice(TAGS))
+    return value(f)
+
+
+KEYS = ["d:%d" % i for i in range(12)] + ["e:%d" % i for i in range(4)]
+FIELDS = "t u s n m g c p e k q lang x".split()
+
+
+def dumps(x):
+    return js.dumps(x, ensure_ascii=P() < 0.5)
+
+
+def write(json):
+    """A change to a document. One that alters nothing makes it a new one in RediSearch and not here, and with a new name it
+    is the old one there and not here: the order would be another. So `z` is new every time."""
+    k = R.choice(KEYS)
+    c = change(json, k)
+    write.n += 1
+    if c[0] in ("RENAME", "COPY"):
+        k = c[2]
+    return [c, ["JSON.SET", k, "$.z", write.n] if json else ["HSET", k, "z", write.n]]
+
+
+def change(json, k):
+    x = P()
+    if x < 0.08:
+        return ["DEL", k]
+    if x < 0.12:
+        return [pick("RENAME", "COPY"), k, R.choice(KEYS)] 
+    if x < 0.14:
+        return pick(["SET", k, "str"], ["DEL", k], ["RPUSH", k, "x"], ["UNLINK", k])
+    if json:
+        if x < 0.75:
+            return ["JSON.SET", k, "$", dumps({f: typed(f) for f in R.sample(FIELDS, R.randint(1, len(FIELDS)))})]
+        f = R.choice(FIELDS)
+        return pick(["JSON.SET", k, "$." + f, dumps(typed(f))], ["JSON.DEL", k, "$." + f], ["JSON.NUMINCRBY", k, "$.n", 1], ["JSON.MERGE", k, "$", dumps({f: typed(f)})], ["JSON.ARRAPPEND", k, "$.g", '"red"'])
+    if x < 0.85:
+        return ["HSET", k] + sum(([f, value(f)] for f in R.sample(FIELDS, R.randint(1, len(FIELDS)))), [])
+    f = R.choice(FIELDS)
+    return pick(["HDEL", k, f], ["HDEL", k, f], ["HINCRBY", k, "m", 1], ["HINCRBYFLOAT", k, "n", 0.5], ["HSETNX", k, f, value(f)])
+
+
+write.n = 0
+
+
+def term():
+    w = R.choice(NOUNS)
+    return pick(w, w, w, w.upper(), w.capitalize(), w[:2] + "*", w[:3] + "*", "%" + w + "%", "*" + w[-3:], "*" + w[1:3] + "*", "w'" + w[:1] + "*" + w[-1:] + "'", "$w", '"%s"' % w, "the")
+
+
+def phrase():
+    return '"%s"' % " ".join(few(lambda: R.choice(NOUNS), 1, 3))
+
+
+def bound():
+    x = pick(str(num()), str(num()), "-inf", "+inf", "inf", "$n")
+    return pick("", "", "(") + x
+
+
+def tag():
+    return pick("red", "blue", "r*", "*e", "*re*", "green sea", '"green sea"', "green\\ sea", "a\\-b", '"a-b"', "x", "$w", "Red", "w'r*d'", "one two", "ÄÖ", "äö", "{", "")
+
+
+def leaf():
+    x = P()
+    if x < 0.35:
+        return pick(term, term, phrase)()
+    f = R.choice
+    if x < 0.55:
+        inner = pick(term, phrase, lambda: "(%s)" % " ".join(few(term)), lambda: "(%s)" % "|".join(few(term)), lambda: "(%s)" % query(1))()
+        return "@%s:%s" % (pick("t", "u", "s", "e", "t|u", "u|e|s", "n", "nosuch") if P() < 0.2 else f(["t", "u", "e", "t|u"]), inner)
+    if x < 0.7:
+        return "@%s:[%s %s]" % (f("nm"), bound(), bound())
+    if x < 0.76:
+        return "@%s%s%s" % (f("nm"), f(["==", "!=", ">", "<", ">=", "<="]), pick(num(), "$n"))
+    if x < 0.9:
+        return "@%s:{%s}" % (f("gck"), pick("|", " | ").join(few(tag)))
+    if x < 0.94:
+        return "@p:[%s %s %s %s]" % (f([13.4, 15, 0]), f([38, 37.5, 0]), f([1, 50, 200, 20000]), f(["km", "m", "mi", "ft", "xx"]) if P() < 0.2 else "km")
+    if x < 0.97:
+        return "ismissing(@%s)" % f("eckt")
+    return pick("*", "()", '""')
+
+
+def query(deep=0):
+    x = P()
+    if deep > 3 or x < 0.45:
+        q = leaf()
+    elif x < 0.65:
+        q = " ".join(few(lambda: query(deep + 1), 2, 3))
+    elif x < 0.8:
+        q = pick("|", " | ").join(few(lambda: query(deep + 1), 2, 3))
+    elif x < 0.9:
+        q = pick("-", "~", "-", "~", "- ")[0:2].strip() + pick("(%s)", "%s") % query(deep + 1)
+    else:
+        q = "(%s)" % query(deep + 1)
+    if P() < 0.06:
+        q = "(%s)=>{%s}" % (q, "; ".join(few(lambda: pick("$weight: 2", "$weight: 0.5", "$slop: 1", "$slop: 0", "$inorder: true", "$inorder: false", "$foo: 1", "$weight: x"), 1, 2)))
+    return q
+
+
+SOUP = ["hello", "red", "the", "@t:", "@n:", "@g:", "@g:{", "}", "{", "(", ")", "[", "]", "|", "-", "~", "*", '"', "'", "%", "=>", "$weight", "$w", ":", ";", ",", ".", "1", "-1", "2.5", "+inf", "@", "@t", "@n", "==", ">", "w'he*'", "\\", " ", " ", " ", "é", "ismissing(", "as", "&", "km", "(1"]
+
+
+def soup():
+    return "".join(R.choice(SOUP) + pick("", " ") for _ in range(R.randint(1, 8)))
+
+
+def search(name):
+    x = P()
+    q = soup() if x < 0.12 else "*" if x < 0.17 else query()
+    if x > 0.95:
+        return ["FT.EXPLAIN", name, q] + pick([], ["PARAMS", 4, "w", "red", "n", "2"])
+    c = ["FT.SEARCH", name, q]
+    o = []
+    if P() < 0.8:
+        o.append(["PARAMS", 4, "w", pick("red", "hello", "running", "green sea"), "n", num()])
+    if P() < 0.4:
+        o.append(["SORTBY", pick("n", "n", "s", "s", "t", "g", "c", "m", "e", "u")] + pick([], ["ASC"], ["DESC"]))
+    if P() < 0.3:
+        o.append(["LIMIT", pick(0, 0, 1, 3, 20), pick(0, 1, 2, 5, 100)])
+    if P() < 0.3:
+        o.append(["WITHSCORES"])
+    if P() < 0.4:
+        o.append(["NOCONTENT"])
+    if P() < 0.25:
+        o.append(["RETURN"] + (lambda v: [len(v)] + v)(sum(few(lambda: pick(["t"], ["n"], ["s"], ["g"], ["@n"], ["x"], ["$.t"], ["$.g"], ["$.n", "AS", "nn"], ["n", "AS", "other"], ["__key"], ["nosuch"]), 0, 4), [])))
+    if P() < 0.07:
+        o.append(["VERBATIM"])
+    # RediSearch adds these to the words in quotes, and then misses documents that have those twice.
+    quoted = q.strip("() ")[:1] == '"' or ':"' in q or ':("' in q
+    if P() < 0.07 and not quoted:
+        o.append(["INKEYS"] + (lambda v: [len(v)] + v)(few(lambda: R.choice(KEYS), 1, 5)))
+    if P() < 0.07:
+        o.append(["INFIELDS"] + (lambda v: [len(v)] + v)(few(lambda: pick("t", "u", "s", "e", "n"), 1, 3)))
+    if P() < 0.07:
+        o.append(["SLOP", pick(0, 1, 2, 10)] + pick([], ["INORDER"]))
+    if P() < 0.05:
+        o.append(["WITHSORTKEYS"])
+    if P() < 0.05 and not quoted:
+        o.append(["FILTER", pick("n", "m", "t"), bound().replace("$n", "3"), bound().replace("$n", "4")])
+    if P() < 0.03 and not quoted:
+        o.append(["GEOFILTER", "p", 13.4, 38, 50, "km"])
+    if P() < 0.05:
+        o.append(["SCORER", pick("BM25STD", "BM25STD.TANH", "BM25STD.NORM", "DOCSCORE")])
+    if P() < 0.03:
+        o.append(["LANGUAGE", pick("english", "ENGLISH", "klingon")])
+    if P() < 0.02:
+        o.append([pick("FOO", "LIMIT", "SORTBY", "RETURN", "INKEYS")])
+    R.shuffle(o)
+    return c + sum(o, []) + ["DIALECT", 2]
+
+
+def sorted_fields(c, r):
+    """All the fields of a hash come in the order it has them in, which is not the same once it is large."""
+    if "RETURN" in c or not isinstance(r, list):
+        return r
+    by = str(c[c.index("SORTBY") + 1]).encode() if "SORTBY" in c[:-1] else b""
+    return [sum(map(list, sorted(zip(x[::2], x[1::2]), key=lambda p: (p[0] != by or x[0] != by, p))), []) if isinstance(x, list) else x for x in r]
+
+
+def scored(c):
+    """The same search with every score, to see whether what is in another order is so only by the last digit."""
+    out, i = c[:3], 3
+    while i < len(c):
+        n = {"PARAMS": 6, "LIMIT": 3, "RETURN": 0, "NOCONTENT": 1, "WITHSCORES": 1, "WITHSORTKEYS": 1}.get(c[i], 0)
+        if c[i] == "RETURN":
+            i += 2 + c[i + 1]
+        elif c[i] in ("LIMIT", "NOCONTENT", "WITHSCORES", "WITHSORTKEYS"):
+            i += n
+        else:
+            out.append(c[i])
+            i += 1
+    return out + ["NOCONTENT", "WITHSCORES", "LIMIT", 0, 1000]
+
+
+def flat(r):
+    return {k: flat(x) for k, x in r.items()} if isinstance(r, dict) else [flat(x) for x in r] if isinstance(r, (list, tuple)) else r
+
+
+def near(a, b):
+    """The same, apart from the last digits of numbers."""
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(near(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return (list(a) == list(b) or (isinstance(next(iter(a), 0), bytes) and a.keys() == b.keys())) and all(near(a[k], b[k]) for k in a)
+    if a == b:
+        return True
+    if isinstance(a, bytes) and isinstance(b, bytes) and a[:1] == b[:1] == b"{":  # JSON, with members in another order
+        return js.loads(a) == js.loads(b)
+    if isinstance(a, bytes) and isinstance(b, bytes) and a[:1] in b"$#" and b[:1] == b"#":  # a sort key, with 17 digits there
+        a, b = a[1:], b[1:]
+    try:
+        if str(b) in ("nan", "b'nan'"):  # the average length of documents without words
+            return True
+        return type(a) is type(b) and not isinstance(a, int) and abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)))
+    except (TypeError, ValueError):
+        return False
+
+
+PATTERN = r"[^ (|{*-]\*|\*[^ )|}=*]|%|w'"
+
+
+def a_set(conn, c):
+    r = conn.call(*scored(c))
+    return {d["id"] for d in r["results"]} if isinstance(r, dict) else set(r[1::2]) if isinstance(r, list) else None
+
+
+def renew(*conns):
+    """Writes to every document: the order in which an index takes in what was there is chance."""
+    for k in KEYS:
+        write.n += 1
+        for c in conns:
+            t = c.call("TYPE", k)
+            if "hash" in str(t):
+                c.call("HSET", k, "z", write.n)
+            elif "ReJSON" in str(t):
+                c.call("JSON.SET", k, "$.z", write.n)
+
+
+def mended(ours, theirs, c, made):
+    """Whether RediSearch finds what we find once its index is made anew: after many changes it misses words that begin with
+    something."""
+    if isinstance(a_set(ours, c), set) and theirs.call("FT.DROPINDEX", made[1]) and not isinstance(theirs.call(*made), Err):
+        while (lambda x: x[x.index("indexing") + 1] if isinstance(x, list) else x["indexing"])(theirs.call("FT.INFO", made[1])) != 0:
+            time.sleep(0.002)
+        good = a_set(ours, c) == a_set(theirs, c)
+        renew(ours, theirs)
+        return good
+    return False
+
+
+def lists(conn, c):
+    """Whether a search sorts by a field of JSON that is a list in some document."""
+    f = c[c.index("SORTBY") + 1] if "SORTBY" in c[:-1] else ""
+    return f in FIELDS and any("array" in str(conn.call("JSON.TYPE", k, "$." + f)) for k in KEYS)
+
+
+def alike(a, b, q):
+    """Errors that say the same in other words: which of several wrong ranges is named, and a number as it is written."""
+    a, b = str(a), str(b)
+    if a.startswith("SEARCH_SYNTAX") and b.startswith("SEARCH_SYNTAX") and re.search(r":\s*\[\s*[^\W\d]", str(q)):
+        return True  # a word after [ could begin a VECTOR_RANGE
+    if "Invalid numeric range" in a and "Invalid numeric range" in b or a == b.replace("\\", ""):
+        return True
+    a, b = a.partition(" near "), b.partition(" near ")
+    return a[0] == b[0] and (re.fullmatch(r"-?\d+\.\d{6}", b[2]) or "\ufffd" in a[2]) is not None
+
+
+def fair(ours, theirs, c, a, b):
+    """Whether two answers that are not the same differ only because equal scores were added up in another order.
+    For `a*` a document gets the score of one of its words that fit; which one it is there, is chance."""
+    if "WITHSCORES" in c and "SORTBY" in c and re.search(PATTERN, str(c[2])):
+        c = [x for x in c if x != "WITHSCORES"]
+        return near(sorted_fields(c, flat(ours.call(*c))), sorted_fields(c, flat(theirs.call(*c))))
+    if "SORTBY" in c or not isinstance(a, (list, dict)) or not isinstance(b, (list, dict)):
+        return False
+    q = scored(c)
+    x, y = ours.call(*q), theirs.call(*q)
+    if isinstance(x, dict) and isinstance(y, dict):
+        x, y = ([r["total_results"]] + sum(([d["id"], d["score"]] for d in r["results"]), []) for r in (x, y))
+    if isinstance(x, list) and isinstance(y, list) and re.search(PATTERN, str(c[2])):
+        return sorted(x[1::2]) == sorted(y[1::2]) and (a[0] == b[0] and len(a) == len(b) if isinstance(a, list) else a["total_results"] == b["total_results"])
+    if not isinstance(x, list) or not isinstance(y, list) or x[0] != y[0] or not near(x[2::2], y[2::2]):
+        return False
+    p, q = dict(zip(x[1::2], x[2::2])), dict(zip(y[1::2], y[2::2]))
+    return p.keys() == q.keys() and all(near(p[k], q[k]) for k in p) and x[1::2] != y[1::2]
+
+
+def where(a, b):
+    """Only that part of two long answers that is not the same."""
+    while isinstance(a, (list, dict)) and type(a) is type(b) and len(a) == len(b) and (isinstance(a, list) or list(a) == list(b)):
+        i = [i for i in (range(len(a)) if isinstance(a, list) else a) if not near(a[i], b[i])]
+        i.sort(key=lambda i: isinstance(a[i], (list, dict)))
+        if len(i) != 1 or not isinstance(a[i[0]], (list, dict)):
+            return ({x: a[x] for x in i[:2]}, {x: b[x] for x in i[:2]})
+        a, b = a[i[0]], b[i[0]]
+    return a, b
+
+
+def about(theirs, json, log, a, b):
+    """What the documents contain that only one of the two found, or as commands to write them again."""
+    ids = lambda r: {str(x["id"], "latin1") for x in r["results"]} if isinstance(r, dict) else {x.decode() for x in r[1:] if isinstance(x, bytes) and x[:2] in (b"d:", b"e:")} if isinstance(r, list) else set()
+    out = []
+    for k in sorted(ids(a) ^ ids(b) or ids(a))[:3]:
+        r = theirs.call("JSON.GET", k) if json else theirs.call("HGETALL", k)
+        if r and not isinstance(r, Err):
+            out += [x for x in log if k in x[1:3]][-8:]
+            out.append(["JSON.SET", k, "$", str(r, "utf8")] if json else ["HSET", k] + [str(x, "utf8") for x in (sum(map(list, r.items()), []) if isinstance(r, dict) else r)])
+    return out
+
+
+def run(ours, theirs, seed, seconds, most, out):
+    R.seed(seed)
+    end, n, seen, rounds = time.time() + seconds, 0, set(), 0
+    if theirs.call("COMMAND", "INFO", "FT.SEARCH") in ([None], [[]]):
+        print("left out: no RediSearch next door")
+        return 0
+    theirs.call("CONFIG", "SET", "search-default-dialect", 2)
+    while time.time() < end and len(seen) < most:
+        json, log, name = P() < 0.4, [], "ix"
+        rounds += 1
+        for c in (ours, theirs):
+            c.call("FLUSHALL")
+            c.call("HELLO", 2)
+        early = P() < 0.3  # an index of what is there already
+        first = sum([write(json) for _ in range(20)], []) if early else []
+        first.append(create(name, json))
+        for c in first:
+            log.append(c)
+            a, b = ours.call(*c), theirs.call(*c)
+            if flat(a) != flat(b) and ("write", str(c[0])) not in seen and not isinstance(a, Err) and c[0] != "COPY":
+                seen.add(("write", str(c[0])))
+                out(seed, n, c, a, b, log[-6:])
+        if isinstance(a, Err):
+            continue
+        while early and any((lambda x: x[x.index("indexing") + 1])(c.call("FT.INFO", name)) != 0 for c in (ours, theirs)):
+            time.sleep(0.002)
+        for turn in range(8):
+            if early and turn == 1:
+                renew(ours, theirs)
+            for c in sum([write(json) for _ in range(R.randint(1, 12))], []):
+                log.append(c)
+                a, b = ours.call(*c), theirs.call(*c)
+                if flat(a) != flat(b) and not isinstance(a, Err) and ("write", str(c[0])) not in seen:
+                    seen.add(("write", str(c[0])))
+                    out(seed, n, c, a, b, log[-6:])
+            theirs.call("_FT.DEBUG", "GC_FORCEINVOKE", name)
+            v3 = P() < 0.2
+            asks = [search(name) for _ in range(30)]
+            if not v3:
+                asks.append(["FT.TAGVALS", name, pick("g", "c", "k", "t")])
+            for c in (ours, theirs):
+                c.call("HELLO", 3 if v3 else 2)
+            ra, rb = ours.many(asks), theirs.many(asks)
+            for c, a, b in zip(asks, ra, rb):
+                n += 1
+                if c[0] == "FT.TAGVALS" and isinstance(a, list) and isinstance(b, list):
+                    a, b = sorted(a), sorted(b)
+                a, b = sorted_fields(c, flat(a)), sorted_fields(c, flat(b))
+                if '""' in str(c[2]) and "`INDEXEMPTY`" in str(a) + str(b):
+                    continue  # a tag anywhere in front of it decides whether it may be asked for there
+                if ("$slop" in str(c[2]) or "$inorder" in str(c[2]) or "SLOP" in c) and ({"FILTER", "GEOFILTER", "INKEYS"} & set(map(str, c)) or re.search("@[gckpnm][:=!<>]", str(c[2]))):
+                    continue  # it takes some of what is not text for a word that is nowhere
+                if '"' in str(c[2]) and "GEOFILTER" in c:
+                    continue  # the same: the place becomes a part of the phrase
+                if c[0] == "FT.EXPLAIN" and isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
+                    continue  # backslashes and capitals in tags: only sometimes there
+                if "$weight" in str(c) and re.search(r"[*%|]", str(c[2])) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
+                    continue  # the weight of a group in which only one of the words exists is lost there
+                if re.search(r"=>\s*[^{\s]", str(c[2])) and isinstance(a, Err) and isinstance(b, Err):
+                    continue
+                if "NOOFFSETS" in first[-1] and ("SLOP" in c or "INORDER" in c or "$slop" in str(c[2]) or "$inorder" in str(c[2])):
+                    continue  # how near words are is not known then: there two that were stemmed are never near
+                if c[0] == "FT.EXPLAIN" and "n/a" in str(b):
+                    continue  # a field with NOINDEX has lost its name there
+                if isinstance(a, Err) and isinstance(b, Err) and alike(a, b, c[2]):
+                    continue
+                if (str(c[2]).count("~") > 1 or '""' in str(c[2]) or "~" in str(c[2]) and ("$weight" in str(c) or "ismissing" in str(c))) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
+                    continue  # `~~a` is worth something where there is no `a`, and more of the kind; documents that had an empty text count on
+                if json and lists(theirs, c) and a_set(ours, c) == a_set(theirs, c):
+                    continue  # lists and texts in the field that is sorted by are in no order there
+                if str(b) == "Error converting string":
+                    continue  # it cannot sort by a field that is a number in one document and a text in the other
+                if early and turn == 0 and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
+                    continue
+                if near(a, b) or fair(ours, theirs, c, a, b):
+                    continue
+                if re.search(PATTERN, str(c[2])) and mended(ours, theirs, c, first[-1]):
+                    continue
+                kind = (str(a)[:24] if isinstance(a, Err) else "", str(b)[:24] if isinstance(b, Err) else "", "SORTBY" in c, "RETURN" in c)
+                if kind in seen:
+                    continue
+                seen.add(kind)
+                out(seed, n, c, *where(a, b), [x for x in log if x[0] == "FT.CREATE"] + about(theirs, json, log, a, b))
+                if len(seen) >= most:
+                    return n
+            for c in (ours, theirs):
+                c.call("HELLO", 2)
+    return n
