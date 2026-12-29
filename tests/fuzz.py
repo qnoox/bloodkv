@@ -1439,10 +1439,15 @@ def by_value(x):
 
 def a_hair(a, b):
     """Whether two powers only differ in the last bit. Ours are rounded as they should be, those of a C library nearly always."""
-    if not isinstance(a, bytes) or not isinstance(b, bytes): return False
-    a, b = json.loads(a), json.loads(b)
-    a, b = a if isinstance(a, list) else [a], b if isinstance(b, list) else [b]
+    if isinstance(a, bytes) and isinstance(b, bytes): a, b = json.loads(a), json.loads(b)
+    a, b = ([float(x) if isinstance(x, bytes) else x for x in (y if isinstance(y, list) else [y])] for y in (a, b))
     return len(a) == len(b) and all(x == y or isinstance(x, float) and isinstance(y, float) and math.nextafter(x, y) == y for x, y in zip(a, b))
+
+
+def half_done(batch, said):
+    """Whether theirs may have changed some places of a document and then said that the next one does not fit."""
+    if batch[0][0] == "MULTI": batch, said = batch[1:-1], said[-1] if isinstance(said[-1], list) else []
+    return any(c[0].startswith("JSON.NUM") and ("*" in c[2] or ".." in c[2]) and isinstance(x, Err) and "path" not in x for c, x in zip(batch, said))
 
 
 def number(x):
@@ -1524,8 +1529,8 @@ def same(c, a, b):
             # Very small numbers can be written in two ways, and several paths come in any order.
             a, b = json.loads(a), json.loads(b)
             return a == b if len(c) > 3 else repr(a) == repr(b)
-        if name.startswith("JSON.NUM") and isinstance(a, list) and isinstance(b, list): a, b = [rough(x) for x in a], [rough(x) for x in b]
-        if name == "JSON.RESP": a, b = by_value(a), by_value(b)  # when a number is in the middle of two spellings, either will do
+        if name in ("JSON.NUMINCRBY", "JSON.NUMMULTBY") and isinstance(a, list) and isinstance(b, list): a, b = [rough(x) for x in a], [rough(x) for x in b]
+        if name in ("JSON.RESP", "JSON.NUMPOWBY"): a, b = by_value(a), by_value(b)  # when a number is in the middle of two spellings, either will do
         if "$.*" in c and isinstance(a, list) and isinstance(b, list):  # the members of an object have no order there
             return sorted(map(repr, a)) == sorted(map(repr, b))
         return a == b
@@ -1670,7 +1675,7 @@ def worker(db, a, out):
                 c.call("FLUSHDB")
             bad, log = [], []
             continue
-        if bad and bad[0][0][0] == "JSON.NUMPOWBY" and a_hair(bad[0][1], bad[0][2]):
+        if bad and bad[0][0][0] == "JSON.NUMPOWBY" and a_hair(bad[0][1], bad[0][2]) or half_done(batch, rb):
             for c in (ours, theirs):
                 c.call("FLUSHDB")
             bad, log = [], []
