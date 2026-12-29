@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
+import json, os, socket, subprocess, threading, time, urllib.error, urllib.request
+from contextlib import contextmanager
+from rig import BIN, Err, eq, fails, main, until
+from fleet import SLOTS, Member, form, free_port, settled, slot  # noqa
+
+NO_SIX = False
+try:
+    with socket.socket(socket.AF_INET6) as s: s.bind(("::1", 0))
+except OSError: NO_SIX = True
+
+
+@contextmanager
+def cluster(leads=2, replicas=0, *args):
+    """Servers that share the slots. The first one has the lower ones."""
+    ms = [Member(BIN, *args) for _ in range(leads + replicas)]
+    try:
+        for m in ms: m.start()
+        form(ms[:leads], ms[leads:])
+        yield ms
+        for m in ms: assert m.alive() or m.p.returncode == 0, "a server is gone:\n" + m.log()[-3000:]
+    finally:
+        for m in ms: m.close()
+
+
+@contextmanager
+def one(*args, slots=True):
+    m = Member(BIN, *args)
+    try:
+        m.start()
+        if slots:
+            eq(m.call("CLUSTER", "ADDSLOTSRANGE", 0, SLOTS - 1), "OK")
+            until(lambda: m.info("cluster_state") == "ok")
+        yield m
+    finally: m.close()
+
+
+def restart(m, *args):
+    """Stops it as an administrator would, and starts it again with other settings."""
+    m.p.terminate(); eq(m.p.wait(20), 0)
+    if args: m.args = [str(x) for x in args]
+    m.start()
+
+
+# Two tags, one for the lower third of all slots and one for the upper half.
+LOW = next("{%d}" % i for i in range(100) if slot("{%d}" % i) < SLOTS // 3)
+HIGH = next("{%d}" % i for i in range(100) if slot("{%d}" % i) >= SLOTS // 2)
+
+
+def begin(a, b, j):
+    """Slot `j` starts to go from a to b."""
+    eq(b.call("CLUSTER", "SETSLOT", j, "IMPORTING", a.id()), "OK")
+    eq(a.call("CLUSTER", "SETSLOT", j, "MIGRATING", b.id()), "OK")
+
+
+def end(a, b, j):
+    for m in (b, a): eq(m.call("CLUSTER", "SETSLOT", j, "NODE", b.id()), "OK")
+
+
+def test_without_the_setting_nothing_is_different():
+    m = Member(BIN)
+    try:
+        m.args = ["--cluster-enabled", "no"]
+        m.start()
+        c = m.conn()
+        eq(c.call("MSET", "a", 1, "b", 2), "OK")
+        fails(c.call("CLUSTER", "NODES"), "ERR This instance has cluster support disabled")
+        eq(c.call("CLUSTER", "KEYSLOT", "a"), slot("a"))
+        assert b"cluster_enabled:0" in c.call("INFO", "cluster")
+        assert not os.path.exists(m.dir + "/nodes.conf")
+    finally: m.close()
+
+
+def test_who_serves_a_key():
+    with cluster() as (a, b):
+        x, y = a.conn(), b.conn()
+        eq(x.call("SET", LOW + "k", 1), "OK")
+        moved = "MOVED %d 127.0.0.1:%d" % (slot(HIGH), b.port)
+        eq(str(x.call("GET", HIGH + "k")), moved)
+        fails(x.call("MGET", LOW + "k", HIGH + "k"), "CROSSSLOT")
+        # In a transaction the wrong command ends all of it.
+        x.call("MULTI"); eq(str(x.call("SET", HIGH + "k", 1)), moved); x.call("SET", LOW + "k", 2)
+        fails(x.call("EXEC"), "EXECABORT")
+        eq(x.call("GET", LOW + "k"), b"1")
+        eq(str(x.call("EVAL", "return redis.call('GET', KEYS[1])", 1, HIGH + "k")), moved)
+        fails(x.call("EVAL", "return redis.call('GET', '%sk')" % HIGH, 1, LOW + "k"), "ERR Script attempted to access")
+        eq(str(x.call("SPUBLISH", HIGH, "hi")), moved)
+        # What has no keys goes anywhere, and so do channels.
+        eq(x.call("PUBLISH", HIGH, "hi"), 0); eq(x.call("DBSIZE"), 1)
+        eq(sorted(k for r in x.call("CLUSTER", "SLOTS") for k in [r[0], r[1], r[2][1]]), sorted([0, SLOTS // 2 - 1, a.port, SLOTS // 2, SLOTS - 1, b.port]))
+        eq(y.call("HELLO", 3)[b"mode"], b"cluster")
+        fails(x.call("REPLICAOF", "127.0.0.1", b.port), "ERR REPLICAOF not allowed in cluster mode.")
+
+
+def test_a_slot_moves():
+    with cluster() as (a, b):
+        j = slot(LOW)
+        x, y = a.conn(), b.conn()
+        x.call("MSET", LOW + "1", "one", LOW + "2", "two"); x.call("PEXPIRE", LOW + "2", 100_000)
+        begin(a, b, j)
+        ask = "ASK %d 127.0.0.1:%d" % (j, b.port)
+        eq(x.call("GET", LOW + "1"), b"one"); eq(str(x.call("GET", LOW + "3")), ask); eq(str(x.call("SET", LOW + "3", 1)), ask)
+        fails(x.call("MGET", LOW + "1", LOW + "3"), "TRYAGAIN")
+        fails(y.call("SET", LOW + "3", "three"), "MOVED")
+        eq(y.call("ASKING"), "OK"); eq(y.call("SET", LOW + "3", "three"), "OK")
+        fails(y.call("GET", LOW + "3"), "MOVED")
+        eq(sorted(x.call("CLUSTER", "GETKEYSINSLOT", j, 10)), [LOW.encode() + b"1", LOW.encode() + b"2"])
+        eq(x.call("MIGRATE", "127.0.0.1", b.port, "", 0, 5000, "KEYS", LOW + "1", LOW + "2", LOW + "9"), "OK")
+        eq(x.call("MIGRATE", "127.0.0.1", b.port, LOW + "1", 0, 5000), "NOKEY")
+        eq(x.call("CLUSTER", "COUNTKEYSINSLOT", j), 0)
+        # Half moved, it is still half moved after a restart.
+        restart(a); restart(b)
+        until(lambda: a.info("cluster_state") == b.info("cluster_state") == "ok", 20)
+        x, y = a.conn(), b.conn()
+        eq(str(x.call("GET", LOW + "1")), ask)
+        end(a, b, j)
+        assert int(b.info("cluster_my_epoch")) > int(a.info("cluster_my_epoch"))
+        eq(y.call("MGET", LOW + "1", LOW + "2", LOW + "3"), [b"one", b"two", b"three"])
+        assert 0 < y.call("PTTL", LOW + "2") <= 100_000
+        fails(x.call("GET", LOW + "1"), "MOVED")
+
+
+def test_every_kind_of_value_can_move():
+    with cluster() as (a, b):
+        x, y = a.conn(), b.conn()
+        k = lambda n: LOW + n
+        x.call("SET", k("int"), 12); x.call("SET", k("str"), os.urandom(3000)); x.call("APPEND", k("str"), "x")
+        x.call("RPUSH", k("list"), *range(2000)); x.call("SADD", k("ints"), 1, 2, 3); x.call("SADD", k("set"), *["m%d" % i for i in range(700)])
+        x.call("HSET", k("hash"), "f", 1, "g", 2); x.call("HPEXPIRE", k("hash"), 90_000, "FIELDS", 1, "f")
+        x.call("ZADD", k("zset"), 1.5, "a", 2, "b"); x.call("PFADD", k("hll"), *range(900)); x.call("SETBIT", k("bits"), 999, 1)
+        x.call("XADD", k("stream"), "1-1", "f", "v"); x.call("XGROUP", "CREATE", k("stream"), "g", 0); x.call("XREADGROUP", "GROUP", "g", "me", "STREAMS", k("stream"), ">")
+        x.call("JSON.SET", k("json"), "$", '{"a":[1,2,{"b":null}]}'); x.call("VADD", k("vectors"), "VALUES", 3, 1, 2, 3, "one")
+        x.call("BF.ADD", k("bloom"), "x"); x.call("TS.ADD", k("series"), 1000, 1.5); x.call("GEOADD", k("geo"), 13.4, 52.5, "Berlin")
+        names = sorted(x.call("CLUSTER", "GETKEYSINSLOT", slot(LOW), 100))
+        assert len(names) >= 14, names
+        digest = lambda c: {n: c.call("DEBUG", "DIGEST-VALUE", n) for n in names}
+        want = digest(x)
+        begin(a, b, slot(LOW))
+        eq(x.call("MIGRATE", "127.0.0.1", b.port, "", 0, 5000, "KEYS", *names), "OK")
+        end(a, b, slot(LOW))
+        eq(digest(y), want)
+        eq(y.call("XPENDING", k("stream"), "g")[0], 1)
+        eq(y.call("TYPE", k("json")), "ReJSON-RL")
+        assert 0 < y.call("HPTTL", k("hash"), "FIELDS", 1, "f")[0] <= 90_000
+
+
+def test_migrate_says_what_is_wrong():
+    with one() as a, one() as b:
+        x, y = a.conn(), b.conn(); y.call("CONFIG", "SET", "requirepass", "secret")
+        x.call("SET", "k", 1)
+        go = lambda *more: x.call("MIGRATE", "127.0.0.1", b.port, "k", 0, 2000, *more)
+        fails(go(), "ERR Target instance replied with error: NOAUTH")
+        fails(go("AUTH", "wrong"), "ERR Target instance replied with error: WRONGPASS")
+        eq(go("COPY", "AUTH", "secret"), "OK"); eq(x.call("EXISTS", "k"), 1)
+        fails(go("AUTH2", "default", "secret"), "ERR Target instance replied with error: BUSYKEY")
+        eq(go("REPLACE", "AUTH2", "default", "secret"), "OK"); eq(x.call("EXISTS", "k"), 0); eq(y.call("GET", "k"), b"1")
+        fails(x.call("MIGRATE", "127.0.0.1", b.port, "k", 0, 10, "KEYS", "a"), "ERR When using MIGRATE KEYS")
+        x.call("SET", "k", 2)
+        fails(x.call("MIGRATE", "127.0.0.1", free_port(), "k", 0, 500), "IOERR")
+        eq(x.call("GET", "k"), b"2")
+        # Passwords are nobody's business.
+        x.call("CONFIG", "SET", "slowlog-log-slower-than", 0); go("AUTH", "secret"); go("AUTH2", "default", "secret")
+        assert "secret" not in str(x.call("SLOWLOG", "GET", 10)) and "redacted" in str(x.call("SLOWLOG", "GET", 10))
+
+
+def test_who_waits_is_told():
+    with cluster() as (a, b):
+        j, w = slot(LOW), a.conn()
+        w.send("BLPOP", LOW + "list", 0)
+        until(lambda: "blocked_clients:1" in a.call("INFO", "clients").decode())
+        begin(a, b, j)
+        # The key may still come while the slot is on its way.
+        time.sleep(0.2)
+        assert "blocked_clients:1" in a.call("INFO", "clients").decode()
+        end(a, b, j)
+        eq(str(w.read()), "MOVED %d 127.0.0.1:%d" % (j, b.port))
+
+
+def test_watched_keys_that_move():
+    with cluster() as (a, b):
+        x, j = a.conn(), slot(LOW)
+        x.call("SET", LOW + "k", 1); x.call("WATCH", LOW + "k"); eq(x.call("GET", LOW + "k"), b"1")
+        begin(a, b, j); a.call("MIGRATE", "127.0.0.1", b.port, LOW + "k", 0, 5000)
+        x.call("MULTI"); x.call("PING"); eq(x.call("EXEC"), None)
+
+
+def test_channels_go_with_their_slot():
+    with cluster(2, 1) as (a, b, c):
+        s, r = a.conn(), c.conn()
+        for x in (s, r):
+            x.call("HELLO", 3); x.send("SSUBSCRIBE", LOW + "news"); eq(x.read()[0], b"ssubscribe")
+        eq(a.call("SPUBLISH", LOW + "news", "hello"), 1)
+        eq(s.read()[2], b"hello"); eq(r.read()[2], b"hello")
+        fails(b.call("SPUBLISH", LOW + "news", "hello"), "MOVED")
+        begin(a, b, slot(LOW)); end(a, b, slot(LOW))
+        for x in (s, r): eq(list(x.read())[:2], [b"sunsubscribe", LOW.encode() + b"news"])
+        # Other channels reach everybody.
+        t = c.conn(); t.call("SUBSCRIBE", "all"); eq(b.call("PUBLISH", "all", "hi"), 0); eq(t.read()[2], b"hi")
+
+
+def test_a_replica():
+    with cluster(1, 1) as (a, c):
+        eq(a.call("SET", "k", 1), "OK"); eq(a.call("WAIT", 1, 5000), 1)
+        x = c.conn()
+        eq(str(x.call("GET", "k")), "MOVED %d 127.0.0.1:%d" % (slot("k"), a.port))
+        eq(x.call("READONLY"), "OK"); eq(x.call("GET", "k"), b"1"); fails(x.call("SET", "k", 2), "MOVED")
+        eq(x.call("READWRITE"), "OK"); fails(x.call("GET", "k"), "MOVED")
+        # Somebody wants them to swap places: nothing is lost, and those who write are kept waiting for a moment.
+        stop, done, bad = threading.Event(), [0], []
+        def write():
+            y = a.conn()
+            while not stop.is_set():
+                r = y.call("INCR", "n")
+                if isinstance(r, Err):
+                    if not r.startswith("MOVED"): bad.append(r)
+                    y = c.conn(); continue
+                done[0] += 1
+        t = threading.Thread(target=write); t.start(); time.sleep(0.3)
+        eq(c.call("CLUSTER", "FAILOVER"), "OK")
+        until(lambda: a.nodes()[a.id()]["boss"] == c.id(), 10)
+        time.sleep(0.3); stop.set(); t.join()
+        eq(bad, []); eq(int(c.call("GET", "n")), done[0])
+        settled([a, c])
+
+
+def test_the_primary_dies():
+    with cluster(3, 3) as ms:
+        a, c = ms[0], ms[3]
+        a.call("SET", LOW + "k", 1); eq(a.call("WAIT", 1, 5000), 1)
+        a.kill()
+        until(lambda: c.nodes()[c.id()]["boss"] == "-" and c.info("cluster_state") == "ok", 20)
+        eq(c.call("GET", LOW + "k"), b"1")
+        a.start(); settled(ms)
+        eq(a.nodes()[a.id()]["boss"], c.id())
+
+
+def test_leaving_in_good_order():
+    with cluster(3, 3, "--shutdown-timeout", "10") as ms:
+        a, c = ms[0], ms[3]
+        fails(a.call("SHUTDOWN", "SAFE"), "ERR")
+        a.call("SET", LOW + "k", 1)
+        try: a.call("SHUTDOWN", "FAILOVER")
+        except (ConnectionError, EOFError, OSError): pass
+        eq(a.p.wait(20), 0)
+        until(lambda: c.nodes()[c.id()]["boss"] == "-" and c.info("cluster_state") == "ok", 1.5)
+        eq(c.call("GET", LOW + "k"), b"1")
+
+
+def test_data_of_a_server_that_was_alone():
+    """Switching the cluster on keeps all data, and switching it off again, too."""
+    m = Member(BIN, "--cluster-enabled", "no")
+    try:
+        m.start()
+        for i in range(500): m.call("SET", "k%d" % i, i)
+        m.call("SELECT", 0); m.call("RPUSH", "l", 1, 2, 3); d = m.call("DEBUG", "DIGEST")
+        restart(m, "--cluster-enabled", "yes")
+        eq(m.call("DBSIZE"), 501); eq(m.call("DEBUG", "DIGEST"), d)
+        eq(m.call("CLUSTER", "COUNTKEYSINSLOT", slot("l")), 1)
+        have = lambda: [j for x, y in m.nodes()[m.id()]["slots"] for j in range(x, y + 1)]
+        want = {slot("k%d" % i) for i in range(500)} | {slot("l")}
+        until(lambda: set(have()) == want); mine = have()
+        eq(m.call("CLUSTER", "ADDSLOTS", *sorted(set(range(SLOTS)) - set(mine))), "OK")
+        until(lambda: m.info("cluster_state") == "ok")
+        eq(m.call("INCR", "k7"), 8); m.call("BGSAVE"); d = m.call("DEBUG", "DIGEST")
+        restart(m); until(lambda: m.info("cluster_state") == "ok")
+        eq(m.call("DEBUG", "DIGEST"), d)
+        restart(m, "--cluster-enabled", "no")
+        eq(m.call("DEBUG", "DIGEST"), d); eq(m.call("MGET", "k7", "k8"), [b"8", b"8"])
+    finally: m.close()
+
+
+def test_databases_that_are_not_there():
+    """A cluster has one database, unless somebody wants more. What lies in another one is not thrown away without a word."""
+    m = Member(BIN, "--cluster-enabled", "no")
+    try:
+        m.start()
+        c = m.conn(); c.call("SELECT", 3); c.call("SET", "k", 1)
+        for snap in (False, True):
+            if snap: m.call("BGREWRITEAOF"); until(lambda: "aof_rewrite_in_progress:0" in m.call("INFO", "persistence").decode())
+            m.p.terminate(); m.p.wait(20)
+            p = subprocess.run([BIN, "--port", str(m.port), "--dir", m.dir, "--cluster-enabled", "yes"], capture_output=True, text=True, timeout=20)
+            assert p.returncode == 1 and "database 3" in p.stderr and "--cluster-databases" in p.stderr, p
+            m.args = ["--cluster-enabled", "yes", "--cluster-databases", "4"]; m.start()
+            until(lambda: m.nodes()[m.id()]["slots"] == [(slot("k"), slot("k"))])
+            until(lambda: m.info("cluster_size") == "1"); m.call("CONFIG", "SET", "cluster-require-full-coverage", "no")
+            c = m.conn(); eq(c.call("SELECT", 3), "OK"); until(lambda: c.call("GET", "k") == b"1")
+            m.args = ["--cluster-enabled", "no"]; m.p.terminate(); m.p.wait(20); m.start()
+    finally: m.close()
+
+
+def test_the_past_and_queues():
+    with cluster() as (a, b):
+        x = a.conn()
+        for i in range(3): x.call("SET", LOW + "k", i); time.sleep(0.02)
+        eq(x.call("HISTORY", LOW + "k")[0][-1][-1], b"2")
+        fails(x.call("HISTORY", HIGH + "k"), "MOVED")
+        assert not isinstance(x.call("QPUSH", LOW + "jobs", "work"), Err); fails(x.call("QPUSH", HIGH + "jobs", "work"), "MOVED")
+
+
+def test_over_http():
+    with cluster() as (a, b):
+        def get(path, data=None):
+            try: r = urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d%s" % (a.port, path), data=data), timeout=5)
+            except urllib.error.HTTPError as e: r = e
+            return r.status, json.loads(r.read())
+        q = lambda *c: get("/", json.dumps(c).encode())
+        eq(q("SET", LOW + "k", "v"), (200, {"result": "OK"}))
+        code, r = q("GET", HIGH + "k")
+        assert code >= 400 and r["error"] == "MOVED %d 127.0.0.1:%d" % (slot(HIGH), b.port), (code, r)
+
+
+def test_the_tool():
+    with cluster() as (a, b):
+        cli = lambda *x, **k: subprocess.run([BIN, "cli", "-p", str(a.port), *x], capture_output=True, text=True, timeout=20, **k)
+        eq(cli("-c", "SET", HIGH + "k", "v").stdout, "OK\n"); eq(b.call("GET", HIGH + "k"), b"v")
+        r = cli("GET", HIGH + "k"); assert r.returncode == 1 and r.stdout.startswith("MOVED")
+        eq(cli("-c", input="SET %s 1\nGET %s\nSET %s 2\nGET %s\n" % (LOW, LOW, HIGH, HIGH)).stdout, "OK\n1\nOK\n2\n")
+        begin(a, b, slot(LOW))
+        eq(cli("-c", "SET", LOW + "new", "x").stdout, "OK\n"); eq(b.call("CLUSTER", "GETKEYSINSLOT", slot(LOW), 9), [LOW.encode() + b"new"])
+
+
+def test_nonsense_on_the_bus():
+    with cluster() as (a, b):
+        for d in (b"GET / HTTP/1.1\r\n\r\n", b"RCmb" + b"\xff" * 5000, b"RCmb\x00\x00\x08\x00\x00\x01" + b"\0" * 3000, os.urandom(9000)):
+            with socket.create_connection(("127.0.0.1", a.port + 10_000), timeout=5) as s:
+                s.sendall(d); s.shutdown(socket.SHUT_WR)
+                try:
+                    while s.recv(1000): pass
+                except OSError: pass
+        many = [socket.create_connection(("127.0.0.1", a.port + 10_000), timeout=5) for _ in range(50)]
+        eq(a.call("SET", LOW + "k", 1), "OK")
+        for s in many: s.close()
+        settled([a, b])
+
+
+def test_the_file():
+    with cluster() as (a, b):
+        t = open(a.dir + "/nodes.conf").read()
+        assert "myself,master" in t and t.rstrip().splitlines()[-1].startswith("vars currentEpoch"), t
+        a.p.terminate(); a.p.wait(20)
+        # Whoever changed it by hand and made a mistake wants to hear of it.
+        open(a.dir + "/nodes.conf", "w").write(t.replace("myself,master", "myself,king"))
+        p = subprocess.run([BIN, "--port", str(a.port), "--dir", a.dir, "--cluster-enabled", "yes"], capture_output=True, text=True, timeout=20)
+        assert p.returncode != 0 and "corrupted cluster config file" in p.stdout + p.stderr, p
+        open(a.dir + "/nodes.conf", "w").write(t)
+        a.start(); settled([a, b])
+
+
+def test_an_address_that_is_not_there():
+    if not NO_SIX: return
+    m = Member(BIN, "--bind", "127.0.0.1", "::1")
+    try: m.start(); eq(m.call("PING"), "PONG")
+    finally: m.close()
+
+
+if __name__ == "__main__":
+    main(globals())

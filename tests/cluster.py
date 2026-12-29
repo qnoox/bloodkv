@@ -212,12 +212,13 @@ def mover(stop, calm, hold):
                     ids = primaries()
                     a = next((m for m in ids if any(x <= j <= y for x, y in m.nodes()[ids[m]]["slots"])), None)
                     if a is None or len(ids) < 2: time.sleep(0.05); continue
-                    b = R.choice([m for m in ids if m is not a])
+                    # What a newer one of theirs writes an older one cannot read, so between those nothing moves.
+                    b = R.choice([m for m in ids if m is not a and not (a.real and m.real)])
                     open_.add(j)
                     move(j, a, b)
                     open_.discard(j)
                 except (RuntimeError, OSError, EOFError, KeyError, StopIteration) as e:
-                    if calm.is_set(): STATE["bad"].append("a slot could not be moved: %s %r" % (type(e).__name__, e)); return
+                    if calm.is_set(): STATE["bad"].append("slot %d could not be moved from %s to %s: %s %r" % (j, a.bin, b.bin, type(e).__name__, e)); return
                     why = "%s %r" % (type(e).__name__, e)
                     time.sleep(0.1)
         end = time.time() + 60
@@ -306,7 +307,7 @@ def main():
                         m.kill()
                         STATE["members"].remove(m)
                         members.remove(m)
-                        until("somebody took over", 60, lambda: all(x.info("cluster_state") == "ok" for x in members), members)
+                        until("somebody took over", 60, lambda: all(x.info("cluster_state") == "ok" and not x.nodes()[name]["slots"] for x in members), members)
                         for x in members: ok(x.call("CLUSTER", "FORGET", name))
                         STATE["kills"] += 1
                     time.sleep(2)

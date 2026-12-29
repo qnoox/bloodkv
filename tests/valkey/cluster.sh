@@ -19,8 +19,10 @@ if [ ! -x "$src/src/valkey-cli" ]; then
   make -C "$src/src" -j"$(nproc)" valkey-cli valkey-benchmark > "$work/out/build.txt" 2>&1 || { tail "$work/out/build.txt"; exit 2; }
 fi
 version=$(sed -n 's/^#define VALKEY_VERSION "\(.*\)"/\1/p' "$src/src/version.h")
-grep -v '^#\|^$\|^unit ' "$here/cluster_skip.txt" > "$work/cluster_skip.txt"
-units=("$@"); [ ${#units[@]} -gt 0 ] || mapfile -t units < <(cd "$src/tests/unit/cluster" && ls *.tcl | sed 's/\.tcl$//' | grep -vxFf <(sed -n 's/^unit //p' "$here/cluster_skip.txt"))
+# A line may begin with the version that it is about.
+sed -n "s/^${version}: //; /^#\|^\$\|^[0-9.]*: /!p" "$here/cluster_skip.txt" > "$work/cluster_skip.all"
+grep -v '^unit ' "$work/cluster_skip.all" > "$work/cluster_skip.txt"
+units=("$@"); [ ${#units[@]} -gt 0 ] || mapfile -t units < <(cd "$src/tests/unit/cluster" && ls *.tcl | sed 's/\.tcl$//' | grep -vxFf <(sed -n 's/^unit //p' "$work/cluster_skip.all"))
 tags="-debugger -large-memory -tls"
 if [ -n "${TLS:-}" ]; then
   echo 'package require tls' | tclsh || { echo "TLS=1 needs the package tcl-tls"; exit 2; }
