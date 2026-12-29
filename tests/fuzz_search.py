@@ -614,7 +614,7 @@ def odd_order(conn, c):
     many = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "COLLECT" in c[max(0, i - 8):i]}
     groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
     keys = {str(x)[1:] for i in groups for x in c[i + 2:i + 2 + int(c[i + 1])]}
-    if groups and "LIMIT" in c[groups[0]:] and any(c[i] == "APPLY" and c[i + 2] == "AS" and c[i + 3] in keys for i in range(groups[0], len(c) - 3)):
+    if groups and {"LIMIT", "SORTBY"} & set(map(str, c[groups[0]:])) and any(c[i] == "APPLY" and c[i + 2] == "AS" and c[i + 3] in keys for i in range(groups[0], len(c) - 3)):
         return True  # what the groups were told apart by is gone, and which come first is chance
     if len(groups) > 1 and many & set(map(str, c[groups[1]:])):
         return True
@@ -698,7 +698,7 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
         if odd_order(theirs, c):
             continue
-        if re.search(r"'LIMIT'.*'LOAD', '\*'.*@", str(c)):
+        if re.search(r"'LIMIT'.*'LOAD'.*@", str(c)):
             continue  # a step after those takes what the index keeps for sorting, but shows what is in the hash
         if "GROUPBY" in c and " % " in str(c):
             continue  # 0 and -0 are two groups there
@@ -824,8 +824,8 @@ def roughly(x):
         return x
 
 
-def a_draw(c, asked):
-    """Whether the last of the nearest is as far away as the first that is not among them."""
+def a_draw(c, asked, rounded):
+    """Whether the last of the nearest is as far away as the first that is not among them; with `rounded` also at the ends of LIMIT."""
     m = re.search(r"\[KNN (\S+) @([vw]) \$q[vw]", asked[2])
     k = int(m[1]) if m[1] != "$k" else asked[asked.index("k") + 1]
     more = [asked[1], asked[2][:m.start()] + "[KNN 1000 @%s $q%s AS draw]" % (m[2], m[2])]
@@ -835,7 +835,18 @@ def a_draw(c, asked):
     r = c.call("FT.SEARCH", *more, "SORTBY", "draw", "RETURN", 1, "draw", "LIMIT", 0, 1000, "DIALECT", 2)
     r = flat(r)
     far = [float(x[1]) for x in r[2::2]] if isinstance(r, list) else [float(x["extra_attributes"][b"draw"]) for x in r["results"]] if isinstance(r, dict) else []
-    return 0 < k < len(far) and close(far[k - 1], far[k])
+    ends = [k] + ([asked[asked.index("LIMIT") + 1], sum(asked[asked.index("LIMIT") + 1:][:2])] if rounded and "LIMIT" in asked else [])
+    return any(0 < x < len(far) and close(far[x - 1], far[x]) for x in ends)
+
+
+def lost_words(c, asked):
+    """Whether it no longer knows a word that `la*` stands for, though it finds the word itself."""
+    found = lambda q: set(re.findall(rb"\b[de]:\d+\b", repr(c.call("FT.SEARCH", asked[1], q, "VERBATIM", "NOCONTENT", "LIMIT", 0, 1000, "DIALECT", 2)).encode()))
+    for p in re.findall(r"(?<![\w*'])([a-z]{2,})\*", asked[2]):
+        words = {w for w in NOUNS if w.isalpha() and w.startswith(p)}
+        if words and found("|".join(words)) - found(p + "*"):
+            return True
+    return False
 
 
 def forgets(c, asked):
@@ -900,9 +911,11 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
         if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
             continue  # documents that had an empty text count on
+        if lost_words(theirs, c) and not lost_words(ours, c):
+            continue
         if "KNN" in c[2] and forgets(theirs, c) and not forgets(ours, c):
             continue
-        if "KNN" in c[2] and a_draw(theirs, c):
+        if "KNN" in c[2] and a_draw(theirs, c, "COSINE" in made):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
         if "COSINE" in made and any(isinstance(a, t) and isinstance(b, t) and sorted(map(repr, a if t is list else a["results"])) == sorted(map(repr, b if t is list else b["results"])) for t in (list, dict)):
