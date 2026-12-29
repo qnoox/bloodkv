@@ -313,6 +313,11 @@ def main():
 
 # What is different on purpose, or because the reference does not agree with itself.
 KNOWN = [
+    r"lcm\(HUGEINT", r"[=<]\(HUGEINT, DECIMAL",               # the largest numbers: an error there, a result here
+    r"[*/]\(INTERVAL, DOUBLE\)",                             # the last microseconds of millions of days
+    r"regexp_(split_to_array\(VARCHAR, ='\$?'|extract_all)",  # empty matches at the end; a wrong group is always an error
+    r"(try_)?cast\((BIT\) -> FLOAT|VARCHAR\) -> BIT|BLOB\) -> UUID|STRUCT.* -> MAP|JSON\) -> BIT|VARCHAR\) -> (TIMETZ|MAP))",  # texts of errors, maps without a key, "Z"
+    r"nextafter\(FLOAT",                                     # shows the smallest floats with more digits
     r"(greatest|least)\((.*, )?(BIT|TIMETZ)",                 # does not go by its own `<` there
     r"(grouped )?(min|max|median|quantile_disc|arg_\w+)\((.*, )?(BIT|TIMETZ)\b",
     r"(grouped )?(median|mad|quantile_cont)\((TIMETZ|DATE|TIMESTAMP)",         # an infinite date in a median stops the reference
