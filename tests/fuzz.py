@@ -16,6 +16,46 @@ from resp import Conn, Err
 
 R = random.Random()
 
+
+class Typed(Conn):
+    """Tells of what kind a reply is, too: in `signs`, one for each reply of the last call. A number can come as a number, as
+    a decimal or as text, nothing can come in three ways, and some clients can only do with one of them."""
+
+    def read(self):
+        v, s = self.both()
+        self.signs.append(s)
+        return v
+
+    def many(self, cmds):
+        self.signs = []
+        return super().many(cmds)
+
+    def call(self, *args):
+        self.signs = []
+        return super().call(*args)
+
+    def both(self):
+        l = self.line()
+        t, r = l[:1].decode("latin1"), l[1:]
+        if t in "*~>%":
+            if r == b"-1": return None, "*-1"
+            v = [self.both() for _ in range(int(r) * (1 + (t == "%")))]
+            return [x for x, _ in v], (t, [s for _, s in v])
+        if t == "$": return (None, "$-1") if r == b"-1" else (self.exact(int(r)), t)
+        if t == "=": x = self.exact(int(r)); return x[4:], t + x[:4].decode()
+        if t == "_": return None, t
+        if t == ",": return r, t
+        if t == "#": return int(r == b"t"), t
+        return {"+": lambda: r.decode("latin1"), "-": lambda: Err(r.decode("latin1")), ":": lambda: int(r), "(": lambda: int(r)}[t](), t
+
+
+def form(s, ordered):
+    """What sets and maps hold comes in any order."""
+    if isinstance(s, str): return s
+    v = [form(x, ordered) for x in s[1]]
+    if s[0] == "%": return s[0], sorted(zip(v[::2], v[1::2]), key=repr)
+    return s[0], v if ordered and s[0] != "~" else sorted(v, key=repr)
+
 INTS = [0, 1, 2, 3, 5, 10, -1, -2, 100, 255, 4096, 9223372036854775807, -9223372036854775808]
 WORDS = [b"", b"a", b"b", b"c", b"foo", b"bar", b"hello world", b"10", b"-5", b"3.5", b"\x00\xff\x01", b"x" * 70, b"y" * 200, b"0", b"007", b"1e3", b"nan"]
 FIELDS = [b"f%d" % i for i in range(12)] + [b"a", b"b", b"1", b"2", b"z" * 80]
@@ -687,8 +727,17 @@ LOOSE_TIME = {"TTL", "PTTL", "XPENDING", "XINFO"}
 WORDING = set()
 
 
+def alike(c, p, q):
+    """Whether two replies are of the same kind all through."""
+    name = str(c[0]).upper()
+    if p == q or isinstance(c, Script) or name in ("COMMAND", "XINFO"): return True
+    return form(p, name not in UNORDERED and name not in PAIRED) == form(q, name not in UNORDERED and name not in PAIRED)
+
+
 def norm(c, r):
     name = str(c[0]).upper()
+    if name in ("HRANDFIELD", "ZRANDMEMBER") and r and isinstance(r[0], list):  # in RESP3 they come in pairs
+        r = [y for x in r for y in x]
     if name.startswith("TDIGEST."):
         return nearly(r)
     if isinstance(r, list):
@@ -814,7 +863,7 @@ def worker(db, a, out):
     loose_words, HISTORY = a.loose, a.history
     seed = a.seed * 1000 + db
     R.seed(seed)
-    ours, theirs = Conn(a.ours), Conn(a.theirs)
+    ours, theirs = Typed(a.ours), Typed(a.theirs)
     to_the_letter = b"valkey_version" in theirs.call("INFO", "server")
     for c in (ours, theirs):
         c.call("SELECT", db)
@@ -827,23 +876,30 @@ def worker(db, a, out):
             print("left out: no RedisBloom next door")
             out.put((seed, 0, None, None, None, None))
             return
-        for c in (ours, theirs):
-            c.call("HELLO", 2 + seed % 2)
         # How TOPK tells its replicas where chance starts. Only replicas may say so, and tests.
         if theirs.call("DEBUG", "MARK-INTERNAL-CLIENT") != "OK":
             fams = [[f for f in fams[0] if "_SEEDED" not in str(f.__code__.co_consts)]]
     log, n, bad, seen = [], 0, [], set()
     end = time.time() + a.seconds
     while time.time() < end:
+        if n == 0 or R.random() < 0.05:
+            speak = R.choice([2, 3])
+            for c in (ours, theirs):
+                c.call("HELLO", speak)
+            log.append(["HELLO", speak])
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
         if R.random() < 0.2 and a.only != "acl":
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
         ra, rb = ours.many(batch), theirs.many(batch)
         for i, c in enumerate(batch):
             n += 1
+            p, q = ours.signs[i], theirs.signs[i]
             ok = same(c, ra[i], rb[i])
             if c[0] == "EXEC" and isinstance(ra[i], list) and isinstance(rb[i], list):
-                ok = len(ra[i]) == len(rb[i]) and all(same(x, p, q) for x, p, q in zip(batch[1:-1], ra[i], rb[i]))
+                ok = len(ra[i]) == len(rb[i]) and all(same(*x) for x in zip(batch[1:-1], ra[i], rb[i])) and all(alike(*x) for x in zip(batch[1:-1], p[1], q[1]))
+            elif ok and not alike(c, p, q):
+                bad.append((c, "%s %r" % (p, ra[i]), "%s %r" % (q, rb[i]), (log + batch[:i])))
+                break
             if not ok:
                 bad.append((c, ra[i], rb[i], (log + batch[:i])))
                 break
@@ -929,6 +985,11 @@ def moved(ours, theirs, k):
 
 
 def related(hist, c):
+    said = [x for x in hist if x[0] == "HELLO"][-1:]
+    return said + [x for x in about_keys(hist, c) if x not in said]
+
+
+def about_keys(hist, c):
     if c[0] == "ACL":
         return [x for x in hist if x[1] == "SETUSER"][-1:]
     keys = {str(x) for x in c[1:] if isinstance(x, str) and len(x) == 2}
