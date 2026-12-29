@@ -138,7 +138,35 @@ async function chosen(all) {
 }
 const cut_up = async (t) => (await call("split", { text: t })).map(([x, y]) => t.slice(x, y).trim());
 
+/** The text laid out nicely: what is selected, or all of it. */
+async function tidy_up() {
+  const a = $("b-text"), some = a.selectionStart !== a.selectionEnd, from = some ? a.selectionStart : 0, to = some ? a.selectionEnd : a.value.length;
+  const old = a.value.slice(from, to), v = (await call("pretty", { text: old })).replace(/\n$/, "");
+  if (v !== old && a.value.slice(from, to) === old) { type_in(v, from, to); hide_picks(); }
+}
+
+let peek_wait, peeks = 0;
+const READS = /^(?:\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)*\(*(?:select|from|with|values|describe|summarize|show|pivot|unpivot)\b/i;
+/** The first rows of the statement at the cursor, while it is typed. Only what reads, only what is in this page, and only for half a second. */
+function peek() {
+  clearTimeout(peek_wait);
+  if (!$("b-live").checked) return;
+  peek_wait = setTimeout(async () => {
+    if (bench.busy) return;
+    const mine = tab(), no = ++peeks, out = () => no !== peeks || tab() !== mine || bench.busy;
+    try {
+      const [q] = await chosen(false);
+      if (!q || !READS.test(q) || out()) return;
+      const from = performance.now(), r = await sql(`FROM (\n${q}\n) LIMIT 200`, { rows: 200, ms: 500, here: true });
+      if (out() || !r.columns) return;
+      mine.got = { ...r, query: q, ms: performance.now() - from, look: mine.got?.look || "rows", plot: null, sort: null, only: {}, peek: true };
+      show_got();
+    } catch (e) { if (!out()) $("b-state").textContent = $("b-state").title = e.message.split("\n")[0]; }
+  }, 400);
+}
+
 async function ask_all(list) {
+  clearTimeout(peek_wait);
   if (bench.busy || !list.length) return;
   const mine = tab(); bench.busy = true; $("b-run").hidden = true; $("b-stop").hidden = false; $("b-state").textContent = "Running…";
   const from = performance.now();
@@ -229,7 +257,7 @@ function show_got() {
   if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else safe(overview)(g, box);
   tell(g);
 }
-const tell = (g, more = "") => { const n = g.shown ?? g.count; $("b-state").textContent = `${n.toLocaleString("en-US")}${n !== g.count ? ` of ${g.count.toLocaleString("en-US")}` : ""} row${n === 1 ? "" : "s"} · ${took(g.ms)}${g.there ? " · from the server" : ""}${more}`; };
+const tell = (g, more = "") => { if (g.peek) return void ($("b-state").textContent = g.count < 200 ? `Preview · ${took(g.ms)}` : `Preview · the first ${g.count} rows`); const n = g.shown ?? g.count; $("b-state").textContent = `${n.toLocaleString("en-US")}${n !== g.count ? ` of ${g.count.toLocaleString("en-US")}` : ""} row${n === 1 ? "" : "s"} · ${took(g.ms)}${g.there ? " · from the server" : ""}${more}`; };
 function welcome_sql() {
   const tries = [["The keys of this server, by kind", "SELECT type, count(*) AS keys\nFROM keys()\nGROUP BY type\nORDER BY keys DESC;"], ["Hashes as a table", "SELECT *\nFROM hashes('user:*')\nLIMIT 100;"], ["What a day looks like", "SELECT h AS hour, round(50 + 40 * sin(h / 3.8), 1) AS visits\nFROM range(24) t(h);"]];
   return el("div", { class: "hello" }, el("h1", {}, "Ask your files and your keys"),
@@ -251,18 +279,23 @@ function rows_view(g, box) {
   const plain = !g.sort && !Object.values(g.only).some(Boolean), chunks = new Map(), asked = new Set();
   const row = (i) => { if (full || (plain && i < g.rows.length)) return rows[i]; return chunks.get(Math.floor(i / CHUNK))?.[i % CHUNK]; };
   const nums = g.types.map(is_number);
-  const wide = g.columns.map((c, i) => Math.min(44, Math.max(c.length + 3, g.types[i].length > 14 ? 9 : 6, ...g.rows.slice(0, 200).map((r) => shown(r[i]).length))) * 7.8 + 22);
-  const first = Math.max(44, String(g.count).length * 7 + 20), cols = `${first}px ${wide.map((w) => Math.round(w) + "px").join(" ")}`, all = first + wide.reduce((a, b) => a + Math.round(b), 0);
-  const line = (kids, props) => { const e = el("div", { role: "row", ...props }, kids); e.style.gridTemplateColumns = cols; return e; };
+  const wide = g.columns.map((c, i) => Math.max(c.length + 3, g.types[i].length > 14 ? 9 : 6)), first = Math.max(44, String(g.count).length * 7 + 20);
+  // Rows that come later may need more room than the first ones.
+  const widen = (some) => {
+    for (const r of some.slice(0, 200)) for (let i = 0; i < wide.length; i++) wide[i] = Math.min(44, Math.max(wide[i], shown(r[i]).length));
+    const px = wide.map((w) => Math.round(w * 8.2 + 22));
+    sheet.style.setProperty("--cols", `${first}px ${px.map((w) => w + "px").join(" ")}`); sheet.style.setProperty("--wide", first + px.reduce((a, b) => a + b, 0) + "px");
+  };
+  const line = (kids, props) => { const e = el("div", { role: "row", ...props }, kids); return e; };
   const body = el("div", { class: "body", role: "rowgroup" }), sheet = el("div", { class: "sheet", role: "table", tabindex: "0", "aria-label": "Answer", "aria-rowcount": String(g.count) },
     el("div", { class: "head", role: "rowgroup" }, line([el("span", { role: "columnheader" }), g.columns.map((c, i) => el("button", { role: "columnheader", class: nums[i] ? "num" : null, title: `${c}: ${g.types[i]}. Click to sort.`, "aria-sort": g.sort?.by === i ? (g.sort.down ? "descending" : "ascending") : null, onclick: () => { g.sort = g.sort?.by !== i ? { by: i, down: false } : g.sort.down ? null : { by: i, down: true }; again(); } }, el("b", {}, c), el("small", {}, g.types[i].toLowerCase() + (g.sort?.by === i ? (g.sort.down ? " ↓" : " ↑") : ""))))]),
       line([el("span"), g.columns.map((c, i) => el("input", { value: g.only[i] || "", placeholder: "filter", "aria-label": "Only rows where " + c, title: "Text it contains, or =5, >5, <=2026-01-31, null, !null", onchange: (e) => { g.only[i] = e.target.value; again(); } }))], { class: "sieve" })), body);
-  sheet.style.setProperty("--wide", all + "px");
+  widen(g.rows);
   const total = () => g.shown ?? g.count;
   const again = () => { g.fresh = true; g.pick = null; rows_view(g, box); tell(g); };
   const fetch_chunk = async (k) => {
     if (asked.has(k)) return; asked.add(k);
-    try { chunks.set(k, await window_of(g, k * CHUNK, CHUNK)); draw_rows(); body.style.height = total() * HIGH + "px"; tell(g); } catch (e) { $("b-state").textContent = e.message; }
+    try { chunks.set(k, await window_of(g, k * CHUNK, CHUNK)); widen(chunks.get(k)); draw_rows(); body.style.height = total() * HIGH + "px"; tell(g); } catch (e) { $("b-state").textContent = e.message; }
   };
   const inside = (r, c) => { const p = g.pick; return p && r >= Math.min(p.r0, p.r1) && r <= Math.max(p.r0, p.r1) && c >= Math.min(p.c0, p.c1) && c <= Math.max(p.c0, p.c1); };
   const draw_rows = () => {
@@ -407,12 +440,13 @@ async function open_bench() {
 }
 function begin_bench() {
   const a = $("b-text"), menu = (id, list, f) => fill($(id), el("option", { value: "" }, $(id).dataset.title), list.map(([v, t]) => el("option", { value: v }, t))).addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; safe(f)(v); });
-  a.addEventListener("input", () => { tab().text = a.value; save_tabs(); paint(); suggest(); });
+  a.addEventListener("input", () => { tab().text = a.value; save_tabs(); paint(); suggest(); peek(); });
   a.addEventListener("scroll", () => { follow(); hide_picks(); });
   a.addEventListener("blur", hide_picks);
   a.addEventListener("keydown", (e) => {
     const cmd = e.ctrlKey || e.metaKey;
     if (cmd && e.key === "Enter") { e.preventDefault(); hide_picks(); return safe(async () => ask_all(await chosen(e.shiftKey)))(); }
+    if (e.altKey && e.shiftKey && e.code === "KeyF") { e.preventDefault(); return safe(tidy_up)(); }
     if (cmd && e.key === " ") { e.preventDefault(); return suggest(true); }
     if (cmd && e.key === "/") {
       e.preventDefault(); const from = a.value.lastIndexOf("\n", a.selectionStart - 1) + 1, z = a.value.indexOf("\n", a.selectionEnd), to = z < 0 ? a.value.length : z, l = a.value.slice(from, to).split("\n"), off = l.every((x) => !x.trim() || x.trimStart().startsWith("--"));
@@ -429,6 +463,9 @@ function begin_bench() {
   });
   $("b-run").addEventListener("click", safe(async () => ask_all(await chosen(false))));
   $("b-stop").addEventListener("click", stop_it);
+  $("b-tidy").addEventListener("click", safe(tidy_up));
+  $("b-live").checked = stored("live", true);
+  $("b-live").addEventListener("change", (e) => { store("live", e.target.checked); peek(); });
   $("b-find").addEventListener("input", show_tree);
   $("b-again").addEventListener("click", () => { refresh_tables(); refresh_keys(); });
   for (const id of ["b-file", "b-folder"]) $(id).addEventListener("change", safe(async (e) => { const v = [...e.target.files].map((f) => [f.webkitRelativePath || f.name, f]); e.target.value = ""; await take_files(v); }));
@@ -440,7 +477,7 @@ function begin_bench() {
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !g.error && g.look !== "overview") show_got(); }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !g.error && g.look !== "overview") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }

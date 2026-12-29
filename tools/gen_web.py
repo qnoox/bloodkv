@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
 """Puts the dashboard (web/) into server/look.blood, so that it is part of the binary."""
-import pathlib
+import pathlib, re
 root = pathlib.Path(__file__).resolve().parent.parent
 files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
 out = ["/// The files of the dashboard. Generated from web/ by tools/gen_web.py; do not edit.", "namespace server", ""]
+
+# The scripts of the page share their names: one that is there twice would stop the second script as a whole.
+owner = {}
+for file in ("app.js", "bench.js", "plot.js"):
+    for line in (root / "web" / file).read_text().split("\n"):
+        m = re.match(r"(?:async )?(?:function|const|let|class) ([\w$]+)(.*)", line)
+        if not m: continue
+        more = re.findall(r"(?:^|, )([\w$]+)(?= = |, |;)", m[2]) if line.startswith("let ") else []
+        for name in [m[1], *more]:
+            if owner.setdefault(name, file) != file: raise SystemExit(f"web/{file}: `{name}` is in web/{owner[name]} already")
+
 for name, file in files:
     text = (root / "web" / file).read_text()
     marks = "#"

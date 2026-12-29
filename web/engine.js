@@ -57,12 +57,13 @@ async function there(body) {
 const only = (e) => /Permission Error|Catalog Error|Binder Error|IO Error/.test(e);
 
 /** One statement. What is only about keys, or about files of the server, is asked there as a whole. */
-async function ask({ query, params, rows, ms, as_of }) {
+async function ask({ query, params, rows, ms, as_of, here }) {
   let q = { query, params, rows, ms }, asked = false;
   for (;;) {
     const a = JSON.parse(out.decode(take(lend(JSON.stringify(q), (p, n) => m.page_ask(den, p, n)))));
     const lost = a.error && /cannot be read from here|No files found|cannot be listed/.test(a.error);
     if (!a.tables && !lost) { if (a.error) throw new Error(a.error); return { ...a, live: asked }; }
+    if (here) throw new Error("This is shown when it is run: it asks the server.");
     if (!server) throw new Error(lost ? a.error : "Catalog Error: there is no server here whose keys could be shown");
     if (!asked) {
       asked = true;
@@ -88,6 +89,7 @@ const does = {
     const d = into.encode(text);
     return v.map((x) => x.map((i) => out.decode(d.subarray(0, i)).length));
   },
+  pretty({ text }) { return out.decode(take(lend(text, (p, n) => m.page_pretty(den, p, n)))); },
   /** The files that COPY has written, as names and lengths. */
   made() { return out.decode(take(m.page_made(den))).split("\n").filter(Boolean).map((l) => { const i = l.indexOf("\t"); return { name: l.slice(i + 1), size: Number(l.slice(0, i)) }; }); },
   file({ name, drop }) { return take(lend(name, (p, n) => m.page_file(den, p, n, drop ? 1 : 0))); },
