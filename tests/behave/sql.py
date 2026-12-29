@@ -216,6 +216,10 @@ def test_what_a_server_allows():
         c.call("MULTI"); fails(c.call("SQL", "SELECT 1"), "ERR"); c.call("DISCARD")
         c.call("CONFIG", "SET", "sql-rows", 10); fails(c.call("SQL", "SELECT * FROM range(100)"), "ERR Out of Memory Error"); eq(len(ask(c, "SELECT * FROM range(10)")), 10)
         c.call("CONFIG", "SET", "sql-timeout", 200); t = time.time(); fails(c.call("SQL", "SELECT count(*) FROM range(1000000000) a, range(1000) b WHERE a.range % 7 = b.range"), "ERR INTERRUPT"); assert time.time() - t < 5
+        c.call("CONFIG", "SET", "sql-timeout", 20000); c.call("CONFIG", "SET", "sql-memory", "20mb")
+        big = "SELECT count(*) FROM (SELECT DISTINCT range FROM range(5000000))"
+        fails(c.call("SQL", big), "ERR Out of Memory Error"); fails(c.call("SQL", "SET memory_limit = '1GB'; " + big), "ERR Permission Error: a question may take 20.0 MiB")
+        eq(ask(c, "SET memory_limit = '10MB'; SELECT current_setting('memory_limit')"), [["9.5 MiB"]]); eq(ask(c, "SELECT count(*) FROM range(5000000)"), [[5000000]])
         c.call("CONFIG", "SET", "sql-memory", 100); fails(c.call("SQL", "SELECT * FROM hashes('*')"), "ERR Out of Memory Error")
     with Server("--sql-dir", d) as s:
         c = s.conn()

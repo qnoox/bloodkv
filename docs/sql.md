@@ -108,10 +108,16 @@ By default a server answers questions about keys, and nothing else: no files, no
 | `sql-web` | none | The hosts whose files can be read with `https://`, like `data.example.com *.example.org`. `*` is every host on the web, but none in the network of the server: those have to be named |
 | `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets |
 | `sql-timeout` | 30000 | Milliseconds until a question is stopped |
-| `sql-memory` | 1 GB | What a question may take |
+| `sql-memory` | 1 GB | What a question may take: the keys that it looks at, and what it has to hold at once for joins, sorts, groups and tables. A client can choose less with `SET memory_limit`, not more |
 | `sql-rows` | 1000000 | The longest answer |
 
 A user sees the keys that their [ACL](https://valkey.io/topics/acl/) lets them read, and a question about others is refused. Without the right to run `SQL` there are no answers at all.
+
+A question that needs more memory ends with `Out of Memory Error`, and nothing else happens: BloodKV does not go on with files on the disk, as DuckDB does. On the command line it may take four fifths of the memory that there is, in the browser 2 GB.
+
+## Why a question takes long
+
+`EXPLAIN` in front of a question shows the steps it will take, `EXPLAIN ANALYZE` answers it and shows how many rows each step handed on, and how long it took. In the workbench this is the view *Plan*.
 
 ## The workbench
 
@@ -149,6 +155,11 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - `hash(x)` gives other numbers, `version()` says BloodKV, and `current_setting` always gives text. `random()` and `uuid()` are not for secrets.
 - The format of `strftime` and `strptime` and separators may be columns, not only constants.
 - `avg` of intervals spreads the last microseconds, too. Which of several equal rows `arg_max(x, y, n)` takes can differ, and so can the order that `list_distinct` gives.
+- `memory_limit` ends a question instead of using the disk. `EXPLAIN ANALYZE` works for questions only, not for `INSERT`, `UPDATE`, `DELETE` and `MERGE`.
+- A `TIMESTAMPTZ` in an answer is in UTC. As a text it is in the zone of `SET TimeZone`.
+- Collations are `NOCASE` and `NOACCENT`. What has to be unique is compared without them.
+- `UPDATE ... FROM ... RETURNING` gives one row for each row that was changed. The order of rows after an `UPDATE` can differ, as long as nobody asks for one.
+- There are no `VARIANT`, `GEOMETRY` and `BIGNUM`, no triggers, no secrets, and no extensions.
 - `damerau_levenshtein` refuses texts whose lengths multiply to more than 100 million.
 - Also not there: `VARIANT`, `GEOMETRY`, collations by language, and `pg_sleep`, with which a question could hold a thread for nothing.
 - Not there, and said so: triggers, secure views, extensions, `PARTITIONED BY` and `SORTED BY` for tables, `ALTER SEQUENCE`, `ALTER SCHEMA`, `DROP CONSTRAINT`, `ASOF SEMI` and `ASOF ANTI` joins.
