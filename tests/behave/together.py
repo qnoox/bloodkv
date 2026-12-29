@@ -57,6 +57,33 @@ def test_what_was_read_in_a_transaction_goes_stale_too(r):
     r.call("CLIENT", "TRACKING", "OFF")
 
 
+def test_a_word_about_copies_holds_for_a_whole_script_or_transaction(r):
+    other = beside(r)
+    r.call("HELLO", 3)
+    script = ["EVAL", "return redis.call('GET', KEYS[1])", 1, "a"]
+    for mode, word, hears in ("OPTIN", "YES", True), ("OPTOUT", "NO", False):
+        eq(r.call("CLIENT", "TRACKING", "ON", mode), "OK")
+        for read in lambda: r.call(*script), lambda: inside(r, ["GET", "b"], ["GET", "a"]), lambda: inside(r, ["GET", "b"], script), lambda: r.call("GET", "a"):
+            eq(r.call("CLIENT", "CACHING", word), "OK")
+            read()
+            other.call("SET", "a", 1)
+            if hears: eq(heard(r, 1), [[b"invalidate", [b"a"]]])
+            # It was for this once only.
+            read()
+            other.call("SET", "a", 1)
+            if not hears: eq(heard(r, 1), [[b"invalidate", [b"a"]]])
+            other.call("SET", "b", 1)
+            eq(r.call("PING"), "PONG") if hears else r.call("CLIENT", "TRACKING", "OFF") and r.call("CLIENT", "TRACKING", "ON", mode)
+        r.call("CLIENT", "TRACKING", "OFF")
+
+
+def test_everything_goes_in_a_transaction_that_changes_the_protocol(r):
+    r.call("CLIENT", "TRACKING", "ON")
+    r.call("MULTI"); r.call("FLUSHDB"); r.call("HELLO", 3)
+    r.call("EXEC")
+    eq(heard(r, 1), [[b"invalidate", None]])
+
+
 def test_subscriptions_follow_the_protocol(r):
     other = beside(r)
     r.call("HELLO", 3)

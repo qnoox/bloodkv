@@ -195,6 +195,19 @@ def play(steps):
         raise e
 
 
+def unsaid(got, before, changing):
+    """Without notes about stale copies that are no news: two of them are as good as one, and the second may come while the
+    next step is on already. Whoever changes its protocol right behind something it waits for may be too late for them."""
+    keys, all = next((m[1:] for m in before if isinstance(m, tuple) and m[0] == "invalidate"), ([], False))
+    out = []
+    for m in got:
+        if isinstance(m, tuple) and m[0] == "invalidate":
+            m = ("invalidate", [k for k in m[1] if k not in keys], m[2] and not all)
+            if changing or not m[1] and not m[2]: continue
+        out.append(m)
+    return out
+
+
 def forgotten(cmds):
     """Valkey wakes nobody when a list or a sorted set takes the place of something of another kind (SORT ... STORE over a
     stream). Then a client waits for what is there already. Redis 8 serves it, and so do we."""
@@ -203,7 +216,8 @@ def forgotten(cmds):
 
 def act(steps, at):
     for s in SIDES: s.fresh()
-    p, behind, asked = [None] * CLIENTS, [], {}
+    p, behind, asked, changing = [None] * CLIENTS, [], {}, set()
+    a = b = [(False, [])] * CLIENTS
     for n, (i, cmds) in enumerate(steps):
         at[0] = n
         # A client with more to do behind something it waits for: when it gets that, it runs on next to the others,
@@ -218,6 +232,8 @@ def act(steps, at):
         if waits and blocks and cmds[0] != ["MULTI"]: cmds = cmds[:blocks[0] + 1]
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
         if blocks and i not in waits: asked[i] = cmds
+        changing = {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") for c in cmds) else set())
+        before = a, b
         # One that gives up by itself: wait until it has.
         short = 0.02 in cmds[0] and not (p[i] and "b" in p[i]["flags"])
         for s in SIDES:
@@ -233,6 +249,7 @@ def act(steps, at):
             quiet = not a[i][0] and not a[i][1] and p[i] and "b" not in p[i]["flags"]
             if a == b and p == q and not quiet and not (short and p[i] and "b" in p[i]["flags"]): break
             if time.time() > end:
+                if p == q and not quiet and all(x[0] == y[0] and unsaid(x[1], u[1], k in changing) == unsaid(y[1], v[1], k in changing) for k, (x, y, u, v) in enumerate(zip(a, b, *before))): break
                 if any("b" in q[k]["flags"] and "b" not in p[k]["flags"] and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
                 why = [] if not quiet else ["client %d hears nothing, and does not wait for anything" % i]
                 for k in range(CLIENTS):
