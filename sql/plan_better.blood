@@ -2,13 +2,15 @@
 namespace sql
 
 pub fn Base.better(mut b: Base, move p: Plan) -> Plan fails { tables.Trouble } {
+    let out = p.out.clone()
     let r = joined_in(move p)
     r = b.push(move r, [])?
     let need = r.gives()
     r = pruned(move r, need)
+    r = b.summed(move r)?
     r = shared(move r, mut b.w.next)
     r = b.job.turned(move r)
-    r = first_only(move r)
+    r = just(first_only(move r), out)       // a join may have changed its sides, and with them the order
     b.job.sized(mut r)
     r
 }
@@ -23,10 +25,9 @@ fn joined_in(move p: Plan) -> Plan {
     if p.op != .With { return move p }
     let n = count_reads(p.kids[1], p.table, 1)
     if n == 0 { return p.kid(1) }
-    if p.deep || (n > 1 && p.all) { return move p }
+    if p.deep || n > 1 { return move p }
     let what: Vec<Plan> = [p.kid(0)]
     let r = p.kid(1)
-    if n > 1 { return move p }
     put_read(mut r, p.table, mut what)
     r
 }
@@ -51,7 +52,7 @@ fn left_with(move p: Plan, move xs: Vec<X>) -> Plan { Plan.filter(move p, move x
 fn Base.push(mut b: Base, move p: Plan, move xs: Vec<X>) -> Plan fails { tables.Trouble } {
     let all: Vec<X> = []
     for x in move xs { let y = b.simpler(move x); split_and(move y, mut all) }
-    if never(all) { return no_rows(p) }
+    if never(all) || (p.op == .Limit && p.count == .Some(0) && p.count_x.is_empty()) { return no_rows(p) }
     // What gives something else each time stays where it is.
     let wild: Vec<X> = []
     let go: Vec<X> = []
@@ -135,7 +136,9 @@ fn Base.push(mut b: Base, move p: Plan, move xs: Vec<X>) -> Plan fails { tables.
         }
         .With => {
             let (a, c) = (p.kid(0), p.kid(1))
-            p.kids = [b.push(move a, [])?, b.push(move c, move go)?]
+            let (o1, o2) = (a.out.clone(), c.out.clone())
+            // Who reads it goes by the place of a column.
+            p.kids = [just(b.push(move a, [])?, o1), just(b.push(move c, move go)?, o2)]
             p
         }
         _ => {
@@ -194,8 +197,17 @@ fn X.needs(x: X, ids: Ids) -> bool {
     match x.op {
         .And => x.kids.any({ k => k.needs(ids) })
         .Or => x.kids.all({ k => k.needs(ids) })
-        .NotNull | .Not | .Cast | .In => x.kids[0].needs(ids) || (x.kids[0].op == .Col && ids.has(x.kids[0].id))
-        .Call => x.f.len() > 0 && (!x.f[0].keep_null || x.f[0].name == "=" || x.f[0].name == "<>" || x.f[0].name == "<" || x.f[0].name == ">" || x.f[0].name == "<=" || x.f[0].name == ">=") && x.kids.any({ k => (k.op == .Col && ids.has(k.id)) || k.needs(ids) })
+        .NotNull => x.kids[0].nulls(ids)
+        _ => x.nulls(ids)
+    }
+}
+/// Whether it is NULL for sure when all of `ids` are NULL.
+fn X.nulls(x: X, ids: Ids) -> bool {
+    match x.op {
+        .Col => ids.has(x.id)
+        .And | .Or => x.kids.len() > 0 && x.kids.all({ k => k.nulls(ids) })
+        .Not | .Cast | .In => x.kids[0].nulls(ids)
+        .Call => x.f.len() > 0 && (!x.f[0].keep_null || x.f[0].name == "=" || x.f[0].name == "<>" || x.f[0].name == "<" || x.f[0].name == ">" || x.f[0].name == "<=" || x.f[0].name == ">=") && x.kids.any({ k => k.nulls(ids) })
         _ => false
     }
 }
@@ -338,6 +350,17 @@ fn ordered_joins(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move link
             (.Some(i), .None) => same[i].push(ec)
             (.None, .Some(k)) => same[k].push(ea)
             (.Some(i), .Some(k)) => if i != k { let v = same[k].clone(); same[i].append_move(move v); same[k] = [] }
+        }
+    }
+    // Two of them in one table are compared there.
+    for c in 0..same.len() {
+        let k: u64 = 0
+        while k < same[c].len() {
+            let m = same[c][k]
+            let first = same[c].find_index({ o => o.1 == m.1 }) ?? k
+            if first == k { k += 1; continue }
+            if same[c][first].0 != m.0 { let e = types[c].clone(); e.kids[0].id = same[c][first].0; e.kids[1].id = m.0; let r = std.mem.replace(mut rels[m.1], Plan { op: .Empty }); rels[m.1] = Plan.filter(move r, [move e]) }
+            let _ = try same[c].remove(k)
         }
     }
     let sizes: Vec<f64> = []
@@ -495,6 +518,7 @@ fn pruned(move p: Plan, need: Ids) -> Plan {
             let wins: Vec<Win> = []
             let out = some_out(p.out[0..base], need)
             for i in 0..p.wins.len() { if need.has(p.out[base + i].id) { wins.push(p.wins[i].clone()); out.push(p.out[base + i].clone()) } }
+            if wins.is_empty() { return pruned(p.kid(0), need) }
             p.wins = move wins
             p.out = move out
             p.each { x => x.uses(mut below) }
@@ -564,9 +588,58 @@ fn Plan.remap(mut p: Plan, table: u64, map: [u64]) { if p.op == .Read && p.table
 
 // ---- What is worked out more than once
 
+/// sum(x + 1), sum(x + 2), ... are sum(x) + 1 * count(x) and so on: two aggregates instead of many.
+fn Base.summed(mut b: Base, move p: Plan) -> Plan fails { tables.Trouble } {
+    let kids = std.mem.replace(mut p.kids, [])
+    for k in move kids { p.kids.push(b.summed(move k)?) }
+    if p.op != .Group || p.totals.len() < 3 || p.sets.len() > 0 { return move p }
+    let bases: Vec<(X, u64)> = []
+    for t in p.totals { if t.plus_fixed() is .Some(w) { match bases.find_index({ o => o.0.same(w.0) }) { .Some(i) => { bases[i].1 += 1 }, .None => bases.push((w.0.clone(), 1)) } } }
+    if !bases.any({ o => o.1 > 2 }) { return move p }
+    let whole = tables.of(.I128)
+    let totals = std.mem.replace(mut p.totals, [])
+    let slots = std.mem.replace(mut p.out, [])
+    let k = p.xs.len()
+    let xs: Vec<X> = []
+    for i in 0..k { xs.push(X.col(slots[i])); p.out.push(slots[i].clone()) }
+    let made: Vec<(X, Slot, Slot)> = []
+    let more: Vec<Slot> = []
+    for i in 0..totals.len() {
+        let w = totals[i].plus_fixed()
+        if w is .Some(o) && bases.any({ z => z.1 > 2 && z.0.same(o.0) }) {
+            let at = made.find_index({ m => m.0.same(o.0) }) ?? {
+                let (s, n) = (b.count_like("sum", [o.0.clone()])?, b.count_like("count", [o.0.clone()])?)
+                let (a, c) = (b.slot("", s.f.gives), b.slot("", n.f.gives))
+                p.totals.push(move s)
+                p.totals.push(move n)
+                more.push(a.clone())
+                more.push(c.clone())
+                made.push((o.0.clone(), move a, move c))
+                made.len() - 1
+            }
+            let (a, c) = (X.col(made[at].1).to(whole), X.col(made[at].2).to(whole))
+            let y = b.function("*", [b.fold(o.1.clone().to(whole)), move c], 0)?
+            xs.push(b.function("+", [move a, move y], 0)?.to(slots[i].type))
+        } else { p.totals.push(totals[i].clone()); more.push(slots[i].clone()); xs.push(X.col(slots[i])) }
+    }
+    p.out.append_move(move more)
+    Plan.project(move p, move xs, move slots)
+}
+/// For sum(x + 5) of whole numbers: x and 5.
+fn Total.plus_fixed(t: Total) -> Option<(X, X)> {
+    if t.f.name != "sum" || t.distinct || t.filter.len() > 0 || t.order.len() > 0 || t.args.len() != 1 { return .None }
+    let x = t.args[0]
+    if x.op != .Call || x.f.is_empty() || x.f[0].name != "+" || x.kids.len() != 2 || x.type.store() != .Ints || !is_whole(x.type.kind) { return .None }
+    let i: u64 = if x.kids[1].op == .Const { 0 } else if x.kids[0].op == .Const { 1 } else { return .None }
+    if x.kids[1 - i].v is .Null { return .None }
+    .Some((x.kids[i].clone(), x.kids[1 - i].clone()))
+}
+
 fn X.weight(x: X) -> u64 { if x.op == .Col || x.op == .Const { return 0 }; let n: u64 = 1; for k in x.kids { n += k.weight() }; n }
+/// All that gives something else each time has a number: see `Base.number`.
+fn X.numbered(x: X) -> bool { !x.any({ k => (k.side() && k.id == 0) || k.op == .One || k.op == .Exists || k.op == .Any || k.op == .Unnest }) }
 fn repeats(x: X, mut seen: Vec<(X, u64)>, sure: bool) {
-    if x.op == .Col || x.op == .Const || x.op == .Lambda || !x.fixed() { return }
+    if x.op == .Col || x.op == .Const || x.op == .Lambda || !(x.fixed() || x.numbered()) { return }
     if sure || !x.risky() { if seen.len() < 200 { if seen.find_index({ s => s.0.same(x) }) is .Some(i) { seen[i].1 += 1; return }; seen.push((x.clone(), 1)) } }
     let first = x.op == .Case || x.op == .Coalesce || x.op == .And || x.op == .Or
     for k in x.kids { repeats(k, mut seen, sure && !first) }

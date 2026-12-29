@@ -120,7 +120,7 @@ def main():
     with tempfile.TemporaryFile() as f:
         f.write("\n;;\n".join(["set threads=4"] + tables + texts).encode())
         f.seek(0)
-        p = subprocess.run([desk, "sql", "time"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p = subprocess.run([desk, "sql", "time"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=sqlkit.lean)
     parts = p.stdout.decode("utf-8", "replace").split("\n;;\n")[1:]
     if len(parts) < len(tables) + len(texts):
         print("FAIL the program ended:", p.returncode, p.stderr.decode("utf-8", "replace")[:300])

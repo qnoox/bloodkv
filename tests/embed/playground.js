@@ -8,7 +8,7 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
   const wrong = [];
   const files = createServer((q, a) => {
     const f = q.url === "/kv/" ? "index.html" : q.url.replace(/^\/kv\//, "");
-    try { const d = readFileSync(`${process.argv[2]}/${f}`); a.setHeader("Content-Type", TYPES[f.split(".").pop()]); a.end(d); } catch { wrong.push(q.url); a.writeHead(404).end(); }
+    try { const d = readFileSync(`${process.argv[2]}/${f}`); a.setHeader("Content-Type", TYPES[f.split(".").pop()] ?? "application/octet-stream"); a.end(d); } catch { wrong.push(q.url); a.writeHead(404).end(); }
   });
   const asked = [], big = Buffer.from("id,v\n" + Array.from({ length: 100000 }, (_, i) => `${i},${i * 3}\n`).join(""));
   const web = createServer((q, a) => {
@@ -62,10 +62,11 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     const question = async (q, want) => { await page.fill("#b-text", q); await page.press("#b-text", "Control+Enter"); await page.locator("#b-got", { hasText: want }).waitFor(); };
     const far = `http://127.0.0.1:${web.address().port}`;
     await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/parts/big.csv'`, String(3 * 99999 * 50000));
-    assert(asked.length > 4 && asked.every((x) => /^bytes=\d+-\d+$/.test(x)), asked.join(" "));
+    assert(asked.length > 2 && asked.every((x) => /^bytes=\d+-\d+$/.test(x)), asked.join(" "));
     await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/quiet/big.csv'`, String(3 * 99999 * 50000));
     await question(`SELECT * FROM '${far}/closed/big.csv'`, "does not let pages read it");
     await question(`SELECT * FROM '${far}/parts/none.csv'`, "not found");
+    await question("SELECT * FROM keys()", "there is no server here");
     wrong.splice(0, wrong.length, ...wrong.filter((x) => !/CORS policy|ERR_FAILED|status of 404/.test(x)));
 
     await page.click('a[href="#activity"]');

@@ -1,0 +1,107 @@
+/// json_each and json_tree: what is in a JSON value, a row for each. They are a list for each row, which is then unnested.
+namespace sql
+
+fn json_row_type() -> tables.Type {
+    let v: Vec<tables.Field> = []
+    for (n, k) in [("key", tables.Kind.Text), ("value", .Json), ("type", .Text), ("atom", .Json), ("id", .U64), ("parent", .U64), ("fullkey", .Text), ("path", .Text)] { v.push(tables.Field { name: n.clone(), type: tables.of(k) }) }
+    tables.list(tables.record(move v))
+}
+
+/// How many values and names begin between two places. Counted from the start, that is the number of a value.
+fn js_starts(d: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let p = js_space(d, from)
+    while p < to && p < d.len() {
+        match d[p] {
+            '{' | '[' => { n += 1; p += 1 }
+            '}' | ']' | ',' | ':' | ' ' | '\n' | '\t' | '\r' => p += 1
+            '"' => { n += 1; p = js_string(d, p) }
+            _ => { n += 1; p = std.num.max(js_end(d, p), p + 1) }
+        }
+    }
+    n
+}
+
+struct Step5 { at: u64, key: Option<Vec<u8>>, up: Option<u64>, path: std.bytes.Bytes, full: std.bytes.Bytes }
+
+fn js_kids(d: [u8], s: Step5, id: Option<u64>) -> Vec<Step5> {
+    let v: Vec<Step5> = []
+    let q = js_open(d, s.at)
+    let object = d[s.at] == '{'
+    while !js_done(d, q) {
+        let full = s.full.clone()
+        let key: Vec<u8> = []
+        let at = q
+        if object {
+            let t = std.bytes.Bytes.new()
+            js_text(d, q, mut t)
+            key = t.view_of().to_vec()
+            let plain = key.len() > 0 && key.all({ c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' })
+            full.push_byte('.')
+            if plain { full.push_bytes(key) } else { js_quote(key, mut full) }
+            at = js_value(d, q)
+        } else {
+            key = std.slice.to_vec(std.bytes.of_str("${v.len()}")[0..])
+            full.push_byte('[')
+            full.push_bytes(key)
+            full.push_byte(']')
+        }
+        v.push(Step5 { at, key: .Some(move key), up: id, path: s.full.clone(), full: move full })
+        q = js_next(d, at)
+    }
+    move v
+}
+
+fn json_rows(c: tables.Col, way: Option<tables.Col>, deep: bool, n: u64) -> tables.Col fails { tables.Trouble } {
+    let r = tables.Col.new(json_row_type())
+    let item = tables.Col.new(r.type.kids[0].type.clone())
+    let kids: Vec<tables.Col> = []
+    for f in item.type.kids { kids.push(tables.Col.new(f.type.clone())) }
+    let total: u64 = 0
+    for row in 0..n {
+        let i = if c.n == 1 { 0 } else { row }
+        let k = if way is .Some(w) { if w.n == 1 { 0 } else { row } } else { 0 }
+        if c.is_null(i) || (way is .Some(w) && w.is_null(k)) { r.push_part(total, 0); continue }
+        let d = js_at(c, i)?
+        let top = std.bytes.Bytes.new()
+        top.push_str("$")
+        let from = js_space(d, 0)
+        if way is .Some(w) {
+            let t = text_at(w, k)
+            let p = read_path(t, "path")?
+            if p.wild { fail no("Binder Error: ${if deep { "json_tree" } else { "json_each" }} cannot be used with a wildcard in the path") }
+            from = js_go(d, p)
+            if from == NOT { r.push_part(total, 0); continue }
+            top = std.bytes.Bytes.new()
+            if t.len() > 0 && t[0] == '$' { top.push_bytes(t) } else { top.push_str("$"); if t.len() > 0 && t[0] != '[' && t[0] != '/' { top.push_byte('.') }; top.push_bytes(t) }
+        }
+        let root = Step5 { at: from, key: .None, up: .None, path: top.clone(), full: top.clone() }
+        let simple = from >= d.len() || (d[from] != '{' && d[from] != '[')
+        let stack: Vec<Step5> = if deep || simple { [move root] } else { let v = js_kids(d, root, .None); v.reverse(); move v }
+        let (seen, id): (u64, u64) = (0, 0)
+        let begin = total
+        while (try stack.pop()).ok() is .Some(s) {
+            id += js_starts(d, seen, s.at)
+            seen = s.at
+            let nested = s.at < d.len() && (d[s.at] == '{' || d[s.at] == '[')
+            if s.key is .Some(b) { kids[0].push_text(b) } else { kids[0].push_null() }
+            let t = std.bytes.Bytes.new()
+            js_tidy(d, s.at, mut t)
+            kids[1].push_text(t)
+            kids[2].push_text(js_kind(d, s.at))
+            if nested || js_null(d, s.at) { kids[3].push_null() } else { kids[3].push_text(t) }
+            kids[4].push_wide(tables.wide_of(id))
+            if s.up is .Some(u) { kids[5].push_wide(tables.wide_of(u)) } else { kids[5].push_null() }
+            kids[6].push_text(s.full)
+            kids[7].push_text(s.path)
+            total += 1
+            if total > 0xffff_0000 || kids[1].data.len() > 0xf000_0000 { fail no("Out of Memory Error: too much in one JSON value") }
+            if deep && nested { let v = js_kids(d, s, .Some(id)); v.reverse(); stack.append_move(move v) }
+        }
+        r.push_part(begin, total - begin)
+    }
+    item.n = total
+    item.kids = move kids
+    r.kids = [move item]
+    move r
+}

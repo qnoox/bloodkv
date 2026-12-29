@@ -18,14 +18,15 @@ pub fn Base.sub_query(mut b: Base, q: Query) -> Plan needs { Data, std.tasks.Tas
 }
 
 pub fn Base.query(mut b: Base, q: Query) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let wish = std.mem.replace(mut b.w.wish, [])
     b.w.deep += 10
     if b.w.deep > 1000 { fail no("Binder Error: Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.") }
     let from = b.w.seats.len()
     let kept: Vec<(u64, Plan, bool, bool)> = []
-    for c in q.with { b.cte(c, q.recursive, mut kept)? }
+    for c in q.with { b.cte(c, q.recursive, mut kept)?; if kept.len() > 0 { b.w.ctes.push(kept[kept.len() - 1].clone()) } }
     let p = match q.body {
         .Pick { s } => b.select(s, q)?
-        .Rows { v } => { let r = b.rows(v)?; b.w.sides = []; b.around(move r, q)? }
+        .Rows { v } => { let r = b.rows(v, wish)?; b.w.sides = []; b.around(move r, q)? }
         .Both { .. } => { let r = b.both(q.body)?; b.around(move r, q)? }
     }
     b.w.seats.truncate(from)
@@ -38,12 +39,12 @@ pub fn Base.query(mut b: Base, q: Query) -> Plan needs { Data, std.tasks.Tasks }
     p
 }
 fn Base.cte(mut b: Base, c: Cte, recursive: bool, mut kept: Vec<(u64, Plan, bool, bool)>) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
-    if c.does.len() > 0 { fail no("Not implemented Error: a CTE that changes tables") }
     let id = b.id().to_u64()
     let _ = b.id()
     let p = Plan { op: .Empty }
     let done = false
-    if recursive { if c.q.body is .Both { mix: .Union, all, a, b: again, .. } { if c.q.order.is_empty() && c.q.limit.is_none() { if b.loop_of(c, id, all, a, again)? is .Some(l) { p = l.clone(); done = true } } } }
+    if c.does.len() > 0 { p = b.changing(c.does[0])?; done = true }
+    if recursive && !done { if c.q.body is .Both { mix: .Union, all, a, b: again, .. } { if c.q.order.is_empty() && c.q.limit.is_none() { if b.loop_of(c, id, all, a, again)? is .Some(l) { p = l.clone(); done = true } } } }
     if !done {
         if c.key.len() > 0 { fail no("Binder Error: USING KEY is only possible with a recursive CTE") }
         p = b.query(c.q)?
@@ -54,7 +55,29 @@ fn Base.cte(mut b: Base, c: Cte, recursive: bool, mut kept: Vec<(u64, Plan, bool
     b.w.seats.push(Seat { name: c.name.clone(), id, cols: move cols })
     kept.push((id, move p, (c.keep ?? false) || done, c.keep is .Some(k) && !k))
 }
+/// A CTE with INSERT, UPDATE, DELETE or MERGE: it is done before the query around it, and stands for the rows of RETURNING.
+fn Base.changing(mut b: Base, s: Statement) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if b.look { fail no("Not implemented Error: EXPLAIN of a CTE that changes tables") }
+    let was = std.mem.replace(mut b.w, Weave { next: b.w.next, seats: b.w.seats.clone(), ctes: b.w.ctes.clone(), params: b.w.params.clone(), text: b.w.text.clone() })
+    let (catch, caught) = (b.catch, std.mem.replace(mut b.caught, .None))
+    b.catch = true
+    let r = provide { Answer.Nobody } { try { match s { .Insert { .. } => b.insert(s)?, .Update { .. } => b.update(s)?, .Delete { .. } => b.delete(s)?, .Merge { .. } => b.merge(s)?, _ => fail no("Not implemented Error: such a statement in a CTE") } } }
+    let got = std.mem.replace(mut b.caught, move caught)
+    b.catch = catch
+    was.next = b.w.next
+    b.w = move was
+    r?
+    let (out, v) = got ?? ([b.slot("Count", tables.of(.I64))], [])
+    b.again_from(out, move v)
+}
+/// Nobody wants to hear it.
+layer Answer.Nobody: Answer {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } {}
+    fn rows(b: tables.Batch) fails { tables.Trouble } {}
+    fn done(n: Option<u64>) fails { tables.Trouble } {}
+}
 fn named_slots(mut out: Vec<Slot>, cols: [str], what: str) fails { tables.Trouble } {
+    if cols.any({ c => c.is_empty() }) { fail no("Binder Error: column alias cannot be empty") }
     if cols.len() > out.len() { fail no("Binder Error: table \"$what\" has ${out.len()} columns available but ${cols.len()} columns specified") }
     for i in 0..cols.len() { out[i].name = cols[i].clone() }
 }
@@ -138,7 +161,7 @@ pub fn Base.as_types(mut b: Base, move p: Plan, types: [tables.Type]) -> Plan {
     Plan.project(move p, move xs, move out)
 }
 
-fn Base.rows(mut b: Base, v: [Vec<Expr>]) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+fn Base.rows(mut b: Base, v: [Vec<Expr>], wish: [tables.Type]) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     b.push_scope(Scope {})
     let rows: Vec<Vec<X>> = []
     let kinds: Vec<Option<Given>> = []
@@ -146,7 +169,7 @@ fn Base.rows(mut b: Base, v: [Vec<Expr>]) -> Plan needs { Data, std.tasks.Tasks 
         let o: Vec<X> = []
         for e in r { let x = b.expr(e)?; o.push(move x) }
         for i in 0..o.len() {
-            let g = o[i].given()
+            let g = if i < wish.len() { Given { type: wish[i].clone() } } else { o[i].given() }
             g.v = .None
             if kinds.len() <= i { kinds.push(.Some(move g)); continue }
             let k: Given = if kinds[i] is .Some(g) { g.clone() } else { Given { type: tables.of(.Nothing) } }
@@ -157,6 +180,7 @@ fn Base.rows(mut b: Base, v: [Vec<Expr>]) -> Plan needs { Data, std.tasks.Tasks 
         rows.push(move o)
     }
     let _ = b.pop_scope()
+    for r in rows { for x in r { if x.any({ k => k.op == .Total }) { fail no("Binder Error: INSERT statement cannot contain aggregates!") }; if x.any({ k => k.op == .Win }) { fail no("Binder Error: INSERT statement cannot contain window functions!") } } }
     let xs: Vec<X> = []
     let out: Vec<Slot> = []
     for i in 0..kinds.len() { let k: Given = if kinds[i] is .Some(g) { g.clone() } else { Given { type: tables.of(.Nothing) } }; xs.push(null_of(k.type)); out.push(b.slot("col$i", k.type)) }
@@ -193,29 +217,26 @@ fn Base.both(mut b: Base, body: Body) -> Plan needs { Data, std.tasks.Tasks } fa
     while right.len() > 0 { let q = right.pop() catch { _ => break }; v.push(b.query(q)?) }
     if by_name { b.align(mut v)? }
     let names = v[0].out.clone()
-    let kinds: Vec<Given> = []
-    for s in names { kinds.push(Given { type: s.type.clone() }) }
-    for p in v {
-        if p.out.len() != names.len() { fail no("Binder Error: Set operations can only apply to expressions with the same number of result columns") }
-        for i in 0..names.len() { if p.out[i].type != kinds[i].type { kinds[i] = Given { type: side_type(kinds[i], Given { type: p.out[i].type.clone() }) ?? fail cannot_mix(kinds[i].type, p.out[i].type) } } }
-    }
+    let types = types_of_all(v)?
     b.w.sides = []
     for p in v { let w: Vec<str> = []; for s in p.out { w.push(s.name.clone()) }; b.w.sides.push(move w) }
-    let types: Vec<tables.Type> = []
-    for k in kinds { types.push(k.type.clone()) }
+    // A collation of one side counts for all.
+    let folds: Vec<str> = names.map({ _ => "" })
+    for p in v { for i in 0..names.len() { if b.w.folds.find_index({ f => f.0 == p.out[i].id }) is .Some(k) && folds[i].is_empty() { folds[i] = b.w.folds[k].1.clone() } } }
     let kids: Vec<Plan> = []
     for p in move v { kids.push(b.as_types(move p, types)) }
     let out: Vec<Slot> = []
     for i in 0..names.len() { out.push(b.slot(names[i].name, types[i])) }
+    for i in 0..names.len() { if folds[i].len() > 0 { b.w.folds.push((out[i].id, folds[i].clone())); if mix != .Union { for k in kids { b.w.folds.push((k.out[i].id, folds[i].clone())) } } } }
     if mix == .Union {
         let u = Plan { op: .Union, kids: move kids, out: move out }
-        return if all { move u } else { b.distinct(move u) }
+        return if all { move u } else { b.distinct(move u)? }
     }
     let z = kids.pop() catch { _ => Plan { op: .Empty } }
     let a = kids.pop() catch { _ => Plan { op: .Empty } }
-    if all { a = b.counted(move a); z = b.counted(move z) } else { a = b.distinct(move a) }
+    if all { a = b.counted(move a); z = b.counted(move z) } else { a = b.distinct(move a)? }
     let on: Vec<X> = []
-    for i in 0..a.out.len() { on.push(b.tie(X.col(a.out[i]), X.col(z.out[i]))?) }
+    for i in 0..a.out.len() { let (x, y) = (b.seen(a.out[i]), b.seen(z.out[i])); on.push(b.tie(b.sortable(move x)?, b.sortable(move y)?)?) }
     let xs: Vec<X> = []
     for i in 0..out.len() { xs.push(X.col(a.out[i])) }
     Plan.project(Plan.join(move a, move z, if mix == .Except { .Anti } else { .Semi }, move on), move xs, move out)
@@ -223,7 +244,28 @@ fn Base.both(mut b: Base, body: Body) -> Plan needs { Data, std.tasks.Tasks } fa
 /// UNION makes text of a column that is text on one side.
 fn side_type(a: Given, c: Given) -> Option<tables.Type> { if a.type.kind == .Text || c.type.kind == .Text { .Some(tables.of(.Text)) } else { common(a, c) } }
 /// Every row once.
-pub fn Base.distinct(mut b: Base, move p: Plan) -> Plan {
+pub fn Base.distinct(mut b: Base, move p: Plan) -> Plan fails { tables.Trouble } {
+    if b.collate.len() > 0 || p.out.any({ s => b.w.folds.any({ f => f.0 == s.id }) }) {
+        // With a collation, the first of those that count as the same stays.
+        let keys: Vec<X> = []
+        let firsts: Vec<Total> = []
+        let (a, z): (Vec<Slot>, Vec<Slot>) = ([], [])
+        let xs: Vec<X> = []
+        let out: Vec<Slot> = []
+        for s in p.out {
+            let x = b.seen(s)
+            let y = b.sortable(x.clone())?
+            let k = b.slot(s.name, s.type)
+            if y.same(x) { a.push(k.clone()) } else { firsts.push(b.count_like("first", [X.col(s)])?); z.push(k.clone()); a.push(b.slot("", y.type)) }
+            keys.push(move y)
+            xs.push(X.col(k))
+            let o = b.slot(s.name, s.type)
+            if x.name.len() > 0 { b.w.folds.push((o.id, x.name.clone())) }
+            out.push(move o)
+        }
+        a.append_move(move z)
+        return Plan.project(Plan { op: .Group, kids: [move p], xs: move keys, totals: move firsts, out: move a }, move xs, move out)
+    }
     if p.out.is_empty() { return Plan { op: .Limit, kids: [move p], count: .Some(1) } }
     let xs: Vec<X> = []
     let out: Vec<Slot> = []
@@ -239,6 +281,15 @@ fn Base.counted(mut b: Base, move p: Plan) -> Plan {
     Plan { op: .Window, kids: [move p], wins: [Win { name: "row_number", type: tables.of(.I64), split: move split }], out: move out }
 }
 /// BY NAME: all of them get the columns of all.
+/// The types that the columns of several queries have together.
+fn types_of_all(v: [Plan]) -> Vec<tables.Type> fails { tables.Trouble } {
+    let r = types_of(v[0].out)
+    for p in v {
+        if p.out.len() != r.len() { fail no("Binder Error: Set operations can only apply to expressions with the same number of result columns") }
+        for i in 0..r.len() { if p.out[i].type != r[i] { r[i] = side_type(Given { type: r[i].clone() }, Given { type: p.out[i].type.clone() }) ?? fail cannot_mix(r[i], p.out[i].type) } }
+    }
+    r
+}
 fn Base.align(mut b: Base, mut v: Vec<Plan>) fails { tables.Trouble } {
     let names: Vec<Slot> = []
     for p in v { for i in 0..p.out.len() { let s = p.out[i]; for k in 0..i { if same_name(p.out[k].name, s.name) { fail no("Binder Error: UNION (ALL) BY NAME operation doesn't support duplicate names in the SELECT list - the name \"${s.name}\" occurs multiple times") } }; if !names.any({ n => same_name(n.name, s.name) }) { names.push(s.clone()) } } }
@@ -409,7 +460,7 @@ fn Base.chosen_columns(mut b: Base, of: Expr, at: u32) -> Vec<Seen> needs { Data
     }
     if x.v is .Many { v: names } {
         let v: Vec<Seen> = []
-        for n in names { let w = match n { .Text { v } => std.text.from_utf8_lossy(v), _ => continue }; v.push(all[all.find_index({ c => same_name(c.name, w) }) ?? fail b.wrong("Binder Error: Column \"$w\" was selected but was not found in the FROM clause", at)].clone()) }
+        for n in names { let w = match n { .Text { v } => std.text.from_utf8_lossy(v), _ => continue }; if v.any({ o => same_name(o.name, w) }) { continue }; v.push(all[all.find_index({ c => same_name(c.name, w) }) ?? fail b.wrong("Binder Error: Column \"$w\" was selected but was not found in the FROM clause", at)].clone()) }
         return move v
     }
     fail b.wrong("Binder Error: Unsupported expression in COLUMNS", at)
@@ -436,9 +487,16 @@ fn Base.each_of(mut b: Base, e: Expr) -> Vec<(X, str)> needs { Data, std.tasks.T
 }
 
 /// Meet a column is called that has no AS.
-fn item_name(e: Expr, x: X) -> str {
-    if e is .Name { parts, .. } { let last = parts[parts.len() - 1].clone(); return if x.op == .Col && same_name(x.name, last) { x.name.clone() } else { move last } }
+fn Base.item_name(b: Base, e: Expr, x: X) -> str {
+    if e is .Name { parts, .. } {
+        let last = parts[parts.len() - 1].clone()
+        if x.op == .Col && same_name(x.name, last) { return x.name.clone() }
+        // A parameter of a macro is called like what is given for it.
+        if parts.len() == 1 { for s in b.w.scopes { if s.params { for g in s.sights { for c in g.cols { if c.title.len() > 0 && same_name(c.name, last) { return c.title.clone() } } } } } }
+        return move last
+    }
     if e is .Field { name, .. } { return name.clone() }
+    if e is .Place { .. } && x.op == .Col { return x.name.clone() }
     e.text()
 }
 
@@ -446,17 +504,25 @@ fn Base.items(mut b: Base, v: [Item]) -> Vec<Pick> needs { Data, std.tasks.Tasks
     let r: Vec<Pick> = []
     let here = b.w.scopes.len() - 1
     for i in v {
+        if i.x is .Star { like, .. } { if i.name.contains("\\") && like.len() == 1 { if like[0] is .Op { args, .. } { if args.len() > 0 { if args[args.len() - 1] is .Const { v: .Text { v: t }, .. } {
+            for c in b.star(i.x)? { b.w.pattern = std.text.from_utf8_lossy(t); let name = b.new_name(c.name, i.name)?; r.push(Pick { x: c.x.clone(), name: move name }) }
+            continue
+        } } } } }
         if i.x is .Star { .. } { for c in b.star(i.x)? { let n = c.name.clone(); r.push(Pick { x: c.x.clone(), name: if i.name.len() > 0 { i.name.clone() } else { move n } }) }; continue }
         for p in b.each_of(i.x)? {
-            let name = if i.name.len() > 0 { if p.1.len() > 0 && i.name.contains("\\") { b.new_name(p.1, i.name)? } else { i.name.clone() } } else if p.1.len() > 0 { p.1.clone() } else { item_name(i.x, p.0) }
+            let name = if i.name.len() > 0 { if p.1.len() > 0 && i.name.contains("\\") { b.new_name(p.1, i.name)? } else { i.name.clone() } } else if p.1.len() > 0 { p.1.clone() } else { b.item_name(i.x, p.0) }
             if p.0.op == .Spread { fail no("Binder Error: *COLUMNS() can not be used in this place") }
             if p.0.op == .Unnest && p.0.type.kind == .Struct && (p.0.id == 1 || p.0.soft) { b.struct_items(p.0, mut r)?; continue }
-            if i.name.len() > 0 && !b.w.scopes[here].aliases.any({ a => same_name(a.0, i.name) }) { b.w.scopes[here].aliases.push((i.name.clone(), p.0.clone())) }
-            r.push(Pick { x: p.0.clone(), name: move name })
+            let x = p.0.clone()
+            // With a number, random() AS r is the same wherever the list says r.
+            if i.name.len() > 0 && !x.fixed() { b.number(mut x) }
+            if i.name.len() > 0 && !b.w.scopes[here].aliases.any({ a => same_name(a.0, i.name) }) { b.w.scopes[here].aliases.push((i.name.clone(), x.clone())) }
+            r.push(Pick { x: move x, name: move name })
         }
     }
     r
 }
+fn Base.number(mut b: Base, mut x: X) { if x.side() && x.id == 0 { x.id = b.id() }; for k in mut x.kids { b.number(mut k) } }
 /// COLUMNS('(a)b') AS '\1_c'
 fn Base.new_name(mut b: Base, name: str, to: str) -> str fails { tables.Trouble } {
     let p = if b.w.pattern.is_empty() { ".*" } else { b.w.pattern.clone() }
@@ -487,7 +553,9 @@ fn Base.condition(mut b: Base, e: Expr) -> X needs { Data, std.tasks.Tasks } fai
 fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     b.push_scope(Scope {})
     let here = b.w.scopes.len() - 1
+    b.w.scopes[here].clause = "LATERAL join"
     let p = if s.from is .Some(f) { b.from(f)? } else { Plan { op: .One } }
+    b.w.scopes[here].clause = ""
     let mine = b.w.scopes[here].ids()
     for o in p.out { mine.add(o.id) }
     if s.sample is .Some(m) { p = b.sampled(move p, m)? }
@@ -498,8 +566,11 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
     if s.where is .Some(e) {
         b.w.scopes[here].clause = "WHERE clause"
         b.w.scopes[here].no_wins = "WHERE clause"
+        b.w.lax = false
         let x = b.condition(e)?
+        b.w.lax = true
         if x.any({ k => k.op == .Unnest }) { fail no("Binder Error: UNNEST not supported here") }
+        if x.any({ k => k.op == .Grouping }) { fail no("Binder Error: GROUPING function is not supported here") }
         where = .Some(move x)
     }
 
@@ -528,12 +599,19 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
     }
     let any_total = false
     for i in items { if b.own_total(i.x, mine) { any_total = true } }
-    if s.group_all { for i in items { if !b.own_total(i.x, mine) && !i.x.any({ k => k.op == .Win }) { if !(i.x.op == .Const) { let x = b.group_by(i.x)?; if !keys.any({ k => k.same(x) }) { keys.push(move x) } } } } }
+    if s.group_all { for i in items { if !b.own_total(i.x, mine) && !i.x.any({ k => k.op == .Win }) { if i.x.op != .Const || i.x.soft { let x = b.group_by(i.x)?; if !keys.any({ k => k.same(x) }) { keys.push(move x) } } } } }
 
     b.w.scopes[here].clause = ""
     let having: Option<X> = .None
     b.w.scopes[here].no_wins = "HAVING clause"
-    if s.having is .Some(e) { having = .Some(b.condition(e)?) }
+    if s.having is .Some(e) {
+        let x = b.condition(e)?
+        if x.any({ k => k.op == .Unnest }) { fail no("Binder Error: UNNEST not supported here") }
+        // A column that is no group here can only be what the select list calls so.
+        if loose_col(x, b.grouped(keys), mine) is .Some(_) { b.w.scopes[here].alias_first = true; let y = try { b.condition(e)? }; b.w.scopes[here].alias_first = false; if y is .Ok(z) { x = z.clone() } }
+        while s.group_all && loose_col(x, b.grouped(keys), mine) is .Some(c) { keys.push(b.group_by(c)?) }
+        having = .Some(move x)
+    }
     b.w.scopes[here].no_wins = ""
     let qualify: Option<X> = .None
     if s.qualify is .Some(e) { qualify = .Some(b.condition(e)?) }
@@ -541,6 +619,7 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
     // ORDER BY and DISTINCT ON
     let order: Vec<Key> = []
     let ons: Vec<X> = []
+    for e in s.distinct_on { if e is .Const { v: .Text { .. }, .. } { fail b.wrong("Binder Error: DISTINCT ON non-integer literal has no effect.\n* SET order_by_non_integer_literal=true to allow this behavior.", 0) } }
     for e in s.distinct_on { ons.push(b.item_or(e, items, "DISTINCT ON")?) }
     if q.order_all is .Some(o) { for i in items { order.push(b.key(i.x.clone(), o)?) } }
     for o in q.order {
@@ -557,6 +636,7 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
     for i in items { xs.push(i.x.clone()) }
     for k in order { xs.push(k.x.clone()) }
     for o in ons { xs.push(o.clone()) }
+    if keys.is_empty() && !many && s.groups.is_empty() && !s.group_all && items.any({ i => i.x.any({ k => k.op == .Grouping }) }) { fail b.wrong("Binder Error: GROUPING statement cannot be used without groups", 0) }
     let grouped = keys.len() > 0 || many || s.groups.len() > 0 || s.group_all || any_total || having.is_some() || xs.any({ x => b.own_total(x, mine) }) || (qualify is .Some(z) && b.own_total(z, mine))
     if grouped {
         if having is .Some(x) { xs.push(x.clone()) }
@@ -572,7 +652,7 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
     p = b.unnests(move p, mut xs)?
 
     let out: Vec<Slot> = []
-    for i in 0..n { out.push(b.slot(items[i].name, xs[i].type)) }
+    for i in 0..n { let s = b.slot(items[i].name, xs[i].type); if xs[i].name.starts_with("collate:") { b.w.folds.push((s.id, xs[i].name.clone())) }; out.push(move s) }
     let show = out.clone()
     // What to sort by is one of the columns, or comes along until that is done.
     let by: Vec<Key> = []
@@ -596,7 +676,7 @@ fn Base.select(mut b: Base, s: Select, q: Query) -> Plan needs { Data, std.tasks
         p = Plan.project(move p, move all, move out)
         if s.distinct {
             let c = show.clone()
-            p = b.distinct(move p)
+            p = b.distinct(move p)?
             for i in 0..c.len() { for k in mut by { k.x.swap(c[i].id, p.out[i].id) } }
             show = p.out.clone()
         }
@@ -611,7 +691,16 @@ fn sets_by_sets(a: [Vec<u32>], c: [Vec<u32>]) -> Vec<Vec<u32>> { let r: Vec<Vec<
 fn Base.item_or(mut b: Base, e: Expr, items: [Pick], what: str) -> X needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     if position(e) is .Some(n) { if n < 1 || n > items.len().to_i64() { fail no("Binder Error: $what term out of range - should be between 1 and ${items.len()}") }; return items[(n - 1).to_u64()].x.clone() }
     let here = b.w.scopes.len() - 1
-    if e is .Name { parts, .. } { if parts.len() == 1 { b.w.scopes[here].alias_first = true } }
+    if e is .Name { parts, .. } { if parts.len() == 1 {
+        b.w.scopes[here].alias_first = true
+        // What the select list calls so without an AS counts, too, if it is only one.
+        if !b.w.scopes[here].aliases.any({ a => same_name(a.0, parts[0]) }) {
+            let n: u64 = 0
+            let k: u64 = 0
+            for i in 0..items.len() { if same_name(items[i].name, parts[0]) { n += 1; k = i } }
+            if n == 1 { b.w.scopes[here].alias_first = false; return items[k].x.clone() }
+        }
+    } }
     let r = try { b.expr(e)? }
     b.w.scopes[here].alias_first = false
     r?
@@ -638,8 +727,17 @@ fn Base.group_key(mut b: Base, e: Expr, items: [Pick], mut keys: Vec<X>) -> Vec<
 /// What to group by for `x`. With a collation that is not the text itself: what is shown is the first of the group.
 fn Base.group_by(mut b: Base, x: X) -> X fails { tables.Trouble } {
     let y = b.sortable(x.clone())?
-    if x.name.starts_with("collate:") && !y.same(x) { let f = b.count_like("first", [x.clone()])?; b.w.raws.push((x.clone(), move f)) }
+    if !y.same(x) { let f = b.count_like("first", [x.clone()])?; b.w.raws.push((x.clone(), move f)) }
     y
+}
+/// The keys, and what they are without their collation.
+fn Base.grouped(b: Base, keys: [X]) -> Vec<X> { let v = keys.to_vec(); for r in b.w.raws { v.push(r.0.clone()) }; v }
+/// A column outside of aggregates that is not among the groups.
+fn loose_col(x: X, keys: [X], mine: Ids) -> Option<X> {
+    if x.op == .Total || keys.any({ k => k.same(x) }) { return .None }
+    if x.op == .Col { return if mine.has(x.id) { .Some(x.clone()) } else { .None } }
+    for k in x.kids { if loose_col(k, keys, mine) is .Some(c) { return .Some(move c) } }
+    .None
 }
 /// Whether there is an aggregate in it that belongs to this query.
 fn Base.own_total(b: Base, x: X, mine: Ids) -> bool { x.any({ k => k.op == .Grouping || (k.op == .Total && is_mine(k.totals[0], mine)) }) || x.any({ k => k.plan.len() > 0 && far_total(k.plan[0], mine) }) }
@@ -688,23 +786,28 @@ fn Base.group(mut b: Base, move p: Plan, move keys: Vec<X>, move sets: Vec<Vec<u
     for s in t.asks { out.push(s.clone()) }
     Plan { op: .Group, kids: [move p], xs: move t.keys, totals: move t.totals, sets: move sets, grouping: move t.grouping, out: move out }
 }
+/// The column for an aggregate: a new one, unless there is the same already.
+fn Turn.place(mut t: Turn, move a: Total, type: tables.Type) -> X {
+    for i in 0..t.totals.len() { if t.totals[i].same(a) { return X.col(t.outs[i]) } }
+    let s = Slot { id: t.next, type: type.clone() }
+    t.next += 1
+    t.totals.push(move a)
+    t.outs.push(s.clone())
+    X.col(s)
+}
 /// Replaces keys and aggregates by the columns that will have them.
 fn Turn.turn(mut t: Turn, mut x: X) {
-    if x.op == .Const { return }
+    if x.op == .Const && !x.soft { return }
     for i in 0..t.keys.len() { if t.keys[i].same(x) { let (at, name) = (x.at, x.name.clone()); x = X.col(t.slots[i]); x.at = at; if name.len() > 0 { x.name = move name }; return } }
-    for i in 0..t.raws.len() { if t.raws[i].0.same(x) { let (at, name) = (x.at, x.name.clone()); x = X { op: .Total, type: x.type.clone(), totals: [t.raws[i].1.clone()] }; t.turn(mut x); x.at = at; x.name = move name; return } }
+    for i in 0..t.raws.len() { if t.raws[i].0.same(x) { let (at, name) = (x.at, x.name.clone()); x = t.place(t.raws[i].1.clone(), x.type); x.at = at; x.name = move name; return } }
     if x.op == .Col { if t.mine.has(x.id) { t.bad.push((x.name.clone(), x.at)) }; return }
     if x.op == .Total && (if t.plain { is_mine(x.totals[0], t.mine) } else { let u = Ids {}; x.totals[0].each { y => y.uses(mut u) }; u.meets(t.mine) }) {
-        for i in 0..t.totals.len() { if t.totals[i].same(x.totals[0]) { x = X.col(t.outs[i]); return } }
-        let s = Slot { id: t.next, type: x.type.clone() }
-        t.next += 1
-        t.totals.push(x.totals[0].clone())
-        t.outs.push(s.clone())
-        x = X.col(s)
+        x = t.place(x.totals[0].clone(), x.type)
         return
     }
     if x.op == .Grouping {
         let v: Vec<u32> = []
+        if x.soft { for i in 0..t.keys.len() { v.push(i.to_u32()) } }
         for k in x.kids { if t.keys.find_index({ y => y.same(k) }) is .Some(i) { v.push(i.to_u32()) } else { t.bad.push((k.name.clone(), k.at)) } }
         let s = Slot { id: t.next, type: tables.of(.I64) }
         t.next += 1
@@ -803,10 +906,18 @@ fn Base.any_of(mut b: Base, at: u32, op: str, all: bool, x: Expr, q: Query) -> X
         else if xs.len() > 1 && p.out.len() == 1 && p.out[0].type.kind == .Struct && p.out[0].type.kids.len() == xs.len() { xs = [b.row_of(move xs)] }
         else { fail b.wrong("Binder Error: Subquery returns ${p.out.len()} columns - expected ${xs.len()}", at) }
     }
+    let c = if xs.len() == 1 { b.collation(xs[0], X.col(p.out[0])) } else { "" }
+    if c.len() > 0 {
+        // The collation counts for both sides.
+        xs = [b.collated(xs[0].clone(), c)?]
+        let y = b.collated(X.col(p.out[0]), c)?
+        let o = b.slot("", y.type)
+        p = Plan.project(move p, [move y], [move o])
+    }
     if (op == "=" && !all) || (op == "<>" && all) {
         let types: Vec<tables.Type> = []
         let ys: Vec<X> = []
-        for i in 0..xs.len() { let g = Given { type: p.out[i].type.clone() }; let t = common_compare(xs[i].given(), g) ?? fail b.wrong(cannot_mix(xs[i].type, g.type).msg, at); ys.push(b.fold(xs[i].clone().to(t))); types.push(move t) }
+        for i in 0..xs.len() { let g = Given { type: p.out[i].type.clone() }; let t = met(xs[i].given(), g) ?? fail b.wrong(cannot_mix(xs[i].type, g.type).msg, at); ys.push(b.fold(xs[i].clone().to(t))); types.push(move t) }
         let r = b.as_types(move p, types)
         let y = X { op: .Any, id: b.id(), at, type: yes_no(), kids: move ys, plan: [move r] }
         return if all { X.not(move y) } else { move y }
@@ -814,6 +925,8 @@ fn Base.any_of(mut b: Base, at: u32, op: str, all: bool, x: Expr, q: Query) -> X
     // Otherwise: how many there are, how many are known, and whether it is true for one or for all of them.
     let ys: Vec<X> = []
     for s in p.out { ys.push(X.col(s)) }
+    // What is compared may be a query itself: it is asked in there, too.
+    if xs.any({ x => x.has_query() }) { p = b.attach(move p, mut xs)? }
     let a = if xs.len() == 1 { xs[0].clone() } else { b.row_of(move xs) }
     let c = if ys.len() == 1 { ys[0].clone() } else { b.row_of(move ys) }
     let truth_of = b.bool(match op { "=" | "<>" | "<" | "<=" | ">" | ">=" => b.compare(op, move a, move c, at)?, _ => b.op_of(op, [move a, move c], at)? })

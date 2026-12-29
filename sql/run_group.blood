@@ -30,6 +30,10 @@ struct Stage {
 struct Adds { no: u64, f: Chosen, given: Vec<Given>, from: u64, to: u64, filter: Option<u64> = .None, once: bool = false }
 
 struct Tally { g: Groups, t: Vec<Totals> = [], ids: Vec<u32> = [] }
+/// The size of answers that are much larger than what they are made of.
+fn Totals.shown(t: Totals, n: u64) -> u64 { if t.f.name == "bitstring_agg" && t.bins.n > 1 { (wide_or_int(t.bins, 1).real() - wide_or_int(t.bins, 0).real()).abs().to_u64().saturating_mul(n) / 8 } else { 0 } }
+fn Tally.bytes(t: Tally) -> u64 { let n = t.g.bytes(); for x in t.t { n += x.bytes() }; n }
+fn Totals.bytes(t: Totals) -> u64 { t.count.len() * 8 + t.cells.len() * 24 + t.reals.len() * 24 + t.many.len() * 8 + (t.best.len() + t.who.len() + t.slots.len()) * 4 + t.marks.len() * 8 + col_bytes(t.kept) + col_bytes(t.keys) }
 struct Crew { made: bool = false, own: Vec<Tally> = [], split: bool = false, lots: Vec<tables.Batch> = [], rows: u64 = 0, load: Load = Load {}, held: u64 = 0, h: Vec<u64> = [] }
 struct Bins { v: Vec<std.sync.Shared<std.sync.Mutex<Tally>>> }
 
@@ -148,7 +152,8 @@ fn Crew.take_in(mut c: Crew, s: Stage, bins: Bins, v: [tables.Col], n: u64, j: J
         c.own[0].add(s, v, n, c.h, mut h.m)?
         c.rows += n
         let g = c.own[0].g.n
-        if g * 64 > c.held { let now = c.own[0].g.bytes() + g * 24 * s.adds.len(); if now > c.held { j.hold(now - c.held)?; c.held = now } }
+        let now = c.own[0].bytes()
+        if now > c.held { j.hold(now - c.held)?; c.held = now }
         if g > MANY && bins.v.len() > 0 && c.rows < g * 3 { c.split = true; for _ in 0..BINS { let b = tables.Batch {}; for x in s.xs { b.cols.push(tables.Col.new(x.type.clone())) }; c.lots.push(move b) } }
         return
     }
@@ -165,11 +170,11 @@ fn Crew.empty_lot(mut c: Crew, s: Stage, bins: Bins, q: u64, j: Job, mut h: Hand
     if c.lots[q].n == 0 { return }
     hash_rows(c.lots[q].cols[0..s.keys], c.lots[q].n, mut c.h)
     let more = std.sync.Shared.with_mutex(bins.v[q]) { mut t =>
-        let was = t.g.n
+        let was = t.bytes()
         t.add(s, c.lots[q].cols, c.lots[q].n, c.h, mut h.m)?
-        t.g.n - was
+        t.bytes().saturating_sub(was)
     }
-    j.hold(more * (32 + 24 * (s.keys + s.adds.len())))?
+    j.hold(more)?
     for x in mut c.lots[q].cols { x.clear() }
     c.lots[q].n = 0
 }
@@ -193,8 +198,9 @@ fn one_tally(move v: Vec<Tally>) -> Option<Tally> fails { tables.Trouble } {
 
 /// What a stage has found: columns for the keys and for its aggregates, with a row for each group.
 struct Found { n: u64, keys: Vec<tables.Col>, cols: Vec<tables.Col> }
-fn Tally.found(move t: Tally) -> Found fails { tables.Trouble } {
+fn Tally.found(move t: Tally, j: Job) -> Found fails { tables.Trouble } {
     let n = t.count()
+    for x in t.t { j.hold(x.shown(n))? }
     let cols: Vec<tables.Col> = []
     for x in mut t.t { cols.push(x.done(n)?) }
     let Tally { g, .. } = move t
@@ -218,6 +224,7 @@ fn Stage.finish_bin(s: Stage, bin: std.sync.Shared<std.sync.Mutex<Tally>>, crews
     try {
         let m = j.moment.clone()
         let t = std.sync.Shared.with_mutex(bin) { mut t => std.mem.replace(mut t, Tally { g: Groups.new([]) }) }
+        let had = t.bytes()
         let h: Vec<u64> = []
         for c in crews { if c.lots.len() > 0 && c.lots[q].n > 0 { hash_rows(c.lots[q].cols[0..s.keys], c.lots[q].n, mut h); t.add(s, c.lots[q].cols, c.lots[q].n, h, mut m)? } }
         // First all keys, so that the group behind the last one can take what belongs into other bins.
@@ -245,6 +252,7 @@ fn Stage.finish_bin(s: Stage, bin: std.sync.Shared<std.sync.Mutex<Tally>>, crews
             for x in mut maps[i] { if x == NOWHERE { x = last } }
             for k in 0..t.t.len() { t.t[k].join(crews[i].own[0].t[k], maps[i], t.g.n + 1)? }
         }
+        j.hold(t.bytes().saturating_sub(had))?
         if s.course == .Once { s.outward(t, mut m)? } else { t }
     }
 }
@@ -254,7 +262,7 @@ fn Stage.finish(s: Stage, move crews: Vec<Crew>, bins: Bins, j: Job) -> Vec<Foun
     if s.course == .Sorted {
         let loads: Vec<Load> = []
         for c in move crews { loads.push(move c.load) }
-        return [s.in_turn(in_order(move loads), j)?.found()?]
+        return [s.in_turn(in_order(move loads), j)?.found(j)?]
     }
     let split = false
     let most: u64 = 0
@@ -265,13 +273,13 @@ fn Stage.finish(s: Stage, move crews: Vec<Crew>, bins: Bins, j: Job) -> Vec<Foun
         for i in 0..BINS { q.push(i) }
         let filled = std.tasks.par_map_dynamic(q, 1) { q => s.finish_bin(bins.v[q], crews, q, j) }
         for r in move filled { tallies.push(r?) }
-        if s.course == .Plain { let v: Vec<Found> = []; for t in move tallies { if t.g.n > 0 { v.push(t.found()?) } }; return move v }
+        if s.course == .Plain { let v: Vec<Found> = []; for t in move tallies { if t.g.n > 0 { v.push(t.found(j)?) } }; return move v }
     } else {
         for c in move crews { for t in move c.own { tallies.push(move t) } }
         if s.course == .Once { if one_tally(move tallies)? is .Some(t) { let m = j.moment.clone(); tallies = [s.outward(t, mut m)?] } else { tallies = [] } }
     }
     let t = one_tally(move tallies)? ?? s.tally(true)?
-    [t.found()?]
+    [t.found(j)?]
 }
 
 /// Aggregates that care for the order: sorted, and then one after the other.
@@ -285,8 +293,11 @@ fn Stage.in_turn(s: Stage, heap: Vec<tables.Batch>, j: Job) -> Tally needs { Dat
     for a in s.adds { let types: Vec<tables.Type> = [tables.of(.I64)]; for x in s.xs[a.from..a.to] { types.push(x.type.clone()) }; once.push(Groups.new(types)) }
     let h: Vec<u64> = []
     let at: u64 = 0
+    let had: u64 = 0
     while at < ids.len() {
         alive()?
+        let now = t.bytes()
+        if now > had { j.hold(now - had)?; had = now }
         let rows = ids[at..std.num.min(at + tables.ROWS, ids.len())]
         at += rows.len()
         let v: Vec<tables.Col> = []
@@ -334,6 +345,7 @@ fn Pipe.group(p: Pipe, node: Plan, seats: [u32], j: Job) -> Vec<tables.Batch> ne
 }
 fn Pipe.group_into(p: Pipe, node: Plan, st: [Stage], bins: Vec<Bins>, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     let line = Line.new(p)
+    let before = j.used.load(.Relaxed)
     let work = std.tasks.run_workers(j.crew(p)) { k => line.end(try {
         let c: Vec<Crew> = []
         for _ in st { c.push(Crew {}) }
@@ -373,6 +385,7 @@ fn Pipe.group_into(p: Pipe, node: Plan, st: [Stage], bins: Vec<Bins>, j: Job) ->
             r.append_move(slices_of(move cols, f.n))
         }
     }
+    j.used.store(before, .Relaxed)          // the states are gone
     for b in r { j.hold(batch_bytes(b))? }
     r
 }

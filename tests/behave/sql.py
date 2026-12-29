@@ -304,6 +304,7 @@ def test_sheets_and_databases():
     table = go("SELECT sheet FROM sheets('shop.duckdb')").split()[-1]
     eq(go(f"ATTACH 'shop.duckdb' AS shop; SELECT count(*) AS n FROM shop.{table} s JOIN 'a.csv' a ON a.id = s.id"), "n\n2\n")
     eq(tool("--csv", "--open", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
+    eq(tool("--csv", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
     go("COPY (SELECT i AS id, 'x' AS name FROM range(3000) r(i)) TO 'p.parquet'")
     eq(go("SELECT file_name, name, type FROM parquet_schema('p.parquet') WHERE name = 'name'"), "file_name,name,type\np.parquet,name,BYTE_ARRAY\n")
     eq(go("SELECT num_rows FROM parquet_file_metadata('p.parquet')"), "num_rows\n3000\n")

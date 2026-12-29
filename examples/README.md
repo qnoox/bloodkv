@@ -21,6 +21,21 @@ A board for several people at once. With the slider, everyone can see it as it w
 <tr>
 <td valign="top">
 
+**[`coffee.sql`](coffee.sql)** · SQL, no server
+
+A notebook in a plain `.sql` file, which makes up its own data. `bloodkv open examples/coffee.sql` shows it in the browser, `bloodkv sql < examples/coffee.sql` in the terminal. More: [SQL](../docs/sql.md).
+
+</td>
+<td valign="top">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../docs/images/notebook-dark.png">
+  <img src="../docs/images/notebook-light.png" alt="A text, a number, and a question in SQL with a chart of what sells month by month">
+</picture>
+</td>
+</tr>
+<tr>
+<td valign="top">
+
 **[`failover.sh`](failover.sh)** · a shell
 
 Three servers, three Sentinels, somebody who writes all the time, and a `kill -9`. How it works: [when a server fails](../docs/failover.md).
