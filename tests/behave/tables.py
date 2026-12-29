@@ -285,6 +285,25 @@ def test_memory_limit():
         n = ask(c, "SELECT count(*) FROM t")[0][0]; assert n % 200000 == 0 and n > 0; ask(c, "TRUNCATE t"); eq(ask(c, "INSERT INTO t VALUES (1)"), [[1]])
 
 
+def test_making_room():
+    """When no memory is left, a table may still get smaller, by every way there is, but not larger."""
+    with Server("--maxmemory", "40mb") as s:
+        c = s.conn(True, 60)
+        ask(c, "CREATE TABLE t (a DOUBLE)"); ask(c, "CREATE TABLE u (a INT)"); ask(c, "INSERT INTO t SELECT random() FROM range(400000)"); ask(c, "INSERT INTO u VALUES (1), (2)")
+        def fill():
+            for size in 1000000, 20000, 500:
+                for i in range(100000):
+                    if isinstance(c.call("SET", "x%d:%d" % (size, i), "x" * size), Err): break
+        def full(q): assert "maxmemory" in str(c.call("SQL", q)), q
+        fill(); full("INSERT INTO u SELECT 3 FROM range(100000)"); full("INSERT INTO t VALUES (1)")
+        n = ask(c, "SELECT count(*) FROM t WHERE a < 0.5")[0][0]
+        eq(ask(c, "DELETE FROM t WHERE a < 0.5"), [[n]])
+        eq(ask(c, "SELECT count(*) FROM t"), [[400000 - n]])
+        fill(); full("INSERT INTO t SELECT random() FROM range(400000)")
+        ask(c, "TRUNCATE t"); eq(ask(c, "INSERT INTO t VALUES (1)"), [[1]])
+        fill(); eq(ask(c, "DELETE FROM u"), [[2]]); eq(ask(c, "SELECT count(*) FROM t"), [[1]])
+
+
 def test_garbage():
     """Nothing that a table is restored from can do harm."""
     import random
