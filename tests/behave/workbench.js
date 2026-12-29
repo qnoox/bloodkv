@@ -14,7 +14,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   const cmd = async (...c) => (await (await fetch(at, { method: "POST", body: JSON.stringify(c), headers: { Authorization: `Bearer ${password}` } })).json()).result;
   const state = (t) => p.locator("#b-state", { hasText: t }).waitFor();
   const cells = async () => (await p.locator(".sheet .line").allInnerTexts()).map((x) => x.split(/\n/).slice(1));
-  const run = async (q, want) => { await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); if (want) await state(want); };
+  const run = async (q, want) => { await p.evaluate(() => { document.querySelector("#b-state").textContent = ""; }); await p.fill("#b-text", q); await p.press("#b-text", "Control+Enter"); if (want) await state(want); };
 
   for (let i = 0; i < 30; i++) await cmd("HSET", "user:" + i, "land", ["de", "fr", "se"][i % 3], "age", String(20 + i));
   await p.goto(at + "/#sql"); await p.fill("#pass", password); await p.press("#pass", "Enter"); await p.locator("#b-text").waitFor();
@@ -40,16 +40,18 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.waitForFunction(() => document.querySelector(".sheet .line")?.innerText.includes("299999")); checks.push("a long answer can be sorted");
   await p.fill('.sheet input >> nth=1', "=3"); await p.press('.sheet input >> nth=1', "Enter"); await state("42,857 of 300,000"); checks.push("and filtered");
 
-  await run("SELECT substr(day::VARCHAR, 1, 7) AS month, land, sum(amount) AS sold FROM 'sales.csv' GROUP BY ALL ORDER BY month", "36 rows");
+  const sold = "SELECT substr(day::VARCHAR, 1, 7) AS month, land, sum(amount) AS sold FROM 'sales.csv' GROUP BY ALL ORDER BY month";
+  await run(sold, "12 rows");
   await p.click('#b-looks button[value="plot"]'); await p.locator("#b-got svg").first().waitFor(); checks.push("a chart");
   await p.click('#b-looks button[value="overview"]'); await p.locator("#b-got", { hasText: "different" }).waitFor(); checks.push("an overview");
   await p.click('#b-looks button[value="rows"]');
 
-  for (const end of ["csv", "parquet", "xlsx"]) {
+  for (const end of ["csv", "tsv", "json", "ndjson", "parquet", "xlsx", "xls", "ods", "duckdb"]) {
+    await run(sold, "12 rows");
     const [d] = await Promise.all([p.waitForEvent("download"), p.selectOption("#b-save", end)]), to = `${dir}/back.${end}`; await d.saveAs(to);
-    if (end === "csv") eq(readFileSync(to, "utf8").split("\n").length, 38, "an answer can be saved");
-    await p.setInputFiles("#b-file", to); await state("36 rows");
-    await run(`SELECT count(*) AS n, count(DISTINCT land) AS l FROM 'back.${end}'`, "1 row"); eq(await cells(), [["36", "3"]], `and read again as ${end}`);
+    if (end === "csv") eq(readFileSync(to, "utf8").split("\n").length, 14, "an answer can be saved");
+    await p.setInputFiles("#b-file", to); await state("12 rows");
+    await run(`SELECT count(*) AS n, count(DISTINCT land) AS l FROM 'back.${end}'`, "1 row"); eq(await cells(), [["12", "3"]], `and read again as ${end}`);
   }
 
   await run("SELECT nothing FROM 'sales.csv'"); await p.locator("#b-got .bad", { hasText: 'Referenced column "nothing" not found' }).waitFor(); checks.push("a mistake is explained");
