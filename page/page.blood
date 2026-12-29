@@ -1,0 +1,258 @@
+/// The way in and out for the page. Files are asked from the page piece by piece, whenever they are needed; what is written
+/// with COPY stays in memory until the page takes it. One caller at a time.
+namespace page
+
+/// What the page does for us. A name is that of a file that was dropped, or an address `s3://...`.
+shareable extern service Host {
+    /// How long a file is, or -1 if there is none.
+    fn size(name: [u8]) -> f64 = "page_size"
+    /// Fills `out` with what is there from `at` on.
+    fn read(name: [u8], at: f64, mut out: [u8]) -> i32 = "page_read"
+    /// Prepares a list of the names that begin with `under`, one in each line with its length and a tab in front. Answers how long that is.
+    fn list(under: [u8]) -> i32 = "page_list"
+    /// Copies this list.
+    fn listed(mut out: [u8]) -> i32 = "page_listed"
+    /// µs since 1970
+    fn now() -> f64 = "page_now"
+}
+
+/// Whether somebody wants to stop is asked together with the time: then it is infinite.
+layer std.sys.Clock.Page: std.sys.Clock needs { Host } {
+    fn now() -> u64 { let t = Host.now(); if t.is_finite() { (t * 1000.0).to_u64() } else { 0 } }
+    fn wall() -> std.time.Timestamp { let t = Host.now(); std.time.Timestamp { ns: if t.is_finite() { t.to_i64() * 1000 } else { std.i64.MAX } } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+fn bare(name: str) -> str { if name.starts_with(desk.PAGE) { name[desk.PAGE.len()..name.len()].clone() } else { name.clone() } }
+
+layer desk.Far.Page: desk.Far needs { Host } {
+    fn list(under: str) -> Vec<(str, u64)> fails { tables.Trouble } {
+        let n = Host.list(bare(under))
+        if n < 0 { fail tables.Trouble { msg: "IO Error: ${bare(under)} cannot be listed" } }
+        let d = Vec.filled(n.to_u64(), 0u8)
+        let _ = Host.listed(mut d)
+        let front = if under.starts_with(desk.PAGE) { desk.PAGE } else { "" }
+        let v: Vec<(str, u64)> = []
+        for l in std.text.from_utf8_lossy(d).split("\n") {
+            let p: u64 = l.find("\t") ?? continue
+            v.push(("$front${l[p + 1..l.len()]}", (tables.read_int(l[0..p]) ?? 0).to_u64()))
+        }
+        v
+    }
+    fn size(address: str) -> u64 fails { tables.Trouble } {
+        let n = Host.size(bare(address))
+        if n < 0.0 { fail tables.Trouble { msg: if address.starts_with(desk.PAGE) { "IO Error: No files found that match the pattern \"${bare(address)}\". Drop it into the page" } else { "IO Error: $address cannot be read from here" } } }
+        n.to_u64()
+    }
+    fn read(address: str, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } {
+        let d = Vec.filled(n, 0u8)
+        if Host.read(bare(address), at.to_f64(), mut d) != 0 { fail tables.Trouble { msg: "IO Error: ${bare(address)} cannot be read any more" } }
+        out.push_bytes(d)
+    }
+    fn put(address: str, path: str) fails { tables.Trouble } { fail tables.Trouble { msg: "Permission Error: nothing can be written to $address from here" } }
+}
+
+linear struct Den {
+    base: sql.Base
+    room: desk.Room
+    disk: std.sys.MemoryVolume
+    wishes: Vec<desk.Wish>    // what the last statement lacked
+    out: std.bytes.Bytes      // for `page_take`
+}
+
+/// What is shown of an answer: the first `most` rows, and how many there were.
+struct Held { o: std.bytes.Bytes, most: u64, n: u64, kept: u64, said: bool, t: std.bytes.Bytes }
+
+fn Held.head(mut h: Held, fields: [tables.Field]) {
+    h.o.clear()
+    h.n = 0
+    h.kept = 0
+    h.said = true
+    h.o.push_bytes(b"\"columns\":[")
+    for i in 0..fields.len() { if i > 0 { h.o.push_byte(',') }; std.json.push_str(mut h.o, fields[i].name) }
+    h.o.push_bytes(b"],\"types\":[")
+    for i in 0..fields.len() { if i > 0 { h.o.push_byte(',') }; std.json.push_str(mut h.o, fields[i].type.text()) }
+    h.o.push_bytes(b"],\"rows\":[")
+}
+
+layer sql.Answer.Hold(c: view std.sync.Mutex<Held>): sql.Answer {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut h => h.head(fields) } }
+    fn rows(b: tables.Batch) fails { tables.Trouble } {
+        std.sync.Mutex.with(c) { mut h =>
+            h.n += b.n
+            for i in 0..b.n {
+                if h.kept == h.most { break }
+                h.o.push_bytes(if h.kept > 0 { b",["[..] } else { b"["[..] })
+                for j in 0..b.cols.len() { if j > 0 { h.o.push_byte(',') }; put_cell(mut h.o, b.cols[j], i, mut h.t) }
+                h.o.push_byte(']')
+                h.kept += 1
+            }
+        }
+    }
+    fn done(n: Option<u64>) fails { tables.Trouble } {
+        if n is .Some(k) { std.sync.Mutex.with(c) { mut h =>
+            h.head([tables.Field { name: "Count", type: tables.of(.I64) }])
+            h.o.push_bytes("[$k]")
+            h.n = 1
+            h.kept = 1
+        } }
+    }
+}
+
+/// Numbers that a page can hold as such, lists, pairs of keys and values for a map, objects for a STRUCT; everything else is text.
+fn put_cell(mut o: std.bytes.Bytes, c: tables.Col, i: u64, mut t: std.bytes.Bytes) {
+    if c.is_null(i) { o.push_bytes(b"null"); return }
+    match c.type.kind {
+        .Bool => o.push_bytes(if c.ints[i] != 0 { b"true"[..] } else { b"false"[..] })
+        .I8 | .I16 | .I32 | .I64 | .U8 | .U16 | .U32 => { let v = c.ints[i]; if v > -9_007_199_254_740_992 && v < 9_007_199_254_740_992 { o.push_bytes("$v") } else { o.push_bytes("\"$v\"") } }
+        .F32 | .F64 => { t.clear(); c.show(i, mut t); if c.reals[i].is_finite() { o.push_bytes(t) } else { std.json.push_str(mut o, std.text.from_utf8_lossy(t)) } }
+        .Text | .Json => std.json.push_str(mut o, std.text.from_utf8_lossy(c.text(i)))
+        .List | .Array => { let p = c.spans[i]; o.push_byte('['); for j in 0..p.len.to_u64() { if j > 0 { o.push_byte(',') }; put_cell(mut o, c.kids[0], p.at.to_u64() + j, mut t) }; o.push_byte(']') }
+        .Map => {
+            let p = c.spans[i]
+            o.push_byte('[')
+            for j in 0..p.len.to_u64() {
+                o.push_bytes(if j > 0 { b",["[..] } else { b"["[..] })
+                put_cell(mut o, c.kids[0].kids[0], p.at.to_u64() + j, mut t)
+                o.push_byte(',')
+                put_cell(mut o, c.kids[0].kids[1], p.at.to_u64() + j, mut t)
+                o.push_byte(']')
+            }
+            o.push_byte(']')
+        }
+        .Struct => { o.push_byte('{'); for j in 0..c.kids.len() { if j > 0 { o.push_byte(',') }; std.json.push_str(mut o, c.type.kids[j].name); o.push_byte(':'); put_cell(mut o, c.kids[j], i, mut t) }; o.push_byte('}') }
+        _ => { t.clear(); c.show(i, mut t); std.json.push_str(mut o, std.text.from_utf8_lossy(t)) }
+    }
+}
+
+@export("page_open")
+pub fn open() -> u64 {
+    match std.hot.try_box_new<Den>(Den { base: sql.Base.new(), room: desk.Room.new(desk.Gate { page: true }, true), disk: std.sys.MemoryVolume.new(), wishes: [], out: std.bytes.Bytes.new() }) { .Ok(raw) => raw, .Err(d) => { d.end(); 0 } }
+}
+
+fn Den.end(move d: Den) { let Den { room, disk, .. } = move d; room.close(); disk.close() }
+
+@export("page_close")
+pub fn close(raw: u64) { if std.hot.try_box_into_inner<Den>(raw) is .Some(d) { d.end() } }
+
+fn trouble(mut o: std.bytes.Bytes, msg: str) { o.clear(); o.push_bytes(b"{\"error\":"); std.json.push_str(mut o, msg); o.push_byte('}') }
+
+/// Runs one statement: `{"query": "...", "params": [...], "rows": 1000}`. Answers how long the answer is, for `page_take`:
+/// `{"columns", "types", "rows", "count"}`, or `{"error"}`, or `{"tables"}`: this is to be sent to a server, its answer goes to `page_grant`, and the same is asked once more with `"again": true`.
+@export("page_ask")
+pub fn ask(raw: u64, q: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return 0 }
+    d.out.clear()
+    provide { Host, std.sys.MemFs, std.sys.Clock.Page, desk.Far.Page, std.tasks.PoolTasks } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        provide { tables.Files.Disk(d.room.d) } {
+            try {
+                let a = read_question(q)?
+                d.room.limit(if a.ms > 0 { std.sys.Clock.wall().ns / 1000 + a.ms * 1000 } else { std.i64.MAX - 1 })
+                let c = std.sync.Mutex.new(Held { o: std.bytes.Bytes.new(), most: a.rows, n: 0, kept: 0, said: false, t: std.bytes.Bytes.new() })
+                let r = try { provide { sql.Data.Room(d.room), sql.Answer.Hold(c) } { d.base.run(a.text, a.params)? } }
+                let h = std.sync.Mutex.into_inner(move c)
+                if !a.again { d.wishes.clear() }
+                let new = d.room.wishes()
+                d.room.tidy()
+                for w in new { if !desk.known_wish(d.wishes, w.key) { d.wishes.push(w.clone()) } }
+                if new.len() > 0 { d.out.push_bytes(desk.request_for(d.wishes)) } else {
+                    r?
+                    d.out.push_byte('{')
+                    if h.said { d.out.push_bytes(h.o); d.out.push_bytes("],\"count\":${h.n}") }
+                    d.out.push_byte('}')
+                }
+            } catch { tables.Trouble { msg } => trouble(mut d.out, msg) }
+        }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Den>(raw, move d)
+    n.to_u32()
+}
+
+/// Takes the answer of a server to what the last statement lacked. Answers the length of an error, or 0.
+@export("page_grant")
+pub fn grant(raw: u64, reply: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return 0 }
+    d.out.clear()
+    try {
+        let v = desk.read_tables(reply)?
+        if v.len() != d.wishes.len() { fail tables.Trouble { msg: "the server gives an answer that makes no sense" } }
+        for j in 0..v.len() { d.room.grant(d.wishes[j], v[j].0.clone(), v[j].1.clone()) }
+    } catch { tables.Trouble { msg } => trouble(mut d.out, msg) }
+    let n = d.out.len()
+    std.hot.box_put<Den>(raw, move d)
+    n.to_u32()
+}
+
+/// Where the statements of a text begin and end, as a list of pairs, counted in bytes.
+@export("page_split")
+pub fn split(raw: u64, text: [u8]) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return 0 }
+    d.out.clear()
+    d.out.push_byte('[')
+    for x in desk.statements(std.text.from_utf8_lossy(text)).0 { if d.out.len() > 1 { d.out.push_byte(',') }; d.out.push_bytes("[${x.0},${x.1}]") }
+    d.out.push_byte(']')
+    let n = d.out.len()
+    std.hot.box_put<Den>(raw, move d)
+    n.to_u32()
+}
+
+/// The files that were written: their lengths and names, as `page_list` has them.
+@export("page_made")
+pub fn made(raw: u64) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return 0 }
+    d.out.clear()
+    provide { std.sys.MemFs } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        let _ = try { for e in std.sys.Fs.list(".")? { if e.kind == .File { d.out.push_bytes("${std.sys.Fs.stat(e.name)?.len}\t${e.name}\n") } } }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Den>(raw, move d)
+    n.to_u32()
+}
+
+/// Lays such a file ready for `page_take`, and with `drop` forgets it.
+@export("page_file")
+pub fn file(raw: u64, name: [u8], drop: bool) -> u32 {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return 0 }
+    d.out.clear()
+    let path = std.text.from_utf8_lossy(name)
+    provide { std.sys.MemFs } {
+        std.sys.VolumeSwap.swap(mut d.disk)
+        let _ = try { std.sys.Fs.read_into(path, mut d.out)?; if drop { std.sys.Fs.remove(path)? } }
+        std.sys.VolumeSwap.swap(mut d.disk)
+    }
+    let n = d.out.len()
+    std.hot.box_put<Den>(raw, move d)
+    n.to_u32()
+}
+
+/// Copies what the last call left.
+@export("page_take")
+pub fn take(raw: u64, mut out: [u8]) {
+    let .Some(d) = std.hot.try_box_take<Den>(raw) else { return }
+    let _ = std.slice.copy_bytes(mut out, d.out)
+    if d.out.cap() > 1_048_576 { d.out = std.bytes.Bytes.new() }
+    std.hot.box_put<Den>(raw, move d)
+}
+
+struct Question { text: str, params: Vec<(str, tables.Value, tables.Type)>, rows: u64, ms: i64, again: bool }
+
+fn read_question(q: [u8]) -> Question fails { tables.Trouble } {
+    let a = Question { text: "", params: [], rows: 1000, ms: 0, again: false }
+    let x = std.json.decode_value_bytes(q, 64) catch { std.json.Bad { .. } => fail tables.Trouble { msg: "the question is not JSON" } }
+    if x is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if keys[j] == "query" { if values[j] is .Str { value } { a.text = value.clone() } }
+            else if keys[j] == "rows" { if values[j] is .Number { value } { a.rows = (tables.read_int(value.text) ?? 0).to_u64() } }
+            else if keys[j] == "ms" { if values[j] is .Number { value } { a.ms = tables.read_int(value.text) ?? 0 } }
+            else if keys[j] == "again" { a.again = true }
+            else if keys[j] == "params" { if values[j] is .List { items } { for k in 0..items.len() { let (v, t) = desk.value_of(items[k]); a.params.push(("${k + 1}", v.clone(), t.clone())) } } }
+        }
+    }
+    a
+}
