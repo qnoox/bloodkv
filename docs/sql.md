@@ -115,7 +115,7 @@ SELECT * FROM tables('sales', as_of = '-1h') EXCEPT SELECT * FROM sales;
 
 `db = 3` as a second option shows a table in another database. The name of a key is exact: `Sales` and `sales` are two tables. `main.sales` and `server.sales` mean the same key, and are of use where a file or another table has that name.
 
-**In memory it is small.** Rows lie packed by columns, as in a Parquet file, in parts of 122,880. A million rows with a date, a country and an amount take 3.7 MB, and 21 MB as CSV. A few rows that are added make a small part, and small parts are put together when there are many of them, so that it does not matter whether rows come one by one. Still, a thousand rows in one `INSERT` are fifty times as fast as a thousand statements.
+**In memory it is small.** Rows lie packed by columns, as in a Parquet file, in parts of 122,880. A million rows with a date, a country and an amount take 3.7 MB, and 21 MB as CSV. A few rows that are added make a small part, and small parts are put together when there are many of them, so that it does not matter whether rows come one by one. Still, a thousand rows in one `INSERT` are forty times as fast as a thousand statements.
 
 **One statement is one change.** Everybody sees all of it or nothing, and a `SELECT` sees the table as it was when it began, whoever writes in the meantime. Many can add rows at the same time. `UPDATE`, `DELETE` and `MERGE` write only those parts anew that have rows to change. When somebody else changes the same parts, the statement begins again, and gives up after thirty times. Several statements cannot be one change: between `BEGIN` and `COMMIT` such a table can only be read.
 
