@@ -18,6 +18,35 @@ COPY (SELECT * FROM 'logs/**/*.json') TO 'logs.parquet';
 
 Text files can be packed, too: `.csv.gz`, `.json.zst`. `folder/` is every file in it and below, patterns like `logs/2026-*.csv` or `logs/**/*.json` work as well, and all of it with `s3://bucket/…` in front. Where the name does not say it, or with options, call the format by its name: `read_csv('data.txt', header = false)`.
 
+## CSV and TSV
+
+How the file is written shows in its first rows: delimiter, quotes, header, line ends, comments, titles at the top, the form of dates, and the type of every column. If something is taken for the wrong thing, say it: `read_csv('f.csv', delim = '|', types = {'zip': 'VARCHAR'})`.
+
+| Options for reading | |
+|---|---|
+| The form | `delim` (`sep`), `quote`, `escape`, `header`, `skip`, `comment`, `new_line`, `encoding` (`utf-8`, `utf-16`, `latin-1`), `compression`, `strict_mode`, `max_line_size` |
+| Names and types | `columns`, `names`, `types` (`dtypes`), `all_varchar`, `auto_detect`, `auto_type_candidates`, `normalize_names`, `sample_size` (20480 rows, -1 for all) |
+| Values | `nullstr` (one or a list), `allow_quoted_nulls`, `force_not_null`, `dateformat`, `timestampformat`, `decimal_separator`, `thousands` |
+| Rows that do not fit | `ignore_errors` leaves them out, `null_padding` fills up short ones |
+
+Options for writing: `header`, `delim`, `quote`, `escape`, `force_quote`, `nullstr`, `dateformat`, `timestampformat`, `prefix`, `suffix`, `new_line`, `compression`.
+
+A type with others inside, such as `INTEGER[]`, cannot be given for a column yet. Whole numbers too long for `HUGEINT` stay text.
+
+## JSON and NDJSON
+
+One object per line, objects one after the other, or one large list: which it is shows in the file. Objects become columns, objects in them structs, and objects with many different names maps.
+
+| Options for reading | |
+|---|---|
+| The form | `format` (`auto`, `newline_delimited`, `unstructured`, `array`), `records`, `compression`, `maximum_depth`, `maximum_object_size` (16 MB) |
+| Types | `columns`, `sample_size` (20480 objects, -1 for all), `convert_strings_to_integers`, `map_inference_threshold` (200), `field_appearance_threshold` (0.1), `dateformat`, `timestampformat`, `case_insensitive_keys` |
+| What does not fit | `ignore_errors` makes it `NULL` |
+
+Options for writing: `array` (one list instead of a line for each row), `dateformat`, `timestampformat`, `compression`. Values can be nested 128 levels deep.
+
+A value where the first 20480 objects had only `null` is an error here, so that nothing gets lost. DuckDB makes it `NULL` without a word. `sample_size = -1` finds its type.
+
 ## Parquet
 
 Every type, encoding and codec in common use can be read, nested columns too. Only the columns that a query names are read, and parts of the file whose statistics or bloom filters rule them out are skipped.
@@ -69,3 +98,18 @@ What a file says about itself: `parquet_schema('f.parquet')`, `parquet_metadata(
 Formulas are not calculated: what the program that wrote the file has stored counts. Of merged cells only the first has the value. Files with a password and `.xlsb` cannot be read.
 
 What a cell cannot hold exactly is written as text: whole numbers from 2^53 on, days before 1900, intervals, lists and structs. Text that begins with `=` stays text.
+
+## DuckDB
+
+Files of DuckDB 0.9 to 2.0 can be read, and written files are such that all of these versions should be able to open them (tried with 2.0.1). There are no options.
+
+```sql
+ATTACH 'shop.duckdb' AS shop;
+SELECT * FROM shop.orders;
+```
+
+- Every table of every schema is there, and the views.
+- Changes that DuckDB has not moved from `shop.duckdb.wal` into the file yet are not read. You are told so: close the file in DuckDB, or run `CHECKPOINT` there.
+- Encrypted files cannot be read. `VARIANT` columns cannot either, but the others of the same table can. `BIGNUM` and `GEOMETRY` become text, and generated columns are left out.
+- A written file has the tables with their columns, types and rows, and the views, but no keys, `NOT NULL`, defaults, indexes or comments.
+- It can be up to twice as large as one from DuckDB if there are many different texts or decimals. `COPY FROM DATABASE a TO b` in DuckDB packs it anew.
