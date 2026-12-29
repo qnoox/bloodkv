@@ -356,7 +356,7 @@ const AS = {
   in: ({ types, rows }) => "(" + [...new Set(rows.flatMap((r) => r.map((x, i) => literal(x, types[i]))))].filter((x) => x !== "NULL").join(", ") + ")",
 };
 const literal = (x, t) => (x === null ? "NULL" : is_number(t) || typeof x === "boolean" ? String(x) : typeof x === "object" ? quote(JSON.stringify(x)) : quote(x));
-async function copy(g, how) { await navigator.clipboard.writeText(AS[how](picked(g))); $("b-state").textContent = "Copied."; }
+async function copy(g, how) { if (how === "link") return copy_link(); await copy_text(AS[how](picked(g))); $("b-state").textContent = "Copied."; }
 
 async function write_out(g, end) {
   const name = tab().name.replace(/[^\w -]+/g, " ").trim().replace(/\s+/g, "-").toLowerCase() || "result";
@@ -424,10 +424,15 @@ async function take_files(list) {
   bench.open.add("files"); show_tree();
   const [n] = add[0], folder = n.includes("/") && add.length > 1;
   if (/\.(duckdb|db)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); const all = `SELECT schema, name, column_names, column_types\nFROM (SHOW ALL TABLES)\nWHERE database = ${quote(as)}`; add_tab(all + ";", as); return ask_all([all]); }
+  const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1));
+  await show_file(same ? n.split("/")[0] + "/" : n);
+}
+/** Asks for what is in a file or folder, in a tab of its own. */
+async function show_file(n) {
+  const as = n.replace(/\/$/, "").split("/").at(-1).slice(0, 30), show = (q) => { add_tab(q, as); return ask_all([q.slice(0, -1)]); };
   const sheets = /\.(xlsx|xls|ods)$/i.test(n) ? (await sql(`SELECT * FROM sheets(${quote(n)})`).catch(() => ({ rows: [] }))).rows : [];
-  if (sheets.length > 1) { const q = `-- Sheets: ${sheets.map((s) => s[0]).join(", ")}\nSELECT *\nFROM read_xlsx(${quote(n)}, sheet = ${quote(sheets[0][0])})\nLIMIT 1000;`; add_tab(/\.xlsx$/i.test(n) ? q : q.replace("read_xlsx", /\.ods$/i.test(n) ? "read_ods" : "read_xls"), n.split("/").at(-1)); return ask_all([q.replace(/;$/, "")]); }
-  const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1)), q = `SELECT *\nFROM ${quote(same ? n.split("/")[0] + "/" : n)}\nLIMIT 1000;`;
-  add_tab(q, (same ? n.split("/")[0] : n.split("/").at(-1)).slice(0, 30)); await ask_all([q.slice(0, -1)]);
+  if (sheets.length > 1) return show(`-- Sheets: ${sheets.map((s) => s[0]).join(", ")}\nSELECT *\nFROM read_${n.split(".").at(-1).toLowerCase()}(${quote(n)}, sheet = ${quote(sheets[0][0])})\nLIMIT 1000;`);
+  await show(`SELECT *\nFROM ${quote(n)}\nLIMIT 1000;`);
 }
 /** Everything in what was dropped, folders too. */
 async function dropped(items) {
@@ -486,7 +491,7 @@ function begin_bench() {
   $("b-open").addEventListener("click", () => $("b-file").click());
   $("b-looks").addEventListener("click", (e) => { if (e.target.value) { tab().got.look = e.target.value; show_got(); } });
   $("b-pin").addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; if (v) pin(v); });
-  menu("b-copy", [["tsv", "for a spreadsheet"], ["csv", "as CSV"], ["markdown", "as Markdown"], ["insert", "as INSERT"], ["in", "as a list for IN"]], (v) => copy(tab().got, v));
+  menu("b-copy", [["tsv", "for a spreadsheet"], ["csv", "as CSV"], ["markdown", "as Markdown"], ["insert", "as INSERT"], ["in", "as a list for IN"], ["link", "a link to the question"]], (v) => copy(tab().got, v));
   menu("b-save", ["csv", "tsv", "json", "ndjson", "parquet", "xlsx", "ods", "xls", "duckdb"].map((x) => [x, "." + x]), (v) => write_out(tab().got, v));
   const over = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });

@@ -104,7 +104,7 @@ function show_note() {
   const adder = (i) => el("div", { class: "adder" }, el("button", { class: "quiet", onclick: () => add(i, false) }, "+ SQL"), el("button", { class: "quiet", onclick: () => add(i, true) }, "+ Text"));
   fill(box, el("div", { class: "board-bar" }, el("button", { class: "go", id: "note-all", onclick: () => safe(run_cells)(t.cells.filter((c) => !c.words)) }, "Run all"), el("button", { id: "note-stop", hidden: true, onclick: stop_it }, "Stop"),
     el("button", { onclick: () => { t.flat = true; t.cells = null; save_tabs(); show_tab(); } }, "As plain SQL"),
-    el("select", { "aria-label": "Save the notebook", onchange: (e) => { const v = e.target.value; e.target.value = ""; if (v) safe(save_note)(v); } }, el("option", { value: "" }, "Save"), [["sql", "as .sql, to go on later"], ["html", "as a page to show around"], ["md", "as Markdown"], ["ipynb", "for Jupyter"]].map(([v, n]) => el("option", { value: v }, n))), el("span", { id: "note-state", role: "status" })),
+    el("select", { "aria-label": "Save the notebook", onchange: (e) => { const v = e.target.value; e.target.value = ""; if (v === "link") safe(copy_link)(); else if (v) safe(save_note)(v); } }, el("option", { value: "" }, "Save"), [["sql", "as .sql, to go on later"], ["html", "as a page to show around"], ["md", "as Markdown"], ["ipynb", "for Jupyter"], ["link", "as a link, copied"]].map(([v, n]) => el("option", { value: v }, n))), el("span", { id: "note-state", role: "status" })),
     el("div", { class: "cells" }, t.cells.flatMap((c, i) => [cell(c, i), adder(i + 1)]), !t.cells.length && adder(0)));
   const n = t.cells.findIndex((c) => c.fresh); if (n >= 0) { delete t.cells[n].fresh; box.querySelectorAll(".pen textarea")[n].focus(); }
 }
@@ -192,3 +192,31 @@ function save_note(how) {
 
 const FIRST_NOTE = "-- %% [markdown]\n-- # A notebook\n-- Words and questions, one below the other. Click here to change this text.\n\n-- %% How a day looks {\"chart\":\"bar\",\"x\":\"hour\",\"y\":[\"visits\"]}\nSELECT h AS hour, round(50 + 40 * sin(h / 3.8), 1) AS visits\nFROM range(24) t(h)\n";
 function new_note(text = FIRST_NOTE, name) { let n = 1; while (bench.tabs.some((x) => x.name === "Notebook " + n)) n++; bench.tabs.push({ name: name || "Notebook " + n, text }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); }
+
+// ---- links ----
+
+const packed = async (d, how) => new Uint8Array(await new Response(new Blob([d]).stream().pipeThrough(how)).arrayBuffer());
+/** A link that opens this text on the same server. Whoever follows it sees the question, and an answer only if they may ask. */
+async function copy_link() {
+  const t = tab(), d = await packed(new TextEncoder().encode(JSON.stringify([t.name, t.text])), new CompressionStream("deflate-raw"));
+  if (d.length > 20000) throw new Error("This is too long for a link. Save it as a file instead.");
+  await copy_text(location.href.split("#")[0] + "#sql=" + btoa(String.fromCharCode(...d)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", ""));
+  $(is_note(t) ? "note-state" : "b-state").textContent = "The link is copied.";
+}
+/** A page that did not come over HTTPS may not use the clipboard, but it may copy what is selected. */
+async function copy_text(t) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(t);
+  const a = el("textarea", { value: t, readonly: true, class: "aside" }); document.body.append(a); a.select(); const ok = document.execCommand("copy"); a.remove();
+  if (!ok) throw new Error("The browser does not let this page copy.");
+}
+/** What came with a link. A question is shown, not asked: who made the link is not who runs it. */
+async function unpack_link(x) {
+  let name = x.get("as") || "From a link", text = x.get("ask");
+  if (x.get("sql")) try {
+    const out = new DecompressionStream("deflate-raw"), d = Uint8Array.from(atob(x.get("sql").replaceAll("-", "+").replaceAll("_", "/")), (c) => c.charCodeAt(0)), r = new Blob([d]).stream().pipeThrough(out).getReader(), v = []; let n = 0;
+    for (;;) { const { done, value } = await r.read(); if (done) break; n += value.length; if (n > 1 << 20) throw 0; v.push(value); }
+    [name, text] = JSON.parse(await new Blob(v).text());
+  } catch { throw new Error("This link is damaged."); }
+  if (typeof text === "string" && text) { name = String(name).slice(0, 40); const i = bench.tabs.findIndex((t) => t.text === text && t.name === name); if (i < 0) return MARK.test(text) ? new_note(text, name) : add_tab(text, name); bench.at = i; save_tabs(); return show_tab(); }
+  const file = x.get("file"); if (file && !file.includes("://")) await show_file(file);
+}
