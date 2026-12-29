@@ -419,6 +419,7 @@ function -2 n 0 0 0 scripting s
 history -2 rn 1 1 1 history s
 asof -3 rn 0 0 0 history s
 revert 3 wdn 1 1 1 history s
+sql -2 rn 0 0 0 sql s
 cluster -2 0 0 0 0 server s
 readonly 1 F 0 0 0 connection s
 readwrite 1 F 0 0 0 connection s
