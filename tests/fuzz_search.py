@@ -746,6 +746,8 @@ def aggregates(ours, theirs, name, made, json, seen, out):
             continue  # how many there are is a guess there
         if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |\^ |sqrt\()", str(c)):
             continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
+        if "-nan" in repr(b) and "APPLY" in c:
+            continue  # the same, and how long it is as a text
         if odd_order(theirs, c) or odd_groups(ours, c) or two_zeros(theirs, c):
             continue
         if re.search(r"'LIMIT'.*'LOAD'.*@", str(c)):
