@@ -17,7 +17,7 @@ Everything works the same on the encrypted port: every command, HTTP as `https:/
 
 ## What it needs
 
-**OpenSSL 1.1.1, 3 or 4**, as almost every Linux system has it (`libssl3` in Debian and Ubuntu). BloodKV loads it when TLS is switched on, and not otherwise: without `tls-port` it still needs nothing. The Docker image comes with it.
+**OpenSSL 1.1.1, 3 or 4**, as almost every Linux system has it (`libssl3` in Debian and Ubuntu). BloodKV loads it when TLS is switched on, and not otherwise: without `tls-port` it still needs nothing. The Docker image comes with it. On Windows it takes [two files](install.md#windows).
 
 ## Who may come in
 

@@ -300,6 +300,10 @@ def test_settings_in_any_form():
 @both
 def test_a_socket_in_the_file_system():
     at = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "kv.sock")
+    if rig.WINDOWS:
+        s = Server("--unixsocket", at, start=False); s.start(wait=False)
+        assert s.p.wait(5) == 1 and "no Unix sockets on Windows" in s.output(), s.output()
+        return
     s = Server("--unixsocket", at, "--unixsocketperm", "770")
     eq(os.stat(at).st_mode & 0o777, 0o770)
     c = rig.Conn(at)
@@ -332,6 +336,7 @@ def test_the_newer_internet_protocol():
 
 
 def test_files_are_private():
+    if rig.WINDOWS: return  # there a file belongs to whom the folder belongs to
     with Server("--appendfsync", "always") as s:
         s.client().call("set", "a", 1)
         for f in os.listdir(s.dir):
@@ -470,6 +475,7 @@ def test_the_last_word_counts():
 def test_several_keys_are_read_at_one_moment():
     """Reading many keys must never show a mixture, although nobody holds all of them meanwhile."""
     many = ["m%d" % i for i in range(10)]
+    if not hasattr(os, "fork"): return
     with Server() as s:
         stop = time.time() + 2.5
 

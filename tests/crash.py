@@ -2,7 +2,7 @@
 """Kills the server with SIGKILL while clients write, starts it again, and checks that nothing is lost that was
 acknowledged or that somebody else has seen. Usage: crash.py path/to/bloodkv [rounds] [port]
 MORE="--encryption no" has more arguments for the server; with BLOODKV_ENCRYPTION_KEY its files are encrypted."""
-import os, random, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import os, random, shutil, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from resp import Conn
 
@@ -108,7 +108,7 @@ def main():
             ts += [threading.Thread(target=witness, args=(i, seen, stop)) for i in range(3)]
             for t in ts: t.start()
             time.sleep(0.2 + random.random() * 0.5)
-            p.send_signal(signal.SIGKILL)
+            p.kill()
             p.wait()
             stop.set()
             for t in ts: t.join()
