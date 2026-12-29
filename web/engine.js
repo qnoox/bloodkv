@@ -68,29 +68,49 @@ async function hand_on() {
     for (let k = 0; k < n; k++) { e = next(i); const l = Number(out.decode(d.subarray(i + 1, e))); c.push(out.decode(d.subarray(e + 2, e + 2 + l))); i = e + 4 + l; }
     v.push(c);
   }
+  // What becomes of a table is one command, and only that.
+  if (v.length === 1 && /^(TABLE\._|DEL$|RENAMENX$)/.test(v[0][0])) {
+    let t = ""; for (let i = 0; i < d.length; i += 24576) t += btoa(String.fromCharCode(...d.subarray(i, i + 24576)));
+    const a = read(await there(JSON.stringify({ commands: t })));
+    if (a.error) throw new Error(a.error);
+    return;
+  }
   for (let i = 0; i < v.length; i += 1000) {
     const all = read(await there(JSON.stringify(v.slice(i, i + 1000)), "pipeline")), bad = Array.isArray(all) ? all.find((x) => x?.error) : all;
     if (bad?.error) throw new Error(bad.error.replace(/^ERR /, ""));
   }
 }
+/** Tells the module that none of these tables is there. */
+function nothing(tables) {
+  const text = "VARCHAR", none = (t) => ({ columns: ["key", "type", "head", "rows", "mark", "data"], types: [text, text, text, "BIGINT", text, text], rows: t.args.map((k) => [k, "none", "", null, null, null]) });
+  lend(JSON.stringify({ result: tables.map(none) }), (p, k) => m.page_grant(den, p, k));
+}
 const only = (e) => /Permission Error|Catalog Error|Binder Error|IO Error/.test(e);
 
 /** One statement. What is only about keys, or about files of the server, is asked there as a whole. */
 async function ask({ query, params, rows, ms, as_of, here, readonly }) {
-  let q = { query, params, rows, ms }, asked = false;
+  let q = { query, params, rows, ms }, asked = false, tries = 0;
   for (;;) {
     const a = JSON.parse(out.decode(take(lend(JSON.stringify(q), (p, n) => m.page_ask(den, p, n)))));
     const lost = a.error && /cannot be read from here|No files found|cannot be listed/.test(a.error);
-    if (!a.tables && !lost) { if (a.error) throw new Error(a.error); await hand_on(); return { ...a, live: asked }; }
+    if (!a.tables && !lost) {
+      if (a.error) throw new Error(a.error);
+      // Others may have changed the same table first: then once more, with how it is now.
+      try { await hand_on(); } catch (e) { if (!/^TransactionContext Error: Conflict/.test(e.message) || ++tries > 10) throw e; q = { query, params, rows, ms }; continue; }
+      return { ...a, live: asked };
+    }
+    // Where there is no server, there are only the tables that are here.
+    if (a.tables && !server && a.tables.every((t) => ["table", "shape", "tables"].includes(t.name))) { nothing(a.tables); q = { ...q, again: true }; continue; }
     if (here) throw new Error("This is shown when it is run: it asks the server.");
     if (!server) throw new Error(lost ? a.error : "Catalog Error: there is no server here whose keys could be shown");
-    if (!asked) {
+    if (!asked && !a.stays) {
       asked = true;
       const d = read(await there(JSON.stringify({ query, params, as_of, readonly })));
       if (d.result) return { ...d.result, count: d.result.rows.length, there: true };
       if (lost) throw new Error(only(d.error) ? a.error : d.error);
       if (!only(d.error)) throw new Error(d.error.replace(/^ERR /, ""));
     }
+    asked = true;
     const n = lend(await there(JSON.stringify({ tables: a.tables, as_of })), (p, k) => m.page_grant(den, p, k));
     if (n) throw new Error(JSON.parse(out.decode(take(n))).error);
     q = { ...q, again: true };
