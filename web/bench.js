@@ -18,7 +18,7 @@ function engine() {
     if (e !== undefined) p?.no(new Error(e)); else p?.yes(v);
   };
   w.onerror = () => restart();
-  bench.ready = send("start", { module: "sql.wasm", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
+  bench.ready = send("start", { module: "sql.lz", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
   bench.ready.catch(() => { bench.ready = null; });
   return bench.ready;
 }

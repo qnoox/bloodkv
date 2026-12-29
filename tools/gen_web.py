@@ -22,10 +22,19 @@ for name, file in files:
     out.append(f'const {name}: str = r{marks}"{text}"{marks}\n')
 (root / "server" / "look.blood").write_bytes("\n".join(out).encode())
 
-# The module that runs SQL in the page. It is too large for the repository, so `make` builds it first; without it the page says so.
-import base64, sys
-made = root / "build" / "sql.wasm.gz"
-wasm = base64.b64encode(made.read_bytes()).decode() if made.exists() and "--without" not in sys.argv else ""
-text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm.gz; not part of the repository.\nnamespace server\n\nconst PAGE_SQL: str = "%s"\n' % wasm
+# The module that runs SQL in the page, packed as tightly as it goes: web/engine.js unpacks it. It is too large for the
+# repository, so `make` builds it first; without it the page says so.
+import lzma, struct, sys
+made = root / "build" / "sql.wasm"
+packed = root / "build" / "sql.lz"
+lz = b""
+if made.exists() and "--without" not in sys.argv:
+    raw = made.read_bytes()
+    lz = lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 23, "lc": 4, "lp": 0, "pb": 0}])
+    lz = lz[:5] + struct.pack("<Q", len(raw)) + lz[13:]
+    if not packed.exists() or packed.read_bytes() != lz: packed.write_bytes(lz)
+plain = "".join(chr(i) if 32 <= i < 127 and chr(i) not in '"\\${}' else "\\x%02x" % i for i in range(256))
+marks = [m for m in re.findall(r"\\x..|.", plain)]
+text = '/// SQL for the page, packed. Written by tools/gen_web.py from build/sql.wasm; not part of the repository.\nnamespace server\n\nfn page_sql() -> Vec<u8> { std.slice.to_vec(b"%s") }\n' % "".join(marks[b] for b in lz)
 to = root / "server" / "page.blood"
 if not to.exists() or to.read_bytes() != text.encode(): to.write_bytes(text.encode())
