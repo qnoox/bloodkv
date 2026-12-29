@@ -449,4 +449,5 @@ def test_with_a_real_one():
         p.terminate(); p.wait(); shutil.rmtree(d, ignore_errors=True)
 
 
-main(globals())
+if __name__ == "__main__":
+    main(globals())

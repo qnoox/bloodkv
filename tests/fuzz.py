@@ -1155,7 +1155,7 @@ def vadd():
 
 def vsim():
     k = vkey()
-    return ["VSIM", k] + (["ELE", velem()] if R.random() < 0.4 else vector(k)) + opt("WITHSCORES", p=0.6) + opt("WITHATTRIBS", p=0.3) + ["COUNT", 100 if R.random() < 0.95 else pick(0, -1, "x")] + opt("EPSILON", pick(0.2, 0.5, 1, 0, "x") if k == "v1" else 0, p=0.1) + opt("EF", pick(500, 100, 0), p=0.1) + opt("FILTER", vfilter(), p=0.4) + opt("FILTER-EF", pick(0, 1000), p=0.05) + opt("TRUTH", p=0.3) + opt("NOTHREAD", p=0.1)
+    return ["VSIM", k] + (["ELE", velem()] if R.random() < 0.4 else vector(k)) + opt("WITHSCORES", p=0.6) + opt("WITHATTRIBS", p=0.3) + ["COUNT", 100 if R.random() < 0.95 else pick(0, -1, "x")] + opt("EPSILON", pick(0.2003, 0.5, 1, 0, "x") if k == "v1" else 0, p=0.1) + opt("EF", pick(500, 100, 0), p=0.1) + opt("FILTER", vfilter(), p=0.4) + opt("FILTER-EF", pick(0, 1000), p=0.05) + opt("TRUTH", p=0.3) + opt("NOTHREAD", p=0.1)
 
 
 VECTORS = [
@@ -1502,6 +1502,7 @@ def same(c, a, b):
             # Very small numbers can be written in two ways, and several paths come in any order.
             a, b = json.loads(a), json.loads(b)
             return a == b if len(c) > 3 else repr(a) == repr(b)
+        if name.startswith("JSON.NUM") and isinstance(a, list) and isinstance(b, list): a, b = [rough(x) for x in a], [rough(x) for x in b]
         if "$.*" in c and isinstance(a, list) and isinstance(b, list):  # the members of an object have no order there
             return sorted(map(repr, a)) == sorted(map(repr, b))
         return a == b

@@ -84,7 +84,9 @@ class Writer(threading.Thread):
                 if self.r.random() < 0.05:
                     time.sleep(0.03)
                     d = c.call("debug", "digest")
-                    self.seen.append((time.time_ns() // 1_000_000, d))
+                    t = time.time_ns() // 1_000_000
+                    # What is not on the disk yet when the server gets killed was never there.
+                    if c.call("waitaof", 1, 0, 5000)[0] == 1: self.seen.append((t, d))
                     time.sleep(0.01)
             except (OSError, EOFError): c = None; time.sleep(0.02)
             time.sleep(0.003)

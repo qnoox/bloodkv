@@ -2,6 +2,10 @@
 
 ## Next
 
+- **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
+- **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.
+- When `port` and `tls-port` change places while the server runs, whoever connected at that very moment could be taken for an unencrypted client.
+- Redis asks a replica how far it is with `REPLCONF GETACK`. The answer could be one second late.
 - **Encrypted files.** With `encryption-key-file`, `encryption-key-command` or `BLOODKV_ENCRYPTION_KEY`, everything on the disk is encrypted with AES-256-GCM: log, snapshots, history and therefore backups. Changes that somebody makes to the files are noticed, down to a frame that is missing or in the wrong place. It can be switched on and off for data that is there already, `INFO encryption` says when nothing in the clear is left, and `REKEY` changes the main key while the server runs. `check`, `rewind`, `export` and `restore` take the key from the same settings. It uses the system's OpenSSL, so the static build does not have it. Without a key nothing is different. [How to use it](docs/encryption.md)
 - `bloodkv check`, `rewind` and `export` take `--config`, so they find the folder and the key by themselves.
 - A backup that began a new folder at the destination, and was interrupted before its first snapshot had arrived, could not bring back anything from between that one and the next. Now it goes on with the one it began with.
