@@ -37,7 +37,7 @@
 - **Packages.** Every release comes with a `.deb`, an `.rpm`, a Homebrew formula and [an install script](docs/install.md#without-building), and with packages for Python and JavaScript that have the engine inside.
 - **In the browser, data stays and has a past.** `open({ name: "app" })` keeps everything in IndexedDB, and `HISTORY`, `ASOF` and `REVERT` work there as on the server, also in memory with `history: true`. [How](docs/embedding.md#data-that-survives-a-reload)
 - `examples/embed/bloodkv.py` takes the library that is next to it, not one from the folder where somebody happens to be.
-- The container image is 25 MB instead of 83, and there is one for ARM.
+- The container image is 31 MB instead of 83, and there is one for ARM.
 - `bloodkv cli --alive` for health checks: 0 as soon as the server answers, whatever it says.
 - Built with Blood 0.0.26.
 - **Scripts run side by side.** A script that only touches the keys in `KEYS` no longer stops everything else while it runs. Nothing has to be changed for this. [Which scripts](docs/speed.md#scripts-that-run-side-by-side)
