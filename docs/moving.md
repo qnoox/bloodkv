@@ -71,7 +71,7 @@ What BloodKV held before is gone when it begins to follow, though [`ASOF`](time-
 - **Replicas of BloodKV** can be there from the start, `--replicaof` with its address. So you switch to a pair at once.
 - **Sentinels** of the old server see BloodKV as one more replica, with priority 0. So they never pick it by themselves. If another server takes over there, they tell BloodKV, and it goes on where it was.
 - **After the switch, have them forget it:** `SENTINEL REMOVE name` on each of them. They would take BloodKV for a replica that has lost its way, and make it one again a few seconds later. Between Redis servers that costs everything written since the switch. BloodKV does not let them, and says so in its output, but only you can tell them to stop trying.
-- **A cluster:** BloodKV follows one server at a time, and does not know clusters itself. A cluster with one primary can move like this, one with several cannot.
+- **A cluster:** BloodKV joins it, as a replica of each primary, and then takes over. [How](cluster.md#moving-in-from-a-valkey-or-redis-cluster).
 - **A hosted service** may not allow it. Google Memorystore and Azure Managed Redis, for example, block `PSYNC`. Take a snapshot there, and start with that file, see below.
 
 ## With a file instead

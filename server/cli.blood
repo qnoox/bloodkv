@@ -2,7 +2,7 @@
 namespace server
 
 /// Where a tool connects to, and what its arguments left over.
-struct Remote { host: str, port: u64, user: str, pass: str, db: u64, v2: bool, raw: bool, stdin: bool, alive: bool = false, rest: Vec<str>, armor: Armor = Armor {} }
+struct Remote { host: str, port: u64, user: str, pass: str, db: u64, v2: bool, raw: bool, stdin: bool, alive: bool = false, hop: bool = false, rest: Vec<str>, armor: Armor = Armor {} }
 
 const CLI_HELP: str = "talk to a server
 
@@ -19,6 +19,7 @@ options:
   -a PASSWORD    better: BLOODKV_PASSWORD in the environment
   --user NAME    default by default
   -n DB          which database
+  -c             in a cluster, go to the server that has the key
   -x             read the last argument from standard input
   -2             speak RESP2
   --raw          print values as they are, as when the output is no terminal
@@ -47,6 +48,7 @@ fn read_remote(a: Vec<str>, own: str) -> Remote needs { std.sys.Env, Crypt } fai
             "--raw" => { r.raw = true; continue }
             "--alive" if own == "cli" => { r.alive = true; continue }
             "-x" => { r.stdin = true; continue }
+            "-c" if own == "cli" => { r.hop = true; continue }
             "--tls" => { r.armor.on = true; continue }
             "--insecure" => { r.armor.on = true; r.armor.conf.clients = "no"; continue }
             _ => {}
@@ -199,6 +201,24 @@ fn Link.ask(mut l: Link, a: [Vec<u8>]) -> Vec<u8> needs { Crypt, std.sys.Net } f
     put_request(mut b, a)
     l.send(b)?
     l.hear()?
+}
+
+/// When the answer `x` says that another server of the cluster has the key: goes there and asks again.
+fn Link.hop(mut l: Link, mut r: Remote, a: [Vec<u8>], mut x: Vec<u8>) needs { Crypt, std.sys.Net, std.sys.Unix, std.sys.Dns } fails { engine.Bad } {
+    for _ in 0..16 {
+        let w = line_of(x).split(" ")
+        let ask = x[0] == '-' && w[0] == "ASK"
+        if !r.hop || !(ask || x[0] == '-' && w[0] == "MOVED") { return }
+        if w.len() != 3 { return }
+        let c = w[2].rfind(":") ?? return
+        // Without a name it is the one that we came to, on another port.
+        if c > 0 { r.host = w[2][0..c].clone() }
+        r.port = port_of(w[2][c + 1..w[2].len()].clone())?
+        let old = std.mem.replace(mut l, link(r)?)
+        old.close()
+        if ask { let _ = l.ask([engine.own(b"ASKING")])? }
+        x = l.ask(a)?
+    }
 }
 
 /// Finds the end of a reply that arrives in pieces. `left` counts what open lists still lack.
@@ -360,8 +380,8 @@ pub fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engine.B
     let screen = std.sys.Stdio.is_tty(1)
     let look = Look { color: screen && !r.raw && std.sys.Env.var_non_empty("NO_COLOR").is_none(), raw: r.raw || !screen }
     if r.rest.len() == 0 && !r.stdin {
-        if std.sys.Stdio.is_tty(0) { return prompt(r, look)? }
-        return from_input(r, look)?
+        if std.sys.Stdio.is_tty(0) { return prompt(mut r, look)? }
+        return from_input(mut r, look)?
     }
     let v: Vec<Vec<u8>> = []
     for x in r.rest { v.push(engine.own(x)) }
@@ -375,6 +395,7 @@ pub fn run_cli(a: Vec<str>) -> u8 needs { std.sys.Host, Crypt } fails { engine.B
         l.send(b)?
         loop {
             let x = l.hear()?
+            l.hop(mut r, v, mut x)?
             print_reply(look, x)
             if x[0] == '-' || x[0] == '!' { code = 1 }
             if !goes_on(v) { break }
@@ -404,7 +425,7 @@ fn print_reply(k: Look, x: [u8]) needs { std.sys.Stdio } {
 }
 
 /// Commands from a file or a pipe: whatever lines are there go out together. Ends with 1 when one failed.
-fn from_input(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
+fn from_input(mut r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
     let l = link(r)?
     let code: u8 = 0
     let bad: Option<str> = .None
@@ -425,6 +446,7 @@ fn from_input(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails {
                 if line.len() > 0 && line[0] == '#' { continue }
                 let w = split_words(line) ?? fail engine.Bad { msg: "a quote stays open in line $no" }
                 if w.len() == 0 { continue }
+                if r.hop { let x = l.ask(w)?; l.hop(mut r, w, mut x)?; if x[0] == '-' || x[0] == '!' { code = 1 }; print_reply(look, x); continue }
                 put_request(mut tx, w)
                 sent += 1
             }
@@ -467,7 +489,7 @@ fn Screen.print(s: Screen, d: [u8]) needs { std.sys.Stdio } {
     let _ = try std.sys.Stdio.write_out(o)
 }
 
-fn prompt(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
+fn prompt(mut r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { engine.Bad } {
     let l = link(r)?
     let db = r.db
     let past: Vec<Vec<u8>> = []
@@ -496,7 +518,7 @@ fn prompt(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { eng
         for go in 0..2 {
             let bad = ""
             let from = std.sys.Clock.now()
-            try { l.talk(w, look, s, mut db)? } catch { engine.Bad { msg } => bad = msg.clone() }
+            try { l.talk(mut r, w, look, s, mut db)? } catch { engine.Bad { msg } => bad = msg.clone() }
             if bad.len() == 0 {
                 let ms = (std.sys.Clock.now() - from) / 1_000_000
                 if ms >= 500 { s.print("(${ms / 1000}.${(ms % 1000) / 100} s)\n") }
@@ -518,12 +540,13 @@ fn prompt(r: Remote, look: Look) -> u8 needs { Crypt, std.sys.Host } fails { eng
 }
 
 /// Sends one command and prints what comes back.
-fn Link.talk(mut l: Link, w: [Vec<u8>], look: Look, s: Screen, mut db: u64) needs { Crypt, std.sys.Net, std.sys.Stdio } fails { engine.Bad } {
+fn Link.talk(mut l: Link, mut r: Remote, w: [Vec<u8>], look: Look, s: Screen, mut db: u64) needs { Crypt, std.sys.Host } fails { engine.Bad } {
     let b = std.bytes.Bytes.new()
     put_request(mut b, w)
     l.send(b)?
     loop {
         let x = l.hear()?
+        l.hop(mut r, w, mut x)?
         let o = std.bytes.Bytes.new()
         let at: u64 = 0
         look.show(x, mut at, mut o, 0)

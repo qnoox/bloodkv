@@ -87,7 +87,7 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
 - ✓ P0 Lua scripts (`EVAL`), because BullMQ, Sidekiq and friends need them.
 - ✓ P2 Replication by streaming the log, takeover by command. After 0.1.0.
 - ✓ P2 Takeover by itself, with the protocol of Redis Sentinel. After 0.1.0.
-- Not yet: clustering.
+- ✓ P2 Clusters, with the protocol of Valkey. After 0.1.0.
 
 ## 7. Architecture
 

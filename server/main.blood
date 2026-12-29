@@ -239,6 +239,13 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         assign(mut table, [("dir", dir)], true)?
     }
     let conf = load(table)
+    let mesh: Vec<cluster.Mesh> = []
+    if conf.cluster && !sentinel {
+        if conf.leader.len() > 0 { fail engine.Bad { msg: "replicaof directive not allowed in cluster mode" } }
+        mesh.push(recall(conf, Watch.start().us() / 1000, std.crypto.SipKey.random()?.hash13(b"chance"))?)
+        // Whom to follow is something the cluster knows.
+        if mesh[0].leader() is .Some(x) { set_goal(mut table, x.0, x.1); conf = load(table) }
+    }
     let n = if conf.threads > 0 { conf.threads } else { std.num.clamp(std.os.cpu_count(), 1, 64) }
     let shards = engine.parse_uint(table[find(table, "shards") ?? 0].val) ?? 64
 
@@ -254,6 +261,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
     }
     if conf.sock.len() > 0 { doors.push(Door { spot: Spot { at: conf.sock.clone() }, raw: listen_at(conf.sock, conf.sock_mode)? }) }
     open_doors(conf, mut doors)?
+    let bus = if mesh.len() > 0 { open_bus(conf)? } else { [] }
     if doors.len() == 0 { fail engine.Bad { msg: "nothing to listen on" } }
     let env = s3_env()
     let copied = conf.backup.len() > 0 && !sentinel
@@ -264,6 +272,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
     let clock = Watch.start()
     let db = engine.Db.new(shards, conf.databases, sk, seed)
     let refused = ""
+    if mesh.len() > 0 { db.use_slots() }
     fit_commands(mut db, sentinel)
     for x in extras.names { if !db.rename(x.0, x.1) { refused = "cannot rename the command '${x.0}' to '${x.1}'" } }
     if refused.len() > 0 { db.close(); fail engine.Bad { msg: refused } }
@@ -292,6 +301,8 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         disk: Disk.new()
         pair: Pair.new()
         sentry: Sentry.new(sentinel, move known)
+        circle: Circle.new(move mesh, move bus)
+        ferry: Ferry.new()
         backup: Backup.new(env, if copied { 0 } else { std.u64.MAX })
         seal: Seal.new(main_key)
         vault: std.sync.Mutex.new(Vec.new_linear())
@@ -330,7 +341,7 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         srv.boxes.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(Post { mail: [], asleep: false, bell: Vec.new_linear() })))
         srv.rosters.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new([])))
     }
-    for _ in 0..(n + 7) { // the reactors, the helpers, and one that all may write to
+    for _ in 0..(n + 9) { // the reactors, the helpers, and one that all may write to
         let m: Vec<std.sync.Atomic<u64>> = Vec.with_capacity(M_ALL)
         for _ in 0..M_ALL { m.push_linear(std.sync.Atomic.new(0)) }
         srv.meters.push_linear(move m)
@@ -381,6 +392,10 @@ fn serve_all(args: Vec<str>, sentinel: bool) needs { std.sys.Host, std.tasks.Tas
         let f: std.tasks.Task<(), std.tasks.NoError> = fork { if sentinel { watcher(srv, n + 4) } else { follower(srv, n + 4) } }
         jobs.push_linear(move f)
         let b: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { courier(srv, n + 5) } }
+        let c: std.tasks.Task<(), std.tasks.NoError> = fork { weaver(srv, n + 6) }
+        jobs.push_linear(move c)
+        let m: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { ferry(srv, n + 7) } }
+        jobs.push_linear(move m)
         let slow: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         if sentinel {
             for _ in 0..RUNNERS { let r: std.tasks.Task<(), std.tasks.NoError> = fork { runner(srv, conf.dir) }; slow.push_linear(move r) }
@@ -553,15 +568,45 @@ fn wait_for_end(srv: Server, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { st
     let how: u64 = 0
     loop {
         how = asked(srv, mut cx, sigs)
-        if (how & Q_ABORT) != 0 { go_on(srv) } else if how != 0 && rehearse(srv, how) {
-            let more = if (how & (Q_NOW | Q_FORCE)) != 0 { Q_NOW } else { see_off(srv, mut cx, sigs) }
-            if (more & Q_ABORT) == 0 { how = how | more; break }
+        if (how & Q_ABORT) != 0 || (how != 0 && is_needed(srv, how)) { go_on(srv) } else if how != 0 && rehearse(srv, how) {
+            let more = if (how & Q_NOW) != 0 { Q_NOW } else { see_off(srv, mut cx, sigs) }
+            if (more & Q_ABORT) == 0 { how = how | more; if (how & Q_HAND) != 0 && srv.circle.on { hand_down(srv, mut cx) }; break }
             say("not stopping after all")
             go_on(srv)
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
     }
     how
+}
+
+/// Whether the server is to stop only if the cluster can do without its vote, and it cannot.
+fn is_needed(srv: Server, how: u64) -> bool needs { std.sys.Stdio } {
+    if (how & Q_SAFE) == 0 || !srv.circle.on { return false }
+    let votes = false
+    with_mesh(srv) { mut m => votes = m.votes(cluster.ME) }
+    if !votes { return false }
+    let force = (how & Q_FORCE) != 0
+    complain("This is a voting primary. Shutting down may cause the cluster to go down. ${if force { "Exit anyway" } else { "Can't exit" }}.")
+    !force
+}
+
+/// Has a replica that has everything take our place in the cluster.
+fn hand_down(srv: Server, mut cx: Cx) needs { std.sys.Clock, std.sys.Stdio } {
+    let last = srv.db.newest()
+    let to = cluster.NONE
+    let name = ""
+    if stand(srv) == ALONE { std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { if x.keeps_up() && x.applied >= last { to = x.to; name = "${x.addr}:${x.port}" } } } }
+    if name.len() == 0 { say("Unable to find a replica to perform the auto failover on shutdown."); return }
+    say("Perform auto failover to replica $name on shutdown.")
+    cx.tick()
+    let no = cx.c.now.to_u64() + 1000
+    post(srv, .Bytes, to, message('m', pack_motion(no, [engine.own(b"CLUSTER"), engine.own(b"FAILOVER"), engine.own(b"FORCE")])))
+    for _ in 0..1000 {
+        let heard = true
+        std.sync.Mutex.with(srv.pair.flock) { mut f => for x in f { if x.to == to && x.minded < no { heard = false } } }
+        if heard { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 })
+    }
 }
 
 /// Whether somebody wants the server to stop, and how: Q_... or 0.
@@ -603,7 +648,7 @@ fn see_off(srv: Server, mut cx: Cx, sigs: Vec<std.sys.SignalWatcher>) -> u64 nee
 }
 
 fn Server.close(move srv: Server) needs { store.Files } {
-    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, sentry, backup, seal, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, wide, used, peak, paused, pause_all, quit, closing, stop, ops, tls, doors, .. } = move srv
+    let Server { db, params, ver, users, hub, line, book, texts_full, texts_ver, libs_ver, run, running, put_off, busy, kill, disk, pair, sentry, circle, ferry, backup, seal, vault, boxes, rosters, meters, slow, tally, denied, salt, sweeping, rss, cpu_user, cpu_sys, ringed, pid, durable, ids, clients, waiting, monitors, wide, used, peak, paused, pause_all, quit, closing, stop, ops, tls, doors, .. } = move srv
     let _ = std.sync.Mutex.into_inner(move tls)
     let _ = std.sync.Mutex.into_inner(move doors)
     db.close()
@@ -623,6 +668,8 @@ fn Server.close(move srv: Server) needs { store.Files } {
     disk.close()
     pair.close()
     sentry.close()
+    circle.close()
+    ferry.close()
     backup.close()
     seal.close()
     { let v = std.sync.Mutex.into_inner(move vault); v.drain_with { move x => x.close() } }

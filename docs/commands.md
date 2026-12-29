@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-424 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+427 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -477,6 +477,8 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **OBJECT** | A container for object introspection commands. |
 | **DUMP** key | Returns a serialized representation of the value stored at a key. |
 | **RESTORE** key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] | Creates a key from the serialized representation of a value. |
+| **RESTORE-ASKING** key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ frequency] | The same for a key whose hash slot is moving here. Servers send it to each other. |
+| **MIGRATE** host port &lt;key \| ""&gt; destination-db timeout [COPY] [REPLACE] [AUTH password \| AUTH2 username password] [KEYS key [key ...]] | Moves keys to another server. |
 | **SORT** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] [STORE destination] | Sorts the elements in a list, a set, or a sorted set, optionally storing the result. |
 | **SORT_RO** key [BY pattern] [LIMIT offset count] [GET pattern [GET pattern ...]] [ASC \| DESC] [ALPHA] | Returns the sorted elements of a list, a set, or a sorted set. |
 | **WAIT** numreplicas timeout | Blocks until the asynchronous replication of all preceding write commands sent by the connection is completed. |
@@ -533,6 +535,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **CLIENT** | A container for client connection commands. |
 | **READONLY** | Enables read-only queries for a connection to a Valkey replica node. |
 | **READWRITE** | Enables read-write queries for a connection to a Valkey replica node. |
+| **ASKING** | Says that the next command is about a hash slot that is moving here. |
 
 ## The server
 
@@ -552,7 +555,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **BGREWRITEAOF** | Asynchronously rewrites the append-only file to disk. |
 | **REKEY** | Ends a change of the main key: from then on only the one that the settings name opens the encrypted files. |
 | **LASTSAVE** | Returns the Unix timestamp of the last successful save to disk. |
-| **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
+| **SHUTDOWN** [[NOSAVE \| SAVE] [NOW] [FORCE] [SAFE] [FAILOVER] \| ABORT] | Synchronously saves the database(s) to disk and shuts down the server. |
 | **DEBUG** | A container for debugging commands. |
 | **SLOWLOG** | A container for slow log commands. |
 | **COMMANDLOG** | The logs of commands that took long, asked for much or answered with much. |

@@ -63,7 +63,8 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 |---|---|
 | **Replication** | The same commands and settings: `REPLICAOF`, `FAILOVER`, `ROLE`, `WAIT`, `INFO replication`. BloodKV can [follow Redis and Valkey](moving.md), but not the other way round. [What else is different](replication.md#what-is-different-from-redis). |
 | **Sentinel** | [`bloodkv sentinel`](failover.md), or `--sentinel`, with the same config file, commands and events. It works together with those of Valkey and Redis, on either side. |
-| **Cluster, `MIGRATE`** | Not there yet. `CLUSTER INFO` says that cluster support is off. |
+| **Cluster** | The same settings, commands and protocol between the servers, so both kinds can be in one cluster. A Valkey cannot be the replica of a BloodKV, only the other way round. Not there: `CLUSTER MIGRATESLOTS` and what belongs to it, `CLUSTERSCAN`. [What else is different](cluster.md#what-is-different) |
+| **`MIGRATE`** | Everywhere but in `MULTI` and scripts. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
 | **Modules** | None can be loaded. JSON documents, vector sets and what RedisBloom has are built in: [Bloom and cuckoo filters, counts, top lists, t-digests](building-blocks.md#have-i-seen-this-before), [time series](time-series.md) and [search](search.md), with [some differences](#search). `MODULE LIST` is empty. |
 | **Filters and estimates** | The same answers as RedisBloom, down to its false positives, and the same bytes in `BF.SCANDUMP`, `CF.SCANDUMP` and in .rdb files. Smaller limits: 2 GB for a value, 65,536 rows for `CMS` and `TOPK`, 1,000,000 for the `COMPRESSION` of a t-digest. With `maxmemory`, one that would not fit is refused. The `bf-*` and `cf-*` settings are not there; their defaults apply. Filters written by RedisBloom 1 cannot be read. |

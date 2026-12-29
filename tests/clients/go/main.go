@@ -59,7 +59,60 @@ func watched() {
 	fmt.Printf("go-redis with Sentinels: %d checks\n", checks)
 }
 
+// Keys on several servers: slots move while we count, and then one of the servers is killed.
+func clustered() {
+	ctx, group := context.Background(), os.Getenv("GROUP")
+	var at []string
+	for _, p := range strings.Split(os.Getenv("NODES"), ",") {
+		at = append(at, "127.0.0.1:"+p)
+	}
+	r := redis.NewClusterClient(&redis.ClusterOptions{Addrs: at})
+	count := int64(0)
+	for from := time.Now(); time.Since(from) < 4*time.Second; {
+		count++
+		for i := 0; i < 20; i++ {
+			if n := must(r.Incr(ctx, fmt.Sprintf("c%d", i)).Result()); n != count {
+				eq(n, count)
+			}
+		}
+	}
+	p := r.Pipeline()
+	for i := 0; i < 500; i++ {
+		p.Set(ctx, fmt.Sprintf("k%d", i), i, 0)
+	}
+	eq(len(must(p.Exec(ctx))), 500)
+	eq(must(r.Eval(ctx, "return redis.call('INCRBY', KEYS[1], ARGV[1])", []string{"{t}n"}, 5).Int()), 5)
+	must(r.TxPipelined(ctx, func(p redis.Pipeliner) error { p.Set(ctx, "{t}a", 1, 0); p.Incr(ctx, "{t}a"); return nil }))
+	eq(must(r.Get(ctx, "{t}a").Result()), "2")
+	eq(os.WriteFile(group+"/still", nil, 0o644), nil)
+	for {
+		if _, err := os.Stat(group + "/stopped"); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(500 * time.Millisecond)
+	old := must(r.MasterForKey(ctx, "c0")).Options().Addr
+	pid := must(strconv.Atoi(string(must(os.ReadFile(group + "/" + strings.Split(old, ":")[1] + ".pid")))))
+	eq(must(os.FindProcess(pid)).Kill(), nil)
+	fine := 0
+	for from := time.Now(); fine < 50 && time.Since(from) < 30*time.Second; {
+		if r.Incr(ctx, "c0").Err() == nil {
+			fine++
+		} else {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	eq(fine, 50)
+	eq(must(r.Get(ctx, "c0").Int64()) >= count+50, true)
+	fmt.Printf("go-redis with a cluster: %d checks\n", checks)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "clustered" {
+		clustered()
+		return
+	}
 	if len(os.Args) > 1 {
 		watched()
 		return
