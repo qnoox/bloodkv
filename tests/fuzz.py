@@ -760,10 +760,10 @@ PATTERNS = [lambda: ["JSON.SET", "j%d" % R.randint(0, 4), "$", documents()]] + [
 # Lua programs in which coroutines, pcall, errors and functions that call back are thrown together. `say` notes what
 # happens, `go` continues whatever `c` has, and `tick` ends what would go on for ever or nest metamethods deeper than 64,
 # which only real Lua does. An error that is a table never gets out: Redis 7.0 does not survive that.
-OPENING = """local out, n, a, b, c = {}, 0, 1, 'b', {}
+OPENING = """local out, said, n, a, b, c = {}, 0, 0, 1, 'b', {}
 local function tick() n = n + 1 if n > 55 then error('enough', 0) end end
 local function text(v) local t = type(v) return (t == 'thread' or t == 'function') and t or t == 'table' and 'table '..type(rawget(v, 1))..tostring(rawget(v, 'err')) or tostring(v) end
-local function say(...) if #out > 400 then return end for i = 1, select('#', ...) do out[#out + 1] = text((select(i, ...))) end out[#out + 1] = '|' end
+local function say(...) said = said + 1 if said > 150 then return end for i = 1, select('#', ...) do out[#out + 1] = text((select(i, ...))) end out[#out + 1] = '|' end
 local function go(f, ...) if type(f) == 'thread' then return coroutine.resume(f, ...) end return f(...) end
 local obj = setmetatable({}, {__index = function(t, k) return k end, __add = function(x, y) return type(x)..type(y) end, __call = function(t, ...) return ... end})
 """

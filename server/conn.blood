@@ -196,6 +196,7 @@ pub struct Cx {
     users: Vec<User>
     ver: u64
     argv: Vec<engine.Span>
+    row: Vec<engine.Span> = [] // those of several commands
     limits: engine.Limits
     scripts: Vec<Machine>   // at most one, as with the next: a machine is large, and a row is quick to hand around
     functions: Vec<Machine>
@@ -488,6 +489,7 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
         }
         if v.len() == 0 { continue }
         if cx.c.frozen && held_back(srv, cx, cn, engine.Args { d: rx, v }) { at = from; cn.now.held = true; break }
+        if v.len() > 8 && feed_row(srv, mut cx, mut cn, rx, mut at, mut v) { continue }
         handle(srv, mut cx, mut cn, engine.Args { d: rx, v })
         if cn.parked { at = from; break }
         if cn.blocked || cn.quit { break }
@@ -498,6 +500,93 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
     cx.argv = move v
     cn.now.last = cx.c.now
     cn.publish_info(srv, cx)
+}
+
+const ROW: u64 = 1024 // arguments
+
+/// `MSET` needs many shards at once, which nobody else can have meanwhile. Several of them that arrive
+/// together, `v` being the first, take their shards together. False, and nothing done, where that will not do.
+fn feed_row(srv: Server, mut cx: Cx, mut cn: Conn, rx: std.bytes.Bytes, mut at: u64, mut v: Vec<engine.Span>) -> bool needs { std.sys.Clock, Relief } {
+    if at == rx.len() || !is_mset(srv, rx, v) || !cn.plain(srv, cx) { return false }
+    let all = std.mem.take(mut cx.row)
+    all.clear()
+    let after = at
+    all.append_copy(v)
+    let ends: Vec<u64> = [v.len()]
+    let why = ""
+    while at < rx.len() && all.len() < ROW {
+        let from = at
+        let more = engine.parse(rx, mut at, mut v, cx.limits, mut why) is .Whole && v.len() > 2 && is_mset(srv, rx, v)
+        if !more { at = from; break }
+        all.append_copy(v)
+        ends.push(all.len())
+    }
+    if ends.len() == 1 {
+        at = after
+        v.clear()
+        all.truncate(ends[0])
+        v.append_copy(all)
+        cx.row = move all
+        return false
+    }
+    let on = Vec.filled(srv.db.shards(), false)
+    let from: u64 = 0
+    for to in ends {
+        let i = from + 1
+        while i < to { on[srv.db.shard_of(rx.view_of()[all[i].a..all[i].b])] = true; i += 2 }
+        from = to
+    }
+    let ids: Vec<u64> = []
+    for i in 0..on.len() { if on[i] { ids.push(i) } }
+    let row = srv.db.lookup(rx.view_of()[all[0].a..all[0].b]) ?? 0
+    let sp = engine.spec(row)
+    let mark = cn.o.b.len()
+    cx.c.epoch = 0
+    cx.c.db = cn.db
+    cx.c.v3 = cn.o.v3
+    cx.c.client = cn.to
+    cx.c.still = cn.now.no_touch
+    cx.c.track = false
+    cn.now.cmd = row + 1
+    srv.db.hold(ids) { mut w =>
+        w.row_begin(mut cx.c)
+        let from: u64 = 0
+        let since = cx.clock.us()
+        for to in ends {
+            let a = engine.Args { d: rx, v: all[from..to] }
+            let start = cn.o.b.len()
+            w.run(mut cx.c, sp, a, mut cn.o)
+            let failed = cn.o.b.view_of()[start] == '-'
+            if failed { count_error(srv, mut cx, a, cn.o.b.view_of()[start..cn.o.b.len()]) }
+            let now = cx.clock.us()
+            cn.now.ran += 1
+            ran(srv, cx, cn, row, sp, now - since, failed, a, cn.o.b.len() - start)
+            since = now
+            from = to
+        }
+        w.row_end(mut cx.c)
+    }
+    wrote(srv, mut cx)
+    if cx.c.ready.len() > 0 { serve(srv, mut cx) }
+    if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
+    cn.owe(srv, cx.c.epoch, mark)
+    cx.tick()
+    cx.row = move all
+    true
+}
+
+/// With the right number of arguments, that is.
+fn is_mset(srv: Server, rx: std.bytes.Bytes, v: [engine.Span]) -> bool {
+    v.len() % 2 == 1 && srv.db.lookup(rx.view_of()[v[0].a..v[0].b]) is .Some(r) && engine.spec(r).id == .Mset
+}
+
+/// Whether a command of this client that writes strings can go right ahead: nothing is switched on, under
+/// way or running out that `handle` would have to look at each time.
+fn Conn.plain(cn: Conn, srv: Server, cx: Cx) -> bool {
+    cn.free && cn.authed && !cn.multi && !cn.stray && !cn.led && !cn.now.follower && cn.mute == 0 && cn.caching == 0 && cn.seen == cx.ver
+        && cn.subs.len() + cn.psubs.len() + cn.ssubs.len() == 0 && cx.sha.len() == 0 && !cx.c.frozen
+        && cx.conf.maxmemory == 0 && cx.conf.min_copies == 0 && std.sync.Atomic.load(srv.monitors, .Relaxed) == 0
+        && !no_room(srv, cx) && std.sync.Atomic.load(srv.running, .SeqCst) == 0 && stand(srv) == ALONE
 }
 
 /// Whether CLIENT PAUSE, or a server about to stop or to hand over, holds this command back.
