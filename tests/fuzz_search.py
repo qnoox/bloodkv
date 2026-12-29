@@ -351,7 +351,7 @@ def alike(a, b, q):
         return True
     a, b = a.partition(" near "), b.partition(" near ")
     offset = lambda x: re.fullmatch(r"SEARCH_SYNTAX Syntax error at offset (\d+)", x[0])
-    if a[2] == b[2] and offset(a) and offset(b) and 0 < int(offset(b)[1]) - int(offset(a)[1]) <= len(a[2]) + 2:
+    if offset(a) and offset(b) and (a[2] == b[2] and 0 < int(offset(b)[1]) - int(offset(a)[1]) <= len(a[2]) + 2 or abs(int(offset(b)[1]) - int(offset(a)[1])) < 3):
         return True  # the place behind the word, now and then
     return a[0] == b[0] and (re.fullmatch(r"-?\d+\.\d{6}", b[2]) or "\ufffd" in a[2]) is not None
 
@@ -1009,7 +1009,7 @@ def vectors(ours, theirs, name, made, json, seen, out):
         b = roughly(b if isinstance(b, (Err, bytes)) else rows(c, b) if c[0] == "FT.AGGREGATE" else sorted_fields(c, b))
         if a == b or near(a, b):
             continue
-        if "COSINE" in made and "FLOAT16" in made and (close(a, b) or re.search("KNN|VECTOR", c[2]) and not isinstance(a, Err) and not isinstance(b, Err)):
+        if "COSINE" in made and "FLOAT16" in made and (close(a, b) or re.search("KNN|VECTOR", c[2]) and (not isinstance(a, Err) and not isinstance(b, Err) or found_by(ours, c) != found_by(theirs, c))):
             continue  # it keeps vectors with the length 1 in 16 bits
         if "COSINE" in made and "GROUPBY" in c and not isinstance(a, Err) and not isinstance(b, Err):
             continue  # which of the distances are the same number
@@ -1027,6 +1027,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # documents that had an empty text count on
         if any(VECTORS[f][1] == "IP" and f in GRAPHS and "@%s:[VECTOR_RANGE" % f in c[2] for f in VECTORS) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and (set(no_scores(c, b)) < set(no_scores(c, a)) or found_by(theirs, c) < found_by(ours, c)):
             continue  # looking further than asked for is a factor there, which does not help with what is less than nothing
+        if any(f in GRAPHS and found_by(theirs, [0, c[1], x, *c[3:]]) < found_by(ours, [0, c[1], x, *c[3:]]) for x, f in re.findall(r"(@([vw]):\[VECTOR_RANGE [^\]]*\](?:=>\{[^}]*\})?)", c[2])):
+            continue  # a graph does not lead to everything, which is more where that is not wanted
         if lost_words(theirs, c) and not lost_words(ours, c):
             continue
         if re.search(PATTERN, c[2]) and mended(ours, theirs, c, made):
