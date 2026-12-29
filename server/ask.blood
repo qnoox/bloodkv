@@ -3,7 +3,7 @@ namespace server
 
 /// One that waits for its answer.
 /// With `v3` the answer tells apart what only the newer protocol does, and JSON: numbers, yes and no, what has names.
-pub struct Query { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>>, reads: Option<Vec<Vec<u8>>> }
+pub struct Query { to: u64, v3: bool, db: u64, args: Vec<Vec<u8>>, reads: Option<Vec<Vec<u8>>>, user: str }
 
 /// How many can be answered at the same time. Each uses several threads if that makes it faster.
 pub const ANALYSTS: u64 = 4
@@ -50,7 +50,7 @@ fn send_query(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args) {
     cn.blocked = true
     let to = cn.to
     std.sync.Mutex.with(srv.disk.asking) { mut a => a.waiting.push((to, false)) }
-    let _ = std.sync.Channel.send(srv.disk.queries, Query { to: cn.to, v3: cn.o.v3 || cn.web.len() > 0, db: cn.db, args: move v, reads })
+    let _ = std.sync.Channel.send(srv.disk.queries, Query { to: cn.to, v3: cn.o.v3 || cn.web.len() > 0, db: cn.db, args: move v, reads, user: cn.user.clone() })
 }
 
 /// Answers questions in SQL until the server stops.
@@ -63,9 +63,9 @@ pub fn analyst(srv: Server, id: u64) needs { Abroad, store.Safe, std.tasks.Tasks
         cx.refresh(srv)
         let o = engine.Out.new(q.v3)
         let gate = desk.Gate { root: .Some(cx.conf.sql.dir.clone()), far: cx.conf.sql.buckets, write: cx.conf.sql.write, spare: cx.conf.dir.clone() }
-        provide { desk.Far.Buckets(far) } { ask_sql(srv, cx, q, move gate, mut o) }
+        let safe = ask_sql(srv, mut cx, q, far, move gate, mut o)
         far.rest()
-        post_done(srv, q.to, 0, std.bytes.Bytes.into_vec(move o.b))
+        post_done(srv, q.to, safe, std.bytes.Bytes.into_vec(move o.b))
     }
     far.close()
 }
@@ -119,12 +119,77 @@ fn read_wish(x: std.json.Value) -> desk.Wish fails { tables.Trouble } {
     w
 }
 
-/// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which.
-fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Out) needs { store.Files, std.sys.Clock, std.tasks.Tasks, desk.Far } {
+/// Commands that rows have become. They wait here until everything is known to be fine.
+struct Batched { d: std.bytes.Bytes, n: u64 = 0, most: u64, cuts: Vec<(u64, u64)> = [] }
+
+fn Batched.shared(most: u64) -> std.sync.Shared<std.sync.Mutex<Batched>> { std.sync.Shared.new_mutex(Batched { d: std.bytes.Bytes.new(), most }) }
+fn Batched.taken(move s: std.sync.Shared<std.sync.Mutex<Batched>>) -> Batched {
+    let t = Batched { d: std.bytes.Bytes.new(), most: 0 }
+    std.sync.Shared.with_mutex(s) { mut x => std.mem.swap(mut t, mut x) }
+    std.sync.Shared.release_mutex(move s)
+    t
+}
+
+layer desk.Far.Batched(b: Buckets, t: std.sync.Shared<std.sync.Mutex<Batched>>): desk.Far needs { Abroad } {
+    fn list(under: str) -> Vec<(str, u64)> fails { tables.Trouble } { b.list_far(under)? }
+    fn size(address: str) -> u64 fails { tables.Trouble } { b.size_far(address)? }
+    fn read(address: str, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } { b.read_far(address, at, n, mut out)? }
+    fn put(address: str, path: str) fails { tables.Trouble } { b.put_far(address, path)? }
+    fn tell(commands: [u8], n: u64) fails { tables.Trouble } {
+        let full = std.sync.Shared.with_mutex(t) { mut x => if x.d.len() + commands.len() > x.most { true } else { x.d.push_bytes(commands); x.n += n; x.cuts.push((x.d.len(), n)); false } }
+        if full { fail wrong("Out of Memory Error: these are more keys than one question may write (sql-memory). LIMIT and OFFSET make it several") }
+    }
+}
+
+/// Writes keys on behalf of a user, as if their client had sent these commands. Answers the first thing that went wrong, and which frame of the log has
+/// all of it.
+fn write_keys(srv: Server, mut cx: Cx, q: Query, d: [u8]) -> (str, u64) needs { std.sys.Clock } {
+    let cn = Conn.new(0, 0)
+    cn.authed = true
+    cn.user = q.user.clone()
+    cn.db = q.db
+    cn.talk = .Resp
+    let l = engine.Limits { args: std.i32.MAX.to_u64(), bulk: std.i32.MAX.to_u64(), inline: 65536, guest: false }
+    let v: Vec<engine.Span> = []
+    let at: u64 = 0
+    let bad = ""
+    let safe: u64 = 0
+    while at < d.len() && bad.is_empty() {
+        // One of these threads at a time, and not for long, so that nobody else has to wait.
+        let from = std.sys.Clock.now()
+        let turn = std.sync.Mutex.with(srv.disk.eye) { mut _x =>
+            // A script that is reading must not see this come in.
+            if !enter(srv, cx.id) { return false }
+            cx.refresh(srv)
+            cx.tick()
+            while at < d.len() && bad.is_empty() && std.sys.Clock.now() - from < 3_000_000 {
+                for _ in 0..16 {
+                    let why = ""
+                    if at >= d.len() || !(engine.parse(d, mut at, mut v, l, mut why) is .Whole) { break }
+                    provide { Relief.None } { handle(srv, mut cx, mut cn, engine.Args { d, v }) }
+                    if cn.o.b.len() > 0 && cn.o.b.view_of()[0] == '-' { bad = std.text.from_utf8_lossy(cn.o.b.view_of()[1..cn.o.b.len()]).trim().clone(); break }
+                    if cn.quit { bad = "ERR this user does not exist any more"; break }
+                    cn.o.b.clear()
+                    cn.steps.clear()
+                    safe = std.num.max(safe, cn.hold)
+                }
+            }
+            step_out(srv, cx.id)
+            true
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: if turn { 50_000 } else { 200_000 } })
+    }
+    (bad, safe)
+}
+
+/// Answers a question. All keys that it needs are looked at once, before it is really asked: the first try only finds out which. What it returns is the
+/// frame of the log that has to be safe before anybody hears of it.
+fn ask_sql(srv: Server, mut cx: Cx, q: Query, far: Buckets, move gate: desk.Gate, mut o: engine.Out) -> u64 needs { store.Files, std.sys.Clock, std.tasks.Tasks, Abroad } {
+    let safe: u64 = 0
     let until = if cx.conf.sql.ms == 0 { 0 } else { std.sys.Clock.wall().ns / 1000 + cx.conf.sql.ms * 1000 }
     let room = desk.Room.new(move gate, true)
     room.limit(until)
-    if !set_out(srv, q.to, room) { room.close(); return }
+    if !set_out(srv, q.to, room) { room.close(); return 0 }
     let got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
     let parts: u64 = 0
     let done = try {
@@ -145,10 +210,16 @@ fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Ou
             got = Gathered { fields: [], b: [], n: 0, most: cx.conf.sql.rows, said: false }
             let base = sql.Base.new()
             let cell = std.sync.Mutex.new(move got)
-            let r = try { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Gather(cell) } { base.run(a.text, a.params)? } } }
+            let told = Batched.shared(cx.conf.sql.memory)
+            let r = try { provide { desk.Far.Batched(far, told) } { provide { tables.Files.Disk(room.d) } { provide { sql.Data.Room(room), sql.Answer.Gather(cell) } { base.run(a.text, a.params)? } } } }
             got = std.sync.Mutex.into_inner(move cell)
+            let t = Batched.taken(move told)
             let new = room.wishes()
-            if new.len() == 0 { r?; break }
+            if new.len() == 0 {
+                r?
+                if t.n > 0 { let (bad, frame) = write_keys(srv, mut cx, q, t.d); safe = frame; if bad.len() > 0 { fail wrong(bad) } }
+                break
+            }
             // Now it is known that these are needed, too. Looking at all of them again makes it one moment.
             for w in new { if !desk.known_wish(wishes, w.key) { wishes.push(w.clone()) } }
             room.tidy()
@@ -159,6 +230,7 @@ fn ask_sql(srv: Server, cx: Cx, q: Query, move gate: desk.Gate, mut o: engine.Ou
     arrived(srv, q.to)
     room.tidy()
     room.close()
+    safe
 }
 
 

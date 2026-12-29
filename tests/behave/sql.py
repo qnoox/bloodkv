@@ -85,20 +85,21 @@ def test_one_moment():
     with Server("--threads", "3") as s:
         c = s.conn()
         for i in range(2000): c.call("HSET", "acc:%d" % i, "v", 100)
-        stop, moved = threading.Event(), [0]
-        def move():
+        stop, moved = threading.Event(), [0, 0]
+        def move(k):
             m, i = s.conn(), 0
             while not stop.is_set():
-                m.call("MULTI"); m.call("HINCRBY", "acc:%d" % (i * 7 % 2000), "v", -5); m.call("HINCRBY", "acc:%d" % (i * 13 % 2000), "v", 5); m.call("EXEC"); i += 1
-            moved[0] += i
-        ts = [threading.Thread(target=move) for _ in range(2)]
+                m.call("MULTI"); m.call("HINCRBY", "acc:%d" % (i * 7 % 2000), "v", -5); m.call("HINCRBY", "acc:%d" % (i * 13 % 2000), "v", 5); m.call("EXEC"); i += 1; moved[k] = i
+        ts = [threading.Thread(target=move, args=(k,)) for k in range(2)]
         for t in ts: t.start()
         try:
-            for _ in range(30): eq(ask(c, "SELECT sum(v)::BIGINT, count(*) FROM hashes('acc:*')"), [[200000, 2000]])
+            asked, end = 0, time.time() + 30
+            while (asked < 30 or sum(moved) < 300) and time.time() < end:
+                eq(ask(c, "SELECT sum(v)::BIGINT, count(*) FROM hashes('acc:*')"), [[200000, 2000]]); asked += 1
         finally:
             stop.set()
             for t in ts: t.join()
-        assert moved[0] > 100, moved
+        assert sum(moved) >= 300, moved
 
 
 def test_the_past():
