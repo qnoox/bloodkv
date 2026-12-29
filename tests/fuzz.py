@@ -757,6 +757,139 @@ def documents():
 PATTERNS = [lambda: ["JSON.SET", "j%d" % R.randint(0, 4), "$", documents()]] + [lambda: ["JSON.GET", "j%d" % R.randint(0, 4), "$[?(%s)]" % test()]] * 12
 
 
+# Lua programs in which coroutines, pcall, errors and functions that call back are thrown together. `say` notes what
+# happens, `go` continues whatever `c` has, and `tick` ends what would go on for ever or nest metamethods deeper than 64,
+# which only real Lua does. An error that is a table never gets out: Redis 7.0 does not survive that.
+OPENING = """local out, n, a, b, c = {}, 0, 1, 'b', {}
+local function tick() n = n + 1 if n > 55 then error('enough', 0) end end
+local function text(v) local t = type(v) return (t == 'thread' or t == 'function') and t or t == 'table' and 'table '..type(rawget(v, 1))..tostring(rawget(v, 'err')) or tostring(v) end
+local function say(...) if #out > 400 then return end for i = 1, select('#', ...) do out[#out + 1] = text((select(i, ...))) end out[#out + 1] = '|' end
+local function go(f, ...) if type(f) == 'thread' then return coroutine.resume(f, ...) end return f(...) end
+local obj = setmetatable({}, {__index = function(t, k) return k end, __add = function(x, y) return type(x)..type(y) end, __call = function(t, ...) return ... end})
+"""
+
+
+def lua_value(dots, deep=0):
+    x = R.random()
+    if x < 0.35:
+        return pick("1", "2", "-3.5", "'s'", "nil", "true", "false", "'7'")
+    if x < 0.55:
+        return pick("a", "b", "n", "text(a)", routine())
+    if x < 0.68 and dots:
+        return pick("...", "(...)", "select('#', ...)")
+    if x < 0.8:
+        return "coroutine.yield(%s)" % lua_values(dots, deep + 1) if deep < 2 else "a"
+    if x < 0.85:
+        return pick("coroutine.running()", "type(coroutine.running())", "type(%s)" % routine())
+    if x < 0.9:
+        return "{%s}" % lua_value(dots, deep + 1) if deep < 2 else "b"
+    if x < 0.95:
+        return pick("redis.call('incr', 'n')", "redis.pcall('get', 'n', 1)", "#redis.call('time')", "obj.key", "obj + 1", "obj(2, 3)")
+    return pick("redis.call('no', 1)", "a + 1", "b .. 'x'", "missing", "a.x.y", "coroutine.status(%s)" % routine(), "a < b", "#a")
+
+
+def lua_values(dots, deep=0):
+    return ", ".join(lua_value(dots, deep) for _ in range(R.randint(0, 3)))
+
+
+def lua_call(*parts):
+    return "%s(%s)" % (parts[0], ", ".join(x for x in parts[1:] if x))
+
+
+def routine():
+    return "c[%d]" % R.randint(1, 3)
+
+
+def lua_function(deep):
+    names = pick("...", "...", "a", "b, ...")
+    return "function(%s) tick()\n%s end" % (names, lua_block("..." in names, deep + 1))
+
+
+def lua_statement(dots, deep):
+    x = R.random()
+    v = lambda: lua_values(dots)
+    if deep < 3:
+        if x < 0.16:
+            return "%s = %s" % (routine(), lua_call(pick("coroutine.create", "coroutine.wrap"), lua_function(deep)))
+        if x < 0.22:
+            return "say(%s)" % lua_call("pcall", lua_function(deep), v())
+        if x < 0.27:
+            return "for i = 1, %d do tick()\n%s end" % (R.randint(1, 4), lua_block(dots, deep + 1))
+        if x < 0.31:
+            return "for x, y in %s do tick() say(x, y)\n%s end" % (pick("coroutine.wrap(%s)" % lua_function(deep), lua_function(deep), routine()), lua_block(dots, deep + 1))
+        if x < 0.35:
+            return "if %s then\n%s else\n%s end" % (lua_value(dots), lua_block(dots, deep + 1), lua_block(dots, deep + 1))
+        if x < 0.38:
+            return "say(string.gsub('xyz', '%s', %s))" % (pick(".", "y"), pick("coroutine.wrap(%s)" % lua_function(deep), lua_function(deep), routine()))
+        if x < 0.41:
+            wrapped = "coroutine.wrap(%s)" % lua_function(deep)
+            return "obj = setmetatable({}, {__index = %s, __add = %s, __call = %s})" % (pick(wrapped, lua_function(deep)), lua_function(deep), pick(wrapped, "coroutine.yield", lua_function(deep)))
+        if x < 0.44:
+            return "local f f = %s say(%s)" % (lua_function(deep), lua_call("f", v()))
+        if x < 0.46:
+            # No errors in the second one: it would be called again with them, about 200 times in real Lua.
+            return "say(xpcall(%s, %s))" % (lua_function(deep), pick("coroutine.running", "function(e, ...) say('handler', e, ...) return e, 2 end"))
+        if x < 0.48:
+            return "say(%s)" % lua_call("go", "coroutine.create(%s)" % lua_function(deep), v())
+    if x < 0.66:
+        return "if %s then say(%s) end" % (lambda c: (c, lua_call("go", c, v())))(routine())
+    if x < 0.7:
+        return "say(%s)" % lua_call(pick("coroutine.resume", "coroutine.status", routine()), routine(), v())
+    if x < 0.74:
+        if R.random() < 0.2:
+            return "say(pcall(error, (%s)%s))" % (lua_value(dots), pick("", ", 0", ", 1", ", 2", ", 'x'"))
+        return "say(%s)" % lua_call("pcall", pick(routine(), "coroutine.resume", "coroutine.yield", "coroutine.wrap", "coroutine.status"), v())
+    if x < 0.84:
+        return "say('yield', coroutine.yield(%s))" % v()
+    if x < 0.9:
+        return "%s = %s" % (pick("a", "b"), lua_value(dots))
+    if x < 0.92:
+        return "error(%s)" % pick(lua_value(dots), "'bad'", "'bad', 0", "'bad', 2", "{'t'}")
+    if x < 0.94:
+        return "say(assert(loadstring(%s%s))(%s))" % (pick("'coroutine.yield(...) return 5, ...'", "'error(...)'", "'return ...'", "'local x = ... return x.y.z'", "'x ='"), pick("", ", '=text'"), v())
+    return "say(%s)" % v()
+
+
+def lua_block(dots, deep):
+    lines = [lua_statement(dots, deep) for _ in range(R.randint(1, 3))]
+    if R.random() < 0.5:
+        lines.append("return " + pick(lua_values(dots), "coroutine.yield(%s)" % lua_values(dots), lua_call("go", routine(), lua_values(dots))))
+    return "\n".join(lines)
+
+
+def program():
+    """The main part is a coroutine itself, so it can yield, too. An error ends it, and the next part has its turn."""
+    parts = []
+    for i in range(R.randint(1, 4)):
+        body = "\n".join(lua_statement(True, 0) for _ in range(R.randint(2, 6)))
+        parts.append("local main = coroutine.create(function(...)\n%s end)\nfor i = 1, 9 do say('main', i, coroutine.resume(main, i, 'in')) if coroutine.status(main) == 'dead' then break end end\n" % body)
+    first = "".join("c[%d] = %s\n" % (i, lua_call(pick("coroutine.create", "coroutine.wrap"), lua_function(1))) for i in (1, 2, 3) if R.random() < 0.7)
+    return OPENING + first + "".join(parts) + pick("", "", "local ok, e = pcall(function() return %s end) if type(e) == 'string' then error(e, 0) end\n" % lua_value(False)) + "return out"
+
+
+LUA = [lambda: ["DEL", "n"], lambda: ["EVAL", program(), 0]]
+# Real Lua says which variable it was, except for a few; and what a script is called at the end of a message differs.
+NAMED = re.compile(rb"(?:local|global|field|upvalue|method) '[^']*' \(a (\w+) value\)")
+
+
+# In real Lua these two are the same here: it compares only the third letter of their names.
+UNEQUAL = re.compile(rb"compare (two (thread|string) values|thread with string|string with thread)")
+
+
+def lua_reply(r):
+    if isinstance(r, list):
+        r = [lua_reply(x) for x in r]
+        # When pcall catches a table that is no error of theirs, Redis and Valkey add one more value: a nil, mostly.
+        return [x for i, x in enumerate(r) if not (x != b"|" and i > 1 and r[i - 2] == b"false" and bytes(r[i - 1]).startswith(b"table "))]
+    if isinstance(r, Err):
+        return ["error", re.sub(rb" script: .*", b"", lua_reply(str(r).encode())).replace(b"Redis command", b"command")]
+    if not isinstance(r, bytes):
+        return r
+    r = re.sub(rb"(table|function|thread): (0x\w+|<opaque>)|unknown error", lambda m: m[1] or b"table", r)
+    r = re.sub(rb"to '[^']*' \(", b"to '?' (", NAMED.sub(rb"a \1 value", UNEQUAL.sub(b"compare", r)))
+    return r.replace(b"Redis command", b"command")
+
+
 def in_multi():
     return ["MULTI"], [f() for f in rep(lambda: R.choice(R.choice(FAMILIES)), 1, 4)]
 
@@ -1095,6 +1228,7 @@ FAMILY["acl"] = ACL  # by itself only: it has no keys
 FAMILY["filters"], FAMILY["sketches"], FAMILY["digests"] = FILTERS, SKETCHES, DIGESTS  # only next to a server that has the RedisBloom module
 ESTIMATES = ("filters", "sketches", "digests")
 FAMILY["patterns"] = PATTERNS  # regular expressions in JSON paths, next to a server that has the RedisJSON module
+FAMILY["lua"] = LUA  # by itself only: more programs that way
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
 PAIRED = {"HGETALL"}
@@ -1220,6 +1354,8 @@ def same(c, a, b):
     name = str(c[0]).upper()
     if isinstance(c, Script) and isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(in_script(x, p, q) for x, p, q in zip(c.inner, a, b))
+    if name == "EVAL" and not isinstance(c, Script):
+        return lua_reply(a) == lua_reply(b)
     if name == "SORT" and PICKY and isinstance(a, list) and b == "ERR One or more scores can't be converted into double":
         return True
     if apart(c, a, b) if IS_REDIS else not loose_words and wording(name, a, b):
@@ -1230,6 +1366,8 @@ def same(c, a, b):
     if name.startswith("JSON."):
         if isinstance(a, Err) and isinstance(b, Err):
             return True  # theirs come in several wordings, depending on the version
+        if name == "JSON.GET" and isinstance(a, Err) and isinstance(b, bytes):
+            return "property of characters" in a  # which we do not know, and there finds nothing
         if name == "JSON.SET" and "NX" in c and a is None and isinstance(b, Err):
             return True  # there is something already, and the path may lead to several places
         if name == "JSON.DEBUG":
@@ -1253,9 +1391,6 @@ def same(c, a, b):
         return a == b or (a > 0 and b > 0 and abs(a - b) <= (1 if name == "TTL" else 1500))
     if name == "XPENDING" and isinstance(a, list) and isinstance(b, list) and len(c) > 4:
         return [[x[0], x[1], x[3]] for x in a] == [[x[0], x[1], x[3]] for x in b]
-    if name == "JSON.GET" and isinstance(b, bytes):
-        # Where we say that we do not know a property, the other finds nothing.
-        return json.loads(a) == json.loads(b) if isinstance(a, bytes) else "property of characters" in str(a)
     if name == "ACL":
         return (a == "OK") == (b == "OK")
     if name == "COMMAND":
@@ -1348,7 +1483,7 @@ def worker(db, a, out):
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
         # Valkey tells nobody of a key that BITFIELD made for a number that then did not fit.
         if ears and to_the_letter: batch = [c for c in batch if c[0] != "BITFIELD" or "FAIL" not in c]
-        if R.random() < 0.2 and a.only not in ("acl", "patterns"):
+        if R.random() < 0.2 and a.only not in ("acl", "patterns", "lua"):
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
         told = None
         if ears: ra, rb, told = listened(ours, theirs, ears, batch)
@@ -1389,7 +1524,7 @@ def worker(db, a, out):
                     out.put((seed, n, ["moved", k, off[0]], off[1], off[2], related(log, ["", k])))
             if len(seen) >= a.most:
                 break
-        elif R.random() < a.check and a.only not in ("acl", "patterns"):
+        elif R.random() < a.check and a.only not in ("acl", "patterns", "lua"):
             for kind in "shlzexgp":
                 for j in range(5):
                     k = "%s%d" % (kind, j)
@@ -1494,6 +1629,8 @@ def moved(ours, theirs, k):
 
 
 def related(hist, c):
+    if c[0] == "EVAL" and not isinstance(c, Script):
+        return []
     said = [x for x in hist if x[0] == "HELLO"][-1:]
     return said + [x for x in about_keys(hist, c) if x not in said]
 

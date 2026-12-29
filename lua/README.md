@@ -84,10 +84,10 @@ results; `Vm.run_all` and `Vm.run_all_with_host` convert every result.
   `pcall`, and `xpcall`.
 - Standard libraries: base (`type`, `tostring`, `tonumber`, `next`, `pairs`, `ipairs`, `select`,
   `unpack`, `rawget`, `rawset`, `rawequal`, `getmetatable`, `setmetatable`, `assert`, `error`,
-  `pcall`, `xpcall`, `print`, `collectgarbage`), `table`, `string` (including `format`,
-  linear-time KMP plain `find`, and Lua patterns with `%f[set]` frontier patterns), `math` (with
-  bit-exact `fmod`, single-rounding `ldexp`, and deterministic `Vm.set_seed`), and `bit` (Lua
-  BitOp).
+  `pcall`, `xpcall`, `loadstring`, `load`, `print`, `collectgarbage`), `coroutine`, `table`,
+  `string` (including `format`, linear-time KMP plain `find`, and Lua patterns with `%f[set]`
+  frontier patterns), `math` (with bit-exact `fmod`, single-rounding `ldexp`, and deterministic
+  `Vm.set_seed`), and `bit` (Lua BitOp).
 - Sandboxing: bounded execution steps, call depth (plus a fixed hard cap of 64 on native re-entry
   frames such as nested `pcall` or metamethods), table count, and allocation-bounded tracked memory
   via `Limits`. `compile` runs with a fresh shared lex+parse `Budget`, and execution runs with a
@@ -99,10 +99,16 @@ results; `Vm.run_all` and `Vm.run_all_with_host` convert every result.
 
 ## Known gaps and Lua 5.1 differences
 
-- Coroutines (`coroutine.*`), `setfenv` / `getfenv`, userdata, weak tables (`__mode`), and
-  finalizers (`__gc`) are not implemented.
-- `io`, `os`, `debug`, `package`, `dofile`, `loadfile`, `load`, and `loadstring` are intentionally
-  omitted to keep the package `caps: []` and sandboxed.
+- `setfenv` / `getfenv`, userdata, weak tables (`__mode`), and finalizers (`__gc`) are not
+  implemented.
+- `io`, `os`, `debug`, `package`, `dofile`, `loadfile`, and `string.dump` are intentionally omitted
+  to keep the package `caps: []` and sandboxed. `loadstring` and `load` take text only: compiled
+  code is refused, so nothing but the compiler ever makes code. What they compile counts towards
+  the memory and the steps of the running script and is freed with the last function made from it.
+- As in Lua 5.1, a coroutine can yield from any depth of Lua calls, but not out of a metamethod,
+  the iterator of a `for` loop, or a function called by a built-in one such as `pcall`,
+  `table.sort` or `string.gsub`: `attempt to yield across metamethod/C-call boundary`. About 200
+  coroutines can have resumed one another; the next one gets `C stack overflow`.
 - Memory is charged on allocation. Temporary buffers (`table.sort`, `table.concat`,
   `string.format`, `string.gsub`, `print`, plain `string.find`, call arg/result vectors, and
   per-frame varargs) are refunded on exit, and deleted table tombstones are compacted on rehash
@@ -116,9 +122,8 @@ results; `Vm.run_all` and `Vm.run_all_with_host` convert every result.
   subnormals) and zero-pads beyond that. `%s` calls `tostring` (matching Lua 5.2+ convenience) and
   `string.gsub` rejects a lone trailing `%` in replacement strings.
 - `table.insert` and `table.remove` validate integer position bounds strictly (rather than writing
-  to arbitrary indices). `error(msg, level)` ignores `level` and does not prepend file/line
-  prefixes. `assert()` raises `bad argument #1 to 'assert' (value expected)`, `assert(false, nil)`
-  defaults to `assertion failed!`, and `assert(false, obj)` forwards non-string error objects
-  unchanged (rather than requiring a string as in Lua 5.1). Uncaught error messages (including
+  to arbitrary indices). `error(msg, level)` prepends the chunk name and the line only if the VM was
+  given a name for its chunks. `assert()` raises `bad argument #1 to 'assert' (value expected)`, and
+  `assert(false, nil)` defaults to `assertion failed!`. Uncaught error messages (including
   host-provided `ErrorKind.Limit` messages) are decoded to valid UTF-8 truncated to at most 4 KiB
   (or `max_mem_bytes / 3`, floored at 128 bytes) without splitting multi-byte scalars.

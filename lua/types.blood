@@ -76,6 +76,7 @@ pub enum Value {
     Str(Vec<u8>)
     Table(Vec<Entry>)
     Function
+    Thread
     /// The value behind `cjson.null`: equal only to itself, and true.
     Null
 }
@@ -103,6 +104,7 @@ impl std.Eq for Value {
                 }
             },
             .Function => b is .Function,
+            .Thread => b is .Thread,
             .Null => b is .Null,
         }
     }
@@ -182,6 +184,7 @@ pub fn Value.type_name(v: Value) -> str {
         .Str(_) => "string",
         .Table(_) => "table",
         .Function => "function",
+        .Thread => "thread",
         .Null => "userdata",
     }
 }
@@ -349,6 +352,8 @@ priv enum BaseFn {
     Xpcall
     Print
     CollectGarbage
+    LoadString
+    Load
     HostCall
     Null
 }
@@ -427,12 +432,25 @@ priv enum BitFn {
 }
 
 @derive(Copy, Eq)
+priv enum CoFn {
+    Create
+    Resume
+    Running
+    Status
+    Wrap
+    Yield
+    /// A function that `wrap` has made; its upvalue is the coroutine.
+    Wrapped
+}
+
+@derive(Copy, Eq)
 priv enum Native {
     Base(BaseFn)
     Table(TableFn)
     String(StringFn)
     Math(MathFn)
     Bit(BitFn)
+    Co(CoFn)
 }
 
 @derive(Copy, Eq)
@@ -442,6 +460,7 @@ priv enum BuiltinModule {
     String
     Math
     Bit
+    Coroutine
     Internal
 }
 
@@ -469,6 +488,8 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Xpcall => (.Base, "xpcall"),
             .Print => (.Base, "print"),
             .CollectGarbage => (.Base, "collectgarbage"),
+            .LoadString => (.Base, "loadstring"),
+            .Load => (.Base, "load"),
             .HostCall => (.Internal, "host"),
             .Null => (.Internal, "null"),
         },
@@ -537,6 +558,15 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Ror => "ror",
             .Bswap => "bswap",
         }),
+        .Co(f) => match f {
+            .Create => (.Coroutine, "create"),
+            .Resume => (.Coroutine, "resume"),
+            .Running => (.Coroutine, "running"),
+            .Status => (.Coroutine, "status"),
+            .Wrap => (.Coroutine, "wrap"),
+            .Yield => (.Coroutine, "yield"),
+            .Wrapped => (.Internal, "coroutine.wrapped"),
+        },
     }
 }
 
@@ -548,6 +578,7 @@ priv fn native_name(n: Native) -> str {
         .String => "string.${leaf}",
         .Math => "math.${leaf}",
         .Bit => "bit.${leaf}",
+        .Coroutine => "coroutine.${leaf}",
     }
 }
 
@@ -558,6 +589,7 @@ priv fn registered_builtins() -> Vec<Native> {
         .Base(.Ipairs), .Base(.Select), .Base(.Unpack), .Base(.RawGet), .Base(.RawSet),
         .Base(.RawEqual), .Base(.GetMetatable), .Base(.SetMetatable), .Base(.Assert),
         .Base(.Error), .Base(.Pcall), .Base(.Xpcall), .Base(.Print), .Base(.CollectGarbage),
+        .Base(.LoadString), .Base(.Load),
         .Table(.Insert), .Table(.Remove), .Table(.Concat), .Table(.Sort), .Table(.Maxn),
         .Table(.Getn),
         .String(.Byte), .String(.Char), .String(.Len), .String(.Sub), .String(.Rep),
@@ -570,6 +602,7 @@ priv fn registered_builtins() -> Vec<Native> {
         .Math(.RandomSeed),
         .Bit(.ToBit), .Bit(.ToHex), .Bit(.Bnot), .Bit(.Band), .Bit(.Bor), .Bit(.Bxor),
         .Bit(.Lshift), .Bit(.Rshift), .Bit(.Arshift), .Bit(.Rol), .Bit(.Ror), .Bit(.Bswap),
+        .Co(.Create), .Co(.Resume), .Co(.Running), .Co(.Status), .Co(.Wrap), .Co(.Yield),
     ]
 }
 
@@ -581,6 +614,7 @@ priv enum Val {
     Str(u32)
     Table(u32)
     Closure(u32)
+    Thread(u32)
     Native(Native)
 }
 
@@ -591,6 +625,7 @@ priv enum Key {
     Str(u32)
     Table(u32)
     Closure(u32)
+    Thread(u32)
     Native(Native)
 }
 
@@ -651,6 +686,7 @@ priv fn module_tag(m: BuiltinModule) -> u64 {
         .Math => 4,
         .Bit => 5,
         .Internal => 6,
+        .Coroutine => 7,
     }
 }
 
@@ -661,6 +697,7 @@ priv fn hash_key(sip: std.crypto.SipKey, k: Key) -> u64 {
         .Str(x) => hash_tagged_u64(sip, 3, x.to_u64()),
         .Table(x) => hash_tagged_u64(sip, 4, x.to_u64()),
         .Closure(x) => hash_tagged_u64(sip, 5, x.to_u64()),
+        .Thread(x) => hash_tagged_u64(sip, 7, x.to_u64()),
         .Native(n) => {
             let (m, leaf) = native_info(n)
             hash_tagged_u64(sip, 6, sip.hash13(leaf) ^ (module_tag(m) << 56))
@@ -771,6 +808,8 @@ priv enum Op {
     ForLoop { base: u16, off: i32 }
     TForCall { base: u16, nvars: u16 }
     TForLoop { base: u16, off: i32 }
+    /// The function of a coroutine has returned.
+    CoEnd
 }
 
 priv struct Proto {
@@ -792,6 +831,8 @@ priv struct LoadedProto {
     pub consts: Vec<Val>
     pub upvals: Vec<UpvalDesc>
     pub lines: Vec<u32>
+    /// The name that `loadstring` was given, for messages; other code goes by the name of the machine.
+    pub source: Option<u32>
 }
 
 priv struct CallFrame {
@@ -1131,6 +1172,7 @@ priv fn value_type_name(v: Val) -> str {
         .Table(_) => "table",
         .Native(.Base(.Null)) => "userdata",
         .Closure(_) | .Native(_) => "function",
+        .Thread(_) => "thread",
     }
 }
 
@@ -1142,6 +1184,7 @@ priv fn values_rawequal(a: Val, b: Val) -> bool {
         .Str(x) => if b is .Str(y) { x == y } else { false },
         .Table(x) => if b is .Table(y) { x == y } else { false },
         .Closure(x) => if b is .Closure(y) { x == y } else { false },
+        .Thread(x) => if b is .Thread(y) { x == y } else { false },
         .Native(x) => if b is .Native(y) { x == y } else { false },
     }
 }
@@ -1158,6 +1201,7 @@ priv fn Val.to_key(v: Val) -> Option<Key> {
         .Str(id) => .Some(.Str(id)),
         .Table(t) => .Some(.Table(t)),
         .Closure(c) => .Some(.Closure(c)),
+        .Thread(c) => .Some(.Thread(c)),
         .Native(n) => .Some(.Native(n)),
     }
 }
@@ -1169,6 +1213,7 @@ priv fn key_to_value(k: Key) -> Val {
         .Str(id) => .Str(id),
         .Table(t) => .Table(t),
         .Closure(c) => .Closure(c),
+        .Thread(c) => .Thread(c),
         .Native(n) => .Native(n),
     }
 }

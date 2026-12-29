@@ -16,6 +16,9 @@
 - Who read what of a stream no longer makes a client's copy stale, and no `WATCH` fails for it.
 - What a transaction reads after `CLIENT TRACKING ON` in it, and what `XREAD BLOCK` waited for, is kept track of. Subscriptions change with `HELLO` to the other version of the protocol.
 - `BLMOVE` waits for its source only: a change at the destination no longer ends the wait with an error.
+- **Coroutines in scripts**, and `loadstring` and `load`. `coroutine.create`, `resume`, `yield`, `status`, `wrap` and `running` work as in Redis, error messages included. A script made up from text counts like any other: `SCRIPT KILL`, the memory limit and the ban on globals hold in it, too. Compiled code is refused. [Details](docs/compatibility.md)
+- Errors in scripts say what they say in Redis in more cases: `error` and `assert` put the line in front, a call that goes over several lines counts for its first one, and `syntax error near 'x'` names the place. `pcall` of a function that returns nothing gives `true` and no more; before, there was a `nil` after it.
+- `pcall` in scripts takes a third less time. Loops over `pairs`, metatables and `table.sort` with a function of your own are quicker, too.
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
 - `master_link_status` could say `up` a moment before the last change from before a break was there: right after `REPLICAOF`, when it still spoke of the old connection, or if the machine was very busy when the server started.
 - A replica that is still loading refuses changes with `READONLY`, not `LOADING`, as Redis does.
