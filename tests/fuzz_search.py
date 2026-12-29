@@ -634,6 +634,8 @@ def odd_order(conn, c):
     for i in range(3, len(c) - 3):
         if c[i] == "APPLY" and c[i + 1] in many:
             many.add("@" + str(c[i + 3]))
+        if c[i] in ("APPLY", "FILTER") and c[i + 1] not in many and many & set(re.findall(r"@\w+", str(c[i + 1]))):
+            return True  # which of a list comes first counts there
     groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
     keys = {str(x)[1:] for i in groups for x in c[i + 2:i + 2 + int(c[i + 1])]}
     if groups and {"LIMIT", "SORTBY"} & set(map(str, c[groups[0]:])) and any(c[i] == "APPLY" and c[i + 2] == "AS" and c[i + 3] in keys for i in range(groups[0], len(c) - 3)):
