@@ -298,6 +298,14 @@ def a_set(conn, c):
     return {d["id"] for d in r["results"]} if isinstance(r, dict) else set(r[1::2]) if isinstance(r, list) else None
 
 
+def whole(conn, c):
+    """Every document that is found, without asking for scores."""
+    q = scored(c)
+    q.remove("WITHSCORES")
+    r = conn.call(*q)
+    return {d["id"] for d in r["results"]} if isinstance(r, dict) else set(r[1:]) if isinstance(r, list) else None
+
+
 def as_far(ours, theirs, c):
     """Whether both find the same with the same distances, but for the last digits, when nothing is left out."""
     i = c.index("LIMIT")
@@ -1112,7 +1120,7 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue
                 if (str(c[2]).count("~") > 1 or '""' in str(c[2]) or "~" in str(c[2]) and ("$weight" in str(c) or "ismissing" in str(c))) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c) is not None:
                     continue  # `~~a` is worth something where there is no `a`, and more of the kind; documents that had an empty text count on
-                if json and lists(theirs, c) and a_set(ours, c) == a_set(theirs, c):
+                if json and lists(theirs, c) and whole(ours, c) == whole(theirs, c):
                     continue  # lists and texts in the field that is sorted by are in no order there
                 if str(b) == "Error converting string":
                     continue  # it cannot sort by a field that is a number in one document and a text in the other

@@ -108,7 +108,8 @@ fuzz() {
   if [ -n "${SEARCH:-}" ]; then
     # With a server of its own on both sides: an index is only in database 0.
     local search d e; read -r -a search <<< "$SEARCH"; d=$(port); e=$(port)
-    "$bin" --port "$e" --dir "$(mktemp -d)" --enable-debug-command yes --appendonly no > "$out/fuzz-search-ours.txt" 2>&1 & local mine=$!
+    # Few shards: with one of the 64 for every document a mistake in choosing the best few of a shard went unseen.
+    "$bin" --port "$e" --dir "$(mktemp -d)" --shards 2 --enable-debug-command yes --appendonly no > "$out/fuzz-search-ours.txt" 2>&1 & local mine=$!
     "${search[0]}" --port "$d" --save '' --enable-debug-command local --loadmodule "${search[2]}" --loadmodule "${search[1]}" > "$out/fuzz-search-theirs.txt" 2>&1 & local searched=$!
     sleep 2
     printf '%-8s ' search; file fuzz-search python3 tests/fuzz.py "$e" "$d" --seconds "$(( ${SECONDS_EACH:-10} * 3 ))" --workers 1 --db 0 --only search || r=1
