@@ -69,7 +69,7 @@ def real(con, text):
             r = con.execute(text)
             d = r.description or []
             a.names, a.types = [x[0] for x in d], [str(x[1]) for x in d]
-            a.rows = [tuple(None if x is None else str(x) for x in y) for y in r.fetchall()] if d else []
+            a.rows = [tuple(None if x is None else str(x).lower() if isinstance(x, bool) else str(x) for x in y) for y in r.fetchall()] if d else []
             if a.names == ["Count"]:
                 a.count = int(a.rows[0][0]) if a.rows else -1
                 a.names, a.types, a.rows = [], [], []
