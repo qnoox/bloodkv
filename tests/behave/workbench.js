@@ -34,7 +34,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT s.land, count(*) AS n FROM 'sales.csv' s JOIN hashes('user:*') u ON u.land = s.land GROUP BY ALL ORDER BY 1", "3 rows");
   eq((await cells()).map((r) => r[1]), ["16670", "16670", "16660"], "a file and live keys in one question");
   await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["49"]], "keys alone");
-  await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "3 rows");
+  await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "1 row"); await shows( [["3"]], "and says how many");
   eq(await cmd("HGETALL", "land:fr"), ["n", "1667", "t", "ü"], "a file becomes keys");
   await run("COPY (SELECT 1 AS id) TO hashes('no key')"); await p.locator("#b-got", { hasText: "every row needs a key of its own" }).waitFor(); checks.push("and says why when it cannot");
 
