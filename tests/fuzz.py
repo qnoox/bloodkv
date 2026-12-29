@@ -516,6 +516,60 @@ def in_multi():
 
 FAMILY = {"strings": STRINGS, "bits": BITS, "lists": LISTS, "hashes": HASHES, "sets": SETS, "zsets": ZSETS, "generic": GENERIC, "streams": STREAMS, "geo": GEO, "hll": HLL, "small": SMALL + SMALL_SETS + SMALL_LISTS + SMALL_ZSETS}
 FAMILIES = list(FAMILY.values())
+
+
+class Script(list):
+    """A command that runs a script, which answers with what `inner` answers."""
+
+
+SCRIPTS = []  # those sent before: one that is known already may be run in another way
+
+
+def script():
+    """A program that calls some random commands, most of the time with names from KEYS."""
+    if SCRIPTS and R.random() < 0.6:
+        src, inner, keys, args = R.choice(SCRIPTS)
+        return bind(src, inner, keys, args)
+    fam = FAMILY[pick("strings", "lists", "hashes", "sets", "zsets", "bits", "generic", "streams")]
+    lines, inner, keys, args = ["local r = {}"], [], [], []
+
+    def word(x):
+        if isinstance(x, str) and len(x) == 2 and x[1].isdigit() and x[0].isalpha() and R.random() < 0.96:
+            keys.append(x)
+            return "KEYS[%d]" % len(keys)
+        if isinstance(x, str) and x.isalnum() and not x.isdigit() and R.random() < 0.8: return "'%s'" % x
+        args.append(x)
+        return "ARGV[%d]" % len(args)
+
+    def call(c): return "redis.%s('%s'%s)" % (pick("pcall", "pcall", "pcall", "call"), c[0], "".join(", " + word(x) for x in c[1:]))
+
+    for i in range(1, R.randint(1, 5) + 1):
+        c = R.choice(fam)()
+        # Ranges by name mean nothing for a sorted set with several scores, which another key may well be.
+        if len(c) < 2 or c[0] == "MULTI" or "LEX" in c[0] or "BYLEX" in c: continue
+        n = len(inner) + 1
+        if R.random() < 0.15:
+            a, b = call(c), call(next((d for d in (R.choice(fam)() for _ in range(30)) if d[0] == c[0] and len(d) == len(c)), c))
+            lines.append("if redis.call('exists', %s) == 1 then r[%d] = %s else r[%d] = %s end" % (word("s1"), n, a, n, b))
+        elif R.random() < 0.1: lines.append("local k = %s for i = 1, 3 do r[%d] = redis.pcall('%s', k%s) end" % (word("s1"), n, c[0], "".join(", " + word(x) for x in c[2:])))
+        elif R.random() < 0.1: lines.append("for _, k in ipairs(KEYS) do r[%d] = redis.pcall('%s', k%s) end" % (n, c[0], "".join(", " + word(x) for x in c[2:])))
+        else: lines.append("r[%d] = %s" % (n, call(c)))
+        lines.append("if r[%d] == nil then r[%d] = 'nil' end" % (n, n))
+        inner.append(c)
+    lines.append("return r")
+    p = "\n".join(lines), inner, keys, args
+    if len(SCRIPTS) >= 50: SCRIPTS.pop(0)
+    SCRIPTS.append(p)
+    return bind(*p)
+
+
+def bind(src, inner, keys, args):
+    c = Script(["EVAL", src, len(keys), *keys, *args])
+    c.inner = inner
+    return c
+
+
+FAMILY["scripts"] = [script]
 FAMILY["acl"] = ACL  # by itself only: it has no keys
 
 UNORDERED = {"SMEMBERS", "SINTER", "SUNION", "SDIFF", "HKEYS", "HVALS", "KEYS", "SRANDMEMBER", "SPOP", "ZRANDMEMBER", "HRANDFIELD"}
@@ -577,8 +631,10 @@ def number(x):
 
 def same(c, a, b):
     name = str(c[0]).upper()
+    if isinstance(c, Script) and isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(in_script(x, p, q) for x, p, q in zip(c.inner, a, b))
     if isinstance(a, Err) and isinstance(b, Err):
-        if a == b:
+        if a == b or (isinstance(c, Script) and a.split(", on ")[-1] == b.split(", on ")[-1]):
             return True
         return a.split(" ")[0] == b.split(" ")[0] and (loose_words or (name, str(b)[:40]) in WORDING)
     if name in ("TTL", "PTTL") and isinstance(a, int) and isinstance(b, int):
@@ -592,6 +648,20 @@ def same(c, a, b):
     if name == "XINFO" and isinstance(a, list) and isinstance(b, list):
         return xinfo(a) == xinfo(b)
     return norm(c, a) == norm(c, b)
+
+
+def in_script(c, a, b):
+    """A key of another type can be one of several things that are wrong, and each server looks in its own order."""
+    # What comes from a set is in no order, and a zero byte ends a text there, so that several are the same.
+    if c[0] == "SORT" and isinstance(a, list) and isinstance(b, list): return len(a) == len(b) and ("LIMIT" in c or sorted(a, key=repr) == sorted(b, key=repr))
+    if "EXPIRE" in c[0] and c[-1] in ("GT", "LT"): return True  # than a time that was set in the same millisecond, or not
+    return same(c, a, b) or (isinstance(a, Err) and isinstance(b, Err)) or [str(x) for x in c[:2]] == ["OBJECT", "REFCOUNT"] or norm(c, plain(a)) == norm(c, plain(b))
+
+
+def plain(r):
+    """Numbers by value. The largest one of all comes out of a script as the smallest, there and on this kind of machine."""
+    if isinstance(r, list): return [plain(x) for x in r]
+    return (1 << 63) - 1 if r == -1 << 63 else number(r)
 
 
 def about(x):

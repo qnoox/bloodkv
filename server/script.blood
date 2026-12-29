@@ -10,6 +10,9 @@ const F_ALLOW_STALE: u64 = 4
 const F_NO_CLUSTER: u64 = 8
 const F_CROSS: u64 = 16
 const F_PLAIN: u64 = 32 // no `#!lua` line: the rules of old
+// Not flags of the script, but what a machine knows about it.
+const KNOWN: u64 = 64
+const STAYS: u64 = 128  // touches its keys only, see reach.blood
 const FLAG_NAMES: [str; 5] = ["no-writes", "allow-oom", "allow-stale", "no-cluster", "allow-cross-slot-keys"]
 
 /// What every thread's machines are built from.
@@ -163,6 +166,7 @@ struct Job {
     said: str
     function: bool
     bare: bool     // `said` stands on its own, without a line number
+    stays: bool    // holds the shards of its keys only, next to others that run
 }
 
 priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Vec<Job>>): lua.Host needs { std.sys.Clock, Relief } {
@@ -197,6 +201,7 @@ fn pulse(srv: Server, mut j: Job) -> bool needs { std.sys.Clock, Relief } {
         return true
     }
     if std.sync.Atomic.load(srv.closing, .Relaxed) >= 2 || std.sync.Atomic.load(srv.stop, .Relaxed) != 0 { j.said = "The server is shutting down."; return false }
+    if j.stays { return true }
     if !j.wrote && std.sync.Atomic.load(srv.kill, .Relaxed) != 0 { j.said = "Script killed by user with ${if j.function { "FUNCTION" } else { "SCRIPT" }} KILL."; j.bare = true; return false }
     if !j.slow && j.cx.conf.busy_ms > 0 && ms >= j.cx.conf.busy_ms { j.slow = true; std.sync.Mutex.with(srv.run) { mut r => r.wrote = j.wrote }; std.sync.Atomic.store(srv.busy, 1, .Release) }
     if j.slow { let us = j.cx.clock.us(); if us - j.eased > 1000 { Relief.ease(); j.eased = j.cx.clock.us() } }
@@ -386,6 +391,7 @@ fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.
             if (sp.flags & engine.W) != 0 && !j.wrote && no_room(srv, j.cx) { return turn_down(srv, mut j, row, room_text(srv)) }
             if j.tight && !j.wrote && (sp.flags & engine.OOM) != 0 { return turn_down(srv, mut j, row, OOM_MSG) }
             if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
+            if j.stays && !holds(srv, j.w, sp, a) { return turn_down(srv, mut j, row, "ERR This script was not expected to touch that key") }
             j.o.b.truncate(0)
             j.cx.in_script = true
             run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
@@ -534,7 +540,8 @@ fn touch_text(srv: Server, sha: str) -> bool {
 pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let by_sha = sp.id == .Evalsha || sp.id == .EvalshaRo
     let nk = key_count(a, "ERR value is not an integer or out of range")?
-    let sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) }
+    let sha = std.mem.take(mut cx.sha)
+    if sha.len() == 0 { sha = if by_sha { engine.lower(a.get(1)) } else { sha1_hex(a.get(1)) } }
     let ver = std.sync.Atomic.load(srv.texts_ver, .Acquire)
     let kept = std.mem.replace(mut cx.scripts, .None)
     let m: Machine = match kept { .Some(x) if x.ver == ver && x.have.len() < MAX_LOOSE * 4 => x, _ => { let x = Machine.new(srv, false)?; x.ver = ver; x } }
@@ -548,8 +555,9 @@ pub fn cmd_eval(srv: Server, mut cx: Cx, mut cn: Conn, sp: engine.Spec, a: engin
         if by_sha { bad = .Some("NOSCRIPT No matching script.") } else { let _ = try keep_text(srv, sha, a.get(1), false) }
     }
     if bad.is_none() {
-        let c = Launch { call: "f_$sha", who: sha.clone(), fname: "", nk, flags: flags & 63, ro: sp.id == .EvalRo || sp.id == .EvalshaRo }
-        match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) }
+        let c = Launch { call: "f_$sha", who: sha.clone(), fname: "", nk, flags: flags & 63, ro: sp.id == .EvalRo || sp.id == .EvalshaRo, stays: cx.stays && (flags & STAYS) != 0 }
+        // Without the data for itself, a script may only run if it stays with its keys.
+        if cx.stays && !c.stays { bad = .Some("ERR the script has changed") } else { match (try { launch(srv, mut cx, mut cn, mut m, c, a, mut w, mut o)? }) { .Ok(_) => {}, .Err(e) => bad = .Some(e.msg) } }
     }
     cx.scripts = .Some(move m)
     if bad is .Some(msg) { fail engine.Bad { msg } }
@@ -564,11 +572,15 @@ fn ready(srv: Server, mut m: Machine, sha: str, src: Option<[u8]>) -> u64 fails 
         std.sync.Mutex.with(srv.book) { mut b => if (try b.texts.get(sha)) is .Ok(t) { body = t.body.clone(); flags = t.flags; hit = true } }
         if !hit { fail engine.Bad { msg: "NOSCRIPT No matching script." } }
     }
-    try { m.vm.define("f_$sha", compile_as(body, "user_script")?)? } catch {
+    try {
+        let c = compile_as(body, "user_script")?
+        if stays_put(srv, c) { flags = flags | STAYS }
+        m.vm.define("f_$sha", c)?
+    } catch {
         lua.Error { kind: _, message } => fail engine.Bad { msg: "ERR Error compiling script (new function): $message" }
     }
-    m.have.insert(sha.clone(), flags | 64)
-    flags | 64
+    m.have.insert(sha.clone(), flags | KNOWN)
+    flags | KNOWN
 }
 
 fn key_count(a: engine.Args, wrong: str) -> u64 fails { engine.Bad } {
@@ -579,7 +591,7 @@ fn key_count(a: engine.Args, wrong: str) -> u64 fails { engine.Bad } {
 }
 
 /// How to start a script: the global to call, its name in errors, and its rules.
-struct Launch { call: str, who: str, fname: str, nk: u64, flags: u64, ro: bool }
+struct Launch { call: str, who: str, fname: str, nk: u64, flags: u64, ro: bool, stays: bool = false }
 
 fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: engine.Args, mut w: engine.World, mut o: engine.Out) needs { std.sys.Clock, Relief } fails { engine.Bad } {
     let plain = (l.flags & F_PLAIN) != 0
@@ -589,12 +601,26 @@ fn launch(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: e
     if tight && !plain && (l.flags & (F_ALLOW_OOM | F_NO_WRITES)) == 0 { fail engine.Bad { msg: "OOM allow-oom flag is not set on the script, can not run it when used memory > 'maxmemory'" } }
     if (l.flags & F_ALLOW_OOM) != 0 { tight = false }
     if inside { perform(srv, mut cx, mut cn, mut m, l, a, mut w, mut o, tight); return }
-    // Everybody else has stopped, so no shard can be ahead of this moment.
-    cx.tick()
-    srv.db.loosely { mut v =>
-        v.batch_begin()
-        perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
-        srv.db.batch_end(mut v, mut cx.c)
+    if l.stays {
+        bump(srv.meters.view_linear()[cx.id], M_STAYED, 1)
+        let ids: Vec<u64> = []
+        for i in 3..3 + l.nk { engine.note_shard(mut ids, srv.db.shard_of(a.get(i))) }
+        if ids.len() == 0 { ids.push(0) }
+        ids.sort()
+        srv.db.hold(ids) { mut v =>
+            v.begin(mut cx.c)
+            v.batch_begin()
+            perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
+            v.batch_end(mut cx.c)
+        }
+    } else {
+        // Everybody else has stopped, so no shard can be ahead of this moment.
+        cx.tick()
+        srv.db.loosely { mut v =>
+            v.batch_begin()
+            perform(srv, mut cx, mut cn, mut m, l, a, mut v, mut o, tight)
+            srv.db.batch_end(mut v, mut cx.c)
+        }
     }
     cx.c.nested = false
     wrote(srv, mut cx)
@@ -614,7 +640,7 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     let t: Vec<Job> = std.mem.take(mut m.job)
     if t.len() == 0 { t.push(Job {
         w: engine.World.none(srv.db), cx: Cx.blank(), cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: false, tight: false, wrote: false,
-        loading: false, slow: false, eased: 0, regs: [], began: 0, who: "", said: "", function: false, bare: false
+        loading: false, slow: false, eased: 0, regs: [], began: 0, who: "", said: "", function: false, bare: false, stays: false
     }) }
     std.mem.swap(mut t[0].w, mut w)
     std.mem.swap(mut t[0].cx, mut cx)
@@ -630,16 +656,18 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
     t[0].said = ""
     t[0].function = function
     t[0].bare = false
+    t[0].stays = l.stays
     t[0].o.v3 = false
     t[0].o.b.clear()
     let job = std.sync.Mutex.new(move t)
-    std.sync.Mutex.with(srv.run) { mut r =>
+    // Only one that everybody waits for can be asked about and stopped.
+    if !l.stays { std.sync.Mutex.with(srv.run) { mut r =>
         r.name = if function { l.fname.clone() } else { "f_${l.who}" }
         r.function = function
         r.wrote = false
         r.args.clear()
         for i in 0..std.num.min(a.n(), 32) { let d = a.get(i); r.args.push(engine.own(d[0..std.num.min(d.len(), 256)])) }
-    }
+    } }
     let res: Result<lua.Value, lua.Error> = provide { Bridge(srv, job) } {
         try {
             if function { m.vm.call_with_host("__fcall", [lua.Value.from_str(l.fname), move keys, move argv])? } else {
@@ -649,8 +677,10 @@ fn perform(srv: Server, mut cx: Cx, mut cn: Conn, mut m: Machine, l: Launch, a: 
             }
         }
     }
-    std.sync.Atomic.store(srv.busy, 0, .Release)
-    std.sync.Atomic.store(srv.kill, 0, .Release)
+    if !l.stays {
+        std.sync.Atomic.store(srv.busy, 0, .Release)
+        std.sync.Atomic.store(srv.kill, 0, .Release)
+    }
     let j = std.sync.Mutex.into_inner(move job)
     std.mem.swap(mut j[0].w, mut w)
     std.mem.swap(mut j[0].cx, mut cx)
@@ -772,7 +802,7 @@ fn load_lib(srv: Server, mut m: Machine, cx: Cx, code: [u8]) -> Vec<Func> needs 
     blank.clock = cx.clock
     let one: Vec<Job> = [Job {
         w: engine.World.none(srv.db), cx: move blank, cn: Conn.new(0, 0), o: engine.Out.new(false), json: JsonCfg.new(), ro: true, tight: false, wrote: false, loading: true, slow: false, eased: 0,
-        regs: [], began: cx.clock.us(), who: "", said: "", function: true, bare: false
+        regs: [], began: cx.clock.us(), who: "", said: "", function: true, bare: false, stays: false
     }]
     let job = std.sync.Mutex.new(move one)
     let res: Result<(), lua.Error> = provide { Bridge(srv, job) } {

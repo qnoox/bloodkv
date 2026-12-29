@@ -106,7 +106,7 @@ Priority: **P0** must ship, **P1** should ship, **P2** later.
    └─────────────────────────────────┘
 ```
 
-- **Run to completion.** The thread that reads a request executes it. One shard lock per single-key command. Commands on several keys take their shards in order. A script has the data to itself while it runs, but locks only the shards it touches.
+- **Run to completion.** The thread that reads a request executes it. One shard lock per single-key command. Commands on several keys take their shards in order. A script that can only touch the keys it was given locks their shards; any other has the data to itself while it runs.
 - **Deterministic log.** The log records commands with the time they ran at. Replaying gives the same state, because expiry, stream IDs and tokens depend only on that time.
 - **Epochs.** A writer thread briefly holds every shard, swaps out their log buffers and writes them as one checksummed frame. A frame is present or absent as a whole, so a transaction across shards is atomic after a crash. Inside a frame, records are ordered by per-shard logical clocks.
 - **Snapshots.** Started at an epoch cut. A walker visits entries in small steps; a write to an unvisited entry saves the old value first.

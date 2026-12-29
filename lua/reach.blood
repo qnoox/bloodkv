@@ -1,0 +1,303 @@
+/// What a program can touch, found out before it runs.
+///
+/// Many programs are a few calls of `redis.call` with names from `KEYS`, one after the other. For
+/// those it can be proven that they touch nothing else and that they end soon. The proof follows the
+/// compiled code with sorts of values instead of values. Whatever it does not know for certain, it
+/// gives up on: then nothing has been learned about the program, good or bad.
+namespace lua
+
+/// One place where a program calls `redis.call` or `redis.pcall`.
+pub struct Site {
+    args: Vec<Given>
+    /// All arguments after `args`, any number of them, are of this kind.
+    more: Option<Given>
+}
+
+/// What is known about an argument.
+@derive(Eq)
+pub enum Given {
+    /// One of `KEYS`, or nil.
+    Key
+    /// Always this text.
+    Word(Vec<u8>)
+    Other
+}
+
+/// The sort of a value. Those up to `Word` are data: neither a function nor one of the tables below,
+/// nor a table that holds such.
+@derive(Copy, Eq)
+priv enum Sort {
+    Plain
+    Key
+    /// The length of `KEYS` or `ARGV`.
+    Count
+    /// This constant.
+    Word(u32)
+    /// Could be different things, which only matters if somebody looks.
+    Odd
+    Keys
+    Args
+    Api
+    Lib(Shelf)
+    /// `redis.call` and `redis.pcall`.
+    Runs
+    /// Functions that end soon and touch nothing but what they are given.
+    Pure
+    /// The same, and they do not even change a table they are given.
+    Reads
+    Unpack
+    Ipairs
+    /// What `ipairs` returns first.
+    Steps
+}
+
+@derive(Copy, Eq)
+priv enum Shelf { Text, Math, Table, Json, Pack, Struct, Bit, Clock }
+
+/// What a place in the code finds when the program gets there.
+priv struct Scene { slots: Vec<Sort>, stack: Vec<Sort>, open: Sort }
+
+/// Longer programs are not worth the time.
+priv const MOST_CODE: u64 = 1500
+/// How often a loop may go around whose end is a number in the program.
+priv const MOST_ROUNDS: f64 = 100.0
+
+priv fn Sort.data(s: Sort) -> bool { match s { .Plain | .Key | .Count | .Word(_) => true, _ => false } }
+
+priv fn Sort.meet(a: Sort, b: Sort) -> Sort { if a == b { a } else if a.data() && b.data() { .Plain } else { .Odd } }
+
+/// Adds what is known on another way to the same place. Answers whether that changes anything, or None if
+/// the two do not fit together.
+priv fn Scene.meet(mut a: Scene, b: Scene) -> Option<bool> {
+    if a.stack.len() != b.stack.len() { return .None }
+    let news = false
+    for i in 0..a.slots.len() { let s = a.slots[i].meet(b.slots[i]); if s != a.slots[i] { a.slots[i] = s; news = true } }
+    for i in 0..a.stack.len() { let s = a.stack[i].meet(b.stack[i]); if s != a.stack[i] { a.stack[i] = s; news = true } }
+    let s = a.open.meet(b.open)
+    if s != a.open { a.open = s; news = true }
+    .Some(news)
+}
+
+priv fn text_at(p: Proto, c: u32) -> str { if p.consts[c.to_u64()] is .Str(s) { std.text.from_utf8_lossy(s) } else { "" } }
+
+priv fn number_at(p: Proto, s: Sort) -> Option<f64> {
+    if s is .Word(c) { if p.consts[c.to_u64()] is .Num(x) { return .Some(x) } }
+    .None
+}
+
+priv fn global_sort(name: str) -> Option<Sort> {
+    match name {
+        "KEYS" => .Some(.Keys)
+        "ARGV" => .Some(.Args)
+        "redis" | "server" => .Some(.Api)
+        "tonumber" | "tostring" | "type" => .Some(.Pure)
+        "unpack" => .Some(.Unpack)
+        "ipairs" => .Some(.Ipairs)
+        "string" => .Some(.Lib(.Text))
+        "math" => .Some(.Lib(.Math))
+        "table" => .Some(.Lib(.Table))
+        "cjson" => .Some(.Lib(.Json))
+        "cmsgpack" => .Some(.Lib(.Pack))
+        "struct" => .Some(.Lib(.Struct))
+        "bit" => .Some(.Lib(.Bit))
+        "os" => .Some(.Lib(.Clock))
+        _ => .None
+    }
+}
+
+/// Patterns are not in here: some take very long.
+priv fn plain_text_fn(name: str) -> bool {
+    match name { "byte" | "char" | "format" | "len" | "lower" | "upper" | "reverse" | "sub" => true, _ => false }
+}
+
+priv fn field_sort(of: Sort, name: str) -> Option<Sort> {
+    match of {
+        .Plain | .Key | .Count | .Word(_) => .Some(.Plain)
+        .Api => match name {
+            "call" | "pcall" => .Some(.Runs)
+            "sha1hex" | "error_reply" | "status_reply" | "log" | "setresp" | "replicate_commands" => .Some(.Pure)
+            "LOG_DEBUG" | "LOG_VERBOSE" | "LOG_NOTICE" | "LOG_WARNING" => .Some(.Plain)
+            _ => .None
+        }
+        .Lib(.Text) => if plain_text_fn(name) { .Some(.Pure) } else { .None }
+        .Lib(.Math) => match name {
+            "abs" | "ceil" | "floor" | "max" | "min" | "fmod" | "modf" | "sqrt" | "pow" | "exp" | "log" | "log10" | "random" => .Some(.Pure)
+            "huge" | "pi" => .Some(.Plain)
+            _ => .None
+        }
+        .Lib(.Table) => match name { "concat" => .Some(.Reads), "insert" | "remove" | "getn" => .Some(.Pure), _ => .None }
+        .Lib(.Json) => match name { "encode" => .Some(.Reads), "decode" => .Some(.Pure), "null" => .Some(.Plain), _ => .None }
+        .Lib(.Pack) => match name { "pack" => .Some(.Reads), "unpack" => .Some(.Pure), _ => .None }
+        .Lib(.Struct) => match name { "pack" | "unpack" | "size" => .Some(.Pure), _ => .None }
+        .Lib(.Bit) => match name { "band" | "bor" | "bxor" | "bnot" | "lshift" | "rshift" | "arshift" | "tobit" | "tohex" | "rol" | "ror" | "bswap" => .Some(.Pure), _ => .None }
+        .Lib(.Clock) => match name { "clock" => .Some(.Pure), _ => .None }
+        _ => .None
+    }
+}
+
+/// The loops of a program, from where to where, if there is no loop inside another one and no other way
+/// back.
+priv fn loops_of(p: Proto) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for pc in 0..p.code.len() {
+        let back: i64 = match p.code[pc] {
+            .ForLoop { off, .. } | .TForLoop { off, .. } => { out.push((jumped(pc, off), pc)); 0 }
+            .Jump(off) | .JumpIfFalse(off) | .JumpIfFalseKeep(off) | .JumpIfTrueKeep(off) => off.to_i64()
+            .ForPrep { off, .. } => off.to_i64()
+            _ => 0
+        }
+        if back < 0 { return .None }
+    }
+    for i in 0..out.len() { for j in 0..i { if out[i].0 <= out[j].1 && out[j].0 <= out[i].1 { return .None } } }
+    .Some(out)
+}
+
+/// The calls a program makes, if it can be proven that there are no others, that it touches nothing
+/// outside of them but its own values, and that it ends soon: it has no functions of its own, and no
+/// loops but those over `KEYS`, over `ARGV`, or up to a small number.
+pub fn Chunk.sites(c: Chunk) -> Option<Vec<Site>> {
+    if c.protos.len() != 1 { return .None }
+    let p = c.protos[0]
+    if p.code.len() > MOST_CODE || loops_of(p) is .None { return .None }
+    let seen: Vec<Option<Scene>> = []
+    for _ in 0..p.code.len() { seen.push(.None) }
+    seen[0] = .Some(Scene { slots: Vec.filled(p.num_locals.to_u64(), Sort.Plain), stack: [], open: .Plain })
+    let todo: Vec<u64> = [0]
+    // Every sort can only become vaguer, and at most twice, so this ends.
+    while todo.len() > 0 {
+        let pc = todo.pop() ?? return .None
+        let s = seen[pc].clone() ?? return .None
+        let to: Vec<(u64, Scene)> = []
+        if !follow(p, pc, move s, mut to) { return .None }
+        for (at, next) in move to {
+            if at >= p.code.len() { return .None }
+            let was = seen[at].take()
+            if was is .None { seen[at] = .Some(move next); todo.push(at); continue }
+            let old = was ?? return .None
+            let news = old.meet(next) ?? return .None
+            seen[at] = .Some(move old)
+            if news { todo.push(at) }
+        }
+    }
+    let out: Vec<Site> = []
+    for pc in 0..p.code.len() {
+        let .Some(s) = seen[pc] else { continue }
+        let (n, open) = match p.code[pc] {
+            .Call { argc, .. } | .TailCall(argc) => (argc.to_u64(), false)
+            .CallOpen { fixed, .. } | .TailCallOpen(fixed) => (fixed.to_u64(), true)
+            _ => continue
+        }
+        let at = s.stack.len() - n
+        if s.stack[at - 1] != .Runs { continue }
+        let args: Vec<Given> = []
+        for x in s.stack[at..s.stack.len()] { args.push(given(p, x)) }
+        out.push(Site { args: move args, more: if open { .Some(given(p, s.open)) } else { .None } })
+    }
+    .Some(move out)
+}
+
+priv fn given(p: Proto, s: Sort) -> Given {
+    match s { .Key => .Key, .Word(c) => if p.consts[c.to_u64()] is .Str(t) { .Word(t.clone()) } else { .Other }, _ => .Other }
+}
+
+priv fn jumped(pc: u64, off: i32) -> u64 { (pc.to_i64() + 1 + off.to_i64()).to_u64() }
+
+/// One step: from what the instruction at `pc` finds to what those that may come next find. False when
+/// there is something it does not know its way with.
+priv fn follow(p: Proto, pc: u64, move s: Scene, mut to: Vec<(u64, Scene)>) -> bool {
+    match p.code[pc] {
+        .PushNil | .PushTrue | .PushFalse => s.stack.push(.Plain)
+        .PushConst(c) => s.stack.push(.Word(c))
+        .Pop => { let _ = s.pop() }
+        .GetLocal(i) => s.stack.push(s.slots[i.to_u64()])
+        .SetLocal(i) => { let v = s.pop(); s.slots[i.to_u64()] = v }
+        .GetGlobal(c) => s.stack.push(global_sort(text_at(p, c)) ?? return false)
+        .GetTable => {
+            let k = s.pop()
+            let of = s.pop()
+            if !k.data() { return false }
+            s.stack.push(if of == .Keys { .Key } else if of == .Args || of.data() { .Plain } else { return false })
+        }
+        .GetField(c) => { let of = s.pop(); s.stack.push(field_sort(of, text_at(p, c)) ?? return false) }
+        .SelfCall(c) => {
+            let of = s.pop()
+            if !of.data() || !plain_text_fn(text_at(p, c)) { return false }
+            s.stack.push(.Pure)
+            s.stack.push(of)
+        }
+        .SetTableSlots { tbl, key } => { let v = s.pop(); if !v.data() || !s.slots[tbl.to_u64()].data() || !s.slots[key.to_u64()].data() { return false } }
+        .NewTable => s.stack.push(.Plain)
+        .SetInit => { let v = s.pop(); let k = s.pop(); if !v.data() || !k.data() { return false } }
+        .SetInitInt(_) => { if !s.pop().data() { return false } }
+        .SetInitOpen(_) => if !s.open.data() { return false }
+        .Arith(_) | .Concat => { let b = s.pop(); let a = s.pop(); if !a.data() || !b.data() { return false }; s.stack.push(.Plain) }
+        .Unm => { if !s.pop().data() { return false }; s.stack.push(.Plain) }
+        .Not => { let _ = s.pop(); s.stack.push(.Plain) }
+        .Len => { let a = s.pop(); s.stack.push(if a == .Keys || a == .Args { .Count } else if a.data() { .Plain } else { return false }) }
+        .Eq | .Lt | .Le | .Gt | .Ge => { let _ = s.pop(); let _ = s.pop(); s.stack.push(.Plain) }
+        .Jump(off) => { to.push((jumped(pc, off), move s)); return true }
+        .JumpIfFalse(off) => { let _ = s.pop(); to.push((jumped(pc, off), s.clone())) }
+        .JumpIfFalseKeep(off) | .JumpIfTrueKeep(off) => { to.push((jumped(pc, off), s.clone())); let _ = s.pop() }
+        .Call { argc, retc } => if !s.call(p, argc.to_u64(), false, retc) { return false }
+        .CallOpen { fixed, retc } => if !s.call(p, fixed.to_u64(), true, retc) { return false }
+        .TailCall(argc) => return s.call(p, argc.to_u64(), false, 0)
+        .TailCallOpen(fixed) => return s.call(p, fixed.to_u64(), true, 0)
+        .Return(_) | .ReturnOpen(_) => return true
+        .Vararg(retc) => if retc == 0 { s.open = .Plain } else { for _ in 1..retc { s.stack.push(.Plain) } }
+        .CloseUpvals(_) => {}
+        .ForPrep { base, off } => {
+            let b = base.to_u64()
+            let step = number_at(p, s.slots[b + 2]) ?? return false
+            // Upwards only: from a number that is not negative to the length of a list or a small number.
+            let (from, till) = (s.slots[b], s.slots[b + 1])
+            if step != 1.0 || (number_at(p, from) ?? -1.0) < 0.0 { return false }
+            if till != .Count && !((number_at(p, till) ?? MOST_ROUNDS + 1.0) <= MOST_ROUNDS) { return false }
+            to.push((jumped(pc, off), s.clone()))
+            s.slots[b + 3] = .Plain
+        }
+        .ForLoop { base, off } => { let t = s.clone(); t.slots[base.to_u64() + 3] = .Plain; to.push((jumped(pc, off), move t)) }
+        .TForCall { base, nvars } => {
+            let b = base.to_u64()
+            let of = s.slots[b + 1]
+            if s.slots[b] != .Steps || (of != .Keys && of != .Args) { return false }
+            for i in 0..nvars.to_u64() { s.slots[b + 3 + i] = if i == 1 && of == .Keys { .Key } else { .Plain } }
+        }
+        .TForLoop { base, off } => { let t = s.clone(); t.slots[base.to_u64() + 2] = .Plain; to.push((jumped(pc, off), move t)) }
+        .GetUpval(_) | .SetUpval(_) | .SetGlobal(_) | .Closure(_) => return false
+    }
+    to.push((pc + 1, move s))
+    true
+}
+
+/// What is not there does not count as data.
+priv fn Scene.pop(mut s: Scene) -> Sort { s.stack.pop() ?? .Odd }
+
+/// Calls what lies under `n` arguments, and as many more as an open list holds.
+priv fn Scene.call(mut s: Scene, p: Proto, n: u64, open: bool, retc: u16) -> bool {
+    if s.stack.len() < n + 1 { return false }
+    let args: Vec<Sort> = []
+    for _ in 0..n { args.push(s.pop()) }
+    args.reverse()
+    let of = s.pop()
+    let list = n > 0 && (args[0] == .Keys || args[0] == .Args)
+    let from: u64 = if list && (of == .Reads || of == .Unpack || of == .Ipairs) { 1 } else { 0 }
+    for a in args[from..n] { if !a.data() { return false } }
+    if open && !s.open.data() { return false }
+    let gives: Sort = .Plain
+    match of {
+        .Runs | .Pure | .Reads => {}
+        .Unpack => {
+            // All of a list, or what comes after the first few.
+            if !list || n > 2 || (n == 2 && (number_at(p, args[1]) ?? -1.0) < 1.0) { return false }
+            if args[0] == .Keys { gives = .Key }
+        }
+        .Ipairs => {
+            if !list || n != 1 || open || retc != 4 { return false }
+            s.stack.push(.Steps); s.stack.push(args[0]); s.stack.push(.Plain)
+            return true
+        }
+        _ => return false
+    }
+    if retc == 0 { s.open = gives } else { for _ in 1..retc { s.stack.push(gives) } }
+    true
+}

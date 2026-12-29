@@ -57,11 +57,34 @@ Redis and Valkey run commands on one thread. BloodKV runs them on all of them: e
 
 ## Where it is slower
 
-**Scripts.** The Lua interpreter here is written in Blood and walks through bytecode, while Redis and Valkey run the original in C. They ran at 65 to 72 % of the speed here. If a script only does what `LOCK`, `THROTTLE`, `QPOP`, `SET ... IFEQ` or `FETCH` do, those are much faster than any script.
+**Scripts.** The Lua interpreter here is written in Blood and walks through bytecode, while Redis and Valkey run the original in C. They ran at 65 to 72 % of the speed here. Scripts that only touch the keys they were given run at the same time as other commands and as each other, see [below](#scripts-that-run-side-by-side); all others run one at a time, as in Redis. If a script only does what `LOCK`, `THROTTLE`, `QPOP`, `SET ... IFEQ` or `FETCH` do, those are much faster than any script.
 
 **Writes to many keys at once.** `MSET` with ten keys changes about ten of the 64 parts, and nobody may see half of it, so it has to hold all of them at the same time. Such commands wait for each other, and several threads do not help them. In long rows they ran at 75 to 84 % of the speed of the others.
 
 **Reads of many keys** are a tie. `MGET` holds nothing for longer than it takes to read one key. It checks at the end that nothing it read has changed, and starts over if something has.
+
+## Scripts that run side by side
+
+A script has to be atomic: nobody may see half of what it does. The simple way is to stop everything else while it runs. BloodKV looks at a script when it sees it for the first time, and works out which keys its commands can touch. If those can only be the ones in `KEYS`, it takes just the parts of the data that these are in, and everything else goes on.
+
+You need not do anything for this, except what Redis asks for anyway: **pass the names of all keys in `KEYS`**. This is such a script:
+
+```lua
+local n = redis.call('INCR', KEYS[1])
+if n == 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+return n <= tonumber(ARGV[2])
+```
+
+So are those with `for i = 1, #KEYS`, `for i, k in ipairs(KEYS)` and `redis.call('DEL', unpack(KEYS))`. A script runs alone when it
+
+- puts the name of a key together itself, or takes it from `ARGV` or from what a command answered,
+- names its command by anything but a fixed word,
+- has functions of its own, `while` or `repeat`, loops inside of loops, or sets a global variable,
+- uses `pcall`, `string.rep`, or string functions with patterns, which can take long,
+- calls something that is about all the data, like `KEYS`, `SCAN`, `DBSIZE` or `PUBLISH`,
+- is a function from `FUNCTION LOAD`, or is given more than 1000 keys and arguments.
+
+Both ways the result is the same. `INFO stats` counts the ones that ran side by side as `concurrent_scripts`.
 
 ## Memory
 
