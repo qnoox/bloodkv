@@ -613,11 +613,14 @@ def odd_order(conn, c):
     of such: what comes first then is chance there."""
     many = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "COLLECT" in c[max(0, i - 8):i]}
     groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
+    keys = {str(x)[1:] for i in groups for x in c[i + 2:i + 2 + int(c[i + 1])]}
+    if groups and "LIMIT" in c[groups[0]:] and any(c[i] == "APPLY" and c[i + 2] == "AS" and c[i + 3] in keys for i in range(groups[0], len(c) - 3)):
+        return True  # what the groups were told apart by is gone, and which come first is chance
     if len(groups) > 1 and many & set(map(str, c[groups[1]:])):
         return True
     if len(groups) > 1 and {"MIN", "MAX", "QUANTILE"} & set(map(str, c[groups[1]:])) and "nan" in repr(conn.call(*c[:groups[1]], "TIMEOUT", 10000)):
         return True
-    made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "REDUCE" in c[max(0, i - 4):i]}
+    made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and ("REDUCE" in c[max(0, i - 4):i] or c[i - 1] == "APPLY")}
     for i in range(3, len(c) - 1):
         if c[i] == "SORTBY" and many & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
             return True
