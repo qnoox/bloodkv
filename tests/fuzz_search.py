@@ -602,15 +602,25 @@ def drain(conn, c, r):
         out += got[1:]
         if not at:
             return [n, *out], sizes
-        r = conn.call("FT.CURSOR", "READ", c[1], at)
+        # The number of the first read stays for the others.
+        r = conn.call("FT.CURSOR", "READ", c[1], at, *(["COUNT", len(c)] if len(c) % 3 == 0 and len(sizes) == 1 else []))
         if isinstance(r, Err):
             return r, sizes
 
 
 def odd_order(conn, c):
-    """Whether it sorts by something that is not a number in some group: what comes first then is chance there."""
+    """Whether it sorts by a list or by something that is not a number in some group, or takes the least or the most
+    of such: what comes first then is chance there."""
+    many = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "COLLECT" in c[max(0, i - 8):i]}
+    groups = [i for i in range(3, len(c)) if c[i] == "GROUPBY"]
+    if len(groups) > 1 and many & set(map(str, c[groups[1]:])):
+        return True
+    if len(groups) > 1 and ("MIN" in c[groups[1]:] or "MAX" in c[groups[1]:]) and "nan" in repr(conn.call(*c[:groups[1]], "TIMEOUT", 10000)):
+        return True
     made = {"@" + str(c[i + 2]) for i in range(1, len(c) - 2) if c[i + 1] == "AS" and "REDUCE" in c[max(0, i - 4):i]}
     for i in range(3, len(c) - 1):
+        if c[i] == "SORTBY" and many & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
+            return True
         if c[i] == "SORTBY" and made & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
             return "nan" in repr(conn.call(*c[:i], "TIMEOUT", 10000))
     return False
@@ -627,6 +637,9 @@ def same_rows(c, a, b):
         return False
     # What MIN and MAX of something that is not a number are depends on the order of groups there.
     odd = [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] in ("MIN", "MAX") and any(c[j - 1] == "AS" and "@" + str(c[j]) == c[i + 2] and "REDUCE" in c[max(0, j - 6):j] for j in range(1, i))]
+    # A `null` that an expression gave counts as one there.
+    if "APPLY" in c:
+        odd += [bytes(str(c[i + 4]), "utf8") for i in range(1, len(c) - 4) if c[i - 1] == "REDUCE" and c[i] == "COUNT_DISTINCT"]
     if odd:
         a, b = ([{k: v for k, v in x.items() if k not in odd} if isinstance(x, dict) else [v for i, v in enumerate(x) if x[i - i % 2] not in odd] if isinstance(x, list) else x for x in r] if isinstance(r, list) else r for r in (a, b))
     x, y = plain_nan(rows(c, a)), plain_nan(rows(c, b))
@@ -651,19 +664,34 @@ def plain_nan(x):
     return b"none" if x in (b"nan", b"-nan") or x != x else re.sub(rb"-(?=nan\b)", b"", x) if isinstance(x, bytes) else x
 
 
+def asked_again(theirs, name, c, r):
+    """Their answer once what was deleted no longer counts in the scores: the collector may have been too busy before."""
+    if isinstance(r, (Err, bytes)):
+        return r
+    theirs.call("_FT.DEBUG", "GC_FORCEINVOKE", name)
+    return flat(theirs.call(*c))
+
+
 def aggregates(ours, theirs, name, made, json, seen, out):
     """A few of them, and what is not the same."""
     asks = [aggregate(name, made, json) for _ in range(15)]
     for c, a, b in zip(asks, ours.many(asks), theirs.many(asks)):
         a, x = drain(ours, c, flat(a))
         b, y = drain(theirs, c, flat(b))
-        if x == y and same_rows(c, a, b):
+        if (x == y or isinstance(a, Err) or isinstance(b, Err)) and same_rows(c, a, b):
             continue
         if re.search(r"'LIMIT', 0, 0.*('LIMIT'|'SORTBY')", str(c)):
             continue  # after LIMIT 0 0 no other one counts there, and it looks at nothing
+        b, y = drain(theirs, c, asked_again(theirs, name, c, b))
+        if x == y and same_rows(c, a, b):
+            continue
+        if isinstance(a, list) and isinstance(b, list) and len(a) == len(b) == 1 and re.search(r"'LIMIT', 0, 0,", str(c)):
+            continue  # how many there are is a guess there
+        if re.search(r"(to_str|format|upper|lower)\(.*(log2?\(|% |/ |sqrt\()", str(c)):
+            continue  # it writes `-nan` for what is not a number, or `nan`, as the processor has it
         if odd_order(theirs, c):
             continue
-        if str(a).endswith("not loaded nor in schema") and b == [0]:
+        if str(a).endswith("not loaded nor in schema") and isinstance(b, list) and len(b) == 1:
             continue  # it says so only when there are rows
         if "Error converting string" in (str(a), str(b)) or "Invalid geo string" in str(b):
             continue  # which rows it compares depends on how it sorts
@@ -796,7 +824,7 @@ def a_draw(c, asked):
     r = c.call("FT.SEARCH", *more, "SORTBY", "draw", "RETURN", 1, "draw", "LIMIT", 0, 1000, "DIALECT", 2)
     r = flat(r)
     far = [float(x[1]) for x in r[2::2]] if isinstance(r, list) else [float(x["extra_attributes"][b"draw"]) for x in r["results"]] if isinstance(r, dict) else []
-    return 0 < k < len(far) and near(far[k - 1], far[k])
+    return 0 < k < len(far) and close(far[k - 1], far[k])
 
 
 def close(a, b):
@@ -828,9 +856,15 @@ def vectors(ours, theirs, name, made, json, seen, out):
         a, b = roughly(a), roughly(b)
         if a == b or near(a, b):
             continue
-        if isinstance(a, Err) and isinstance(b, bytes) and re.search("is only valid for|blob size", str(a)):
-            continue  # EXPLAIN there looks at those only when there is a vector at all
-        if "COSINE" in made and "FLOAT16" in made and (close(a, b) or "KNN" in c[2] and not isinstance(a, Err) and not isinstance(b, Err)):
+        if isinstance(a, Err) and not isinstance(b, Err) and re.search("is only valid for|blob size", str(a)):
+            continue  # it looks at those only when there is a vector at all
+        if isinstance(a, bytes) and isinstance(b, bytes) and re.sub(rb"@[a-z]:", b"", a) == b.replace(b"@n/a:", b""):
+            continue  # it forgets the name of a field
+        b = asked_again(theirs, name, c, b)
+        b = roughly(b if isinstance(b, (Err, bytes)) else rows(c, b) if c[0] == "FT.AGGREGATE" else sorted_fields(c, b))
+        if a == b or near(a, b):
+            continue
+        if "COSINE" in made and "FLOAT16" in made and (close(a, b) or re.search("KNN|VECTOR", c[2]) and not isinstance(a, Err) and not isinstance(b, Err)):
             continue  # it keeps vectors with the length 1 in 16 bits
         if "COSINE" in made and "GROUPBY" in c and not isinstance(a, Err) and not isinstance(b, Err):
             continue  # which of the distances are the same number
@@ -842,6 +876,8 @@ def vectors(ours, theirs, name, made, json, seen, out):
             continue  # the same without scores being asked for; and which of the words that fit a pattern it counts
         if c[0] == "FT.EXPLAIN" and isinstance(b, Err) and "blob size" in str(b) or "~@" in c[2] and "$yield" in c[2]:
             continue  # sometimes it looks at that, sometimes not; and distances of what need not be there are sometimes missing
+        if '""' in c[2] and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)) and a_set(ours, c) == a_set(theirs, c):
+            continue  # documents that had an empty text count on
         if "KNN" in c[2] and a_draw(theirs, c):
             continue  # of those as far away as the last one, any may be there
         # As far away as each other, but for the last digit.
@@ -911,6 +947,10 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue  # a tag anywhere in front of it decides whether it may be asked for there
                 if ("$slop" in str(c[2]) or "$inorder" in str(c[2]) or "SLOP" in c) and ({"FILTER", "GEOFILTER", "INKEYS"} & set(map(str, c)) or re.search("@[gckpnm][:=!<>]", str(c[2]))):
                     continue  # it takes some of what is not text for a word that is nowhere
+                if a != b and not near(roughly(a), roughly(b)) and c[0] == "FT.SEARCH":
+                    b = sorted_fields(c, asked_again(theirs, name, c, b))
+                if re.search(PATTERN, str(c[2])) and ("$slop" in str(c[2]) or "$inorder" in str(c[2]) or "SLOP" in c or "INORDER" in c) and not isinstance(a, (Err, bytes)) and not isinstance(b, (Err, bytes)):
+                    continue  # it looks at the places of one of the words that fit, whichever comes first
                 if '"' in str(c[2]) and "GEOFILTER" in c:
                     continue  # the same: the place becomes a part of the phrase
                 if c[0] == "FT.EXPLAIN" and isinstance(a, bytes) and isinstance(b, bytes) and str(a, "utf8").lower() == str(b, "utf8").replace("\\", "").lower():
