@@ -8,6 +8,7 @@
 - Built with Blood 0.0.26.
 - **Scripts run side by side.** A script that only touches the keys in `KEYS` no longer stops everything else while it runs. Nothing has to be changed for this. [Which scripts](docs/speed.md#scripts-that-run-side-by-side)
 - `SMOVE` from a set that does not exist answers 0 even when the destination is not a set, and `SORT` reads a number up to a zero byte in it, as in Redis.
+- `master_link_status` could say `up` a moment before the last change from before the break was there, if the machine was very busy when the server started.
 - A replica that is still loading refuses changes with `READONLY`, not `LOADING`, as Redis does.
 - Who logged in with a new account at the very moment another one was changed with `ACL SETUSER` or `ACL LOAD` could be disconnected, and who deleted their own account then could miss the reply.
 - **Replicas.** `REPLICAOF host port`, or `--replicaof`, and a server holds the same data as another one. After an interruption it gets what it missed instead of everything, for as long as the log goes back. `REPLICAOF NO ONE` lets it take over, and the others go on from there without a new copy. `ROLE`, `INFO replication`, `WAIT`, `WAITAOF`, `min-replicas-to-write` and the settings around them work as in Redis. [How to use it, and what is different](docs/replication.md).
