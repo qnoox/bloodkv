@@ -36,7 +36,7 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' INT TERM
     if [ -n "$version" ]; then at=$from/download/v$version; else at=$from/latest/download; fi
-    fetch "$at/SHA256SUMS.txt" "$tmp/sums" || stop "there is no release at $at"
+    fetch "$at/SHA256SUMS.txt" "$tmp/sums" || stop "there is no release at $at; README.md says how to build it yourself"
     # One line has to fit, by its name to the end.
     line=$(grep -E "^[0-9a-f]{64} [ *]bloodkv-[0-9][0-9A-Za-z.+~-]*-$platform$static\.tar\.gz\$" "$tmp/sums" | head -n 1)
     [ -n "$line" ] || stop "this release has nothing for $platform$static"

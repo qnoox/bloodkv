@@ -43,7 +43,9 @@
   <a href="docs/speed.md">All the numbers</a>
 </p>
 
-BloodKV is a database in one file. Every Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+BloodKV is a key-value server that speaks the protocol of Redis, in one program that needs nothing else. Your Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+
+**How far is it?** It is young, and there is no release yet: to try it, [build it](#start), which takes a few minutes. It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself. Do not give it the only copy of something you need.
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -92,7 +94,7 @@ There is more to see: [the past of a key, the console, and what the server is up
 
 ## Start
 
-On Linux or macOS, on any 64-bit ARM or x86 processor ([Windows](docs/install.md#windows) is new, and so far only tried with Wine; on a Mac, [not all tests pass yet](https://github.com/qnoox/bloodkv/issues/81)), with the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang, `lld`, Python 3 and `git` ([on a Mac](docs/install.md#mac) two of them come from Homebrew):
+On Linux, or on a Mac with Apple silicon ([not all tests pass there yet](https://github.com/qnoox/bloodkv/issues/81)). [Windows](docs/install.md#windows) is new, and so far only tried with Wine. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv
@@ -100,7 +102,7 @@ make CPU=native         # just `make` for one that runs on other machines, too
 build/bloodkv
 ```
 
-That is a server on port 6379 with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
+Building takes about four minutes with 4 cores. What starts then is a server on port 6379, with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
 
 ```sh
 build/bloodkv cli                               # a console with hints and completion
@@ -108,7 +110,11 @@ redis-cli                                       # works just as well
 curl localhost:6379/set/hello/world             # and so does this
 ```
 
-<details><summary>Without building it yourself, from the first release on</summary>
+Everywhere else in these pages the program is just called `bloodkv`. `sudo install build/bloodkv /usr/local/bin/` puts it where that works.
+
+<details><summary>Without building it yourself: not yet, only from the first release on</summary>
+
+**There is no release so far, so none of these works today.**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
@@ -137,7 +143,7 @@ The image is 31 MB, 15 to download, for x86 and ARM. `make portable` and `make s
 
 ```sh
 bloodkv --replicaof "old-server 6379"   # move in while it runs
-bloodkv --import dump.rdb               # or with its file
+bloodkv --import dump.rdb               # or with its file, into an empty data folder
 bloodkv export dump.rdb                 # and out again, whenever you like
 ```
 
@@ -212,7 +218,7 @@ curl localhost:6379/json.get/user:1/name
 
 **Everything you know from Redis.** Strings, hashes, lists, sets, sorted sets, streams with consumer groups, bitmaps, geo, HyperLogLog, pub/sub, transactions, Lua scripts, users and rights, client-side caching. [More than 420 commands](docs/commands.md), no modules to install for JSON, search, vectors, Bloom filters or time series.
 
-**[Time travel.](docs/time-travel.md)** `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
+**[Time travel.](docs/time-travel.md)** For the last 24 hours, or as long as you say, `HISTORY key` lists what a key used to be. `ASOF -5m` in front of any reading command answers it as it would have been answered five minutes ago. `REVERT` brings one key back, and `bloodkv rewind` everything, down to the moment before somebody typed `FLUSHALL`.
 
 **[The things you would otherwise write yourself.](docs/building-blocks.md)**
 
@@ -270,9 +276,9 @@ GROUP BY ALL ORDER BY sold DESC;
 
 ![The first server is killed while somebody writes. After three seconds writing goes on with another one, and nothing that was confirmed is lost.](docs/images/failover.svg)
 
-**[Data on several servers.](docs/cluster.md)** `--cluster-enabled yes`, and up to a thousand of them share the data. Parts of it move from one to another while you use it, and when one dies, a replica takes over. It is the cluster protocol of Redis and Valkey, for your client library, for `valkey-cli --cluster`, and for a real Valkey in the same cluster.
+**[Data on several servers.](docs/cluster.md)** `--cluster-enabled yes`, and several servers share the data. Parts of it move from one to another while you use it, and when one dies, a replica takes over. It is the cluster protocol of Redis and Valkey, for your client library, for `valkey-cli --cluster`, and for a real Valkey in the same cluster.
 
-**[Moving in without a standstill.](docs/moving.md)** BloodKV follows your running Redis or Valkey like one of its replicas, for as long as you want to look at it. Then you switch, and writing pauses for a few milliseconds.
+**[Moving in without a standstill.](docs/moving.md)** BloodKV follows your running Redis or Valkey like one of its replicas, for as long as you want to look at it. Then you switch, and writing pauses for a moment: 10 to 20 milliseconds in [this example](examples/moving.sh).
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](docs/images/moving.svg)
 
@@ -280,7 +286,7 @@ GROUP BY ALL ORDER BY sold DESC;
 
 **[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.8 MB, 980 KB compressed) for browsers, Node and the edge. `make playground` puts the whole dashboard into a single static page.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.8 MB, 1 MB compressed) for browsers, Node and the edge. `make playground` makes a static page of the whole dashboard, for any web server.
 
 ```js
 import { open } from "./bloodkv.mjs";
@@ -290,7 +296,7 @@ db("ZADD", "scores", 10, "ann");
 
 ## Examples
 
-A board that several people move cards on at once, with a slider that shows it as it was. It is [one HTML file](examples/board.html) without a backend:
+A board that several people move cards on at once, with a slider that shows it as it was. It is [one HTML file](examples/board.html) without a backend. To open it from the disk, start the server with `--http-origins null`:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/board-dark.gif">
@@ -323,24 +329,24 @@ A board that several people move cards on at once, with a slider that shows it a
   <img src="docs/images/speed-light.svg" alt="Requests per second of BloodKV, Redis and Valkey in nine tests. The numbers are in docs/speed.md">
 </picture>
 
-With 32 commands at a time, simple writes run at about 3 to 4.5 times the speed of Redis and Valkey, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: up to five times slower. All of this on one small machine with 4 cores, with a log on disk.
+Next to Redis 7.0 and Valkey 8.0, which are not the newest: with 32 commands at a time, simple writes run at about 3 to 4.5 times their speed, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: about five times slower. All of this on one small machine with 4 cores, with a log on disk.
 
 SQL over tables takes about as long as in DuckDB: of 56 questions, 25 are answered at least as fast, 54 within three times as long, and the one in the middle takes 1.1 times as long. [The numbers, and how to get your own.](docs/speed.md)
 
 ## Can I trust it?
 
-It is new, and so is the language it is written in. So do not take my word for it. `tests/run.sh build/bloodkv` runs all of this:
+It is new, and so is the language it is written in, which calls itself early pre-alpha. So do not take my word for it. `tests/run.sh build/bloodkv` runs all of this. What needs a program that you do not have is left out, and it says so; [at the top of the script](tests/run.sh) stands what it takes:
 
 | | |
 |---|---|
-| **Valkey's own test suite** | 55 units, about 2,900 tests, and those for its Sentinel and its cluster. Then once more with every connection encrypted |
+| **Valkey's own test suite** | 54 units, about 2,900 tests, and those for its Sentinel and its cluster. Then once more with every connection encrypted |
 | **Side by side with the others** | Random commands to BloodKV and to Valkey, or to Redis with its modules for search, JSON, Bloom filters and time series; every reply has to be the same |
 | **DuckDB's own tests** | 1,647 files of them for SQL, and random questions to both |
 | **Pulling the plug** | A simulated disk loses power at every single write, and a real server is killed again and again under load. What was acknowledged is there afterwards, and transactions are there whole or not at all. The same with three servers that follow each other and take over, and with a cluster whose slots move while servers are killed |
 | **18 client libraries** | [In eight languages](docs/compatibility.md), BullMQ, Sidekiq and Celery included |
 | **Nonsense** | Random arguments to every command, clients that send half a request, clients that never read |
 
-By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and none of the code is `unsafe`. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
+By default it listens on your machine only, and it refuses to start on a network without a password. The engine is compiled without access to files, network or clock, and calls nothing written in C. [Encrypted connections](docs/tls.md) and [encrypted files](docs/encryption.md) are one setting away each and use OpenSSL, which is only loaded then. More in [SECURITY.md](SECURITY.md).
 
 **What is missing,** and what is different from Redis and Valkey, [is written down](docs/compatibility.md#what-is-different).
 

@@ -1,6 +1,6 @@
 # Moving from Redis or Valkey
 
-BloodKV can follow a running Redis or Valkey server as if it were one of its replicas. It takes over all the data, then every change, while your programs go on as before. When you are ready, you switch. Writing pauses for a few milliseconds, and nothing gets lost.
+BloodKV can follow a running Redis or Valkey server as if it were one of its replicas. It takes over all the data, then every change, while your programs go on as before. When you are ready, you switch. Writing pauses for a moment, 10 to 20 ms in the example below, and nothing gets lost.
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](images/moving.svg)
 
