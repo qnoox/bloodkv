@@ -1,6 +1,6 @@
 # Installing
 
-On Linux, x86 or ARM, there is [nothing to build](#without-building). Elsewhere, build it: [as a program](../README.md#start), or as [an image for Docker](#container).
+On Linux, x86 or ARM, and on a Mac with Apple silicon there is [nothing to build](#without-building). The same goes for [Docker](#container). Elsewhere, [build it](../README.md#start).
 
 ## Which build runs where
 
@@ -19,7 +19,7 @@ Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for 
 
 ## Without building
 
-Everything is at [Releases](https://github.com/qnoox/bloodkv/releases). It is all for Linux, on x86 and ARM, unless that page has files for `macos` or `windows` as well.
+Everything is at [Releases](https://github.com/qnoox/bloodkv/releases). It is for Linux, on x86 and ARM, and for Macs with Apple silicon. If that page has a file with `windows` in its name, then for Windows on x86 as well.
 
 **The script**, one file and nothing else:
 
@@ -41,7 +41,7 @@ sudo systemctl enable --now bloodkv
 
 It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its settings are in `/etc/bloodkv/bloodkv.conf` and its data in `/var/lib/bloodkv`, which stays there when the package goes.
 
-**With pip** or `pipx`, from the release page, because it is not on PyPI yet. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. On ARM the name ends with `aarch64`:
+**With pip** or `pipx`, from the release page, because it is not on PyPI yet. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. On ARM the name ends with `aarch64`, on a Mac with `macosx_15_0_arm64`:
 
 ```sh
 pip install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-py3-none-manylinux_2_27_x86_64.whl
@@ -57,7 +57,7 @@ To build it, `brew install llvm lld` first. The dashboard has a WebAssembly modu
 PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
 ```
 
-`make lib`, the C library alone, does without. Not all tests pass on a Mac [yet](https://github.com/qnoox/bloodkv/issues/81).
+`make lib`, the C library alone, does without.
 
 **Memory.** The process takes more than `used_memory` says and `maxmemory` allows, and on a Mac the gap is wider than on Linux. The system there keeps part of the memory that it is given back, and leaves more room between the blocks. Measured on macOS 15 with 60 MB of data: 15 to 27 % more when the server is full, against 15 % at most on Linux, and up to 80 % more after large hashes and sorted sets have come and gone, against about 40 %. So for a server that may take 180 MB, set `maxmemory 100mb`. `INFO` does not say on a Mac how much the process takes, `ps -o rss= -p` does.
 
@@ -100,15 +100,16 @@ blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-pre
 
 `tests/windows.sh`, in Git Bash, does the same and runs the tests that make sense there.
 
-**How well tried is it?** So far only with [Wine](https://www.winehq.org), on x86-64: a program built on Linux for Windows went through the tests of the server, of SQL over files and tables, and of clusters, thousands of random commands next to Valkey, full disks and kills, with servers on Linux as replicas and primaries. **Nobody has run it on Windows itself yet**, nor built it there with the commands above, nor on Windows for ARM. What Wine cannot show is how Ctrl+Break and closing the window end it, how fast it is, and what a crash of the whole machine does to the files. Try it before you trust it with something, and please [tell how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml).
+**How well tried is it?** On Windows Server 2025, on x86-64, it is built and goes through the tests of `tests/windows.sh` for every release and once a week, and nearly all of them pass: the server, encrypted files, a cluster, SQL over files and tables, and being killed while clients write. With [Wine](https://www.winehq.org) it went further: a program built on Linux for Windows went through the tests of the server, of SQL over files and tables, and of clusters, thousands of random commands next to Valkey, full disks and kills, with servers on Linux as replicas and primaries. Nobody has used it there for a while yet, nor tried it on Windows for ARM. What nobody knows either is how fast it is there, and what a crash of the whole machine does to the files. Try it before you trust it with something, and please [tell how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml).
 
 ## Container
 
 ```sh
-docker build -t bloodkv .
-docker run -d --name kv -p 127.0.0.1:6379:6379 -v kv:/data bloodkv --requirepass secret
+docker run -d --name kv -p 127.0.0.1:6379:6379 -v kv:/data ghcr.io/qnoox/bloodkv --requirepass secret
 docker exec -it kv bloodkv cli -a secret
 ```
+
+`docker build -t bloodkv .` makes one of your own, out of what is in this folder.
 
 This way only programs on your machine reach it. `-p 6379:6379` lets others in as well, often past the firewall of the machine: take a long password then, and [TLS](tls.md).
 
