@@ -408,8 +408,7 @@ def test_renewed_certificates():
         old = s.secure(); eq(number(), 1)
         certificate("next", serial=2)
         # First the one, then the other, as tools do it. In between they do not fit together.
-        os.replace(at("next.crt"), at("live.crt")); time.sleep(1.6); eq(number(), 1)
-        assert "the old ones stay" in s.output(), s.output()
+        os.replace(at("next.crt"), at("live.crt")); until(lambda: "the old ones stay" in s.output(), 4); eq(number(), 1)
         os.replace(at("next.key"), at("live.key")); until(lambda: number() == 2, 4)
         eq(old.call("ping"), "PONG")
         # A link that points somewhere else now
