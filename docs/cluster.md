@@ -12,13 +12,12 @@ Six servers on one machine: three that share the data, and a replica for each of
 
 ```sh
 for p in 7001 7002 7003 7004 7005 7006; do
-  mkdir -p node-$p
   bloodkv --port $p --dir node-$p --cluster-enabled yes &
 done
 valkey-cli --cluster create 127.0.0.1:700{1..6} --cluster-replicas 1
 ```
 
-The folders have to be there: with `--cluster-enabled yes`, the server does not make them. `valkey-cli` comes with Valkey, `redis-cli` does the same. It shows its plan and waits for a `yes`. Then:
+`valkey-cli` comes with Valkey, `redis-cli` does the same. It shows its plan and waits for a `yes`. Then:
 
 ```
 $ bloodkv cli -c -p 7001
@@ -63,7 +62,6 @@ A cluster has one database, `0`. `cluster-databases` allows more.
 ## More servers, or fewer
 
 ```sh
-mkdir node-7007
 bloodkv --port 7007 --dir node-7007 --cluster-enabled yes &
 sleep 1
 valkey-cli --cluster add-node 127.0.0.1:7007 127.0.0.1:7001
@@ -96,7 +94,6 @@ To stop a server for an update, use `bloodkv cli -p 7001 shutdown failover`. It 
 Server by server, while it is used. Add a BloodKV as a replica for each primary, wait until it is up to date, and have it take over:
 
 ```sh
-mkdir new-1
 bloodkv --port 7101 --dir new-1 --cluster-enabled yes &
 valkey-cli --cluster add-node 127.0.0.1:7101 127.0.0.1:7001 --cluster-replica --cluster-master-id ID-OF-7001
 bloodkv cli -p 7101 info replication             # wait for master_link_status:up

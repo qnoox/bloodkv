@@ -120,6 +120,17 @@ class Terminal:
         return os.waitpid(self.pid, 0)[1]
 
 
+def test_shutdown():
+    """The server goes away instead of answering, and that is no error. When it stays, or is not there, that is one."""
+    with Server("--appendfsync", "always") as s:
+        eq(run("cli", "-p", s.port, "set", "a", 1), b"OK\n")
+        eq(run("cli", "-p", s.port, "shutdown"), b""); eq(s.p.wait(10), 0)
+        run("cli", "-p", s.port, "shutdown", code=1)
+        s.start(); eq(run("cli", "-p", s.port, data=b"get a\nshutdown\n"), b"\"1\"\n"); eq(s.p.wait(10), 0)
+        s.start(); assert b"ERR" in run("cli", "-p", s.port, "shutdown", "nonsense", code=1)
+        eq(run("cli", "-p", s.port, "get", "a"), b"\"1\"\n")
+
+
 def test_the_prompt():
     with Server() as s:
         ps = "127.0.0.1:%d> " % s.port

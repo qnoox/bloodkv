@@ -523,6 +523,18 @@ def in_the_way(m):
     raise AssertionError("the file came back a thousand times")
 
 
+def test_the_folder_is_made():
+    """As without a cluster: a new server needs no folder, and what it makes is for its owner only."""
+    with tempfile.TemporaryDirectory() as t:
+        d = os.path.join(t, "not", "there")
+        m = Member(BIN, "--dir", d)
+        try:
+            m.start(); name = m.call("CLUSTER", "MYID"); eq(m.call("CONFIG", "GET", "dir")[1], d.encode())
+            m.kill(); m.start(); eq(m.call("CLUSTER", "MYID"), name)
+            if not WINDOWS: eq([os.stat(x).st_mode & 0o077 for x in (d, d + "/nodes.conf")], [0, 0])
+        finally: m.close()
+
+
 def test_a_file_that_cannot_be_written():
     """Nobody hears of what is not written down: such a server falls silent, and its replica steps in."""
     with cluster(3, 1) as ms:

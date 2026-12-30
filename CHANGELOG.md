@@ -19,6 +19,8 @@ There is no release yet. The first one, 0.1.0, will have all of this: what stand
 - After `REPLICAOF` to a Redis or Valkey server, `ASOF` knows what was here right up to that moment. The time between the last change and the switch was missing.
 - On Linux, when more than 512 clients came in while a thread was busy with a long command, those beyond that were disconnected without a word. On some kernels as many clients that sent something at the same moment could have the same effect, or keep a thread from hearing what others had for it, or `SHUTDOWN`.
 - In a cluster, a script that ran while `COPY` in SQL made keys could see them change under its hands.
+- With `--cluster-enabled yes`, a data folder that is not there yet is made, as it is without.
+- `bloodkv cli shutdown` no longer ends with an error when the server has stopped as it was asked to.
 - A unix socket may have a path as long as the system allows. The last few characters did not fit before.
 - **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
 - **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.
