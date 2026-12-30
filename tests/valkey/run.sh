@@ -56,17 +56,20 @@ one() { # number, unit
     /r XTRIM x MINID = 7-0/,/groups\] 1\]/s/lag\] 2/lag] 1/; /r XADD x MINID = 7-0 8-0/,/groups\] 1\]/s/lag\] 3/lag] 2/' "$d"/tests/unit/type/stream-cgroups.tcl
   # The score of Linux's OOM killer is no business of ours. The rest of this test is.
   sed -i '/CONFIG SET rollback on apply error/,/^    }/s/set oom_adj_avail .*/set oom_adj_avail 0/' "$d"/tests/unit/introspection.tcl
+  # At the LIMIT, and not after so many seconds without news, the suite stops by itself and says in which test it is.
+  # Before it kills the servers, look at what they are doing.
+  sed -i '/^    set ::last_progress/d; s/^ *show_clients_state$/&; catch {exec bash $::env(here)\/stuck.sh [pwd]} x; puts $x/' "$d"/tests/test_helper.tcl
   ln -sf "$bin" "$d/src/valkey-server"; ln -sf "$src/src/valkey-cli" "$src/src/valkey-benchmark" "$d/src/"
   # What this unit expects of the memory in use holds only where clients that left are gone before the next command.
   [ "$2" != unit/maxmemory ] || grep -q '^threads 1' "$d/tests/assets/default.conf" || echo "threads 1" >> "$d/tests/assets/default.conf"
-  local from=$SECONDS
-  (cd "$d" && timeout "${LIMIT:-600}" ./runtest --single "$2" --clients 1 --baseport $((base + $1 * 200)) --portcount 150 \
+  local from=$SECONDS limit=${LIMIT:-600}
+  (cd "$d" && timeout $((limit + 30)) ./runtest --timeout "$limit" --single "$2" --clients 1 --baseport $((base + $1 * 200)) --portcount 150 \
     --tags "$tags" ${TLS:+--tls} --ignore-encoding --skipfile "$work/skip.txt" ${ARGS:-} > "$out" 2>&1)
   local code=$?
   printf '%-28s %4s passed %3s failed  %3ss  %s\n' "$2" "$(grep -ac '^\[ok\]' "$out")" "$(grep -ac '^\[err\]' "$out")" $((SECONDS - from)) \
     "$([ $code = 0 ] && echo ok || grep -a 'exception\|TIMEOUT\|Can.t start' "$out" | head -1 | cut -c1-160)"
-  [ $code = 0 ] || grep -a -A4 '^\[err\]\|^\[exception\]\|^\[TIMEOUT\]' "$out" | cut -c1-400 | head -60 | sed 's/^/    /'
+  [ $code = 0 ] || { grep -a -A4 '^\[err\]\|^\[exception\]' "$out" | head -60; grep -a -B30 -A200 '^\[TIMEOUT\]' "$out"; } | cut -c1-400 | sed 's/^/    /'
   return $code
 }
-export -f one; export bin work src base tags; export TLS=${TLS:-}
+export -f one; export bin work src base tags here; export TLS=${TLS:-}
 i=0; for u in "${units[@]}"; do echo "$i $u"; i=$((i + 1)); done | xargs -P "${JOBS:-4}" -L 1 bash -c 'one "$0" "$1"' || { echo "some units failed"; exit 1; }
