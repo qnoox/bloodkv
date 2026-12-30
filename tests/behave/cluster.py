@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, Err, eq, fails, freeze, main, until
+from rig import BIN, WINDOWS, Err, eq, fails, freeze, main, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -296,8 +296,8 @@ def test_leaving_in_good_order():
     with cluster(3, 3, "--shutdown-timeout", "0", "--shutdown-on-sigterm", "default") as ms:
         a, c = ms[0], ms[3]
         fails(a.call("SHUTDOWN", "SAFE"), "ERR")
-        eq(a.call("CONFIG", "SET", "shutdown-on-sigterm", "safe"), "OK"); a.p.terminate(); time.sleep(0.5); assert a.alive()
-        for i, (old, new) in enumerate(((a, c), (c, a))):
+        if not WINDOWS: eq(a.call("CONFIG", "SET", "shutdown-on-sigterm", "safe"), "OK"); a.p.terminate(); time.sleep(0.5); assert a.alive()
+        for i, (old, new) in enumerate(((a, c), (c, a))[:1 if WINDOWS else 2]):  # it has no signals
             old.call("SET", LOW + "k", i); eq(old.call("WAIT", 1, 5000), 1)
             if i:
                 eq(old.call("CONFIG", "SET", "shutdown-on-sigterm", "failover"), "OK")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
 import json, os, re, subprocess, sys, tempfile, threading, time, urllib.request
-from rig import Conn, Err, Server, eq, fails, main, until
+from rig import WINDOWS, Conn, Err, Server, eq, fails, main, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from s3 import S3
 
@@ -26,6 +26,16 @@ def tool(*args, input=None, env=None, bad=False, cwd=None):
     p = subprocess.run([os.path.abspath(BIN), "sql", *args], input=input, capture_output=True, text=True, timeout=60, env={**os.environ, **(env or {})}, cwd=cwd)
     if (p.returncode != 0) != bad: raise AssertionError("%r: %d %r %r" % (args, p.returncode, p.stdout, p.stderr))
     return p.stderr if bad else p.stdout
+
+
+def links(*pairs):
+    """Makes links, and says whether the server can see that they are some. To Wine they are files like others, and Windows does not let everybody make them."""
+    try:
+        for to, at in pairs: os.symlink(to, at)
+    except OSError:
+        if os.name != "nt": raise
+        return False
+    return not WINDOWS or os.name == "nt"
 
 
 def folder():
@@ -225,16 +235,23 @@ def test_what_a_server_allows():
         c = s.conn()
         eq(ask(c, "SELECT name FROM 'a.csv' ORDER BY id"), [["Ana"], ["Bo"]])
         eq(ask(c, "SELECT count(*) FROM 'logs/'"), [[4]])
-        os.symlink("/etc/passwd", d + "/link.csv")
-        for q in ("SELECT * FROM '../a.csv'", "SELECT * FROM '/etc/passwd.csv'", "SELECT * FROM 'link.csv'", "SELECT * FROM 'logs/../../x.csv'", "COPY (SELECT 1) TO 'no.csv'"): fails(c.call("SQL", q), "ERR Permission Error")
+        with open(d + ".csv", "w") as f: f.write("n\n1\n")
+        if links((d + "/a.csv", d + "/near.csv"), (d + ".csv", d + "/link.csv")):
+            eq(ask(c, "SELECT count(*) FROM 'near.csv'"), [[2]]); fails(c.call("SQL", "SELECT * FROM 'link.csv'"), "ERR Permission Error")
+        for x in (".csv", "/link.csv", "/near.csv"):
+            if os.path.lexists(d + x): os.remove(d + x)
+        if WINDOWS:
+            for q in ("SELECT * FROM '..\\a.csv'", "SELECT * FROM 'logs\\..\\..\\x.csv'", "SELECT * FROM 'C:\\Windows\\win.ini'", "SELECT * FROM 'C:a.csv'", "SELECT * FROM 'a.csv:b.csv'", "SELECT * FROM 'NUL.csv'", "SELECT * FROM '\\\\box\\all\\a.csv'"): fails(c.call("SQL", q), "ERR Permission Error")
+            eq(ask(c, "SELECT count(*) FROM 'logs\\*.csv'"), [[3]])
+        for q in ("SELECT * FROM '../a.csv'", "SELECT * FROM '/etc/passwd.csv'", "SELECT * FROM 'logs/../../x.csv'", "COPY (SELECT 1) TO 'no.csv'"): fails(c.call("SQL", q), "ERR Permission Error")
     with Server("--sql-dir", d, "--sql-write", "yes") as s:
         c = s.conn()
         users(c, 5)
         eq(ask(c, "COPY (SELECT name, age FROM hashes('user:*') ORDER BY age) TO 'out.csv'"), [[5]])
         eq(open(d + "/out.csv").read(), "name,age\nu0,0\nu1,1\nu2,2\nu3,3\nu4,4\n")
-        os.symlink("/tmp", d + "/away")
-        fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
-        fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
+        if links((tempfile.gettempdir(), d + "/away")):
+            fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
+            fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
 
 
 def test_http_and_agents():

@@ -83,7 +83,7 @@ blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-pre
 
 `tests/windows.sh`, in Git Bash, does the same and runs the tests that make sense there.
 
-**How well tried is it?** So far only with [Wine](https://www.winehq.org), on x86-64: a program built on Linux for Windows went through the tests of the server, thousands of random commands next to Valkey, full disks and kills, with servers on Linux as replicas and primaries. **Nobody has run it on Windows itself yet**, nor built it there with the commands above, nor on Windows for ARM. What Wine cannot show is how Ctrl+Break and closing the window end it, how fast it is, and what a crash of the whole machine does to the files. Try it before you trust it with something, and please [tell how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml).
+**How well tried is it?** So far only with [Wine](https://www.winehq.org), on x86-64: a program built on Linux for Windows went through the tests of the server, of SQL over files and tables, and of clusters, thousands of random commands next to Valkey, full disks and kills, with servers on Linux as replicas and primaries. **Nobody has run it on Windows itself yet**, nor built it there with the commands above, nor on Windows for ARM. What Wine cannot show is how Ctrl+Break and closing the window end it, how fast it is, and what a crash of the whole machine does to the files. Try it before you trust it with something, and please [tell how it went](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml).
 
 ## Container
 
