@@ -331,7 +331,7 @@ A board that several people move cards on at once, with a slider that shows it a
   <img src="docs/images/speed-light.svg" alt="Requests per second of BloodKV, Redis and Valkey in nine tests. The numbers are in docs/speed.md">
 </picture>
 
-Next to Redis 7.0 and Valkey 8.0, which are not the newest: with 32 commands at a time, simple writes run at about 3 to 4.5 times their speed, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: about five times slower. All of this on one small machine with 4 cores, with a log on disk, and with the program that `make tuned` makes. The one from `make` is 10 to 20 % slower: it still writes a good deal faster than both, but a single `GET` takes about as long as there.
+Next to Redis 7.0 and Valkey 8.0, which are not the newest: with 32 commands at a time, simple writes run at about 3 to 4.5 times their speed, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: about five times slower. All of this on one small machine with 4 cores, with a log on disk, and with the program that `make tuned` makes. The one from `make` is slower, above all with scripts: short ones run at about half that speed, which is little more than that of Redis.
 
 SQL over tables takes about as long as in DuckDB: of 56 questions, 25 are answered at least as fast, 54 within three times as long, and the one in the middle takes 1.1 times as long. [The numbers, and how to get your own.](docs/speed.md)
 

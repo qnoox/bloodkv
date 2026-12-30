@@ -45,7 +45,7 @@ Requests per second, and the median time a client waits. The median of three run
 - On one virtual machine with 4 cores, which the servers and `redis-benchmark` had to share. So the first set of numbers is mostly about the network stack and the benchmark itself. On a larger machine all of them get faster, and those that use several cores get more of it.
 - Valkey can spread its network traffic over several threads (`io-threads`). With only 4 cores that made it slower here, so it ran with its default settings. On a large machine, turn it on before you compare.
 
-Measure for yourself. The numbers are from `make tuned`, which is how the programs of a release are built, too; just `make` is 10 to 20 % slower. `make CPU=native` builds for the machine at hand, which makes no difference to the numbers above, but searching vectors gets about a third faster and `BITCOUNT` three times.
+Measure for yourself. The numbers are from `make tuned`, which is how the programs of a release are built, too; just `make` is 10 to 20 % slower, and with short scripts it has about half the speed. `make CPU=native` builds for the machine at hand, which makes no difference to the numbers above, but searching vectors gets about a third faster and `BITCOUNT` three times.
 
 ```sh
 tools/compare.py build/bloodkv redis-server valkey-server
