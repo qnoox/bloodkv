@@ -327,7 +327,8 @@ def test_a_slot_lost_on_the_way_out():
         finally: c.p.send_signal(signal.SIGCONT)
         eq(a.p.wait(20), 0)
         until(lambda: c.nodes()[c.id()]["boss"] == "-", 20)
-        eq(c.call("CLUSTER", "COUNTKEYSINSLOT", slot(k)), 0)
+        # What the old one did not pass on before it was gone, the new one deletes by itself, a moment after it took over.
+        until(lambda: c.call("CLUSTER", "COUNTKEYSINSLOT", slot(k)) == 0, 10)
 
 
 def test_data_of_a_server_that_was_alone():
