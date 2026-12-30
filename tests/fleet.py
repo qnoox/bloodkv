@@ -49,7 +49,7 @@ class Member:
     def start(self):
         a = [self.bin, "--port", str(self.port), "--dir", self.dir, "--cluster-enabled", "yes", "--cluster-node-timeout", str(self.timeout), "--enable-debug-command", "yes", "--appendonly", "yes"]
         a += [] if self.real else ["--threads", "2"]
-        self.p = subprocess.Popen(a + self.args, stdout=open(self.dir + "/out.txt", "ab"), stderr=subprocess.STDOUT)
+        with open(self.dir + "/out.txt", "ab") as out: self.p = subprocess.Popen(a + self.args, stdout=out, stderr=subprocess.STDOUT)
         end = time.time() + 20
         while True:
             try:
@@ -62,8 +62,10 @@ class Member:
 
     def log(self): return open(self.dir + "/out.txt", errors="replace").read()
 
-    def kill(self, sig=signal.SIGKILL):
+    def kill(self, sig=None):
         if self.p and self.p.poll() is None:
+            if os.name == "nt": self.p.kill(); self.p.wait(); return
+            sig = sig or signal.SIGKILL
             self.p.send_signal(signal.SIGCONT)
             self.p.send_signal(sig)
             self.p.wait()

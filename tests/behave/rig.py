@@ -33,6 +33,11 @@ def free_port():
         return s.getsockname()[1]
 
 
+def ask_to_stop(p):
+    """Ctrl+Break on Windows, for a process that leads a group of its own. Under wine only Ctrl+C can be had."""
+    p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT if WINDOWS else signal.SIGTERM)
+
+
 class Server:
     """One bloodkv process. `Server("--maxmemory", "10mb")`"""
 
@@ -48,9 +53,9 @@ class Server:
     def start(self, wait=True):
         if self not in STARTED:
             STARTED.append(self)
-        self.log = open(os.path.join(self.dir, "stderr.txt"), "ab")
-        self.p = subprocess.Popen([*self.within, BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.data or self.dir], stdout=self.log, stderr=self.log, start_new_session=True,
-                                  creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+        with open(os.path.join(self.dir, "stderr.txt"), "ab") as log:  # closed here again: Windows removes no file that somebody has open
+            self.p = subprocess.Popen([*self.within, BIN, *self.conf, *self.args, "--port", str(self.port), "--dir", self.data or self.dir], stdout=log, stderr=log, start_new_session=True,
+                                      creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         for _ in range(200 if wait else 0):
             try:
                 # A port can still belong to a server that was just killed, so ask for an answer.
@@ -97,8 +102,7 @@ class Server:
 
     def stop(self):
         if self.p.poll() is None:
-            # Ctrl+Break on Windows. Under wine only Ctrl+C can be had.
-            self.p.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT if WINDOWS else signal.SIGTERM)
+            ask_to_stop(self.p)
             try:
                 self.p.wait(10)
             except subprocess.TimeoutExpired:

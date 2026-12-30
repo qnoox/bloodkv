@@ -174,14 +174,14 @@ def test_it_is_written_down():
     both = "127.0.0.1 " + OTHER
     open(path, "w").write("port %d\nbind 127.0.0.1\nprotected-mode no\n" % a)
     def start():
-        p = subprocess.Popen([rig.BIN, path, *DRIVER, "--dir", os.path.dirname(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen([rig.BIN, path, *DRIVER, "--dir", os.path.dirname(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         return p
     p = start()
     try:
         until(lambda: ping(a)); c = Conn(a)
         eq([c.call("config", "set", "port", b, "bind", both), c.call("config", "rewrite")], ["OK", "OK"])
         eq(open(path).read().split("\n")[:2], ["port %d" % b, "bind " + both])
-        p.terminate(); eq(p.wait(10), 0)
+        rig.ask_to_stop(p); eq(p.wait(10), 0)
         p = start(); until(lambda: ping(b)); assert ping(b, OTHER) and not ping(a)
     finally: p.terminate(); p.wait(10)
 
@@ -227,7 +227,8 @@ def test_with_a_crowd():
         ts = [threading.Thread(target=f) for f in (stay, visit, visit, visit)]
         for t in ts: t.start()
         time.sleep(0.1); end = time.time() + 3; moves = 0
-        while time.time() < end:
+        # Windows tries for two seconds before it says that nobody listens: there, meeting them takes longer.
+        while time.time() < end or (met[0] <= 50 and time.time() < end + 90):
             moves += 1
             eq(c.call("config", "set", "port", ports[moves % 3]), "OK")
             time.sleep(random.random() * 0.01)

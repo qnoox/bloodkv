@@ -471,7 +471,7 @@ def test_backups():
     said = run("restore", to, new("no") + "/x", key=KEY, code=1); assert "does not open this backup" in said, said
     eq(back(t, OTHER), d)
     # Damage there comes out, whoever did it.
-    p = max((p for p in files(to) if "/log-" in p), key=os.path.getsize)
+    p = max((p for p in files(to) if "/log-" in p.replace("\\", "/")), key=os.path.getsize)
     keep = read(p)
     with open(p, "r+b") as x: x.seek(100); x.write(b"\0\1\2\3")
     said = run("restore", to, new("no") + "/x", key=OTHER, code=1); assert "is damaged in the backup" in said, said

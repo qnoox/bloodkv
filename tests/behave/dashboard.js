@@ -48,8 +48,9 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
 
   // Job queues and locks. Each step has a time of its own, so that the timeline can be asked for it.
   const pick = async (k) => { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); }, cells = async (s = "#view tbody tr") => (await p.evaluate((s) => [...document.querySelectorAll(s)].map((e) => e.innerText), s)).map((x) => x.split("\t").map((y) => y.trim()).filter(Boolean));
-  await cmd("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await cmd("QPOP", "mail"); await cmd("QNACK", "mail", "j1"); await cmd("QPUSH", "mail", "to bob", "ID", "j2"); await cmd("QPOP", "mail", "VISIBILITY", "3500000");
-  await cmd("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await cmd("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
+  const step = async (...c) => { await cmd(...c); await p.waitForTimeout(3); };
+  await step("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await step("QPOP", "mail"); await step("QNACK", "mail", "j1"); await step("QPUSH", "mail", "to bob", "ID", "j2"); await step("QPOP", "mail", "VISIBILITY", "3500000");
+  await step("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await step("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
   await p.press("#pattern", "Enter"); await seen("#list-note", "10 keys");
   await pick("mail"); await seen("#view td", "to ann");
   eq(await cells(), [["ready", "to dee", "j4", "0"], ["delayed", "to cem", "j3", "0", "1.9 h"], ["active", "to bob", "j2", "1", "58 min"], ["dead", "to ann", "j1", "1", "Retry"]], "a queue shows its jobs");
