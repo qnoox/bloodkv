@@ -9,7 +9,7 @@ The server is one way to use the engine. It also comes without: as a C library t
 | Durable | ✓, files | ✓, the same ones | ✓, in the browser's storage |
 | `HISTORY`, `ASOF`, `REVERT` | ✓ | ✓ | ✓ |
 | Several programs at once, pub/sub, scripts, users, HTTP | ✓ | | |
-| Size | 19 MB, dashboard and SQL included | 3.8 MB | 980 KB compressed |
+| Size | 19 MB, dashboard and SQL included | 3.8 MB | 2.8 MB, 1 MB compressed |
 
 ## The C library
 
@@ -34,7 +34,7 @@ The folder is the server's. Close it here and start `bloodkv --dir` on it, or th
 
 ## Python
 
-`pip install bloodkv`, from the first release on. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
+From the first release on, `pip install bloodkv`; it is not there yet. Until then, `make lib` and copy [`bloodkv.py`](../examples/embed/bloodkv.py) next to `build/libbloodkv.so`. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
 
 ```python
 from bloodkv import BloodKV
@@ -49,7 +49,7 @@ Other languages take about as much: anything that can call C can do this.
 
 ## Browsers, Node, Bun, Deno and the edge
 
-`npm install bloodkv`, from the first release on, with types for TypeScript. Or `make wasm`, which builds `build/bloodkv.wasm` and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it. The module imports nothing.
+From the first release on, `npm install bloodkv`, with types for TypeScript; it is not there yet. Until then, `make wasm` builds `build/bloodkv.wasm` and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it. The module imports nothing.
 
 ```js
 import { open } from "bloodkv";                     // or "./bloodkv.mjs"
