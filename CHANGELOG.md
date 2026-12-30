@@ -3,6 +3,7 @@
 ## 0.1.1
 
 - **`MIGRATE` could stop for good at a large value.** When the network took only a part of it at once, the server waited for an answer that could not come before the rest, whatever the timeout said, and every later `MIGRATE` waited behind it. How large depends on the system: a list with 800,000 items was enough on some machines. In a cluster, moving a slot uses `MIGRATE`, too.
+- **Tried on Windows itself.** It is built and tested on Windows Server 2025 for every release now, no longer only with Wine. [How to get it](docs/install.md#windows)
 
 ## 0.1.0
 
@@ -14,7 +15,7 @@ The first release. What was there at the beginning is [further down](#the-beginn
 - **A file becomes keys in one line:** `COPY 'users.csv' TO hashes('user:{id}')`, and the same for JSON documents, strings, sorted sets, lists, sets, streams and time series. [How](docs/sql.md#rows-that-become-keys)
 - **A workbench in the dashboard,** with an editor that knows your files and keys, a grid for millions of rows, charts, an overview of every column, boards that refresh themselves, and notebooks: plain `.sql` files with text, questions and charts. Boards and notebooks can be saved as a page that needs no server. `bloodkv open sales.csv` shows a file there right away. Files that you drop there are read in the page and stay on your computer.
 - **Windows.** The server, `bloodkv cli`, all the tools and the C library run there, on the same files, with the same commands, and as a replica or primary of servers on Linux and macOS. TLS and encrypted files work with the DLLs of OpenSSL 3. So far it has only been tried with Wine, not on Windows itself, and a few things are different. [How to get it, and what to know](docs/install.md#windows)
-- **`pip install bloodkv` brings the server.** The wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
+- **The package for `pip` brings the server.** The wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
 - **Built with practice.** The programs of a release, and what `make tuned` builds, come from a compiler that has seen the server work. The usual commands take about a tenth less processor time.
 - On a Mac, `CONFIG SET bind` could fail and leave a server that nobody could reach any more, because macOS does not let go of an address the way Linux does. `make playground` made a page there on which SQL did not work.
 - A replica that keeps no files of its own, with `appendonly no` and no `save`, could throw away the copy that it had just received from a Redis or Valkey server. It stayed empty for a minute, and then tried again. This was a matter of milliseconds at the start, on every system.
