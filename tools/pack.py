@@ -118,7 +118,8 @@ if [ "$first" = yes ]; then
     chmod 2770 /etc/bloodkv
     chmod 0660 /etc/bloodkv/bloodkv.conf
 """
-STOP = """if [ -d /run/systemd/system ]; then systemctl --no-reload disable --now bloodkv || :; fi
+STOP = """if [ -d /run/systemd/system ]; then systemctl --no-reload disable --now bloodkv || :
+elif command -v systemctl > /dev/null; then systemctl disable bloodkv || :; fi
 """
 AGAIN = """elif [ -d /run/systemd/system ]; then
     systemctl try-restart bloodkv || :
