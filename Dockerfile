@@ -32,7 +32,7 @@ ARG TARGETARCH
 COPY build/linux-$TARGETARCH/bloodkv /usr/local/bin/bloodkv
 
 FROM debian:trixie-slim AS build
-RUN apt-get update -q && apt-get install -qy --no-install-recommends clang lld make curl ca-certificates python3
+RUN apt-get update -q && apt-get install -qy --no-install-recommends clang lld make curl ca-certificates python3 git
 WORKDIR /src
 COPY workspace.blood ./
 ADD https://raw.githubusercontent.com/anomalyco/blood/33adaffeea9df818beb72cb24057d21e2702e83a/tools/install/install.sh /tmp/install.sh

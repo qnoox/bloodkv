@@ -92,7 +92,7 @@ There is more to see: [the past of a key, the console, and what the server is up
 
 ## Start
 
-On Linux or macOS, on any 64-bit ARM or x86 processor ([Windows](docs/install.md#windows) is new, and so far only tried with Wine), with the [Blood toolchain](https://github.com/anomalyco/blood#get-started) installed:
+On Linux or macOS, on any 64-bit ARM or x86 processor ([Windows](docs/install.md#windows) is new, and so far only tried with Wine), with the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang, `lld`, Python 3 and `git` ([on a Mac](docs/install.md#mac) two of them come from Homebrew):
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv

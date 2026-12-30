@@ -13,8 +13,13 @@ FOR_CPU := $(if $(CPU),BLOOD_CPU=$(CPU))
 ARCH ?= $(if $(filter x86_64 amd64,$(shell uname -m)),x86_64,arm64)
 PLATFORM := linux-$(if $(filter x86_64,$(ARCH)),amd64,arm64)
 
-.PHONY: all tuned lib wasm playground portable static test install clean FORCE
+.PHONY: all tuned lib wasm playground portable static test install clean ready FORCE
 all: build/bloodkv
+
+# Every package is read, whatever gets built, and the server names a file that is too large for the repository:
+# server/page.blood. An empty one will do until the real one is there.
+ready:
+	@[ -f server/page.blood ] || python3 tools/gen_web.py
 
 # changes when CPU does, so that everything gets built again
 build/cpu: FORCE
@@ -44,18 +49,18 @@ static: server/look.blood server/page.blood
 
 # the C library, build/bloodkv.h next to it
 lib: build/libbloodkv.$(SO)
-build/libbloodkv.$(SO): $(SRC) build/cpu
+build/libbloodkv.$(SO): $(SRC) build/cpu | ready
 	$(FOR_CPU) $(BLOOD) build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o $@
 
 # for browsers and everything else that runs WebAssembly; wasm/bloodkv.mjs is the way in from JavaScript
 wasm: build/bloodkv.wasm
-build/bloodkv.wasm: $(SRC)
+build/bloodkv.wasm: $(SRC) | ready
 	@mkdir -p build
 	$(BLOOD) build wasm --release --opt s --emit cdylib --target wasm32-unknown-unknown -o $@
 	@cp wasm/bloodkv.mjs build/
 
 # what the tests of files and of SQL ask, tests/tables
-build/desk: $(wildcard tables/*.blood sql/*.blood desk/*.blood probe/*.blood) workspace.blood
+build/desk: $(wildcard tables/*.blood sql/*.blood desk/*.blood probe/*.blood) workspace.blood | ready
 	@mkdir -p build
 	$(BLOOD) build probe.main --lto off --opt 1 -o $@
 
@@ -71,7 +76,7 @@ server/look.blood: $(wildcard web/*) tools/gen_web.py
 	python3 tools/gen_web.py
 
 # SQL for the page of the server, as WebAssembly. Only what is packed into server/page.blood is needed later.
-build/sql.wasm: $(wildcard tables/*.blood sql/*.blood desk/*.blood page/*.blood) workspace.blood
+build/sql.wasm: $(wildcard tables/*.blood sql/*.blood desk/*.blood page/*.blood) workspace.blood | ready
 	@mkdir -p build
 	$(BLOOD) build page --release --opt s --emit cdylib --target wasm32-unknown-unknown -o build/sql.wasm
 server/page.blood: build/sql.wasm tools/gen_web.py

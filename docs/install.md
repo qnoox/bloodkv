@@ -6,7 +6,7 @@
 |---|---|---|
 | Linux with glibc 2.27 or newer: Ubuntu 18.04, Debian 10, RHEL 8, Amazon Linux 2023 and everything later | `make portable` | Full speed, and TLS and [encrypted files](encryption.md) with the OpenSSL of the system |
 | Any other Linux: Alpine, an empty container, a small device, something very old | `make static` | One file that needs nothing at all. No [TLS](tls.md), no [encrypted files](encryption.md), and changes cost 10 to 30 % more processor time, because memory is managed by musl instead of glibc |
-| A Mac with Apple silicon | `make` | |
+| A Mac with Apple silicon | `make` | [Needs LLVM from Homebrew](#mac) |
 | Windows 10, 11 or Server 2019 and newer, on x86 | [these commands](#windows) | New, see what is different there |
 | The machine you build on | `make CPU=native` | Uses all that its processor can do |
 | Linux, and ten minutes | `make tuned` | 10 to 20 % faster with the usual commands: the compiler sees the server work first, and then knows what matters. The programs of a release are made like this. Needs `llvm-profdata` and the runtime of Clang for it, `libclang-rt-18-dev llvm-18` on Ubuntu 24.04. Goes together with `CPU=native` |
@@ -47,6 +47,16 @@ It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its 
 **Windows**: the `.zip` of the release, with `bloodkv.exe` in it. [More](#windows)
 
 **Inside your program**: `pip install bloodkv` or `npm install bloodkv`. [What that is](embedding.md)
+
+## Mac
+
+To build it, `brew install llvm lld` first. The dashboard has a WebAssembly module in it, and Apple's own Clang cannot make one.
+
+```sh
+PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
+```
+
+`make lib`, the C library alone, does without.
 
 ## Windows
 

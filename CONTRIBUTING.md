@@ -65,7 +65,7 @@ test "shouting" {
 ## Building and testing
 
 ```sh
-make                                   # build/bloodkv
+make                                   # build/bloodkv; do this once before the tests, they need a file it makes
 blood test engine                      # fast: the tests inside a package
 tests/run.sh build/bloodkv behave      # the server from outside
 tests/run.sh build/bloodkv             # everything; whatever needs a tool you do not have is left out
