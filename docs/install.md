@@ -29,6 +29,16 @@ curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
 
 [The script](../install.sh) takes what fits your machine, compares its SHA-256 sum, and puts `bloodkv` into `/usr/local/bin`, or into `~/.local/bin` if you may not write there. `sh -s -- --to ~/bin --version 0.1.0` says where and which.
 
+**Homebrew**
+
+```sh
+brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv
+brew install qnoox/bloodkv/bloodkv
+brew services start bloodkv      # only if it is to run all the time
+```
+
+The long name in the second line has to be: Homebrew installs nothing from other people's repositories by the short one.
+
 **Debian, Ubuntu, Fedora, RHEL** and their relatives, for x86-64 and ARM: the `.deb` or `.rpm` of the release.
 
 ```sh

@@ -30,6 +30,7 @@ wheel() {
 npm_() { mkdir npm && cd npm && npm init -y && npm install "$at/bloodkv-$v.tgz" && printf 'import { open } from "bloodkv"; const db = await open(); db("SET", "a", 1); if (String(db("GET", "a")) !== "1") throw db("GET", "a");' > a.mjs && node a.mjs; }
 # By its full name: Homebrew takes nothing from strangers that was not named like this.
 brew_() { brew tap qnoox/bloodkv $repo && brew install qnoox/bloodkv/bloodkv && works "$(brew --prefix)/bin/bloodkv" && brew test qnoox/bloodkv/bloodkv; }
+service() { brew services start bloodkv && there bloodkv cli && bloodkv cli set a b && brew services stop bloodkv; local r=$?; [ $r = 0 ] || tail "$(brew --prefix)/var/log/bloodkv.log"; return $r; }
 deb() { curl -fsSLO "$at/$1" && sudo apt-get install -y "./$1" && there bloodkv cli && works "$(command -v bloodkv)" && systemctl is-active bloodkv; }
 rpm_() { docker run --rm fedora:latest sh -ec "dnf install -y $at/$1; test \"\$(bloodkv --version)\" = 'bloodkv $v'; bloodkv --port 7001 --dir /tmp/d & until bloodkv cli -p 7001 --alive; do sleep 0.2; done; bloodkv cli -p 7001 set a b"; }
 image() { # without a password it refuses to start, as others could reach it
@@ -49,6 +50,7 @@ esac
 if [ -n "${ALL:-}" ]; then
   [ -x "$(command -v brew)" ] || PATH=$PATH:/home/linuxbrew/.linuxbrew/bin
   ! command -v brew > /dev/null || say brew brew_
+  [ "$(uname)" != Darwin ] || say service service
   if command -v dpkg > /dev/null && command -v systemctl > /dev/null; then say deb deb "bloodkv_${v}_$(dpkg --print-architecture).deb"; fi
   if [ "$(uname)" = Linux ] && command -v docker > /dev/null; then say rpm rpm_ "bloodkv-$v-1.$(uname -m).rpm"; say image image "$v"; say latest image latest; fi
 fi

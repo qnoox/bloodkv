@@ -6,6 +6,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml"><img src="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml/badge.svg?branch=main" alt="tests"></a>
   <a href="#how-far-is-it"><img src="https://img.shields.io/badge/status-experimental-e6a23c" alt="status: experimental"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-d1293d" alt="MIT licence"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-d1293d" alt="written in Blood"></a>
@@ -107,7 +108,7 @@ curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
 bloodkv
 ```
 
-[The script](install.sh) puts one file into `/usr/local/bin`, or into `~/.local/bin` if you may not write there. There are [a `.deb`, an `.rpm` and a wheel for `pip`](docs/install.md#without-building) as well.
+[The script](install.sh) puts one file into `/usr/local/bin`, or into `~/.local/bin` if you may not write there. There are [a `.deb`, an `.rpm`, a wheel for `pip` and a formula for Homebrew](docs/install.md#without-building) as well.
 
 What starts then is a server on port 6379, with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
 
