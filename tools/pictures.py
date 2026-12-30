@@ -441,13 +441,34 @@ def features():
 
 
 def social():
-    """What others see when somebody posts a link. It has to be uploaded by hand: Settings, Social preview."""
+    """What others see when somebody posts a link. It has to be uploaded by hand: Settings, Social preview.
+    It is often shown as small as a hand: few words, large, and nothing that matters near the edge."""
+    HOT, SOFT, AT, Y = "#ff5a5f", "#cdbdc0", (150, 395, 640, 885, 1130), 470
+    said = (("2 items", "-9 min"), ("5 items", "-7 min"), ("7 items", "-5 min"), ("deleted", "-2 min"), ("7 items", "now"))
+    dots = []
+    for k, (x, (what, when)) in enumerate(zip(AT, said)):
+        gone, hot = k == 3, k in (2, 4)
+        if hot: dots.append(f'<circle cx="{x}" cy="{Y}" r="25" fill="{HOT}" opacity=".28"/>')
+        dots.append(f'<circle cx="{x}" cy="{Y}" r="13" fill="{"#1c0d11" if gone else HOT if hot else "#ffc2c4"}" stroke="{"#ffc2c4" if gone else "none"}" stroke-width="4"/>')
+        dots.append(f'<text x="{x}" y="{Y + 62}" font-size="33" font-weight="700" fill="{"#a08a8e" if gone else "#fff" if hot else SOFT}"{" text-decoration='line-through'" if gone else ""}>{what}</text>')
+        dots.append(f'<text x="{x}" y="{Y + 98}" font-size="24" fill="{SOFT}">{when}</text>')
     with tempfile.TemporaryDirectory() as d:
         page = os.path.join(d, "social.html")
         with open(page, "w") as f:
-            f.write(f"""<meta charset=utf-8><style>body{{margin:0;height:640px;background:#171012;color:#f3ecec;font:600 34px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:34px}}
-p{{margin:0}} b{{color:#e5484d}} code{{font:26px ui-monospace,monospace;background:#261b1e;border:1px solid #3a2a2d;border-radius:12px;padding:16px 26px}}</style>
-<img src="file://{OUT}/banner-dark.svg" width=820><p>Every key has a past. <b>Look at it, query it, bring it back.</b></p><code>ASOF -5m GET price &nbsp; · &nbsp; HISTORY price &nbsp; · &nbsp; REVERT price -5m</code>""")
+            f.write(f"""<!doctype html><meta charset=utf-8><style>body{{margin:0}}svg{{display:block}}</style>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" font-family="Inter, system-ui, sans-serif">
+<defs><radialGradient id="glow" cx=".5" cy="0" r=".95"><stop stop-color="#74182a"/><stop offset=".55" stop-color="#2c0f17"/><stop offset="1" stop-color="#14090c"/></radialGradient>
+<linearGradient id="hot"><stop stop-color="#ff4d5a"/><stop offset="1" stop-color="#ff8a66"/></linearGradient>
+<marker id="tip" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4.2" markerHeight="4.2" orient="auto"><path d="M0 0L10 5L0 10Z" fill="{HOT}"/></marker></defs>
+<rect width="1280" height="640" fill="url(#glow)"/>
+<image href="file://{OUT}/banner-dark.svg" x="22" y="26" width="771" height="230" transform="translate(28 26) scale(.5)"/>
+<text x="1206" y="105" font-size="27" font-weight="600" fill="{SOFT}" text-anchor="end">speaks Redis &#160;·&#160; runs SQL &#160;·&#160; written in Blood</text>
+<g font-size="92" font-weight="800" letter-spacing="-3"><text x="70" y="252" fill="#fff">Every key has a past.</text>
+<text x="70" y="350" fill="url(#hot)">Bring it back.</text></g>
+<path d="M{AT[0]} {Y}H{AT[4]}" stroke="#8d6a70" stroke-width="4"/>
+<path d="M{AT[2] + 14} {Y - 32}C{AT[2] + 90} {Y - 122} {AT[4] - 90} {Y - 122} {AT[4] - 20} {Y - 38}" fill="none" stroke="{HOT}" stroke-width="6" stroke-linecap="round" marker-end="url(#tip)"/>
+<g text-anchor="middle">{"".join(dots)}</g>
+</svg>""")
         browser('const p = await see("file://" + a[0], 1280, 640, "dark", 1); await p.screenshot({ path: a[1] + "/social.png" });', page, OUT)
 
 
