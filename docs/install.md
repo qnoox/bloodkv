@@ -9,7 +9,7 @@
 | A Mac with Apple silicon | `make` | [Needs LLVM from Homebrew](#mac) |
 | Windows 10, 11 or Server 2019 and newer, on x86 | [these commands](#windows) | New, see what is different there |
 | The machine you build on | `make CPU=native` | Uses all that its processor can do |
-| Linux, and ten minutes | `make tuned` | 10 to 20 % faster with the usual commands: the compiler sees the server work first, and then knows what matters. The programs of a release are made like this. Needs `llvm-profdata` and the runtime of Clang for it, `libclang-rt-18-dev llvm-18` on Ubuntu 24.04. Goes together with `CPU=native` |
+| Linux, and ten minutes | `make tuned` | 10 to 20 % faster with the usual commands: the compiler sees the server work first, and then knows what matters. The programs of a release are made like this. Needs `llvm-profdata` and the runtime of Clang for it, `libclang-rt-18-dev llvm-18` on Ubuntu 24.04. With several versions of Clang the newest is taken; `make tuned BLOOD_CC=/usr/bin/clang-18` takes the one that has them. Goes together with `CPU=native` |
 
 Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for one kind.
 

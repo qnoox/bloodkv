@@ -31,12 +31,14 @@ build/bloodkv: $(SRC) server/look.blood server/page.blood build/cpu
 
 # The same program, but 10 to 20 % faster with the usual commands: one that counts is built first and has to work for half a minute.
 # Then the compiler knows what runs all the time. Takes Clang's profile runtime and llvm-profdata, and about ten minutes.
-PROFDATA ?= $(or $(shell command -v llvm-profdata-18 || command -v llvm-profdata),llvm-profdata)
+# Blood takes the newest Clang there is, BLOOD_CC says which other one. The llvm-profdata has to be of the same version.
+PROFDATA ?= $(or $(shell command -v "$(subst clang,llvm-profdata,$(BLOOD_CC))" || command -v llvm-profdata-18 || command -v llvm-profdata),llvm-profdata)
 tuned: build/tuned/bloodkv.profdata
 	$(FOR_CPU) $(BLOOD) build server.main --lto thin --pgo use=$< -o build/bloodkv
 build/tuned/bloodkv.profdata: $(SRC) server/look.blood server/page.blood build/cpu tools/train.py
 	@mkdir -p build/tuned
-	$(FOR_CPU) $(BLOOD) build server.main --lto thin --pgo generate=$(CURDIR)/build/tuned/raw -o build/tuned/bloodkv
+	$(FOR_CPU) $(BLOOD) build server.main --lto thin --pgo generate=$(CURDIR)/build/tuned/raw -o build/tuned/bloodkv \
+	  || { echo "Is libclang_rt.profile missing? Install it for this Clang, or take another one: make tuned BLOOD_CC=/usr/bin/clang-18"; exit 1; }
 	PROFDATA=$(PROFDATA) python3 tools/train.py build/tuned/bloodkv build/tuned
 
 # for other machines than this one, see docs/install.md; with PGO=build/tuned/bloodkv.profdata they are tuned, too
