@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """What `used_memory` says is what the system sees: the limit has to hold whatever the data looks like."""
-import json, os, random
+import json, os, random, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from rig import Conn, Err, Server, main, resident
 
 LIMIT = 60 << 20
+# How much more than it says a server may take when it is full, and after as much has come and gone again. Whatever comes and
+# goes leaves gaps between the blocks. With large tables that is up to a third, in Valkey as well. On a Mac it is more, see
+# docs/install.md. That still finds a kind of data that is not counted: the smallest of these, 32 bytes next to a key, would come
+# to 1.25 on Linux and to 1.4 on a Mac.
+MAC = sys.platform == "darwin"
+FULL, LATER = (1.35, 1.9) if MAC else (1.15, 1.5)
 R = random.Random(5)
 WORDS = [bytes(R.choices(b"abcdefghijklmnopqrstuvwxyz0123456789", k=4000)) for _ in range(16)]
 
@@ -51,6 +57,13 @@ def info(c, name):
         if l.startswith(name + ":"): return int(l.split(":")[1])
 
 
+def layout(p):
+    """Where the memory of a process is. Only macOS can say it by itself."""
+    if not MAC: return ""
+    r = subprocess.run(["vmmap", "-summary", str(p.pid)], capture_output=True, text=True)
+    return "\n" + r.stdout + r.stderr
+
+
 def fill(name, limit=LIMIT):
     """Fills a server up to its limit, and then once more. How much memory it really takes, each time by what it says."""
     make = SHAPES[name]
@@ -70,14 +83,15 @@ def fill(name, limit=LIMIT):
             gone, keys = info(c, "evicted_keys"), c.call("DBSIZE")
             if gone and not full: full = (resident(s.p) - empty) / info(c, "used_memory")
             if gone >= keys and gone > 3: break
-        return full, (resident(s.p) - empty) / info(c, "used_memory"), keys
+        later = (resident(s.p) - empty) / info(c, "used_memory")
+        if not (0.8 < full < FULL and 0.8 < later < LATER): print(name, "empty", empty, "now", resident(s.p), "says", info(c, "used_memory"), layout(s.p), flush=True)
+        return full, later, keys
 
 
 def far(name):
     full, later, keys = fill(name)
-    if os.environ.get("SHOW"): print("%-30s full %5.2f   after as much again %5.2f   %8d keys" % (name, full, later, keys), flush=True)
-    # Whatever comes and goes leaves gaps between the blocks. With large tables that is up to a third, in Valkey as well.
-    return "" if 0.8 < full < 1.15 and 0.8 < later < 1.5 else "%s: %.2f, later %.2f" % (name, full, later)
+    if MAC or os.environ.get("SHOW"): print("%-30s full %5.2f   after as much again %5.2f   %8d keys" % (name, full, later, keys), flush=True)
+    return "" if 0.8 < full < FULL and 0.8 < later < LATER else "%s: %.2f, later %.2f" % (name, full, later)
 
 
 def test_the_limit_holds_for_every_kind_of_data():

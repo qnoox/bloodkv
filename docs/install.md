@@ -60,6 +60,8 @@ PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
 
 `make lib`, the C library alone, does without. Not all tests pass on a Mac [yet](https://github.com/qnoox/bloodkv/issues/81).
 
+**Memory.** The process takes more than `used_memory` says and `maxmemory` allows, and on a Mac the gap is wider than on Linux. The system there keeps part of the memory that it is given back, and leaves more room between the blocks. Measured on macOS 15 with 60 MB of data: 15 to 27 % more when the server is full, against 15 % at most on Linux, and up to 80 % more after large hashes and sorted sets have come and gone, against about 40 %. So for a server that may take 180 MB, set `maxmemory 100mb`. `INFO` does not say on a Mac how much the process takes, `ps -o rss= -p` does.
+
 ## Windows
 
 There is no `bloodkv.exe` to download yet: [build it](#to-build-it), or wait for the first release.
