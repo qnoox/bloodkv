@@ -34,7 +34,7 @@ The folder is the server's. Close it here and start `bloodkv --dir` on it, or th
 
 ## Python
 
-From the first release on, `pip install bloodkv`; it is not there yet. Until then, `make lib` and copy [`bloodkv.py`](../examples/embed/bloodkv.py) next to `build/libbloodkv.so`. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
+From the first release on, `pip install bloodkv`, and the server comes with it; it is not there yet. Until then, `make lib` and copy [`bloodkv.py`](../examples/embed/bloodkv.py) next to `build/libbloodkv.so`. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
 
 ```python
 from bloodkv import BloodKV

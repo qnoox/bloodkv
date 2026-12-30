@@ -6,12 +6,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml"><img src="https://github.com/qnoox/bloodkv/actions/workflows/ci.yml/badge.svg" alt="tests"></a>
+  <a href="#how-far-is-it"><img src="https://img.shields.io/badge/status-experimental-e6a23c" alt="status: experimental"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-d1293d" alt="MIT licence"></a>
   <a href="https://github.com/anomalyco/blood"><img src="https://img.shields.io/badge/written_in-Blood-d1293d" alt="written in Blood"></a>
   <img src="https://img.shields.io/badge/dependencies-0-d1293d" alt="no dependencies">
   <a href="docs/compatibility.md"><img src="https://img.shields.io/badge/speaks-Redis_·_HTTP_·_MCP-d1293d" alt="speaks Redis, HTTP and MCP"></a>
   <a href="#help-wanted"><img src="https://img.shields.io/badge/help-wanted-2e7d32" alt="help wanted"></a>
+  <a href="https://x.com/qnoox"><img src="https://img.shields.io/badge/@qnoox-000000?logo=x&amp;logoColor=white" alt="@qnoox on X"></a>
 </p>
 
 <p align="center">
@@ -45,7 +46,12 @@
 
 BloodKV is a key-value server that speaks the protocol of Redis, in one program that needs nothing else. Your Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
 
-**How far is it?** It is young, and there is no release yet: to try it, [build it](#start), which takes a few minutes. It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself. Do not give it the only copy of something you need.
+<a id="how-far-is-it"></a>
+
+> [!WARNING]
+> **Experimental, and work in progress.** Things can break, and still change. Do not give it the only copy of something you need.
+
+**How far is it?** There is no release yet: to try it, [build it](#start), which takes a few minutes. It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself.
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -122,8 +128,8 @@ Everywhere else in these pages the program is just called `bloodkv`. `sudo insta
 curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
 brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv && brew install bloodkv
 sudo apt install ./bloodkv_0.1.0_amd64.deb      # or the .rpm: a service, with systemd
+pip install bloodkv                             # the server, and the library for Python programs
 npm install bloodkv                             # inside your program, no server
-pip install bloodkv
 ```
 
 [More about installing](docs/install.md)

@@ -48,7 +48,9 @@ It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its 
 
 **Windows**: the `.zip` of the release, with `bloodkv.exe` in it. [More](#windows)
 
-**Inside your program**: `pip install bloodkv` or `npm install bloodkv`. [What that is](embedding.md)
+**With pip**, on Linux, macOS and Windows: `pip install bloodkv`, or `pipx install bloodkv` if it is not for a project. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. The wheels are on the release page as well: `pip install ./bloodkv-0.1.0-….whl` needs no PyPI.
+
+**Inside a JavaScript program**: `npm install bloodkv`. [What that is](embedding.md)
 
 ## Mac
 

@@ -2,9 +2,19 @@
 
 ## Reporting
 
-Please report holes in private, with **[Security → Report a vulnerability](https://github.com/qnoox/bloodkv/security/advisories/new)** on GitHub, and not in a public issue. You get an answer within a few days.
+**Please do not open a public issue.** Report it in private, with **[Security → Report a vulnerability](https://github.com/qnoox/bloodkv/security/advisories/new)** here on GitHub. Only you and the maintainer see it.
 
-Fixes go into `main` and into the newest release. Older releases get none.
+What helps:
+
+- `bloodkv --version`, your system, and the settings that matter
+- the commands, or the file, that show it
+- what somebody could do with it
+
+You get an answer within a few days, and a mention in the notes of the fix if you like.
+
+If that page does not open for you, write to [@qnoox on X](https://x.com/qnoox) that you found something, but not what: you then get a private place for it.
+
+BloodKV is experimental. Fixes go into `main` and into the newest release. Older releases get none.
 
 ## What BloodKV does
 
