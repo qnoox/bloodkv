@@ -1,12 +1,36 @@
+# Builds and tries everything, and makes the release out of it at the very end: until then, the one before stays the latest.
+# To start it: Actions, release, Run workflow. The number is the one in server/state.blood. Pushing the tag does the same.
 name: release
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 permissions:
   contents: read
 
 jobs:
+  version:
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    outputs: { tag: "${{ steps.it.outputs.tag }}" }
+    steps:
+      - uses: actions/checkout@v7
+      - id: it
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          tag=v$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' server/state.blood)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::server/state.blood has no version"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "$tag" ] || { echo "::error::the tag is $GITHUB_REF_NAME, but server/state.blood says $tag"; exit 1; }
+          else
+            [ "$GITHUB_REF_NAME" = main ] || { echo "::error::releases are made from main"; exit 1; }
+            ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1 || { echo "::error::$tag is out already: write the next number into server/state.blood"; exit 1; }
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
+    env: { TAG: "${{ needs.version.outputs.tag }}" }
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -39,7 +63,7 @@ jobs:
         run: sudo apt-get update -q && sudo apt-get install -qy rpm python3-venv && make wasm && HERE=1 tests/packages.sh build/bloodkv
       - run: |
           pack() { mkdir "$1"; cp LICENSE NOTICE README.md "$1"; cp "${@:2}" "$1"; tar czf "$1.tar.gz" "$1"; }
-          d=bloodkv-${GITHUB_REF_NAME#v}-${{ matrix.name }}
+          d=bloodkv-${TAG#v}-${{ matrix.name }}
           pack "$d" build/bloodkv build/libbloodkv.* build/bloodkv.h
           if [ -e build/bloodkv-static ]; then mv build/bloodkv-static build/bloodkv; pack "$d-static" build/bloodkv; fi
           python3 tools/pack.py wheel build/libbloodkv.* "$d/bloodkv" --to .
@@ -54,18 +78,19 @@ jobs:
             *.rpm
 
   windows:
+    needs: version
     timeout-minutes: 120
     runs-on: windows-2025
     continue-on-error: true # until it has run a few times: no release shall wait for it
     defaults:
       run: { shell: bash }
-    env: { PYTHONUTF8: "1" }
+    env: { PYTHONUTF8: "1", TAG: "${{ needs.version.outputs.tag }}" }
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/blood
       - run: tests/windows.sh
       - run: |
-          d=bloodkv-${GITHUB_REF_NAME#v}-windows-x86_64
+          d=bloodkv-${TAG#v}-windows-x86_64
           mkdir "$d"; cp LICENSE NOTICE README.md build/bloodkv.exe build/bloodkv.dll build/bloodkv.lib build/bloodkv.h "$d"
           7z a -tzip "$d.zip" "$d"
           python tools/pack.py wheel build/bloodkv.dll build/bloodkv.exe --to .
@@ -77,6 +102,8 @@ jobs:
             *.whl
 
   wasm:
+    needs: version
+    env: { TAG: "${{ needs.version.outputs.tag }}" }
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     steps:
@@ -84,7 +111,7 @@ jobs:
       - uses: ./.github/blood
       - run: make all lib wasm && tests/run.sh build/bloodkv embed
       - run: |
-          d=bloodkv-${GITHUB_REF_NAME#v}-wasm; mkdir "$d"
+          d=bloodkv-${TAG#v}-wasm; mkdir "$d"
           cp build/bloodkv.wasm build/bloodkv.mjs LICENSE NOTICE "$d"; tar czf "$d.tar.gz" "$d"
           python3 tools/pack.py npm build/bloodkv.wasm --to .
       - uses: actions/upload-artifact@v7
@@ -96,7 +123,8 @@ jobs:
 
   publish:
     timeout-minutes: 45
-    needs: [build, windows, wasm]
+    needs: [version, build, windows, wasm]
+    env: { TAG: "${{ needs.version.outputs.tag }}" }
     if: always() && needs.build.result == 'success' && needs.wasm.result == 'success' # Windows may be missing
     runs-on: ubuntu-24.04
     permissions: { contents: write, packages: write }
@@ -106,15 +134,16 @@ jobs:
         with: { path: files, merge-multiple: true }
       # Somebody may have made the release by hand already, with some of the files: those stay, and the others are added.
       - run: |
-          mkdir there
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release download "$GITHUB_REF_NAME" --dir there || echo "it has no files yet"
+          sums() { (cd files && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt); }
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            mkdir there; gh release download "$TAG" --dir there || echo "it has no files yet"
             rm -f there/SHA256SUMS.txt; cp there/* files/ || :
+            sums; new=(); for f in files/*; do [ -e "there/${f#files/}" ] || new+=("$f"); done
+            gh release upload "$TAG" "${new[@]}" --clobber
+          else
+            sums
+            gh release create "$TAG" files/* --target "$GITHUB_SHA" --title "BloodKV ${TAG#v}, experimental" --notes "Experimental, and work in progress: do not give it the only copy of something you need. How to install it is in [docs/install.md](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/install.md), what is new in [CHANGELOG.md](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/CHANGELOG.md)." --generate-notes
           fi
-          (cd files && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          new=(); for f in files/*; do [ -e "there/${f#files/}" ] || new+=("$f"); done
-          gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --title "BloodKV ${GITHUB_REF_NAME#v}, experimental" --notes "Experimental, and work in progress: do not give it the only copy of something you need. How to install it is in [docs/install.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/install.md)." --generate-notes
-          gh release upload "$GITHUB_REF_NAME" "${new[@]}" --clobber
         env: { GH_TOKEN: "${{ github.token }}" }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
@@ -124,12 +153,14 @@ jobs:
           image=ghcr.io/${GITHUB_REPOSITORY,,}
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker buildx create --use
-          docker buildx build --platform linux/amd64,linux/arm64 --target ready -t "$image:${GITHUB_REF_NAME#v}" -t "$image:latest" --push .
+          docker buildx build --platform linux/amd64,linux/arm64 --target ready -t "$image:${TAG#v}" -t "$image:latest" --push .
       # brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv && brew install bloodkv
       - run: |
           python3 tools/pack.py brew files/SHA256SUMS.txt --to files
-          git fetch -q origin main && git checkout -q main && mkdir -p Formula && cp files/bloodkv.rb Formula/ && git add Formula
-          git -c user.name=BloodKV -c user.email=noreply@bloodkv.invalid commit -qm "Homebrew: ${GITHUB_REF_NAME#v} [skip ci]" && git push origin main
+          git fetch -q origin main && git checkout -q main && mkdir -p Formula && cp files/bloodkv.rb Formula/
+          sed -i -E "s#(releases/download/v|bloodkv[-_])[0-9]+\.[0-9]+\.[0-9]+#\1${TAG#v}#g" docs/install.md
+          git add Formula docs/install.md
+          git -c user.name=BloodKV -c user.email=noreply@bloodkv.invalid commit -qm "Homebrew and what there is to download: ${TAG#v} [skip ci]" && git push origin main
 
   # These two need an account each, see CONTRIBUTING.md. Once it is there, the variable says so.
   pypi:

@@ -49,7 +49,7 @@ class Member:
     def start(self):
         a = [self.bin, "--port", str(self.port), "--dir", self.dir, "--cluster-enabled", "yes", "--cluster-node-timeout", str(self.timeout), "--enable-debug-command", "yes", "--appendonly", "yes"]
         a += [] if self.real else ["--threads", "2"]
-        with open(self.dir + "/out.txt", "ab") as out: self.p = subprocess.Popen(a + self.args, stdout=out, stderr=subprocess.STDOUT)
+        with open(self.dir + "/out.txt", "ab") as out: self.p = subprocess.Popen(a + self.args, stdout=out, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         end = time.time() + 20
         while True:
             try:

@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, P256, WINDOWS, Err, digest, eq, fails, freeze, main, openssl, until
+from rig import BIN, P256, WINDOWS, Err, ask_to_stop, digest, eq, fails, freeze, main, openssl, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -38,7 +38,7 @@ def one(*args, slots=True):
 
 def restart(m, *args):
     """Stops it as an administrator would, and starts it again with other settings."""
-    m.p.terminate(); eq(m.p.wait(20), 0)
+    ask_to_stop(m.p); eq(m.p.wait(20), 0)
     if args: m.args = [str(x) for x in args]
     m.start()
 

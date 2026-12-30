@@ -353,7 +353,7 @@ def test_every_change_is_noticed():
         with open(q, "wb") as f: f.write(b)
         x = subprocess.run([BIN, "check", folder], capture_output=True, text=True, env={**os.environ, ENV: KEY})
         if bytes(b) == read(p): quiet += 1; eq(x.returncode, 0)  # the checksum was changed, and then it was right again
-        elif q.endswith("/keys"): quiet += 1; eq(x.returncode, 0)  # the other file of keys has them
+        elif os.path.basename(q) == "keys": quiet += 1; eq(x.returncode, 0)  # the other file of keys has them
         else: assert x.returncode == 1 and ("not good" in x.stdout or "damaged" in x.stdout + x.stderr) or "bytes were cut short" in x.stdout or "<-" in x.stdout, (q, i, x.stdout, x.stderr)
         shutil.rmtree(folder)
     print("     %d changes, %d of them without a meaning" % (260, quiet))

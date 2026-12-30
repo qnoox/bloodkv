@@ -1,6 +1,6 @@
 # Changes
 
-## Next
+## 0.1.1
 
 - **`MIGRATE` could stop for good at a large value.** When the network took only a part of it at once, the server waited for an answer that could not come before the rest, whatever the timeout said, and every later `MIGRATE` waited behind it. How large depends on the system: a list with 800,000 items was enough on some machines. In a cluster, moving a slot uses `MIGRATE`, too.
 
