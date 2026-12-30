@@ -28,10 +28,14 @@ wheel() {
   $b/python -m pip install -q "$at/$(name "bloodkv-$v-py3-none-$1\.whl")" && works "$t/$b/bloodkv" && $b/python -c 'import bloodkv; db = bloodkv.BloodKV("lib"); db("SET", "a", 1); assert db("GET", "a") == b"1", db("GET", "a")'
 }
 npm_() { mkdir npm && cd npm && npm init -y && npm install "$at/bloodkv-$v.tgz" && printf 'import { open } from "bloodkv"; const db = await open(); db("SET", "a", 1); if (String(db("GET", "a")) !== "1") throw db("GET", "a");' > a.mjs && node a.mjs; }
-brew_() { brew tap qnoox/bloodkv $repo && brew install bloodkv && works "$(brew --prefix)/bin/bloodkv" && brew test bloodkv; }
+# By its full name: Homebrew takes nothing from strangers that was not named like this.
+brew_() { brew tap qnoox/bloodkv $repo && brew install qnoox/bloodkv/bloodkv && works "$(brew --prefix)/bin/bloodkv" && brew test qnoox/bloodkv/bloodkv; }
 deb() { curl -fsSLO "$at/$1" && sudo apt-get install -y "./$1" && there bloodkv cli && works "$(command -v bloodkv)" && systemctl is-active bloodkv; }
 rpm_() { docker run --rm fedora:latest sh -ec "dnf install -y $at/$1; test \"\$(bloodkv --version)\" = 'bloodkv $v'; bloodkv --port 7001 --dir /tmp/d & until bloodkv cli -p 7001 --alive; do sleep 0.2; done; bloodkv cli -p 7001 set a b"; }
-image() { docker run -d --name kv-try -p 127.0.0.1:7002:6379 "ghcr.io/qnoox/bloodkv:$1" && there docker exec kv-try bloodkv cli && [ "$(docker exec kv-try bloodkv --version)" = "bloodkv $v" ] && docker exec kv-try bloodkv cli set a b; local r=$?; docker rm -f kv-try; return $r; }
+image() { # without a password it refuses to start, as others could reach it
+  docker run -d --name kv-try -p 127.0.0.1:7002:6379 "ghcr.io/qnoox/bloodkv:$1" --requirepass secret && there docker exec kv-try bloodkv cli && [ "$(docker exec kv-try bloodkv --version)" = "bloodkv $v" ] && [ "$(docker exec kv-try bloodkv cli -a secret set a b | tr -d '\r')" = OK ] && curl -fsS -H "Authorization: Bearer secret" localhost:7002/get/a | grep '"b"'
+  local r=$?; [ $r = 0 ] || docker logs kv-try; docker rm -f kv-try; return $r
+}
 windows() { local z; z=$(name "bloodkv-$v-windows-x86_64\.zip"); curl -fsSLO "$at/$z" && unzip -q "$z" && works "$t/${z%.zip}/bloodkv.exe"; }
 
 echo "BloodKV $v on $(uname -sm)"

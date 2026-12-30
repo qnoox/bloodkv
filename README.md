@@ -51,7 +51,7 @@ BloodKV is a key-value server that speaks the protocol of Redis, in one program 
 > [!WARNING]
 > **Experimental, and work in progress.** Things can break, and still change. Do not give it the only copy of something you need.
 
-**How far is it?** It is out since the end of 2026, and [one line installs it](#start). It has a [lot of tests](#can-i-trust-it), and they pass on Linux and on a Mac. On Windows, which is new, most of them do. What it does not have yet are years in the hands of many people: [tell how it goes](#help-wanted).
+**How far is it?** It is out since the end of 2026, and [one line installs it](#start). It has a [lot of tests](#can-i-trust-it), and they pass on Linux and on a Mac, those that make sense there also on Windows. What it does not have yet are years in the hands of many people: [tell how it goes](#help-wanted).
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
