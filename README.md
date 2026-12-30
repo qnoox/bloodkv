@@ -323,7 +323,9 @@ A board that several people move cards on at once, with a slider that shows it a
   <img src="docs/images/speed-light.svg" alt="Requests per second of BloodKV, Redis and Valkey in nine tests. The numbers are in docs/speed.md">
 </picture>
 
-With 32 commands at a time, simple writes run at about 3 to 4.5 times the speed of Redis and Valkey, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: up to five times slower. All of this on one small machine with 4 cores, with a log on disk. [The numbers, and how to get your own.](docs/speed.md)
+With 32 commands at a time, simple writes run at about 3 to 4.5 times the speed of Redis and Valkey, `GET` and short scripts at 1.9 to 2.7 times, and `MGET` and `MSET` with ten keys at 1.3 to 2.1 times. One at a time, it is 1.1 to 2.3 times. It loses where a script calculates a lot: up to five times slower. All of this on one small machine with 4 cores, with a log on disk.
+
+SQL over tables takes about as long as in DuckDB: of 56 questions, 25 are answered at least as fast, 54 within three times as long, and the one in the middle takes 1.1 times as long. [The numbers, and how to get your own.](docs/speed.md)
 
 ## Can I trust it?
 

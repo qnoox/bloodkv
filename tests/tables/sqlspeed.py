@@ -118,7 +118,7 @@ def main():
     tables = make(scale).strip().rstrip(";").split(";\n")
     texts = [t for n in threads for t in [f"set threads={n}"] + [x for x in asks.values() for _ in range(3)]]
     with tempfile.TemporaryFile() as f:
-        f.write("\n;;\n".join(["set threads=4"] + tables + texts).encode())
+        f.write("\n;;\n".join(["set memory_limit='10GB'; set threads=4"] + tables + texts).encode())
         f.seek(0)
         p = subprocess.run([desk, "sql", "time"], stdin=f, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=sqlkit.lean)
     parts = p.stdout.decode("utf-8", "replace").split("\n;;\n")[1:]
@@ -135,7 +135,7 @@ def main():
     except ImportError:
         con = None
     if con:
-        con.execute("set threads=4")
+        con.execute("set memory_limit='10GB'; set threads=4")
         at = time.time()
         for t in tables:
             con.execute(t)

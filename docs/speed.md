@@ -55,6 +55,89 @@ tools/compare.py build/bloodkv redis-server valkey-server
 
 Redis and Valkey run commands on one thread. BloodKV runs them on all of them: each connection belongs to a thread, and each key to one of 64 parts of the data, which has a lock of its own. Writers do not wait for each other unless they want the same part, and the log is written by yet another thread.
 
+## SQL over tables
+
+Next to DuckDB 2.0.1, which is made for this, and has twelve years of work in it. Both had 4 threads and 10 GB, the same tables in memory, and gave the same answers. The questions are modelled on those of TPC-H (3 million order lines) and ClickBench (5 million page views). They are not official results of either.
+
+**Of 56 questions, 25 take no longer than in DuckDB, and 54 no more than three times as long. The one in the middle takes 1.1 times as long.**
+
+| | BloodKV | DuckDB 2.0.1 |
+|---|---:|---:|
+| Find a text in 5 million addresses | 15 ms | 32 ms |
+| Count 5 million rows by address, the most frequent first | 97 ms | 122 ms |
+| How many different people | 33 ms | 50 ms |
+| Six tables joined, then summed up (TPC-H 5) | 16 ms | 17 ms |
+| Six tables joined, by country and year (TPC-H 9) | 118 ms | 82 ms |
+| The first ten by time of all that have a word in their address | 41 ms | 33 ms |
+| The first two of each region, with a window | 602 ms | 263 ms |
+| A regular expression over 5 million texts | 471 ms | 185 ms |
+| The largest orders (TPC-H 18) | 114 ms | 25 ms |
+
+<details><summary>All of them</summary>
+
+| | BloodKV | DuckDB 2.0.1 |
+|---|---:|---:|
+| TPC-H, question 1 | 39 ms | 38 ms |
+| TPC-H, question 2 | 1.2 ms | 6.8 ms |
+| TPC-H, question 3 | 21 ms | 16 ms |
+| TPC-H, question 4 | 16 ms | 9.8 ms |
+| TPC-H, question 5 | 16 ms | 17 ms |
+| TPC-H, question 6 | 11 ms | 5.5 ms |
+| TPC-H, question 7 | 22 ms | 16 ms |
+| TPC-H, question 8 | 1.7 ms | 5.8 ms |
+| TPC-H, question 9 | 118 ms | 82 ms |
+| TPC-H, question 10 | 58 ms | 30 ms |
+| TPC-H, question 11 | 5.1 ms | 11 ms |
+| TPC-H, question 12 | 24 ms | 14 ms |
+| TPC-H, question 13 | 28 ms | 30 ms |
+| TPC-H, question 14 | 13 ms | 9.8 ms |
+| TPC-H, question 15 | 8.0 ms | 9.4 ms |
+| TPC-H, question 16 | 10 ms | 13 ms |
+| TPC-H, question 17 | 1.2 ms | 4.7 ms |
+| TPC-H, question 18 | 114 ms | 25 ms |
+| TPC-H, question 19 | 26 ms | 8.6 ms |
+| TPC-H, question 20 | 37 ms | 21 ms |
+| TPC-H, question 21 | 94 ms | 36 ms |
+| TPC-H, question 22 | 11 ms | 18 ms |
+| `select count(*) from hits` | 0.1 ms | 0.6 ms |
+| `select count(*) from hits where adv <> 0` | 3.3 ms | 2.7 ms |
+| `select sum(adv), count(*), avg(width) from hits` | 3.6 ms | 2.5 ms |
+| `select avg(person) from hits` | 1.9 ms | 2.2 ms |
+| `select count(distinct person) from hits` | 33 ms | 50 ms |
+| `select count(distinct phrase) from hits` | 12 ms | 18 ms |
+| `select min(day_), max(day_) from hits` | 3.6 ms | 1.8 ms |
+| `select adv, count(*) from hits where adv <> 0 group by adv order by count(*) desc, adv` | 3.4 ms | 3.4 ms |
+| `select region, count(distinct person) u from hits group by region order by u desc, reg …` | 72 ms | 69 ms |
+| `select region, sum(adv), count(*) c, avg(width), count(distinct person) from hits grou …` | 81 ms | 83 ms |
+| `select phrase, count(*) c from hits where phrase <> '' group by phrase order by c desc …` | 14 ms | 14 ms |
+| `select phrase, count(distinct person) u from hits where phrase <> '' group by phrase o …` | 34 ms | 37 ms |
+| `select engine, phrase, count(*) c from hits where phrase <> '' group by engine, phrase …` | 17 ms | 16 ms |
+| `select person, count(*) from hits group by person order by count(*) desc, person limit …` | 48 ms | 65 ms |
+| `select person, phrase, count(*) from hits group by person, phrase order by count(*) de …` | 108 ms | 113 ms |
+| `select person, extract(minute from at_) m, phrase, count(*) from hits group by person, …` | 450 ms | 200 ms |
+| `select person from hits where person = 7919 * 435` | 2.4 ms | 4.3 ms |
+| `select count(*) from hits where url like '%google%'` | 15 ms | 32 ms |
+| `select phrase, min(url), count(*) c from hits where url like '%google%' and phrase <> …` | 23 ms | 26 ms |
+| `select phrase, min(url), min(title), count(*) c, count(distinct person) from hits wher …` | 24 ms | 38 ms |
+| `select * from hits where url like '%google%' order by at_, watch limit 10` | 41 ms | 33 ms |
+| `select phrase from hits where phrase <> '' order by phrase limit 10` | 19 ms | 12 ms |
+| `select counter, avg(strlen(url)) l, count(*) c from hits where url <> '' group by coun …` | 23 ms | 23 ms |
+| `select regexp_replace(referer, '^https?://(?:www\.)?([^/]+)/.*$', '\1') k, avg(strlen( …` | 471 ms | 185 ms |
+| `select sum(width + 0), sum(width + 1), sum(width + 2), sum(width + 3), sum(width + 4), …` | 3.7 ms | 5.0 ms |
+| `select engine, ip, count(*) c, sum(refresh), avg(width) from hits where phrase <> '' g …` | 56 ms | 32 ms |
+| `select watch, ip, count(*) c, sum(refresh), avg(width) from hits group by watch, ip or …` | 513 ms | 186 ms |
+| `select url, count(*) c from hits group by url order by c desc, url limit 10` | 97 ms | 122 ms |
+| `select ip, ip - 1, ip - 2, ip - 3, count(*) c from hits group by ip, ip - 1, ip - 2, i …` | 100 ms | 65 ms |
+| `select url, count(*) c from hits where counter = 62 and day_ >= '2013-07-01' and day_ …` | 9.5 ms | 4.4 ms |
+| `select date_trunc('minute', at_) m, count(*) c from hits where counter = 62 and day_ > …` | 5.8 ms | 3.9 ms |
+| `select region, watch, row_number() over (partition by region order by at_, watch) r fr …` | 602 ms | 263 ms |
+| `select sum(s) from (select sum(width) over (partition by engine order by watch rows be …` | 628 ms | 316 ms |
+| `select watch from hits order by title, url, watch offset 1000 limit 10` | 59 ms | 37 ms |
+
+</details>
+
+The best of three runs each. `python3 tests/tables/sqlspeed.py build/desk 0.5 4` measures again, after `blood build probe.main --lto thin -o build/desk`, and shows the questions as they are.
+
 ## Where it is slower
 
 **Scripts that calculate a lot.** The Lua interpreter here is written in Blood and walks through bytecode, while Redis and Valkey run the original in C. A script that adds up numbers in a loop three million times took 182 ms here, 35 ms in Redis and 51 ms in Valkey. One that calls `INCR` 300,000 times took twice as long as there, and one that sorts texts took a little over half as long. What people write are mostly short scripts around a few commands, like the one in the tables above. These come out ahead, because scripts that only touch the keys they were given run at the same time as other commands and as each other, see [below](#scripts-that-run-side-by-side). All others run one at a time, as in Redis. If a script only does what `LOCK`, `THROTTLE`, `QPOP`, `SET ... IFEQ` or `FETCH` do, those are much faster than any script.
