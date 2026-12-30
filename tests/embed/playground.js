@@ -63,7 +63,7 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     const far = `http://127.0.0.1:${web.address().port}`;
     await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/parts/big.csv'`, String(3 * 99999 * 50000));
     assert(asked.length > 2 && asked.every((x) => /^bytes=\d+-\d+$/.test(x)), asked.join(" "));
-    await question(`SELECT count(*) AS n, sum(v)::BIGINT AS s FROM '${far}/quiet/big.csv'`, String(3 * 99999 * 50000));
+    await question(`SELECT count(*) AS n, sum(v)::BIGINT + 1 AS s FROM '${far}/quiet/big.csv'`, String(3 * 99999 * 50000 + 1)); // not what is there already
     await question(`SELECT * FROM '${far}/closed/big.csv'`, "does not let pages read it");
     await question(`SELECT * FROM '${far}/parts/none.csv'`, "not found");
     await question("SELECT * FROM keys()", "there is no server here");

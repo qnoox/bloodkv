@@ -490,12 +490,22 @@ def test_the_file():
         a.start(); settled([a, b])
 
 
+def in_the_way(m):
+    """A folder where its file belongs. The server may write that file at any moment, also between the two steps."""
+    for _ in range(1000):
+        try: os.remove(m.dir + "/nodes.conf")
+        except FileNotFoundError: pass
+        try: return os.mkdir(m.dir + "/nodes.conf")
+        except FileExistsError: pass
+    raise AssertionError("the file came back a thousand times")
+
+
 def test_a_file_that_cannot_be_written():
     """Nobody hears of what is not written down: such a server falls silent, and its replica steps in."""
     with cluster(3, 1) as ms:
         a, b, _, c = ms
         eq(a.call("SET", LOW + "k", 1), "OK"); eq(a.call("WAIT", 1, 5000), 1)
-        os.remove(a.dir + "/nodes.conf"); os.mkdir(a.dir + "/nodes.conf")
+        in_the_way(a)
         fails(a.call("CLUSTER", "BUMPEPOCH"), "ERR error saving the cluster node config")
         eq(a.call("PING"), "PONG"); assert "cannot write the cluster config file" in a.log()
         until(lambda: c.nodes()[c.id()]["boss"] == "-" and c.info("cluster_state") == "ok", 20)
@@ -504,7 +514,7 @@ def test_a_file_that_cannot_be_written():
         until(lambda: a.nodes()[a.id()]["boss"] == c.id(), 20); until(lambda: a.info("master_link_status", "replication") == "up", 20)
         # With best-effort, it goes on as if nothing were.
         eq(c.call("CONFIG", "SET", "cluster-config-save-behavior", "best-effort"), "OK")
-        os.remove(c.dir + "/nodes.conf"); os.mkdir(c.dir + "/nodes.conf")
+        in_the_way(c)
         eq(str(b.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); until(lambda: c.nodes()[b.id()]["epoch"] == b.nodes()[b.id()]["epoch"], 10)
         eq(str(c.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); epoch = c.info("cluster_my_epoch")
         until(lambda: b.nodes()[c.id()]["epoch"] == int(epoch), 10); os.rmdir(c.dir + "/nodes.conf")
