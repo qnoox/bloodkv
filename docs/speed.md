@@ -51,6 +51,8 @@ Measure for yourself. The numbers are from `make tuned`, which is how the progra
 tools/compare.py build/bloodkv redis-server valkey-server
 ```
 
+It needs `redis-benchmark`, and takes about four minutes for each server. Leave out those that you do not have.
+
 ## Why
 
 Redis and Valkey run commands on one thread. BloodKV runs them on all of them: each connection belongs to a thread, and each key to one of 64 parts of the data, which has a lock of its own. Writers do not wait for each other unless they want the same part, and the log is written by yet another thread.

@@ -110,6 +110,8 @@ redis-cli                                       # works just as well
 curl localhost:6379/set/hello/world             # and so does this
 ```
 
+If a Redis runs on this machine already, take another port: `build/bloodkv --port 7000`, and `-p 7000` for both command lines.
+
 Everywhere else in these pages the program is just called `bloodkv`. `sudo install build/bloodkv /usr/local/bin/` puts it where that works.
 
 <details><summary>Without building it yourself: not yet, only from the first release on</summary>
