@@ -16,11 +16,13 @@ OK
    2) 1) "SET"
       2) "price"
       3) "10"
-> ASOF -5m GET price
+> ASOF 1798337152784 GET price
 "10"
-> REVERT price -5m
+> REVERT price 1798337152784
 OK
 ```
+
+The number is the time of the change to 12, as `HISTORY` shows it: use the one you get. `ASOF -5m GET price` asks about five minutes ago.
 
 | | |
 |---|---|

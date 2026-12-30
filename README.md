@@ -154,7 +154,7 @@ If there is a Redis client for it, you are done. No client? HTTP. No server? [Em
 import { createClient } from "redis";
 const db = await createClient().connect();
 await db.set("hello", "world", { EX: 60 });
-await db.sendCommand(["ASOF", "-5m", "GET", "hello"]);
+await db.sendCommand(["ASOF", "-5m", "GET", "hello"]);   // as it was five minutes ago: null if it was not there yet
 ```
 
 ```python
@@ -176,11 +176,11 @@ db.Do(ctx, "LOCK", "deploy", "ann", 30000).Int64()
 ```rust
 let mut db = redis::Client::open("redis://localhost")?.get_connection()?;
 db.set_ex::<_, _, ()>("hello", "world", 60)?;
-let past: String = redis::cmd("ASOF").arg("-5m").arg("GET").arg("hello").query(&mut db)?;
+let past: Option<String> = redis::cmd("ASOF").arg("-5m").arg("GET").arg("hello").query(&mut db)?;
 ```
 
 ```java
-var db = new Jedis("localhost");
+var db = new Jedis("localhost", 6379);
 db.setex("hello", 60, "world");
 ```
 
@@ -284,7 +284,7 @@ GROUP BY ALL ORDER BY sold DESC;
 
 ```js
 import { open } from "./bloodkv.mjs";
-const db = await open({ name: "app" });   // still there after a reload
+const db = await open({ name: "app" });   // in a browser: still there after a reload
 db("ZADD", "scores", 10, "ann");
 ```
 
