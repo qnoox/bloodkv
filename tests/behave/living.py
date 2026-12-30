@@ -474,7 +474,7 @@ def test_save_covers_everything_before_it():
 
         def others():
             d = s.conn()
-            while not stop: d.call("bgsave", "schedule"); time.sleep(random.random() * 0.03)
+            while not stop: d.call("bgsave", "schedule"); time.sleep(random.random() * 0.03 * (1 + i / 10))  # where the disk is slow, too, there has to be a gap some time
 
         ts = [threading.Thread(target=others)]
         for t in ts: t.start()

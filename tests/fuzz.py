@@ -1648,6 +1648,9 @@ def worker(db, a, out):
         batch = [R.choice(R.choice(fams))() for _ in range(50)]
         # Valkey tells nobody of a key that BITFIELD made for a number that then did not fit.
         if ears and to_the_letter: batch = [c for c in batch if c[0] != "BITFIELD" or "FAIL" not in c]
+        # Redis and Valkey do not clear `errno` before SORT reads a number: after one that was out of range somewhere, a good
+        # one may be refused, too. An id that is none clears it.
+        batch = [x for c in batch for x in ([["XRANGE", "none", "x", "+"], c] if c[0] == "SORT" else [c])]
         if R.random() < 0.2 and a.only not in ("acl", "patterns", "lua"):
             batch = [["MULTI"]] + batch[:8] + [["EXEC"]]
         told = None
