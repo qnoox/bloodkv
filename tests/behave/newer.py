@@ -27,6 +27,10 @@ def test_values_held_against_another(r):
     eq(r.call("SET", "new", "c", "IFNE", "x"), "OK")
     fails(r.call("SET", "k", "c", "IFDEQ", "12"), "ERR must be exactly 16 hexadecimal characters")
     fails(r.call("SET", "k", "c", "IFEQ", "c", "NX"), "ERR syntax error")
+    # One that comes twice: the last counts. Two different ones do not go together.
+    eq(r.call("SET", "k", "c", "IFEQ", "x", "IFEQ", "c"), "OK")
+    eq(r.call("SET", "k", "c", "IFNE", "x", "IFNE", "c"), None)
+    fails(r.call("SET", "k", "c", "IFEQ", "c", "IFNE", "x"), "ERR syntax error")
     eq(r.call("DELEX", "k", "IFEQ", "nope"), 0)
     eq(r.call("DELEX", "k", "IFDEQ", r.call("DIGEST", "k")), 1)
     eq(r.call("DELEX", "k", "IFNE", "c"), 0)
