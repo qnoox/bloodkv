@@ -11,6 +11,7 @@
 - **Built with practice.** The programs of a release, and what `make tuned` builds, come from a compiler that has seen the server work. The usual commands take about a tenth less processor time.
 - On a Mac, `CONFIG SET bind` could fail and leave a server that nobody could reach any more, because macOS does not let go of an address the way Linux does. `make playground` made a page there on which SQL did not work.
 - After `REPLICAOF` to a Redis or Valkey server, `ASOF` knows what was here right up to that moment. The time between the last change and the switch was missing.
+- On Linux, when more than 512 clients came in while a thread was busy with a long command, those beyond that were disconnected without a word. On some kernels as many clients that sent something at the same moment could have the same effect, or keep a thread from hearing what others had for it, or `SHUTDOWN`.
 - A unix socket may have a path as long as the system allows. The last few characters did not fit before.
 - **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
 - **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.

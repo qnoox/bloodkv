@@ -412,16 +412,52 @@ fn with_fd(raw: i32, f: (std.sys.NativeSocketFd) -> ()) needs { std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
-fn tend_ring(srv: Server, mut u: std.sys.Uring, at: u64) needs { std.sys.Net } {
+/// An order the ring had no room for: it takes 512 between two calls of the kernel. Whoever it is for counts as read from or
+/// written to until it has been carried out, so nobody else gets their place meanwhile.
+struct Overdue {
+    ud: u64
+    rest: std.bytes.Bytes // what is to be sent, from byte `from` on
+    from: u64
+}
+
+fn Overdue.of(ud: u64) -> Overdue { Overdue { ud, rest: std.bytes.Bytes.new(), from: 0 } }
+
+/// How many of those go ahead of everything else in one round. The rest of the ring is for replies.
+const MOST_AGAIN: u64 = 256
+
+/// Places orders again, the oldest first. Before letters are read, because this clears the bell.
+@cold
+fn ring_again(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut again: Vec<Overdue>) needs { std.sys.Net } {
+    let n: u64 = 0
+    std.mem.take(mut again).drain_with { move o =>
+        n += 1
+        let at = o.ud >> 3
+        if n > MOST_AGAIN { again.push(move o) } else {
+            match o.ud & 7 {
+                T_RECV => ring_arm(mut u, mut again, mut d.conns[at])
+                T_SEND => ring_send(mut u, mut again, d.conns[at].fd, move o)
+                T_ACCEPT => tend_ring(srv, mut u, mut again, at)
+                _ => ring_bell(srv, d.cx.id, mut u, mut again)
+            }
+        }
+    }
+}
+
+fn tend_ring(srv: Server, mut u: std.sys.Uring, mut again: Vec<Overdue>, at: u64) needs { std.sys.Net } {
     let (what, raw) = chore(srv, at, true)
     match what {
-        .Wait => with_fd(raw) { n => let _ = u.push_accept(n, (at << 3) | T_ACCEPT) }
+        .Wait => {
+            let ok = false
+            with_fd(raw) { n => ok = u.push_accept(n, (at << 3) | T_ACCEPT) }
+            // Then nobody waits there yet. It may be shut before it comes to that.
+            if !ok { let _ = came_in(srv, at, true); again.push(Overdue.of((at << 3) | T_ACCEPT)) }
+        }
         .Close => { shut_raw(raw); forget(srv, at) }
         .Nothing => {}
     }
 }
 
-linear struct RingFloor { d: Desk, u: std.sys.Uring }
+linear struct RingFloor { d: Desk, u: std.sys.Uring, again: Vec<Overdue> }
 
 /// Serves clients through a ring until the server stops. False when there is no ring to be had.
 pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Clock, Source, store.Safe, System } {
@@ -435,16 +471,17 @@ pub fn run_ring(srv: Server, id: u64) -> bool needs { Crypt, std.sys.Net, std.sy
     std.sync.Atomic.store(srv.ringed, 1, .Relaxed)
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b => b.bell.push_linear(Bell { ring: [move w], poll: [] }) }
-    ring_bell(srv, id, mut u)
-    if id == 0 { for i in 0..doors_of(srv) { tend_ring(srv, mut u, i) } }
+    let again: Vec<Overdue> = []
+    ring_bell(srv, id, mut u, mut again)
+    if id == 0 { for i in 0..doors_of(srv) { tend_ring(srv, mut u, mut again, i) } }
     let one: Vec<RingFloor> = Vec.new_linear()
-    one.push_linear(RingFloor { d: Desk.new(srv, id), u: move u })
+    one.push_linear(RingFloor { d: Desk.new(srv, id), u: move u, again: move again })
     let floor = std.sync.Mutex.new(Floor { ring: move one, poll: [] })
     provide { OnFloor(srv, floor) } { ring_loop(srv, floor) }
     let Floor { ring, .. } = std.sync.Mutex.into_inner(move floor)
     ring.drain_with { move r =>
-        let RingFloor { d, u } = move r
-        ring_end(srv, mut d, mut u)
+        let RingFloor { d, u, again } = move r
+        ring_end(srv, mut d, mut u, again)
         u.close()
     }
     silence(srv, id)
@@ -495,16 +532,17 @@ fn silence(srv: Server, id: u64) {
 fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt, std.sys.Net, std.sys.Clock, System, Relief } {
     if easing && f.d.cx.ver == std.u64.MAX { let id = f.d.cx.id; f.d.cx = Cx.new(srv, id) }
     let fresh: Vec<Fresh> = []
+    if f.again.len() > 0 { ring_again(srv, mut f.d, mut f.u, mut f.again) }
     ring_flush(srv, mut f.d, mut f.u, easing)
     let mail = collect(srv, f.d.cx.id, !easing && f.d.dirty.len() == 0)
     if mail.len() > 0 {
         f.d.cx.tick()
-        for m in mail { if m.kind == .Doors { for i in 0..doors_of(srv) { tend_ring(srv, mut f.u, i) } } else { f.d.open_mail(srv, m, mut fresh) } }
-        ring_admit(srv, mut f.d, mut f.u, mut fresh)
+        for m in mail { if m.kind == .Doors { for i in 0..doors_of(srv) { tend_ring(srv, mut f.u, mut f.again, i) } } else { f.d.open_mail(srv, m, mut fresh) } }
+        ring_admit(srv, mut f.d, mut f.u, mut f.again, mut fresh)
         ring_flush(srv, mut f.d, mut f.u, easing)
     }
     if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 { return false }
-    let r = f.u.submit_and_wait(if easing || mail.len() > 0 || f.d.dirty.len() > 0 || f.d.parked.len() > 0 { 0 } else { 1 })
+    let r = f.u.submit_and_wait(if easing || mail.len() > 0 || f.d.dirty.len() > 0 || f.d.parked.len() > 0 || f.again.len() > 0 { 0 } else { 1 })
     if r < 0 && std.tasks.scope_cancelled() { return false }
     f.d.cx.tick()
     let id = f.d.cx.id
@@ -513,10 +551,10 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt
         if !e.ok { break }
         let at = e.user_data >> 3
         match e.user_data & 7 {
-            T_RECV => ring_recv(srv, mut f.d, mut f.u, at, e.res, e.flags)
+            T_RECV => ring_recv(srv, mut f.d, mut f.u, mut f.again, at, e.res, e.flags)
             T_SEND => {
                 let b = f.u.take_send_buf()
-                if e.res > 0 && f.d.conns[at].sent + e.res.to_u64() < b.len() { ring_rest(srv, mut f.d, mut f.u, at, move b, e.res.to_u64()); continue }
+                if e.res > 0 && f.d.conns[at].sent + e.res.to_u64() < b.len() { ring_rest(srv, mut f.d, mut f.u, mut f.again, at, move b, e.res.to_u64()); continue }
                 f.d.conns[at].sending = false
                 f.d.conns[at].flying = 0
                 f.d.conns[at].sent = 0
@@ -535,13 +573,13 @@ fn ring_round(srv: Server, mut f: RingFloor, easing: bool) -> bool needs { Crypt
                 let go = std.sync.Atomic.load(srv.stop, .Relaxed) == 0
                 let tls = came_in(srv, at, go)
                 if e.res >= 0 { if greet(srv, f.d.cx, e.res, tls) { hand_on(srv, mut f.d, Fresh { raw: e.res, tls }, mut fresh) } }
-                if go { tend_ring(srv, mut f.u, at) }
+                if go { tend_ring(srv, mut f.u, mut f.again, at) }
             }
-            T_WAKE => ring_bell(srv, id, mut f.u)
+            T_WAKE => ring_bell(srv, id, mut f.u, mut f.again)
             _ => {}
         }
     }
-    ring_admit(srv, mut f.d, mut f.u, mut fresh)
+    ring_admit(srv, mut f.d, mut f.u, mut f.again, mut fresh)
     true
 }
 
@@ -555,66 +593,55 @@ fn Desk.count_out(mut d: Desk, srv: Server, i: u64, n: u64) {
 
 /// The kernel took only part of a large reply: sends the rest.
 @cold
-fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64, move b: std.bytes.Bytes, n: u64) needs { std.sys.Net } {
+fn ring_rest(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut again: Vec<Overdue>, i: u64, move b: std.bytes.Bytes, n: u64) needs { std.sys.Net } {
     d.count_out(srv, i, n)
     let from = d.conns[i].sent + n
     d.conns[i].sent = from
     if d.conns[i].share > 0 { d.report(srv, i) }
-    let ud = (i << 3) | T_SEND
-    let back: Vec<std.bytes.Bytes> = [move b]
-    let sent = false
-    with_fd(d.conns[i].fd) { fd =>
-        match u.push_send(fd, back.pop() ?? std.bytes.Bytes.new(), from, ud) {
-            .Queued => sent = true
-            .Empty { .. } => {}
-            .Full { buf } => back.push(move buf)
-        }
+    ring_send(mut u, mut again, d.conns[i].fd, Overdue { ud: (i << 3) | T_SEND, rest: move b, from })
+}
+
+/// Goes on with something that has been sent in part. Nothing else goes out before it.
+fn ring_send(mut u: std.sys.Uring, mut again: Vec<Overdue>, raw: i32, move o: Overdue) needs { std.sys.Net } {
+    let Overdue { ud, rest, from } = move o
+    let back: Vec<std.bytes.Bytes> = [move rest]
+    with_fd(raw) { fd =>
+        if u.push_send(fd, back.pop() ?? std.bytes.Bytes.new(), from, ud) is .Full { buf } { back.push(move buf) }
     }
-    if sent { return }
-    // No room in the ring: it goes ahead of what has been added since.
-    if back.try_pop() is .Some(x) {
-        if d.conns[i].veil.len() == 0 { d.conns[i].unsend(x.view_of()[from..x.len()]) } else {
-            x.consume(from)
-            x.push_bytes(d.conns[i].veil[0].wire)
-            d.conns[i].veil[0].wire = move x
-        }
-    }
-    d.conns[i].sending = false
-    d.conns[i].flying = 0
-    d.conns[i].sent = 0
-    d.dirty.push(i)
+    if back.try_pop() is .Some(x) { again.push(Overdue { ud, rest: move x, from }) }
 }
 
 /// Clears the bell and listens for it again.
-fn ring_bell(srv: Server, id: u64, mut u: std.sys.Uring) {
+fn ring_bell(srv: Server, id: u64, mut u: std.sys.Uring, mut again: Vec<Overdue>) {
     let boxes = srv.boxes.view_linear()
     std.sync.Mutex.with(boxes[id].value) { mut b =>
         let bells = b.bell.view_linear()
         let r = bells[0].ring.view_linear()
         r[0].drain()
-        let _ = u.push_poll_wake(r[0], T_WAKE)
+        if !u.push_poll_wake(r[0], T_WAKE) { again.push(Overdue.of(T_WAKE)) }
     }
 }
 
-fn ring_admit(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut fresh: Vec<Fresh>) needs { Crypt, std.sys.Net, std.sys.Clock, System } {
+fn ring_admit(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut again: Vec<Overdue>, mut fresh: Vec<Fresh>) needs { Crypt, std.sys.Net, std.sys.Clock, System } {
     if fresh.len() == 0 { return }
     for f in std.mem.take(mut fresh) {
         let slot = d.admit(srv, f)
         with_fd(f.raw) { n => u.tune_tcp(n) }
-        ring_arm(mut u, mut d.conns[slot])
+        ring_arm(mut u, mut again, mut d.conns[slot])
     }
 }
 
-fn ring_arm(mut u: std.sys.Uring, mut cn: Conn) needs { std.sys.Net } {
+/// Has the kernel read what this connection sends. Whoever came earlier and is still waiting for that goes first.
+fn ring_arm(mut u: std.sys.Uring, mut again: Vec<Overdue>, mut cn: Conn) needs { std.sys.Net } {
     let ud = (cn.slot << 3) | T_RECV
     let ok = false
-    with_fd(cn.fd) { n => ok = u.push_recv_mshot(n, ud) }
-    cn.reading = ok
-    if !ok { cn.quit = true }
+    if again.len() == 0 { with_fd(cn.fd) { n => ok = u.push_recv_mshot(n, ud) } }
+    if !ok { again.push(Overdue.of(ud)) }
+    cn.reading = true
 }
 
 @inline
-fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, flags: u32) needs { Crypt, std.sys.Net, std.sys.Clock, Relief } {
+fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, mut again: Vec<Overdue>, at: u64, res: i32, flags: u32) needs { Crypt, std.sys.Net, std.sys.Clock, Relief } {
     if res > 0 {
         let bid = (flags >> 16).to_u16()
         let last = false
@@ -629,10 +656,10 @@ fn ring_recv(srv: Server, mut d: Desk, mut u: std.sys.Uring, at: u64, res: i32, 
         }
         if !d.conns[at].away { d.feed(srv, at) }
         if last { d.last_word(at) }
-        if (flags & std.sys.URING_CQE_F_MORE) == 0 { ring_arm(mut u, mut d.conns[at]) }
+        if (flags & std.sys.URING_CQE_F_MORE) == 0 { ring_arm(mut u, mut again, mut d.conns[at]) }
     } else if res == -105 {
         // The kernel ran out of buffers; they are back by now.
-        ring_arm(mut u, mut d.conns[at])
+        ring_arm(mut u, mut again, mut d.conns[at])
     } else {
         d.conns[at].reading = false
         if res == 0 { d.last_word(at) } else { d.conns[at].broken = true }
@@ -690,8 +717,10 @@ fn ring_part(srv: Server, mut d: Desk, mut u: std.sys.Uring, i: u64) needs { Cry
 }
 
 /// Lets go of every connection when the server stops.
-fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring) needs { Crypt, std.sys.Net, std.sys.Clock } {
-    let _ = u.push_cancel_any(T_OTHER)
+fn ring_end(srv: Server, mut d: Desk, mut u: std.sys.Uring, again: Vec<Overdue>) needs { Crypt, std.sys.Net, std.sys.Clock } {
+    // Of these the kernel knows nothing, and will not report on them.
+    for o in again { match o.ud & 7 { T_RECV => d.conns[o.ud >> 3].reading = false, T_SEND => d.conns[o.ud >> 3].sending = false, _ => {} } }
+    if !u.push_cancel_any(T_OTHER) { let _ = u.submit_and_wait(0); let _ = u.push_cancel_any(T_OTHER) }
     let _ = u.submit_and_wait(0)
     for i in 0..d.conns.len() {
         if d.conns[i].fd < 0 { continue }
