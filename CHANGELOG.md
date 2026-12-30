@@ -1,5 +1,7 @@
 # Changes
 
+There is no release yet. The first one, 0.1.0, will have all of this: what stands under 0.1.0 was there first, what stands under Next came later.
+
 ## Next
 
 - **SQL over files and live keys.** `bloodkv sql "SELECT * FROM 'sales.xlsx'"` on the command line, `SQL` for every client, `POST /sql` over HTTP, a tool for agents. It is [an engine of its own](docs/sql.md) that speaks DuckDB's dialect. Keys are tables, as they are now or [as they were](docs/sql.md#keys-as-tables), and can be joined with files.
@@ -152,7 +154,7 @@
 
 ## 0.1.0
 
-The first release.
+What it began with.
 
 - 297 commands: strings, bitmaps, hashes with expiring fields, lists, sets, sorted sets, streams with consumer groups, HyperLogLog, geo, JSON documents, vector sets, pub/sub, transactions, Lua scripts and functions, users, client-side caching.
 - The past: `HISTORY`, `ASOF`, `REVERT`, `bloodkv rewind`, `bloodkv export --at`.
