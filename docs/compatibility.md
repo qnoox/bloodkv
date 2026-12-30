@@ -28,7 +28,7 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 bloodkv export dump.rdb --modules          # with JSON and filters, for a Redis that has RedisJSON and RedisBloom
 ```
 
-[How to move without stopping anything](moving.md).
+[How to move without stopping anything](moving.md), and [what an export leaves out](moving.md#going-back).
 
 `DUMP` and `RESTORE` use the same bytes, too. Config files are read as they are: settings that do nothing here are accepted, and the server says at the start which ones it ignores.
 

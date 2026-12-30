@@ -144,10 +144,10 @@ The image is 31 MB, 15 to download, for x86 and ARM. `make portable` and `make s
 ```sh
 bloodkv --replicaof "old-server 6379"   # move in while it runs
 bloodkv --import dump.rdb               # or with its file, into an empty data folder
-bloodkv export dump.rdb                 # and out again, whenever you like
+bloodkv export dump.rdb                 # and out again, for Redis or Valkey from 7.2 on
 ```
 
-[How to switch without stopping anything](docs/moving.md)
+[How to switch without stopping anything](docs/moving.md), and [what cannot go back](docs/moving.md#going-back)
 
 </details>
 

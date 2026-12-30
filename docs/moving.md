@@ -43,7 +43,7 @@ bloodkv cli -p 6380 replicaof no one
 
 Then point your programs to the new address. [The example](../examples/moving.sh) does these three steps in 10 to 20 ms.
 
-Changed your mind before that? `config set min-replicas-to-write 0` on the old server, and all is as it was. BloodKV never writes to it. Later you can still go back with `bloodkv export dump.rdb`, a file that Redis and Valkey load. With `--modules` it has JSON documents and Bloom filters in it as well, which only a server with those modules can read.
+Changed your mind before that? `config set min-replicas-to-write 0` on the old server, and all is as it was. BloodKV never writes to it. Later it takes an export, see [below](#going-back).
 
 ## What comes along
 
@@ -81,6 +81,18 @@ bloodkv --import dump.rdb          # the folder has to be empty
 ```
 
 That is all it takes when a short standstill does no harm: stop writing, `SAVE` on the old server, and start BloodKV with its file.
+
+## Going back
+
+```sh
+bloodkv cli shutdown               # it can also stay on, but then the last second may be missing
+bloodkv export dump.rdb            # reads the files in ./bloodkv-data, or in --dir FOLDER
+```
+
+Redis and Valkey load this file from 7.2 on. **Redis 7.0 and older cannot read it.** Not everything goes along, and the command says how many keys it left out:
+
+- vector sets, queues, locks, tables, and hashes with fields that run out,
+- JSON documents, filters, estimates and time series, unless you say `--modules`. Then only a server with those modules can read the file.
 
 ## How sure is that?
 
