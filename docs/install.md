@@ -99,9 +99,11 @@ blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-pre
 
 ```sh
 docker build -t bloodkv .
-docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
+docker run -p 127.0.0.1:6379:6379 -v kv:/data bloodkv --requirepass secret
 docker exec -it NAME bloodkv cli
 ```
+
+This way only programs on your machine reach it. `-p 6379:6379` lets others in as well, often past the firewall of the machine: take a long password then, and [TLS](tls.md).
 
 The image is 31 MB, 15 to download: the program, the C library, OpenSSL, and the authorities that sign certificates. There is no shell and no package manager in it, and the server does not run as root. It is there for x86 and ARM.
 

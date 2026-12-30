@@ -74,7 +74,7 @@ bloodkv cli config set port 0 tls-port 6379                 # encrypted from now
 
 ```sh
 docker build -t bloodkv .
-docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
+docker run -p 127.0.0.1:6379:6379 -v kv:/data bloodkv --requirepass secret
 ```
 
 [More about containers](install.md#container), health checks and Kubernetes included.

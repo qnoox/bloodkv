@@ -4,6 +4,8 @@
 
 Please report holes in private, with **Security → Report a vulnerability** on GitHub, and not in a public issue. You get an answer within a few days.
 
+Fixes go into `main` and into the newest release. Older releases get none.
+
 ## What BloodKV does
 
 - **Closed until you open it.** It listens on `127.0.0.1` only, and refuses to start on other addresses without a password.

@@ -126,7 +126,7 @@ pip install bloodkv
 
 ```sh
 docker build -t bloodkv .
-docker run -p 6379:6379 -v bloodkv:/data bloodkv --requirepass secret
+docker run -p 127.0.0.1:6379:6379 -v bloodkv:/data bloodkv --requirepass secret
 ```
 
 The image is 31 MB, 15 to download, for x86 and ARM. `make portable` and `make static` build programs that run on [old Linux systems, on Alpine, or anywhere](docs/install.md).
@@ -384,4 +384,4 @@ You need not know Blood: whoever has written Rust, Go or Swift can read it, and 
 
 ## Licence
 
-MIT. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis or Valkey.
+MIT. [NOTICE](NOTICE) names those whose work is in here. BloodKV is not affiliated with Redis, Valkey or DuckDB. These names belong to their owners, and are here only to say what BloodKV works with.
