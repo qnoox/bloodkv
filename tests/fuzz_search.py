@@ -653,6 +653,8 @@ def odd_order(conn, c):
         return True
     # After `LOAD *` a number is a text, and one next to the numbers of a formula is in no order there.
     mixed = {"@" + str(c[i + 3]) for i in range(3, len(c) - 3) if c[i] == "APPLY" and "case(" in str(c[i + 1]) and "'LOAD', '*'" in str(c[:i])}
+    for i in range(3, len(c) - 3):
+        if c[i] == "APPLY" and c[i + 1] in mixed: mixed.add("@" + str(c[i + 3]))  # under another name
     for i in range(3, len(c) - 1):
         if c[i] == "SORTBY" and mixed & set(map(str, c[i + 2:i + 2 + int(c[i + 1])])):
             return True

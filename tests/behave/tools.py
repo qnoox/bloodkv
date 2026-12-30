@@ -126,9 +126,9 @@ def test_shutdown():
         eq(run("cli", "-p", s.port, "set", "a", 1), b"OK\n")
         eq(run("cli", "-p", s.port, "shutdown"), b""); eq(s.p.wait(10), 0)
         run("cli", "-p", s.port, "shutdown", code=1)
-        s.start(); eq(run("cli", "-p", s.port, data=b"get a\nshutdown\n"), b"\"1\"\n"); eq(s.p.wait(10), 0)
+        s.start(); eq(run("cli", "-p", s.port, data=b"get a\nshutdown\n"), b"1\n"); eq(s.p.wait(10), 0)
         s.start(); assert b"ERR" in run("cli", "-p", s.port, "shutdown", "nonsense", code=1)
-        eq(run("cli", "-p", s.port, "get", "a"), b"\"1\"\n")
+        eq(run("cli", "-p", s.port, "get", "a"), b"1\n")
 
 
 def test_the_prompt():
