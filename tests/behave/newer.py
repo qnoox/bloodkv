@@ -92,9 +92,9 @@ def test_moving_many_when_there_are_enough():
         t.join()
         eq(r.call("BZMOVE", "none", "y", "MIN", 0.05), None)
         # What went over is there after a restart, and nothing twice.
-        was = r.call("DEBUG", "DIGEST")
+        was = digest(r)
         s.stop(); s.start()
-        eq(s.conn().call("DEBUG", "DIGEST"), was)
+        eq(digest(s.conn()), was)
 
 
 def test_sets_and_bits(r):
@@ -217,7 +217,7 @@ def test_messages_sent_twice():
         for k in ("copy", "again"): eq(r.call("XADD", k, "IDMP", "p", "one", "*", "n", 1), a)
         # It is still known after a crash, after a snapshot and on a replica that takes over.
         eq(r.call("WAITAOF", 1, 0, 5000)[0], 1)
-        until(lambda: q.call("DEBUG", "DIGEST") == r.call("DEBUG", "DIGEST"))
+        until(lambda: digest(q) == digest(r))
         s.kill(); s.start()
         r = s.conn()
         eq(r.call("XADD", "s", "IDMP", "p", "one", "*", "n", 1), a)

@@ -3,7 +3,7 @@
 Usage: same.py PRIMARY REPLICA [seconds]"""
 import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from resp import Conn
+from resp import Conn, Err
 
 a, b = Conn(int(sys.argv[1]), timeout=60), Conn(int(sys.argv[2]), timeout=60)
 end = time.time() + (float(sys.argv[3]) if len(sys.argv) > 3 else 30)
@@ -13,6 +13,7 @@ def spaces(c):
     return {int(l[2:].split(":")[0]) for l in c.call("INFO", "keyspace").decode().splitlines() if l.startswith("db")}
 
 
+if isinstance(a.call("DEBUG", "DIGEST"), Err): sys.exit("both have to run with --enable-debug-command yes")
 while a.call("DEBUG", "DIGEST") != b.call("DEBUG", "DIGEST"):
     if time.time() > end:
         break

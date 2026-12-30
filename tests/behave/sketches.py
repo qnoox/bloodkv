@@ -31,10 +31,6 @@ def answers(r):
             r.call("TDIGEST.QUANTILE", "d", *[i / 20 for i in range(21)]), r.call("BF.INFO", "b"), r.call("CF.INFO", "c")]
 
 
-def digest(r):
-    return r.call("DEBUG", "DIGEST")
-
-
 def test_have_i_seen_this(r):
     eq(r.call("BF.ADD", "seen", "a"), 1)
     eq(r.call("BF.ADD", "seen", "a"), 0)

@@ -8,10 +8,6 @@ DEBUG = ("--enable-debug-command", "yes")
 HOWS = ["avg", "sum", "min", "max", "range", "count", "first", "last", "std.p", "std.s", "var.p", "var.s", "twa", "countall"]
 
 
-def digest(r):
-    return r.call("DEBUG", "DIGEST")
-
-
 def ok(*got):
     assert not [x for x in got if isinstance(x, Err)], got
 

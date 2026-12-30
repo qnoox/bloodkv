@@ -203,7 +203,7 @@ def test_a_replica_has_it_too():
         r.call(*HASHES)
         for _ in range(200): write(r)
         q.call("REPLICAOF", "127.0.0.1", s.port)
-        up = lambda: b"master_link_status:up" in q.call("INFO", "replication") and r.call("DEBUG", "DIGEST") == q.call("DEBUG", "DIGEST")
+        up = lambda: b"master_link_status:up" in q.call("INFO", "replication") and digest(r) == digest(q)
         until(up, 15)
         r.call(*DOCS)
         for _ in range(3):

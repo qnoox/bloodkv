@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, P256, WINDOWS, Err, eq, fails, freeze, main, openssl, until
+from rig import BIN, P256, WINDOWS, Err, digest, eq, fails, freeze, main, openssl, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -150,12 +150,12 @@ def test_every_kind_of_value_can_move():
         x.call("SQL", "CREATE TABLE \"%s\" AS SELECT i AS n, 'row ' || i AS t FROM range(30000) r(i)" % k("table"))
         names = sorted(x.call("CLUSTER", "GETKEYSINSLOT", slot(LOW), 100))
         assert len(names) >= 15, names
-        digest = lambda c: {n: c.call("DEBUG", "DIGEST-VALUE", n) for n in names}
-        want = digest(x)
+        each = lambda c: {n: digest(c, n) for n in names}
+        want = each(x)
         begin(a, b, slot(LOW))
         eq(x.call("MIGRATE", "127.0.0.1", b.port, "", 0, 5000, "KEYS", *names), "OK")
         end(a, b, slot(LOW))
-        eq(digest(y), want)
+        eq(each(y), want)
         eq(y.call("XPENDING", k("stream"), "g")[0], 1)
         eq(y.call("TYPE", k("json")), "ReJSON-RL")
         eq(y.call("SQL", 'SELECT count(*), min(t) FROM "%s"' % k("table"))[-1], [[30000, b"row 0"]])
@@ -337,20 +337,20 @@ def test_data_of_a_server_that_was_alone():
     try:
         m.start()
         for i in range(500): m.call("SET", "k%d" % i, i)
-        m.call("SELECT", 0); m.call("RPUSH", "l", 1, 2, 3); d = m.call("DEBUG", "DIGEST")
+        m.call("SELECT", 0); m.call("RPUSH", "l", 1, 2, 3); d = digest(m)
         restart(m, "--cluster-enabled", "yes")
-        eq(m.call("DBSIZE"), 501); eq(m.call("DEBUG", "DIGEST"), d)
+        eq(m.call("DBSIZE"), 501); eq(digest(m), d)
         eq(m.call("CLUSTER", "COUNTKEYSINSLOT", slot("l")), 1)
         have = lambda: [j for x, y in m.nodes()[m.id()]["slots"] for j in range(x, y + 1)]
         want = {slot("k%d" % i) for i in range(500)} | {slot("l")}
         until(lambda: set(have()) == want); mine = have()
         eq(m.call("CLUSTER", "ADDSLOTS", *sorted(set(range(SLOTS)) - set(mine))), "OK")
         until(lambda: m.info("cluster_state") == "ok")
-        eq(m.call("INCR", "k7"), 8); m.call("BGSAVE"); d = m.call("DEBUG", "DIGEST")
+        eq(m.call("INCR", "k7"), 8); m.call("BGSAVE"); d = digest(m)
         restart(m); until(lambda: m.info("cluster_state") == "ok")
-        eq(m.call("DEBUG", "DIGEST"), d)
+        eq(digest(m), d)
         restart(m, "--cluster-enabled", "no")
-        eq(m.call("DEBUG", "DIGEST"), d); eq(m.call("MGET", "k7", "k8"), [b"8", b"8"])
+        eq(digest(m), d); eq(m.call("MGET", "k7", "k8"), [b"8", b"8"])
     finally: m.close()
 
 

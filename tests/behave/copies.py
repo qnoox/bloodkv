@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Servers that follow other servers: REPLICAOF, what a replica answers, what it refuses, and how it finds its way back."""
 import os, random, signal, socket, threading, time, urllib.error, urllib.request
-from rig import Conn, Err, Server, eq, fails, free_port, freeze, main, until
+from rig import Conn, Err, Server, digest, eq, fails, free_port, freeze, main, until
 
 DEBUG = ("--enable-debug-command", "yes", "--threads", "2")
 
@@ -19,7 +19,7 @@ def up(c):
 def same(*cs, seconds=10):
     """Waits until all hold the same data, and until those that follow know they are up to date."""
     until(lambda: all(info(c, "role") == "master" or up(c) for c in cs), seconds)
-    until(lambda: len({bytes(str(c.call("DEBUG", "DIGEST")), "latin1") for c in cs}) == 1, seconds)
+    until(lambda: len({bytes(str(digest(c)), "latin1") for c in cs}) == 1, seconds)
 
 
 def pair(*more, a=(), b=()):

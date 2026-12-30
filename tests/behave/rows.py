@@ -27,12 +27,12 @@ def some(n, keys=60):
 
 
 def test_the_same_as_one_by_one():
-    with Server() as a, Server() as b:
+    with Server(*DEBUG) as a, Server(*DEBUG) as b:
         x, y = a.conn(), b.conn()
         for _ in range(40):
             cmds = [c for c in some(60) if c[0] != "PEXPIRE"]
             eq(x.many(cmds), one_by_one(y, cmds))
-            eq(a.conn().call("DEBUG", "DIGEST"), b.conn().call("DEBUG", "DIGEST"))
+            eq(digest(a.conn()), digest(b.conn()))
         for s in (a, b): s.conn().call("INFO")
         stats = [s.conn().call("INFO", "commandstats").decode() for s in (a, b)]
         want = [re.search(r"cmdstat_mset:calls=(\d+),.*,rejected_calls=(\d+),failed_calls=(\d+)", t).groups() for t in stats]
@@ -42,16 +42,16 @@ def test_the_same_as_one_by_one():
 
 
 def test_it_survives_and_a_replica_has_it():
-    with Server("--appendfsync", "always") as s, Server("--replicaof", "127.0.0.1", str(s.port)) as r:
+    with Server("--appendfsync", "always", *DEBUG) as s, Server("--replicaof", "127.0.0.1", str(s.port), *DEBUG) as r:
         c = s.conn()
         until(lambda: info(r, "replication")["master_link_status"] == "up")
         for _ in range(30): c.many(some(50))
         time.sleep(0.05); c.call("DBSIZE")
         for k in range(60): c.call("PERSIST", "k%d" % k)
-        want = c.call("DEBUG", "DIGEST"); eq(c.call("WAIT", 1, 5000), 1)
-        eq(r.conn().call("DEBUG", "DIGEST"), want)
+        want = digest(c); eq(c.call("WAIT", 1, 5000), 1)
+        eq(digest(r.conn()), want)
         s.kill(); s.start()
-        eq(s.conn().call("DEBUG", "DIGEST"), want)
+        eq(digest(s.conn()), want)
 
 
 def test_nobody_sees_half_of_it(r):

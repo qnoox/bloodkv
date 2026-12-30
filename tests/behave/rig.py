@@ -157,6 +157,16 @@ def freeze(p):
     until(still, 20)
 
 
+DEBUG = ("--enable-debug-command", "yes")
+
+
+def digest(c, *keys):
+    """What `DEBUG DIGEST` says of all the data, or of some keys. Two errors would look like the same data: the server has to allow it."""
+    d = c.call("DEBUG", "DIGEST-VALUE", *keys) if keys else c.call("DEBUG", "DIGEST")
+    assert not isinstance(d, Err), d
+    return d
+
+
 def until(f, seconds=5):
     end = time.time() + seconds
     while True:

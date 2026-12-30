@@ -2,7 +2,7 @@
 """Following a Redis or Valkey server, with one made up here that says just what a test needs, and with a real one
 where there is one."""
 import shutil, socket, struct, subprocess, tempfile, threading, time
-from rig import Err, Server, eq, fails, free_port, main, until
+from rig import DEBUG, Err, Server, digest, eq, fails, free_port, main, until
 
 MARK = b"0123456789" * 4
 REAL = shutil.which("valkey-server") or shutil.which("redis-server")
@@ -237,7 +237,7 @@ def test_the_old_server_says_when_a_key_has_run_out():
     """What it sends may come late. Until it says that a key is gone, everything that needs the key works."""
     now = int(time.time() * 1000)
     old = Old(rdb(value("gone", 5, now - 60_000), value("soon", 1, now + 4000), value("kept", 1, now + 4000)))  # two servers have to start in that time
-    with follow(old) as s, Server("--replicaof", "127.0.0.1", str(s.port)) as r:
+    with follow(old, *DEBUG) as s, Server("--replicaof", "127.0.0.1", str(s.port), *DEBUG) as r:
         c = s.client()
         eq((c.call("GET", "gone"), c.call("EXISTS", "gone"), c.call("GET", "soon")), (None, 0, b"1"))
         time.sleep(max(0, now / 1000 + 4.1 - time.time()))
@@ -251,7 +251,7 @@ def test_the_old_server_says_when_a_key_has_run_out():
         heard(s, old)
         eq((c.call("SELECT", 1), c.call("GET", "b"), c.call("HGET", "h", "f"), c.call("GET", "x"), info(s, "master_commands_left_out")), ("OK", b"2", b"5", b"3", "0"))
         # The same with a replica of this one, now and after a restart.
-        until(lambda: r.client().call("DEBUG", "DIGEST") == s.client().call("DEBUG", "DIGEST"))
+        until(lambda: digest(r.client()) == digest(s.client()))
         eq(r.client().call("INFO", "keyspace"), s.client().call("INFO", "keyspace"))
         # Alone, it looks at the clock itself.
         old.say(["SET", "late", 1, "PX", 1], ["SET", "late2", 1, "PXAT", now - 5]); heard(s, old)
