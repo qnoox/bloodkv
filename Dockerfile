@@ -14,10 +14,14 @@ RUN set -eu; cd all; d=$(echo usr/lib/*-linux-gnu); mkdir -p "/out/$d" /out/etc/
     ln -s usr/lib /out/lib; ln -s usr/lib64 /out/lib64; \
     cp /etc/ssl/certs/ca-certificates.crt /out/etc/ssl/certs/; \
     echo 'bloodkv:x:6379:6379::/data:' > /out/etc/passwd; echo 'bloodkv:x:6379:' > /out/etc/group; \
+    for p in libc6 libssl3t64 zlib1g libzstd1; do install -D -m 644 "usr/share/doc/$p/copyright" "/out/usr/share/doc/$p/copyright"; done; \
+    install -D -m 644 /usr/share/doc/ca-certificates/copyright /out/usr/share/doc/ca-certificates/copyright; \
+    cp -a /usr/share/common-licenses /out/usr/share/; \
     install -d -o 6379 -g 6379 -m 700 /out/data
 
 FROM scratch AS base
 COPY --from=files /out /
+COPY LICENSE NOTICE /usr/share/doc/bloodkv/
 ENV PATH=/usr/local/bin SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 VOLUME /data
 WORKDIR /data
