@@ -233,11 +233,11 @@ def test_after_a_break_it_goes_on_where_it_was():
 def test_the_old_server_says_when_a_key_has_run_out():
     """What it sends may come late. Until it says that a key is gone, everything that needs the key works."""
     now = int(time.time() * 1000)
-    old = Old(rdb(value("gone", 5, now - 60_000), value("soon", 1, now + 300), value("kept", 1, now + 300)))
+    old = Old(rdb(value("gone", 5, now - 60_000), value("soon", 1, now + 4000), value("kept", 1, now + 4000)))  # two servers have to start in that time
     with follow(old) as s, Server("--replicaof", "127.0.0.1", str(s.port)) as r:
         c = s.client()
         eq((c.call("GET", "gone"), c.call("EXISTS", "gone"), c.call("GET", "soon")), (None, 0, b"1"))
-        time.sleep(0.4)
+        time.sleep(max(0, now / 1000 + 4.1 - time.time()))
         eq((c.call("GET", "soon"), c.call("GET", "kept")), (None, None))
         old.say(["SELECT", 0], ["INCR", "gone"], ["PERSIST", "gone"], ["INCR", "kept"], ["INCR", "kept"], ["PERSIST", "kept"], ["DEL", "soon"])
         heard(s, old)
