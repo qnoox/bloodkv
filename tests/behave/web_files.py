@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Files on the web as tables: read in parts or as a whole, behind other addresses, encrypted, through a proxy, and only from hosts that are allowed."""
 import base64, http.server, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time
-from rig import Server, eq, fails, main, openssl
+from rig import P256, Server, eq, fails, main, openssl
 from sql import ask, tool
 
 BIG = b"id,v\n" + b"".join(b"%d,%d\n" % (i, i * 3) for i in range(300000))
@@ -128,7 +128,7 @@ def test_what_goes_wrong():
 def test_encrypted_and_through_a_proxy():
     if not shutil.which("openssl"): print("left out: no openssl command to make certificates with"); return
     d = tempfile.mkdtemp(prefix="bloodkv-web-", dir=os.environ.get("TMPDIR"))
-    openssl(d, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", d + "/s.key", "-out", d + "/s.crt", "-days", "30", "-subj", "/CN=here", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost")
+    openssl(d, "req", "-x509", "-newkey", "ec", *P256, "-nodes", "-keyout", d + "/s.key", "-out", d + "/s.crt", "-days", "30", "-subj", "/CN=here", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost")
     with Web(d + "/s") as w, Web() as p:
         q = f"SELECT count(*) AS k, sum(v)::BIGINT AS s FROM '{w.url}/parts/big.csv'"
         trust = {"SSL_CERT_FILE": d + "/s.crt"}

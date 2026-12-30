@@ -115,6 +115,10 @@ def fails(got, start=""):
     assert isinstance(got, Err) and got.startswith(start), "wanted an error starting with %r, got %r" % (start, got)
 
 
+# The curve of a key by its name. LibreSSL, which macOS has, writes out what the curve is made of otherwise, and nobody accepts that.
+P256 = ("-pkeyopt", "ec_paramgen_curve:P-256", "-pkeyopt", "ec_param_enc:named_curve")
+
+
 def openssl(folder, *args, input=None):
     """The `openssl` command, whichever there is. With settings of ours: those of the system name extensions too, and what is
     named twice ends up twice in a certificate with OpenSSL 1.1.1, which nobody accepts then."""

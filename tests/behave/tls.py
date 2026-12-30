@@ -2,7 +2,7 @@
 """Encrypted connections: `tls-port` and everything around it. The certificates are made here, new for every run."""
 import atexit, ctypes, ctypes.util, os, random, shutil, signal, socket, ssl, subprocess, sys, tempfile, threading, time
 import rig
-from rig import Conn, Err, eq, fails, free_port, main, until
+from rig import P256, Conn, Err, eq, fails, free_port, main, until
 
 if not shutil.which("openssl"):
     print("left out: no openssl command to make certificates with"); sys.exit(0)
@@ -33,13 +33,13 @@ if static():
 
 
 def authority(name):
-    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key", "-out", name + ".crt", "-days", "30", "-subj", "/CN=" + name,
+    openssl("req", "-x509", "-newkey", "ec", *P256, "-nodes", "-keyout", name + ".key", "-out", name + ".crt", "-days", "30", "-subj", "/CN=" + name,
             "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
 
 
 def certificate(name, by="ca", names="DNS:localhost,IP:127.0.0.1", serial=None, days=30, password=None):
     how = ["-aes256", "-pass", "pass:" + password] if password else []
-    openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", name + ".key", *how)
+    openssl("genpkey", "-algorithm", "EC", *P256, "-out", name + ".key", *how)
     with open(at(name + ".ext"), "w") as f:
         f.write("subjectAltName=%s\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" % names)
     ask = openssl("req", "-new", "-key", name + ".key", "-subj", "/CN=" + name, *(["-passin", "pass:" + password] if password else []))

@@ -14,12 +14,12 @@ langs=("$@"); [ ${#langs[@]} -gt 0 ] || langs=(node bun python go ruby php java 
 
 ca=$work/tls; mkdir -p "$ca"
 if command -v openssl > /dev/null; then
-  ec=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30)
+  ec=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -nodes -days 30)
   # settings of ours: with those of the system, OpenSSL 1.1.1 writes some extensions twice, and nobody accepts that
   (cd "$ca" && printf '[req]\ndistinguished_name = who\n[who]\n' > openssl.cnf && export OPENSSL_CONF=$PWD/openssl.cnf \
     && openssl req -x509 "${ec[@]}" -keyout ca.key -out ca.crt -subj /CN=ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign -addext subjectKeyIdentifier=hash \
     && printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n' > server.ext \
-    && openssl req -new "${ec[@]:0:5}" -keyout server.key -subj /CN=server -out server.csr \
+    && openssl req -new "${ec[@]:0:7}" -keyout server.key -subj /CN=server -out server.csr \
     && openssl x509 -req -sha256 -CA ca.crt -CAkey ca.key -set_serial 0x$(openssl rand -hex 8) -days 30 -extfile server.ext -in server.csr -out server.crt) > "$ca/log.txt" 2>&1 \
     && export CA=$ca/ca.crt || { cat "$ca/log.txt"; exit 2; }
 fi

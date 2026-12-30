@@ -48,7 +48,7 @@ BloodKV ran with 2 threads, Valkey as it comes, with one. A new connection takes
 ## Certificates to try it with
 
 ```sh
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -nodes -days 365 \
         -keyout server.key -out server.crt -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 bloodkv --tls-port 6380 --tls-cert-file server.crt --tls-key-file server.key --tls-auth-clients no
 bloodkv cli --cacert server.crt -p 6380 ping
