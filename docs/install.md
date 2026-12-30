@@ -1,6 +1,6 @@
 # Installing
 
-**There is no release yet.** Until 0.1.0 is out, you have to build it: [as a program](../README.md#start), or as [an image for Docker](#container). What stands under [Without building](#without-building) begins to work with that release.
+On Linux, x86 or ARM, there is [nothing to build](#without-building). Elsewhere, build it: [as a program](../README.md#start), or as [an image for Docker](#container).
 
 ## Which build runs where
 
@@ -19,9 +19,9 @@ Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for 
 
 ## Without building
 
-Not yet: all of this needs a release, and there is none so far. From 0.1.0 on, each will have something for everyone, at [Releases](https://github.com/qnoox/bloodkv/releases).
+Everything is at [Releases](https://github.com/qnoox/bloodkv/releases). It is all for Linux, on x86 and ARM, unless that page has files for `macos` or `windows` as well.
 
-**Linux and macOS**, one file and nothing else:
+**The script**, one file and nothing else:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
@@ -29,28 +29,25 @@ curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
 
 [The script](../install.sh) takes what fits your machine, compares its SHA-256 sum, and puts `bloodkv` into `/usr/local/bin`, or into `~/.local/bin` if you may not write there. `sh -s -- --to ~/bin --version 0.1.0` says where and which.
 
-**Homebrew**
-
-```sh
-brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv
-brew install bloodkv
-brew services start bloodkv      # only if it is to run all the time
-```
-
 **Debian, Ubuntu, Fedora, RHEL** and their relatives, for x86-64 and ARM: the `.deb` or `.rpm` of the release.
 
 ```sh
+curl -LO https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv_0.1.0_amd64.deb
 sudo apt install ./bloodkv_0.1.0_amd64.deb              # starts it, too
-sudo dnf install ./bloodkv-0.1.0-1.x86_64.rpm && sudo systemctl enable --now bloodkv
+
+sudo dnf install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-1.x86_64.rpm
+sudo systemctl enable --now bloodkv
 ```
 
 It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its settings are in `/etc/bloodkv/bloodkv.conf` and its data in `/var/lib/bloodkv`, which stays there when the package goes.
 
-**Windows**: the `.zip` of the release, with `bloodkv.exe` in it. [More](#windows)
+**With pip** or `pipx`, from the release page, because it is not on PyPI yet. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. On ARM the name ends with `aarch64`:
 
-**With pip**, on Linux, macOS and Windows: `pip install bloodkv`, or `pipx install bloodkv` if it is not for a project. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. The wheels are on the release page as well: `pip install ./bloodkv-0.1.0-….whl` needs no PyPI.
+```sh
+pip install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-py3-none-manylinux_2_27_x86_64.whl
+```
 
-**Inside a JavaScript program**: `npm install bloodkv`. [What that is](embedding.md)
+**Inside a JavaScript program**, on any system: `npm install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0.tgz`. [What that is](embedding.md)
 
 ## Mac
 
@@ -66,7 +63,7 @@ PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
 
 ## Windows
 
-There is no `bloodkv.exe` to download yet: [build it](#to-build-it), or wait for the first release.
+If [the release](https://github.com/qnoox/bloodkv/releases) has no `windows` file, [build it](#to-build-it).
 
 ```powershell
 .\bloodkv.exe --dir C:\bloodkv

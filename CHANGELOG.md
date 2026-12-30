@@ -1,8 +1,8 @@
 # Changes
 
-There is no release yet. The first one, 0.1.0, will have all of this: what stands under 0.1.0 was there first, what stands under Next came later.
+## 0.1.0
 
-## Next
+The first release. What was there at the beginning is [further down](#the-beginning).
 
 - **SQL over files and live keys.** `bloodkv sql "SELECT * FROM 'sales.xlsx'"` on the command line, `SQL` for every client, `POST /sql` over HTTP, a tool for agents. It is [an engine of its own](docs/sql.md) that speaks DuckDB's dialect. Keys are tables, as they are now or [as they were](docs/sql.md#keys-as-tables), and can be joined with files.
 - **[Files as tables.](docs/formats.md)** CSV, TSV, JSON, NDJSON, Parquet, Excel, OpenDocument and DuckDB's own files are read and written, plain or packed, one by one or as whole folders, on the disk, in an S3 bucket or on the web.
@@ -10,7 +10,7 @@ There is no release yet. The first one, 0.1.0, will have all of this: what stand
 - **A file becomes keys in one line:** `COPY 'users.csv' TO hashes('user:{id}')`, and the same for JSON documents, strings, sorted sets, lists, sets, streams and time series. [How](docs/sql.md#rows-that-become-keys)
 - **A workbench in the dashboard,** with an editor that knows your files and keys, a grid for millions of rows, charts, an overview of every column, boards that refresh themselves, and notebooks: plain `.sql` files with text, questions and charts. Boards and notebooks can be saved as a page that needs no server. `bloodkv open sales.csv` shows a file there right away. Files that you drop there are read in the page and stay on your computer.
 - **Windows.** The server, `bloodkv cli`, all the tools and the C library run there, on the same files, with the same commands, and as a replica or primary of servers on Linux and macOS. TLS and encrypted files work with the DLLs of OpenSSL 3. So far it has only been tried with Wine, not on Windows itself, and a few things are different. [How to get it, and what to know](docs/install.md#windows)
-- **`pip install bloodkv` brings the server.** From the first release on, the wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
+- **`pip install bloodkv` brings the server.** The wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
 - **Built with practice.** The programs of a release, and what `make tuned` builds, come from a compiler that has seen the server work. The usual commands take about a tenth less processor time.
 - On a Mac, `CONFIG SET bind` could fail and leave a server that nobody could reach any more, because macOS does not let go of an address the way Linux does. `make playground` made a page there on which SQL did not work.
 - A replica that keeps no files of its own, with `appendonly no` and no `save`, could throw away the copy that it had just received from a Redis or Valkey server. It stayed empty for a minute, and then tried again. This was a matter of milliseconds at the start, on every system.
@@ -159,7 +159,7 @@ There is no release yet. The first one, 0.1.0, will have all of this: what stand
 - `JSON.OBJKEYS` and `JSON.OBJLEN` answer nothing instead of an error when an old-style path leads nowhere.
 - Access rules by key: `XREADGROUP` only has to be allowed to read its keys, and `LMOVE`, `RPOPLPUSH` and `SMOVE` only to write where they move something to, as with Redis. Before, they needed both.
 
-## 0.1.0
+## The beginning
 
 What it began with.
 

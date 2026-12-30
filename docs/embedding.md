@@ -34,7 +34,7 @@ The folder is the server's. Close it here and start `bloodkv --dir` on it, or th
 
 ## Python
 
-From the first release on, `pip install bloodkv`, and the server comes with it; it is not there yet. Until then, `make lib` and copy [`bloodkv.py`](../examples/embed/bloodkv.py) next to `build/libbloodkv.so`. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
+[One line with `pip`](install.md#without-building) installs it on Linux, and the server comes with it. Elsewhere, `make lib` and copy [`bloodkv.py`](../examples/embed/bloodkv.py) next to `build/libbloodkv.so`. It is [one file of 100 lines](../examples/embed/bloodkv.py) on nothing but `ctypes`, with the library next to it:
 
 ```python
 from bloodkv import BloodKV
@@ -49,7 +49,7 @@ Other languages take about as much: anything that can call C can do this.
 
 ## Browsers, Node, Bun, Deno and the edge
 
-From the first release on, `npm install bloodkv`, with types for TypeScript; it is not there yet. Until then, `make wasm` builds `build/bloodkv.wasm` and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it. The module imports nothing.
+[One line with `npm`](install.md#without-building) installs it, with types for TypeScript. Or `make wasm` builds `build/bloodkv.wasm` and puts [`bloodkv.mjs`](../wasm/bloodkv.mjs) next to it. The module imports nothing.
 
 ```js
 import { open } from "bloodkv";                     // or "./bloodkv.mjs"

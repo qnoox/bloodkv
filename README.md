@@ -51,7 +51,7 @@ BloodKV is a key-value server that speaks the protocol of Redis, in one program 
 > [!WARNING]
 > **Experimental, and work in progress.** Things can break, and still change. Do not give it the only copy of something you need.
 
-**How far is it?** There is no release yet: to try it, [build it](#start), which takes a few minutes. It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself.
+**How far is it?** The first version, 0.1.0, is out, and [one line installs it](#start). It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself.
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -100,6 +100,27 @@ There is more to see: [the past of a key, the console, and what the server is up
 
 ## Start
 
+On Linux, x86 or ARM, there is nothing to build:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
+bloodkv
+```
+
+[The script](install.sh) puts one file into `/usr/local/bin`, or into `~/.local/bin` if you may not write there. There are [a `.deb`, an `.rpm` and a wheel for `pip`](docs/install.md#without-building) as well.
+
+What starts then is a server on port 6379, with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
+
+```sh
+bloodkv cli                                     # a console with hints and completion
+redis-cli                                       # works just as well
+curl localhost:6379/set/hello/world             # and so does this
+```
+
+If a Redis runs on this machine already, take another port: `bloodkv --port 7000`, and `-p 7000` for both command lines.
+
+<details><summary>Building it yourself, and on a Mac</summary>
+
 On Linux, or on a Mac with Apple silicon ([not all tests pass there yet](https://github.com/qnoox/bloodkv/issues/81)). [Windows](docs/install.md#windows) is new, and so far only tried with Wine. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
 
 ```sh
@@ -108,31 +129,7 @@ make CPU=native         # just `make` for one that runs on other machines, too
 build/bloodkv
 ```
 
-Building takes about four minutes with 4 cores. What starts then is a server on port 6379, with its data in `./bloodkv-data`. Open <http://localhost:6379> for the dashboard, or talk to it:
-
-```sh
-build/bloodkv cli                               # a console with hints and completion
-redis-cli                                       # works just as well
-curl localhost:6379/set/hello/world             # and so does this
-```
-
-If a Redis runs on this machine already, take another port: `build/bloodkv --port 7000`, and `-p 7000` for both command lines.
-
-Everywhere else in these pages the program is just called `bloodkv`. `sudo install build/bloodkv /usr/local/bin/` puts it where that works.
-
-<details><summary>Without building it yourself: not yet, only from the first release on</summary>
-
-**There is no release so far, so none of these works today.**
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/qnoox/bloodkv/main/install.sh | sh
-brew tap qnoox/bloodkv https://github.com/qnoox/bloodkv && brew install bloodkv
-sudo apt install ./bloodkv_0.1.0_amd64.deb      # or the .rpm: a service, with systemd
-pip install bloodkv                             # the server, and the library for Python programs
-npm install bloodkv                             # inside your program, no server
-```
-
-[More about installing](docs/install.md)
+Building takes about four minutes with 4 cores. `sudo install build/bloodkv /usr/local/bin/` puts it where `bloodkv` alone works, which is how it is called everywhere in these pages.
 
 </details>
 
