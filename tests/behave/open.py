@@ -16,8 +16,9 @@ class Opened:
         with open(self.d + "/data/notes.sql", "w") as f: f.write("-- %% [markdown]\n-- # Größe & Co\n\n-- %%\nSELECT 6 * 7 AS answer\n")
         with open(self.d + "/secret.txt", "w") as f: f.write("n\n1\n")
         if browser:
-            with open(self.d + "/bin/xdg-open", "w") as f: f.write('#!/bin/sh\nprintf %%s "$1" > "%s/seen.new"; mv "%s/seen.new" "%s/seen"\n' % (self.d, self.d, self.d))
-            os.chmod(self.d + "/bin/xdg-open", 0o755)
+            opener = self.d + "/bin/" + ("open" if sys.platform == "darwin" else "xdg-open")
+            with open(opener, "w") as f: f.write('#!/bin/sh\nprintf %%s "$1" > "%s/seen.new"; mv "%s/seen.new" "%s/seen"\n' % (self.d, self.d, self.d))
+            os.chmod(opener, 0o755)
         for x in ("sh", "uname", "mv"): os.symlink(shutil.which(x), self.d + "/bin/" + x)
         self.before = set(os.listdir(self.d))
         self.p = subprocess.Popen([BIN, "open", *args], cwd=self.d, env={**os.environ, "PATH": self.d + "/bin"}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

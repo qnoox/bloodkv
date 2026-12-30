@@ -425,7 +425,9 @@ def test_wait():
         for i, c in enumerate(many): c.call("INCR", "n"); c.send(*(("WAIT", 1, 0) if i % 2 else ("WAITAOF", 0, 1, 0)))
         blocked(30)
         y.p.send_signal(signal.SIGCONT)
-        for i, c in enumerate(many): eq(c.read(), 1 if i % 2 else [1, 1])
+        for i, c in enumerate(many):
+            r = c.read()  # nobody asked for our own disk, which may take longer than the replica's
+            eq(r if i % 2 else r[1], 1)
         eq(cy.call("GET", "n"), b"34")
         # and its own demotion
         cx.call("INCR", "n"); cx.send("WAIT", 2, 0); blocked(1)

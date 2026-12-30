@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, WINDOWS, Err, eq, fails, freeze, main, until
+from rig import BIN, WINDOWS, Err, eq, fails, freeze, main, openssl, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -422,11 +422,11 @@ def test_the_tool():
 def test_encrypted():
     if not shutil.which("openssl"): print("left out: no openssl command to make certificates with"); return
     d = tempfile.mkdtemp(prefix="cluster-")
-    ssl = lambda *a: subprocess.run(["openssl", *a], cwd=d, check=True, capture_output=True)
+    ssl = lambda *a: openssl(d, *a)
     for ca in ("ca", "other"):
         ssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", ca + ".key", "-out", ca + ".crt", "-days", "2", "-subj", "/CN=" + ca)
         ssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", ca + "-s.key", "-out", "s.csr", "-subj", "/CN=server")
-        ssl("x509", "-req", "-in", "s.csr", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial", "-days", "2", "-out", ca + "-s.crt")
+        ssl("x509", "-req", "-sha256", "-in", "s.csr", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-CAcreateserial", "-days", "2", "-out", ca + "-s.crt")
     how = lambda ca: ["--tls-cluster", "yes", "--tls-replication", "yes", "--tls-cert-file", "%s/%s-s.crt" % (d, ca), "--tls-key-file", "%s/%s-s.key" % (d, ca), "--tls-ca-cert-file", "%s/%s.crt" % (d, ca)]
     ms = []
     try:

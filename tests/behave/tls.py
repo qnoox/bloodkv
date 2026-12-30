@@ -17,9 +17,7 @@ def at(name):
 
 
 def openssl(*args, input=None):
-    r = subprocess.run(["openssl", *args], cwd=DIR, input=input, capture_output=True)
-    assert r.returncode == 0, r.stderr.decode()
-    return r.stdout
+    return rig.openssl(DIR, *args, input=input)
 
 
 def static():
@@ -36,7 +34,7 @@ if static():
 
 def authority(name):
     openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key", "-out", name + ".crt", "-days", "30", "-subj", "/CN=" + name,
-            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+            "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-addext", "subjectKeyIdentifier=hash")
 
 
 def certificate(name, by="ca", names="DNS:localhost,IP:127.0.0.1", serial=None, days=30, password=None):
@@ -45,7 +43,7 @@ def certificate(name, by="ca", names="DNS:localhost,IP:127.0.0.1", serial=None, 
     with open(at(name + ".ext"), "w") as f:
         f.write("subjectAltName=%s\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" % names)
     ask = openssl("req", "-new", "-key", name + ".key", "-subj", "/CN=" + name, *(["-passin", "pass:" + password] if password else []))
-    openssl("x509", "-req", "-CA", by + ".crt", "-CAkey", by + ".key", "-set_serial", str(serial or random.getrandbits(60)), "-days", str(days), "-extfile", name + ".ext", "-out", name + ".crt", input=ask)
+    openssl("x509", "-req", "-sha256", "-CA", by + ".crt", "-CAkey", by + ".key", "-set_serial", str(serial or random.getrandbits(60)), "-days", str(days), "-extfile", name + ".ext", "-out", name + ".crt", input=ask)
 
 
 authority("ca"); authority("stranger")
@@ -64,7 +62,7 @@ class Server(rig.Server):
         return Secure(self.tls, **kw)
 
     def rss(self):
-        with open("/proc/%d/statm" % self.p.pid) as f: return int(f.read().split()[1]) * 4096
+        return rig.resident(self.p)
 
 
 def context(cert=None, ca="ca", low=None, high=None):

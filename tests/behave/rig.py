@@ -86,6 +86,7 @@ class Server:
 
     def __exit__(self, kind, *_):
         dead = self.p.poll()
+        if kind is not None and issubclass(kind, TimeoutError) and dead is None: where(self.p)
         code = self.stop()
         if kind is None:
             assert dead is None and code == 0, "the server left with code %s:\n%s" % (code, self.output()[-3000:])
@@ -112,6 +113,36 @@ def eq(got, want):
 
 def fails(got, start=""):
     assert isinstance(got, Err) and got.startswith(start), "wanted an error starting with %r, got %r" % (start, got)
+
+
+def openssl(folder, *args, input=None):
+    """The `openssl` command, whichever there is. With settings of ours: those of the system name extensions too, and what is
+    named twice ends up twice in a certificate with OpenSSL 1.1.1, which nobody accepts then."""
+    conf = os.path.join(folder, "openssl.cnf")
+    if not os.path.exists(conf):
+        with open(conf, "w") as f: f.write("[req]\ndistinguished_name = who\n[who]\n")
+    r = subprocess.run(["openssl", *args], cwd=folder, input=input, capture_output=True, env={**os.environ, "OPENSSL_CONF": conf})
+    assert r.returncode == 0, r.stderr.decode()
+    return r.stdout
+
+
+def where(p):
+    """Prints what the threads of a process that does not answer are doing."""
+    if sys.platform == "darwin":
+        r = subprocess.run(["sample", str(p.pid), "1", "-mayDie"], capture_output=True, text=True, timeout=60).stdout
+        print("\n".join(r.partition("Call graph:")[2].partition("Total number in stack")[0].split("\n")[:150]))
+    elif os.path.isdir("/proc/%d/task" % p.pid):
+        for t in sorted(os.listdir("/proc/%d/task" % p.pid)):
+            at = "/proc/%d/task/%s/" % (p.pid, t)
+            try: print("     thread", t, *(open(at + x).read().strip()[:100] for x in ("wchan", "syscall")))
+            except OSError: pass
+
+
+def resident(p):
+    """How much memory a process has, in bytes."""
+    if os.path.exists("/proc/self/statm"):
+        with open("/proc/%d/statm" % p.pid) as f: return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(p.pid)])) * 1024
 
 
 def freeze(p):

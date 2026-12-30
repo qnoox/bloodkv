@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Where the server listens, and how that changes while it runs."""
-import http.client, json, os, random, socket, subprocess, threading, time
+import http.client, json, os, random, socket, subprocess, sys, threading, time
 import rig
 from rig import Conn, Err, eq, fails, free_port, main, until
 from living import outside_address
@@ -31,6 +31,12 @@ def ping(port, host="127.0.0.1", password=None):
 def gone(port, **kw): until(lambda: not ping(port, **kw))
 def setting(c, name): return c.call("config", "get", name)[1]
 def files(s): return len(os.listdir("/proc/%d/fd" % s.p.pid)) if os.path.exists("/proc/self/fd") else 0
+
+
+# A second address of this machine. All of 127.* belongs to it, except on macOS, where only the first one does.
+OTHER = "127.0.0.2"
+try: socket.create_server((OTHER, 0)).close()
+except OSError: OTHER = outside_address()
 
 
 SIX = True
@@ -80,12 +86,13 @@ def test_other_addresses():
             fails(e, "ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses"); assert say in e, e
             for w in waiting: w.sendall(b"PING\r\n"); eq(w.recv(100), b"+PONG\r\n"); w.close()
             eq((setting(c, "bind"), ping(p)), (b"127.0.0.1", True))
-        eq(c.call("config", "set", "bind", "127.0.0.2 -192.0.2.1"), "OK")  # the second one may be missing
-        assert ping(p, "127.0.0.2"); gone(p)
-        eq(c.call("config", "set", "bind", "127.0.0.1 127.0.0.2 localhost"), "OK")
-        assert ping(p) and ping(p, "127.0.0.2")
+        if not OTHER: return print("left out: only one address here")
+        eq(c.call("config", "set", "bind", OTHER + " -192.0.2.1"), "OK")  # the second one may be missing
+        assert ping(p, OTHER); gone(p)
+        eq(c.call("config", "set", "bind", f"127.0.0.1 {OTHER} localhost"), "OK")
+        assert ping(p) and ping(p, OTHER)
         eq(c.call("config", "set", "bind", ""), "OK")  # nobody else comes in
-        gone(p); gone(p, host="127.0.0.2"); eq((c.call("ping"), setting(c, "bind")), ("PONG", b""))
+        gone(p); gone(p, host=OTHER); eq((c.call("ping"), setting(c, "bind")), ("PONG", b""))
         eq(c.call("config", "set", "bind", "127.0.0.1"), "OK"); assert ping(p)
         eq(c.call("config", "set", "port", 0), "OK"); gone(p)
         eq(c.call("config", "set", "port", p), "OK"); assert ping(p)
@@ -117,7 +124,8 @@ def test_from_one_address_to_all():
         eq(c.call("config", "set", "bind", "127.0.0.1", "protected-mode", "yes"), "OK")
         gone(p, host=me); assert ping(p)
         # All addresses are not to be had while somebody has one of them. Then the old one has to come back.
-        with socket.create_server((me, p)):
+        # On macOS nobody minds that, but does if somebody has all of them already.
+        with socket.create_server(("" if sys.platform == "darwin" else me, p)):
             for _ in range(5):
                 e = c.call("config", "set", "bind", "*", "requirepass", "pw"); fails(e, "ERR CONFIG SET failed (possibly related to argument 'bind')"); assert "in use" in e, e
                 assert ping(p)
@@ -162,17 +170,19 @@ def test_the_socket_file_stays():
 def test_it_is_written_down():
     path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "kv.conf")
     a, b = free_port(), free_port()
-    open(path, "w").write("port %d\nbind 127.0.0.1\n" % a)
+    if not OTHER: return print("left out: only one address here")
+    both = "127.0.0.1 " + OTHER
+    open(path, "w").write("port %d\nbind 127.0.0.1\nprotected-mode no\n" % a)
     def start():
         p = subprocess.Popen([rig.BIN, path, *DRIVER, "--dir", os.path.dirname(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return p
     p = start()
     try:
         until(lambda: ping(a)); c = Conn(a)
-        eq([c.call("config", "set", "port", b, "bind", "127.0.0.1 127.0.0.2"), c.call("config", "rewrite")], ["OK", "OK"])
-        eq(open(path).read().split("\n")[:2], ["port %d" % b, "bind 127.0.0.1 127.0.0.2"])
+        eq([c.call("config", "set", "port", b, "bind", both), c.call("config", "rewrite")], ["OK", "OK"])
+        eq(open(path).read().split("\n")[:2], ["port %d" % b, "bind " + both])
         p.terminate(); eq(p.wait(10), 0)
-        p = start(); until(lambda: ping(b)); assert ping(b, "127.0.0.2") and not ping(a)
+        p = start(); until(lambda: ping(b)); assert ping(b, OTHER) and not ping(a)
     finally: p.terminate(); p.wait(10)
 
 

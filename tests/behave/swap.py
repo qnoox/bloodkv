@@ -231,9 +231,9 @@ def test_time_brings_no_changes_while_it_waits():
     with x, y:
         q, b, m, h = x.conn(), x.conn(), x.conn(), x.conn()
         for i in range(200):
-            cx.call("SET", "soon%d" % i, 1, "PX", 400)
-        cx.call("HSET", "h", "f", 1, "g", 1); cx.call("HPEXPIRE", "h", 400, "FIELDS", 1, "f")
-        cx.call("QPUSH", "jobs", "a", "DELAY", 400)
+            cx.call("SET", "soon%d" % i, 1, "PX", 1500)
+        cx.call("HSET", "h", "f", 1, "g", 1); cx.call("HPEXPIRE", "h", 1500, "FIELDS", 1, "f")
+        cx.call("QPUSH", "jobs", "a", "DELAY", 1500)
         cx.call("SET", "hits", 0)
         q.send("QPOP", "jobs", "BLOCK", 0)
         b.send("BLPOP", "list", 0)
@@ -251,7 +251,7 @@ def test_time_brings_no_changes_while_it_waits():
         web = []
         t = threading.Thread(target=lambda: web.append(json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/" % x.port, data=b'["INCR","hits"]'), timeout=20))))
         t.start()
-        time.sleep(0.9)
+        time.sleep(1.8)
         eq(h.call("MGET", "soon1", "soon2", "hits"), [None, None, b"0"])
         eq(h.call("HGET", "h", "f"), None)
         eq(info(h, "master_repl_offset"), at)
@@ -277,7 +277,8 @@ def test_a_script_comes_to_its_end_first():
         w = x.conn(timeout=20)
         for s in (x, y):
             s.conn().call("CONFIG", "SET", "busy-reply-threshold", 5000)
-        w.send("EVAL", "for i = 1, 20000 do redis.call('INCR', KEYS[1]) end for i = 1, 3e7 do end redis.call('APPEND', KEYS[1], ' done') return 'done'", 1, "k")
+        t = time.time(); cx.call("EVAL", "for i = 1, 3e6 do end", 0); n = int(3e6 / (time.time() - t))  # what takes a second here
+        w.send("EVAL", "for i = 1, 20000 do redis.call('INCR', KEYS[1]) end for i = 1, %d do end redis.call('APPEND', KEYS[1], ' done') return 'done'" % n, 1, "k")
         time.sleep(0.1)
         eq(cx.call("FAILOVER"), "OK")
         eq(role(cx), "master")

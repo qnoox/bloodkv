@@ -276,11 +276,13 @@ def test_no_commands_hidden_in_requests():
                 if b"HTTP" in first: assert d.startswith(b"HTTP/1.1 4") or d.startswith(b"HTTP/1.1 5"), d
 
 
-def push(s, d, secs=8):
+def push(s, d, secs=8, slowly=False):
     """Sends until it is all gone, or nobody wants it. Answers how much went, and what ended it."""
     n = 0; s.settimeout(secs)
     try:
-        while n < len(d): n += s.send(d[n:n + 65536])
+        while n < len(d):
+            n += s.send(d[n:n + 65536])
+            if slowly: time.sleep(0.0001)
     except OSError as e: return n, type(e).__name__
     return n, ""
 
@@ -298,7 +300,7 @@ def test_refused_while_still_sending():
             c.call("config", "set", "client-query-buffer-limit", "512mb")
             for _ in range(8):
                 x = socket.create_connection(("127.0.0.1", s.port)); who = []
-                t = threading.Thread(target=lambda: who.append(push(x, b"*2\r\n$4\r\nECHO\r\n$400000000\r\n" + b"x" * 400_000_000))); t.start()
+                t = threading.Thread(target=lambda: who.append(push(x, b"*2\r\n$4\r\nECHO\r\n$400000000\r\n" + b"x" * 400_000_000, slowly=True))); t.start()
                 until(lambda: c.call("client", "list").count(b"\n") == 2); time.sleep(random.random() / 20)
                 eq(c.call("client", "kill", "type", "normal"), 1); t.join(3); assert not t.is_alive() and who[0][1], who; x.close()
 

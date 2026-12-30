@@ -69,8 +69,8 @@ playground: wasm build/sql.wasm
 	@mkdir -p build/playground
 	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/bench.js web/bench.css web/plot.js web/board.js web/note.js web/engine.js web/logo.svg build/playground/
 	@python3 tools/gen_web.py && cp build/sql.lz build/playground/sql.lz
-	@sed -e 's|"/\([a-z]*\.[a-z]*\)"|"./\1"|g' -e 's|<script src="./app.js">|<script type="module" src="./play.js">|' -e '/<script src="\.\/\(plot\|board\|note\|bench\)\.js">/d' \
-	  -e 's|<title>BloodKV|&, in your browser|' -e 's|^  </nav>|    <a href="https://github.com/qnoox/bloodkv">What is this?</a>\n&|' web/index.html > build/playground/index.html
+	@sed -E -e 's#"/([a-z]*\.[a-z]*)"#"./\1"#g' -e 's#<script src="./app.js">#<script type="module" src="./play.js">#' -e '/<script src="\.\/(plot|board|note|bench)\.js">/d' \
+	  -e 's#<title>BloodKV#&, in your browser#' -e 's#^  </nav>#    <a href="https://github.com/qnoox/bloodkv">What is this?</a>&#' web/index.html > build/playground/index.html
 
 server/look.blood: $(wildcard web/*) tools/gen_web.py
 	python3 tools/gen_web.py

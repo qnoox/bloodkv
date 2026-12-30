@@ -289,13 +289,12 @@ def test_encrypted_and_only_to_the_right_one():
     if not shutil.which("openssl"): print("left out: no openssl command to make certificates with"); return
     d = new("certs")
     def openssl(*a, input=None):
-        p = subprocess.run(["openssl", *a], cwd=d, input=input, capture_output=True); assert p.returncode == 0, p.stderr
-        return p.stdout
+        return rig.openssl(d, *a, input=input)
     def certificate(ca, name, names):
         if not os.path.exists("%s/%s.crt" % (d, ca)): openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", ca + ".key", "-out", ca + ".crt", "-days", "30", "-subj", "/CN=" + ca, "-addext", "basicConstraints=critical,CA:TRUE")
         write(d + "/ext", b"subjectAltName=" + names.encode())
         ask = openssl("req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", name + ".key", "-subj", "/CN=" + name)
-        openssl("x509", "-req", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-set_serial", "7", "-days", "30", "-extfile", "ext", "-out", name + ".crt", input=ask)
+        openssl("x509", "-req", "-sha256", "-CA", ca + ".crt", "-CAkey", ca + ".key", "-set_serial", "7", "-days", "30", "-extfile", "ext", "-out", name + ".crt", input=ask)
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain("%s/%s.crt" % (d, name), "%s/%s.key" % (d, name))
         return c
     good, other = certificate("ca", "good", "IP:127.0.0.1,DNS:localhost"), certificate("ca", "other", "DNS:elsewhere.example.com")

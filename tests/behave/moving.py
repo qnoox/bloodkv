@@ -109,7 +109,10 @@ class Old:
 
     def drop(self):
         old, self.conns = self.conns, []
-        for c in old: c.shutdown(socket.SHUT_RDWR); c.close()
+        for c in old:
+            try: c.shutdown(socket.SHUT_RDWR)
+            except OSError: pass  # macOS minds when the other side was first
+            c.close()
 
     def close(self):
         self.s.close(); self.drop()
@@ -302,7 +305,8 @@ def test_own_data_goes_and_can_be_looked_at_still():
     with Server() as s:
         c = s.client()
         c.call("SET", "ours", 1); c.call("SET", "theirs", "no")
-        t = int(time.time() * 1000) + 1
+        time.sleep(0.3)  # Nothing happens for a while, and that is known, too.
+        t = int(time.time() * 1000)
         time.sleep(0.05)
         eq(c.call("REPLICAOF", "127.0.0.1", old.port), "OK")
         heard(s, old)

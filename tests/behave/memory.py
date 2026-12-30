@@ -2,7 +2,7 @@
 """What `used_memory` says is what the system sees: the limit has to hold whatever the data looks like."""
 import json, os, random
 from concurrent.futures import ThreadPoolExecutor
-from rig import Conn, Err, Server, main
+from rig import Conn, Err, Server, main, resident
 
 LIMIT = 60 << 20
 R = random.Random(5)
@@ -46,11 +46,6 @@ SHAPES = {
 }
 
 
-def resident(s):
-    with open("/proc/%d/status" % s.p.pid) as f:
-        return next(int(l.split()[1]) * 1024 for l in f if l.startswith("VmRSS"))
-
-
 def info(c, name):
     for l in c.call("INFO").decode().split("\r\n"):
         if l.startswith(name + ":"): return int(l.split(":")[1])
@@ -61,7 +56,7 @@ def fill(name, limit=LIMIT):
     make = SHAPES[name]
     with Server("--maxmemory", str(limit), "--maxmemory-policy", "allkeys-lru", "--appendonly", "no", "--threads", "2") as s:
         c = s.conn(timeout=60)
-        empty, full = resident(s), 0
+        empty, full = resident(s.p), 0
         i, size = 0, 1
         while True:
             batch = [make(b"key:%d" % j, j) for j in range(i, i + size)]
@@ -73,9 +68,9 @@ def fill(name, limit=LIMIT):
             i += size
             size = max(1, min(2000, (1 << 19) * size // len(data)))
             gone, keys = info(c, "evicted_keys"), c.call("DBSIZE")
-            if gone and not full: full = (resident(s) - empty) / info(c, "used_memory")
+            if gone and not full: full = (resident(s.p) - empty) / info(c, "used_memory")
             if gone >= keys and gone > 3: break
-        return full, (resident(s) - empty) / info(c, "used_memory"), keys
+        return full, (resident(s.p) - empty) / info(c, "used_memory"), keys
 
 
 def far(name):

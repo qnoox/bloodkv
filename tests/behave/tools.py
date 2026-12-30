@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The command line: cli, bench, check, rewind and export."""
-import os, pty, random, re, select, shutil, subprocess, sys, tempfile, time
+import os, pty, random, re, select, shutil, signal, subprocess, sys, tempfile, time
 import rig
 from rig import BIN, Server, eq, main, until
 
@@ -71,12 +71,12 @@ def test_is_it_alive():
         with Server(*args) as s:
             eq(run("cli", "-p", s.port, "--alive"), b"")
             eq(run("cli", "-p", s.port, "-a", "wrong", "--alive"), b"")
-            os.kill(s.p.pid, 19)
+            os.kill(s.p.pid, signal.SIGSTOP)
             try:
                 subprocess.run([BIN, "cli", "-p", str(s.port), "--alive"], capture_output=True, timeout=1)
                 raise AssertionError("it stands still, and was said to be alive")
             except subprocess.TimeoutExpired: pass
-            finally: os.kill(s.p.pid, 18)
+            finally: os.kill(s.p.pid, signal.SIGCONT)
         assert b"cannot reach" in subprocess.run([BIN, "cli", "-p", str(s.port), "--alive"], capture_output=True, timeout=20).stderr
         run("cli", "-p", s.port, "--alive", code=1)
 

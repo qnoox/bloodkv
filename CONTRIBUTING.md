@@ -72,6 +72,8 @@ tests/run.sh build/bloodkv             # everything; whatever needs a tool you d
 tests/long.sh build/bloodkv 60         # an hour of random tests, with new seeds that it prints
 ```
 
+On a Mac, connections use up its ports faster than it gives them back. Until the next restart, this helps: `sudo sysctl -w net.inet.ip.portrange.first=32768 net.inet.ip.portrange.hifirst=32768 net.inet.tcp.msl=1000`.
+
 You cannot break much without noticing: the tests kill servers, fill disks, compare every reply with Valkey, and run Valkey's own suite.
 
 | If you change | look in | and run |

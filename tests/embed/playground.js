@@ -105,6 +105,9 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await page.goto("about:blank"); await page.goto(at);
     eq(await page.evaluate(async () => { const db = await (await import("./bloodkv.mjs")).open({ name: "a" }); return db("GET", "late") + db("DBSIZE"); }), "13000");
     eq(wrong.join("\n"), "");
+  } catch (e) {
+    console.error(["what the page says:", ...wrong, await page.locator("body").innerText().catch(() => "")].join("\n").slice(0, 3000));
+    throw e;
   } finally { await browser.close(); files.close(); web.close(); }
   console.log("playground.js: ok");
 })().catch((e) => { console.error(e); process.exit(1); });

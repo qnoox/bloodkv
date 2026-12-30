@@ -241,7 +241,7 @@ def test_replies_come_one_by_one_as_they_get_safe():
             one = time.time() - t
             eq(c.read(), "OK")
             two = time.time() - t
-            assert LATE <= one < SLOW * 1.6 and two >= SLOW * 1.9, (one, two)
+            assert one >= LATE and two >= SLOW * 1.9 and two - one >= SOON, (one, two)  # together, if the first had waited
 
 
 if __name__ == "__main__":

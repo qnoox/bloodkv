@@ -9,23 +9,24 @@ at=$(mktemp -d) old=${BASEPORT:-7200} new=$((${BASEPORT:-7200} + 1))
 [ -n "$theirs" ] || { echo "needs redis-server or valkey-server"; exit 1; }
 trap 'kill $(cat "$at"/*.pid) 2> /dev/null; sleep 0.5; rm -rf "$at"' EXIT
 ask() { "$bin" cli -p "$@" 2> /dev/null; }
-say() { printf '%s  %s\n' "$(date +%T.%3N)" "$*"; }
+ms() { local t; t=$(date +%s%3N); case $t in *[!0-9]*) perl -MTime::HiRes=time -e 'printf "%d", time * 1000' ;; *) echo "$t" ;; esac; } # not every date knows %N
+say() { local t; t=$(ms); printf '%s.%s  %s\n' "$(date +%T)" "${t: -3}" "$*"; }
 about() { ask $1 info replication | tr -d '\r' | sed -n "s/^$2://p"; }
 
 "$theirs" --port $old --dir "$at" --save '' > "$at/old.log" 2>&1 & echo $! > "$at/old.pid"; disown $!
 until ask $old ping | grep -q PONG; do sleep 0.1; done
 ask $old eval 'for i = 1, 200000 do redis.call("SET", "user:" .. i, "somebody") end' 0 > /dev/null
-say "the old server: $("$theirs" --version | grep -o '^[A-Za-z]*\|v=[0-9.]*' | paste -sd' ' | sed 's/v=//'), $(ask $old dbsize) keys"
+say "the old server: $("$theirs" --version | grep -o '^[A-Za-z]*\|v=[0-9.]*' | paste -sd' ' - | sed 's/v=//'), $(ask $old dbsize) keys"
 
 # Counts up, on whichever server takes changes, and notes the last number that was confirmed.
 (
   sure=0 port=$old from=
   while [ ! -e "$at/enough" ]; do
     if n=$(ask $port incr count) && [ "$n" -gt 0 ] 2> /dev/null; then
-      [ -z "$from" ] || { say "writing goes on, on the new one, after $(($(date +%s%3N) - from)) ms"; from=; }
+      [ -z "$from" ] || { say "writing goes on, on the new one, after $(($(ms) - from)) ms"; from=; }
       sure=$n; echo "$sure" > "$at/next"; mv "$at/next" "$at/sure"
     else
-      [ -n "$from" ] || from=$(date +%s%3N)
+      [ -n "$from" ] || from=$(ms)
       port=$((old + new - port))
     fi
   done
