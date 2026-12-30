@@ -45,6 +45,7 @@ class Old:
             threading.Thread(target=self.serve, args=(c,), daemon=True).start()
 
     def serve(self, c):
+        c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # as Redis does: the copy can be there within a millisecond
         f = c.makefile("rb")
         known = self.password is None
         try:
