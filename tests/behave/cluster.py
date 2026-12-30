@@ -398,6 +398,28 @@ def test_questions_in_sql():
         eq(ask(a, 'SELECT * FROM "%s"' % t)[5], [[1]]); fails(ask(b, 'INSERT INTO "%s" VALUES (2)' % t), "MOVED %d 127.0.0.1:%d" % (j, a.port))
 
 
+def test_a_script_is_alone_with_the_data():
+    """Not even SQL writes while it reads, however much the thread for the cluster has to do meanwhile."""
+    twice = "local n = redis.call('DBSIZE'); for i = 1, 60 do local x = 0; for j = 1, 2000 do x = x + 1 end; if redis.call('DBSIZE') ~= n then return 'changed' end end; return 'same'"
+    with one("--threads", "2") as m:
+        done, seen = [], []
+        def write():
+            try:
+                with m.conn(timeout=60) as c: seen.append(c.call("SQL", "COPY (SELECT range AS id, range AS n FROM range(70000)) TO hashes('many:{id}')"))
+            finally: done.append(1)
+        def tell():
+            with m.conn() as c:
+                while not done: c.call("PUBLISH", "news", "x")
+        ts = [threading.Thread(target=f) for f in (write, tell)]
+        for t in ts: t.start()
+        with m.conn() as c:
+            while not done: seen.append(c.call("EVAL", twice, 0))
+            for t in ts: t.join()
+            eq(c.call("DBSIZE"), 70000)
+        eq([x for x in seen if isinstance(x, Err) or x == b"changed"], [])
+        assert b"same" in seen
+
+
 def test_over_http():
     with cluster() as (a, b):
         def get(path, data=None):
