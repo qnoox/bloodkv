@@ -29,7 +29,7 @@
 <p align="center">
   <a href="#what-is-in-it"><picture>
     <source media="(max-width: 640px)" srcset="docs/images/features-narrow.svg">
-    <img src="docs/images/features.svg" alt="What BloodKV can do: 4 times the writes of Redis, more than 420 commands, no dependencies. Every key has a past that you can bring back. SQL on files and live keys. Search, vectors, queues, locks, memory for AI agents, failover, backups, a dashboard, and it runs anywhere.">
+    <img src="docs/images/features.svg" alt="What BloodKV can do: 4 times the writes of Redis 7.0 with 32 commands at a time, more than 420 commands, no dependencies. Every key has a past that you can bring back. SQL on files and live keys. Search, vectors, queues, locks, memory for AI agents, failover, backups, a dashboard, and it runs anywhere.">
   </picture></a>
   <br>
   <a href="docs/time-travel.md">Time travel</a> ·
