@@ -16,11 +16,13 @@ OK
    2) 1) "SET"
       2) "price"
       3) "10"
-> ASOF -5m GET price
+> ASOF 1798337152784 GET price
 "10"
-> REVERT price -5m
+> REVERT price 1798337152784
 OK
 ```
+
+The number is the time of the change to 12, as `HISTORY` shows it: use the one you get. `ASOF -5m GET price` asks about five minutes ago.
 
 | | |
 |---|---|
@@ -28,7 +30,7 @@ OK
 | `ASOF time command key ...` | Any reading command, answered as it would have been back then: `ASOF -2h ZRANGE scores 0 9 REV`. Also a [question in SQL](sql.md): `ASOF -1d SQL "SELECT count(*) FROM hashes('user:*')"`. |
 | `REVERT key time` | Puts one key back. That is an ordinary change, so it can be reverted too. |
 | `bloodkv rewind --to TIME` | Puts everything back, with the server stopped. What came after stays in the history: rewind forward again if you went too far. |
-| `bloodkv export --at TIME file.rdb` | Writes the data as it was, as a file Redis and Valkey can load. |
+| `bloodkv export --at TIME file.rdb` | Writes the data as it was, as a file that Redis and Valkey can load from 7.2 on. [What it leaves out](moving.md#going-back). |
 
 With the time of a change from `HISTORY`, you get what was there right before it. One millisecond more, and you get what it made of that. So `REVERT price 1798337152784` takes back exactly that change and all after it.
 

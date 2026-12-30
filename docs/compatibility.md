@@ -1,8 +1,8 @@
 # How compatible is it?
 
-Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of what Redis 8 and Valkey 9 added](#what-redis-8-and-valkey-9-added). This is how that is tested, all of it by `tests/run.sh`:
+Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of what Redis 8 and Valkey 9 added](#what-redis-8-and-valkey-9-added). This is how that is tested, all of it by `tests/run.sh`, which leaves out what needs a program you do not have:
 
-- **Valkey's own test suite.** 51 units of the suite of Valkey 8.0.6, about 2,840 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
+- **Valkey's own test suite.** 54 units of the suite of Valkey 8.0.6, about 2,900 tests, run against BloodKV. [`tests/valkey/skip.txt`](../tests/valkey/skip.txt) lists what is left out, with the reason: mostly the insides of Valkey, such as its hash tables and buffers. The tests that need a replica get one.
 - **Side by side.** [`tests/fuzz.py`](../tests/fuzz.py) sends the same random commands to BloodKV and to a real Valkey or Redis and compares every reply, in more than a dozen families of commands and in random Lua programs, and in seven more next to a Redis with its modules, search included. The newer commands are compared when the other one has them: with Redis 8.12 and Valkey 9.1 beside it there are no differences either, but for the few below. A run counts as passed at zero differences, and if a replica holds the same data in the end. It also listens to every event and to which keys a client's own copy went stale for. [`tests/crowd.py`](../tests/crowd.py) has five clients wait, subscribe, keep copies, run scripts and transactions at once, on both servers, and compares what each of them gets.
 - **Client libraries.** Each goes through a checklist: types, pipelines, transactions, pub/sub, scripts, blocking calls, errors, reconnecting.
 
@@ -28,7 +28,7 @@ bloodkv export dump.rdb                    # and take it back: Redis 7.2 and lat
 bloodkv export dump.rdb --modules          # with JSON and filters, for a Redis that has RedisJSON and RedisBloom
 ```
 
-[How to move without stopping anything](moving.md).
+[How to move without stopping anything](moving.md), and [what an export leaves out](moving.md#going-back).
 
 `DUMP` and `RESTORE` use the same bytes, too. Config files are read as they are: settings that do nothing here are accepted, and the server says at the start which ones it ignores.
 

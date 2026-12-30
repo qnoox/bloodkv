@@ -314,7 +314,9 @@ def test_a_socket_in_the_file_system():
     eq(rig.subprocess.run(cli, capture_output=True).stdout, b"1\n")
     t = rig.Server("--unixsocket", at, start=False)
     t.start(wait=False)
-    assert t.p.wait(5) != 0 and "another server" in t.output()
+    try: assert t.p.wait(5) != 0 and "another server" in t.output(), t.output()
+    except rig.subprocess.TimeoutExpired: raise AssertionError("a second server on the same socket goes on:\n" + t.output())
+    eq(rig.Conn(at).call("get", "k"), b"x" * 500_000)  # it still belongs to the first one
     s.kill()
     assert os.path.exists(at)
     s.start(); eq(rig.Conn(at).call("ping"), "PONG")  # in place of the one left behind

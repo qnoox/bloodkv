@@ -1,23 +1,25 @@
 # Installing
 
+**There is no release yet.** Until 0.1.0 is out, you have to build it: [as a program](../README.md#start), or as [an image for Docker](#container). What stands under [Without building](#without-building) begins to work with that release.
+
 ## Which build runs where
 
 | You have | Take | |
 |---|---|---|
 | Linux with glibc 2.27 or newer: Ubuntu 18.04, Debian 10, RHEL 8, Amazon Linux 2023 and everything later | `make portable` | Full speed, and TLS and [encrypted files](encryption.md) with the OpenSSL of the system |
 | Any other Linux: Alpine, an empty container, a small device, something very old | `make static` | One file that needs nothing at all. No [TLS](tls.md), no [encrypted files](encryption.md), and changes cost 10 to 30 % more processor time, because memory is managed by musl instead of glibc |
-| A Mac with Apple silicon | `make` | [Needs LLVM from Homebrew](#mac) |
+| A Mac with Apple silicon, macOS 15 or newer | `make` | [Needs LLVM from Homebrew](#mac) |
 | Windows 10, 11 or Server 2019 and newer, on x86 | [these commands](#windows) | New, see what is different there |
 | The machine you build on | `make CPU=native` | Uses all that its processor can do |
-| Linux, and ten minutes | `make tuned` | 10 to 20 % faster with the usual commands: the compiler sees the server work first, and then knows what matters. The programs of a release are made like this. Needs `llvm-profdata` and the runtime of Clang for it, `libclang-rt-18-dev llvm-18` on Ubuntu 24.04. With several versions of Clang the newest is taken; `make tuned BLOOD_CC=/usr/bin/clang-18` takes the one that has them. Goes together with `CPU=native` |
+| Linux, and ten minutes | `make tuned` | 10 to 20 % faster with the usual commands, and short scripts run about twice as fast: the compiler sees the server work first, and then knows what matters. The programs of a release are made like this. Needs `llvm-profdata` and the runtime of Clang for it, `libclang-rt-18-dev llvm-18` on Ubuntu 24.04. With several versions of Clang the newest is taken; `make tuned BLOOD_CC=/usr/bin/clang-18` takes the one that has them. Goes together with `CPU=native` |
 
-Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for one kind.
+Every build runs on every 64-bit x86 or ARM processor, only `CPU=native` is for one kind. The machine that builds needs more, because the [Blood toolchain](https://github.com/anomalyco/blood#get-started) does: an Intel Haswell, an AMD Zen, a Graviton2, a Raspberry Pi 5 or something newer.
 
 `make portable` and `make static` leave the program in `build/linux-amd64/` or `build/linux-arm64/`, whichever the machine is. Both can be built for the other processor as well, with `make portable ARCH=arm64`. They fetch an old glibc, or musl, from the archive of Debian and check it against known checksums. A plain `make` links with the C library of your system, so what it makes runs there and on systems that are newer.
 
 ## Without building
 
-There is something for everyone with every release, from 0.1.0 on, at [Releases](https://github.com/qnoox/bloodkv/releases).
+Not yet: all of this needs a release, and there is none so far. From 0.1.0 on, each will have something for everyone, at [Releases](https://github.com/qnoox/bloodkv/releases).
 
 **Linux and macOS**, one file and nothing else:
 
@@ -46,7 +48,9 @@ It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its 
 
 **Windows**: the `.zip` of the release, with `bloodkv.exe` in it. [More](#windows)
 
-**Inside your program**: `pip install bloodkv` or `npm install bloodkv`. [What that is](embedding.md)
+**With pip**, on Linux, macOS and Windows: `pip install bloodkv`, or `pipx install bloodkv` if it is not for a project. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. The wheels are on the release page as well: `pip install ./bloodkv-0.1.0-….whl` needs no PyPI.
+
+**Inside a JavaScript program**: `npm install bloodkv`. [What that is](embedding.md)
 
 ## Mac
 
@@ -56,9 +60,13 @@ To build it, `brew install llvm lld` first. The dashboard has a WebAssembly modu
 PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
 ```
 
-`make lib`, the C library alone, does without.
+`make lib`, the C library alone, does without. Not all tests pass on a Mac [yet](https://github.com/qnoox/bloodkv/issues/81).
+
+**Memory.** The process takes more than `used_memory` says and `maxmemory` allows, and on a Mac the gap is wider than on Linux. The system there keeps part of the memory that it is given back, and leaves more room between the blocks. Measured on macOS 15 with 60 MB of data: 15 to 27 % more when the server is full, against 15 % at most on Linux, and up to 80 % more after large hashes and sorted sets have come and gone, against about 40 %. So for a server that may take 180 MB, set `maxmemory 100mb`. `INFO` does not say on a Mac how much the process takes, `ps -o rss= -p` does.
 
 ## Windows
+
+There is no `bloodkv.exe` to download yet: [build it](#to-build-it), or wait for the first release.
 
 ```powershell
 .\bloodkv.exe --dir C:\bloodkv
@@ -81,7 +89,9 @@ What is different:
 
 In a config file, write `dir C:/bloodkv` or `dir C:\bloodkv`. Between quotation marks a backslash has to be there twice.
 
-**To build it**, you need the [Blood toolchain](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), Clang 16 or newer with `lld-link`, the Build Tools for Visual Studio with C++ and a Windows SDK, and Python 3:
+### To build it
+
+You need the [Blood toolchain](https://github.com/anomalyco/blood/blob/HEAD/docs/windows-bootstrap.md#install-it), Clang 16 or newer with `lld-link`, the Build Tools for Visual Studio with C++ and a Windows SDK, and Python 3:
 
 ```powershell
 git clone https://github.com/qnoox/bloodkv; cd bloodkv
@@ -99,9 +109,11 @@ blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-pre
 
 ```sh
 docker build -t bloodkv .
-docker run -p 6379:6379 -v kv:/data bloodkv --requirepass secret
-docker exec -it NAME bloodkv cli
+docker run -d --name kv -p 127.0.0.1:6379:6379 -v kv:/data bloodkv --requirepass secret
+docker exec -it kv bloodkv cli -a secret
 ```
+
+This way only programs on your machine reach it. `-p 6379:6379` lets others in as well, often past the firewall of the machine: take a long password then, and [TLS](tls.md).
 
 The image is 31 MB, 15 to download: the program, the C library, OpenSSL, and the authorities that sign certificates. There is no shell and no package manager in it, and the server does not run as root. It is there for x86 and ARM.
 

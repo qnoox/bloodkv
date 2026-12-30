@@ -2,7 +2,7 @@
 """Makes packages out of what has been built. Needs nothing but Python, and rpmbuild for the .rpm.
 
     tools/pack.py npm   build/bloodkv.wasm             bloodkv-VERSION.tgz
-    tools/pack.py wheel build/libbloodkv.so            bloodkv-VERSION-py3-none-PLATFORM.whl
+    tools/pack.py wheel build/libbloodkv.so build/bloodkv   bloodkv-VERSION-py3-none-PLATFORM.whl, the server is in it if it is named
     tools/pack.py deb   build/linux-amd64/bloodkv      bloodkv_VERSION_ARCH.deb
     tools/pack.py rpm   build/linux-amd64/bloodkv      bloodkv-VERSION-1.ARCH.rpm
     tools/pack.py brew  SHA256SUMS.txt                 bloodkv.rb, for the archives of a release
@@ -75,30 +75,35 @@ def npm(path):
     return "bloodkv-%s.tgz" % VERSION, tar([("package/" + n, 0o644, d) for n, d in files.items()])
 
 
-def wheel(path):
+def wheel(path, program=None):
     with open(path, "rb") as f: lib = f.read()
+    prog = None
+    if program:
+        with open(program, "rb") as f: prog = f.read()
+        if (prog[:2], machine(prog)) != (lib[:2], machine(lib)): sys.exit("the library and the program are for different machines")
     if lib[:4] == b"\x7fELF":
-        a, b = max(glibc(lib), (2, 17)); m = {"x86_64": "x86_64", "arm64": "aarch64"}[machine(lib)]
+        a, b = max(glibc(lib), glibc(prog or lib), (2, 17)); m = {"x86_64": "x86_64", "arm64": "aarch64"}[machine(lib)]
         tag = "manylinux_%d_%d_%s" % (a, b, m)
         if (a, b) == (2, 17): tag += ".manylinux2014_" + m
         name = "libbloodkv.so"
     elif lib[:2] == b"MZ": tag = {"x86_64": "win_amd64", "arm64": "win_arm64"}[machine(lib)]; name = "bloodkv.dll"
     else:
-        a, b = macos(lib); tag = "macosx_%d_%d_%s" % (a, 0 if a > 10 else b, machine(lib)); name = "libbloodkv.dylib"
+        a, b = max(macos(lib), macos(prog or lib)); tag = "macosx_%d_%d_%s" % (a, 0 if a > 10 else b, machine(lib)); name = "libbloodkv.dylib"
     info = "bloodkv-%s.dist-info/" % VERSION
-    meta = "\n".join(["Metadata-Version: 2.4", "Name: bloodkv", "Version: " + VERSION, "Summary: A key-value store with the commands of Redis and a memory, inside your program",
+    meta = "\n".join(["Metadata-Version: 2.4", "Name: bloodkv", "Version: " + VERSION, "Summary: A key-value store that speaks the Redis protocol and remembers the past: the server, and a library for your program",
                       "Project-URL: Source, " + HOME, "Project-URL: Issues, " + HOME + "/issues", "Project-URL: Commands, " + HOME + "/blob/main/docs/commands.md",
                       "License-Expression: MIT", "License-File: LICENSE", "License-File: NOTICE", "Keywords: key-value,database,redis,valkey,embedded,cache,queue,vector-search",
-                      "Classifier: Development Status :: 4 - Beta", "Classifier: Programming Language :: Python :: 3", "Classifier: Topic :: Database :: Database Engines/Servers",
+                      "Classifier: Development Status :: 3 - Alpha", "Classifier: Programming Language :: Python :: 3", "Classifier: Topic :: Database :: Database Engines/Servers",
                       "Requires-Python: >=3.8", "Description-Content-Type: text/markdown", "", ""]).encode() + read("packages/python.md")
     files = {"bloodkv/__init__.py": read("examples/embed/bloodkv.py"), "bloodkv/" + name: lib, info + "METADATA": meta, info + "licenses/LICENSE": read("LICENSE"), info + "licenses/NOTICE": read("NOTICE"),
              info + "WHEEL": ("Wheel-Version: 1.0\nGenerator: pack\nRoot-Is-Purelib: false\n" + "".join("Tag: py3-none-%s\n" % t for t in tag.split("."))).encode()}
+    if prog: files["bloodkv-%s.data/scripts/bloodkv%s" % (VERSION, ".exe" if prog[:2] == b"MZ" else "")] = prog  # pip puts it next to python
     sums = "".join("%s,sha256=%s,%d\n" % (n, base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode(), len(d)) for n, d in files.items())
     files[info + "RECORD"] = (sums + info + "RECORD,,\n").encode()
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
         for n, d in files.items():
-            i = zipfile.ZipInfo(n, (2025, 1, 1, 0, 0, 0)); i.compress_type = zipfile.ZIP_DEFLATED; i.external_attr = (0o755 if n.endswith(name) else 0o644) << 16
+            i = zipfile.ZipInfo(n, (2025, 1, 1, 0, 0, 0)); i.compress_type = zipfile.ZIP_DEFLATED; i.external_attr = (0o100755 if n.endswith(name) or "/scripts/" in n else 0o100644) << 16  # without the kind of file pip does not make it a program
             z.writestr(i, d)
     return "bloodkv-%s-py3-none-%s.whl" % (VERSION, tag), b.getvalue()
 
@@ -113,7 +118,8 @@ if [ "$first" = yes ]; then
     chmod 2770 /etc/bloodkv
     chmod 0660 /etc/bloodkv/bloodkv.conf
 """
-STOP = """if [ -d /run/systemd/system ]; then systemctl --no-reload disable --now bloodkv || :; fi
+STOP = """if [ -d /run/systemd/system ]; then systemctl --no-reload disable --now bloodkv || :
+elif command -v systemctl > /dev/null; then systemctl disable bloodkv || :; fi
 """
 AGAIN = """elif [ -d /run/systemd/system ]; then
     systemctl try-restart bloodkv || :
@@ -273,9 +279,10 @@ end
 
 
 p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-p.add_argument("kind", choices=["npm", "wheel", "deb", "rpm", "brew"]); p.add_argument("file"); p.add_argument("--to", default=os.path.join(ROOT, "build/packages"))
+p.add_argument("kind", choices=["npm", "wheel", "deb", "rpm", "brew"]); p.add_argument("file"); p.add_argument("program", nargs="?", help="the server, for a wheel"); p.add_argument("--to", default=os.path.join(ROOT, "build/packages"))
 a = p.parse_args()
-name, data = globals()[a.kind](a.file)
+if a.program and a.kind != "wheel": p.error("only a wheel takes a second file")
+name, data = globals()[a.kind](a.file, *[a.program] if a.program else [])
 os.makedirs(a.to, exist_ok=True)
 with open(os.path.join(a.to, name), "wb") as f: f.write(data)
 print(os.path.relpath(os.path.join(a.to, name)))

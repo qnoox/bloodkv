@@ -17,7 +17,7 @@ done
 valkey-cli --cluster create 127.0.0.1:700{1..6} --cluster-replicas 1
 ```
 
-`valkey-cli` comes with Valkey, `redis-cli` does the same. Then:
+`valkey-cli` comes with Valkey, `redis-cli` does the same. It shows its plan and waits for a `yes`. Then:
 
 ```
 $ bloodkv cli -c -p 7001
@@ -63,7 +63,9 @@ A cluster has one database, `0`. `cluster-databases` allows more.
 
 ```sh
 bloodkv --port 7007 --dir node-7007 --cluster-enabled yes &
+sleep 1
 valkey-cli --cluster add-node 127.0.0.1:7007 127.0.0.1:7001
+sleep 5          # until all have heard of it; before that, the next one ends with "Unknown node"
 valkey-cli --cluster rebalance 127.0.0.1:7001 --cluster-use-empty-masters
 ```
 

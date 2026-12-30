@@ -38,7 +38,7 @@ X
 else echo "     npm package: left out, no npm"; fi
 
 # ---- Python ----
-python3 tools/pack.py wheel "$lib" --to "$t" > /dev/null
+python3 tools/pack.py wheel "$lib" "$bin" --to "$t" > /dev/null
 python3 -m venv "$t/venv" && "$t/venv/bin/pip" install -q --no-index --disable-pip-version-check "$t"/bloodkv-*.whl > "$t/said" 2>&1 || bad "pip install"
 # A library that lies around where somebody happens to be must not be taken.
 mkdir "$t/py"; echo nonsense > "$t/py/libbloodkv.so"
@@ -52,6 +52,15 @@ with BloodKV("data") as db:
 with BloodKV("data") as db: assert db("GET", "a") == b"two"
 X
 ok "wheel"
+# The server comes with it, in the folder of the programs.
+[ "$("$t/venv/bin/bloodkv" --version)" = "bloodkv $version" ] || bad "the server in the wheel"
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+"$t/venv/bin/bloodkv" --port "$port" --dir "$t/py/data" > "$t/said" 2>&1 < /dev/null & server=$!
+for _ in $(seq 100); do ! "$t/venv/bin/bloodkv" cli -p "$port" --alive > /dev/null 2>&1 || break; sleep 0.1; done
+[ "$("$t/venv/bin/bloodkv" cli -p "$port" get a)" = two ] || bad "the server in the wheel, on the files of the library"
+kill $server; wait $server 2> /dev/null || :; server=
+"$t/venv/bin/pip" uninstall -qy --disable-pip-version-check bloodkv > "$t/said" 2>&1 && [ ! -e "$t/venv/bin/bloodkv" ] || bad "pip uninstall"
+ok "the server in the wheel"
 
 # ---- the install script, with a release of our own ----
 if [ "$(uname)" = Darwin ]; then platform=macos-arm64; else platform=linux-$(uname -m | sed s/aarch64/arm64/); fi

@@ -26,6 +26,8 @@ flowchart TB
 | [`home/`](../home) | `pocket` with files, for `embed` and `wasm` | files |
 | [`sentinel/`](../sentinel) | When a server counts as gone, who decides, and who takes over | nothing |
 | [`cluster/`](../cluster) | Who has which slot, who is gone, who takes over, and what the servers of a cluster tell each other | nothing |
+| [`tables/`](../tables), [`sql/`](../sql) | Files as tables, and SQL | nothing |
+| [`desk/`](../desk) | SQL over files that lie somewhere, for the server and for [`page/`](../page), the module in the browser | files |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 
@@ -79,7 +81,7 @@ Up to `hash-max-listpack-entries` fields (128) of up to `hash-max-listpack-value
 
 There, every field, member or item is one block. Hash tables are flat and open-addressed; up to 8 entries need no table and are just looked through. A sorted set also keeps its members' numbers in order, in blocks of up to 256, so a rank is a sum over the sizes of the blocks before it. A list is a ring, so that both ends are at hand. Keys are hashed with SipHash and a random key so that nobody can choose names that collide.
 
-`used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey.
+`used_memory`, and so `maxmemory`, counts every block at the size the allocator gives it, header included. It is a running count, kept per key; `engine/mem_tests.blood` compares it with a fresh count after thousands of random commands, and `tests/behave/memory.py` with what the system says. When large values come and go, gaps between the blocks add up to a third on top, about as much as in Valkey. macOS has other sizes for blocks above 1 KB, which are counted as they are there, and it [keeps more of what it is given back](install.md#mac).
 
 ## Time series
 
@@ -113,12 +115,13 @@ That raises two questions. *Is what it finds still true when it is handed over?*
 
 ## Tests
 
-`tests/run.sh build/bloodkv` runs all of it; name parts to run only those.
+`tests/run.sh build/bloodkv` runs all of it; name parts to run only those. What needs a program that is not there is left out, and it says so.
 
 | Part | |
 |---|---|
 | `unit` | Tests inside the packages. Data structures against simple models, the store against a simulated disk that loses power at every single write, in the clear and encrypted |
 | `behave` | The server as its users see it: HTTP, MCP, the dashboard in a real browser, JSON, vectors, the command line, scripts that never end, clients that never read, random arguments to every command, backups to a stand-in for S3 that checks every signature and fails as often as it can |
+| `tables` | Files and SQL, compared with DuckDB and the programs that write such files. `SQLTESTS=path/to/duckdb/test/sql` also runs the tests of DuckDB |
 | `embed` | The C library from C and Python, the WebAssembly module from Node |
 | `crash` | `SIGKILL` while clients write; then everything acknowledged must be there. Three servers that follow each other, any of them killed at any time, with takeovers: they must end up the same, show nothing torn, and have what `WAIT` confirmed. Then both once more with encrypted files |
 | `fuzz` | Random commands to BloodKV and Valkey, every reply compared, and a replica compared in the end. `REFERENCE=path/to/redis-server` compares with another one, and with what that one has and older ones lack. `SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so"` compares `FT.*` with Redis 8 |

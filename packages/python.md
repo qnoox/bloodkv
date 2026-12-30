@@ -1,10 +1,23 @@
-# BloodKV, inside your program
+# BloodKV
 
-A key-value store with the commands of Redis, as one library: strings, hashes, lists, sets, sorted sets, streams, JSON, vectors, queues, locks, rate limits. No server, no dependencies. Its files survive a crash, and every key has a past.
+A key-value store that speaks the protocol of Redis, and remembers: every key has a past that you can look at, query and bring back. Strings, hashes, lists, sets, sorted sets, streams, JSON, vectors, search, SQL, queues, locks, rate limits.
+
+**Experimental, and work in progress.** Do not give it the only copy of something you need.
 
 ```sh
 pip install bloodkv
 ```
+
+## The server
+
+```sh
+bloodkv --dir data                  # on port 6379, with a dashboard at http://localhost:6379
+bloodkv cli set hello world         # or any Redis client, in any language
+```
+
+With `pipx install bloodkv` or `uvx bloodkv` it needs no project around it.
+
+## Inside your program, without a server
 
 ```python
 from bloodkv import BloodKV
@@ -21,6 +34,6 @@ db("ASOF", "-1h", "GET", "hello")   # what it was an hour ago
 
 A call takes a few microseconds, since there is no network in between. Any thread may call at any time.
 
-The folder is that of [the server](https://github.com/qnoox/bloodkv): stop using it here and start `bloodkv --dir data` on it, for several programs at once, every Redis client, HTTP, scripts and a dashboard.
+Both use the same files: stop the one, and start the other on the same folder.
 
-[All commands](https://github.com/qnoox/bloodkv/blob/main/docs/commands.md) · [More about embedding](https://github.com/qnoox/bloodkv/blob/main/docs/embedding.md)
+[Everything about it](https://github.com/qnoox/bloodkv) · [All commands](https://github.com/qnoox/bloodkv/blob/main/docs/commands.md) · [More about embedding](https://github.com/qnoox/bloodkv/blob/main/docs/embedding.md)

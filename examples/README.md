@@ -1,6 +1,8 @@
 # Examples
 
-Each is one short file. Start a server first: `build/bloodkv`. Most need no packages at all: they speak HTTP, or the protocol itself.
+Each is one short file, and says at its top how to start it. Start a server first: `build/bloodkv`. For the pages `board.html` and `chat.html`, which you open from the disk, it has to be `build/bloodkv --http-origins null`: otherwise it turns away pages from elsewhere. Most examples need no packages at all: they speak HTTP, or the protocol itself.
+
+Where it says `bloodkv` without a folder, the program has to be [where your shell finds it](../README.md#start).
 
 <table>
 <tr>

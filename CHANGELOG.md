@@ -1,5 +1,7 @@
 # Changes
 
+There is no release yet. The first one, 0.1.0, will have all of this: what stands under 0.1.0 was there first, what stands under Next came later.
+
 ## Next
 
 - **SQL over files and live keys.** `bloodkv sql "SELECT * FROM 'sales.xlsx'"` on the command line, `SQL` for every client, `POST /sql` over HTTP, a tool for agents. It is [an engine of its own](docs/sql.md) that speaks DuckDB's dialect. Keys are tables, as they are now or [as they were](docs/sql.md#keys-as-tables), and can be joined with files.
@@ -8,11 +10,18 @@
 - **A file becomes keys in one line:** `COPY 'users.csv' TO hashes('user:{id}')`, and the same for JSON documents, strings, sorted sets, lists, sets, streams and time series. [How](docs/sql.md#rows-that-become-keys)
 - **A workbench in the dashboard,** with an editor that knows your files and keys, a grid for millions of rows, charts, an overview of every column, boards that refresh themselves, and notebooks: plain `.sql` files with text, questions and charts. Boards and notebooks can be saved as a page that needs no server. `bloodkv open sales.csv` shows a file there right away. Files that you drop there are read in the page and stay on your computer.
 - **Windows.** The server, `bloodkv cli`, all the tools and the C library run there, on the same files, with the same commands, and as a replica or primary of servers on Linux and macOS. TLS and encrypted files work with the DLLs of OpenSSL 3. So far it has only been tried with Wine, not on Windows itself, and a few things are different. [How to get it, and what to know](docs/install.md#windows)
+- **`pip install bloodkv` brings the server.** From the first release on, the wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
 - **Built with practice.** The programs of a release, and what `make tuned` builds, come from a compiler that has seen the server work. The usual commands take about a tenth less processor time.
 - On a Mac, `CONFIG SET bind` could fail and leave a server that nobody could reach any more, because macOS does not let go of an address the way Linux does. `make playground` made a page there on which SQL did not work.
+- A replica that keeps no files of its own, with `appendonly no` and no `save`, could throw away the copy that it had just received from a Redis or Valkey server. It stayed empty for a minute, and then tried again. This was a matter of milliseconds at the start, on every system.
+- On a Mac, what the server does once a second came five times as late when it ran as a service in the background, because macOS lets such programs sleep longer than they ask for. New TLS certificates were noticed late, and `instantaneous_ops_per_sec` was five times too high.
+- On a Mac, a second server on the same `unixsocket` took up to seven seconds to notice the first one. And when hundreds of clients were waiting at that socket at that very moment, it could have taken the first one for dead and its socket away.
+- `used_memory` and `maxmemory` on a Mac count blocks above 1 KB at the size that macOS gives them, which is up to half as much again. What a process takes there beyond that is [in the documentation](docs/install.md#mac).
 - After `REPLICAOF` to a Redis or Valkey server, `ASOF` knows what was here right up to that moment. The time between the last change and the switch was missing.
 - On Linux, when more than 512 clients came in while a thread was busy with a long command, those beyond that were disconnected without a word. On some kernels as many clients that sent something at the same moment could have the same effect, or keep a thread from hearing what others had for it, or `SHUTDOWN`.
 - In a cluster, a script that ran while `COPY` in SQL made keys could see them change under its hands.
+- With `--cluster-enabled yes`, a data folder that is not there yet is made, as it is without.
+- `bloodkv cli shutdown` no longer ends with an error when the server has stopped as it was asked to.
 - A unix socket may have a path as long as the system allows. The last few characters did not fit before.
 - **Several `MSET` in a row are more than twice as fast.** When a client sends them without waiting for the replies, they are done at once: all their keys are looked up together, and the locks are taken once.
 - **To the exact moment.** `bloodkv restore --at` and `bloodkv rewind` could leave out the last changes before the time you name: a few milliseconds usually, a tenth of a second on a very busy machine. The log is written in batches, and they only stopped between two of them. Now every change counts by its own time, as `ASOF` always did.
@@ -152,7 +161,7 @@
 
 ## 0.1.0
 
-The first release.
+What it began with.
 
 - 297 commands: strings, bitmaps, hashes with expiring fields, lists, sets, sorted sets, streams with consumer groups, HyperLogLog, geo, JSON documents, vector sets, pub/sub, transactions, Lua scripts and functions, users, client-side caching.
 - The past: `HISTORY`, `ASOF`, `REVERT`, `bloodkv rewind`, `bloodkv export --at`.

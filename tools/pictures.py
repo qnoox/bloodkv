@@ -341,6 +341,7 @@ def features():
     table = open("docs/speed.md").read().split("**32 at a time**")[1]
     fast = {r[1]: [int(n.replace(",", "")) for n in r[2:]] for r in re.finditer(r"^\| (\w+) \| ([\d,]+)/s.*?\| ([\d,]+)/s.*?\| ([\d,]+)/s", table, re.M) for r in [[None, *r.groups()]]}
     times = lambda what: f"{fast[what][0] / fast[what][1]:.1f}".removesuffix(".0") + "\u00d7"
+    theirs = re.search(r"\| (Redis \d+\.\d+)", table)[1]
     commands = int(re.search(r"^(\d+) commands", open("docs/commands.md").read(), re.M)[1]) // 10 * 10
     SOFT, CODE = "#bfb0b3", "#ff9a9e"
     t = lambda x, y, s, size=13.5, fill=PALE, more="": f'<text x="{x:g}" y="{y:g}" font-size="{size}" fill="{fill}"{" " + more if more else ""}>{escape(s)}</text>'
@@ -398,7 +399,7 @@ def features():
     beat = lambda y, w: "".join(f'<path{c} d="M0 {y:g}H{w * .44:g}l7-9 8 9h9l6-34 11 58 9-40 6 16h10l8-7 8 7H{w:g}" fill="none" stroke-width="2" stroke-linejoin="round"/>' for c in (' stroke="#472b30"', ' class="beat" pathLength="100"'))
 
     def whole(name, w, h, body):
-        says = (f"What BloodKV can do. {times('SET')} the writes of Redis, {times('GET')} the reads, {commands}+ commands, no dependencies. Every key has a past that can be looked at and brought back. SQL on files and live keys. "
+        says = (f"What BloodKV can do. {times('SET')} the writes of {theirs}, {times('GET')} the reads, with 32 commands at a time, {commands}+ commands, no dependencies. Every key has a past that can be looked at and brought back. SQL on files and live keys. "
                 + " ".join(f"{a}: {b} {c}" for a, b, c, _ in tiles))
         with open(os.path.join(OUT, name + ".svg"), "w") as f:
             f.write(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" font-family="system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif">
@@ -427,7 +428,7 @@ def features():
 </svg>
 ''')
 
-    facts = ((times("SET"), ("the writes", "of Redis")), (times("GET"), ("the reads", "of Redis")), (f"{commands}+", ("commands", "on board")), ("0", ("dependencies,", "no modules")))
+    facts = ((times("SET"), ("the writes", "of " + theirs)), (times("GET"), ("the reads", "of " + theirs)), (f"{commands}+", ("commands", "on board")), ("0", ("dependencies,", "no modules")))
     o = [bars(28, 24, 420)] + [big(515 + i * 134, 78, *f) for i, f in enumerate(facts)] + [beat(166, 1000)]
     o += [past(24, 196, 590, 196), sql(626, 196, 350, 196)]
     o += [tile(24 + i % 4 * 239.5, 404 + i // 4 * 96, 233.5, 86, *x) for i, x in enumerate(tiles)]
