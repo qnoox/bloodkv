@@ -1,0 +1,477 @@
+/// Rows on the disk, when there are too many for the memory.
+///
+/// They go there in blocks, each with a few thousand rows at most. A block is column after column: the bits of those without
+/// a value, and numbers in as many bytes as the difference between the smallest and the largest needs.
+namespace sql
+
+/// A block in a file: where it is, and what its rows take in the memory.
+@derive(Copy) pub struct Slab { file: u64, at: u64, len: u64, n: u32, bytes: u64 }
+
+fn pack(b: tables.Batch) -> std.bytes.Bytes { let o = std.bytes.Bytes.with_capacity(batch_bytes(b)); for c in b.cols { pack_col(c, mut o) }; o }
+fn unpack(d: [u8], types: [tables.Type]) -> tables.Batch { let at: u64 = 0; let b = tables.Batch {}; for t in types { b.cols.push(unpack_col(d, mut at, t)) }; if b.cols.len() > 0 { b.n = b.cols[0].n }; b }
+
+const HAS_NULLS: u8 = 1
+const IS_NOTHING: u8 = 2    // whatever the type should be: no row has a value
+
+fn pack_col(c: tables.Col, mut o: std.bytes.Bytes) {
+    let null = c.any_null()
+    let nothing = c.type.kind == .Nothing
+    o.push_byte(if null { HAS_NULLS } else { 0 } | if nothing { IS_NOTHING } else { 0 })
+    o.push_u32_le(c.n.to_u32())
+    if null { for i in 0..(c.n + 63) / 64 { o.push_u64_le(if i < c.nulls.len() { c.nulls[i] } else { 0 }) } }
+    if nothing { return }
+    match c.type.store() {
+        .Ints => pack_ints(c.ints, mut o)
+        .Reals => { let at = o.len(); o.resize(at + c.reals.len() * 8, 0); for i in 0..c.reals.len() { o.put_u64_le(at + i * 8, c.reals[i].to_bits()) } }
+        .Wides => { let at = o.len(); o.resize(at + c.wides.len() * 16, 0); for i in 0..c.wides.len() { o.put_u64_le(at + i * 16, c.wides[i].hi.to_u64()); o.put_u64_le(at + i * 16 + 8, c.wides[i].lo) } }
+        .Texts => {
+            let all = pack_spans(c.spans, c.data.len(), mut o)
+            if all == c.data.len() { o.push_bytes(c.data.view_of()) } else { for p in c.spans { o.push_bytes(c.data.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64())) } }
+        }
+        .Lists => {
+            let k: view tables.Col = c.kids[0]
+            if pack_spans(c.spans, k.n, mut o) == k.n { pack_col(k, mut o) } else {
+                let rows: Vec<u32> = []
+                for p in c.spans { for q in 0..p.len { rows.push(p.at + q) } }
+                pack_col(some_rows(k, rows), mut o)
+            }
+        }
+        .Kids => { if c.type.kind == .Union { pack_ints(c.ints, mut o) }; for k in c.kids { pack_col(k, mut o) } }
+    }
+}
+
+/// Pieces of something with the length `all`. When they are more than that together, some of them are the same, and it goes along as it is;
+/// otherwise only what they name does, one behind the other. Answers how long that is.
+fn pack_spans(v: [tables.Part], all: u64, mut o: std.bytes.Bytes) -> u64 {
+    let sum: u64 = 0
+    let ordered = true
+    for p in v { if p.len > 0 && p.at.to_u64() != sum { ordered = false }; sum += p.len.to_u64() }
+    let whole = !(ordered && sum == all) && sum >= all
+    o.push_byte(if whole { 1 } else { 0 })
+    let ints: Vec<i64> = Vec.filled(v.len(), 0)
+    for i in 0..v.len() { ints[i] = v[i].len.to_i64() }
+    pack_ints(ints, mut o)
+    if whole { for i in 0..v.len() { ints[i] = v[i].at.to_i64() }; pack_ints(ints, mut o); o.push_u64_le(all); return all }
+    o.push_u64_le(sum)
+    if ordered && sum == all { all } else { std.u64.MAX }
+}
+
+fn pack_ints(v: [i64], mut o: std.bytes.Bytes) {
+    let n = v.len()
+    let (lo, hi) = (std.i64.MAX, std.i64.MIN)
+    for x in v { if x < lo { lo = x }; if x > hi { hi = x } }
+    let low = if n == 0 { 0 } else { lo.to_u64() }
+    let range = if n == 0 { 0 } else { hi.to_u64().wrapping_sub(low) }
+    let w: u64 = if range == 0 { 0 } else if range < 1 << 8 { 1 } else if range < 1 << 16 { 2 } else if range < 1 << 32 { 4 } else { 8 }
+    o.push_byte(w.to_u8())
+    o.push_u32_le(n.to_u32())
+    o.push_u64_le(low)
+    let at = o.len()
+    o.resize(at + n * w, 0)
+    match w {
+        1 => for i in 0..n { o.set(at + i, v[i].to_u64().wrapping_sub(low).to_u8()) }
+        2 => for i in 0..n { o.put_u16_le(at + i * 2, v[i].to_u64().wrapping_sub(low).to_u16()) }
+        4 => for i in 0..n { o.put_u32_le(at + i * 4, v[i].to_u64().wrapping_sub(low).to_u32()) }
+        8 => for i in 0..n { o.put_u64_le(at + i * 8, v[i].to_u64().wrapping_sub(low)) }
+        _ => {}
+    }
+}
+
+fn load_byte(d: [u8], mut at: u64) -> u8 { at += 1; d[at - 1] }
+fn load_word(d: [u8], mut at: u64) -> u64 { at += 8; std.bytes.load_u64_le(d, at - 8) }
+fn load_half(d: [u8], mut at: u64) -> u64 { at += 4; std.bytes.load_u32_le(d, at - 4).to_u64() }
+
+fn unpack_ints(d: [u8], mut at: u64) -> Vec<i64> {
+    let w = load_byte(d, mut at).to_u64()
+    let n = load_half(d, mut at)
+    let low = load_word(d, mut at)
+    let v: Vec<i64> = Vec.filled(n, low.to_i64())
+    let from = at
+    match w {
+        1 => for i in 0..n { v[i] = low.wrapping_add(d[from + i].to_u64()).to_i64() }
+        2 => for i in 0..n { v[i] = low.wrapping_add(std.bytes.load_u16_le(d, from + i * 2).to_u64()).to_i64() }
+        4 => for i in 0..n { v[i] = low.wrapping_add(std.bytes.load_u32_le(d, from + i * 4).to_u64()).to_i64() }
+        8 => for i in 0..n { v[i] = low.wrapping_add(std.bytes.load_u64_le(d, from + i * 8)).to_i64() }
+        _ => {}
+    }
+    at += n * w
+    v
+}
+
+fn unpack_col(d: [u8], mut at: u64, t: tables.Type) -> tables.Col {
+    let how = load_byte(d, mut at)
+    let n = load_half(d, mut at)
+    let nulls: Vec<u64> = []
+    if how & HAS_NULLS != 0 { for _ in 0..(n + 63) / 64 { nulls.push(load_word(d, mut at)) } }
+    if how & IS_NOTHING != 0 { return if t.kind == .Nothing { tables.Col { type: t.clone(), n, nulls: move nulls, ints: Vec.filled(n, 0) } } else { no_values(t.clone(), n) } }
+    let c = tables.Col { type: t.clone(), n, nulls: move nulls }
+    match t.store() {
+        .Ints => c.ints = unpack_ints(d, mut at)
+        .Reals => { let v: Vec<f64> = Vec.filled(n, 0.0); for i in 0..n { v[i] = std.f64.from_bits(std.bytes.load_u64_le(d, at + i * 8)) }; at += n * 8; c.reals = move v }
+        .Wides => { let v: Vec<tables.Wide> = Vec.with_capacity(n); for i in 0..n { v.push(tables.Wide { hi: std.bytes.load_u64_le(d, at + i * 16).to_i64(), lo: std.bytes.load_u64_le(d, at + i * 16 + 8) }) }; at += n * 16; c.wides = move v }
+        .Texts => { let all = unpack_spans(d, mut at, mut c.spans); c.data = std.bytes.Bytes.with_capacity(all); c.data.push_bytes(d[at..at + all]); at += all }
+        .Lists => { unpack_spans(d, mut at, mut c.spans); c.kids.push(unpack_col(d, mut at, if t.kind == .Map { tables.record(t.kids.clone()) } else { t.kids[0].type.clone() })) }
+        .Kids => { if t.kind == .Union { c.ints = unpack_ints(d, mut at) }; for k in t.kids { c.kids.push(unpack_col(d, mut at, k.type)) } }
+    }
+    c
+}
+fn unpack_spans(d: [u8], mut at: u64, mut to: Vec<tables.Part>) -> u64 {
+    let whole = load_byte(d, mut at) == 1
+    let len = unpack_ints(d, mut at)
+    to = Vec.with_capacity(len.len())
+    if whole { let from = unpack_ints(d, mut at); for i in 0..len.len() { to.push(tables.Part { at: from[i].to_u32(), len: len[i].to_u32() }) } }
+    else { let sum: u32 = 0; for x in len { to.push(tables.Part { at: sum, len: x.to_u32() }); sum += x.to_u32() } }
+    load_word(d, mut at)
+}
+
+/// Rows in files that a pipe reads: as they were written, or with `spans` sorted runs that are merged.
+pub struct Disk {
+    types: Vec<tables.Type>
+    slabs: Vec<Slab>
+    n: u64                          // rows
+    want: Vec<u32>                  // the columns that come out
+    before: Vec<u64> = []           // how many rows are in front of each block. With this, the place of a row is one column more.
+    by: Vec<Sorter> = []
+    heads: Vec<tables.Batch> = []   // the keys of the first row of each block, in the order of `by`
+    tails: Vec<tables.Batch> = []   // and of the last
+    spans: Vec<Span> = []
+}
+/// Everything between two rows: the blocks that have some of it, and the blocks whose first rows are the ends.
+pub struct Span { slabs: Vec<u32>, from: Option<u32> = .None, to: Option<u32> = .None }
+
+/// So many blocks are one part of a pipe.
+const HEAP: u64 = 8
+
+fn Disk.parts(d: Disk) -> u64 { if d.by.is_empty() { (d.slabs.len() + HEAP - 1) / HEAP } else { d.spans.len() } }
+fn Slab.read(s: Slab, types: [tables.Type]) -> tables.Batch needs { Data } fails { tables.Trouble } { let d = Data.fetch(s.file, s.at, s.len)?; let b = unpack(d.view_of(), types); b.n = s.n.to_u64(); b }
+
+fn Disk.part(d: Disk, i: u64, j: Job, mut h: Hand, out: (mut tables.Batch, mut Hand) -> Result<bool, tables.Trouble>) -> bool needs { Data } fails { tables.Trouble } {
+    let plain = as_they_are(d.want, d.types.len())
+    if d.by.is_empty() {
+        for k in i * HEAP..std.num.min((i + 1) * HEAP, d.slabs.len()) {
+            alive()?
+            let b = d.slabs[k].read(d.types)?
+            if !plain { choose_cols(mut b, d.want) }
+            if d.before.len() > 0 { let v: Vec<i64> = Vec.filled(b.n, 0); for q in 0..b.n { v[q] = (d.before[k] + q).to_i64() }; b.cols.push(tables.Col { type: tables.of(.I64), n: b.n, ints: move v }) }
+            if !out(mut b, mut h)? { return false }
+        }
+        return true
+    }
+    let s = d.spans[i]
+    let heap: Vec<tables.Batch> = []
+    let bytes: u64 = 0
+    for k in s.slabs {
+        alive()?
+        let b = d.slabs[k.to_u64()].read(d.types)?
+        let from = if s.from is .Some(z) { d.place(b, k, z) } else { 0 }
+        let to = if s.to is .Some(z) { d.place(b, k, z) } else { b.n }
+        if from >= to { continue }
+        if to - from < b.n { b = cut_out(b, from, to - from) }
+        bytes += batch_bytes(b) + b.n * EACH
+        heap.push(move b)
+    }
+    j.count(bytes)
+    let r = try {
+        let ids = sort_alone(heap, d.by, row_ids(heap))
+        let at: u64 = 0
+        let more = true
+        while more && at < ids.len() {
+            alive()?
+            let to = std.num.min(at + tables.ROWS, ids.len())
+            let b = tables.Batch { n: to - at }
+            for c in d.want { b.cols.push(gather(heap, c.to_u64(), ids[at..to], d.types[c.to_u64()])) }
+            at = to
+            more = out(mut b, mut h)?
+        }
+        more
+    }
+    j.let_go(bytes)
+    r?
+}
+fn cut_out(b: tables.Batch, from: u64, n: u64) -> tables.Batch { let o = tables.Batch { n }; for c in b.cols { o.cols.push(slice_of(c, from, n)) }; o }
+
+/// How many rows of block `k` come before the first row of block `z`. Of the same rows, those of an earlier block are first.
+fn Disk.place(d: Disk, b: tables.Batch, k: u32, z: u32) -> u64 {
+    let (lo, hi) = (0u64, b.n)
+    let (at, r) = ((z >> ROW_BITS).to_u64(), (z & 2047).to_u64())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let o = Ordering.Equal
+        for q in 0..d.by.len() { let s = d.by[q]; o = order_two(b.cols[s.col], mid, d.heads[at].cols[q], r, s.down, s.null_first); if o != .Equal { break } }
+        if o == .Less || (o == .Equal && k < z) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Rows that are kept, in the memory as long as they fit there: with `by` they come out sorted, and otherwise as they came in.
+/// What is too much goes to the disk, sorted by itself: a run.
+pub struct Stack {
+    by: Vec<Sorter> = []
+    types: Vec<tables.Type>
+    give: Option<u64> = .None       // only so many columns come out, the first ones
+    most: u64 = std.u64.MAX         // from so many bytes on, whether they fit or not
+    heap: Vec<tables.Batch> = []
+    held: u64 = 0                   // bytes, which the job knows of
+    n: u64 = 0                      // rows, wherever they are
+    file: Option<u64> = .None
+    slabs: Vec<Slab> = []
+    runs: Vec<u64> = []             // the first block of each
+    heads: Vec<tables.Batch> = []
+    tails: Vec<tables.Batch> = []
+}
+/// What sorting takes for each row.
+const EACH: u64 = 36
+
+fn Stack.each(s: Stack) -> u64 { if s.by.is_empty() { 0 } else { EACH } }
+fn Stack.add(mut s: Stack, mut b: tables.Batch, j: Job) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if b.n == 0 { return }
+    let o = std.mem.replace(mut b, tables.Batch {})
+    let small = s.heap.len() > 0 && s.heap[s.heap.len() - 1].n + o.n <= tables.ROWS && s.heap[s.heap.len() - 1].n < tables.ROWS / 2
+    if !small { for c in mut o.cols { tidy(mut c) } }
+    let need = batch_bytes(o) + o.n * s.each()
+    s.n += o.n
+    if s.held + need > s.most || !j.fits(need) {
+        if s.file.is_none() { s.file = .Some(j.scratch(need)?) }
+        // A little is always allowed, so that no run is too short when others have taken everything.
+        if s.held + need > std.num.min(s.most, j.little()) { s.flush(j)? }
+        j.count(need)
+    }
+    s.held += need
+    if small && s.heap.len() > 0 { let k = s.heap.len() - 1; if slim(s.heap[k], o) { append_batch(mut s.heap[k], o); return } }
+    s.heap.push(move o)
+}
+
+/// Meet many bytes a block has at most, as long as that is more than one row.
+fn Job.block(j: Job) -> u64 { std.num.max(std.num.min(j.max / 256 / j.width, 1 << 20), 1 << 14) }
+
+/// Everything in the memory goes to the disk.
+fn Stack.flush(mut s: Stack, j: Job) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if s.heap.is_empty() { return }
+    let file = match s.file { .Some(f) => f, .None => { let f = j.scratch(s.held)?; s.file = .Some(f); f } }
+    let heap = std.mem.replace(mut s.heap, [])
+    let n = count_rows(heap)
+    let ids = if s.by.is_empty() { row_ids(heap) } else { order_of(heap, s.by, j)? }
+    let bytes: u64 = 0
+    for b in heap { bytes += batch_bytes(b) }
+    let step = std.num.max(std.num.min(j.block() * n / std.num.max(bytes, 1), tables.ROWS), 1)
+    let lots: Vec<u64> = []
+    let at: u64 = 0
+    while at < n { lots.push(at); at += step }
+    let done = std.tasks.par_map_dynamic(lots, 1) { from =>
+        try {
+            alive()?
+            let part = ids[from..std.num.min(from + step, n)]
+            let b = tables.Batch { n: part.len() }
+            for c in 0..s.types.len() { b.cols.push(gather(heap, c, part, s.types[c])) }
+            let (x, y, z) = put_down(file, b, s.by)?
+            (x, move y, move z)
+        }
+    }
+    s.runs.push(s.slabs.len())
+    for r in move done { let (x, y, z) = r?; s.note(x, y, z) }
+    j.let_go(s.held)
+    s.held = 0
+}
+/// One block, with the keys of its first and its last row.
+fn put_down(file: u64, b: tables.Batch, by: [Sorter]) -> (Slab, tables.Batch, tables.Batch) needs { Data } fails { tables.Trouble } {
+    let d = pack(b)
+    let at = Data.stow(file, d.view_of())?
+    let (x, y) = (tables.Batch { n: 1 }, tables.Batch { n: 1 })
+    for k in by { x.cols.push(some_rows(b.cols[k.col], [0])); y.cols.push(some_rows(b.cols[k.col], [b.n.to_u32() - 1])) }
+    (Slab { file, at, len: d.len(), n: b.n.to_u32(), bytes: batch_bytes(b) }, move x, move y)
+}
+fn Stack.note(mut s: Stack, x: Slab, head: tables.Batch, tail: tables.Batch) {
+    s.slabs.push(x)
+    if s.by.is_empty() { return }
+    if s.heads.len() == 0 || s.heads[s.heads.len() - 1].n == tables.ROWS { s.heads.push(head.clone()); s.tails.push(tail.clone()); return }
+    let k = s.heads.len() - 1
+    append_batch(mut s.heads[k], head)
+    append_batch(mut s.tails[k], tail)
+}
+
+/// All rows, as a new pipe.
+fn Stack.done(move s: Stack, mut j: Job) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } { s.done_some(0, std.u64.MAX, mut j)? }
+/// `count` rows from `skip` on.
+fn Stack.done_some(move s: Stack, skip: u64, count: u64, mut j: Job) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let whole = skip == 0 && count >= s.n
+    if s.slabs.is_empty() {
+        let heap = std.mem.replace(mut s.heap, [])
+        if s.by.is_empty() && whole && s.give.is_none() { return Pipe.known(move heap) }
+        let ids = if s.by.is_empty() { row_ids(heap) } else { order_of(heap, s.by, j)? }
+        let end = std.num.min(ids.len(), skip.saturating_add(count))
+        let v = in_that_order(heap, ids[std.num.min(skip, end)..end], s.types[0..s.give ?? s.types.len()])
+        j.let_go(s.held)
+        for b in v { j.count(batch_bytes(b)) }
+        return Pipe.known(move v)
+    }
+    s.flush(j)?
+    let types = std.slice.to_vec(s.types[0..s.give ?? s.types.len()])
+    let p = s.reader(j)?
+    if whole { return move p }
+    j.cut(move p, types, skip, count)?
+}
+/// A pipe that reads what is on the disk.
+fn Stack.reader(move s: Stack, j: Job) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let want: Vec<u32> = []
+    for i in 0..s.give ?? s.types.len() { want.push(i.to_u32()) }
+    let bytes: u64 = 0
+    for x in s.slabs { bytes += x.bytes + x.n.to_u64() * EACH }
+    // What each thread can hold at a time, and what one block takes.
+    let room = std.num.max(j.room(), j.little()) / 3 / j.width
+    let one = bytes / s.slabs.len() + 1
+    if s.by.len() > 0 && s.runs.len() > 2 && s.runs.len() * one > room { return s.fewer(std.num.max(room / one, 2), j)?.reader(j)? }
+    let (n, runs, file) = (s.n, std.mem.replace(mut s.runs, []), s.file ?? 0)
+    let d = Disk { types: move s.types, slabs: move s.slabs, n, want: move want, by: move s.by, heads: move s.heads, tails: move s.tails }
+    if d.by.len() > 0 { d.split(0, d.slabs.len(), runs, std.num.max(std.num.min(std.num.max(runs.len() * one * 2, 4 << 20), room), one * 2)) }
+    let parts = d.parts()
+    Pipe { src: .Known, disk: [move d], files: [file], parts }
+}
+
+/// Divides what the runs in the blocks from `a` to `z` have into spans of about `size` bytes.
+fn Disk.split(mut d: Disk, a: u64, z: u64, runs: [u64], size: u64) {
+    d.spans = []
+    let by: Vec<Sorter> = []
+    for q in 0..d.by.len() { by.push(Sorter { col: q, down: d.by[q].down, null_first: d.by[q].null_first }) }
+    let order: Vec<u32> = if d.slabs.len() == 1 { [0] } else { sort_alone(d.heads, by, []) }
+    let of: Vec<u32> = Vec.filled(d.slabs.len(), 0)       // which run
+    let r: u64 = 0
+    for k in a..z { while r + 1 < runs.len() && runs[r + 1] <= k { r += 1 }; of[k] = r.to_u32() }
+    let last: Vec<u32> = Vec.filled(runs.len(), NOWHERE)    // of each run, the block that came up last
+    let from: Option<u32> = .None
+    let mine: Vec<u32> = []
+    let bytes: u64 = 0
+    let fresh: u64 = 0
+    for k in order {
+        if k.to_u64() < a || k.to_u64() >= z { continue }
+        if bytes >= size && fresh > 0 {
+            let old: Vec<u32> = []
+            for x in last { if x != NOWHERE && !d.ends_before(x, k, by) { old.push(x) } }
+            mine.sort()
+            d.spans.push(Span { slabs: std.mem.replace(mut mine, move old), from, to: .Some(k) })
+            from = .Some(k)
+            bytes = 0
+            fresh = 0
+            for x in mine { bytes += d.slabs[x.to_u64()].bytes }
+        }
+        mine.push(k)
+        fresh += 1
+        bytes += d.slabs[k.to_u64()].bytes + d.slabs[k.to_u64()].n.to_u64() * EACH
+        last[of[k.to_u64()].to_u64()] = k
+    }
+    mine.sort()
+    if mine.len() > 0 { d.spans.push(Span { slabs: move mine, from }) }
+}
+/// Whether all rows of block `x` are before the first one of block `k`.
+fn Disk.ends_before(d: Disk, x: u32, k: u32, by: [Sorter]) -> bool {
+    let (p, q) = ((x >> ROW_BITS).to_u64(), (k >> ROW_BITS).to_u64())
+    for s in by { let o = order_two(d.tails[p].cols[s.col], (x & 2047).to_u64(), d.heads[q].cols[s.col], (k & 2047).to_u64(), s.down, s.null_first); if o != .Equal { return o == .Less } }
+    x < k
+}
+
+/// When there are so many runs that not even one block of each fits: always `some` of them become one.
+fn Stack.fewer(move s: Stack, some: u64, j: Job) -> Stack needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let t = Stack { by: s.by.clone(), types: s.types.clone(), give: s.give, n: s.n, file: .Some(j.scratch(0)?) }
+    let want: Vec<u32> = []
+    for i in 0..s.types.len() { want.push(i.to_u32()) }
+    let runs = s.runs.clone()
+    let old = s.file ?? 0
+    let d = Disk { types: move s.types, slabs: move s.slabs, n: s.n, want: move want, by: move s.by, heads: move s.heads, tails: move s.tails }
+    let room = std.num.max(j.room(), j.little()) / 3
+    let h = Hand.new(j, 0)
+    let r: u64 = 0
+    while r < runs.len() {
+        let to = std.num.min(r + some, runs.len())
+        t.runs.push(t.slabs.len())
+        d.split(runs[r], if to < runs.len() { runs[to] } else { d.slabs.len() }, runs, room)
+        for i in 0..d.spans.len() {
+            d.part(i, j, mut h, { mut b, _ => try {
+                let step = std.num.max(std.num.min(j.block() * b.n / batch_bytes(b), tables.ROWS), 1)
+                let at: u64 = 0
+                while at < b.n { let n = std.num.min(step, b.n - at); let (x, y, z) = put_down(t.file ?? 0, if n == b.n { b.clone() } else { cut_out(b, at, n) }, t.by)?; t.note(x, y, z); at += n }
+                true
+            } })?
+        }
+        r = to
+    }
+    Data.scrap(old)
+    t
+}
+
+/// Rows by the hash of what they are looked for by, so that equal ones are together. Each lot keeps the order in which they came.
+struct Lots { types: Vec<tables.Type>, file: u64, level: u64, v: Vec<Lot> }
+struct Lot { open: tables.Batch, slabs: Vec<Slab> = [], n: u64 = 0, hash: u64 = 0, mixed: bool = false }     // `mixed`: not all rows have the same hash
+const LOTS: u64 = 32
+/// After dividing so many times, equal hashes are all that can be left.
+const DEEP: u64 = 12
+
+fn Lots.new(types: [tables.Type], level: u64, j: Job) -> Lots needs { Data } fails { tables.Trouble } {
+    let v: Vec<Lot> = []
+    for _ in 0..LOTS { let b = tables.Batch {}; for t in types { b.cols.push(tables.Col.new(t.clone())) }; v.push(Lot { open: move b }) }
+    Lots { types: types.to_vec(), file: j.scratch(0)?, level, v: move v }
+}
+fn Lots.add(mut l: Lots, b: tables.Batch, h: [u64], j: Job) needs { Data } fails { tables.Trouble } {
+    let rows: Vec<Vec<u32>> = Vec.filled(LOTS, [])
+    for i in 0..b.n { rows[stir(h[i], l.level + 1) >> 59].push(i.to_u32()) }
+    for q in 0..LOTS {
+        if rows[q].is_empty() { continue }
+        if l.v[q].open.n + rows[q].len() > tables.ROWS { l.empty(q, j)? }
+        let first = h[rows[q][0].to_u64()]
+        if l.v[q].n == 0 { l.v[q].hash = first }
+        if !l.v[q].mixed { for i in rows[q] { if h[i.to_u64()] != l.v[q].hash { l.v[q].mixed = true; break } } }
+        for k in 0..b.cols.len() { l.v[q].open.cols[k].take(b.cols[k], rows[q]) }
+        l.v[q].open.n += rows[q].len()
+        l.v[q].n += rows[q].len()
+        if batch_bytes(l.v[q].open) > j.block() { l.empty(q, j)? }
+    }
+}
+fn Lots.empty(mut l: Lots, q: u64, j: Job) needs { Data } fails { tables.Trouble } {
+    let n = l.v[q].open.n
+    if n == 0 { return }
+    alive()?
+    let step = std.num.max(std.num.min(2 * j.block() * n / batch_bytes(l.v[q].open), n), 1)
+    let at: u64 = 0
+    while at < n {
+        let k = std.num.min(step, n - at)
+        let r = if k == n { put_down(l.file, l.v[q].open, [])? } else { put_down(l.file, cut_out(l.v[q].open, at, k), [])? }
+        l.v[q].slabs.push(r.0)
+        at += k
+    }
+    for c in mut l.v[q].open.cols { c.clear() }
+    l.v[q].open.n = 0
+}
+/// To be called when all rows are there.
+fn Lots.full(mut l: Lots, j: Job) needs { Data } fails { tables.Trouble } { for q in 0..LOTS { l.empty(q, j)?; for c in mut l.v[q].open.cols { c = tables.Col { type: tables.of(.Nothing) } } } }
+fn Lots.pipe(l: Lots, q: u64) -> Pipe { reading(l.types, l.v[q].slabs, l.v[q].n) }
+fn reading(types: [tables.Type], slabs: [Slab], n: u64) -> Pipe {
+    let want: Vec<u32> = []
+    for i in 0..types.len() { want.push(i.to_u32()) }
+    let d = Disk { types: types.to_vec(), slabs: slabs.to_vec(), n, want: move want }
+    let parts = d.parts()
+    Pipe { src: .Known, disk: [move d], parts }
+}
+
+/// Rows on their way into lots: by the columns `by`, or by what `look` makes of them.
+struct Sift { to: Lots, by: Vec<u32> = [], look: Vec<X> = [], m: Moment = Moment {}, h: Vec<u64> = [] }
+fn Sift.add(mut s: Sift, mut b: tables.Batch, j: Job) needs { Data } fails { tables.Trouble } {
+    if s.look.is_empty() {
+        s.h = Vec.filled(b.n, SEED)
+        for k in s.by { hash(b.cols[k.to_u64()], mut s.h) }
+    } else {
+        let v = lend(s.look, mut b, j, mut s.m)?
+        let own: Vec<tables.Col> = v.clone()
+        back(s.look, mut v, mut b)
+        widen(mut own, own.len(), b.n)
+        hash_rows(own, b.n, mut s.h)
+    }
+    s.to.add(b, s.h, j)?
+}
+/// Sends a pipe into lots. With `number`, rows get one column more: their place.
+fn Pipe.sift(p: Pipe, move s: Sift, number: bool, j: Job) -> Lots needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let held = LOTS * j.block()
+    j.count(held)
+    let g = Goal { left: std.u64.MAX, sift: [move s], number: if number { .Some(0) } else { .None } }
+    flow(p, j, mut g)?
+    j.let_go(held)
+    for x in move g.sift { let Sift { to, .. } = move x; to.full(j)?; return move to }
+    fail no("INTERNAL Error: no lots")
+}

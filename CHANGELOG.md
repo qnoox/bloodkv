@@ -3,6 +3,7 @@
 ## 0.1.1
 
 - **Scripts that calculate are two to ten times as fast as before.** A loop over three million numbers takes 17 ms instead of 86, and 300,000 `INCR` in one script a little over half the time. [Next to Redis and Valkey](docs/speed.md#where-it-is-slower)
+- **SQL answers questions about more than fits into the memory.** Sorts, groups, `DISTINCT`, joins and windows with `PARTITION BY` go on with encrypted temporary files instead of ending with an error. `sql-temp-size` says how much a question may put there. [How](docs/sql.md#more-than-fits-into-the-memory)
 - **DuckDB files can be changed where they are.** After `ATTACH 'shop.duckdb' (READ_WRITE)`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM`, `CREATE TABLE` and `DROP TABLE` change the file in place, and a crash leaves the old state or the new one. On a server that needs `sql-write yes`. [What works and what does not](docs/formats.md#changing-one-where-it-is)
 - Fixed in DuckDB files: a missing value after a long text could not be read, some files that DuckDB had changed were called damaged, and `COPY ... TO` wrote some that DuckDB 0.9 to 1.0 could not open or whose `TIME WITH TIME ZONE` values it could not read
 - **SQL reads SQLite files:** `SELECT * FROM 'app.sqlite'` and `ATTACH 'app.db'`, also in the browser, on the web and in buckets, with the newest changes from the `-wal` file beside them. `COPY ... TO 'x.sqlite'` without a format is an error now; it used to write CSV into a file of that name. `ATTACH IF NOT EXISTS` of a file no longer fails the second time.

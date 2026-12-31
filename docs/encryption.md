@@ -85,6 +85,8 @@ bloodkv restore s3://my-bucket/kv ./bloodkv-data --encryption-key-file main.key
 
 **`bloodkv export` writes an `.rdb` file, and that is in the clear**, because Redis and Valkey have to be able to read it.
 
+**Temporary files of [SQL](sql.md#more-than-fits-into-the-memory)** are encrypted on every server, also without these settings, with a key that is new for every question and only in the memory.
+
 ## What it does not protect from
 
 - **Somebody who is on the machine while the server runs**, as its user or as root. They can read its memory, ask the same vault, or just ask the server.

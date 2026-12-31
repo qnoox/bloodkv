@@ -11,7 +11,7 @@ fn Load.add(mut l: Load, i: u64, mut b: tables.Batch, j: Job) fails { tables.Tro
 }
 fn pile_up(mut v: Vec<tables.Batch>, mut b: tables.Batch, j: Job) fails { tables.Trouble } {
     if b.n == 0 { return }
-    if v.len() > 0 && v[v.len() - 1].n + b.n <= tables.ROWS && v[v.len() - 1].n < tables.ROWS / 2 { let k = v.len() - 1; if slim(v[k], b) { j.hold(batch_bytes(b))?; append_batch(mut v[k], b); return } }
+    if v.len() > 0 && v[v.len() - 1].n + b.n <= tables.ROWS && v[v.len() - 1].n < tables.ROWS / 2 { let k = v.len() - 1; if slim(v[k], b) { let n = batch_bytes(v[k]) + batch_bytes(b); j.hold(batch_bytes(b))?; append_batch(mut v[k], b); j.let_go(n.saturating_sub(batch_bytes(v[k]))); return } }
     let o = std.mem.replace(mut b, tables.Batch {})
     for c in mut o.cols { tidy(mut c) }
     j.hold(batch_bytes(o))?
@@ -48,9 +48,9 @@ fn in_order(move v: Vec<Load>) -> Vec<tables.Batch> {
 }
 pub fn count_rows(v: [tables.Batch]) -> u64 { let n: u64 = 0; for b in v { n += b.n }; n }
 
-/// Where the rows of `flow` go: into a sink of `Data`, or the first ones into `heap`, or nowhere.
-struct Goal { sink: Option<u64> = .None, skip: u64 = 0, left: u64 = 0, heap: Vec<tables.Batch> = [], total: u64 = 0, must: Vec<(X, str)> = [], never: Vec<(u64, str)> = [] }
-fn Goal.take(mut g: Goal, mut b: tables.Batch, j: Job) -> bool needs { Data } fails { tables.Trouble } {
+/// Where the rows of `flow` go: into a sink of `Data`, or `left` of them into `heap` or what else there is, or nowhere.
+struct Goal { sink: Option<u64> = .None, skip: u64 = 0, left: u64 = 0, heap: Vec<tables.Batch> = [], pile: Vec<Stack> = [], sift: Vec<Sift> = [], meeting: Vec<Meeting> = [], number: Option<i64> = .None, total: u64 = 0, must: Vec<(X, str)> = [], never: Vec<(u64, str)> = [] }
+fn Goal.take(mut g: Goal, mut b: tables.Batch, j: Job) -> bool needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
     if b.n == 0 { return true }
     if g.sink is .Some(s) { for c in mut b.cols { tidy(mut c) }; g.rules(b, j)?; Data.add(s, b)?; g.total += b.n; return true }
     if g.left == 0 { return true }
@@ -60,7 +60,8 @@ fn Goal.take(mut g: Goal, mut b: tables.Batch, j: Job) -> bool needs { Data } fa
     let n = std.num.min(b.n - from, g.left)
     if from > 0 || n < b.n { let rows: Vec<u32> = []; for i in from..from + n { rows.push(i.to_u32()) }; keep_batch(mut b, rows) }
     g.left -= n
-    pile_up(mut g.heap, mut b, j)?
+    if g.number is .Some(x) { let v: Vec<i64> = Vec.filled(b.n, 0); for i in 0..b.n { v[i] = x + i.to_i64() }; g.number = .Some(x + b.n.to_i64()); b.cols.push(tables.Col { type: tables.of(.I64), n: b.n, ints: move v }) }
+    if g.pile.len() > 0 { g.pile[0].add(mut b, j)? } else if g.sift.len() > 0 { g.sift[0].add(mut b, j)? } else if g.meeting.len() > 0 { g.meeting[0].add(mut b, j)? } else { pile_up(mut g.heap, mut b, j)? }
     g.left > 0
 }
 
@@ -348,11 +349,45 @@ fn Pipe.held(p: Pipe) -> u64 { let t: u64 = 0; for b in p.heap { t += batch_byte
 
 /// Everything of a pipe, which is of no use afterwards.
 fn Job.empty(j: Job, move p: Pipe) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
-    if p.src == .Known && p.steps.is_empty() { let Pipe { heap, .. } = move p; return move heap }
+    if p.src == .Known && p.steps.is_empty() && p.disk.is_empty() { let Pipe { heap, .. } = move p; return move heap }
+    let v = collect(p, j)?
+    j.leave(p)
+    v
+}
+/// The same, but `p` stays, although its rows count no more.
+fn Job.taken(j: Job, p: Pipe) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if p.src == .Known && p.steps.is_empty() && p.disk.is_empty() { return p.heap.clone() }
     let v = collect(p, j)?
     j.let_go(p.held())
     v
 }
+/// The same, on the disk if need be.
+fn Job.gathered(mut j: Job, move p: Pipe, types: [tables.Type]) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if p.src == .Known && p.steps.is_empty() { return move p }
+    if j.width > 1 {
+        // Several threads are faster as long as everything fits.
+        let r = j.in_memory { => try { collect(p, j)? } }?
+        if move r is .Some(v) { j.leave(p); return Pipe.known(move v) }
+    }
+    j.cut(move p, types, 0, std.u64.MAX)?
+}
+/// `count` rows from `skip` on.
+fn Job.cut(mut j: Job, move p: Pipe, types: [tables.Type], skip: u64, count: u64) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if count == 0 { j.leave(p); return Pipe {} }
+    let s = Stack { types: types.to_vec() }
+    p.into(mut s, skip, count, j)?
+    j.leave(p)
+    s.done(mut j)?
+}
+fn Pipe.into(p: Pipe, mut s: Stack, skip: u64, count: u64, j: Job) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let g = Goal { skip, left: count, pile: [std.mem.replace(mut s, Stack { types: [] })] }
+    flow(p, j, mut g)?
+    for x in move g.pile { s = move x }
+}
+/// Nobody reads a pipe any more.
+fn Job.leave(j: Job, p: Pipe) needs { Data } { j.let_go(p.held()); p.scrap() }
+fn Pipe.scrap(p: Pipe) needs { Data } { for f in p.files { Data.scrap(f) }; for q in p.pipes { q.scrap() } }
+fn Pipe.rows(p: Pipe) -> u64 { if p.disk.len() > 0 { p.disk[0].n } else { count_rows(p.heap) } }
 
 /// From a plan to a pipe. What needs all rows at once is done here already.
 fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
@@ -369,7 +404,7 @@ fn Job.pipe(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fa
     let q = r?
     j.within.parts = std.num.max(outer.parts, q.parts)
     if q.src == .One && q.steps.is_empty() { j.seen(n, 1) }
-    else if q.src == .Known && q.steps.is_empty() { let all = count_rows(q.heap); let seen = j.rows[at].load(.Relaxed) - had; if all > seen { j.seen(n, all - seen) } }
+    else if q.src == .Known && q.steps.is_empty() { let all = q.rows(); let seen = j.rows[at].load(.Relaxed) - had; if all > seen { j.seen(n, all - seen) } }
     else if q.plan.number != n && !(q.steps.len() > 0 && q.steps[q.steps.len() - 1].plan.number == n) { q.also.push((q.steps.len(), n)) }
     q.into = outer.step
     q
@@ -385,25 +420,34 @@ fn Job.pipe_of(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks }
         .Mine => { let parts = j.store.parts_of(p.table); Pipe { src: .Mine, plan: move p, parts } }
         .Read => {
             let at = j.kept.find_index({ k => k.id == p.table }) ?? fail no("INTERNAL Error: rows that were to be kept are not there")
-            Pipe { src: .Read, keep: at, parts: (j.kept[at].v.len() + PILE - 1) / PILE, plan: move p }
+            Pipe { src: .Read, keep: at, parts: if j.kept[at].disk.len() > 0 { j.kept[at].disk[0].parts() } else { (j.kept[at].v.len() + PILE - 1) / PILE }, plan: move p }
         }
         .Filter | .Project | .Unnest | .Series | .Values => j.step(move p)?
         .Sample => if p.way == "reservoir" { j.reservoir(move p)? } else { j.step(move p)? }
         .Join | .Asof => {
             let side = p.kid(1)
             let kid = p.kid(0)
-            let f = j.fit(p, kid.out, move side)?
+            let r = ready(p, kid.out, move side)?
+            let b = { let q = std.mem.replace(mut r.side, Plan { op: .Empty }); j.pipe(move q)? }
+            let made = j.in_memory { => try { r.f.filled(b, r.seat, r.keys, r.near, r.kinds, j)? } }?
+            let .Some(f) = move made else { return j.join_far(p, move r, move b, move kid)? }
+            j.leave(b)
             if f.n == 0 && (f.how == .Inner || f.how == .Semi || f.how == .Right || f.how == .RightSemi || f.how == .RightAnti) { return Pipe {} }
+            let types = types_of(p.out)
             let q = j.pipe(move kid)?
             let late = f.how == .Right || f.how == .Full || f.how == .RightSemi || f.how == .RightAnti
             q.steps.push(Step { plan: move p, fit: [move f] })
             if !late { return move q }
-            let v = collect(q, j)?
+            if j.width > 1 {
+                let all = j.in_memory { => try { let v = collect(q, j)?; let more = q.steps[q.steps.len() - 1].fit[0].left_over(); for b in more { j.hold(batch_bytes(b))? }; v.append_move(move more); v } }?
+                if move all is .Some(v) { j.leave(q); return Pipe.known(move v) }
+            }
+            let s = Stack { types: move types }
+            q.into(mut s, 0, std.u64.MAX, j)?
             let more = q.steps[q.steps.len() - 1].fit[0].left_over()
-            for b in more { j.hold(batch_bytes(b))? }
-            j.let_go(q.held())
-            v.append_move(move more)
-            Pipe.known(move v)
+            for b in mut more { s.add(mut b, j)? }
+            j.leave(q)
+            s.done(mut j)?
         }
         .Beside => {
             let (a, b) = (p.kid(0), p.kid(1))
@@ -427,9 +471,9 @@ fn Job.pipe_of(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks }
             let kid = p.kid(0)
             let from = seats(kid.out)
             let q = j.pipe(move kid)?
-            let v = q.group(p, from, j)?
-            j.let_go(q.held())
-            Pipe.known(move v)
+            let r = j.in_memory { => try { q.group(p, from, j)? } }?
+            if move r is .Some(v) { j.leave(q); return Pipe.known(move v) }
+            j.group_far(move q, p, from)?
         }
         .Limit => {
             let kid = p.kid(0)
@@ -441,26 +485,24 @@ fn Job.pipe_of(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks }
                 let part = p.size / 100.0 * n.to_f64()
                 return Pipe.known(only_some(Pipe.known(move v), skip, part.to_u64(), j)?)
             }
-            let v = only_some(q, skip, count ?? std.u64.MAX, j)?
-            j.let_go(q.held())
-            Pipe.known(move v)
+            j.cut(move q, types_of(p.out), skip, count ?? std.u64.MAX)?
         }
         .Sort => j.sort(move p)?
         .Pick => j.picked(move p)?
         .Window => j.windows(move p)?
         .Number => {
             let kid = p.kid(0)
+            let types = types_of(kid.out)
+            types.push(tables.of(.I64))
             let q = j.pipe(move kid)?
-            let v = j.empty(move q)?
-            let at: i64 = p.table.to_i64()
-            for b in mut v { let c: Vec<i64> = []; for _ in 0..b.n { c.push(at); at += 1 }; b.cols.push(tables.Col { type: tables.of(.I64), n: b.n, ints: move c }) }
-            Pipe.known(move v)
+            j.numbered(move q, types, p.table.to_i64(), std.u64.MAX)?
         }
         .With => {
             j.enough = if p.kids[0].op == .Loop { enough_of(p.kids[1], p.table) } else { .None }
+            let types = types_of(p.kids[0].out)
             let q = { let k = p.kid(0); j.pipe(move k)? }
-            let v = j.empty(move q)?
-            j.kept.push(Laid { id: p.table, v: move v })
+            let Pipe { heap, disk, .. } = j.gathered(move q, types)?
+            j.kept.push(Laid { id: p.table, v: move heap, disk: move disk })
             let k = p.kid(1)
             j.pipe(move k)?
         }
@@ -533,17 +575,46 @@ fn Job.sort(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } fa
     let kid = p.kid(0)
     let (count, skip) = j.limits(mut p)?
     let (under, by) = with_keys(move kid, p.keys, p.out)
+    let s = Stack { by: by.clone(), types: types_of(under.out), give: .Some(p.out.len()) }
     let q = j.pipe(move under)?
-    let types = types_of(p.out)
-    let heap = if count is .Some(n) && n + skip < 100_000 { best(q, by, n + skip, j)? } else { collect(q, j)? }
-    j.let_go(q.held())
-    let ids = sorted(heap, by, j)?
-    let end = if count is .Some(n) { std.num.min(ids.len(), skip.saturating_add(n)) } else { ids.len() }
-    let v = in_that_order(heap, ids[std.num.min(skip, end)..end], types)
-    for b in heap { j.let_go(batch_bytes(b)) }
-    for b in v { j.hold(batch_bytes(b))? }
-    Pipe.known(move v)
+    let most = count ?? std.u64.MAX
+    if j.width > 1 || skip.saturating_add(most) < 100_000 {
+        // Without the disk, several threads can do it at once, or most rows are thrown away at once.
+        let r = j.in_memory { => try {
+            let heap = if skip.saturating_add(most) < 100_000 { let v = best(q, by, skip + most, j)?; j.let_go(q.held()); v } else { j.taken(q)? }
+            let ids = sorted(heap, by, j)?
+            let end = std.num.min(ids.len(), skip.saturating_add(most))
+            let v = in_that_order(heap, ids[std.num.min(skip, end)..end], types_of(p.out))
+            for b in heap { j.let_go(batch_bytes(b)) }
+            for b in v { j.hold(batch_bytes(b))? }
+            v
+        } }?
+        if move r is .Some(v) { q.scrap(); return Pipe.known(move v) }
+    }
+    q.into(mut s, 0, std.u64.MAX, j)?
+    j.leave(q)
+    s.done_some(skip, most, mut j)?
 }
+
+/// Does something in the memory. Nothing, and it is as if it had not begun, when that is too small and there is the disk.
+fn Job.in_memory<T>(j: Job, f: () -> Result<T, tables.Trouble>) -> Option<T> needs { Data } fails { tables.Trouble } {
+    let was = j.used.load(.Relaxed)
+    let rows = j.counted()
+    j.full.store(false, .Relaxed)
+    match move f() {
+        .Ok(v) => .Some(move v)
+        .Err(e) => {
+            if !j.full.load(.Relaxed) || !j.has_disk()? { fail e.clone() }
+            j.used.store(was, .Relaxed)
+            j.count_again(rows)
+            .None
+        }
+    }
+}
+/// For EXPLAIN ANALYZE, when rows come a second time.
+fn Job.counted(j: Job) -> Vec<u64> { let v: Vec<u64> = []; if j.watch { for i in 0..j.rows.len() { v.push(j.rows[i].load(.Relaxed)) } }; v }
+fn Job.count_again(j: Job, v: [u64]) { for i in 0..v.len() { j.rows[i].store(v[i], .Relaxed) } }
+fn Job.has_disk(j: Job) -> bool needs { Data } fails { tables.Trouble } { if Data.scratch(j.dir, j.most)? is .Some(f) { Data.scrap(f); true } else { false } }
 
 /// The rows that can be among the first `n`: every thread throws away what is behind so many others.
 fn best(p: Pipe, by: [Sorter], n: u64, j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
@@ -625,8 +696,14 @@ fn Job.picked(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } 
     for x in p.xs { keys.push(Key { x: x.clone() }) }
     for k in p.keys { keys.push(k.clone()) }
     let (under, by) = with_keys(move kid, keys, p.out)
+    let slots = under.out.clone()
     let q = j.pipe(move under)?
-    let heap = j.empty(move q)?
+    let r = j.in_memory { => try { pick_first(q, p, by, j)? } }?
+    if move r is .Some(v) { q.scrap(); return Pipe.known(move v) }
+    j.picked_far(move q, p, by, slots)?
+}
+fn pick_first(q: Pipe, p: Plan, by: [Sorter], j: Job) -> Vec<tables.Batch> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let heap = j.taken(q)?
     let n = p.xs.len()
     let ids = sorted(heap, by[n..], j)?
     let types: Vec<tables.Type> = []
@@ -649,7 +726,7 @@ fn Job.picked(mut j: Job, move p: Plan) -> Pipe needs { Data, std.tasks.Tasks } 
     let v = in_that_order(heap, first, types_of(p.out))
     for b in heap { j.let_go(batch_bytes(b)) }
     for b in v { j.hold(batch_bytes(b))? }
-    Pipe.known(move v)
+    v
 }
 
 /// So many rows by chance, each with the same chance.

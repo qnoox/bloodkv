@@ -17,11 +17,14 @@ pub struct Job {
     time: Vec<std.sync.Atomic<i64>> = []
     within: Within = Within {}
     enough: Option<(Plan, u64)> = .None     // for WITH RECURSIVE under a LIMIT: what is done to its rows, and how many are wanted
+    full: std.sync.Atomic<bool>             // something did not fit into the memory
+    dir: Option<str> = .None                // `temp_directory` and `max_temp_directory_size`, when somebody has set them
+    most: Option<u64> = .None
 }
 /// What the pipes below a step took while they were made: time by the clock, time given to steps, and the most parts one of them has.
 pub struct Within { step: u32 = 0, wall: i64 = 0, spent: i64 = 0, parts: u64 = 0 }
 /// Rows that several steps read: a CTE, or the outer side of a query that has been turned into a join.
-pub struct Laid { id: u64, v: Vec<tables.Batch> }
+pub struct Laid { id: u64, v: Vec<tables.Batch>, disk: Vec<Disk> = [] }
 
 /// What each thread has for itself.
 pub struct Hand { m: Moment, step: u32 = 0, since: i64 = 0 }
@@ -40,14 +43,25 @@ fn Hand.turn(mut h: Hand, j: Job, to: u32) -> u32 needs { Data } {
 }
 fn Job.seen(j: Job, step: u32, n: u64) { if j.watch && step.to_u64() < j.rows.len() { let _ = j.rows[step.to_u64()].fetch_add(n, .Relaxed) } }
 
-fn bytes_text(n: u64) -> str { let x = n.to_f64(); let i: u64 = 0; while x >= 1024.0 && i < 4 { x = x / 1024.0; i += 1 }; let t = (x * 10.0).round().to_u64(); "${t / 10}.${t % 10} ${["bytes", "KiB", "MiB", "GiB", "TiB"][i]}" }
+pub fn bytes_text(n: u64) -> str { let x = n.to_f64(); let i: u64 = 0; while x >= 1024.0 && i < 4 { x = x / 1024.0; i += 1 }; let t = (x * 10.0).round().to_u64(); "${t / 10}.${t % 10} ${["bytes", "KiB", "MiB", "GiB", "TiB"][i]}" }
 
-/// Says that so many bytes more are held. What does not fit would have to go to a disk from here on, by whoever asks.
+/// Says that so many bytes more are held. What does not fit has to go to a disk from here on, by whoever asks: `full` tells them why it failed.
 pub fn Job.hold(j: Job, n: u64) fails { tables.Trouble } {
     let was = std.num.max(j.used.fetch_add(n.to_i64(), .Relaxed), 0).to_u64()
-    if was.saturating_add(n) > j.max { fail no("Out of Memory Error: failed to allocate data of size ${bytes_text(n)} (${bytes_text(was)}/${bytes_text(j.max)} used)") }
+    if was.saturating_add(n) > j.max { j.full.store(true, .Relaxed); fail j.too_much(n, was) }
 }
+fn Job.too_much(j: Job, n: u64, was: u64) -> tables.Trouble { no("Out of Memory Error: failed to allocate data of size ${bytes_text(n)} (${bytes_text(was)}/${bytes_text(j.max)} used)") }
 pub fn Job.let_go(j: Job, n: u64) { let _ = j.used.fetch_sub(n.to_i64(), .Relaxed) }
+/// The same as `hold` for whoever can do without: the answer is whether it fits, and otherwise nothing has happened.
+fn Job.fits(j: Job, n: u64) -> bool { let was = std.num.max(j.used.fetch_add(n.to_i64(), .Relaxed), 0).to_u64(); if was.saturating_add(n) > j.max { j.let_go(n); return false }; true }
+/// For what has to be, whether it fits or not. It is never more than `little`.
+fn Job.count(j: Job, n: u64) { let _ = j.used.fetch_add(n.to_i64(), .Relaxed) }
+fn Job.room(j: Job) -> u64 { j.max.saturating_sub(std.num.max(j.used.load(.Relaxed), 0).to_u64()) }
+fn Job.little(j: Job) -> u64 { std.num.max(std.num.min(j.max / 16, 64 << 20), 1 << 17) }
+/// Whoever goes on with the disk needs some room for that, also when others have taken nearly everything. What this answers is to be counted again afterwards.
+fn Job.borrow(j: Job) -> u64 { let n = (j.max / 8).saturating_sub(j.room()); j.let_go(n); n }
+/// A file for what is too much, or the complaint that `n` bytes are.
+fn Job.scratch(j: Job, n: u64) -> u64 needs { Data } fails { tables.Trouble } { Data.scratch(j.dir, j.most)? ?? fail j.too_much(n, std.num.max(j.used.load(.Relaxed), 0).to_u64()) }
 
 /// Ends the work when nobody wants it any more.
 pub fn alive() needs { Data } fails { tables.Trouble } { if Data.stop() is .Some(m) { fail no(m) } }
@@ -62,6 +76,8 @@ pub struct Pipe {
     steps: Vec<Step> = []
     into: u32 = 0                   // the step that takes what comes out, for EXPLAIN ANALYZE
     also: Vec<(u64, u32)> = []      // steps with nothing to do that count the rows before step .0
+    disk: Vec<Disk> = []            // for Known: the rows are there, and not in `heap`
+    files: Vec<u64> = []            // which nobody else reads
 }
 pub struct Step { plan: Plan, fit: Vec<Fit> = [], seats: Vec<u32> = [] }
 
@@ -85,12 +101,17 @@ pub fn Pipe.part(p: Pipe, i: u64, j: Job, mut h: Hand, out: (mut tables.Batch, m
     match p.src {
         .One => { if i > 0 { return true }; let b = tables.Batch { n: 1 }; p.pass(0, mut b, j, mut h, out)? }
         .Known => {
+            if p.disk.len() > 0 { return p.disk[0].part(i, j, mut h, { mut b, mut h => try p.pass(0, mut b, j, mut h, out) })? }
             for k in i * PILE..std.num.min((i + 1) * PILE, p.heap.len()) { alive()?; let b = p.heap[k].clone(); if !p.pass(0, mut b, j, mut h, out)? { return false } }
             true
         }
         .Read => {
             let v = j.kept[p.keep].v
             h.turn(j, p.plan.number)
+            if j.kept[p.keep].disk.len() > 0 {
+                let at: Vec<u32> = [c.to_u32() for c in p.plan.want]
+                return j.kept[p.keep].disk[0].part(i, j, mut h, { mut b, mut h => choose_cols(mut b, at); j.seen(p.plan.number, b.n); try p.pass(0, mut b, j, mut h, out) })?
+            }
             for k in i * PILE..std.num.min((i + 1) * PILE, v.len()) {
                 alive()?
                 let b = tables.Batch { n: v[k].n }

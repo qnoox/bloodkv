@@ -145,13 +145,22 @@ By default a server answers questions about keys, and nothing else: no files, no
 | `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets, and `ATTACH ... (READ_WRITE)` change the DuckDB files in that folder |
 | `sql-timeout` | 30000 | Milliseconds until a question is stopped |
 | `sql-memory` | 1 GB | What a question may take: the keys that it looks at, and what it has to hold at once for joins, sorts, groups and tables. A client can choose less with `SET memory_limit`, not more |
+| `sql-temp-size` | 4 GB | What a question may put into temporary files when its memory is not enough. 0 is off. At most four questions run at once |
 | `sql-rows` | 1000000 | The longest answer |
 
 A user sees the keys that their [ACL](https://valkey.io/topics/acl/) lets them read, and a question about others is refused. Without the right to run `SQL` there are no answers at all.
 
 To change a table, a user needs the right to read and to write its key, and to run `@write` commands. Agents, dashboards and questions with `"readonly": true` only read.
 
-A question that needs more memory ends with `Out of Memory Error`, and nothing else happens: BloodKV does not go on with files on the disk, as DuckDB does. On the command line it may take four fifths of the memory that there is, in the browser 2 GB.
+### More than fits into the memory
+
+Sorts, groups, `DISTINCT`, joins and window functions with `PARTITION BY` that need more memory go on with files on the disk. The answer is the same, it only takes longer. Everything in the files is encrypted with a key that is only in the memory, and they are gone when the question ends, however it ends.
+
+- **A server** has them in the folder `sql-temp` of its data, up to `sql-temp-size` for a question.
+- **On the command line** a question may take four fifths of the memory that there is, and the files are where the system wants temporary files. `SET temp_directory = '/mnt/big'` chooses another folder, `''` none, and `SET max_temp_directory_size = '50GB'` sets a limit.
+- **In the browser** there are no such files: a question that needs more than 2 GB ends with `Out of Memory Error`.
+
+The same error comes when the limit for the files is reached, and for what has to be in the memory in one piece: a single list or text that is too large, a window function without `PARTITION BY` or with nearly all rows in one part, an `ASOF` join with nearly all rows under one key, recursion, and the tables that a question creates.
 
 ## Why a question takes long
 
@@ -228,7 +237,7 @@ Filters and the range are part of the board: they are there after a reload, in *
 - `hash(x)` gives other numbers, `version()` says BloodKV, and `current_setting` always gives text. `random()` and `uuid()` are not for secrets.
 - The format of `strftime` and `strptime` and separators may be columns, not only constants.
 - `avg` of intervals spreads the last microseconds, too. Which of several equal rows `arg_max(x, y, n)` takes can differ, and so can the order that `list_distinct` gives.
-- `memory_limit` ends a question instead of using the disk. `EXPLAIN ANALYZE` works for questions only, not for `INSERT`, `UPDATE`, `DELETE` and `MERGE`.
+- `EXPLAIN ANALYZE` works for questions only, not for `INSERT`, `UPDATE`, `DELETE` and `MERGE`.
 - A `TIMESTAMPTZ` in an answer is in UTC. As a text it is in the zone of `SET TimeZone`.
 - Collations are `NOCASE` and `NOACCENT`. What has to be unique is compared without them.
 - `UPDATE ... FROM ... RETURNING` gives one row for each row that was changed. The order of rows after an `UPDATE` can differ, as long as nobody asks for one.

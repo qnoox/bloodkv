@@ -209,6 +209,44 @@ def test_nobody_waits():
         assert time.time() - start < 5, time.time() - start
 
 
+def test_more_than_fits_into_the_memory():
+    """It goes to files that nobody can find, and nobody can read."""
+    d = tempfile.mkdtemp(prefix="bloodkv-test-")
+    temp = os.path.join(d, "sql-temp")
+    os.mkdir(temp)
+    for x in ("bloodkv-sql-12.tmp", "mine.txt"):
+        with open(os.path.join(temp, x), "w") as f: f.write("x")
+    held = lambda s: [x for x in os.scandir("/proc/%d/fd" % s.p.pid) if "bloodkv-sql-" in os.readlink(x.path)] if os.path.isdir("/proc/self/fd") else []
+    with Server("--sql-memory", "20mb", "--sql-timeout", "60000", dir=d) as s:
+        eq(os.listdir(temp), ["mine.txt"])                                      # what a crash has left is gone
+        c = s.conn(timeout=60)
+        marked = "(SELECT range i, 'MARK' || (range * 7919) % 1000003 t FROM range(1000000))"
+        rows = sorted((["MARK%d" % (i * 7919 % 1000003), i] for i in range(1000000)))[500000:500002]
+        eq(ask(c, "SELECT t, i FROM %s ORDER BY t, i LIMIT 2 OFFSET 500000" % marked), rows)
+        eq(ask(c, "SELECT count(*), sum(n) FROM (SELECT t, count(*) n FROM %s GROUP BY t)" % marked)[0][0], 1000000)
+        eq(ask(c, "SELECT count(*) FROM %s a JOIN %s b USING (t)" % (marked, marked)), [[1000000]])
+        eq((held(s), os.listdir(temp)), ([], ["mine.txt"]))
+        # Nobody can choose another folder, nor more than there is.
+        other = tempfile.mkdtemp(prefix="bloodkv-test-")
+        eq(ask(c, "SET temp_directory = '%s'; SET max_temp_directory_size = '1TB'; SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % (other, marked)), [[1000000]])
+        eq(os.listdir(other), []); os.rmdir(other)
+        fails(c.call("SQL", "SET temp_directory = ''; SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % marked), "ERR Out of Memory Error: failed to allocate")
+        c.call("CONFIG", "SET", "sql-temp-size", "1mb")
+        fails(c.call("SQL", "SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % marked), "ERR Out of Memory Error: failed to offload")
+        eq((held(s), ask(c, "SELECT 1")), ([], [[1]]))
+        c.call("CONFIG", "SET", "sql-temp-size", "1gb")
+        # Who leaves takes the files along. While they are there, nothing in them can be read.
+        x = s.conn(); x.send("SQL", "SELECT count(*) FROM (SELECT DISTINCT a.t, b.range FROM %s a, range(50) b)" % marked)
+        if os.path.isdir("/proc/self/fd"):
+            until(lambda: any(os.stat(f.path).st_size > 5000000 for f in held(s)))
+            for f in held(s):
+                with open(f.path, "rb") as g: eq(b"MARK" in g.read(5000000), False)
+            eq(os.stat(held(s)[0].path).st_mode & 0o777, 0o600)
+        x.close()
+        until(lambda: not held(s))
+        eq(os.listdir(temp), ["mine.txt"])
+
+
 def test_what_a_server_allows():
     d = folder()
     with Server() as s:
@@ -228,6 +266,7 @@ def test_what_a_server_allows():
         c.call("CONFIG", "SET", "sql-timeout", 200); t = time.time(); fails(c.call("SQL", "SELECT count(*) FROM range(1000000000) a, range(1000) b WHERE a.range % 7 = b.range"), "ERR INTERRUPT"); assert time.time() - t < 5
         c.call("CONFIG", "SET", "sql-timeout", 20000); c.call("CONFIG", "SET", "sql-memory", "20mb")
         big = "SELECT count(*) FROM (SELECT DISTINCT range FROM range(5000000))"
+        eq(ask(c, big), [[5000000]]); c.call("CONFIG", "SET", "sql-temp-size", 0)
         fails(c.call("SQL", big), "ERR Out of Memory Error"); fails(c.call("SQL", "SET memory_limit = '1GB'; " + big), "ERR Permission Error: a question may take 20.0 MiB")
         eq(ask(c, "SET memory_limit = '10MB'; SELECT current_setting('memory_limit')"), [["9.5 MiB"]]); eq(ask(c, "SELECT count(*) FROM range(5000000)"), [[5000000]])
         c.call("CONFIG", "SET", "sql-memory", 100); fails(c.call("SQL", "SELECT * FROM hashes('*')"), "ERR Out of Memory Error")

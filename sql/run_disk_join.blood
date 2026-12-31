@@ -1,0 +1,209 @@
+/// Joins with more rows on the side that is kept than fit into the memory: both sides are divided into lots by the hash of
+/// their keys, and only rows of the same lot can meet. The place of each row that looks goes along, so that at the end
+/// everything is in the order in which it would have come without all this.
+///
+/// Where that does not help, because too many rows have the same key or there is none, the side that is kept comes in pieces,
+/// and the rows of the other side go through them one after the other. A note for each row says what it has met so far.
+namespace sql
+
+struct Task { node: Plan, r: Ready, kinds: Vec<tables.Type>, divided: bool, late: bool, own: u64, width: u64 }      // `own`: so many columns are the answer; `width`: so many has the side that looks
+
+/// What becomes of the rows that come out of a join.
+@derive(Copy, Eq) enum Phase {
+    Lot         // they are the answer, and at their end is their place
+    Piece       // the same, and then which row of the lot it was
+    Mark        // only which row, and whether it is among those
+    Rest        // rows that look, with their place and their number: those that nobody has met yet, or had to
+}
+struct Meeting { turn: Phase, how: Meet, own: u64, loose: bool = false, seen: Vec<u8> = [], out: Vec<(bool, u32)> = [], types: Vec<tables.Type> = [], to: Vec<Stack> }
+const NO: u8 = 0
+const UNKNOWN: u8 = 1
+const YES: u8 = 2
+
+fn is_late(how: Meet) -> bool { how == .Right || how == .Full || how == .RightSemi || how == .RightAnti }
+
+fn Meeting.add(mut m: Meeting, mut b: tables.Batch, j: Job) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    match m.turn {
+        .Lot => {
+            if m.how == .Mark { b.cols.swap(m.own - 1, m.own) }
+            b.cols.truncate(m.own + 1)
+        }
+        .Piece => {
+            let rows: Vec<u32> = []
+            let last = b.cols.len() - 1
+            for i in 0..b.n {
+                let x = b.cols[last].ints[i].to_u64()
+                if m.how == .Single && m.seen[x] == YES { if m.loose { continue }; fail more_than_one() }
+                m.seen[x] = YES
+                rows.push(i.to_u32())
+            }
+            b.cols.truncate(m.own + 1)
+            if rows.len() < b.n { keep_batch(mut b, rows) }
+        }
+        .Mark => { for i in 0..b.n { let x = b.cols[0].ints[i].to_u64(); m.seen[x] = std.num.max(m.seen[x], if b.cols[1].is_null(i) { UNKNOWN } else if b.cols[1].ints[i] != 0 { YES } else { NO }) }; return }
+        .Rest => {
+            let rows: Vec<u32> = []
+            let number: view tables.Col = b.cols[b.cols.len() - 1]
+            for i in 0..b.n { let x = m.seen[number.ints[i].to_u64()]; if m.how == .Mark || (x == YES) == (m.how == .Semi) { rows.push(i.to_u32()) } }
+            if rows.is_empty() { return }
+            let o = tables.Batch { n: rows.len() }
+            for k in 0..m.out.len() { o.cols.push(if m.out[k].0 { no_values(m.types[k].clone(), rows.len()) } else { some_rows(b.cols[m.out[k].1.to_u64()], rows) }) }
+            if m.how == .Mark {
+                let c = tables.Col { type: tables.of(.Bool), n: rows.len(), ints: Vec.filled(rows.len(), 0) }
+                for i in 0..rows.len() { let x = m.seen[number.ints[i].to_u64()]; if x == YES { c.ints[i] = 1 } else if x == UNKNOWN { c.mark(i) } }
+                o.cols.push(move c)
+            }
+            o.cols.push(some_rows(b.cols[b.cols.len() - 2], rows))
+            b = move o
+        }
+    }
+    m.to[0].add(mut b, j)?
+}
+
+/// Rows without a partner come behind all others.
+const BEHIND: i64 = 0x4000_0000_0000_0000
+
+fn Job.join_far(mut j: Job, node: Plan, move r: Ready, move b: Pipe, move kid: Plan) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let lent = j.borrow()
+    let place = tables.of(.I64)
+    let left = types_of(kid.out)
+    let a = j.pipe(move kid)?
+    let late = is_late(r.f.how)
+    let divided = r.keys > 0 && !r.f.naked
+    for x in r.f.look { if !x.fixed() { divided = false } }
+    let types: Vec<tables.Type> = std.slice.to_vec(r.f.types[0..r.f.out.len()])
+    if r.f.how == .Mark { types.push(tables.of(.Bool)) }
+    let own = types.len()
+    types.push(place.clone())
+    let kinds = r.kinds.clone()
+    kinds.push(place.clone())
+    let width = left.len()
+    left.push(place.clone())
+    let look = std.slice.to_vec(r.f.look[0..if divided { r.keys } else { 0 }])
+    let by = std.slice.to_vec(r.seat[0..if divided { r.keys } else { 0 }])
+    let bl = b.sift(Sift { to: Lots.new(kinds, 0, j)?, by }, true, j)?
+    j.leave(b)
+    let al = a.sift(Sift { to: Lots.new(left, 0, j)?, look: move look, m: j.moment.clone() }, true, j)?
+    j.leave(a)
+    let t = Task { node: Plan { op: node.op, how: node.how, number: node.number }, r: move r, kinds: move kinds, divided, late, own, width }
+    let out = Stack { by: [Sorter { col: own }], types: move types, give: .Some(own), most: j.room() / 4 }
+    j.meet(t, bl, al, mut out)?
+    j.count(lent)
+    out.done(mut j)?
+}
+
+/// Lot after lot.
+fn Job.meet(mut j: Job, t: Task, bl: Lots, al: Lots, mut out: Stack) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let how = t.r.f.how
+    for q in 0..LOTS {
+        let (kept, looking) = (bl.v[q].n, al.v[q].n)
+        if (looking == 0 && (!t.late || kept == 0)) || (kept == 0 && (how == .Inner || how == .Semi || how == .Right || how == .RightSemi || how == .RightAnti)) { continue }
+        alive()?
+        let g = t.r.f.blank()
+        g.types = std.slice.to_vec(g.types[0..g.out.len()])
+        g.out.push((false, t.width.to_u32()))
+        g.types.push(tables.of(.I64))
+        if t.late { g.out.push((true, t.kinds.len().to_u32() - 1)); g.types.push(tables.of(.I64)) }
+        let b = bl.pipe(q)
+        let r = j.in_memory { => try { g.filled(b, t.r.seat, t.r.keys, t.r.near, t.kinds, j)? } }?
+        if r.is_none() && out.held > 0 { out.flush(j)?; r = j.in_memory { => try { g.filled(b, t.r.seat, t.r.keys, t.r.near, t.kinds, j)? } }? }
+        let divide = t.divided && bl.v[q].mixed && bl.level < DEEP
+        // The nearest row can only be found among all.
+        if r.is_none() && !divide && g.asof { r = .Some(g.filled(b, t.r.seat, t.r.keys, t.r.near, t.kinds, j)?) }
+        let a = al.pipe(q)
+        if move r is .Some(f) { j.through(t, move f, move a, Meeting { turn: .Lot, how, own: t.own, to: [] }, mut out)?; continue }
+        if divide {
+            let x = b.sift(Sift { to: Lots.new(bl.types, bl.level + 1, j)?, by: std.slice.to_vec(t.r.seat[0..t.r.keys]) }, false, j)?
+            let y = a.sift(Sift { to: Lots.new(al.types, al.level + 1, j)?, look: std.slice.to_vec(t.r.f.look[0..t.r.keys]), m: j.moment.clone() }, false, j)?
+            j.meet(t, x, y, mut out)?
+            continue
+        }
+        j.piecemeal(t, bl.v[q], al, q, mut out)?
+    }
+    Data.scrap(bl.file)
+    Data.scrap(al.file)
+}
+
+/// Rows that look go through those that are kept. Answers the notes about them.
+fn Job.through(j: Job, t: Task, move f: Fit, move a: Pipe, move m: Meeting, mut out: Stack) -> Vec<u8> needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    a.steps.push(Step { plan: t.node.clone(), fit: [move f] })
+    m.to.push(std.mem.replace(mut out, Stack { types: [] }))
+    let g = Goal { left: std.u64.MAX, meeting: [move m] }
+    flow(a, j, mut g)?
+    let seen: Vec<u8> = []
+    for x in move g.meeting { let Meeting { to, seen: s, .. } = move x; seen = move s; for y in move to { out = move y } }
+    if t.late {
+        let more = a.steps[0].fit[0].left_over()
+        for b in mut more {
+            // Where the place of the other side would be is that of the own.
+            let own = std.mem.replace(mut b.cols[t.own + 1], tables.Col { type: tables.of(.Nothing) })
+            for x in mut own.ints { x += BEHIND }
+            b.cols.truncate(t.own)
+            b.cols.push(move own)
+            out.add(mut b, j)?
+        }
+    }
+    j.let_go(a.held())
+    seen
+}
+
+/// One lot whose side that is kept is too large, whatever is done: a piece of it at a time.
+fn Job.piecemeal(mut j: Job, t: Task, l: Lot, al: Lots, q: u64, mut out: Stack) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let how = t.r.f.how
+    let b = reading(t.kinds, l.slabs, l.n)
+    if t.r.near.len() > 0 {
+        // Then they come in that order, and so do the pieces.
+        let s = Stack { by: [Sorter { col: t.r.seat[t.r.keys].to_u64() }], types: t.kinds.clone(), most: j.room() / 2 }
+        b.into(mut s, 0, std.u64.MAX, j)?
+        let p = s.done(mut j)?
+        let d = Stack { types: t.kinds.clone(), most: 0 }
+        p.into(mut d, 0, std.u64.MAX, j)?
+        j.leave(p)
+        d.flush(j)?
+        b = d.done(mut j)?
+    }
+    let a = al.pipe(q)
+    let at: u64 = 0
+    for s in a.disk[0].slabs { a.disk[0].before.push(at); at += s.n.to_u64() }
+    let seen: Vec<u8> = Vec.filled(at, NO)
+    j.count(at)
+    let marks = how == .Semi || how == .Anti || how == .Mark
+    let g = t.r.f.blank()
+    g.how = if marks { .Mark } else if how == .Left || how == .Single { .Inner } else if how == .Full { .Right } else { how }
+    let number = (false, t.width.to_u32() + 1)
+    if marks { g.out = [number]; g.types = [tables.of(.I64)] } else {
+        g.out.push((false, t.width.to_u32()))
+        g.types.push(tables.of(.I64))
+        if t.late { g.out.push((true, t.kinds.len().to_u32() - 1)); g.types.push(tables.of(.I64)) }
+        g.out.push(number)
+        g.types.push(tables.of(.I64))
+    }
+    let slabs = std.slice.to_vec(b.disk[0].slabs)
+    let from: u64 = 0
+    let least: u64 = std.u64.MAX
+    while from < slabs.len() {
+        alive()?
+        // What `keep` takes, and the sorting.
+        let (to, need, n) = (from, 0u64, 0u64)
+        let room = j.room() * 3 / 4
+        while to < slabs.len() && (to == from || (to - from < least && need + slabs[to].bytes * 2 + slabs[to].n.to_u64() * 100 < room)) { need += slabs[to].bytes * 2 + slabs[to].n.to_u64() * 100; n += slabs[to].n.to_u64(); to += 1 }
+        let p = reading(t.kinds, slabs[from..to], n)
+        let r = j.in_memory { => try { g.filled(p, t.r.seat, t.r.keys, t.r.near, t.kinds, j)? } }?
+        if r.is_none() && out.held > 0 { out.flush(j)?; continue }
+        if r.is_none() && to - from > 1 { least = (to - from) / 2; continue }
+        let f = move r ?? g.filled(p, t.r.seat, t.r.keys, t.r.near, t.kinds, j)?
+        let m = Meeting { turn: if marks { .Mark } else { .Piece }, how, own: t.own, loose: t.r.f.loose, seen: std.mem.replace(mut seen, []), to: [] }
+        seen = j.through(t, move f, reading_on(a), move m, mut out)?
+        from = to
+    }
+    if how != .Inner && how != .Right && how != .RightSemi && how != .RightAnti {
+        let m = Meeting { turn: .Rest, how, own: t.own, seen: move seen, out: t.r.f.out.clone(), types: t.r.f.types.clone(), to: [std.mem.replace(mut out, Stack { types: [] })] }
+        let g = Goal { left: std.u64.MAX, meeting: [move m] }
+        flow(a, j, mut g)?
+        for x in move g.meeting { for y in move x.to { out = move y } }
+    }
+    j.leave(b)
+    j.let_go(at)
+}
+/// The same rows once more.
+fn reading_on(p: Pipe) -> Pipe { let d = p.disk[0]; let q = reading(d.types, d.slabs, d.n); q.disk[0].before = d.before.clone(); q }
