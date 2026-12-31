@@ -46,7 +46,7 @@ const TABLE = {
   "no pattern": [[300, "<uuid>", "*"], [300, "<hex32>", "*"], [90, "<int>", "*"], [90, "<word>", "*"]],
   "other alphabets": [[200, "用户:<int>", "用户:*"], [200, "用户:<int>:购物车", "用户:*:购物车"], [200, "город:<я>", "город:*"], [200, "店舗:<日>", "店舗:*"], [60, "مستخدم:<int>", "مستخدم:*"], [30, "Straße_<int>", "Straße_*"], [30, "🛒:<int>", "🛒:*"], ...["٤٢", "١٧", "٩٩"].map((x) => [1, "صفحة:" + x, "صفحة:*"])],
   // As SQL shows bytes that are no text.
-  "binary names": [[90, "sess:\\xFF\\x3A<any6>", "sess:*"], [90, "sess:<any2>\\xFE\\x31", "sess:*"], [20, "bits:\0\x01<any3>", "bits:*"], [30, "\\xAC\\xED\\x00\\x05t\\x00", "*"]],
+  "binary names": [[90, "s\\x65\\x73\\x73\\x3A\\xFF\\x3A<any6>", "sess:*"], [90, "sess:<any2>\\xFE\\x31", "sess:*"], [20, "bits:\0\x01<any3>", "bits:*"], [30, "\\xAC\\xED\\x00\\x05t\\x00", "*"]],
   "what a pattern means": [[30, "odd*<int>", "odd**"], [30, "odd?<int>", "odd?*"], [30, "odd[1]<int>", "odd[1]*"], [30, "it's:<int>", "it's:*"], [30, "back\\slash:<int>", "back\\slash:*"], [30, "<img src=x onerror=alert(<int>)>", "<img src=x onerror=alert(*)>"], ...same("%_%", "'; DROP TABLE keys; --", "new\nline")],
   "very long ones": [[30, "blob:" + "x".repeat(400) + "<int>", "blob:" + "x".repeat(400) + "*"], [30, "z".repeat(320) + "<word>", "z".repeat(320) + "*"]],
 };

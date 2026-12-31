@@ -40,7 +40,7 @@ function by_chance(t) {
   return (t.length >= 12 && runs > 1 && turns(t) >= 0.25) || (t.length >= 20 && turns(t) >= 0.3 && (runs > 0) + (t.match(/[A-Z]{2,}/g)?.length || 0) > 1);
 }
 /** One place of a name with a mark for every number and every id. The numbers go to `nums`: one that is always the same stays as it is. */
-function marked(t, nums) {
+function masked(t, nums) {
   // Ids that may have - and _ in them, behind words that do not belong to them.
   const long = /^((?:(?:[A-Z]?[a-z]{2,}|[A-Z]{3,})[-_])*)([\w-]{16,})={0,2}$/.exec(t);
   if (long && /[a-z]/.test(long[2]) && /[A-Z]/.test(long[2]) && turns(long[2]) >= 0.35 && by_chance(long[2])) return long[1] + STAR;
@@ -52,19 +52,24 @@ function marked(t, nums) {
   });
 }
 
+/** SQL shows bytes that are no text as \\xFF, and in such a name also those that are: \\x3A for a colon. This is how it reads. */
+const ODD = /\\x[89A-F][0-9A-F]/;
+const read_odd = (t) => (ODD.test(t) ? t.replace(/\\x([2-7][0-9A-F])/g, (_, h) => String.fromCharCode(parseInt(h, 16))) : t);
+
 const INSIDE = "\x04\x05\x06\x07";
 /** A name as places: what divides it, and the words in between. */
 function places(name) {
+  name = read_odd(name);
   let end = name.length > KIND_LONG ? KIND_LONG : -1;
-  // Bytes that are no text arrive as \xFF. Those before them are part of the same id.
-  const odd = /\\x[0-9A-F]{2}|\uFFFD/.exec(name); if (odd && (end < 0 || odd.index < end)) end = Math.max(...KIND_SPLIT.map((s) => name.lastIndexOf(s, odd.index - 1) + 1));
+  // What stands before bytes that are no text is part of the same id.
+  const odd = /\\x[89A-F][0-9A-F]|\uFFFD/.exec(name); if (odd && (end < 0 || odd.index < end)) end = Math.max(...KIND_SPLIT.map((s) => name.lastIndexOf(s, odd.index - 1) + 1));
   const ctl = /[\0-\x1f\x7f]/.exec(name); if (ctl && (end < 0 || ctl.index < end)) end = ctl.index;
   let t = end < 0 ? name : name.slice(0, end) + STAR;
   if (t.includes("{")) t = t.replace(/\{[^{}]*\}/g, (g) => g.replace(/[:/|.]/g, (s) => INSIDE[KIND_SPLIT.indexOf(s)]));
   t = t.replace(WHOLE, STAR);
   const sep = KIND_SPLIT.find((s) => t.includes(s)) || "", v = sep ? t.split(sep, KIND_DEEP) : [t];
   if (v.length === KIND_DEEP) v[KIND_DEEP - 1] = STAR;
-  return { sep, words: v.map((w) => { const nums = [], m = marked(w.replace(/[\x04-\x07]/g, (c) => KIND_SPLIT[INSIDE.indexOf(c)]), nums); return { text: m.replace(/\0{2,}/g, STAR), nums, size: w.length }; }) };
+  return { sep, words: v.map((w) => { const nums = [], m = masked(w.replace(/[\x04-\x07]/g, (c) => KIND_SPLIT[INSIDE.indexOf(c)]), nums); return { text: m.replace(/\0{2,}/g, STAR), nums, size: w.length }; }) };
 }
 
 // ---- names that begin in the same way, as a tree ----
@@ -134,7 +139,7 @@ function finer_ones(words, seps) {
 // ---- kinds ----
 
 /** The kinds in a list of names, the most frequent first. A kind has the `parts` between its stars, how many of the names are of it (`n`), what divides a name
- *  and was `seen` inside of a star, and `some` of the names. It finds more when the names are all of one type. */
+ *  and was `seen` inside of a star, and `some` of the names. All of them are in `names`. It finds more when the names are all of one type. */
 function kinds_of(names) {
   const roots = new Map(), found = new Map();
   for (const name of names) { const { sep, words } = places(name); if (!roots.has(sep)) roots.set(sep, branch()); grow(roots.get(sep), words, name); }
@@ -145,7 +150,7 @@ function kinds_of(names) {
   const all = new Map();
   for (const [text, v] of found) { const as = begun_alike(text, v), was = all.get(as); if (was) was.push(...v); else all.set(as, v); }
   if (all.size > KIND_MOST) all_the_same(all, names.length);
-  return [...all].map(([text, v]) => { const k = { parts: text.split(STAR), n: v.length, seen: "", some: [] }; look_into(k, v); return k; }).sort((a, b) => b.n - a.n);
+  return [...all].map(([text, v]) => { const k = { parts: text.split(STAR), n: v.length, seen: "", some: [], names: v }; look_into(k, v); return k; }).sort((a, b) => b.n - a.n);
 }
 /** Draws the smallest ones together by how they begin, and what is still too small after that into one. */
 function all_the_same(all, total) {
@@ -161,7 +166,7 @@ function begun_alike(text, names) {
   if (names.length < 8 || !text.includes(STAR)) return text;
   const parts = text.split(STAR), all = with_stars(parts); let common = null;
   for (const n of names) {
-    const v = (all.exec(n) || []).slice(1); if (!v.length) return text;
+    const v = (all.exec(read_odd(n)) || []).slice(1); if (!v.length) return text;
     if (common) common.forEach((c, i) => { let j = 0; while (j < c.length && c[j] === v[i][j]) j++; common[i] = c.slice(0, j); }); else common = v.map((x) => /^\p{Ll}*/u.exec(x)[0]);
     if (common.every((c) => c.length < 3)) return text;
   }
@@ -173,7 +178,8 @@ function look_into(k, names) {
   const all = with_stars(k.parts), seen = new Set(k.seen);
   for (const n of names) {
     if (k.some.length < 20) k.some.push(n);
-    if (seen.size < DIVIDE.length) for (const x of (all.exec(n) || []).slice(1)) for (const s of DIVIDE) if (x.includes(s)) seen.add(s);
+    if (ODD.test(n)) k.odd = true;
+    if (seen.size < DIVIDE.length) for (const x of (all.exec(read_odd(n)) || []).slice(1)) for (const s of DIVIDE) if (x.includes(s)) seen.add(s);
   }
   k.seen = [...seen].join("");
 }
@@ -186,25 +192,27 @@ const kind_glob = (k) => k.glob ?? k.parts.map(lift).join("*");
 const kind_name = (k) => k.glob ?? k.parts.join("*");
 /** What a star of this kind cannot hold: user:* is not meant to be user:1:cart. */
 const barred_in = (k) => [...DIVIDE].filter((s) => !k.seen.includes(s) && k.parts.length > 1);
-/** The names of this kind, as a regular expression that both JavaScript and SQL read. */
-function kind_rule(k) {
+/** The names of this kind, as a regular expression that both JavaScript and SQL read. For SQL, some of the names may not be text as a whole. */
+function kind_rule(k, in_sql) {
   if (k.glob !== undefined) return k.glob.replace(/\\([^])|\[(\^?)((?:\\[^]|[^\]\\])*)\]|([^])/gu, (_, off, not, set, c) => (off ? plainly(off) : set !== undefined ? `[${not}${set.replace(/\\([^])|([^\w-])/gu, (_, a, b) => plainly(a || b).replace("-", "\\-")) || "\\s\\S"}]` : c === "*" ? "[\\s\\S]*" : c === "?" ? "[\\s\\S]" : plainly(c)));
+  if (in_sql && k.odd) return k.parts.map((p) => [...p].map((c) => (c > " " && c <= "~" ? `(?:${plainly(c)}|\\\\x${c.charCodeAt(0).toString(16).toUpperCase()})` : plainly(c))).join("")).join("[\\s\\S]*");
   const no = barred_in(k).join("").replace("-", "\\-"); return k.parts.map(plainly).join(no ? `[^${no}]*` : "[\\s\\S]*");
 }
-const fits_kind = (k, name) => (k.re ||= new RegExp(`^(?:${kind_rule(k)})$`, "u")).test(name);
-/** The most exact ones first: a name belongs to the first that fits. */
-const by_rank = (a, b) => b.parts.join("").length - a.parts.join("").length || a.parts.length - b.parts.length || (kind_glob(a) < kind_glob(b) ? -1 : 1);
+const fits_kind = (k, name) => (k.re ||= new RegExp(`^(?:${kind_rule(k)})$`, "u")).test(k.odd ? read_odd(name) : name);
+/** The most exact ones first, and those that somebody has typed before all others: a name belongs to the first that fits. */
+const by_rank = (a, b) => (b.glob !== undefined) - (a.glob !== undefined) || b.parts.join("").length - a.parts.join("").length || a.parts.length - b.parts.length || (kind_glob(a) < kind_glob(b) ? -1 : 1);
 
+const same_kind = (k) => (k.type || "") + "\n" + kind_glob(k);
 /** Adds kinds that were found later, in names that fitted none. */
 function more_kinds(old, more) {
-  const v = old.map((k) => ({ ...k, re: undefined })), at = new Map(v.map((k) => [kind_glob(k), k]));
-  for (const k of more) { const was = at.get(kind_glob(k)); if (!was) { v.push(k); continue; } was.seen = [...new Set(was.seen + k.seen)].join(""); was.n += k.n; was.some = [...was.some, ...k.some].slice(0, 20); }
+  const v = old.map((k) => ({ ...k, re: undefined })), at = new Map(v.map((k) => [same_kind(k), k]));
+  for (const k of more) { const was = at.get(same_kind(k)); if (!was) { v.push(k); continue; } was.seen = [...new Set(was.seen + k.seen)].join(""); was.n += k.n; was.odd ||= k.odd; was.some = [...was.some, ...k.some].slice(0, 20); }
   return v;
 }
 
 /** What has to stand in a WHERE so that `k` keeps to its own among `others` of the same type, as conditions in SQL. None when the pattern does that already. */
 function only_kind(k, others, all_known = true) {
-  if (k.parts.length < 2) return [];
+  if (k.parts.length < 2 || k.glob !== undefined) return [];
   const glob = new RegExp(`^${k.parts.map(plainly).join("[^]*")}$`, "u"), text = k.parts.join(""), out = [], count = (t, s) => t.split(s).length - 1;
   let near = others.filter((o) => o !== k && kind_glob(o) !== kind_glob(k) && o.some.some((n) => glob.test(n) && !fits_kind(k, n) || glob.test(n) && by_rank(o, k) < 0));
   const lit = (t) => "'" + t.replaceAll("'", "''") + "'";
@@ -216,7 +224,7 @@ function only_kind(k, others, all_known = true) {
     near = near.filter((o) => o.some.some((n) => glob.test(n) && !over(n)));
   }
   const one = near.filter((o) => o.parts.length < 2).map((o) => lit(o.parts[0]));
-  for (const o of near) if (o.parts.length > 1) out.push(`key NOT GLOB ${lit(kind_glob(o))}`);
+  for (const o of near) if (o.parts.length > 1) out.push(o.odd ? `NOT regexp_full_match(key, ${lit(kind_rule(o, true))})` : `key NOT GLOB ${lit(kind_glob(o))}`);
   if (one.length) out.push(one.length === 1 ? `key <> ${one[0]}` : `key NOT IN (${one.join(", ")})`);
   return out;
 }

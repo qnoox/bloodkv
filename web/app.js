@@ -456,6 +456,7 @@ async function ask_open(...cmds) {
 let last = null;
 function show_info(info, deep) {
   const i = read_info(info), t = Date.now();
+  show_origin(i);
   const n = Number(i.total_commands_processed), out = Number(i.total_net_output_bytes);
   let keys = 0; for (const [k, v] of Object.entries(i)) if (/^db\d+$/.test(k)) keys += Number(parts(v).keys);
   const gap = last ? (t - last.t) / 1000 : 0;
@@ -538,6 +539,7 @@ function arrive() {
   if (!/^#(ask|sql|file|key)=/.test(location.hash)) return;
   const x = new URLSearchParams(location.hash.slice(1).replaceAll("+", "%2B"));
   history.replaceState(null, "", "#sql");
+  if (x.get("db")) { state.db = Number(x.get("db")) || 0; keep("db", state.db); }
   if (x.get("key")) { state.auth = "Basic " + btoa("default:" + x.get("key")); keep("auth", state.auth); }
   brought = x;
 }
@@ -568,7 +570,7 @@ $("login").addEventListener("submit", (e) => {
   const bytes = new TextEncoder().encode(`${$("user").value || "default"}:${$("pass").value}`);
   state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); keep("auth", state.auth); go();
 });
-$("leave").addEventListener("click", () => { try { sessionStorage.clear(); localStorage.removeItem("bloodkv.tabs"); localStorage.removeItem("bloodkv.past"); } catch { } location.reload(); });
+$("leave").addEventListener("click", () => { try { sessionStorage.clear(); localStorage.removeItem("bloodkv.tabs"); localStorage.removeItem("bloodkv.past"); localStorage.removeItem("bloodkv.kinds"); } catch { } location.reload(); });
 $("db").addEventListener("change", () => { state.db = Number($("db").value); keep("db", state.db); state.key = null; nothing(); fill($("list")); fill($("list-note")); go(); });
 let soon; $("pattern").addEventListener("input", () => { clearTimeout(soon); soon = setTimeout(safe(() => load_keys()), 200); });
 $("find").addEventListener("submit", (e) => { e.preventDefault(); safe(() => load_keys())(); });
