@@ -1,7 +1,6 @@
 "use strict";
 // The worker of the workbench. SQL runs in here, in build/sql.wasm, packed as sql.lz. Files that were dropped are read piece by piece where they
 // are, and never leave the computer. Only what is about the keys of a server is asked there.
-importScripts("kinds.js");
 const files = new Map();          // name → File
 const out = new TextDecoder(), into = new TextEncoder();
 let m, den, stop, reader, listed = "", server = null;
@@ -221,6 +220,7 @@ const does = {
   async far({ query }) { const d = read(await there(JSON.stringify({ query, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
   /** The kinds of keys among the keys that a question brings, as type, name, bytes and whether they run out. What somebody has typed goes first. */
   async kinds({ query, own }) {
+    if (typeof kinds_of === "undefined") importScripts("kinds.js");
     const all = (await does.far({ query })).rows, facts = new Map(all.map((r) => [r[0] + "\n" + r[1], r])), types = new Map(), typed = own.map(kind_from);
     for (const [t, n] of all) { const k = typed.find((k) => fits_kind(k, n)); if (k) { if (k.some.length < 20) k.some.push(n); continue; } if (types.has(t)) types.get(t).push(n); else types.set(t, [n]); }
     const found = [...types].flatMap(([type, v]) => kinds_of(v).map(({ names, ...k }) => { const f = names.map((n) => facts.get(type + "\n" + n)); return { ...k, type, bytes: f.reduce((s, r) => s + Number(r[2]), 0), out: f.filter((r) => r[3]).length }; }));
