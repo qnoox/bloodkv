@@ -1,4 +1,5 @@
-// The kinds of keys that web/kinds.js finds in names: node kinds.js (run by kinds.py). The formats are those of the libraries as they are published.
+// The kinds of keys that web/kinds.js finds in names: node kinds.js [PORT] (run by kinds.py). The formats are those of the libraries as they are published.
+// With a server, its SQL has to find the same keys for each kind.
 const { kinds_of, kind_name, kind_glob, kind_rule, fits_kind, by_rank, more_kinds, only_kind, kind_from } = require("../../web/kinds.js");
 
 // ---- dice that always fall the same way ----
@@ -80,5 +81,30 @@ quick("hex and colons", () => from("0123456789abcdef::", 250), 150, 4000);
 quick("the same beginning, 300 long", () => "x".repeat(280) + from(LOW, 9));
 quick("control characters", () => from("\0\x01\x02\x03\x04\x05:a1", 12));
 
-if (wrong.length) { console.error(wrong.join("\n")); process.exit(1); }
-console.log(`kinds.js: ok, ${checks} checks`);
+// ---- the question for each kind shows its own keys, and only those ----
+async function on(port) {
+  const s = require("node:net").connect(port, "127.0.0.1"), at = `http://127.0.0.1:${port}/sql`;
+  let got = "", want = 0, done; s.on("data", (d) => { got += d.toString("latin1"); while (want && got.includes("\r\n")) { got = got.slice(got.indexOf("\r\n") + 2); if (!--want) done(); } });
+  const send = (cmds) => new Promise((yes) => { done = yes; want = cmds.length; s.write(Buffer.concat(cmds.flatMap((c) => [Buffer.from(`*${c.length}\r\n`), ...c.flatMap((x) => { const b = Buffer.isBuffer(x) ? x : Buffer.from(x); return [Buffer.from(`$${b.length}\r\n`), b, Buffer.from("\r\n")]; })]))); });
+  const raw = (n) => (/\\x[89A-F][0-9A-F]/.test(n) ? Buffer.concat(n.split(/(\\x[0-9A-F]{2})/).map((x) => (/^\\x[0-9A-F]{2}$/.test(x) ? Buffer.from(x.slice(2), "hex") : Buffer.from(x)))) : n);
+  const ask = async (query) => { const x = await (await fetch(at, { method: "POST", body: JSON.stringify({ query }) })).json(); if (x.error) throw new Error(`${x.error}\n${query}`); return x.result.rows.map((r) => r[0]); };
+  const lit = (t) => "'" + t.replaceAll("'", "''") + "'";
+  for (const [lib, l] of [...rows, ["all at once", app]]) {
+    const names = [...new Set(l.flatMap(([v]) => v))]; await send([["FLUSHALL"], ...names.map((n) => ["SET", raw(n), "1"])]);
+    const all = await ask("SELECT key FROM keys()"), found = kinds_of(all), rank = [...found].sort(by_rank); eq(all.length, names.length, `${lib}: all of them are on the server`);
+    for (const k of found) {
+      const mine = all.filter((n) => rank.find((x) => fits_kind(x, n)) === k).sort(), w = only_kind(k, found);
+      eq((await ask(`SELECT key FROM strings(${lit(kind_glob(k))})${w.length ? ` WHERE ${w.join(" AND ")}` : ""}`)).sort(), mine, `${lib}: the question for ${kind_name(k)} ${w.join(" AND ")}`);
+      eq((await ask(`SELECT key FROM keys() WHERE regexp_full_match(key, ${lit(kind_rule(k, true))})`)).filter((n) => !mine.includes(n)).filter((n) => rank.find((x) => fits_kind(x, n)) === k), [], `${lib}: the rule of ${kind_name(k)}`);
+      eq((await ask(`SELECT key FROM keys() WHERE NOT regexp_full_match(key, ${lit(kind_rule(k, true))})`)).filter((n) => mine.includes(n)), [], `${lib}: the rule of ${kind_name(k)} leaves nothing out`);
+    }
+  }
+  s.end();
+}
+
+// ---- patterns that somebody types ----
+const typed = (glob, name, want) => eq(fits_kind(kind_from(glob), name), want, `${glob} and ${name}`);
+typed("user:*", "user:1:cart", true); typed("user:?", "user:12", false); typed("user:[12]", "user:2", true); typed("user:[^12]", "user:2", false); typed("a\\*b", "a*b", true); typed("a\\*b", "axb", false); typed("a.b", "axb", false); typed("(a|b)*", "a", false); typed("[a-c]x", "bx", true);
+
+const finish = () => { if (wrong.length) { console.error(wrong.slice(0, 20).join("\n")); process.exit(1); } console.log(`kinds.js: ok, ${checks} checks`); };
+if (process.argv[2]) on(process.argv[2]).then(finish, (e) => { console.error(e); process.exit(1); }); else finish();
