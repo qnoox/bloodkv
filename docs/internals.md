@@ -32,6 +32,7 @@ flowchart TB
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
 | [`embedsql/`](../embedsql), [`wasmsql/`](../wasmsql) | SQL as a library next to it | the same |
+| [`alone/`](../alone) | `page` with `live`: SQL for the [page that needs no server](../examples/playground), about the keys that are in it | files, but only in memory; clock |
 
 These limits are not a convention. The compiler refuses code in `engine` that would open a file.
 

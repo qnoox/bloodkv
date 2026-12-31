@@ -1,9 +1,9 @@
 "use strict";
 // The worker of the workbench. SQL runs in here, in build/sql.wasm, packed as sql.lz. Files that were dropped are read piece by piece where they
-// are, and never leave the computer. Only what is about the keys of a server is asked there.
+// are, and never leave the computer. Only what is about the keys of a server is asked there. Without one, the page may have keys itself.
 const files = new Map();          // name → File
 const out = new TextDecoder(), into = new TextEncoder();
-let m, den, stop, reader, listed = "", server = null;
+let m, den, stop, reader, listed = "", server = null, keys = null;
 
 /** Calls the module with some bytes. */
 function lend(x, f) {
@@ -130,7 +130,8 @@ function unpack(d) {
   return to;
 }
 
-async function start({ module, flag }) {
+async function start({ module, flag, port }) {
+  keys = port;
   reader = new FileReaderSync();
   stop = flag && new Int32Array(flag);
   const r = await fetch(module);
@@ -174,11 +175,22 @@ async function hand_on() {
     if (bad?.error) throw new Error(bad.error.replace(/^ERR /, ""));
   }
 }
+/** Gets what these calls show from the keys that are in the page: one look for each time that they are about. The keys lie in another module, which only the page can reach. */
+async function look(calls, then = "") {
+  const checked = (d) => { if (d[0] === 123) throw new Error(JSON.parse(out.decode(d)).error.replace(/^ERR /, "")); return d; };
+  for (let i = 0; i < calls; i++) {
+    const errand = checked(take(lend(then, (p, n) => m.page_errand(den, i, p, n))));
+    if (!errand.length) continue;
+    const got = await new Promise((yes) => { keys.onmessage = ({ data }) => yes(data); keys.postMessage(errand); });
+    checked(take(lend(then, (p, n) => lend(got, (q, k) => m.page_lay(den, i, p, n, q, k)))));
+  }
+}
 /** Tells the module that none of these tables is there. */
 function nothing(tables) {
   const text = "VARCHAR", none = (t) => ({ columns: ["key", "type", "head", "rows", "mark", "data"], types: [text, text, text, "BIGINT", text, text], rows: t.args.map((k) => [k, "none", "", null, null, null]) });
   lend(JSON.stringify({ result: tables.map(none) }), (p, k) => m.page_grant(den, p, k));
 }
+const of_tables = (t) => ["table", "shape", "tables"].includes(t.name);
 const only = (e) => /Permission Error|Catalog Error|Binder Error|IO Error/.test(e);
 
 /** One statement. What is only about keys, or about files of the server, is asked there as a whole. */
@@ -194,9 +206,13 @@ async function ask({ query, params, rows, ms, as_of, here, readonly }) {
       try { await hand_on(); } catch (e) { if (!/^TransactionContext Error: Conflict/.test(e.message) || ++tries > 10) throw e; q = { query, params, rows, ms }; continue; }
       return { ...a, live: asked };
     }
+    if (a.tables && keys) {
+      if (here && !a.tables.every(of_tables)) throw new Error("This is shown when it is run.");
+      await look(a.tables.length, as_of); asked = true; q = { ...q, again: true }; continue;
+    }
     // Where there is no server, there are only the tables that are here.
-    if (a.tables && !server && a.tables.every((t) => ["table", "shape", "tables"].includes(t.name))) { nothing(a.tables); q = { ...q, again: true }; continue; }
-    if (here) throw new Error("This is shown when it is run: it asks the server.");
+    if (a.tables && !server && a.tables.every(of_tables)) { nothing(a.tables); q = { ...q, again: true }; continue; }
+    if (here && server) throw new Error("This is shown when it is run: it asks the server.");
     if (!server) throw new Error(lost ? refused || a.error : "Catalog Error: there is no server here whose keys could be shown");
     if (!asked && !a.stays) {
       asked = true;
@@ -216,8 +232,8 @@ const does = {
   start, ask,
   files({ add = [], drop = [] }) { for (const k of drop) files.delete(k); for (const [k, f] of add) files.set(k, f); return [...files].map(([name, f]) => ({ name, size: f.size })); },
   server(x) { server = x.url ? x : null; },
-  /** Asks the server alone. */
-  async far({ query }) { const d = read(await there(JSON.stringify({ query, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
+  /** Asks the server alone, if there is one. */
+  async far({ query }) { if (!server) return ask({ query, rows: 1e9 }); const d = read(await there(JSON.stringify({ query, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
   /** The kinds of keys among the keys that a question brings, as type, name, bytes and whether they run out. What somebody has typed goes first. */
   async kinds({ query, own }) {
     if (typeof kinds_of === "undefined") importScripts("kinds.js");

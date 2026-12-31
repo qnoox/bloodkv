@@ -1,5 +1,5 @@
 "use strict";
-// The workbench: questions in SQL about dropped files, tables and the keys of this server.
+// The workbench: questions in SQL about dropped files, tables and the keys of this server, or of this page where there is none.
 
 const bench = { alone: self.BLOODKV_ALONE, tabs: [], at: 0, wait: new Map(), no: 0, files: new Map(), tables: [], keys: [], cols: new Map(), past: [], busy: false, open: new Set(["files", "there", "tables", "keys"]) };
 /** What should still be there tomorrow. */
@@ -18,11 +18,11 @@ function engine() {
     if (e !== undefined) p?.no(new Error(e)); else p?.yes(v);
   };
   w.onerror = () => restart();
-  bench.ready = send("start", { module: "sql.lz", flag: bench.flag }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
+  bench.ready = send("start", { module: "sql.lz", flag: bench.flag, port: bench.alone && self.BLOODKV_KEYS() }).then(() => Promise.all([send("server", where()), bench.files.size && send("files", { add: [...bench.files] })]));
   bench.ready.catch(() => { bench.ready = null; });
   return bench.ready;
 }
-function send(what, x) { return new Promise((yes, no) => { const id = ++bench.no; bench.wait.set(id, { yes, no }); bench.worker.postMessage({ id, what, x }); }); }
+function send(what, x) { return new Promise((yes, no) => { const id = ++bench.no; bench.wait.set(id, { yes, no }); bench.worker.postMessage({ id, what, x }, x?.port ? [x.port] : []); }); }
 const call = async (what, x) => { await engine(); return send(what, x); };
 /** After a crash, or when nothing else stops it. Tables that were made in here are lost. */
 function restart(why = "The engine was started again. Tables that were made in this page are gone.") {
@@ -267,11 +267,12 @@ function show_got() {
 }
 const tell = (g, more = "") => { if (g.peek) return void ($("b-state").textContent = g.count < 200 ? `Preview · ${took(g.ms)}` : `Preview · the first ${g.count} rows`); const n = g.shown ?? g.count; $("b-state").textContent = `${n.toLocaleString("en-US")}${n !== g.count ? ` of ${g.count.toLocaleString("en-US")}` : ""} row${n === 1 ? "" : "s"} · ${took(g.ms)}${g.there ? " · from the server" : ""}${more}`; };
 function welcome_sql() {
-  const tries = [...(bench.alone ? [] : [["The keys of this server, by kind", "SELECT type, count(*) AS keys\nFROM keys()\nGROUP BY type\nORDER BY keys DESC;"], ["Hashes as a table", "SELECT *\nFROM hashes('user:*')\nLIMIT 100;"]]), ["What a day looks like", "SELECT h AS hour, round(50 + 40 * sin(h / 3.8), 1) AS visits\nFROM range(24) t(h);"]];
-  return el("div", { class: "hello" }, el("h1", {}, bench.alone ? "Ask your files" : "Ask your files and your keys"),
-    el("p", {}, "Drop files or a folder anywhere on this page: CSV, TSV, JSON, Parquet, Excel, OpenDocument, SQLite or DuckDB. They are read right here, and never leave your computer."),
-    el("p", {}, el("button", { class: "go", onclick: () => $("b-file").click() }, "Open files"), " ", el("button", { onclick: () => $("b-folder").click() }, "Open a folder")),
-    el("h2", {}, "Or try one of these"), el("ul", {}, tries.map(([n, q]) => el("li", {}, el("button", { onclick: () => { add_tab(q, n); ask_all([q.replace(/;$/, "")]); } }, n)))));
+  const here = bench.alone, tries = [[`The keys of this ${here ? "page" : "server"}, by kind`, "SELECT type, count(*) AS keys\nFROM keys()\nGROUP BY type\nORDER BY keys DESC;"], ["Hashes as a table", `SELECT *\nFROM hashes('${here ? "cart" : "user"}:*')\nLIMIT 100;`], ["What a day looks like", "SELECT h AS hour, round(50 + 40 * sin(h / 3.8), 1) AS visits\nFROM range(24) t(h);"]];
+  const files = [el("p", {}, "Drop files or a folder anywhere on this page: CSV, TSV, JSON, Parquet, Excel, OpenDocument, SQLite or DuckDB. They are read right here, and never leave your computer."),
+    el("p", {}, el("button", { class: "go", onclick: () => $("b-file").click() }, "Open files"), " ", el("button", { onclick: () => $("b-folder").click() }, "Open a folder"))];
+  const list = el("ul", {}, tries.map(([n, q]) => el("li", {}, el("button", { onclick: () => { add_tab(q, n); ask_all([q.replace(/;$/, "")]); } }, n))));
+  // Whoever has no server wants to see first what this is. The rest can be below the edge.
+  return el("div", { class: "hello" }, el("h1", {}, "Ask your files and your keys"), here ? [list, files] : [files, el("h2", {}, "Or try one of these"), list]);
 }
 
 const HIGH = 26, CHUNK = 500;
@@ -384,7 +385,7 @@ async function show_tree() {
     group("files", "Files", [...bench.files].filter(([n]) => has(n)).map(([n, x]) => thing(n, quote(n), size(x.size), true)), "Drop some anywhere on this page."),
     !!bench.there?.length && group("there", "Files on the server", bench.there.filter((n) => has(n)).map((n) => thing(n, quote(n), "", true))),
     group("tables", "Tables", bench.tables.filter((t) => has(t.name)).map((t) => thing(t.name, t.from, t.kind, true)), bench.alone || bench.copy ? "CREATE TABLE makes one, for as long as this page is open." : "CREATE TABLE makes one, for as long as this page is open. CREATE TABLE server.name makes one that stays, on the server."),
-    !bench.alone && group("keys", "Keys", [...bench.keys].filter((k) => KEY_CALLS[k.type] && has(k.name)).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1)).slice(0, 200).map((k) => thing(k.name, only_of(k).from, `${type_name(k.type)} · ${k.about ? "≈ " : ""}${short(k.n)}`, true, k)), kinds.at ? "None that SQL can show." : " ",
+    group("keys", "Keys", [...bench.keys].filter((k) => KEY_CALLS[k.type] && has(k.name)).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1)).slice(0, 200).map((k) => thing(k.name, only_of(k).from, `${type_name(k.type)} · ${k.about ? "≈ " : ""}${short(k.n)}`, true, k)), kinds.at ? "None that SQL can show." : " ",
       el("button", { class: "quiet", title: "All kinds of keys, with how many there are and what they take", onclick: (e) => { e.preventDefault(); open_kinds(); } }, "All kinds")),
     group("past", "Earlier questions", bench.past.filter((x) => has(x.query)).slice(0, f ? 100 : 30).map((x) => el("li", {}, el("button", { class: "past", title: x.query, onclick: () => add_tab(x.query + ";") }, x.query.replace(/\s+/g, " ").slice(0, 80)), el("small", {}, `${took(x.ms)} · ${new Date(x.when).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}`))), "Nothing yet."));
 }
@@ -456,9 +457,8 @@ async function look_for_kinds(again) {
   done({ v, seen, ...got });
 }
 async function refresh_keys(again) {
-  if (bench.alone) return;
   try { await look_for_kinds(again === true); } catch (e) { kinds.error = e.message; if (kinds.db !== state.db) kinds.rows = bench.keys = []; kinds_changed(); }
-  if (again === true) return;
+  if (again === true || bench.alone) return;
   // Only there when the server may show a folder (sql-dir).
   try { bench.there = (await call("far", { query: "SELECT file FROM glob('**') LIMIT 2000" })).rows.map((r) => r[0]).filter((n) => KNOWN.test(n)).slice(0, 300); } catch { bench.there = []; }
   show_tree();
@@ -684,7 +684,6 @@ function begin_bench() {
   $("b-run").addEventListener("click", safe(async () => ask_all(await chosen(false))));
   $("b-stop").addEventListener("click", stop_it);
   $("b-tidy").addEventListener("click", safe(tidy_up));
-  $("b-then").parentElement.hidden = !!bench.alone;
   for (const e of ["pointerdown", "focus", "keydown"]) $("b-then").addEventListener(e, thens);
   $("b-live").checked = stored("live", true);
   $("b-live").addEventListener("change", (e) => { store("live", e.target.checked); peek(); });

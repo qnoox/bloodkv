@@ -101,7 +101,7 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await question(`SELECT count(*) AS n, sum(v)::BIGINT + 1 AS s FROM '${far}/quiet/big.csv'`, String(3 * 99999 * 50000 + 1)); // not what is there already
     await question(`SELECT * FROM '${far}/closed/big.csv'`, "does not let pages read it");
     await question(`SELECT * FROM '${far}/parts/none.csv'`, "not found");
-    await question("SELECT * FROM keys()", "there is no server here");
+    await question("SELECT key, type FROM keys()", "mine");
     wrong.splice(0, wrong.length, ...wrong.filter((x) => !/CORS policy|ERR_FAILED|status of 404/.test(x)));
 
     await page.click('a[href="#activity"]');

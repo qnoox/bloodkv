@@ -121,8 +121,17 @@ if (!db("DBSIZE")) for (const cmd of [
   ["LOCK", "deploy", "ann", 600000], ["QPUSH", "mail", '{"to":"ann"}', "PRIORITY", 2], ["QPUSH", "mail", '{"to":"bo"}', "DELAY", 60000],
 ]) { await serve(0, cmd); await pause(4); }
 
-// Nobody answers questions in SQL about keys here: only files, and tables made of them.
-self.BLOODKV_ALONE = true;
+// SQL runs in a worker, in a module of its own. What a question needs of the keys, it says here, and gets a copy of that, all of it from one moment.
+self.BLOODKV_ALONE = true; document.body.classList.add("alone");
+self.BLOODKV_KEYS = () => {
+  const { port1, port2 } = new MessageChannel();
+  port1.onmessage = ({ data }) => {
+    let d;
+    try { db("SELECT", state.db); d = db.serve(data); } catch (e) { d = bytes_of(`-${e.message}`); }
+    port1.postMessage(d, [d.buffer]);
+  };
+  return port2;
+};
 for (const name of ["app", "plot", "board", "note", "kinds", "bench"]) { const s = document.createElement("script"); s.src = `./${name}.js`; s.async = false; document.body.append(s);
   // The page has long been read by now, so the dashboard has to be told when all of it is there.
   if (name === "bench") s.onload = () => window.dispatchEvent(new Event("DOMContentLoaded"));

@@ -101,6 +101,8 @@ export async function open(options = {}) {
   /** All of them as one transaction. */
   db.atomic = (commands) => only(ask([["MULTI"], ...commands, ["EXEC"]], true).at(-1));
   db.raw = raw;
+  /** What SQL in another module wants of the keys, as bytes, and what there is, as bytes. */
+  db.serve = (errand) => { alive(); const out = collect(lend(errand, (p, n) => m.bkv_serve(h, Date.now(), p, n)) >>> 0); if (keeper) keep(); return out; };
   /**
    * A question in SQL, about keys and about files that are handed in: `await db.sql("SELECT * FROM hashes('user:*') WHERE age > ?", [30])`.
    * Resolves to the rows as objects. `options`: `asOf`, `timeout` in ms, `memory` in bytes, `readonly`, and `files`, an object with
@@ -108,8 +110,7 @@ export async function open(options = {}) {
    */
   db.sql = async (query, params, options) => {
     alive();
-    const serve = (errand) => { alive(); const out = collect(lend(errand, (p, n) => m.bkv_serve(h, Date.now(), p, n)) >>> 0); if (keeper) keep(); return out; };
-    return (await import("./bloodkv-sql.mjs")).ask(serve, sql, query, params, options);
+    return (await import("./bloodkv-sql.mjs")).ask(db.serve, sql, query, params, options);
   };
   /** Resolves when everything so far is kept, and throws if that does not work. */
   db.sync = async () => { alive(); if (keeper) await kept(); };

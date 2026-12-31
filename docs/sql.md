@@ -207,6 +207,7 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - **Show it around.** A notebook or a board can be saved as one page that shows the answers as they are now, without a server and without a script. Notebooks also as Markdown or for Jupyter. *A link* carries the question itself: who follows it sees the question, and an answer only if the server lets them.
 - **Save.** The whole answer as CSV, Excel, Parquet or any other format that can be written.
 - **Keys as of.** The same question, about the keys as they were.
+- **Without a server.** The [page that has the whole engine in it](../examples/playground) asks its own keys the same way, as they are and as they were. There, SQL only reads them.
 
 ### Boards that filter
 

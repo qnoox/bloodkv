@@ -1,7 +1,17 @@
 #!/usr/bin/env python3
 """Puts the dashboard (web/) into server/look.blood, so that it is part of the binary."""
-import pathlib, re
+import lzma, pathlib, re, struct, sys
 root = pathlib.Path(__file__).resolve().parent.parent
+
+def packed(raw):
+    """As tightly as it goes. web/engine.js unpacks it."""
+    lz = lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 23, "lc": 4, "lp": 0, "pb": 0}])
+    return lz[:5] + struct.pack("<Q", len(raw)) + lz[13:]
+# For the page that needs no server: `--pack build/sql-alone.wasm sql.lz`, and nothing else.
+if "--pack" in sys.argv:
+    made, to = sys.argv[-2:]
+    pathlib.Path(to).write_bytes(packed(pathlib.Path(made).read_bytes()))
+    raise SystemExit
 files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_BOARD_JS", "board.js"), ("PAGE_NOTE_JS", "note.js"), ("PAGE_KINDS_JS", "kinds.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
 out = ["/// The files of the dashboard. Generated from web/ by tools/gen_web.py; do not edit.", "namespace server", ""]
 
@@ -22,17 +32,13 @@ for name, file in files:
     out.append(f'const {name}: str = r{marks}"{text}"{marks}\n')
 (root / "server" / "look.blood").write_bytes("\n".join(out).encode())
 
-# The module that runs SQL in the page, packed as tightly as it goes: web/engine.js unpacks it. It is too large for the
-# repository, so `make` builds it first; without it the page says so.
-import lzma, struct, sys
+# The module that runs SQL in the page. It is too large for the repository, so `make` builds it first; without it the page says so.
 made = root / "build" / "sql.wasm"
-packed = root / "build" / "sql.lz"
+kept = root / "build" / "sql.lz"
 lz = b""
 if made.exists() and "--without" not in sys.argv:
-    raw = made.read_bytes()
-    lz = lzma.compress(raw, format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 1 << 23, "lc": 4, "lp": 0, "pb": 0}])
-    lz = lz[:5] + struct.pack("<Q", len(raw)) + lz[13:]
-    if not packed.exists() or packed.read_bytes() != lz: packed.write_bytes(lz)
+    lz = packed(made.read_bytes())
+    if not kept.exists() or kept.read_bytes() != lz: kept.write_bytes(lz)
 # Text that takes 7 bits of it with each character. The compiler needs far too much memory for bytes as they are.
 bits = int.from_bytes(lz, "big"); n = -(-len(lz) * 8 // 7); bits <<= n * 7 - len(lz) * 8
 seven = bytearray(n)
