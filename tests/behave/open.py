@@ -576,7 +576,7 @@ def test_too_much(path):
         c.call("FLUSHALL")
         with Copy(str(s), "--maxmemory", "20mb") as o:
             for i in range(400): c.call("SET", "k%d" % i, "x%d" % i * 20_000)
-            until(lambda: "What is here stays" in o.said, 20); assert "it needs more than the 20 MB" in o.info("copy_ended") and " there" not in o.info("copy_ended"), o.said
+            until(lambda: "What is here stays" in o.said, 20); assert "it needs more than the 20 MB" in o.info("copy_ended") and "and uses" not in o.info("copy_ended"), o.said
             assert o.c().call("DBSIZE") > 0
 
 

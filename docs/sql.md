@@ -184,7 +184,7 @@ Nothing is read for this but what the file has written down. What is not known i
 
 The page is part of the binary, and so is the SQL that runs in it. It fetches nothing from anywhere else.
 
-- **Files.** Drop files or a folder, or press *Open*. A file of any size is read piece by piece. The files of the server show up as well if it [may show them](#what-a-server-allows): `bloodkv open sales.csv` shows a file or a folder without a server that runs already, only to you, and keeps nothing.
+- **Files.** Drop files or a folder, or press *Open*. A file of any size is read piece by piece. The files of the server show up as well if it [may show them](#what-a-server-allows): `bloodkv open sales.csv` shows a file or a folder without a server that runs already, only to you, and keeps nothing. With the address of a Redis or Valkey server it shows [a copy of what is there](open.md).
 - **Editor.** Ctrl or ⌘ and Enter runs the statement at the cursor, with Shift all of them. The first rows show up while you type. *Format* lays the text out.
 - **Rows.** Any number of them. Click a name to sort, type below it to filter (`>5`, `=x`, `null`), pull over cells and copy them for a spreadsheet, as CSV, Markdown or `INSERT`.
 - **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
