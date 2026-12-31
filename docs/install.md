@@ -106,6 +106,7 @@ python tools/gen_web.py
 $env:BLOOD_CPU = "x86-64"       # for every processor
 blood build server.main --lto thin -o build/bloodkv.exe
 blood build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o build/bloodkv.dll    # the C library
+blood build embedsql --release --emit cdylib --emit-header build/bloodkv-sql.h --rt-prefix bks -o build/bloodkv-sql.dll    # and SQL for it
 ```
 
 `tests/windows.sh`, in Git Bash, does the same and runs the tests that make sense there.

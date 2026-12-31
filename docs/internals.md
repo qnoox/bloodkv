@@ -7,8 +7,8 @@ flowchart TB
     R["Redis clients"] ~~~ H["HTTP, SSE"] ~~~ M["MCP"] ~~~ D["dashboard"]
   end
   port --> T["one thread per core<br/>io_uring or epoll"]
-  C["C, Python, ..."] --> E1["embed"]
-  W["browsers, edge"] --> W1["wasm"]
+  C["C, Python, ..."] --> E1["embed, embedsql"]
+  W["browsers, edge"] --> W1["wasm, wasmsql"]
   T --> E
   E1 --> O["home"] --> P["pocket"] --> E
   W1 --> O
@@ -28,8 +28,10 @@ flowchart TB
 | [`cluster/`](../cluster) | Who has which slot, who is gone, who takes over, and what the servers of a cluster tell each other | nothing |
 | [`tables/`](../tables), [`sql/`](../sql) | Files as tables, and SQL | nothing |
 | [`desk/`](../desk) | SQL over files that lie somewhere, for the server and for [`page/`](../page), the module in the browser | files |
+| [`live/`](../live) | Keys as tables, for the server and the library | files, clock |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
+| [`embedsql/`](../embedsql), [`wasmsql/`](../wasmsql) | SQL as a library next to it | the same |
 
 These limits are not a convention. The compiler refuses code in `engine` that would open a file.
 

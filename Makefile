@@ -2,7 +2,7 @@
 BLOOD ?= $(or $(shell command -v blood 2> /dev/null),$(HOME)/.blood/bin/blood)
 PREFIX ?= /usr/local
 SO := $(if $(filter Darwin,$(shell uname)),dylib,so)
-SRC := $(filter-out server/page.blood,$(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood cluster/*.blood tables/*.blood sql/*.blood desk/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood)) workspace.blood
+SRC := $(filter-out server/page.blood,$(wildcard engine/*.blood store/*.blood lua/*.blood sentinel/*.blood cluster/*.blood tables/*.blood sql/*.blood desk/*.blood live/*.blood server/*.blood pocket/*.blood home/*.blood embed/*.blood wasm/*.blood)) workspace.blood
 
 # What comes out runs on every 64-bit x86 and ARM processor. `make CPU=native` is for this machine only and
 # makes the most of it; any name Clang knows will do. A Mac has just one kind.
@@ -49,17 +49,25 @@ static: server/look.blood server/page.blood
 	@mkdir -p build/$(PLATFORM)
 	BLOOD=$(BLOOD) tools/portable.sh static $(ARCH) build/$(PLATFORM)/bloodkv-static
 
-# the C library, build/bloodkv.h next to it
-lib: build/libbloodkv.$(SO)
+# the C library, build/bloodkv.h next to it, and one with SQL for whoever wants that, build/bloodkv-sql.h
+lib: build/libbloodkv.$(SO) build/libbloodkv-sql.$(SO)
 build/libbloodkv.$(SO): $(SRC) build/cpu | ready
 	$(FOR_CPU) $(BLOOD) build embed --release --emit cdylib --emit-header build/bloodkv.h --rt-prefix bkv -o $@
 
+SQL := $(wildcard engine/*.blood pocket/*.blood tables/*.blood sql/*.blood desk/*.blood live/*.blood) workspace.blood
+build/libbloodkv-sql.$(SO): $(SQL) $(wildcard embedsql/*) build/cpu | ready
+	$(FOR_CPU) $(BLOOD) build embedsql --release --emit cdylib --emit-header build/bloodkv-sql.h --rt-prefix bks -o $@
+	@cat embedsql/ask.h >> build/bloodkv-sql.h
+
 # for browsers and everything else that runs WebAssembly; wasm/bloodkv.mjs is the way in from JavaScript
-wasm: build/bloodkv.wasm
+wasm: build/bloodkv.wasm build/bloodkv-sql.wasm
 build/bloodkv.wasm: $(SRC) | ready
 	@mkdir -p build
 	$(BLOOD) build wasm --release --opt s --emit cdylib --target wasm32-unknown-unknown -o $@
-	@cp wasm/bloodkv.mjs build/
+	@cp wasm/bloodkv.mjs wasm/bloodkv-sql.mjs build/
+build/bloodkv-sql.wasm: $(SQL) $(wildcard wasmsql/*) | ready
+	@mkdir -p build
+	$(BLOOD) build wasmsql --release --opt s --emit cdylib --target wasm32-unknown-unknown -o $@
 
 # what the tests of files and of SQL ask, tests/tables
 build/desk: $(wildcard tables/*.blood sql/*.blood desk/*.blood probe/*.blood) workspace.blood | ready

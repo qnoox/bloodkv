@@ -30,9 +30,13 @@ db.all([["INCR", "n"], ["GET", "n"]])
 
 db("HISTORY", "hello")              # everything it used to be
 db("ASOF", "-1h", "GET", "hello")   # what it was an hour ago
+
+db("HSET", "user:1", "name", "Ana", "age", 31)
+db.sql("SELECT name, age FROM hashes('user:*') WHERE age > ?", [30])       # [('Ana', 31)]
+db.sql("SELECT land, sum(amount) FROM 'sales.csv' GROUP BY land")          # files, too
 ```
 
-A call takes a few microseconds, since there is no network in between. Any thread may call at any time.
+A call takes a few microseconds, and a question in SQL some more, since there is no network in between. Any thread may call at any time.
 
 Both use the same files: stop the one, and start the other on the same folder.
 

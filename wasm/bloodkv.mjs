@@ -23,17 +23,13 @@ const PIECE = 65536;
  * - `keeper`: something else that keeps the files, see `browser` below for what it has to do.
  * - `module`: where the WebAssembly comes from: an address, bytes, or a WebAssembly.Module, which is what bundlers for
  *   the edge give you. It can also be given in place of the options.
+ * - `sql`: the same for the module that answers questions in SQL. It is loaded with the first of them, from bloodkv-sql.wasm.
  * - `onerror`: called when something could not be kept. It is tried again with the next change.
  */
 export async function open(options = {}) {
   const plain = Object.prototype.toString.call(options) === "[object Object]";
-  let { module = new URL("./bloodkv.wasm", import.meta.url), name, keeper, history, onerror = (e) => console.error("BloodKV:", e) } = plain ? options : { module: options };
-  if (typeof module === "string" || module instanceof URL) {
-    const at = new URL(module, import.meta.url);
-    module = at.protocol === "file:" ? await (await import("node:fs/promises")).readFile(at) : await (await fetch(at)).arrayBuffer();
-  }
-  if (!(module instanceof WebAssembly.Module)) module = await WebAssembly.compile(module);
-  const m = (await WebAssembly.instantiate(module, {})).exports;
+  let { module = new URL("./bloodkv.wasm", import.meta.url), sql, name, keeper, history, onerror = (e) => console.error("BloodKV:", e) } = plain ? options : { module: options };
+  const m = (await WebAssembly.instantiate(await compile(module), {})).exports;
   m.__wasm_call_ctors?.();
 
   /** Lends bytes to the module for one call. */
@@ -105,6 +101,16 @@ export async function open(options = {}) {
   /** All of them as one transaction. */
   db.atomic = (commands) => only(ask([["MULTI"], ...commands, ["EXEC"]], true).at(-1));
   db.raw = raw;
+  /**
+   * A question in SQL, about keys and about files that are handed in: `await db.sql("SELECT * FROM hashes('user:*') WHERE age > ?", [30])`.
+   * Resolves to the rows as objects. `options`: `asOf`, `timeout` in ms, `memory` in bytes, `readonly`, and `files`, an object with
+   * names and what is in them, which afterwards also has those that were written.
+   */
+  db.sql = async (query, params, options) => {
+    alive();
+    const serve = (errand) => { alive(); const out = collect(lend(errand, (p, n) => m.bkv_serve(h, Date.now(), p, n)) >>> 0); if (keeper) keep(); return out; };
+    return (await import("./bloodkv-sql.mjs")).ask(serve, sql, query, params, options);
+  };
   /** Resolves when everything so far is kept, and throws if that does not work. */
   db.sync = async () => { alive(); if (keeper) await kept(); };
   /** Everything there is, to put wherever you like. */
@@ -119,6 +125,15 @@ export async function open(options = {}) {
     try { await kept(); } finally { end(); await keeper.close?.(); }
   };
   return db;
+}
+
+/** WebAssembly from an address, from bytes, or ready to run. */
+export async function compile(module) {
+  if (typeof module === "string" || module instanceof URL) {
+    const at = new URL(module, import.meta.url);
+    module = at.protocol === "file:" ? await (await import("node:fs/promises")).readFile(at) : await (await fetch(at)).arrayBuffer();
+  }
+  return module instanceof WebAssembly.Module ? module : WebAssembly.compile(module);
 }
 
 /** What `bkv_news` says, as the `keeper` gets it. */

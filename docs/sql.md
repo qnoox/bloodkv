@@ -35,6 +35,8 @@ bloodkv cli SQL "SELECT type, count(*) FROM keys() GROUP BY ALL"
 curl localhost:6379/sql -d '{"query": "SELECT * FROM hashes($1)", "params": ["user:*"]}'
 ```
 
+Without a server, `db.sql(...)` does it [inside your program](embedding.md#sql), in Python, JavaScript and C.
+
 **By an agent.** The [MCP server](http.md#for-ai-agents) has a tool `sql`, which can only read.
 
 ## Keys as tables

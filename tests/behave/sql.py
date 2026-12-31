@@ -197,6 +197,23 @@ def test_the_past():
         fails(c.call("SQL", "SELECT * FROM keys(as_of = 'soon')"), "ERR")
 
 
+def test_zones_by_name():
+    if not os.path.exists("/usr/share/zoneinfo/Europe/Berlin"): return
+    q = "SET TimeZone = 'Europe/Berlin'; SELECT TIMESTAMPTZ '2026-07-01 12:00:00+00'::VARCHAR, TIMESTAMPTZ '2026-01-01 12:00:00+00'::VARCHAR"
+    with Server() as s: eq(ask(s.conn(), q), [["2026-07-01 14:00:00+02", "2026-01-01 13:00:00+01"]])
+    eq(tool("--csv", q).split("\n")[1], "2026-07-01 14:00:00+02,2026-01-01 13:00:00+01")
+
+
+def test_deep_expressions():
+    """Up to the limit they are answered, beyond it refused. No question takes the server with it."""
+    with Server() as s:
+        c = s.conn()
+        for n in (100, 300, 400, 490):
+            eq(ask(c, "SELECT 0" + "+1" * n), [[n]]); eq(ask(c, f"SELECT max(i{'+1' * n}) FROM range(300000) t(i)"), [[299999 + n]]); eq(ask(c, "SELECT " + "NOT " * n + "true"), [[True]])
+            eq(ask(c, "SELECT ''" + "||'a'" * n), [["a" * n]]); eq(ask(c, "SELECT " + "(" * n + "1" + ")" * n), [[1]]); eq(ask(c, "SELECT " + "CASE WHEN true THEN " * n + "1" + " END" * n), [[1]])
+        fails(c.call("SQL", "SELECT 0" + "+1" * 5000), "ERR Parser Error: Max expression depth limit"); eq(ask(s.conn(), "SELECT 1"), [[1]])
+
+
 def test_nobody_waits():
     """Who leaves takes the question along, whether it is being answered or still waits for its turn."""
     with Server("--sql-timeout", "60000") as s:
