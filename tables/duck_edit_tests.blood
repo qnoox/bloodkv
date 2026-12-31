@@ -1,0 +1,334 @@
+namespace tables
+
+/// Every block belongs to somebody, is a block of pieces, or is free: once, and with the right number of uses. Leaves no piece out either, as far as `whole` is true.
+fn dk_account(file: u64, whole: bool) needs { Files } fails { Trouble } {
+    let f = dk_open(file)?
+    let space = dk_space(mut f)?
+    let uses: Map<u64, u64> = Map.new()
+    let live: Set<u64> = Set.new()
+    let near: Set<u64> = Set.new()      // with those that a chain only goes on with
+    let r = f.chain(f.root, 0)
+    r.all(mut f)?
+    for p in r.went { live.insert(p.0) }
+    for p in space.pieces { live.insert(p) }
+    for t in dk_tables_in(mut r)? {
+        if t.piece == DK_NONE { continue }
+        let x = f.chain(t.piece, t.skip)
+        let spots: Vec<DkSpot> = []
+        let groups: Vec<DkGroup> = []
+        if t.rows > 0 { groups = dk_groups_in(mut x, mut f, t, mut spots)? } else { x.want(mut f, 1)?; x.at = x.d.len() }
+        for p in x.pieces() { live.insert(p) }
+        x.live(mut near)
+        for g in groups {
+            for j in 0..t.plans.len() {
+                let y = f.chain(spots[g.first + j].piece, spots[g.first + j].skip)
+                let v: Vec<u64> = []
+                dk_col_in(mut y, mut f, t.plans[j], g.rows)?.blocks(mut v)
+                for p in y.pieces() { live.insert(p) }
+                y.live(mut near)
+                for id in v { if id != DK_NONE { uses.insert(id, (uses.get_cloned(id) ?? 0) + 1) } }
+            }
+            if g.gone != DK_NONE { let y = f.chain(g.gone, g.gone_skip); let _ = dk_gone_in(mut y, mut f, g)?; for p in y.pieces() { live.insert(p) } }
+        }
+    }
+    let parts: Set<u64> = Set.new()
+    for x in space.parts {
+        assert parts.insert(x.0)
+        assert !uses.contains(x.0) && !space.free.contains(x.0)
+        assert x.1 != std.u64.MAX
+        for i in 0..DK_PIECES {
+            let on = live.contains(x.0 | (i << 56))
+            let free = (x.1 >> i.to_u32()) & 1 != 0
+            assert !(on && free)
+            if whole && !on && !free && !near.contains(x.0 | (i << 56)) { fail dk_bad("piece $i of block ${x.0} belongs to nobody") }
+        }
+    }
+    for p in live.items() { assert parts.contains(p & 0xff_ffff_ffff_ffff) }
+    for id in uses.keys() { assert !space.free.contains(id); assert (space.uses.get_cloned(id) ?? 1) == (uses.get_cloned(id) ?? 0) }
+    for id in space.uses.keys() { assert (uses.get_cloned(id) ?? 0) > 1 }
+    assert uses.len() + parts.len() + space.free.len() == f.count
+}
+
+/// The rows of a table, and their places.
+fn dk_places(file: u64, s: Sheet) -> (Vec<str>, Vec<u64>) needs { Files } fails { Trouble } {
+    let r = DuckReader.open(file, s, Options {})?
+    r.with_places()
+    let want: Vec<u64> = []
+    for i in 0..r.fields.len() + 1 { want.push(i) }
+    let f = r.fields.clone()
+    f.push(Field { name: "", type: of(.I64) })
+    let (rows, at): (Vec<str>, Vec<u64>) = ([], [])
+    for p in 0..r.parts {
+        r.seek(p)?
+        loop { let b = Batch.new(f); if !r.next(want, [], mut b)? { break }; let c = b.cols.pop() catch { _ => break }; for x in c.ints { at.push(x.to_u64()) }; dk_shown_rows(b, mut rows) }
+    }
+    (move rows, move at)
+}
+
+/// Does what `Data.edit` stands for: rewrites the parts that have some of `rows`, and lets `f` say what becomes of a row.
+fn dk_change(mut e: DuckEdit, file: u64, s: Sheet, sizes: [u64], hit: u64 -> bool, col: Option<u64>, mut r: std.rand.Rng) needs { Files } fails { Trouble } {
+    let base: u64 = 0
+    for p in 0..sizes.len() {
+        let some = false
+        for i in 0..sizes[p] { if hit(base + i) { some = true; break } }
+        if some {
+            let x = DuckReader.open(file, s, Options {})?
+            x.with_places()
+            x.seek(p)?
+            let n = s.fields.len()
+            let want: Vec<u64> = if col is .Some(c) { [c, n, n + 1] } else { [n, n + 1] }
+            let f: Vec<Field> = []
+            if col is .Some(c) { f.push(s.fields[c].clone()) }
+            f.push(Field { name: "", type: of(.I64) })
+            f.push(Field { name: "", type: of(.Bool) })
+            e.put(.Some(p))?
+            loop {
+                let b = Batch.new(f)
+                if !x.next(want, [], mut b)? { break }
+                let o = Batch.new(s.fields)
+                o.n = b.n
+                let gone = b.cols.pop() ?? Col.new(of(.Bool))
+                let at = b.cols.pop() ?? Col.new(of(.I64))
+                if col is .Some(c) {
+                    let new = Col.new(s.fields[c].type.clone())
+                    for i in 0..b.n { if hit(at.ints[i].to_u64()) { dk_some(mut new, i, mut r, 0) } else { new.put(b.cols[0].get(i)) } }
+                    o.cols[c] = move new
+                } else { for i in 0..b.n { if hit(at.ints[i].to_u64()) { gone.ints[i] = 1 } } }
+                o.cols.push(move gone)
+                e.add(o)?
+            }
+            e.finish()?
+        }
+        base += (sizes[p] + ROWS - 1) / ROWS * ROWS
+    }
+}
+fn dk_apply(file: u64, s: DuckSeal) needs { Files } fails { Trouble } { Files.write(file, s.at, s.head.view_of())? }
+
+/// Changes a table again and again, and compares it with what it should have after each time.
+fn dk_again_and_again(s: Shelf, seed: u64, alloc: u64, turns: u64) -> str needs {} {
+    provide { Files.Memory(s) } { try {
+        let r = std.rand.seeded(seed)
+        let file = s.put([])
+        let w = DuckWriter.open(file, Options {})?
+        w.pen.alloc = alloc
+        w.pen.room = alloc - 8
+        w.pen.size = ((alloc - 8) / DK_PIECES) & 0xffff_fff8
+        let fields = if seed % 2 == 0 { dk_all_fields() } else { [Field { name: "n", type: of(.I32) }, Field { name: "t", type: of(.Text) }, Field { name: "l", type: list(of(.Text)) }].to_vec() }
+        for name in ["before", "it", "after"] {
+            w.sheet(Sheet { schema: "", name: name.clone(), fields: fields.clone() })?
+            for k in 0..3u64 { let b = Batch.new(fields); for i in 0..700u64 { for c in mut b.cols { dk_some(mut c, i, mut r, 0) }; b.n += 1 }; w.add(b)? }
+        }
+        w.finish()?
+        let it = duck_sheets(file, Options {})?[1].clone()
+        let others: Vec<str> = []
+        for i in [0u64, 2] { dk_read_all(file, duck_sheets(file, Options {})?[i].clone(), [], mut others)? }
+        if (try dk_account(file, true)) is .Err(x) { fail Trouble { msg: "first ${x.msg}" } }
+        let (have, _) = dk_places(file, it)?
+        for turn in 0..turns {
+            let u = duck_rules(file, it)?
+            assert u.why == ""
+            let (_, places) = dk_places(file, it)?
+            let e = DuckEdit.open(file, "main", "it")?
+            let what = r.next() % 5
+            let pick = r.next()
+            let some = r.next() % 3
+            let hit = Vec.filled(have.len(), false)
+            let at: Set<u64> = Set.new()
+            for i in 0..have.len() { let x = match some { 0 => (i + pick) % 97 == 0, 1 => r.next() % 3 == 0, _ => i >= pick % (have.len() + 1) }; if x { hit[i] = true; at.insert(places[i]) } }
+            if what == 0 || what == 1 {
+                let left: Vec<str> = []
+                for i in 0..have.len() { if !hit[i] { left.push(have[i].clone()) } }
+                dk_change(mut e, file, it, u.sizes, { p => at.contains(p) }, .None, mut r)?
+                have = move left
+            } else if what == 2 {
+                let c = pick % fields.len()
+                dk_change(mut e, file, it, u.sizes, { p => at.contains(p) }, .Some(c), mut r)?
+            }
+            if what != 1 && what != 2 {
+                e.put(.None)?
+                let n = [1u64, 50, 2048, 5000][r.next() % 4]
+                while n > 0 {
+                    let k = std.num.min(n, 1 + r.next() % 2048)
+                    let b = Batch.new(fields)
+                    for i in 0..k { for c in mut b.cols { dk_some(mut c, i, mut r, 0) }; b.n += 1 }
+                    e.add(b)?
+                    dk_shown_rows(b, mut have)
+                    n -= k
+                }
+                e.finish()?
+            }
+            if !e.is_new() { continue }
+            let (old, _) = dk_places(file, it)?
+            let end = e.seal()?
+            // Without the header, nothing has happened.
+            let (now, _) = dk_places(file, it)?
+            assert now == old
+            dk_apply(file, end)?
+            let (new, _) = dk_places(file, it)?
+            assert new.len() == have.len()
+            // What an UPDATE has put in is not known here, only where nothing was to be changed.
+            for i in 0..new.len() { if what == 2 && hit[i] { continue }; assert new[i] == have[i] }
+            have = move new
+            if (try dk_account(file, true)) is .Err(x) { fail Trouble { msg: "$turn $what ${x.msg} of ${e.f.blocks}" } }
+            assert duck_sheets(file, Options {})?[1].rows == .Some(have.len())
+        }
+        let same: Vec<str> = []
+        for i in [0u64, 2] { dk_read_all(file, duck_sheets(file, Options {})?[i].clone(), [], mut same)? }
+        assert same == others
+        "ok"
+    } catch { Trouble { msg } => msg } }
+}
+
+test "a table in a DuckDB file is changed where it is" {
+    let s = Shelf.new()
+    for x in [(1u64, 262_144u64, 20u64), (2, 262_144, 5)] { assert dk_again_and_again(s, x.0, x.1, x.2) == "ok" }
+    s.close()
+}
+
+test "the same in one with small blocks" {
+    let s = Shelf.new()
+    for x in [(3u64, 16_384u64, 25u64), (4, 32_768, 5)] { assert dk_again_and_again(s, x.0, x.1, x.2) == "ok" }
+    s.close()
+}
+
+test "tables come into a DuckDB file and go from it" {
+    let s = Shelf.new()
+    let said = provide { Files.Memory(s) } { try {
+        let r = std.rand.seeded(7)
+        let file = s.put([])
+        let fields = dk_all_fields()
+        let full: Vec<bool> = Vec.filled(fields.len(), false)
+        let w = DuckWriter.open(file, Options {})?
+        w.sheet(Sheet { schema: "", name: "a", fields: fields.clone() })?
+        w.finish()?
+        let rows: Map<str, Vec<str>> = Map.new()
+        rows.insert("a", [])
+        for turn in 0..40u64 {
+            let name = ["a", "b", "c", "d"][r.next() % 4].clone()
+            let it = Sheet { schema: "main", name: name.clone(), fields: fields.clone() }
+            let there = rows.contains(name)
+            let e = if there && r.next() % 2 == 0 {
+                let _ = rows.remove(name)
+                DuckEdit.wipe(file, it)?
+            } else {
+                assert (try DuckEdit.make(file, it, full, false)).is_err() == there
+                full[1] = true
+                let e = DuckEdit.make(file, it, full, true)?
+                let n = [0u64, 3, 2048, 9000][r.next() % 4]
+                let have: Vec<str> = []
+                e.put(.None)?
+                while n > 0 {
+                    let k = std.num.min(n, 2048)
+                    let b = Batch.new(fields)
+                    for i in 0..k { for c in mut b.cols { dk_some(mut c, i, mut r, 0) }; b.n += 1 }
+                    e.add(b)?
+                    dk_shown_rows(b, mut have)
+                    n -= k
+                }
+                e.finish()?
+                rows.insert(name, move have)
+                move e
+            }
+            let end = e.seal()?
+            dk_apply(file, end)?
+            dk_account(file, true)?
+            let v = duck_sheets(file, Options {})?
+            assert v.len() == rows.len()
+            for x in v { let now: Vec<str> = []; dk_read_all(file, x.clone(), [], mut now)?; assert now == (rows.get_cloned(x.name) ?? []); assert x.name == "a" || duck_rules(file, x)?.full == full }
+        }
+        let other = try { let e = DuckEdit.make(file, Sheet { schema: "nowhere", name: "a", fields: fields.clone() }, full, false)?; e.seal()?.at }
+        assert other is .Err(e) && e.msg == "Catalog Error: Schema with name nowhere does not exist!"
+        "ok"
+    } catch { Trouble { msg } => msg } }
+    assert said == "ok"
+    s.close()
+}
+
+/// Changes files in which something is not as it should be. Gives how many of them could not be changed.
+fn dk_hurt_and_changed(s: Shelf) -> str {
+    let r = std.rand.seeded(11)
+    let file = s.put([])
+    let fields = dk_all_fields()
+    let it = Sheet { schema: "main", name: "it", fields: fields.clone() }
+    let some = Batch.new(fields)
+    let spots: Vec<u64> = []
+    let made = provide { Files.Memory(s) } { try {
+        let w = DuckWriter.open(file, Options {})?
+        for i in 0..300u64 { for c in mut some.cols { dk_some(mut c, i, mut r, 0) }; some.n += 1 }
+        for name in ["other", "it"] { w.sheet(Sheet { schema: "", name: name.clone(), fields: fields.clone() })?; w.add(some)? }
+        w.finish()?
+        for _ in 0..3u64 {
+            let e = DuckEdit.open(file, "main", "it")?
+            dk_change(mut e, file, it, duck_rules(file, it)?.sizes, { p => p % 7 == 1 }, .None, mut r)?
+            e.put(.None)?
+            e.add(some)?
+            e.finish()?
+            let end = e.seal()?
+            dk_apply(file, end)?
+        }
+        // Where something is told: all but the rows themselves.
+        let f = dk_open(file)?
+        for x in dk_space(mut f)?.parts { for i in 0..DK_PIECES { if (x.1 >> i.to_u32()) & 1 == 0 { spots.push(DK_HEAD + x.0 * DK_ALLOC + 8 + i * DK_PIECE) } } }
+    } }
+    if made is .Err(e) { return e.msg.clone() }
+    let d = s.get(file)
+    let bad: u64 = 0
+    for _ in 0..600u64 {
+        let v = d.clone()
+        for _ in 0..1 + r.next() % 2 {
+            let p = spots[r.next() % spots.len()]
+            let at = p + r.next() % 700
+            for _ in 0..50u64 { if v[at] != 0 { break }; at = p + r.next() % 700 }
+            let x = r.next()
+            v[at] = match x % 3 { 0 => (x >> 8 & 0xff).to_u8(), 1 => v[at] ^ (1u8 << (x >> 8 & 7).to_u8()), _ => 0xff }
+        }
+        for i in 0..(v.len() - DK_HEAD) / DK_ALLOC { let at = DK_HEAD + i * DK_ALLOC; let sum = dk_sum(v[at + 8..at + DK_ALLOC]); v.put_u64_le(at, sum) }
+        let hurt = s.put(v)
+        let done = provide { Files.Memory(s) } { try {
+            let u = duck_rules(hurt, it)?
+            let e = DuckEdit.open(hurt, "main", "it")?
+            let col = r.next() % fields.len()
+            dk_change(mut e, hurt, it, u.sizes, { p => p % 5 == 1 }, if r.next() % 2 == 0 { .None } else { .Some(col) }, mut r)?
+            e.put(.None)?
+            e.add(some)?
+            e.finish()?
+            let end = e.seal()?
+            dk_apply(hurt, end)?
+            let x = DuckEdit.wipe(hurt, it)?
+            let last = x.seal()?
+            dk_apply(hurt, last)?
+        } }
+        if done is .Err(e) { assert e.msg.len() > 10; bad += 1 }
+        std.sync.Shared.with_mutex(s.v) { mut w => w.truncate(1) }
+    }
+    if bad > 100 { "ok" } else { "$bad" }
+}
+test "a DuckDB file that is damaged is changed or refused" { let s = Shelf.new(); assert dk_hurt_and_changed(s) == "ok"; s.close() }
+
+/// Looks further than a column goes, where nothing is any more.
+fn dk_look_ahead(s: Shelf) -> str {
+    let file = s.put([])
+    let said = provide { Files.Memory(s) } { try {
+        let w = DuckWriter.open(file, Options {})?
+        let b = Batch.new(dk_all_fields())
+        let r = std.rand.seeded(5)
+        for i in 0..100u64 { for c in mut b.cols { dk_some(mut c, i, mut r, 0) }; b.n += 1 }
+        w.sheet(Sheet { schema: "", name: "it", fields: dk_all_fields() })?
+        w.add(b)?
+        w.finish()?
+        let f = dk_open(file)?
+        let r = f.chain(f.root, 0)
+        r.want(mut f, 1)?
+        // DuckDB has given back the piece that comes next, and the file has become shorter.
+        r.next = f.blocks + 7
+        r.want(mut f, 1 << 20)?
+        assert r.d.len() > 100
+        r.at = r.d.len() - 1
+        r.want(mut f, 8)?
+        let _ = r.byte()?
+        let _ = r.byte()?
+        "nothing"
+    } catch { Trouble { msg } => msg.clone() } }
+    said
+}
+test "what is behind a column in a DuckDB file counts when it is needed" { let s = Shelf.new(); let t = dk_look_ahead(s); assert t.contains("block") && t.ends_with("is not there"); s.close() }

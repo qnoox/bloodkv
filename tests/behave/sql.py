@@ -254,6 +254,55 @@ def test_what_a_server_allows():
             fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
 
 
+def test_a_duckdb_file_is_changed_only_when_that_is_allowed():
+    d, away = folder(), folder()
+    for x in (d, away): tool("COPY (SELECT i AS id, 'n' || i AS name FROM range(1000) r(i)) TO 'shop.duckdb' (SHEET 'users')", cwd=x)
+    seen = lambda x=d: tool("--csv", "ATTACH 'shop.duckdb' AS s; SELECT count(*) AS n, sum(id) AS k FROM s.users", cwd=x).splitlines()[1]
+    bytes_of = lambda x=d: open(os.path.join(x, "shop.duckdb"), "rb").read()
+    was = bytes_of()
+    put = "INSERT INTO s.users VALUES (5000, 'new')"
+    other = links((away + "/shop.duckdb", d + "/link.duckdb"))
+    with Server("--sql-dir", d) as s:
+        c = s.conn()
+        eq(ask(c, "ATTACH 'shop.duckdb' AS s; SELECT count(*) FROM s.users"), [[1000]])
+        for how in ("(READ_WRITE)", "(ACCESS_MODE 'read_write')"): fails(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}"), "ERR Permission Error")
+        for how in ("", "(READ_ONLY)", "(READ_ONLY false)"): assert "only read" in str(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}")), how
+    eq(bytes_of() == was, True)
+    with Server("--sql-dir", d, "--sql-write", "yes") as s:
+        c = s.conn()
+        write = "ATTACH 'shop.duckdb' AS s (READ_WRITE); "
+        def post(path, body): return urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d%s" % (s.port, path), json.dumps(body).encode(), {"Content-Type": "application/json"})).read().decode()
+        # Not without being asked for, not for whoever only reads, and not outside of the folder.
+        for how in ("", "(READ_ONLY)"): assert "only read" in str(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}")), how
+        for q in (put, "UPDATE s.users SET id = 0", "DELETE FROM s.users", "DROP TABLE s.users", "CREATE TABLE s.x (a INT)", "SELECT 1"): fails(c.call("SQL", json.dumps({"query": write + q, "readonly": True})), "ERR Permission Error")
+        said = post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": write + put}}})
+        assert "Permission Error" in said, said
+        fails(c.call("SQL", f"ATTACH '{away}/shop.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        fails(c.call("SQL", f"ATTACH '../{os.path.basename(away)}/shop.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        if other: fails(c.call("SQL", f"ATTACH 'link.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        eq((bytes_of() == was, bytes_of(away) == was), (True, True))
+        eq(ask(c, write + put), [[1]])
+        eq(ask(c, write + "UPDATE s.users SET id = id + 1 WHERE id < 10; DELETE FROM s.users WHERE id = 999; SELECT count(*), sum(id)::BIGINT FROM s.users"), [[1000, 503511]])
+        eq(ask(c, write + "CREATE TABLE s.old AS SELECT * FROM s.users WHERE id < 100; SELECT count(*) FROM s.old"), [[100]])
+        users(c, 7)
+        eq(ask(c, write + "INSERT INTO s.users SELECT age + 9000, name FROM hashes('user:*'); DELETE FROM s.users WHERE id >= 9000"), [[7]])
+        # Many at the same time: each of them is all there or was told that it is not.
+        done = []
+        def many(n):
+            k = s.conn()
+            for i in range(6): done.append(not isinstance(k.call("SQL", write + f"INSERT INTO s.old SELECT i, 'x' FROM range({1000 * (n + 1)}, {1000 * (n + 1) + 50}) r(i)"), Err))
+        ts = [threading.Thread(target=many, args=(n,)) for n in range(4)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        assert sum(done) > 0
+        eq(ask(c, "ATTACH 'shop.duckdb' AS s; SELECT count(*) FROM s.old"), [[100 + 50 * sum(done)]])
+    eq(seen(), "1000,503511")
+    # On the command line as well, only when asked.
+    assert "only read" in tool(f"ATTACH 'shop.duckdb' AS s; {put}", bad=True, cwd=away)
+    tool(f"ATTACH 'shop.duckdb' AS s (READ_WRITE); {put}", cwd=away)
+    eq(seen(away), "1001,504500")
+
+
 def test_http_and_agents():
     with Server() as s:
         c = s.conn()

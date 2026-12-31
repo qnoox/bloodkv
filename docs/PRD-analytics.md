@@ -45,7 +45,7 @@ What they have, and where BloodKV is with it. A ✓ below marks what is done:
 | CSV, TSV, JSON, NDJSON, Parquet | read, write | read; writes CSV, Parquet | read, write ✓ | phase 1 |
 | Excel `.xlsx` | read, write | read | read, write ✓ | phase 1 |
 | `.xls`, `.ods` | no | read | read, write ✓ | phase 1, reading and writing |
-| `.duckdb` files | its own | open, attach | open, attach, write new ones ✓; change them where they are: open | phase 1 |
+| `.duckdb` files | its own | open, attach | open, attach, write new ones, change them where they are ✓ | phase 1 |
 | Folders and patterns | yes | yes | yes ✓ | phase 1 |
 | `s3://`, `https://` | read, write | browse, read | read, write to `s3://` ✓ | phase 1 |
 | More data than memory | yes | DuckDB's | history and backups only | phase 4 |

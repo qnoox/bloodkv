@@ -131,7 +131,7 @@ SELECT o.land, o.amount, p.amount AS planned FROM orders o JOIN 'plan.csv' p USI
 
 What only needs the server is done there. For the rest its table travels, packed, so a large one takes a while.
 
-`COPY orders TO 'shop.duckdb'` keeps a table in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read. So can the database of an app: `ATTACH 'app.sqlite'` shows its tables beside files and keys, [with its newest changes](formats.md#sqlite).
+`COPY orders TO 'shop.duckdb'` keeps a table in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached is only read, unless you [ask for more](formats.md#changing-one-where-it-is): `ATTACH 'shop.duckdb' (READ_WRITE)` lets `INSERT`, `UPDATE`, `DELETE` and others change the file where it is. The database of an app can only be read: `ATTACH 'app.sqlite'` shows its tables beside files and keys, [with its newest changes](formats.md#sqlite).
 
 ## What a server allows
 
@@ -142,7 +142,7 @@ By default a server answers questions about keys, and nothing else: no files, no
 | `sql-dir` | none | The folder whose files can be read. Nothing outside of it, not through links either |
 | `sql-buckets` | `no` | Whether `s3://` can be read, with the keys of the [backup settings](backup.md) |
 | `sql-web` | none | The hosts whose files can be read with `https://`, like `data.example.com *.example.org`. `*` is every host on the web, but none in the network of the server: those have to be named |
-| `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets |
+| `sql-write` | `no` | Whether `COPY ... TO` can write to that folder and those buckets, and `ATTACH ... (READ_WRITE)` change the DuckDB files in that folder |
 | `sql-timeout` | 30000 | Milliseconds until a question is stopped |
 | `sql-memory` | 1 GB | What a question may take: the keys that it looks at, and what it has to hold at once for joins, sorts, groups and tables. A client can choose less with `SET memory_limit`, not more |
 | `sql-rows` | 1000000 | The longest answer |

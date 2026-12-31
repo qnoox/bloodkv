@@ -1,0 +1,128 @@
+namespace desk
+
+/// Before: 3 rows of 1. After: 3 rows of 2 and 5000 more of 2.
+const STAGE: str = "/d/x.duckdb"
+
+fn stage_fields() -> Vec<tables.Field> { [tables.Field { name: "a", type: tables.of(.I32) }, tables.Field { name: "b", type: tables.of(.Text) }].to_vec() }
+fn stage_rows(n: u64, a: i64) -> tables.Batch { let b = tables.Batch.new(stage_fields()); for _ in 0..n { b.cols[0].push_int(a); b.cols[1].push_text(std.bytes.of_str("text $a")); b.n += 1 }; b }
+fn read_write() -> tables.Options { tables.Options { v: [("read_write", .Int { v: 1 })] } }
+
+fn stage() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = tables.Shelf.new()
+    let d: Vec<u8> = []
+    let made = provide { tables.Files.Memory(s) } { try {
+        let file = s.put([])
+        let w = tables.Writer.open(file, .Duck, tables.Options {})?
+        w.sheet(tables.Sheet { name: "t", fields: stage_fields() })?
+        w.add(stage_rows(3, 1))?
+        w.sheet(tables.Sheet { name: "u", fields: stage_fields() })?
+        w.add(stage_rows(3000, 7))?
+        w.finish()?
+        d = s.get(file)
+    } }
+    s.close()
+    assert made.is_ok()
+    std.sys.Fs.make_dir_all("/d")?
+    std.sys.Fs.write(STAGE, d)?
+}
+
+fn stage_change(r: Room, more: bool) needs { std.sys.Fs, std.sys.Clock, Far } fails { tables.Trouble } {
+    provide { tables.Files.Disk(r.d) } {
+        r.attach(STAGE, "x", read_write())?
+        let t = r.by_name(["x", "t"], false)? ?? fail oops("no table")
+        assert t.head == .Some("1 2 0,1\nCREATE TABLE t(a INTEGER, b VARCHAR);")
+        assert t.sizes == [3u64].to_vec() && t.file == ["x", "main", "t"].to_vec()
+        r.edit(t.file, .Rows)?
+        let b = stage_rows(3, 2)
+        b.cols.push(tables.Col.new(tables.of(.Bool)))
+        for _ in 0..3 { b.cols[2].push_int(0) }
+        r.on_edit() { mut e => try { e.put(.Some(0))?; e.add(b)?; e.finish()? } }?
+        r.on_edit() { mut e => try { e.put(.None)?; for _ in 0..5 { e.add(stage_rows(1000, 2))? }; e.finish()? } }?
+        r.seal()?
+        // A table of its own, and one goes: these are changes of their own.
+        if more { r.renew_duck()?; r.edit(["x", "main", "v"], .New { fields: stage_fields(), full: [true, false], over: false })?; r.on_edit() { mut e => try { e.put(.None)?; e.add(stage_rows(100, 9))?; e.finish()? } }?; r.seal()?; r.renew_duck()?; r.edit(["x", "main", "u"], .Gone)?; r.seal()? }
+    }
+}
+
+/// What is in the file: `1x3` is the state before, `2x5003` the one after.
+fn stage_look() -> str needs { std.sys.Fs, std.sys.Clock, Far } {
+    let r = Room.new(Gate {}, false)
+    let said = provide { tables.Files.Disk(r.d) } { try {
+        r.attach(STAGE, "x", tables.Options {})?
+        let o = ""
+        for name in ["t", "u", "v"] {
+            let t = r.by_name(["x", name.clone()], false)? ?? continue
+            assert t.head.is_none() && !t.why.is_empty()
+            let (n, a) = (0u64, 0i64)
+            for p in 0..t.parts {
+                let c = r.begin(t.id, p, [0, 1], [])?
+                loop { let b = tables.Batch.new(t.fields); if !r.more(c, mut b)? { break }; for i in 0..b.n { if n == 0 { a = b.cols[0].ints[i] }; if b.cols[0].ints[i] != a || std.text.from_utf8_lossy(b.cols[1].text(i)) != "text $a" { fail oops("mixed") }; n += 1 } }
+                r.end(c)
+            }
+            o = "$o${a}x$n "
+        }
+        o
+    } catch { tables.Trouble { msg } => msg } }
+    r.tidy()
+    r.close()
+    said
+}
+
+/// Changes it as somebody who comes and goes. The answer is what went wrong.
+fn stage_visit(more: bool) -> str needs { std.sys.Fs, std.sys.Clock, Far } {
+    let r = Room.new(Gate {}, false)
+    let done = try { stage_change(r, more)? }
+    r.tidy()
+    r.close()
+    if done is .Err(e) { e.msg.clone() } else { "" }
+}
+
+layer std.sim.CutSweepTarget.Stage: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, Far } {
+    fn setup() fails { std.sys.IoError } { stage()? }
+    fn run() fails { std.sys.IoError } { if !stage_visit(true).is_empty() { fail std.sys.IoError { kind: .UnexpectedEof, path: STAGE } } }
+    fn verify() -> bool fails { std.sys.IoError } { let t = stage_look(); for x in ["1x3 7x3000 ", "2x5003 7x3000 ", "2x5003 7x3000 9x100 ", "2x5003 9x100 "] { if t == x { return true } }; false }
+}
+
+test "whenever the power goes, a DuckDB file has the old state or the new one" {
+    provide { std.sim.SimDisk, std.sim.SimClockStore } { provide { std.sys.SimFs, std.sim.SimClock, Far.Nowhere } {
+        stage()?
+        assert stage_look() == "1x3 7x3000 "
+        assert stage_visit(true) == ""
+        assert stage_look() == "2x5003 9x100 "
+        provide { std.sim.CutSweepTarget.Stage } {
+            let s = std.sim.sim_fs_cut_sweep()?
+            assert s.baseline()
+            assert s.first_bad() == (0u64, false)
+            assert s.passed() && s.edges() > 5
+        }
+    } }
+}
+
+test "a file that is open in another program, or has a log, is not changed" {
+    provide { std.sim.SimDisk, std.sim.SimClockStore } { provide { std.sys.SimFs, std.sim.SimClock, Far.Nowhere } {
+        stage()?
+        let raw = std.os.into_raw(std.sys.Fs.open(STAGE, .Read)?)
+        with_fd(raw) { fd => try { std.sys.Fs.lock(fd, .RangeShared { start: 0, len: std.sys.MAX_FILE_LEN })? } }?
+        assert stage_visit(false) == "IO Error: $STAGE is open in another program. Close it there first"
+        std.sys.Fs.close(std.os.from_raw(raw))?
+        assert stage_look() == "1x3 7x3000 "
+        std.sys.Fs.write("$STAGE.wal.checkpoint", [1u8, 2, 3])?
+        assert stage_visit(false) == "$STAGE cannot be changed: $STAGE.wal.checkpoint has changes of DuckDB. Open the file in DuckDB and run CHECKPOINT there"
+        assert stage_look() == "1x3 7x3000 "
+    } }
+}
+
+test "a disk that is full or fails leaves the file as it was" {
+    provide { std.sim.SimDisk, std.sim.SimClockStore } { provide { std.sys.SimFs, std.sim.SimClock, Far.Nowhere } {
+        for i in 1..12u64 {
+            std.sim.Disk.run(.Reset)?
+            stage()?
+            // The n-th change of the disk goes wrong, or there is only so much room.
+            std.sim.Disk.faults(if i < 7 { std.sim.SimFsFaults { eio_at: i, space: 1 << 40 } } else { std.sim.SimFsFaults { eio_at: 0, space: 262_144 * (i - 2) } })
+            let said = stage_visit(false)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 << 40 })
+            let now = stage_look()
+            assert now == (if said.is_empty() { "2x5003 7x3000 " } else { "1x3 7x3000 " }) || (said.contains("not certain") && now == "2x5003 7x3000 ")
+        }
+    } }
+}

@@ -50,7 +50,7 @@ tables() {
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
   make -s build/desk || return 1
   local r=0
-  printf '%s\n' text duck lite parquet sheets parse calls sql sqltraps | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
+  printf '%s\n' text duck duckedit lite parquet sheets parse calls sql sqltraps | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
   file "tables-joins" python3 tests/tables/joins.py "$bin" || r=1
   if [ -d "${SQLTESTS:-}" ] && [ -f tests/tables/green.txt ]; then xargs python3 tests/tables/sqltest.py build/desk "$SQLTESTS" < tests/tables/green.txt > "$out/tables-sqltest.txt" 2>&1 || r=1; tail -1 "$out/tables-sqltest.txt"
   else echo "left out: the tests of DuckDB, SQLTESTS says where they are"; fi

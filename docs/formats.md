@@ -102,7 +102,7 @@ What a cell cannot hold exactly is written as text: whole numbers from 2^53 on, 
 
 ## DuckDB
 
-Files of DuckDB 0.9 to 2.0 can be read, and written files are such that all of these versions should be able to open them (tried with 2.0.1). There are no options.
+Files of DuckDB 0.9 to 2.0 can be read, and written files can be opened by all of these versions (tried with 0.9.2, 0.10.3, 1.0.0, 1.1.3, 1.2.2, 1.3.2, 1.4.4, 1.5.0 and 2.0.1). There are no options.
 
 ```sql
 ATTACH 'shop.duckdb' AS shop;
@@ -114,6 +114,24 @@ SELECT * FROM shop.orders;
 - Encrypted files cannot be read. `VARIANT` columns cannot either, but the others of the same table can. `BIGNUM` and `GEOMETRY` become text, and generated columns are left out.
 - A written file has the tables with their columns, types and rows, and the views, but no keys, `NOT NULL`, defaults, indexes or comments.
 - It can be up to twice as large as one from DuckDB if there are many different texts or decimals. `COPY FROM DATABASE a TO b` in DuckDB packs it anew.
+
+### Changing one where it is
+
+With `READ_WRITE`, the tables of a file can be changed. Only what is new is written, however large the file is.
+
+```sql
+ATTACH 'shop.duckdb' AS shop (READ_WRITE);
+INSERT INTO shop.orders BY NAME SELECT * FROM 'more/*.csv';
+UPDATE shop.orders SET amount = amount * 1.1 WHERE land = 'de';
+CREATE TABLE shop.lands AS SELECT land, sum(amount) AS amount FROM shop.orders GROUP BY land;
+SELECT * FROM shop.lands;
+```
+
+- `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM`, `CREATE TABLE`, `CREATE OR REPLACE TABLE` and `DROP TABLE` work. Each statement is one change: whatever happens meanwhile, the file is as it was before or as it is to be after it. What is new goes to places that nobody uses, and is valid when a header of the file says so, as in DuckDB.
+- `NOT NULL`, `CHECK` and `DEFAULT` of a table hold. Everything else in the file stays as it is: views, macros, sequences, types, other tables with their keys.
+- A table with a `PRIMARY KEY`, `UNIQUE`, a foreign key or an index can only be read, as can one with columns of the types `BIGNUM`, `GEOMETRY`, `VARIANT` or with a `COLLATE`, and every table of a file with triggers. A new table can have `NOT NULL`, but no other rule and no `DEFAULT`. There is no `ALTER TABLE`: `CREATE OR REPLACE TABLE shop.orders AS SELECT ...` writes a table anew.
+- While a statement changes a file it is locked, and DuckDB cannot open it. As long as DuckDB has it open, or has left changes in `shop.duckdb.wal`, it cannot be changed here. You are told so after a second.
+- Links, permissions and the owner of the file stay. It does not get smaller when rows go, but uses the room again.
 
 ## SQLite
 

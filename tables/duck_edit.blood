@@ -1,0 +1,683 @@
+/// Changing the rows of a table in a DuckDB file where it is, as DuckDB does it: what is new goes into blocks that nobody
+/// uses. When all of it is on the disk, the older one of the two headers is written anew and is the valid one from then on.
+/// So the file is what it was until that one write, and what it is to be after it. No block that the valid header needs is
+/// ever written, not even the free pieces of one: DuckDB does write those, and has a damaged block if it is ended meanwhile.
+///
+/// All that is told of the table is written anew, with the values of the columns that stay where they are. What is told of
+/// others, the views, sequences and whatever else is in the file, is taken over byte by byte.
+namespace tables
+
+/// So many columns of groups are looked at to find a few pieces that can be used again.
+const DK_WORK: u64 = 100_000
+
+/// Which blocks of a file are free, how many segments share one, and which pieces of the blocks that are split are free.
+struct DkSpace { free: Set<u64>, uses: Map<u64, u64>, parts: Vec<(u64, u64)>, pieces: Vec<u64> }
+
+fn dk_space(mut f: DkFile) -> DkSpace needs { Files } fails { Trouble } {
+    let s = DkSpace { free: Set.new(), uses: Map.new(), parts: [], pieces: [] }
+    let missing = f.count - f.blocks
+    if f.free != DK_NONE {
+        let r = f.chain(f.free, 0)
+        for what in 0..3u64 {
+            r.want(mut f, 8)?
+            let n = r.word()?
+            if n > f.count { fail dk_bad("its list of free blocks has $n entries") }
+            r.want(mut f, n * [8u64, 12, 16][what])?
+            for _ in 0..n {
+                let id = r.word()?
+                if id >= f.count { fail dk_bad("its list of free blocks has block $id") }
+                match what {
+                    0 => if id >= f.blocks { missing -= 1 } else { s.free.insert(id) }
+                    1 => s.uses.insert(id, r.half()?)
+                    _ => s.parts.push((id, r.word()?))
+                }
+            }
+        }
+        s.pieces = r.pieces()
+    }
+    // The last blocks need not be there when nobody uses them. But then all of them have to be free.
+    if missing != 0 { fail dk_bad("it ends too early") }
+    s
+}
+
+/// One use of a block less. It is free when that was the last one.
+fn DkSpace.let_go(mut s: DkSpace, id: u64, mut out: Vec<u64>) {
+    if id == DK_NONE { return }
+    if s.uses.get_cloned(id) is .Some(n) { if n <= 2 { let _ = s.uses.remove(id) } else { s.uses.insert(id, n - 1) }; return }
+    // Never twice: rather a block too few that is free than one too many.
+    if s.free.insert(id) { out.push(id) }
+}
+
+/// All blocks that have something of a column.
+fn DkCol.blocks(c: DkCol, mut v: Vec<u64>) {
+    for s in c.segs { v.push(s.block); for x in s.far { v.push(x) } }
+    for s in c.bits { v.push(s.block); for x in s.far { v.push(x) } }
+    for k in c.kids { k.blocks(mut v) }
+}
+
+/// A group of rows as it is to be.
+struct DkPart {
+    start: u64
+    rows: u64
+    spots: Vec<DkSpot> = []         // where its columns are told so far; none for a new group
+    told: DkGroup
+    cols: Vec<Vec<u8>> = []         // what is told of each column from now on, empty where nothing changes
+    gone: Vec<u64> = []             // a bit for each row that is deleted
+    seen: bool = false              // `gone` is right
+    dead: bool = false              // all rows are gone since this change
+}
+fn DkPart.is_old(g: DkPart) -> bool { g.spots.len() > 0 && !g.seen && !g.dead && !g.cols.any({ c => c.len() > 0 }) }
+
+/// What is known of a column of the whole table, and what DuckDB counts in it besides.
+struct DkPast { sum: DkSum, known: bool, tail: Vec<u8> = [] }
+
+/// A change that is not done yet. `seal` ends it.
+pub struct DuckEdit {
+    f: DkFile
+    pen: DkPen
+    space: DkSpace
+    list: DkIn
+    t: DkTable
+    rules: DuckRules
+    others: Vec<DkTable>
+    past: Vec<DkPast> = []
+    groups: Vec<DkPart> = []
+    pieces: Vec<u64> = []           // that nobody but this table needs, or some of them
+    freed: Vec<u64> = []            // blocks that are free afterwards
+    hold: Vec<DkHold> = []
+    open: bool = false
+    part: Option<u64> = .None
+    got: u64 = 0
+    gone: Vec<u64> = []
+    kept: Vec<Batch> = []           // new rows
+    skip: u64 = 0                   // of the first of these
+    held: u64 = 0
+    much: u64 = 0
+    more: bool = false              // new rows have begun to come
+    new: bool = false               // something is to be written
+    made: Vec<DkMade> = []          // the table is a new one
+    lost: Vec<DkEntry> = []         // and this one goes, or nothing takes its place
+}
+
+/// What `seal` leaves to do: when all else is on the disk, these bytes go to `at`, and when they are there, too, the
+/// file need not be longer than `size`.
+pub struct DuckSeal { at: u64, head: std.bytes.Bytes, size: u64 }
+
+/// Whether something is to be written.
+pub fn DuckEdit.is_new(e: DuckEdit) -> bool { e.new }
+
+/// See `DuckReader.with_places`. Only a DuckDB file has them.
+pub fn Reader.with_places(mut r: Reader) { for x in mut r.duck { x.with_places() } }
+
+/// How often a file has been changed, by its valid header.
+pub fn duck_turn(file: u64) -> u64 needs { Files } fails { Trouble } { dk_open(file)?.turn }
+
+/// What a program has to know that changes the table `sheet`.
+pub fn duck_rules(file: u64, sheet: Sheet) -> DuckRules needs { Files } fails { Trouble } {
+    let f = dk_open(file)?
+    let (_, t, u, _) = dk_choose(mut f, sheet.schema, sheet.name)?
+    let spots: Vec<DkSpot> = []
+    let v = u
+    if v.why.is_empty() { for g in dk_groups(mut f, t, mut spots, mut [])? { v.sizes.push(g.rows) } }
+    v
+}
+
+/// The list of tables, the one that is meant with its rules, and all others.
+fn dk_choose(mut f: DkFile, schema: str, name: str) -> (DkIn, DkTable, DuckRules, Vec<DkTable>) needs { Files } fails { Trouble } {
+    let r = f.chain(f.root, 0)
+    let (mine, rest) = dk_split(mut f, mut r, schema, name)?
+    let t = mine.pop() catch { _ => fail Trouble { msg: "the DuckDB file has no table $name in schema $schema" } }
+    let u = dk_whole(mut r, t)?
+    (move r, move t, move u, move rest)
+}
+/// Reads the list to its end. The first tables are those with this name, of which there is one or none.
+fn dk_split(mut f: DkFile, mut r: DkIn, schema: str, name: str) -> (Vec<DkTable>, Vec<DkTable>) needs { Files } fails { Trouble } {
+    let mine: Vec<DkTable> = []
+    let rest: Vec<DkTable> = []
+    if f.root == DK_NONE { return (move mine, move rest) }
+    r.all(mut f)?
+    for t in move dk_tables_in(mut r)? { if t.entry.kind == DK_TABLE { if t.sheet.name == name && t.sheet.schema == schema { mine.push(move t) } else { rest.push(move t) } } }
+    (move mine, move rest)
+}
+/// All that has to be known of a table, also from other entries of the list.
+fn dk_whole(mut r: DkIn, t: DkTable) -> DuckRules fails { Trouble } {
+    let (name, schema) = (t.sheet.name.lower(), t.sheet.schema.lower())
+    let why = ""
+    r.at = 0
+    for e in dk_entries(mut r)? {
+        match e.kind {
+            1 | 2 | 3 | 6 | 8 | 10 | 30 | 31 => {}
+            4 => {
+                // An index says which table it is for.
+                r.at = e.from
+                r.must(99)?
+                let _ = r.num()?
+                let h = dk_head(mut r)?
+                if r.has(200)? { let _ = r.text()? }
+                if !r.has(201)? || (r.text()?.lower() == name && h.schema.lower() == schema) { why = "it has an index, which only DuckDB can keep" }
+            }
+            11 => why = "the file has triggers, which only DuckDB can run"
+            k => why = "the file holds something that is not known here (of kind $k)"
+        }
+    }
+    r.at = t.entry.from
+    let u = dk_rules(mut r, t.entry.end, t.entry.last, t)?
+    if u.why.is_empty() { u.why = why }
+    move u
+}
+
+/// Begins to change a table. The file has to be locked against all others, and nobody changes it but this.
+pub fn DuckEdit.open(file: u64, schema: str, name: str) -> DuckEdit needs { Files } fails { Trouble } {
+    let f = dk_open(file)?
+    let (list, t, u, others) = dk_choose(mut f, schema, name)?
+    if !u.why.is_empty() { fail Trouble { msg: "table $name cannot be changed here: ${u.why}" } }
+    let e = dk_edit(move f, move list, move t, move u, move others)?
+    e.look()?
+    e
+}
+fn dk_edit(move f: DkFile, move list: DkIn, move t: DkTable, move rules: DuckRules, move others: Vec<DkTable>) -> DuckEdit needs { Files } fails { Trouble } {
+    let space = dk_space(mut f)?
+    let spare = space.free.items()
+    spare.sort_by { a, b => b.cmp(a) }
+    let size = ((f.alloc - 8) / DK_PIECES) & 0xffff_fff8
+    let pen = DkPen { file: f.file, alloc: f.alloc, room: f.alloc - 8, size, blocks: f.blocks, spare: move spare }
+    DuckEdit { f: move f, pen: move pen, space: move space, list: move list, t: move t, rules: move rules, others: move others }
+}
+
+/// Reads what is told of all columns of the table, and where its groups are.
+fn DuckEdit.look(mut e: DuckEdit) needs { Files } fails { Trouble } {
+    if e.t.piece != DK_NONE {
+        let r = e.f.chain(e.t.piece, e.t.skip)
+        let n: u64 = 4096
+        loop {
+            r.want(mut e.f, n)?
+            r.at = 0
+            r.short = false
+            match try dk_past(mut r, e.t.plans) {
+                .Ok(v) => { e.past = move v; break }
+                .Err(_) => { if !r.short || r.next == DK_NONE { r.at = 0; break }; n = r.d.len() * 2 }
+            }
+        }
+        if e.t.rows > 0 {
+            let spots: Vec<DkSpot> = []
+            for g in dk_groups_in(mut r, mut e.f, e.t, mut spots)? { e.groups.push(DkPart { start: g.start, rows: g.rows, spots: std.slice.to_vec(spots[g.first..g.first + e.t.plans.len()]), told: g }) }
+        } else { r.want(mut e.f, 10)?; if r.peek()? == 0xffff && r.d.len() - r.at >= 10 { r.at += 10 } }
+        for p in r.pieces() { e.pieces.push(p) }
+    }
+    if e.past.len() == 0 { for _ in e.t.plans { e.past.push(DkPast { sum: DkSum { some: e.t.rows > 0, nulls: e.t.rows > 0 }, known: e.t.rows == 0 }) } }
+    for p in e.t.plans { e.hold.push(dk_hold(p.clone())) }
+    if e.hold.len() == 0 { fail Trouble { msg: "table ${e.t.sheet.name} has no columns with values" } }
+}
+
+/// Statistics of all columns.
+fn dk_past(mut r: DkIn, plans: [DkPlan]) -> Vec<DkPast> fails { Trouble } {
+    let v: Vec<DkPast> = []
+    r.must(100)?
+    if r.count()? != plans.len() { fail dk_bad("statistics are for other columns") }
+    for p in plans {
+        if !r.flag()? { fail dk_bad("statistics are empty") }
+        r.must(100)?
+        let (sum, known) = dk_stat_sum(mut r, p, 0)?
+        // How many different values there may be. That is a guess in any case, and stays as it is.
+        let at = r.at
+        if r.has(101)? && r.flag()? {
+            if r.has(100)? { let _ = r.num()? }
+            if r.has(101)? { let _ = r.num()? }
+            if r.has(102)? && r.flag()? { r.must(100)?; let _ = r.num()?; r.must(101)?; let k = r.num()?; let _ = r.pass(k)?; r.end()? }
+            r.end()?
+        }
+        v.push(DkPast { sum: move sum, known, tail: std.slice.to_vec(r.d.view_range(at, r.at)) })
+        r.end()?
+    }
+    v
+}
+
+/// The same as `dk_stat`, as a sum that can be told again. The second value is whether the bounds are known.
+fn dk_stat_sum(mut r: DkIn, p: DkPlan, deep: u64) -> (DkSum, bool) fails { Trouble } {
+    if deep > DK_DEEP { fail dk_bad("statistics go too deep") }
+    let s = DkSum {}
+    let known = true
+    s.nulls = r.has(100)? && r.flag()?
+    s.some = r.has(101)? && r.flag()?
+    if r.has(102)? { let _ = r.num()? }
+    r.must(103)?
+    match p.keep {
+        .List | .Array => { r.must(200)?; let _ = dk_stat_sum(mut r, p.kids[0], deep + 1)? }
+        .Kids => { r.must(200)?; if r.count()? != p.kids.len() { fail dk_bad("statistics have another number of fields") }; for k in p.kids { let _ = dk_stat_sum(mut r, k, deep + 1)? } }
+        .Bytes => if p.id == DK_GEOMETRY && r.peek()? == 300 { dk_stat_shape(mut r)?; known = false } else if r.has(200)? {
+            s.first = r.blob()?
+            r.must(201)?
+            s.last = r.blob()?
+            r.must(202)?
+            s.wild = r.flag()?
+            r.must(203)?
+            let sized = r.flag()?
+            r.must(204)?
+            s.long = r.num()?
+            if !sized { s.long = 0xffff_ffff }
+            if s.first.len() != 8 || s.last.len() != 8 { fail dk_bad("statistics of a text have another form") }
+        } else {
+            s.long = if r.has(204)? { r.num()? } else { 0xffff_ffff }
+            let both: Vec<u8> = []
+            if r.has(205)? { both = r.blob()? }
+            r.must(206)?
+            let bits = r.num()?
+            if r.has(207)? { let _ = r.num()? }
+            s.wild = bits & 1 == 0
+            known = both.len() == 24
+            let (n, m) = ((bits >> 3) & 15, (bits >> 7) & 15)
+            for i in 0..8u64 { s.first.push(if known && i < n { both[i] } else { 0 }); s.last.push(if known && i < m { both[12 + i] } else { 0 }) }
+        }
+        .Bits | .Never => {}
+        _ => for i in 0..2u64 {
+            if !r.has(200 + i)? { known = false; continue }
+            r.must(100)?
+            if r.flag()? { r.must(101)?; let (_, raw) = dk_stat_value(mut r, p)?; if i == 0 { s.low = raw } else { s.high = raw } } else { known = false }
+            r.end()?
+        }
+    }
+    r.end()?
+    r.end()?
+    (move s, known || !s.some)
+}
+
+/// Reads what is told of a column of a group: the column, its bytes, and the pieces they are in.
+fn DuckEdit.told(mut e: DuckEdit, s: DkSpot, rows: u64, i: u64) -> (DkCol, DkIn) needs { Files } fails { Trouble } {
+    let r = e.f.chain(s.piece, s.skip)
+    let c = dk_col_in(mut r, mut e.f, e.t.plans[i], rows)?
+    for p in r.pieces() { if e.pieces.is_empty() || e.pieces[e.pieces.len() - 1] != p { e.pieces.push(p) } }
+    (move c, move r)
+}
+/// The blocks of a column are needed no longer.
+fn DuckEdit.let_go(mut e: DuckEdit, c: DkCol) { let v: Vec<u64> = []; c.blocks(mut v); for id in v { e.space.let_go(id, mut e.freed) } }
+
+/// Finds out which rows of a group are deleted.
+fn DuckEdit.see(mut e: DuckEdit, i: u64) needs { Files } fails { Trouble } {
+    if e.groups[i].seen { return }
+    if e.groups[i].told.gone != DK_NONE {
+        let r = e.f.chain(e.groups[i].told.gone, e.groups[i].told.gone_skip)
+        e.groups[i].gone = dk_gone_in(mut r, mut e.f, e.groups[i].told)?
+        for p in r.pieces() { e.pieces.push(p) }
+    }
+    e.groups[i].seen = true
+}
+fn DkPart.empty(g: DkPart) -> bool { dk_count(g.gone, g.rows) == g.rows }
+
+/// The last groups go when nobody needs a row of them.
+fn DuckEdit.trim(mut e: DuckEdit) needs { Files } fails { Trouble } {
+    while e.groups.len() > 0 {
+        let i = e.groups.len() - 1
+        if e.groups[i].spots.is_empty() || (!e.groups[i].seen && e.groups[i].told.gone == DK_NONE) { break }
+        let new = e.groups[i].seen
+        e.see(i)?
+        if !e.groups[i].empty() { if !new { e.groups[i].seen = false }; break }
+        let g = e.groups.pop() catch { _ => break }
+        for j in 0..e.t.plans.len() { let (c, _) = e.told(g.spots[j], g.rows, j)?; e.let_go(c) }
+    }
+}
+
+/// Rows begin to come: all of the part `part` anew, each at its place, or new ones for the end. Of a part, columns without
+/// values stay as they are, and one more column says which rows are deleted.
+pub fn DuckEdit.put(mut e: DuckEdit, part: Option<u64>) fails { Trouble } {
+    if e.open { fail Trouble { msg: "two parts of a DuckDB file cannot be written at the same time" } }
+    if part is .Some(p) { if e.more || p >= e.groups.len() { fail Trouble { msg: "there is no part $p to change" } } }
+    e.open = true
+    e.part = part
+    e.got = 0
+    e.gone.clear()
+    if part.is_some() { for h in mut e.hold { h.clear() } }
+}
+
+pub fn DuckEdit.add(mut e: DuckEdit, b: Batch) needs { Files } fails { Trouble } {
+    let n = e.hold.len()
+    if e.part.is_none() {
+        if b.cols.len() != n { fail Trouble { msg: "a table with $n columns gets rows with ${b.cols.len()}" } }
+        if b.n == 0 { return }
+        e.kept.push(b.clone())
+        e.held += b.n
+        for c in b.cols { e.much += dk_weight(c) }
+        return e.pour(false)?
+    }
+    if b.cols.len() != n + 1 || b.cols[n].n != b.n { fail Trouble { msg: "a part of a table with $n columns comes with ${b.cols.len()}" } }
+    while e.gone.len() * 64 < e.got + b.n { e.gone.push(0) }
+    for j in 0..n { if b.cols[j].n > 0 || b.n == 0 { e.hold[j].add(b.cols[j], 0, b.n)? } }
+    for i in 0..b.n {
+        if b.cols[n].ints[i] == 0 { continue }
+        let at = e.got + i
+        e.gone[at >> 6] = e.gone[at >> 6] | (1u64 << (at & 63).to_u32())
+        for j in 0..n { if b.cols[j].n > 0 { e.hold[j].void(at) } }
+    }
+    e.got += b.n
+}
+/// Roughly the memory that a column takes.
+fn dk_weight(c: Col) -> u64 { let n = c.ints.len() * 8 + c.wides.len() * 16 + c.reals.len() * 8 + c.spans.len() * 8 + c.data.len(); for k in c.kids { n += dk_weight(k) }; n }
+
+/// All rows of this part have come.
+pub fn DuckEdit.finish(mut e: DuckEdit) needs { Files } fails { Trouble } {
+    if !e.open { fail Trouble { msg: "no part is being written" } }
+    e.open = false
+    let Some(p) = e.part else { return e.pour(true)? }
+    e.new = true
+    let rows = e.groups[p].rows
+    // Nothing at all: the part is gone.
+    if e.got == 0 { while e.gone.len() * 64 < rows { e.gone.push(std.u64.MAX) } } else if e.got != rows { fail Trouble { msg: "a part has $rows rows and comes back with ${e.got}" } }
+    e.see(p)?
+    let was = e.groups[p].empty()
+    e.groups[p].gone = std.mem.take(mut e.gone)
+    // Nothing of it is written any more when it has no rows.
+    if e.groups[p].empty() { e.groups[p].dead = !was; return }
+    while e.groups[p].cols.len() < e.hold.len() { e.groups[p].cols.push([]) }
+    for j in 0..e.hold.len() {
+        if e.hold[j].n == 0 { continue }
+        if e.hold[j].n != rows { fail Trouble { msg: "a column of a part has ${e.hold[j].n} rows, and not $rows" } }
+        let o = std.bytes.Bytes.new()
+        let s = dk_column(mut e.pen, mut e.hold[j], e.groups[p].start, mut o)?
+        e.past[j].sum.join(s, e.t.plans[j].keep)
+        e.groups[p].cols[j] = std.slice.to_vec(o.view_of())
+        e.hold[j].clear()
+    }
+}
+
+/// Makes groups of the new rows, as soon as there are enough for one, or of all of them.
+fn DuckEdit.pour(mut e: DuckEdit, last: bool) needs { Files } fails { Trouble } {
+    if !e.more { e.more = true; e.trim()? }
+    while e.held > 0 {
+        let n = std.num.min(e.held, DK_ROWS)
+        let full = n == DK_ROWS || e.much > DK_MUCH
+        if !full && !last { return }
+        for h in mut e.hold { h.clear() }
+        let start: u64 = 0
+        if e.groups.len() > 0 { let g = e.groups[e.groups.len() - 1].clone(); start = g.start + g.rows }
+        if !full {
+            // A few rows join the last group. So that a large one is not written anew for each row, that has to be small as
+            // well: the last groups are then each three times as large as the next one, or more, and there are never many.
+            let v: Vec<DkPart> = []
+            let sum = n
+            while e.groups.len() > 0 {
+                let i = e.groups.len() - 1
+                if !e.groups[i].is_old() || e.groups[i].rows + sum > DK_ROWS || e.groups[i].rows > 3 * sum { break }
+                sum += e.groups[i].rows
+                start = e.groups[i].start
+                v.push(e.groups.pop() catch { _ => break })
+            }
+            while (try v.pop()) is .Ok(g) { e.again(g)? }
+        }
+        let left = n
+        while left > 0 {
+            let k = std.num.min(left, e.kept[0].n - e.skip)
+            for j in 0..e.hold.len() { e.hold[j].add(e.kept[0].cols[j], e.skip, k)? }
+            left -= k
+            e.skip += k
+            if e.skip == e.kept[0].n { let b = e.kept.remove(0) catch { _ => break }; for c in b.cols { let w = dk_weight(c); e.much = if e.much > w { e.much - w } else { 0 } }; e.skip = 0 }
+        }
+        e.held -= n
+        let g = DkPart { start, rows: e.hold[0].n, told: DkGroup { rows: 0, first: 0 } }
+        for j in 0..e.hold.len() {
+            let o = std.bytes.Bytes.new()
+            let s = dk_column(mut e.pen, mut e.hold[j], start, mut o)?
+            e.past[j].sum.join(s, e.t.plans[j].keep)
+            g.cols.push(std.slice.to_vec(o.view_of()))
+            e.hold[j].clear()
+        }
+        e.groups.push(move g)
+        e.new = true
+    }
+}
+
+/// The rows of an old group, without those that are deleted, come first in the one that is made.
+fn DuckEdit.again(mut e: DuckEdit, g: DkPart) needs { Files } fails { Trouble } {
+    let cols: Vec<DkCol> = []
+    let leaves: u64 = 0
+    for j in 0..e.t.plans.len() { let (c, _) = e.told(g.spots[j], g.rows, j)?; e.let_go(c); leaves += c.leaves(); cols.push(move c) }
+    e.f.keep = 8 + leaves + leaves / 2
+    let gone: Vec<u64> = []
+    if g.told.gone != DK_NONE { let r = e.f.chain(g.told.gone, g.told.gone_skip); gone = dk_gone_in(mut r, mut e.f, g.told)?; for p in r.pieces() { e.pieces.push(p) } }
+    let at: u64 = 0
+    while at < g.rows {
+        let n = std.num.min(ROWS, g.rows - at)
+        let left: Vec<u32> = []
+        for i in 0..n { let x = at + i; if x >> 6 >= gone.len() || (gone[x >> 6] >> (x & 63).to_u32()) & 1 == 0 { left.push(i.to_u32()) } }
+        if left.len() > 0 {
+            let b = Batch { n }
+            for j in 0..cols.len() { let c = Col.new(e.t.plans[j].type.clone()); cols[j].at = at; dk_read(mut e.f, mut cols[j], n, mut c)?; b.cols.push(move c) }
+            if left.len() < n { b = b.pick(left) }
+            for j in 0..cols.len() { e.hold[j].add(b.cols[j], 0, left.len())? }
+        }
+        at += n
+    }
+}
+
+/// Which rows of a group are deleted, as DuckDB keeps it.
+fn dk_push_gone(gone: [u64], rows: u64, mut o: std.bytes.Bytes) {
+    let some: u64 = 0
+    let v = std.bytes.Bytes.new()
+    for i in 0..(rows + ROWS - 1) / ROWS {
+        let n = std.num.min(ROWS, rows - i * ROWS)
+        let from = i * 32
+        if from >= gone.len() { break }
+        let k = dk_count(gone[from..std.num.min(from + 32, gone.len())], n)
+        if k == 0 { continue }
+        some += 1
+        v.push_u64_le(i)
+        v.push_byte(if k == ROWS { 0 } else { 1 })
+        v.push_u64_le(i * ROWS)
+        if k == ROWS { continue }
+        v.push_byte(0)
+        for j in 0..32u64 {
+            let x = if from + j < gone.len() { gone[from + j] } else { 0 }
+            // Only rows that are there.
+            if j * 64 >= n { x = 0 } else if n - j * 64 < 64 { x = x & ((1u64 << (n - j * 64).to_u32()) - 1) }
+            v.push_u64_le(x)
+        }
+    }
+    if some == 0 { return }
+    o.push_u64_le(some)
+    o.push_bytes(v.view_of())
+}
+
+/// Writes all but the header, which it gives.
+pub fn DuckEdit.seal(mut e: DuckEdit) -> DuckSeal needs { Files } fails { Trouble } {
+    if e.open { fail Trouble { msg: "a part is not complete" } }
+    e.trim()?
+    // Groups in the middle keep their places, as others are counted from there. But they need no room.
+    for i in 0..e.groups.len() {
+        if !e.groups[i].dead { continue }
+        let (start, rows) = (e.groups[i].start, e.groups[i].rows)
+        let v: Vec<Vec<u8>> = []
+        for j in 0..e.hold.len() {
+            let none = Col.new(e.t.plans[j].type.clone())
+            for _ in 0..rows { none.push_null() }
+            e.hold[j].clear()
+            e.hold[j].add(none, 0, rows)?
+            let o = std.bytes.Bytes.new()
+            let _ = dk_column(mut e.pen, mut e.hold[j], start, mut o)?
+            e.hold[j].clear()
+            v.push(std.slice.to_vec(o.view_of()))
+            e.past[j].sum.nulls = true
+        }
+        e.groups[i].cols = move v
+        e.groups[i].dead = false
+    }
+    e.pen.flush()?
+    let root = if e.made.len() + e.lost.len() == 0 { let spot = e.tell_table()?; e.tell_list(spot)? } else { e.tell_new_list()? }
+    e.tell_free(root)?
+}
+
+/// Tells of all groups of the table, and gives where.
+fn DuckEdit.tell_table(mut e: DuckEdit) -> DkSpot needs { Files } fails { Trouble } {
+    let lists: Vec<Vec<u64>> = []
+    for i in 0..e.groups.len() {
+        e.see(i)?
+        let o = std.bytes.Bytes.new()
+        dk_push_gone(e.groups[i].gone, e.groups[i].rows, mut o)
+        // Each of these lists has pieces of its own, and all of them are named.
+        let v: Vec<u64> = []
+        if o.len() > 0 {
+            v.push(e.pen.chain()?)
+            let at: u64 = 0
+            while at < o.len() {
+                let k = std.num.min(e.pen.size - 8, o.len() - at)
+                if at > 0 { v.push(e.pen.spot()?.piece) }
+                e.pen.tell(o.view_range(at, at + k))?
+                at += k
+            }
+        }
+        lists.push(move v)
+    }
+    let _ = e.pen.chain()?
+    let g = std.bytes.Bytes.new()
+    for i in 0..e.groups.len() {
+        dk_id(mut g, 100)
+        dk_num(mut g, e.groups[i].start)
+        dk_id(mut g, 101)
+        dk_num(mut g, e.groups[i].rows)
+        dk_id(mut g, 102)
+        dk_num(mut g, e.hold.len())
+        for j in 0..e.hold.len() {
+            e.pen.spot()?.push(mut g)
+            let new = e.groups[i].cols.len() > j && e.groups[i].cols[j].len() > 0
+            if e.groups[i].spots.len() > 0 {
+                let (c, r) = e.told(e.groups[i].spots[j], e.groups[i].rows, j)?
+                if new { e.let_go(c) } else { e.pen.tell(r.d.view_range(0, r.at))? }
+            }
+            if new { e.pen.tell(e.groups[i].cols[j])? }
+        }
+        dk_id(mut g, 103)
+        dk_num(mut g, lists[i].len())
+        for p in lists[i] { DkSpot { piece: p, skip: 0 }.push(mut g) }
+        dk_end(mut g)
+    }
+    let spot = e.pen.spot()?
+    let o = std.bytes.Bytes.new()
+    dk_id(mut o, 100)
+    dk_num(mut o, e.past.len())
+    for j in 0..e.past.len() { o.push_byte(1); dk_id(mut o, 100); dk_push_stat(e.t.plans[j], e.past[j].sum, e.past[j].known, mut o); o.push_bytes(e.past[j].tail); dk_end(mut o) }
+    dk_end(mut o)
+    o.push_u64_le(e.groups.len())
+    e.pen.tell(o.view_of())?
+    e.pen.tell(g.view_of())?
+    spot
+}
+
+/// The list of tables again, in which only the place of this one is another.
+fn DuckEdit.tell_list(mut e: DuckEdit, spot: DkSpot) -> u64 needs { Files } fails { Trouble } {
+    let end = e.list.d.len()
+    while end > 0 && e.list.d.byte(end - 1) == 0 { end -= 1 }
+    if end < 2 || !e.list.is_at(end - 2, [0xff, 0xff]) || end < e.rules.end { fail dk_bad("the list of tables does not end as it should") }
+    let (rows, next) = (0u64, 0u64)
+    for g in e.groups { rows += g.rows; next = std.num.max(next, g.start + g.rows) }
+    let o = std.bytes.Bytes.new()
+    o.push_bytes(e.list.d.view_range(0, e.rules.spot))
+    dk_id(mut o, 101)
+    spot.push(mut o)
+    dk_id(mut o, 102)
+    dk_num(mut o, rows)
+    let at = e.rules.rest
+    if e.rules.next > 0 { o.push_bytes(e.list.d.view_range(at, e.rules.next)); dk_num(mut o, next); at = e.rules.next_end }
+    o.push_bytes(e.list.d.view_range(at, end))
+    let root = e.pen.chain()?
+    e.pen.tell(o.view_of())?
+    root
+}
+
+/// The piece that a chain is in goes on with this one. Old versions of DuckDB look for it even if they need nothing in it.
+fn DkIn.live(r: DkIn, mut v: Set<u64>) {
+    for i in 0..r.went.len() { v.insert(r.went[i].0); if r.went[i].1 >= r.at && i > 0 { return } }
+    if r.next != DK_NONE { let _ = v.insert(r.next) }
+}
+
+/// The pieces that other tables need: what is told of two tables can be in the same one.
+fn DuckEdit.live(mut e: DuckEdit) -> Set<u64> needs { Files } fails { Trouble } {
+    let v: Set<u64> = Set.new()
+    for i in 0..e.others.len() {
+        let t = e.others[i].clone()
+        e.list.at = t.entry.from
+        if dk_rules(mut e.list, t.entry.end, t.entry.last, t)?.dark { fail dk_strange("an index") }
+        if t.piece == DK_NONE { continue }
+        let r = e.f.chain(t.piece, t.skip)
+        let spots: Vec<DkSpot> = []
+        let groups = if t.rows > 0 { dk_groups_in(mut r, mut e.f, t, mut spots)? } else { r.want(mut e.f, 1)?; r.at = r.d.len(); [] }
+        r.live(mut v)
+        for g in groups {
+            for j in 0..t.plans.len() {
+                let x = e.f.chain(spots[g.first + j].piece, spots[g.first + j].skip)
+                let _ = dk_col_in(mut x, mut e.f, t.plans[j], g.rows)?
+                x.live(mut v)
+            }
+            if g.gone != DK_NONE { let x = e.f.chain(g.gone, g.gone_skip); let _ = dk_gone_in(mut x, mut e.f, g)?; x.live(mut v) }
+        }
+    }
+    v
+}
+/// How many columns in groups others have. All of them have to be looked at to find the pieces that nobody needs.
+fn DuckEdit.work(e: DuckEdit) -> u64 { let n: u64 = 0; for t in e.others { n += (t.rows / DK_ROWS + 1) * t.plans.len() }; n }
+
+/// Tells which blocks are free from now on, and gives the header that makes all of it valid.
+fn DuckEdit.tell_free(mut e: DuckEdit, root: u64) -> DuckSeal needs { Files } fails { Trouble } {
+    // The pieces of the table can be used again, unless it is too much work to find out: then they are left for later.
+    let old: Set<u64> = Set.new()
+    for p in e.space.pieces { old.insert(p) }
+    for p in e.list.went { old.insert(p.0) }
+    if e.work() < DK_WORK || e.f.turn & 63 == 0 {
+        if (try e.live()) is .Ok(live) { for p in e.pieces { if !live.contains(p) { old.insert(p) } } }
+    }
+    let first = e.pen.chain()?
+    let parts: Vec<(u64, u64)> = []
+    for x in e.space.parts {
+        let mask = x.1
+        for i in 0..DK_PIECES { if old.contains(x.0 | (i << 56)) { mask = mask | (1u64 << i.to_u32()) } }
+        if mask == std.u64.MAX { if e.space.free.insert(x.0) { e.freed.push(x.0) } } else { parts.push((x.0, mask)) }
+    }
+    let uses = e.space.uses.keys()
+    uses.sort_by { a, b => a.cmp(b) }
+    // This list needs pieces, and maybe blocks, that are in it.
+    let left = DK_PIECES - e.pen.piece
+    let more: u64 = 0
+    let need: u64 = 0
+    let free: Vec<u64> = []
+    let mine: Vec<u64> = []
+    let blocks = e.pen.blocks
+    loop {
+        free.clear()
+        mine.clear()
+        blocks = e.pen.blocks
+        let n = e.pen.spare.len()
+        for i in 0..more { if i < n { mine.push(e.pen.spare[n - 1 - i]) } else { mine.push(blocks); blocks += 1 } }
+        for i in 0..(if n > more { n - more } else { 0 }) { free.push(e.pen.spare[i]) }
+        for x in e.freed { free.push(x) }
+        free.sort_by { a, b => a.cmp(b) }
+        while free.len() > 0 && free[free.len() - 1] == blocks - 1 { free.truncate(free.len() - 1); blocks -= 1 }
+        let size = 24 + free.len() * 8 + (uses.len() + e.pen.shared.len()) * 12 + (parts.len() + e.pen.pieces.len() + more) * 16
+        need = (size + e.pen.size - 9) / (e.pen.size - 8)
+        let x = if need > left { (need - left + DK_PIECES - 1) / DK_PIECES } else { 0 }
+        if x <= more { break }
+        more = x
+    }
+    let o = std.bytes.Bytes.new()
+    o.push_u64_le(free.len())
+    for x in free { o.push_u64_le(x) }
+    o.push_u64_le(uses.len() + e.pen.shared.len())
+    for x in uses { o.push_u64_le(x); o.push_u32_le((e.space.uses.get_cloned(x) ?? 2).to_u32()) }
+    for x in e.pen.shared { o.push_u64_le(x.0); o.push_u32_le(x.1.to_u32()) }
+    let n = e.pen.pieces.len()
+    o.push_u64_le(parts.len() + n + more)
+    for x in parts { o.push_u64_le(x.0); o.push_u64_le(x.1) }
+    // A bit for each piece that is free: only the last block has some.
+    let last = e.pen.piece + need
+    for i in 0..n + more {
+        o.push_u64_le(if i < n { e.pen.pieces[i] } else { mine[i - n] })
+        let used = if i + 1 < n { DK_PIECES } else { last - (i + 1 - n) * DK_PIECES }
+        o.push_u64_le(if used >= DK_PIECES { 0 } else { std.u64.MAX << used.to_u32() })
+    }
+    e.pen.tell(o.view_of())?
+    e.pen.told.put_u64_le(8 + e.pen.piece * e.pen.size, DK_NONE)
+    e.pen.done()?
+    if e.pen.pieces.len() != n + more || (more > 0 && e.pen.pieces[n + more - 1] != mine[more - 1]) { fail Trouble { msg: "the list of free blocks of the DuckDB file did not come out right" } }
+    let head = std.bytes.Bytes.new()
+    Files.read(e.f.file, e.f.slot * 4096, 4096, mut head)?
+    if head.len() != 4096 { fail dk_bad("it ends too early") }
+    let at: u64 = 8
+    for x in [e.f.turn + 1, root, first, blocks] { head.put_u64_le(at, x); at += 8 }
+    head.put_u64_le(0, dk_sum(head.view_range(8, 4096)))
+    DuckSeal { at: (3 - e.f.slot) * 4096, head: move head, size: DK_HEAD + blocks * e.f.alloc }
+}
