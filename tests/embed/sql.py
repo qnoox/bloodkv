@@ -88,7 +88,7 @@ SELECT 'x'::INT
 SELECT ?
 SELECT * FROM 'https://example.com/a.csv'
 SELECT * FROM 's3://bucket/a.csv'
-SET memory_limit = '1MB'; SELECT count(DISTINCT i) FROM range(1000000) t(i)
+SET temp_directory = ''; SET memory_limit = '1MB'; SELECT count(DISTINCT i) FROM range(1000000) t(i)
 '''.strip().split("\n")
 
 # Here a server says something else: where nothing is allowed, and how it could be.

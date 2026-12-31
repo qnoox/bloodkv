@@ -160,7 +160,7 @@ Sorts, groups, `DISTINCT`, joins and window functions with `PARTITION BY` that n
 
 - **A server** has them in the folder `sql-temp` of its data, up to `sql-temp-size` for a question.
 - **On the command line** a question may take four fifths of the memory that there is, and the files are where the system wants temporary files. `SET temp_directory = '/mnt/big'` chooses another folder, `''` none, and `SET max_temp_directory_size = '50GB'` sets a limit.
-- **In the browser** there are no such files: a question that needs more than 2 GB ends with `Out of Memory Error`.
+- **In the browser and in the [embedded library](embedding.md)** there are no such files: a question that needs more than its memory, 2 GB in the browser, ends with `Out of Memory Error`.
 
 The same error comes when the limit for the files is reached, and for what has to be in the memory in one piece: a single list or text that is too large, a window function without `PARTITION BY` or with nearly all rows in one part, an `ASOF` join with nearly all rows under one key, recursion, and the tables that a question creates.
 
