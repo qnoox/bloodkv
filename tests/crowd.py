@@ -217,7 +217,7 @@ def forgotten(cmds):
 
 def act(steps, at):
     for s in SIDES: s.fresh()
-    p, behind, asked, changing = [None] * CLIENTS, [], {}, set()
+    p, behind, asked, queued, changing = [None] * CLIENTS, [], {}, {}, set()
     a = b = [(False, [])] * CLIENTS
     for n, (i, cmds) in enumerate(steps):
         at[0] = n
@@ -235,7 +235,11 @@ def act(steps, at):
         if waits and blocks and cmds[0] != ["MULTI"]: cmds = cmds[:blocks[0] + 1]
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
         if blocks and i not in waits: asked[i] = cmds
-        just, changing = changing, {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") or c[:2] == ["CLIENT", "TRACKING"] for c in cmds) else set())
+        # Who changes that behind something it waits for, and those it has its notes sent to.
+        queued = {k: v for k, v in queued.items() if k in behind}
+        if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") or c[:2] == ["CLIENT", "TRACKING"] for c in cmds):
+            queued[i] = queued.get(i, {i}) | {int(x[1:]) for c in cmds if c[:2] == ["CLIENT", "TRACKING"] for x in c if x[:1] == "@"}
+        just, changing = changing, set().union(*queued.values())
         # Valkey keeps news for those who track by prefix until it has read all that came in. Whether a HELLO or QUIT right behind
         # the change counts for it already is up to the network: the same commands lead to one answer or the other.
         if any(c[0] in ("HELLO", "QUIT") for c in cmds[1:]) and any("BCAST" in c for _, v in steps[:n + 1] for c in v): changing.add(i)
