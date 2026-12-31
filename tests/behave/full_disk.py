@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A disk without room, and what stopping has to do with it. The disk is a small one in memory, which Linux lets anybody
 have in a namespace of their own; where that is not allowed, those tests are left out."""
-import os, re, shutil, signal, subprocess, sys, tempfile, time
+import os, re, shutil, signal, subprocess, sys, tempfile, time, urllib.request
 import rig
 from rig import Server, eq, fails, freeze, main, until
 
@@ -66,14 +66,22 @@ def can_have_disks():
     return ok
 
 
+def fine(s):
+    """What /metrics says of the disk: whether the last write to the log worked, the last rewrite of it, the last snapshot. It does not wait for the disk."""
+    t = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % s.port, timeout=3).read().decode()
+    return [int(re.search(r"^# TYPE bloodkv_%s gauge\nbloodkv_%s ([01])$" % (x, x), t, re.M)[1]) for x in ("aof_last_write_ok", "aof_last_rewrite_ok", "rdb_last_save_ok")]
+
+
 def test_it_says_so_and_goes_on_when_there_is_room():
     with Disk() as d:
         c = d.s.client()
+        eq(fine(d.s), [1, 1, 1])
         d.fill(200_000)
         n = d.write_until_refused(c)
         assert n > 20, n
         eq(c.call("exists", "k0"), 1)
         assert b"aof_last_write_status:err" in c.call("info", "persistence")
+        eq(fine(d.s), [0, 0, 0])
         eq(d.s.output().count("cannot write to the disk: %s/kv" % d.at), 1)
         was = d.files()
         time.sleep(2.6)
@@ -83,6 +91,7 @@ def test_it_says_so_and_goes_on_when_there_is_room():
         until(lambda: c.call("set", "more", 1) == "OK", 3)
         assert "writing to the disk works again" in d.s.output()
         assert b"aof_last_write_status:ok" in c.call("info", "persistence")
+        until(lambda: fine(d.s) == [1, 1, 1])
         c.call("waitaof", 1, 0, 0)
         d.s.kill()
         d.s.start()
@@ -118,6 +127,7 @@ def test_without_a_log_a_failed_snapshot_stops_changes():
         d.fill(400_000)
         fails(c.call("SAVE"), "ERR %s/kv: No space left on device" % d.at)
         fails(c.call("SET", "more", 1), "MISCONF The last snapshot failed")
+        eq(fine(d.s), [1, 0, 0])
         fails(c.call("EVAL", "return redis.call('SET', KEYS[1], 1)", 1, "e"), "MISCONF")
         fails(c.call("PING"), "MISCONF")
         eq(c.call("EXISTS", "k1"), 1)
@@ -126,6 +136,7 @@ def test_without_a_log_a_failed_snapshot_stops_changes():
         eq((c.call("CONFIG", "SET", "stop-writes-on-bgsave-error", "yes"), str(c.call("SET", "more", 2))[:7]), ("OK", "MISCONF"))
         d.make_room()
         eq((c.call("SAVE"), c.call("SET", "more", 2)), ("OK", "OK"))
+        eq(fine(d.s), [1, 1, 1])
         # Nobody has to ask for the next one.
         d.fill(400_000)
         fails(c.call("SAVE"), "ERR")
@@ -169,6 +180,7 @@ def test_always_holds_for_those_who_waited_too():
                 raise AssertionError("an answer before it is safe: %s" % repr(one.read())[:60])
             except TimeoutError:
                 one.s.settimeout(30)
+        eq(fine(d.s), [0, 0, 0])
         d.make_room()
         eq(w.read(), [b"l", b"a" * 9000]); eq(len(x.read()), 1); eq(c.read(), [1, b"1-1"])
 
@@ -219,6 +231,7 @@ def test_a_snapshot_that_does_not_fit_stops_nobody():
         fails(c.call("save"), "ERR %s/kv: No space left on device" % d.at)
         assert b"rdb_last_bgsave_status:err" in c.call("info", "persistence")
         assert b"aof_last_write_status:ok" in c.call("info", "persistence")
+        eq(fine(d.s), [1, 0, 0])
         assert "could not make a snapshot" in d.s.output()
         for i in range(300, 320):
             eq(c.call("set", "k%d" % i, "x" * 1000), "OK")

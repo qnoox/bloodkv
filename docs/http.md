@@ -51,7 +51,18 @@ curl localhost:6379/sql -d '{"query": "SELECT type, count(*) AS n FROM keys() GR
 
 ## Numbers
 
-`/metrics` has everything `INFO` has, for Prometheus. `/health` says whether the server is up, without a password.
+`/metrics` has the numbers of `INFO` for Prometheus. `/health` says whether the server is up, without a password, and says so with a full disk, too.
+
+Some of what `INFO` has in words is there as well:
+
+| | |
+|---|---|
+| `bloodkv_aof_last_write_ok` | 0 while the log cannot be written, as when [the disk is full](configuration.md#when-the-disk-is-full), and the server refuses every change. Otherwise 1. **This is what an alarm should watch** |
+| `bloodkv_rdb_last_save_ok`, `bloodkv_aof_last_rewrite_ok` | 0 when the last snapshot failed, until one succeeds. The two are always the same. With `appendonly no` and `save` the server refuses every change until then, so an alarm needs the first one there |
+| `bloodkv_instance_info{role="master",maxmemory_policy="noeviction"}` | Always 1. The labels say what the server is: `role` is `master` or `slave`, as in `INFO` |
+| `bloodkv_commands_latency_seconds{command="get",quantile="0.99"}` | How long a command takes, in seconds: 99 of 100 calls since the start took no longer than this. `latency-tracking-info-percentiles` says which quantiles there are, and `latency-tracking no` leaves all of these out |
+
+There are others for [replicas](replication.md#settings) and [backups](backup.md#what-it-does-while-the-server-works).
 
 ## The dashboard
 
