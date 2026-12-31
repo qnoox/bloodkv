@@ -220,6 +220,22 @@ def test_deep_expressions():
         fails(c.call("SQL", "SELECT 0" + "+1" * 5000), "ERR Parser Error: Max expression depth limit"); eq(ask(s.conn(), "SELECT 1"), [[1]])
 
 
+def test_what_time_it_is():
+    """now() and its kin next to rows of a table, wherever they stand."""
+    words = ("now()", "current_timestamp", "today()", "current_date", "localtimestamp", "get_current_time()", "transaction_timestamp()")
+    with Server() as s:
+        c = s.conn()
+        for i in range(5): c.call("HSET", "v:%d" % i, "born", "20%d1-01-01" % (i * 2 + 1))
+        eq(ask(c, "SELECT count(*) FROM hashes('v:*') WHERE born::TIMESTAMP < now()"), [[1]])
+        eq(ask(c, "SELECT key FROM hashes('v:*') WHERE born::DATE > today() ORDER BY now(), key LIMIT 1"), [["v:1"]])
+        for n in (1, 2, 5000):
+            for w in words: eq((w, ask(c, f"SELECT count(*), count(DISTINCT {w}), count({w}::VARCHAR), bool_and({w} = {w}) FROM range({n}) t(i) WHERE {w}::VARCHAR > '0' OR i < 0")), (w, [[n, 1, n, True]]))
+            eq(ask(c, f"SELECT bool_and(now()::DATE = today() AND year(now()) >= 2026 AND now() - INTERVAL 1 DAY < now() AND now() BETWEEN '2026-01-01' AND '2200-01-01') FROM range({n})"), [[True]])
+            eq(ask(c, f"SELECT DISTINCT date_part(CASE WHEN i % 2 = 0 THEN 'day' ELSE 'year' END, DATE '2024-02-03')::INT AS p FROM range({n}) t(i) ORDER BY p"), [[3], [2024]][:n])
+        eq(ask(c, "SELECT count(*) FROM (SELECT now(), today(), count(*) FROM range(9) GROUP BY ALL)"), [[1]])
+        eq(ask(c, "SELECT max(n) FROM (SELECT row_number() OVER (PARTITION BY today() ORDER BY now()) AS n FROM range(9))"), [[9]])
+
+
 TOO_DEEP = "Error: Max expression depth limit of "
 # So many of these are no problem, whatever it is.
 FINE = 20
