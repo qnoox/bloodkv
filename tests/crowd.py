@@ -64,6 +64,7 @@ class Ear(Conn):
             except Short: self.buf = was; break
             # In the old protocol this comes to whoever has subscribed to anything, or to that channel.
             word = m[:2] if isinstance(m, list) else []
+            if m == "RESET": self.stale = False
             if word in ([b"subscribe", b"__redis__:invalidate"], [b"unsubscribe", b"__redis__:invalidate"]): self.stale = word[0] == b"subscribe"
             if word != [b"message", b"__redis__:invalidate"] or self.stale: self.got.append(m)
 
@@ -197,7 +198,7 @@ def play(steps):
 
 def unsaid(got, before, changing):
     """Without notes about stale copies that are no news: two of them are as good as one, and the second may come while the
-    next step is on already. Whoever changes its protocol right behind something it waits for may be too late for them."""
+    next step is on already. Whoever changes its protocol or asks for them right behind something it waits for may be too late for them."""
     keys, all = next((m[1:] for m in before if isinstance(m, tuple) and m[0] == "invalidate"), ([], False))
     out = []
     for m in got:
@@ -232,7 +233,7 @@ def act(steps, at):
         if waits and blocks and cmds[0] != ["MULTI"]: cmds = cmds[:blocks[0] + 1]
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
         if blocks and i not in waits: asked[i] = cmds
-        changing = {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") for c in cmds) else set())
+        changing = {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") or c[:2] == ["CLIENT", "TRACKING"] for c in cmds) else set())
         # Valkey keeps news for those who track by prefix until it has read all that came in. Whether a HELLO right behind the
         # change counts for it already is up to the network: the same commands lead to one answer or the other.
         if any(c[0] == "HELLO" for c in cmds[1:]) and any("BCAST" in c for _, v in steps[:n + 1] for c in v): changing.add(i)

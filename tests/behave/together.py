@@ -76,6 +76,24 @@ def test_a_word_about_copies_holds_for_a_whole_script_or_transaction(r):
         r.call("CLIENT", "TRACKING", "OFF")
 
 
+def test_notes_to_itself_come_when_the_protocol_changed_along_with_it(r):
+    other = beside(r)
+    me = r.call("CLIENT", "ID")
+    for mode in [], ["BCAST"]:
+        r.call("HELLO", 2)
+        r.many([["HELLO", 3], ["CLIENT", "TRACKING", "ON", "REDIRECT", me, *mode], ["GET", "a"]])
+        other.call("SET", "a", 1)
+        eq(heard(r, 1), [[b"invalidate", [b"a"]]])
+        r.call("CLIENT", "TRACKING", "OFF")
+
+
+def test_an_error_names_the_first_prefix_in_the_way(r):
+    r.call("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "sb", "PREFIX", "sa")
+    for ask, name in (["s"], "existing prefix 'sa'"), (["x", "xy", "s"], "another provided prefix 'xy'"), (["s", "x", "xy"], "existing prefix 'sa'"):
+        eq(name in str(r.call("CLIENT", "TRACKING", "ON", "BCAST", *[w for p in ask for w in ("PREFIX", p)])), True)
+    r.call("CLIENT", "TRACKING", "OFF")
+
+
 def test_everything_goes_in_a_transaction_that_changes_the_protocol(r):
     r.call("CLIENT", "TRACKING", "ON")
     r.call("MULTI"); r.call("FLUSHDB"); r.call("HELLO", 3)
