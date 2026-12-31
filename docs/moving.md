@@ -4,7 +4,7 @@ BloodKV can follow a running Redis or Valkey server as if it were one of its rep
 
 ![Somebody writes to Redis all the time. BloodKV follows, takes over, and writing goes on with it after a few milliseconds.](images/moving.svg)
 
-To see that on your machine: [`examples/moving.sh`](../examples/moving.sh).
+To see that on your machine: [`examples/moving.sh`](../examples/moving.sh). Only want to look at what is in your Redis? `bloodkv open redis://...` shows it in the browser, [without moving anything](open.md).
 
 ## How to do it
 
@@ -80,7 +80,7 @@ What BloodKV held before is gone when it begins to follow, though [`ASOF`](time-
 bloodkv --import dump.rdb          # the folder has to be empty
 ```
 
-That is all it takes when a short standstill does no harm: stop writing, `SAVE` on the old server, and start BloodKV with its file.
+That is all it takes when a short standstill does no harm: stop writing, `SAVE` on the old server, and start BloodKV with its file. `bloodkv open dump.rdb` [only shows what is in it](open.md#a-file).
 
 ## Going back
 

@@ -100,6 +100,7 @@ pub fn cmd_replicaof(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut 
         if !names_host(host) { fail engine.Bad { msg: "ERR Invalid master host" } }
     }
     if cx.c.nested && cn.talk != .Resp { fail engine.Bad { msg: "ERR Command not allowed inside a transaction" } }
+    if srv.pair.guest.on() { fail engine.Bad { msg: ONLY_COPY } }
     if swapping(srv) != 0 { fail engine.Bad { msg: "ERR REPLICAOF not allowed while failing over." } }
     if shuns(srv, cn, a) { fail engine.Bad { msg: SHUNNED } }
     let lure = host.len() > 0 && from_sentinel(cn) && stand(srv) == ALONE
@@ -167,7 +168,7 @@ pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Byte
     t.push_bytes("role:${if alone { "master" } else { "slave" }}\r\n")
     if !alone {
         let link = std.sync.Atomic.load(srv.pair.link, .Acquire)
-        std.sync.Mutex.with(srv.pair.goal) { mut g => t.push_bytes("master_host:${g.host}\r\nmaster_port:${g.port}\r\n") }
+        std.sync.Mutex.with(srv.pair.goal) { mut g => t.push_bytes("master_host:${if srv.pair.guest.file.len() > 0 { "" } else { g.host.clone() }}\r\nmaster_port:${g.port}\r\n") }
         let heard = std.sync.Atomic.load(srv.pair.heard, .Relaxed)
         t.push_bytes("master_link_status:${if link == 4 { "up" } else { "down" }}\r\nmaster_last_io_seconds_ago:${if link == 0 || heard == 0 { -1 } else { std.num.max(cx.c.now - heard, 0) / 1000 }}\r\nmaster_sync_in_progress:${if link == 2 { "1" } else { "0" }}\r\n")
         // Seen from the server it follows. What it has for its own replicas is counted in frames of its log.
@@ -175,6 +176,7 @@ pub fn show_pair(srv: Server, cx: Cx, mut w: engine.World, mut t: std.bytes.Byte
         t.push_bytes("slave_read_repl_offset:${std.num.max(done, std.sync.Atomic.load(srv.pair.read, .Acquire))}\r\nslave_repl_offset:$done\r\n")
         if led(srv) { std.sync.Mutex.with(srv.pair.elder) { mut e => t.push_bytes("master_software:${if e.name.len() > 0 { e.name.clone() } else { "Redis" }}\r\nmaster_replid_followed:${e.id}\r\nmaster_commands_left_out:${e.skipped}\r\n${if e.last.len() > 0 { "master_last_left_out:${e.last}\r\n" } else { "" }}${if e.gaps.len() > 0 { "master_values_left_out:${e.gaps}\r\n" } else { "" }}") } }
         if link == 2 { t.push_bytes("master_sync_left_bytes:${std.num.max(std.sync.Atomic.load(srv.pair.left, .Relaxed), 0)}\r\n") }
+        if srv.pair.guest.on() { srv.pair.show_guest(mut t) }
         if link != 4 { t.push_bytes("master_link_down_since_seconds:${std.num.max(cx.c.now - std.sync.Atomic.load(srv.pair.since, .Relaxed), 0) / 1000}\r\n") }
         // One that Redis servers cannot follow should not take over from Redis, unless somebody wants just that.
         t.push_bytes("slave_priority:${if led(srv) && !cx.conf.priority_set { 0 } else { cx.conf.priority }}\r\nslave_read_only:1\r\nreplica_announced:${if cx.conf.announced { 1u64 } else { 0u64 }}\r\n")
@@ -355,7 +357,8 @@ pub fn take_in(srv: Server, mut cx: Cx, mut s: store.Store, mut r: Reins, partin
                     if !parting && no_room(srv, cx) { wake_follower(srv); return false }
                     if r.at == 0 { r.pupil.rx.push_bytes(r.hand[r.i].d); r.at = size; let _ = std.sync.Atomic.fetch_sub(srv.pair.owing, size, .AcqRel) }
                     if r.pupil.heed(srv, from) { return true }
-                    if r.pupil.halt.len() > 0 { complain("cannot go on with what ${goal_name(srv)} sends: ${r.pupil.halt}. Beginning again with a copy in a minute"); forget_elder(srv); give_up_on(srv, session) }
+                    if r.pupil.halt.len() > 0 && srv.pair.guest.on() { end_with(srv, "it cannot follow any further: ${r.pupil.halt}"); give_up_on(srv, session) }
+                    else if r.pupil.halt.len() > 0 { complain("cannot go on with what ${goal_name(srv)} sends: ${r.pupil.halt}. Beginning again with a copy in a minute"); forget_elder(srv); give_up_on(srv, session) }
                 }
                 .Copy { epoch, parted } => if !take_over(srv, mut cx, mut s, mut r, epoch, parted) { give_up_on(srv, session) }
             }
@@ -529,6 +532,7 @@ pub fn follower(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, 
         if std.sync.Atomic.load(srv.disk.heeded, .Acquire) == 0 { let _ = try std.sys.Poll.wait(mut p, mut none, .Some(5_000_000)); continue }
         session += 1
         let r = visit(srv, mut cx, mut p, host, port, ver, session, mark, mut told)
+        if srv.pair.guest.on() { weigh(srv, cx, mut r) }
         std.sync.Atomic.store(srv.pair.link, 0, .Release)
         cx.tick()
         std.sync.Atomic.store(srv.pair.since, cx.c.now, .Relaxed)
@@ -542,9 +546,10 @@ pub fn follower(srv: Server, id: u64) needs { Crypt, std.sys.Net, std.sys.Poll, 
     let _ = try std.sys.Poll.close(mut p)
 }
 
-/// Finds the other server and stays with it until one of the two has enough.
+/// Finds the other server and stays with it until one of the two has enough. Session 0 only looks how a source is, see `dwell`.
 fn visit(srv: Server, mut cx: Cx, mut p: std.sys.Poller, host: str, port: u64, ver: u64, session: u64, mark: store.Mark, mut told: str) -> Visit needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, store.Files, std.sys.Stdio } {
-    std.sync.Atomic.store(srv.pair.link, 1, .Release)
+    if session > 0 { std.sync.Atomic.store(srv.pair.link, 1, .Release) }
+    if srv.pair.guest.file.len() > 0 { return leaf(srv, mut p, ver, session) }
     let why = ""
     let v = reach(host, port, mut why)
     if v.len() == 0 { v.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; return Visit { why, wait: 1000 } }
@@ -556,13 +561,17 @@ fn visit(srv: Server, mut cx: Cx, mut p: std.sys.Poller, host: str, port: u64, v
         if veil.len() == 0 { v.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; return Visit { why: "TLS is not set up", wait: 1000 } }
         Crypt.begin(l, mut veil[0])
     }
+    if srv.pair.guest.armor.on {
+        l = srv.pair.guest.armor.lib
+        if srv.pair.guest.armor.cover(host) is .Some(x) { veil.push(x) } else { v.drain_with { move fd => std.sys.Net.close_quiet(move fd) }; return Visit { why: "OpenSSL has no memory left", wait: 1000 } }
+    }
     let copy: Vec<store.Intake> = Vec.new_linear()
     v.drain_with { move fd =>
         let raw = std.os.into_raw(move fd)
         let sock = std.os.from_raw(raw)
         let _ = try std.sys.Net.set_nonblocking(sock, true)
         let ok = (try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: T_LINK }, std.sys.Interest.of(.Readable))).is_ok()
-        if ok { out = stay(srv, mut cx, mut p, sock, ver, session, mark, mut copy, mut told, "$host:$port", l, mut veil); let _ = try std.sys.Poll.deregister(mut p, raw) } else { out.why = "the system does not let us wait for it" }
+        if ok { out = if srv.pair.guest.on() { dwell(srv, mut cx, mut p, sock, ver, session, mut copy, l, mut veil) } else { stay(srv, mut cx, mut p, sock, ver, session, mark, mut copy, mut told, "$host:$port", l, mut veil) }; let _ = try std.sys.Poll.deregister(mut p, raw) } else { out.why = "the system does not let us wait for it" }
         std.sys.Net.close_quiet(move sock)
     }
     for x in mut veil { Crypt.drop(l, mut x) }
@@ -588,7 +597,7 @@ fn reach(host: str, port: u64, mut why: str) -> Vec<std.os.Fd> needs { std.sys.N
 
 /// Whose answer is waited for. `Hear`: from now on there are messages. After `Greet` it is a server of
 /// another kind; `Load`: its copy comes, `Talk`: its commands.
-@derive(Copy, Eq) enum Phase { Auth, Over, Now, Follow, Hear, Greet, Psync, Size, Load, Talk }
+@derive(Copy, Eq) enum Phase { Auth, Over, Now, Follow, Hear, Greet, Psync, Size, Load, Talk, Ask }
 
 /// One stay with the other server.
 struct Stay {
@@ -669,43 +678,14 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
                 acked = cx.c.now
             }
         }
-        if veil.len() > 0 {
-            if t.tx.len() > 0 && veil[0].up && veil[0].wire.len() == 0 { if !Crypt.veil(l, mut veil[0], t.tx) { return Visit { why: "the connection cannot be encrypted any more", wait: 1000 } }; t.tx.clear() }
-            if veil[0].wire.len() > 0 {
-                try { veil[0].at += std.sys.Net.send_from(sock, veil[0].wire, veil[0].at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
-                if veil[0].at >= veil[0].wire.len() { veil[0].wire.clear(); veil[0].at = 0 }
-            }
-        } else if t.tx_at < t.tx.len() {
-            try { t.tx_at += std.sys.Net.send_from(sock, t.tx, t.tx_at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
-            if t.tx_at >= t.tx.len() { t.tx.clear(); t.tx_at = 0 }
-        }
+        if !t.push(sock, l, mut veil) { return Visit { why: t.why.clone(), wait: t.wait } }
         events.clear()
         if stuck {
             // The next thing has to wait for the thread that writes. That is not the other server's fault.
             heard = cx.c.now
             let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000))
         } else {
-            let _ = try std.sys.Poll.wait(mut p, mut events, .Some(if t.tx.len() > 0 || (veil.len() > 0 && veil[0].wire.len() > 0) { 5_000_000 } else { 100_000_000 }))
-            let ready = false
-            for e in events { if e.token.raw == T_LINK { ready = true } }
-            if ready {
-                let n: u64 = 0
-                try { n = if veil.len() > 0 { std.sys.Net.recv_upto(sock, mut veil[0].raw, 1_048_576)? } else { std.sys.Net.recv_upto(sock, mut t.rx, 1_048_576)? } } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => { continue }, .UnexpectedEof => {}, _ => return Visit { why: "the connection broke: $kind", wait: 1000 } } }
-                if n == 0 { return Visit { why: "it closed the connection", wait: 1000 } }
-                if veil.len() > 0 {
-                    let why = ""
-                    let seen = Crypt.unveil(l, mut veil[0], mut t.rx, mut why)
-                    if seen == .Failed {
-                        // It may want to know why.
-                        let _ = try std.sys.Net.send_from(sock, veil[0].wire, 0)
-                        return Visit { why: "no encrypted connection: $why", wait: 1000 }
-                    }
-                    if seen == .Ended && t.rx.len() == 0 { return Visit { why: "it closed the connection", wait: 1000 } }
-                }
-                bump(srv.meters.view_linear()[cx.id], M_IN, n)
-                heard = cx.c.now
-                std.sync.Atomic.store(srv.pair.heard, heard, .Relaxed)
-            }
+            if !t.pull(srv, cx, mut p, mut events, sock, l, mut veil, mut heard) { return Visit { why: t.why.clone(), wait: t.wait } }
         }
         if cx.c.now - heard > cx.conf.link_ms { return Visit { why: "nothing heard for ${cx.conf.link_ms / 1000} seconds", wait: 1000 } }
         while t.step != .Hear && t.step != .Load && t.step != .Talk && t.why.len() == 0 {
@@ -733,6 +713,47 @@ fn stay(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u6
         stuck = t.why.len() == 0 && match t.step { .Hear => t.listen(srv, cx, ver, session, mut copy), .Load | .Talk => t.hear_redis(srv, cx, ver, session, mut copy), _ => false }
         if t.why.len() > 0 { return Visit { why: t.why.clone(), wait: t.wait } }
     }
+}
+
+/// Sends what is waiting, as much of it as goes now. False when the connection is of no use any more.
+fn Stay.push(mut t: Stay, sock: std.os.Fd, l: Ossl, mut veil: Vec<Veil>) -> bool needs { Crypt, std.sys.Net } {
+    if veil.len() > 0 {
+        if t.tx.len() > 0 && veil[0].up && veil[0].wire.len() == 0 { if !Crypt.veil(l, mut veil[0], t.tx) { t.why = "the connection cannot be encrypted any more"; return false }; t.tx.clear() }
+        if veil[0].wire.len() > 0 {
+            try { veil[0].at += std.sys.Net.send_from(sock, veil[0].wire, veil[0].at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => { t.why = "the connection broke: $kind"; return false } } }
+            if veil[0].at >= veil[0].wire.len() { veil[0].wire.clear(); veil[0].at = 0 }
+        }
+    } else if t.tx_at < t.tx.len() {
+        try { t.tx_at += std.sys.Net.send_from(sock, t.tx, t.tx_at)? } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => {}, _ => { t.why = "the connection broke: $kind"; return false } } }
+        if t.tx_at >= t.tx.len() { t.tx.clear(); t.tx_at = 0 }
+    }
+    true
+}
+
+/// Waits a moment for something to come, and takes it in. False when nothing ever will.
+fn Stay.pull(mut t: Stay, srv: Server, cx: Cx, mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, sock: std.os.Fd, l: Ossl, mut veil: Vec<Veil>, mut heard: i64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll } {
+    let _ = try std.sys.Poll.wait(mut p, mut events, .Some(if t.tx.len() > 0 || (veil.len() > 0 && veil[0].wire.len() > 0) { 5_000_000 } else { 100_000_000 }))
+    let ready = false
+    for e in events { if e.token.raw == T_LINK { ready = true } }
+    if !ready { return true }
+    let n: u64 = 0
+    try { n = if veil.len() > 0 { std.sys.Net.recv_upto(sock, mut veil[0].raw, 1_048_576)? } else { std.sys.Net.recv_upto(sock, mut t.rx, 1_048_576)? } } catch { std.sys.IoError { kind, .. } => match kind { .WouldBlock => { return true }, .UnexpectedEof => {}, _ => { t.why = "the connection broke: $kind"; return false } } }
+    if n == 0 { t.why = "it closed the connection"; return false }
+    if veil.len() > 0 {
+        let why = ""
+        let seen = Crypt.unveil(l, mut veil[0], mut t.rx, mut why)
+        if seen == .Failed {
+            // It may want to know why.
+            let _ = try std.sys.Net.send_from(sock, veil[0].wire, 0)
+            t.why = "no encrypted connection: $why"
+            return false
+        }
+        if seen == .Ended && t.rx.len() == 0 { t.why = "it closed the connection"; return false }
+    }
+    bump(srv.meters.view_linear()[cx.id], M_IN, n)
+    heard = cx.c.now
+    std.sync.Atomic.store(srv.pair.heard, heard, .Relaxed)
+    true
 }
 
 /// Reads one of the two answers before it begins.
