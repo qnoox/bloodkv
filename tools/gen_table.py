@@ -363,6 +363,10 @@ ft._list -1 r 0 0 0 search s
 ft.config -2 r 0 0 0 search s
 ft.aggregate -3 r 0 0 0 search s
 ft.cursor -2 r 0 0 0 search s
+ft.sugadd -4 wd 1 1 1 search o
+ft.sugget -3 r 1 1 1 search o
+ft.sugdel 3 w 1 1 1 search o
+ft.suglen 2 r 1 1 1 search o
 ts.create -2 wdF 1 1 1 timeseries o
 ts.alter -2 wd 1 1 1 timeseries o
 ts.add -4 wd 1 1 1 timeseries o

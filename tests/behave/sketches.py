@@ -1,11 +1,11 @@
-"""Bloom and cuckoo filters, counts, top lists and t-digests. How each command answers is compared with the module of a
-real Redis in tests/fuzz.py; here it is about what a server has to do with such values."""
+"""Bloom and cuckoo filters, counts, top lists, t-digests, and suggestions. How each command answers is compared with the module of a
+real Redis in tests/fuzz.py and tests/fuzz_suggest.py; here it is about what a server has to do with such values."""
 import random, struct
 from rig import *
 
 rnd = random.Random(11)
 DEBUG = ("--enable-debug-command", "yes")
-KEYS = {"b": "MBbloom--", "c": "MBbloomCF", "g": "CMSk-TYPE", "t": "TopK-TYPE", "d": "TDIS-TYPE"}
+KEYS = {"b": "MBbloom--", "c": "MBbloomCF", "g": "CMSk-TYPE", "t": "TopK-TYPE", "d": "TDIS-TYPE", "n": "trietype0"}
 
 
 def items(n, most=5000):
@@ -13,7 +13,7 @@ def items(n, most=5000):
 
 
 def start(r):
-    r.call("BF.RESERVE", "b", 0.01, 100); r.call("CF.RESERVE", "c", 500); r.call("CMS.INITBYDIM", "g", 200, 5); r.call("TOPK.RESERVE", "t", 10, 50, 4, 0.9); r.call("TDIGEST.CREATE", "d")
+    r.call("BF.RESERVE", "b", 0.01, 100); r.call("CF.RESERVE", "c", 500); r.call("CMS.INITBYDIM", "g", 200, 5); r.call("TOPK.RESERVE", "t", 10, 50, 4, 0.9); r.call("TDIGEST.CREATE", "d"); r.call("FT.SUGADD", "n", "first", 1)
 
 
 def feed(r, n=20):
@@ -21,14 +21,16 @@ def feed(r, n=20):
         got = [r.call("BF.MADD", "b", *items(20)), r.call("CF.INSERT", "c", "ITEMS", *items(10)), r.call("CF.DEL", "c", items(1)[0]),
                r.call("CMS.INCRBY", "g", *sum(([x, rnd.randrange(1, 9)] for x in items(5, 300)), [])),
                r.call("TOPK.ADD", "t", *items(20, 60)), r.call("TOPK.INCRBY", "t", *sum(([x, rnd.randrange(1, 50)] for x in items(5, 60)), [])),
-               r.call("TDIGEST.ADD", "d", *[rnd.gauss(0, 10) for _ in range(60)]), r.call("TDIGEST.QUANTILE", "d", 0.5) if rnd.random() < 0.5 else None]
+               r.call("TDIGEST.ADD", "d", *[rnd.gauss(0, 10) for _ in range(60)]), r.call("TDIGEST.QUANTILE", "d", 0.5) if rnd.random() < 0.5 else None,
+               *[r.call("FT.SUGADD", "n", x, rnd.randrange(1, 90), *([], ["INCR"], ["PAYLOAD", x * 3])[rnd.randrange(3)]) for x in items(10, 700)], r.call("FT.SUGDEL", "n", items(1, 700)[0])]
         assert not [x for x in got if isinstance(x, Err)], got
 
 
 def answers(r):
     all = ["i%d" % i for i in range(5000)]
     return [r.call("BF.MEXISTS", "b", *all), r.call("CF.MEXISTS", "c", *all), r.call("CMS.QUERY", "g", *all[:300]), r.call("TOPK.LIST", "t", "WITHCOUNT"),
-            r.call("TDIGEST.QUANTILE", "d", *[i / 20 for i in range(21)]), r.call("BF.INFO", "b"), r.call("CF.INFO", "c")]
+            r.call("TDIGEST.QUANTILE", "d", *[i / 20 for i in range(21)]), r.call("BF.INFO", "b"), r.call("CF.INFO", "c"),
+            r.call("FT.SUGGET", "n", "", "MAX", 1000, "WITHSCORES", "WITHPAYLOADS"), *[r.call("FT.SUGGET", "n", x, "FUZZY", "WITHSCORES") for x in all[:200:9]], r.call("FT.SUGLEN", "n")]
 
 
 def test_have_i_seen_this(r):
@@ -102,6 +104,7 @@ def test_a_broken_payload_leaves_the_old_value(r):
             if r.call("RESTORE", "f", 0, bytes(x) + crc(x), "REPLACE") == "OK":
                 for c in ("BF.INFO", "CF.INFO", "CMS.INFO", "TOPK.LIST", "TDIGEST.INFO"): r.call(c, "f")
                 r.call("BF.ADD", "f", "x"); r.call("CF.ADD", "f", "x"); r.call("CF.DEL", "f", "x"); r.call("CMS.INCRBY", "f", "x", 1); r.call("TOPK.ADD", "f", "x"); r.call("TDIGEST.ADD", "f", 1); r.call("TDIGEST.QUANTILE", "f", 0.5)
+                r.call("FT.SUGGET", "f", "i", "FUZZY", "WITHPAYLOADS"); r.call("FT.SUGADD", "f", "i1", 1, "INCR"); r.call("FT.SUGDEL", "f", "i2")
     eq(r.call("PING"), "PONG")
 
 
@@ -133,7 +136,7 @@ def test_how_it_was():
         want = answers(r); time.sleep(0.01)
         t = int(r.call("TIME")[0]) * 1000 + int(r.call("TIME")[1]) // 1000; time.sleep(0.01)
         feed(r, 2); now = answers(r)
-        eq([r.call("ASOF", t, *c) for c in (("TOPK.LIST", "t", "WITHCOUNT"), ("BF.INFO", "b"), ("CMS.QUERY", "g", *["i%d" % i for i in range(300)]))], [want[3], want[5], want[2]])
+        eq([r.call("ASOF", t, *c) for c in (("TOPK.LIST", "t", "WITHCOUNT"), ("BF.INFO", "b"), ("CMS.QUERY", "g", *["i%d" % i for i in range(300)]), ("FT.SUGGET", "n", "", "MAX", 1000, "WITHSCORES", "WITHPAYLOADS"))], [want[3], want[5], want[2], want[7]])
         assert now != want and r.call("HISTORY", "t")
         for k in KEYS: eq(r.call("REVERT", k, t), "OK")
         eq(answers(r), want)

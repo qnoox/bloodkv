@@ -15,7 +15,7 @@
 #            Several clients at once, too: waiting, listening, with copies of their own. SEED=... for other dice
 #            MODULES="path/to/redis-server path/to/redisbloom.so path/to/redistimeseries.so path/to/rejson.so", all of
 #            Redis 8, compares filters, estimates, time series, JSON and vectors, too
-#            SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so", all of Redis 8, compares search
+#            SEARCH="path/to/redis-server path/to/redisearch.so path/to/rejson.so", all of Redis 8, compares search and suggestions
 #   valkey   the test suite of Valkey 8.0.6; valkey-tls: the same, with every connection encrypted
 #   sentinel the tests that Valkey has for its Sentinel, plain and encrypted
 #   cluster  slots that move and servers that die while clients write, also with real Valkeys in the same cluster, random
@@ -115,7 +115,10 @@ fuzz() {
     sleep 2
     printf '%-8s ' search; file fuzz-search python3 tests/fuzz.py "$e" "$d" --seconds "$(( ${SECONDS_EACH:-10} * 3 ))" --workers 1 --db 0 --only search || r=1
     grep -q " 0 kinds" "$out/fuzz-search.txt" || r=1
+    printf '%-8s ' suggest; file fuzz-suggest python3 tests/fuzz.py "$e" "$d" --seconds "${SECONDS_EACH:-10}" --workers 1 --db 0 --only suggest || r=1
+    grep -q " 0 kinds" "$out/fuzz-suggest.txt" || r=1
     kill $searched $mine; wait $searched $mine 2> /dev/null
+    file moving-suggest python3 tests/moving.py "$bin" "${search[0]}" "${MOVING_SECONDS:-20}" "${SEED:-$RANDOM}" -- --enable-debug-command local --loadmodule "${search[2]}" --loadmodule "${search[1]}" || r=1
   else echo "search left out: SEARCH does not say where a Redis 8 with that module is"; fi
   file fuzz-same python3 tests/same.py "$a" "$c" || r=1
   kill $ours $theirs $replica; wait $ours $theirs $replica 2> /dev/null

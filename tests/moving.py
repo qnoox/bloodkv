@@ -100,6 +100,14 @@ def newest():
         ["XREADGROUP", "GROUP", "g0", "c1", "COUNT", 2, "CLAIM", 0, "STREAMS", x, ">"], ["XNACK", x, "g0", "FAIL", "IDS", 2, id, "7-0", "FORCE"], ["XACKDEL", x, "g0", "DELREF", "IDS", 1, id]])
 
 
+def suggestion():
+    """Only for servers with the search module. There, a text that was deleted can have its payload back when it is added
+    again without one, so each comes with one. And FT.SUGDEL is passed on even where the key is a string and it failed."""
+    c = [x or "-" for x in fuzz.fuzz_suggest.change()]
+    if c[0] == "SET": return ["DEL", c[1]]
+    return c + ["PAYLOAD", "-"] if c[0] == "FT.SUGADD" and len(c) < 6 and "PAYLOAD" not in c else c
+
+
 SCRIPTS = [
     ["redis.call('incr', KEYS[1]); return redis.call('rpush', KEYS[2], ARGV[1])", 2, "s0", "l2", "x"],
     ["for i = 1, 20 do redis.call('hset', KEYS[1], 'f' .. i % 7, i) end; redis.call('pexpire', KEYS[1], 30)", 1, "h2"],
@@ -169,7 +177,7 @@ ITEMS = ["i%d" % i for i in range(400)]
 ESTIMATES = {
     "MBbloom--": [["BF.DEBUG"], ["BF.MEXISTS", *ITEMS]], "MBbloomCF": [["CF.INFO"], ["CF.MEXISTS", *ITEMS]], "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY", *ITEMS]],
     "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT", *ITEMS]], "TDIS-TYPE": [["TDIGEST.MIN"], ["TDIGEST.MAX"], ["TDIGEST.RANK", 1e308]],
-    "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"]],
+    "trietype0": [["FT.SUGLEN"], ["FT.SUGGET", "", "MAX", 100000, "WITHSCORES", "WITHPAYLOADS"]], "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"]],
 }
 
 
@@ -261,6 +269,7 @@ if "xnack" in kinds: FAMILIES.append([newest] * 3)
 if "hpexpiretime" in kinds: FAMILIES.append([fields] * 3)
 if [x for x in ca.call("COMMAND", "INFO", "BF.ADD") if x]: FAMILIES += [fuzz.FILTERS, fuzz.SKETCHES, fuzz.DIGESTS]
 if [x for x in ca.call("COMMAND", "INFO", "TS.ADD") if x]: FAMILIES += [fuzz.SERIES]
+if [x for x in ca.call("COMMAND", "INFO", "FT.SUGADD") if x]: FAMILIES.append([suggestion] * 3)
 stop, count = threading.Event(), [0]
 ws = [threading.Thread(target=writer, args=(a, stop, count), daemon=True) for _ in range(3)]
 for w in ws: w.start()

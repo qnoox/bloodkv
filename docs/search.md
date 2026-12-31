@@ -73,12 +73,31 @@ print([(d.id, round(float(d.far), 2)) for d in found.docs])  # [('forest', 0.34)
 
 Whatever stands before `=>` filters first, so there are always as many as asked for if there are as many that match. `@look:[VECTOR_RANGE 0.3 $like]` finds all within a distance and can be a part of any query. `FLAT` compares with every vector, `HNSW` has a graph for when there are many. In a JSON document, a vector is a list of numbers.
 
+## While somebody types
+
+A list of texts to suggest is a key of its own and needs no index. Each text has a score; the best of those that begin with what was typed come first, whatever is large or small, in any language.
+
+```
+FT.SUGADD words "desk lamp" 5
+FT.SUGADD words desktop 3 PAYLOAD article:7
+FT.SUGADD words "floor lamp" 2
+FT.SUGADD words desktop 1 INCR            one more bought it: 4 now
+
+FT.SUGGET words de
+  → "desk lamp" desktop
+FT.SUGGET words dekt FUZZY MAX 1 WITHPAYLOADS
+  → desktop article:7
+```
+
+A short text counts more than a long one with the same score, and one that was typed to the end the most. With `FUZZY` one letter may be missing, wrong or too many. `MAX` is 5 unless you say otherwise. `WITHPAYLOADS` returns what was put next to a text, such as the ID of what it stands for. `FT.SUGDEL` takes one away, `FT.SUGLEN` counts them. In redis-py: `ft().sugadd("words", Suggestion("desk lamp", 5))` and `ft().sugget("words", "de")`.
+
 ## Good to know
 
 - **It is always up to date.** When `HSET` has answered, the next search knows. A document that is found matches at the moment it is handed over, also while others write, and what has run out is not found.
 - **Making one stops nobody.** `FT.CREATE` answers at once and takes in what is there in the background, some 70,000 small documents a second. `FT.INFO` says how far it is.
 - **It costs memory and some speed of writing.** About 280 bytes for a document with eight words, a tag and a number, on top of the document. It counts towards `maxmemory`.
 - **After a restart it is made again** from the documents; only its definition is on the disk. Replicas have it as well.
+- **Suggestions are small and quick.** A text takes some 25 bytes more than its letters. Among a million, the best five for what was typed take between 0.02 and 0.2 ms to find, with `FUZZY` up to 0.3 ms.
 - **A search ends.** After 500 ms, or `TIMEOUT`, it hands over what it has by then.
 - **Rights.** Who may not read all of an index's prefixes cannot search it.
 

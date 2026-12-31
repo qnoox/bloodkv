@@ -32,6 +32,8 @@ for (const RESP of [2, 3]) {
     eq((await r.ft.search("near", "*=>[KNN 2 @v $v AS far]", { PARAMS: { v: vec(3.25, 0) }, SORTBY: "far", RETURN: "far", DIALECT: 2 })).documents.map((d) => [d.id, d.value.far]), [["v:3", "0.0625"], ["v:4", "0.5625"]]); eq(await r.ft.dropIndex("near"), "OK");
   }
   eq([...(await r.ft.tagVals("shop", "tags"))].sort(), ["light", "small"]); eq(await r.ft.dropIndex("shop"), "OK"); await fails(r.ft.tagVals("shop", "tags"), "not found");
+  eq([await r.ft.sugAdd("words", "desk lamp", 5), await r.ft.sugAdd("words", "desktop", 3, { PAYLOAD: "p:3" })], [1, 2]); eq(await r.ft.sugGet("words", "DE"), ["desk lamp", "desktop"]);
+  eq((await r.ft.sugGetWithPayloads("words", "dekt", { FUZZY: true, MAX: 1 })).map((x) => ({ ...x })), [{ suggestion: "desktop", payload: "p:3" }]); eq([await r.ft.sugDel("words", "desk lamp"), await r.ft.sugDel("words", "desktop"), await r.ft.sugLen("words")], [1, 1, 0]);
   await fails(r.lPush("k", "1"), "WRONGTYPE");
   ok((await r.sendCommand(["HISTORY", "k"])).length >= 1);
 }
