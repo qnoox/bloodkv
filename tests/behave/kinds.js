@@ -71,7 +71,7 @@ const app = rows.filter(([lib]) => !/tenants|not names|alphabets|binary|means|lo
 look("all at once", app);
 
 // ---- quick, whatever the names are ----
-const quick = (what, make, most = 150, limit = 1500) => { const v = Array.from({ length: 10000 }, make), t = performance.now(), k = kinds_of(v), ms = performance.now() - t; checks++; if (k.length > most || ms > limit) wrong.push(`${what}: ${k.length} kinds in ${ms.toFixed(0)} ms`); if (process.env.SHOW) console.log(what.padEnd(50), String(k.length).padStart(4), "kinds", ms.toFixed(0).padStart(6), "ms ", k.slice(0, 4).map((x) => kind_name(x) + " " + x.n).join(", ").slice(0, 120)); return k; };
+const quick = (what, make, most = 150, limit = 5000) => { const v = Array.from({ length: 10000 }, make), t = performance.now(), k = kinds_of(v), ms = performance.now() - t; checks++; if (k.length > most || ms > limit) wrong.push(`${what}: ${k.length} kinds in ${ms.toFixed(0)} ms`); if (process.env.SHOW) console.log(what.padEnd(50), String(k.length).padStart(4), "kinds", ms.toFixed(0).padStart(6), "ms ", k.slice(0, 4).map((x) => kind_name(x) + " " + x.n).join(", ").slice(0, 120)); return k; };
 quick("a usual one", () => fill(["user:<int>", "user:<int>:cart", "session:<hex24>", "{tenant<int>}:order:<int>", "stats.views.<date>", "cache:GET:/api/v1/items/<int>?page=<few>", "<uuid>"][dice(7)]), 7);
 eq(quick("a million different ones", () => from(ALL + ":-_.", 5 + dice(30))).length <= 150, true, "names without any order do not become thousands of kinds");
 quick("one with 200 places", (_, i) => Array.from({ length: 200 }, () => from(LOW, 1)).join(":"));

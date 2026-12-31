@@ -218,7 +218,7 @@ const does = {
   files({ add = [], drop = [] }) { for (const k of drop) files.delete(k); for (const [k, f] of add) files.set(k, f); return [...files].map(([name, f]) => ({ name, size: f.size })); },
   server(x) { server = x.url ? x : null; },
   /** Asks the server alone. */
-  async far({ query, ms }) { const d = read(await there(JSON.stringify({ query, ms, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
+  async far({ query }) { const d = read(await there(JSON.stringify({ query, readonly: true }))); if (d.error) throw new Error(d.error); return d.result; },
   /** The kinds of keys among the keys that a question brings, as type, name, bytes and whether they run out. What somebody has typed goes first. */
   async kinds({ query, own }) {
     const all = (await does.far({ query })).rows, facts = new Map(all.map((r) => [r[0] + "\n" + r[1], r])), types = new Map(), typed = own.map(kind_from);

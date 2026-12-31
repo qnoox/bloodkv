@@ -221,7 +221,7 @@ function expiry(key, ttl) {
     f.addEventListener("keydown", (x) => { if (x.key === "Escape") safe(show)(key); });
     e.currentTarget.replaceWith(f); s.focus(); s.select();
   };
-  return el("button", { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
+  return el(bench.copy ? "span" : "button", bench.copy ? {} : { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
 }
 
 function pretty(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
@@ -291,7 +291,7 @@ const right_after = (id) => (id.includes("-") ? id : String(ms_of(id) + 1));
 
 function past_list(key, history, at, no) {
   const row = (label, sub, when) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: "did", title: sub }, sub)));
-  return el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, no || (history.length ? "Pick a moment to see what the key was." : "No changes on record.")),
+  return el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, no || (history.length ? "Pick a moment to see what the key was." : bench.copy?.since ? `No changes since ${clock_of(bench.copy.since)}.` : "No changes on record.") + (bench.copy?.since ? ` What was before ${clock_of(bench.copy.since)} is not known.` : "")),
     el("ol", {}, history.length ? row("Now", "as it is", null) : null, history.map(([id, cmd]) => row(clock(ms_of(id)), cmd.map(String).filter((_, i) => i !== 1).join(" ").slice(0, 200), right_after(id)))));
 }
 
