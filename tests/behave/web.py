@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HTTP on the same port: REST in Upstash's shape, streams of events, metrics, the dashboard's files, MCP."""
-import base64, json, os, random, re, socket, threading, time
-from rig import Server, eq, until, main
+import base64, json, os, random, re, socket, tempfile, threading, time
+from rig import Server, eq, until, main, WINDOWS
 
 
 class Web:
@@ -421,19 +421,27 @@ def test_databases():
         eq(Web(s.port).get("/get/k", X_DB="99")[0], 400)
 
 
-def test_numbers_for_prometheus():
-    def numbers(w):
-        code, b = w.ask("GET", "/metrics")
-        eq(code, 200)
-        seen = {}
-        for l in b.decode().split("\n")[:-1]:
-            if l.startswith("#"): continue
-            m = re.fullmatch(r'([a-z_:][a-z0-9_:]*)(\{[a-z]+="[^"\\]*"\})? (-?[0-9.e+-]+)', l)
-            assert m, l
-            assert m[1] + (m[2] or "") not in seen, l
-            seen[m[1] + (m[2] or "")] = float(m[3])
-        return seen
+def numbers(w):
+    """What /metrics says, as Prometheus reads it: a family begins with its type, comes once, and names nothing twice."""
+    code, b = w.ask("GET", "/metrics")
+    eq((code, w.h["content-type"]), (200, "text/plain; version=0.0.4; charset=utf-8"))
+    seen, kinds, now = {}, {}, None
+    for l in b.decode().split("\n")[:-1]:
+        if l.startswith("# HELP "): continue
+        if l.startswith("# TYPE "):
+            now, kind = l.split(" ")[2:]
+            assert now not in kinds and kind in ("counter", "gauge", "summary"), l
+            kinds[now] = kind
+            continue
+        m = re.fullmatch(r'([a-z_:][a-z0-9_:]*)(\{[a-z_]+="(?:[^"\\]|\\["\\n])*"(?:,[a-z_]+="(?:[^"\\]|\\["\\n])*")*\})? (-?[0-9.e+-]+)', l)
+        assert m, l
+        assert m[1] == now or kinds[now] == "summary" and m[1] in (now + "_sum", now + "_count"), (now, l)
+        assert m[1] + (m[2] or "") not in seen, l
+        seen[m[1] + (m[2] or "")] = float(m[3])
+    return seen
 
+
+def test_numbers_for_prometheus():
     with Server() as s, Server() as t:
         w = Web(s.port)
         w.get("/set/a/1"); w.get("/get/a"); w.get("/nope")
@@ -446,6 +454,55 @@ def test_numbers_for_prometheus():
         until(lambda: numbers(Web(s.port)).get('bloodkv_replica_up{replica="127.0.0.1:%d"}' % t.port) == 1)
         seen = numbers(Web(s.port))
         eq((seen["bloodkv_connected_slaves"], seen['bloodkv_replica_lag_seconds{replica="127.0.0.1:%d"}' % t.port], seen["bloodkv_sync_full"]), (1, 0, 1))
+
+
+def test_the_state_in_numbers():
+    with Server("--maxmemory-policy", "allkeys-lru") as s, Server() as t:
+        w, c = Web(s.port), s.client()
+        seen = numbers(w)
+        eq([seen["bloodkv_" + x] for x in ("aof_last_write_ok", "aof_last_rewrite_ok", "rdb_last_save_ok")], [1, 1, 1])
+        eq(seen['bloodkv_instance_info{maxmemory_policy="allkeys-lru",role="master"}'], 1)
+        c.call("REPLICAOF", "127.0.0.1", t.port)
+        eq({k: v for k, v in numbers(w).items() if "instance_info" in k}, {'bloodkv_instance_info{maxmemory_policy="allkeys-lru",role="slave"}': 1})
+
+
+def test_how_long_commands_take_in_numbers():
+    with Server("--enable-debug-command", "yes") as s:
+        w, c = Web(s.port), s.client()
+        def quantiles(cmd):
+            """The numbers of one command by quantile, next to what INFO has in microseconds."""
+            seen, info = numbers(w), c.call("INFO", "latencystats").decode()
+            tag = '{command="%s"' % cmd
+            for a, b in (("latency_seconds_count", "total"), ("latency_seconds_sum", "seconds_total")):
+                eq(seen["bloodkv_commands_%s%s}" % (a, tag)], seen["bloodkv_commands_%s%s}" % (b, tag)])
+            start = 'bloodkv_commands_latency_seconds%s,quantile="' % tag
+            line = re.search(r"latency_percentiles_usec_%s:(.*)\r" % re.escape(cmd), info)[1]
+            return {k[len(start):-2]: round(v * 1e6, 3) for k, v in seen.items() if k.startswith(start)}, {k: float(v) for k, v in (x.split("=") for x in line.split(","))}
+        for i in range(100): c.call("SET", "k", i)
+        c.call("CLIENT", "LIST")
+        eq(c.call("DEBUG", "SLEEP", "0.02"), "OK")
+        for cmd in ("set", "client|list", "debug"):
+            ours, info = quantiles(cmd)
+            eq(ours, {"0.5": info["p50"], "0.99": info["p99"], "0.999": info["p99.9"]})
+        assert 0.02 <= numbers(w)['bloodkv_commands_latency_seconds{command="debug",quantile="0.5"}'] < 1
+        # Whatever is asked for, and each once.
+        eq(c.call("CONFIG", "SET", "latency-tracking-info-percentiles", "0 12.345678 100 100.0"), "OK")
+        ours, info = quantiles("set")
+        eq(ours, {"0": info["p0"], "0.12345678": info["p12.345678"], "1": info["p100"]})
+        eq(c.call("CONFIG", "SET", "latency-tracking", "no"), "OK")
+        eq([k for k in numbers(w) if "latency_seconds" in k], [])
+
+
+def test_numbers_with_odd_names():
+    """A line that Prometheus cannot read costs it all the others, too."""
+    with tempfile.TemporaryDirectory(prefix="odd" if WINDOWS else 'od"d\\ {a="b"},\u00e9 ') as d, Server("--backup", d) as s:
+        c = s.client()
+        for e in ("MY:OWN x", "MY:OWN x", 'MY"ERR x', "MY\\ERR x", "MYERR x", "A=1,count=9 x", "\u00e9}{ x"):
+            c.call("EVAL", "return redis.error_reply(ARGV[1])", 0, e)
+        seen = numbers(Web(s.port))
+        eq({k: v for k, v in seen.items() if k.startswith("bloodkv_errors_total")}, {'bloodkv_errors_total{kind="%s"}' % k: n for k, n in (("MY:OWN", 2), ("MYERR", 3), ("A=1,count=9", 1), ("\u00e9}{", 1))})
+        k = next(k for k in seen if k.startswith("bloodkv_backup_info"))
+        assert 'destination="%s"' % d.replace("\\", "\\\\").replace('"', '\\"') in k, k
 
 
 def test_agents():

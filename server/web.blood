@@ -677,7 +677,11 @@ fn push_meters(r: [u8], mut b: std.bytes.Bytes) {
     let errs = std.bytes.Bytes.new()
     let up = std.bytes.Bytes.new()
     let lag = std.bytes.Bytes.new()
+    let spread = std.bytes.Bytes.new()
+    let sums: Map<str, str> = Map.new()
+    let kinds: Map<str, u64> = Map.new()
     let copied: Vec<str> = []
+    let about: Vec<str> = []
     for raw in std.text.from_utf8_lossy(r).split("\r\n") {
         let c = std.bytes.find_byte(raw, 0, raw.len(), ':')
         let rd: [u8] = raw
@@ -690,8 +694,18 @@ fn push_meters(r: [u8], mut b: std.bytes.Bytes) {
             calls.push_bytes("bloodkv_commands_total$tag${pick_out(val, "calls")}\n")
             took.push_bytes("bloodkv_commands_seconds_total$tag$us\n")
             failed.push_bytes("bloodkv_commands_failed_total$tag${pick_out(val, "failed_calls")}\n")
-        } else if name.starts_with("errorstat_") { let kind = name[10..name.len()].clone().replace("\"", "").replace("\\", ""); errs.push_bytes("bloodkv_errors_total{kind=\"$kind\"} ${pick_out(val, "count")}\n") }
-        else if name.starts_with("db") && val.starts_with("keys=") {
+            sums.insert(name[8..name.len()].clone(), "bloodkv_commands_latency_seconds_sum$tag$us\nbloodkv_commands_latency_seconds_count$tag${pick_out(val, "calls")}\n")
+        } else if name.starts_with("latency_percentiles_usec_") {
+            let cmd = name[25..name.len()].clone()
+            push_spread(cmd, val, mut spread)
+            spread.push_bytes(sums.get_cloned(cmd) ?? "")
+        } else if name.starts_with("errorstat_") {
+            // Scripts make up kinds of their own: with a colon in it, or the same as another one but for a quote.
+            let .Ok(e) = (try raw.rfind(":count=")) else { continue }
+            let kind = raw[10..e].clone().replace("\"", "").replace("\\", "")
+            let had = kinds.get_cloned(kind) ?? 0
+            kinds.insert(kind, had + (engine.parse_uint(raw[e + 7..raw.len()]) ?? 0))
+        } else if name.starts_with("db") && val.starts_with("keys=") {
             keys.push_bytes("bloodkv_db_keys{db=\"${name[2..name.len()]}\"} ${pick_out(val, "keys")}\n")
             exps.push_bytes("bloodkv_db_keys_expiring{db=\"${name[2..name.len()]}\"} ${pick_out(val, "expires")}\n")
         } else if name.starts_with("slave") && val.starts_with("ip=") {
@@ -702,15 +716,37 @@ fn push_meters(r: [u8], mut b: std.bytes.Bytes) {
             copied.push("${name[7..name.len()]}=\"${val.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
         } else if name == "master_link_status" {
             b.push_bytes("# TYPE bloodkv_master_link_up gauge\nbloodkv_master_link_up ${if val == "up" { "1" } else { "0" }}\n")
+        } else if name == "aof_last_write_status" || name == "aof_last_bgrewrite_status" || name == "rdb_last_bgsave_status" {
+            let ok = name.replace("bg", "").replace("_status", "_ok")
+            b.push_bytes("# TYPE bloodkv_$ok gauge\nbloodkv_$ok ${if val == "ok" { "1" } else { "0" }}\n")
+        } else if name == "role" || name == "maxmemory_policy" {
+            about.push("$name=\"$val\"")
         } else if is_number(val) && !name.ends_with("_version") && !name.starts_with("master_replid") && name != "master_host" {
             let total = name.starts_with("sync_") || name.starts_with("total_") || name.starts_with("evicted_") || name.starts_with("expired_") || name.starts_with("keyspace_") || name.starts_with("used_cpu_") || name.starts_with("rejected_") || name.starts_with("acl_access_denied_")
             b.push_bytes("# TYPE bloodkv_$name ${if total { "counter" } else { "gauge" }}\nbloodkv_$name $val\n")
         }
     }
     if copied.len() > 0 { b.push_bytes("# TYPE bloodkv_backup_info gauge\nbloodkv_backup_info{${std.text.join(copied, ",")}} 1\n") }
-    let put = [("db_keys", "gauge"), ("db_keys_expiring", "gauge"), ("commands_total", "counter"), ("commands_seconds_total", "counter"), ("commands_failed_total", "counter"), ("errors_total", "counter"), ("replica_up", "gauge"), ("replica_lag_seconds", "gauge")]
-    let parts = [keys, exps, calls, took, failed, errs, up, lag]
-    for i in 0..8 { if parts[i].len() > 0 { b.push_bytes("# TYPE bloodkv_${put[i].0} ${put[i].1}\n"); b.push_bytes(parts[i]) } }
+    if about.len() > 0 { b.push_bytes("# TYPE bloodkv_instance_info gauge\nbloodkv_instance_info{${std.text.join(about, ",")}} 1\n") }
+    kinds.for_each { k, n => errs.push_bytes("bloodkv_errors_total{kind=\"$k\"} $n\n") }
+    let put = [("db_keys", "gauge"), ("db_keys_expiring", "gauge"), ("commands_total", "counter"), ("commands_seconds_total", "counter"), ("commands_failed_total", "counter"), ("errors_total", "counter"), ("replica_up", "gauge"), ("replica_lag_seconds", "gauge"), ("commands_latency_seconds", "summary")]
+    let parts = [keys, exps, calls, took, failed, errs, up, lag, spread]
+    for i in 0..9 { if parts[i].len() > 0 { b.push_bytes("# TYPE bloodkv_${put[i].0} ${put[i].1}\n"); b.push_bytes(parts[i]) } }
+}
+
+/// `p50=1.003,p99=3.007` in µs, as lines with seconds.
+fn push_spread(cmd: str, t: str, mut b: std.bytes.Bytes) {
+    let had: Vec<str> = []
+    for x in t.split(",") {
+        let e = std.bytes.find_byte(x, 0, x.len(), '=')
+        if e >= x.len() || had.contains(x[0..e]) { continue }
+        had.push(x[0..e].clone())
+        b.push_bytes("bloodkv_commands_latency_seconds{command=\"$cmd\",quantile=\"")
+        engine.push_fixed(mut b, (engine.parse_float(x[1..e]) ?? 0.0) / 100.0, 8, true)
+        b.push_bytes(b"\"} ")
+        engine.push_fixed(mut b, (engine.parse_float(x[e + 1..x.len()]) ?? 0.0) / 1_000_000.0, 9, true)
+        b.push_byte('\n')
+    }
 }
 
 fn is_number(t: str) -> bool {
