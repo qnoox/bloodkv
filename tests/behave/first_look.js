@@ -51,11 +51,23 @@ const redis = (...cmds) => new Promise((yes, no) => {
   for (const [name, want] of [[hostile, "40 rows"], [quotes, "40 rows"], ["queue", "3 rows"]]) { await p.locator("#b-tabs .pick").first().click(); await go(name); await state(want); checks.push(`${name} can be asked for`); }
   eq(await p.evaluate(() => document.querySelectorAll(".sheet img, #b-tabs img").length), 0, "in the table and the tabs, too");
 
+  // ---- estimates say so, and what does not work, too ----
+  const how = () => p.locator("#b-kinds .k-how").innerText(), slow = (f) => p.evaluate((f) => { window.real ||= count_kinds; count_kinds = eval(f); kinds.rows = []; kinds.at = 0; safe(refresh_keys)(); }, f);
+  await p.locator("#b-tabs .pick").first().click(); await slow("(v) => new Promise((yes) => setTimeout(yes, 4000)).then(() => real(v))");
+  await soon(async () => /^Estimated from \d+ names\. All of them are being counted/.test(await how().catch(() => "")), true, "until all are counted it says that the numbers are estimates");
+  await soon(async () => /counted, not estimated/.test(await how().catch(() => "")), true, "and then that they are none");
+  await p.evaluate(() => type_kinds(["session:a*"])); await slow("() => Promise.reject(new Error('it took too long'))"); await soon(async () => [/because counting all of them did not work: it took too long$/.test(await how().catch(() => "")), (await p.locator("#b-kinds h1").innerText().catch(() => ""))], [true, "≈ 941 keys, 9 kinds"], "also when they cannot be counted at all, with a pattern of one's own");
+  await p.evaluate(() => { type_kinds([]); count_kinds = real; return refresh_keys(); }); await soon(async () => (await list())[1], ["user:*", "hash", "300 keys", "never"], "counted again");
+  await p.evaluate(() => { count_kinds = () => Promise.reject(new Error("it took too long")); return refresh_keys(true); }); eq([/counting once more did not work: it took too long/.test(await how()), (await list())[1][2]], [true, "300 keys"], "a list that cannot be counted once more stays, and says of when it is");
+  await p.evaluate(() => { count_kinds = real; return refresh_keys(true); });
+
   // ---- a pattern that somebody changes ----
   await p.locator("#b-tabs .pick").first().click();
   const change = async (name, to) => { const r = p.locator("#b-kinds tr", { has: p.locator(`[data-id=${JSON.stringify(name)}]`) }); await r.hover(); await r.locator(".k-edit").first().click(); await p.fill("#b-kinds input", to); await p.press("#b-kinds input", "Enter"); };
   await change("string session:*", "session:a*");
   await soon(async () => [(await kind("session:a*"))?.[2], (await kind("session:*"))?.[2]], ["100 keys", "100 keys"], "a pattern can be changed, and the rest is still counted");
+  await go("session:*"); await state("100 rows"); eq((await column(0)).some((k) => k.startsWith("session:a")), false, "and shows only what the new pattern has not"); await p.locator("#b-tabs .pick").first().click();
+  await go("session:a*"); await state("100 rows"); eq((await column(0)).every((k) => k.startsWith("session:a")), true, "which shows its own"); await p.locator("#b-tabs .pick").first().click();
   await p.reload(); await p.locator("#b-kinds .k-go").first().waitFor(); await soon(async () => (await kind("session:a*"))?.[2], "100 keys", "it stays after a reload");
   await p.click('#b-kinds [title="Back to what was found"]'); await soon(async () => [(await kind("session:a*"))?.[2], (await kind("session:*"))?.[2]], [undefined, "200 keys"], "and can be taken back");
 

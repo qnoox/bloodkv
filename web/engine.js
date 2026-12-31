@@ -221,10 +221,11 @@ const does = {
   /** The kinds of keys among the keys that a question brings, as type, name, bytes and whether they run out. What somebody has typed goes first. */
   async kinds({ query, own }) {
     if (typeof kinds_of === "undefined") importScripts("kinds.js");
-    const all = (await does.far({ query })).rows, facts = new Map(all.map((r) => [r[0] + "\n" + r[1], r])), types = new Map(), typed = own.map(kind_from);
-    for (const [t, n] of all) { const k = typed.find((k) => fits_kind(k, n)); if (k) { if (k.some.length < 20) k.some.push(n); continue; } if (types.has(t)) types.get(t).push(n); else types.set(t, [n]); }
-    const found = [...types].flatMap(([type, v]) => kinds_of(v).map(({ names, ...k }) => { const f = names.map((n) => facts.get(type + "\n" + n)); return { ...k, type, bytes: f.reduce((s, r) => s + Number(r[2]), 0), out: f.filter((r) => r[3]).length }; }));
-    return { seen: all.length, found, typed: typed.map(({ re, ...k }) => k) };
+    const all = (await does.far({ query })).rows, facts = new Map(all.map((r) => [r[0] + "\n" + r[1], r])), types = new Map(), typed = own.map(kind_from), mine = new Map();
+    const row = (k, type, names) => { const f = names.map((n) => facts.get(type + "\n" + n)), { re, names: _, ...x } = k; return { ...x, type, n: names.length, bytes: f.reduce((s, r) => s + Number(r[2]), 0), out: f.filter((r) => r[3]).length }; };
+    const put = (m, id, n) => { if (m.has(id)) m.get(id).push(n); else m.set(id, [n]); };
+    for (const [t, n] of all) { const i = typed.findIndex((k) => fits_kind(k, n)); if (i < 0) { put(types, t, n); continue; } put(mine, `${i} ${t}`, n); if (typed[i].some.length < 20) typed[i].some.push(n); }
+    return { seen: all.length, typed: typed.map(({ re, ...k }) => k), own: [...mine].map(([id, v]) => { const at = id.indexOf(" "); return row(typed[Number(id.slice(0, at))], id.slice(at + 1), v); }), found: [...types].flatMap(([type, v]) => kinds_of(v).map((k) => row(k, type, k.names))) };
   },
   /** Where each statement begins and ends, counted in characters. */
   split({ text }) {

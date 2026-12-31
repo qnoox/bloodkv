@@ -432,24 +432,32 @@ async function look_for_kinds(again) {
   const turn = ++kinds.turn, db = state.db, gone = () => turn !== kinds.turn || db !== state.db, from = performance.now(), typed = typed_kinds();
   const done = (x) => { if (!gone()) { Object.assign(kinds, x, { db, error: null, ms: performance.now() - from, at: Date.now() }); bench.keys = kinds.rows; kinds_changed(); } };
   if (kinds.db !== db) for (const id of [...bench.cols.keys()]) if (/^\w+\('/.test(id)) { bench.cols.delete(id); bench.open.delete("." + id); }
-  let v = again && kinds.db === db ? kinds.v : [], got = null, seen = v.length ? kinds.seen : 0;
-  for (let round = 0; round < KIND_ROUNDS; round++) {
-    if (v.length) { const c = await count_kinds(v); if (gone()) return; const stuck = got && got.left && c.left && c.left.n >= got.left.n; got = c; if (!c.left || stuck || performance.now() - from > KIND_PATIENCE) break; }
-    const few = `SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out FROM keys()`;
-    const s = await call("kinds", { query: `SELECT * FROM (${v.length ? `SELECT * EXCLUDE (kind) FROM (SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out, ${kind_case(v)} AS kind FROM keys()) WHERE kind IS NULL` : few}) USING SAMPLE ${NAMES}`, own: v.length ? [] : typed.map((k) => k.glob) });
-    if (gone()) return;
-    seen += s.seen; if (!s.seen) { if (!v.length) got = { rows: [], left: null }; break; }
-    const first = !v.length; v = more_kinds(first ? s.typed : v, s.found);
-    // Counting takes a while when there are very many: until then, what can be said from the names.
-    if (first && !kinds.rows.length) { const wait = setTimeout(async () => { const all = await run("DBSIZE").catch(() => 0); if (!gone() && !got && all) done({ v, seen: s.seen, left: null, rows: s.found.map((k) => ({ ...k, name: kind_name(k), n: Math.round(k.n / s.seen * all), bytes: k.bytes / s.seen * all, out: k.out === k.n ? Math.round(k.n / s.seen * all) : Math.round(k.out / s.seen * all), about: true })) }); }, 700); kinds.wait = wait; }
+  let v = again && kinds.db === db ? kinds.v : [], got = null, seen = v.length ? kinds.seen : 0, guess = null, wait;
+  try {
+    for (let round = 0; round < KIND_ROUNDS; round++) {
+      if (v.length) { const c = await count_kinds(v); if (gone()) return; const stuck = got && got.left && c.left && c.left.n >= got.left.n; got = c; if (!c.left || stuck || performance.now() - from > KIND_PATIENCE) break; }
+      const few = `SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out FROM keys()`;
+      const s = await call("kinds", { query: `SELECT * FROM (${v.length ? `SELECT * EXCLUDE (kind) FROM (SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out, ${kind_case(v)} AS kind FROM keys()) WHERE kind IS NULL` : few}) USING SAMPLE ${NAMES}`, own: v.length ? [] : typed.map((k) => k.glob) });
+      if (gone()) return;
+      seen += s.seen; if (!s.seen) { if (!v.length) got = { rows: [], left: null }; break; }
+      const first = !v.length; v = more_kinds(first ? s.typed : v, s.found);
+      // Counting takes a while when there are very many, or does not work at all: until then, what can be said from the names.
+      if (first && !kinds.rows.some((k) => !k.about && kinds.db === db)) {
+        guess = async (error = null) => { const all = await run("DBSIZE"), of = (n) => Math.round(n / s.seen * all); if (!gone() && (error || !got)) { done({ v, seen: s.seen, left: null, rows: [...s.own, ...s.found].map((k) => ({ ...k, name: kind_name(k), n: of(k.n), bytes: k.bytes / s.seen * all, out: of(k.out), about: true })) }); if (error) { kinds.error = error; kinds_changed(); } } };
+        wait = setTimeout(() => guess().catch(() => {}), 700);
+      }
+    }
+    if (v.length && !got) got = await count_kinds(v);
+  } catch (e) {
+    clearTimeout(wait); if (guess && !got) return guess(e.message);
+    throw e;
   }
-  clearTimeout(kinds.wait);
-  if (v.length && !got) got = await count_kinds(v);
+  clearTimeout(wait);
   done({ v, seen, ...got });
 }
 async function refresh_keys(again) {
   if (bench.alone) return;
-  try { await look_for_kinds(again === true); } catch (e) { kinds.error = e.message; if (!kinds.rows.some((k) => k.about)) kinds.rows = bench.keys = []; kinds_changed(); }
+  try { await look_for_kinds(again === true); } catch (e) { kinds.error = e.message; if (kinds.db !== state.db) kinds.rows = bench.keys = []; kinds_changed(); }
   if (again === true) return;
   // Only there when the server may show a folder (sql-dir).
   try { bench.there = (await call("far", { query: "SELECT file FROM glob('**') LIMIT 2000" })).rows.map((r) => r[0]).filter((n) => KNOWN.test(n)).slice(0, 300); } catch { bench.there = []; }
@@ -516,7 +524,7 @@ function show_kinds() {
       el("tbody", {}, shown.map(row),
         left && el("tr", { class: "k-left" }, el("td", { class: "k-name" }, "of no kind that was found"), el("td", { class: "k-type" }), el("td", { class: "num k-n" }, left.n.toLocaleString("en-US"), el("span", {}, " keys")), el("td", { class: "num k-size" }, size(left.bytes)), el("td", { class: "k-bar" }), el("td", { class: "k-out" }, run_out(left))))),
     shown.length < all.length && el("p", { class: "k-more" }, el("button", { onclick: () => { mine.all = true; show_kinds(); } }, `${all.length - shown.length} more kinds`), ` ${tilde}${many(all.slice(shown.length).reduce((s, k) => s + k.n, 0), "key")}, ${size(all.slice(shown.length).reduce((s, k) => s + k.bytes, 0))}`),
-    el("p", { class: "k-how" }, about ? `Estimated from ${kinds.seen.toLocaleString("en-US")} names${kinds.error ? `, because counting all of them did not work: ${kinds.error}` : ". All of them are being counted…"}` : `Found by looking at ${kinds.seen >= total ? "all names" : `${kinds.seen.toLocaleString("en-US")} names`}. The numbers are counted, not estimated. A pattern that is wrong can be changed: ✎`)));
+    el("p", { class: "k-how" }, about ? `Estimated from ${kinds.seen.toLocaleString("en-US")} names${kinds.error ? `, because counting all of them did not work: ${kinds.error}` : ". All of them are being counted…"}` : `Found by looking at ${kinds.seen >= total ? "all names" : `${kinds.seen.toLocaleString("en-US")} names`}. ${kinds.error ? `The numbers are from ${new Date(kinds.at).toLocaleTimeString()}; counting once more did not work: ${kinds.error}` : "The numbers are counted, not estimated."} A pattern that is wrong can be changed: ✎`)));
   if (had) [...box.querySelectorAll("[data-id]")].find((b) => b.dataset.id === had)?.focus();
   box.scrollTop = top;
   again_soon(mine);
