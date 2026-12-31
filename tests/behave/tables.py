@@ -291,9 +291,13 @@ def test_making_room():
         c = s.conn(True, 60)
         ask(c, "CREATE TABLE t (a DOUBLE)"); ask(c, "CREATE TABLE u (a INT)"); ask(c, "INSERT INTO t SELECT random() FROM range(400000)"); ask(c, "INSERT INTO u VALUES (1), (2)")
         def fill():
-            for size in 1000000, 20000, 500:
-                for i in range(100000):
-                    if isinstance(c.call("SET", "x%d:%d" % (size, i), "x" * size), Err): break
+            # What is used is counted anew several times a second. A change at that very moment counts twice until the next time,
+            # so: after that, and once more.
+            for n in range(2):
+                time.sleep(0.3)
+                for size in 1000000, 20000, 500:
+                    for i in range(100000):
+                        if isinstance(c.call("SET", "x%d:%d:%d" % (n, size, i), "x" * size), Err): break
         def full(q): assert "maxmemory" in str(c.call("SQL", q)), q
         fill(); full("INSERT INTO u SELECT 3 FROM range(100000)"); full("INSERT INTO t VALUES (1)")
         n = ask(c, "SELECT count(*) FROM t WHERE a < 0.5")[0][0]
