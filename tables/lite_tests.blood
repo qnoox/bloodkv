@@ -1,0 +1,202 @@
+namespace tables
+
+// A small file is made here by hand, from the description of the format. Many real ones: tests/tables/lite.py.
+
+fn lt_num(mut o: std.bytes.Bytes, x: u64) { if x >= 128 { o.push_byte((x >> 7).to_u8() | 128) }; o.push_byte((x & 127).to_u8()) }
+
+/// A row: its values are texts, or whole numbers of one byte.
+fn lt_row(v: [LiteValue]) -> Vec<u8> {
+    let (h, d) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for x in v { match x {
+        .Int { v } => { h.push_byte(1); d.push_byte((v & 255).to_u8()) }
+        .Text { v } => { lt_num(mut h, 13 + 2 * v.len()); d.push_bytes(v) }
+        _ => h.push_byte(0)
+    } }
+    let o = std.bytes.Bytes.new()
+    lt_num(mut o, h.len() + 1)
+    o.push_bytes(h.view_of())
+    o.push_bytes(d.view_of())
+    std.slice.to_vec(o.view_of())
+}
+
+/// A page of 512 bytes with these cells, that begins at `from`.
+fn lt_page(kind: u8, from: u64, cells: [Vec<u8>], right: u8) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(512, 0)
+    let at: u64 = 512
+    p[from] = kind
+    p[from + 4] = cells.len().to_u8()
+    if kind < 8 { p[from + 11] = right }
+    for i in 0..cells.len() {
+        at -= cells[i].len()
+        for j in 0..cells[i].len() { p[at + j] = cells[i][j] }
+        let k = from + (if kind < 8 { 12 } else { 8 }) + 2 * i
+        p[k] = (at >> 8).to_u8()
+        p[k + 1] = (at & 255).to_u8()
+    }
+    p
+}
+
+fn lt_cell(id: u64, row: [u8]) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    lt_num(mut o, row.len())
+    lt_num(mut o, id)
+    o.push_bytes(row)
+    std.slice.to_vec(o.view_of())
+}
+
+fn lt_text(s: str) -> LiteValue { .Text { v: std.bytes.of_str(s) } }
+
+/// Table t: page 2 leads to the leaves 3 and 4, and a long text goes on in page 5.
+fn lt_file() -> Vec<u8> {
+    let sql = "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT, s TEXT, more INT DEFAULT 7)"
+    let one = lt_page(13, 100, [lt_cell(1, lt_row([lt_text("table"), lt_text("t"), lt_text("t"), .Int { v: 2 }, lt_text(sql)]))], 0)
+    let head: [u8] = b"SQLite format 3\0"
+    for i in 0..15 { one[i] = head[i] }
+    let set: [(u64, u8); 9] = [(16, 2), (18, 1), (19, 1), (21, 64), (22, 32), (23, 32), (31, 5), (47, 4), (59, 1)]
+    for x in set { one[x.0] = x.1 }
+    let long = lt_row([.Null, .Int { v: 3 }, lt_text("x".repeat(600))])
+    // 98 of its 606 bytes stay in the page, and the others fill the next one.
+    let c = lt_cell(3, long)
+    let cut = std.slice.to_vec(c[0..c.len() - long.len() + 98])
+    for x in [0u8, 0, 0, 5] { cut.push(x) }
+    let far: Vec<u8> = [0, 0, 0, 0]
+    for x in long[98..long.len()] { far.push(x) }
+    while far.len() < 512 { far.push(0) }
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(one)
+    d.push_bytes(lt_page(5, 0, [[0, 0, 0, 3, 2]], 4))
+    d.push_bytes(lt_page(13, 0, [lt_cell(1, lt_row([.Null, .Int { v: 1 }, lt_text("a")])), lt_cell(2, lt_row([.Null, .Int { v: 2 }, .Null, .Int { v: -1 }]))], 0))
+    d.push_bytes(lt_page(13, 0, [cut], 0))
+    d.push_bytes(far)
+    std.slice.to_vec(d.view_of())
+}
+
+/// All rows of the first table, and what went wrong.
+fn lt_read(d: [u8], want: [u64], limits: [Limit]) -> (Vec<str>, str) {
+    let s = Shelf.new()
+    let file = s.put(d)
+    let out: Vec<str> = []
+    let bad = provide { Files.Memory(s) } { try {
+        let v = lite_sheets(file, Options {})?
+        if v.len() == 0 { fail Trouble { msg: "no table" } }
+        let r = LiteReader.open(file, v[0], Options {})?
+        let some: Vec<Field> = []
+        for i in want { if i >= r.fields.len() { fail Trouble { msg: "there is no column $i" } }; some.push(r.fields[i].clone()) }
+        let b = Batch.new(some)
+        for p in 0..r.parts { r.seek(p); while r.next(want, limits, mut b)? { dk_shown_rows(b, mut out); if want.len() == 0 { out.push("${b.n}") }; b.clear() } }
+        ""
+    } catch { Trouble { msg } => msg.clone() } }
+    s.close()
+    (out, bad)
+}
+
+test "an SQLite file" {
+    let d = lt_file()
+    let (v, bad) = lt_read(d, [0, 1, 2, 3], [])
+    assert bad == ""
+    assert v == ["1|1|a|7|", "2|2|-|-1|", "3|3|${"x".repeat(600)}|7|"]
+    assert lt_read(d, [1], []).0 == ["1|", "2|", "3|"]
+    // Only the pages that can have such rows.
+    assert lt_read(d, [0], [Limit { col: 0, low: .Int { v: 3 }, high: .Null }]).0 == ["3|"]
+}
+
+fn lt_with(d: [u8], at: u64, x: u8) -> str { let v = std.slice.to_vec(d); v[at] = x; lt_read(v, [0, 1, 2, 3], []).1 }
+
+test "SQLite files that are damaged" {
+    let good = lt_file()
+    // A page that leads back to the root, one page twice, an overflow page that is not in the file, a row that is not where it belongs.
+    assert lt_with(good, 512 + 11, 2).contains("damaged")
+    assert lt_with(good, 512 + 11, 3).contains("comes twice")
+    assert lt_read(good[0..2048], [0, 1, 2, 3], []).1.contains("damaged")
+    assert lt_read(good[0..2048], [0, 1, 2, 3], []).0.len() < 3
+    // Any byte can be wrong, and the worst is an error.
+    let (same, other) = (0u64, 0u64)
+    for i in 0..good.len() { for x in [0u8, 1, 127, 255] {
+        let d = good.clone()
+        d[i] = x
+        let r = lt_read(d, [0, 1, 2, 3], [])
+        if r.1.is_empty() { same += 1; assert r.0.len() <= 200 } else { other += 1 }
+    } }
+    assert same > 100 && other > 100
+}
+
+fn lt_told(s: str) -> str {
+    match try lite_table(std.bytes.of_str(s)) {
+        .Err(e) => "! ${e.msg}"
+        .Ok(t) => {
+            let o = ""
+            for c in t.cols { o.push("${c.name}:${c.type().text()}${if c.calc == .No { "" } else if c.calc == .Kept { "=" } else { "-" }} ") }
+            for k in t.key { o.push("${k.0}${k.1} ") }
+            if t.alias is .Some(i) { o.push("id$i") }
+            if t.keyed { o.push("keyed") }
+            o
+        }
+    }
+}
+
+test "the text of an SQLite table" {
+    assert lt_told("CREATE TABLE t(a INTEGER PRIMARY KEY, b)") == "a:BIGINT b:BLOB 0binary id0"
+    assert lt_told("CREATE TABLE t(a INTEGER PRIMARY KEY DESC, b)") == "a:BIGINT b:BLOB 0binary "
+    assert lt_told("CREATE TABLE \"(x\" ( -- no, )\n [a b] /* , */ \"INTEGER\", 'c''d' text, PRIMARY KEY([a b] DESC))") == "a b:BIGINT c'd:VARCHAR 0binary id0"
+    assert lt_told("CREATE TABLE t(a INT, b AS (a + 1), c INT GENERATED ALWAYS AS ((a), 2) STORED, PRIMARY KEY(a COLLATE NoCase, a)) STRICT, WITHOUT ROWID") == "a:BIGINT b:BLOB- c:BIGINT= 0nocase 0binary keyed"
+    assert lt_told("CREATE TABLE t(a DATETIME, b DATE, c TIME, d DECIMAL(10, 2), e uuid, f POINT)") == "a:TIMESTAMP b:DATE c:TIME d:DOUBLE e:VARCHAR f:BIGINT "
+    for s in ["", "CREATE TABLE t", "CREATE TABLE t(", "CREATE TABLE t()", "CREATE TABLE t(a,,b)", "CREATE TABLE t(a, PRIMARY KEY(b))", "CREATE TABLE t(a) WITHOUT ROWID", "CREATE TABLE t('", "CREATE TABLE t(a /*"] { assert lt_told(s).starts_with("! ") }
+}
+
+/// What a log says: how many pages the file has, how many of them are in the log, and where page 2 is.
+fn lt_seen(d: [u8]) -> str {
+    let s = Shelf.new()
+    let f = s.put(d)
+    let r = provide { Files.Memory(s) } { try { if lite_log(f)? is .Some(l) { "${l.pages} ${l.spots.len()} ${l.spots.get_cloned(2) ?? 0}" } else { "none" } } catch { Trouble { msg } => msg.clone() } }
+    s.close()
+    r
+}
+
+test "the log beside an SQLite file" {
+    let page: Vec<u8> = Vec.filled(512, 9)
+    // Frames for pages 2, 3 and 2 again, where a change ends with the second, and one that never ends.
+    let o = std.bytes.Bytes.new()
+    for x in [0x377f_0682u32, 3_007_000, 512, 0, 11, 12] { lt_big(mut o, x) }
+    let (a, b): (u32, u32) = (0, 0)
+    lite_sum(o.view_of(), false, mut a, mut b)
+    lt_big(mut o, a)
+    lt_big(mut o, b)
+    for x in [(2u32, 0u32), (3, 7), (2, 0)] {
+        let at = o.len()
+        for y in [x.0, x.1, 11, 12] { lt_big(mut o, y) }
+        lite_sum(o.view_range(at, at + 8), false, mut a, mut b)
+        lite_sum(page, false, mut a, mut b)
+        lt_big(mut o, a)
+        lt_big(mut o, b)
+        o.push_bytes(page)
+    }
+    let d = std.slice.to_vec(o.view_of())
+    assert lt_seen(d) == "7 2 56"
+    assert lt_seen(d[0..32 + 2 * 536]) == "7 2 56"
+    // Without the end of the change there is none, and neither when a byte in it is wrong.
+    assert lt_seen(d[0..32 + 536]) == "none"
+    assert lt_seen(d[0..20]) == "none"
+    d[700] = 8
+    assert lt_seen(d) == "none"
+}
+fn lt_big(mut o: std.bytes.Bytes, x: u32) { for i in 0..4u32 { o.push_byte(((x >> (24 - 8 * i)) & 255).to_u8()) } }
+
+fn lt_put(kind: Kind, x: LiteValue) -> str {
+    let c = Col.new(of(kind))
+    if !lite_one(x, false, mut c) { return "no" }
+    let o = std.bytes.Bytes.new()
+    c.show(0, mut o)
+    std.text.from_utf8_lossy(o)
+}
+
+test "values of SQLite that fit or not" {
+    assert lt_put(.F64, .Int { v: 9_007_199_254_740_993 }) == "no"
+    assert lt_put(.F64, .Int { v: 9_007_199_254_740_994 }) == "9007199254740994.0"
+    assert lt_put(.F64, .Int { v: std.i64.MIN }) == "-9.223372036854776e+18"
+    assert lt_put(.F64, .Int { v: std.i64.MAX }) == "no"
+    assert lt_put(.I64, .Real { v: 1.0 }) == "no"
+    assert lt_put(.Stamp, .Int { v: 1_700_000_000_000 }) == "no"
+    assert lt_put(.Stamp, .Int { v: 0 }) == "1970-01-01 00:00:00"
+    assert lt_put(.Date, .Int { v: 86_400 }) == "1970-01-02"
+    assert lt_put(.Date, .Int { v: 86_401 }) == "no"
+}

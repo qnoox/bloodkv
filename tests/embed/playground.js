@@ -63,6 +63,14 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await figure(42); await page.locator('#b-board [aria-label="Ana: 41"]').click(); await figure(41); await page.locator("#board-only button").click(); await figure(42);
     await page.click('#b-tabs button[aria-label="Close People"]'); await page.locator("#b-text").waitFor();
 
+    // The database of an app, first without the file that has its newest changes.
+    const [db, log] = require("./app.js"), give = (...v) => page.setInputFiles("#b-file", v.map(([name, buffer]) => ({ name, mimeType: "", buffer })));
+    await give(["app.db", db]);
+    await page.locator("#b-got", { hasText: "users" }).waitFor();
+    match(await page.locator("#b-text").inputValue(), /^-- If there is a file app\.db-wal beside this one/);
+    await give(["app.db-wal", log], ["app.db", db]);
+    await page.locator("#b-got", { hasText: "orders" }).waitFor();
+
     // So are files on the web: in parts where the other side says how long they are, and as a whole where it does not.
     const question = async (q, want) => { await page.fill("#b-text", q); await page.press("#b-text", "Control+Enter"); await page.locator("#b-got", { hasText: want }).waitFor(); };
     const far = `http://127.0.0.1:${web.address().port}`;

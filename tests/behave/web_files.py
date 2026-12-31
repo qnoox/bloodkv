@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Files on the web as tables: read in parts or as a whole, behind other addresses, encrypted, through a proxy, and only from hosts that are allowed."""
-import base64, http.server, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time
+import base64, http.server, os, re, shutil, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time
 from rig import P256, Server, eq, fails, main, openssl
 from sql import ask, tool
 
@@ -102,6 +102,26 @@ def test_only_what_is_needed():
         for n in ("x.xlsx", "shop.duckdb"): w.files[n] = open(d + "/" + n, "rb").read()
         eq(go(f"SELECT n FROM '{w.url}/whole/x.xlsx'"), "n\n7\n")
         eq(go(f"ATTACH '{w.url}/parts/shop.duckdb' AS s; SELECT count(*) AS k FROM sheets('{w.url}/parts/shop.duckdb')"), "k\n1\n")
+
+
+def test_sqlite_with_its_log():
+    """An app writes to its database, and both files are put on the web as they are."""
+    d = tempfile.mkdtemp(prefix="bloodkv-web-", dir=os.environ.get("TMPDIR"))
+    c = sqlite3.connect(d + "/app.db", isolation_level=None)
+    for q in ("create table t(id integer primary key, v text)", "insert into t values (1, 'old')", "pragma journal_mode=wal", "pragma wal_autocheckpoint=0", "update t set v = 'new'", "insert into t values (2, 'more')"): c.execute(q)
+    with Web() as w:
+        w.files["app.db"] = open(d + "/app.db", "rb").read()
+        # Without its log nobody can know that there was one.
+        eq(go(f"SELECT * FROM '{w.url}/parts/app.db'"), "id,v\n1,old\n")
+        w.files["app.db-wal"] = open(d + "/app.db-wal", "rb").read()
+        eq(go(f"SELECT * FROM '{w.url}/parts/app.db?a=b'"), "id,v\n1,new\n2,more\n")
+        eq(go(f"ATTACH '{w.url}/whole/app.db' AS x; SELECT max(id) AS n FROM x.t"), "n\n2\n")
+        c.close(); big = sqlite3.connect(d + "/big.sqlite")
+        big.executescript("create table a(id integer primary key, v blob); create table b(id integer primary key, v blob); with recursive r(i) as (select 1 union all select i + 1 from r where i < 9000) insert into a select i, randomblob(1000) from r; insert into b select id, v from a where id < 20"); big.close()
+        w.files["big.sqlite"] = open(d + "/big.sqlite", "rb").read(); w.sent = 0
+        eq(go(f"SELECT count(*) AS n FROM read_sqlite('{w.url}/parts/big.sqlite', sheet = 'b')"), "n\n19\n")
+        eq(go(f"SELECT id, octet_length(v) AS n FROM read_sqlite('{w.url}/parts/big.sqlite', sheet = 'a') WHERE id = 2000"), "id,n\n2000,1000\n")
+        assert w.sent < len(w.files["big.sqlite"]) / 3, (w.sent, len(w.files["big.sqlite"]))
 
 
 def test_nothing_stays_behind():

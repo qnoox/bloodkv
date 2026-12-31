@@ -1,0 +1,292 @@
+/// What an SQLite file says about its tables. All it keeps is the text of CREATE TABLE, so that is read here: which columns
+/// there are, in which order a row has them, and what stands for those that a row does not have.
+namespace tables
+
+/// A piece of such a text. `deep` is how many brackets are open around it.
+struct LiteWord { kind: LiteMark, d: Vec<u8>, deep: u64 }
+@derive(Copy, Eq) enum LiteMark { Word, Name, Text, Blob, Number, Sign }
+
+fn LiteWord.is(w: LiteWord, word: str) -> bool { w.kind == .Word && same_word(w.d, word) }
+fn LiteWord.sign(w: LiteWord, c: u8) -> bool { w.kind == .Sign && w.d[0] == c }
+
+/// What SQLite turns the values of a column into, as far as they can be.
+@derive(Copy, Eq) enum LiteLike { Int, Text, Any, Real, Number }
+/// Whether a column is computed from others, and whether a row has its value then.
+@derive(Copy, Eq) enum LiteCalc { No, Kept, Never }
+
+struct LiteCol {
+    name: str
+    said: str = ""                  // the type, as somebody wrote it
+    whole: bool = false             // it is just INTEGER
+    calc: LiteCalc = LiteCalc.No
+    order: str = "binary"           // its COLLATE
+    given: Vec<LiteWord> = []       // its DEFAULT
+}
+
+struct LiteTable {
+    cols: Vec<LiteCol> = []
+    key: Vec<(u64, str)> = []       // the columns of the primary key, each with its COLLATE
+    alias: Option<u64> = .None      // the column that is the number of the row, which a row does not have a second time
+    keyed: bool = false             // WITHOUT ROWID: the rows lie in the order of the primary key
+}
+
+fn lite_words(d: [u8]) -> Vec<LiteWord> {
+    let v: Vec<LiteWord> = []
+    let i: u64 = 0
+    let deep: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let from = i
+        if is_space(c) { i += 1; continue }
+        if c == '-' && i + 1 < d.len() && d[i + 1] == '-' { while i < d.len() && d[i] != '\n' { i += 1 }; continue }
+        if c == '/' && i + 1 < d.len() && d[i + 1] == '*' { i += 2; while i + 1 < d.len() && !(d[i] == '*' && d[i + 1] == '/') { i += 1 }; i += 2; continue }
+        if c == '"' || c == '`' || c == '[' || c == 39 { v.push(LiteWord { kind: if c == 39 { .Text } else { .Name }, d: lite_quoted(d, mut i), deep }); continue }
+        if (c == 'x' || c == 'X') && i + 1 < d.len() && d[i + 1] == 39 { i += 1; v.push(LiteWord { kind: .Blob, d: lite_quoted(d, mut i), deep }); continue }
+        if digit(c) || (c == '.' && i + 1 < d.len() && digit(d[i + 1])) {
+            let hex = c == '0' && i + 1 < d.len() && low(d[i + 1]) == 'x'
+            while i < d.len() && (lite_letter(d[i]) || d[i] == '.' || (!hex && (d[i] == '-' || d[i] == '+') && low(d[i - 1]) == 'e')) { i += 1 }
+            v.push(LiteWord { kind: .Number, d: std.slice.to_vec(d[from..i]), deep })
+            continue
+        }
+        if lite_letter(c) { while i < d.len() && lite_letter(d[i]) { i += 1 }; v.push(LiteWord { kind: .Word, d: std.slice.to_vec(d[from..i]), deep }); continue }
+        if c == ')' && deep > 0 { deep -= 1 }
+        v.push(LiteWord { kind: .Sign, d: [c], deep })
+        if c == '(' { deep += 1 }
+        i += 1
+    }
+    v
+}
+
+fn lite_letter(c: u8) -> bool { digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 128 }
+
+/// What is in the quotes that begin at `i`. Two of them inside mean one.
+fn lite_quoted(d: [u8], mut i: u64) -> Vec<u8> {
+    let end: u8 = if d[i] == '[' { ']' } else { d[i] }
+    let v: Vec<u8> = []
+    i += 1
+    while i < d.len() {
+        if d[i] == end { if end != ']' && i + 1 < d.len() && d[i + 1] == end { i += 1 } else { break } }
+        v.push(d[i])
+        i += 1
+    }
+    i += 1
+    v
+}
+
+fn lite_str(w: LiteWord) -> str { std.text.from_utf8_lossy(w.d) }
+
+/// The word after the brackets that open at `i`.
+fn lite_past(v: [LiteWord], i: u64) -> u64 { let k = i + 1; while k < v.len() && v[k].deep > v[i].deep { k += 1 }; k + 1 }
+
+/// Takes the text of a CREATE TABLE apart.
+fn lite_table(sql: [u8]) -> LiteTable fails { Trouble } {
+    let v = lite_words(sql)
+    let t = LiteTable {}
+    let i: u64 = 0
+    while i < v.len() && !v[i].sign('(') { i += 1 }
+    let end = if i < v.len() { lite_past(v, i) } else { 0 }
+    if end == 0 || end > v.len() || !v[end - 1].sign(')') { fail Trouble { msg: "its columns are not in brackets" } }
+    let named: Vec<(str, str)> = []
+    let far = false                 // the key stands behind the columns
+    i += 1
+    let deep = v[i - 1].deep + 1
+    while i < end - 1 {
+        let to = i
+        while to < end - 1 && !(v[to].deep == deep && v[to].sign(',')) { to += 1 }
+        let one = v.view_of()[i..to]
+        i = to + 1
+        if one.len() == 0 { fail Trouble { msg: "there is nothing between two commas" } }
+        let limit = false
+        for w in ["constraint", "primary", "unique", "check", "foreign"] { if one[0].is(w) { limit = true } }
+        if limit { if lite_key(one, mut named) { far = true } } else {
+            let c = lite_col(one, mut t, mut named)?
+            t.cols.push(move c)
+        }
+    }
+    for w in v.view_of()[end..v.len()] { if w.is("rowid") { t.keyed = true } }
+    for k in named {
+        let hit = false
+        for j in 0..t.cols.len() { if same_word(t.cols[j].name, k.0) { t.key.push((j, if k.1.is_empty() { t.cols[j].order.clone() } else { k.1.clone() })); hit = true; break } }
+        if !hit { fail Trouble { msg: "its key has a column ${k.0} that it does not have" } }
+    }
+    if far && t.key.len() == 1 && t.cols[t.key[0].0].whole { t.alias = .Some(t.key[0].0) }
+    if t.keyed { t.alias = .None; if t.key.len() == 0 { fail Trouble { msg: "it has neither row numbers nor a key" } } }
+    if t.cols.len() == 0 { fail Trouble { msg: "it has no columns" } }
+    t
+}
+
+/// Notes the columns of `PRIMARY KEY (a, b COLLATE nocase DESC)`, if that is what stands there.
+fn lite_key(v: [LiteWord], mut key: Vec<(str, str)>) -> bool {
+    let i: u64 = 0
+    while i + 2 < v.len() {
+        if v[i].deep == v[0].deep && v[i].is("primary") && v[i + 1].is("key") && v[i + 2].sign('(') {
+            let to = std.num.min(lite_past(v, i + 2), v.len())
+            let name = ""
+            let order = ""
+            for j in i + 3..to {
+                if v[j].sign('(') { continue }
+                if v[j].sign(',') || v[j].sign(')') { if !name.is_empty() { key.push((name.clone(), order.clone())) }; name = ""; order = ""; continue }
+                if name.is_empty() { name = lite_str(v[j]) } else if v[j - 1].is("collate") { order = lite_str(v[j]).lower() }
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// A column: its name, perhaps a type, and what else is said of it.
+fn lite_col(v: [LiteWord], mut t: LiteTable, mut named: Vec<(str, str)>) -> LiteCol fails { Trouble } {
+    if v[0].kind == .Sign || v[0].kind == .Number || v[0].kind == .Blob { fail Trouble { msg: "a column has no name" } }
+    let c = LiteCol { name: lite_str(v[0]) }
+    let i: u64 = 1
+    let words: u64 = 0
+    while i < v.len() {
+        if v[i].sign('(') {
+            let to = std.num.min(lite_past(v, i), v.len())
+            for w in v[i..to] { c.said.push(lite_str(w)) }
+            i = to
+            words += 1
+            break
+        }
+        if v[i].kind == .Word {
+            let more = false
+            for w in ["constraint", "primary", "not", "null", "unique", "check", "default", "collate", "references", "as"] { if v[i].is(w) { more = true } }
+            if more || (v[i].is("generated") && i + 1 < v.len() && v[i + 1].is("always")) { break }
+        } else if v[i].kind != .Name && v[i].kind != .Text { fail Trouble { msg: "the type of ${c.name} is not understood" } }
+        if words > 0 { c.said.push(" ") }
+        c.said.push(lite_str(v[i]))
+        c.whole = words == 0 && same_word(lite_str(v[i]), "integer")
+        words += 1
+        i += 1
+    }
+    if words != 1 { c.whole = false }
+    while i < v.len() {
+        let next: Option<LiteWord> = if i + 1 < v.len() { .Some(v[i + 1].clone()) } else { .None }
+        let .Some(w) = next else { break }
+        if v[i].sign('(') { i = lite_past(v, i); continue }
+        if v[i].is("collate") { c.order = lite_str(w).lower(); i += 2; continue }
+        if v[i].is("primary") && w.is("key") {
+            named.push((c.name.clone(), ""))
+            // Because of an old mistake in SQLite, that others rely on now, it is no other name of the row's number with DESC.
+            if c.whole && !(i + 2 < v.len() && v[i + 2].is("desc")) { t.alias = .Some(t.cols.len()) }
+            i += 2
+            continue
+        }
+        if v[i].is("as") && w.sign('(') {
+            i = lite_past(v, i + 1)
+            c.calc = if i < v.len() && v[i].is("stored") { .Kept } else { .Never }
+            continue
+        }
+        // `ON DELETE SET DEFAULT` gives none.
+        if v[i].is("default") && !v[i - 1].is("set") {
+            let to = if w.sign('(') { lite_past(v, i + 1) } else if w.sign('-') || w.sign('+') { i + 3 } else { i + 2 }
+            if to > v.len() { break }
+            c.given = std.slice.to_vec(v[i + 1..to])
+            i = to
+            continue
+        }
+        i += 1
+    }
+    c
+}
+
+fn LiteCol.like(c: LiteCol) -> LiteLike {
+    let t = c.said.lower()
+    if t.contains("int") { .Int } else if t.contains("char") || t.contains("clob") || t.contains("text") { .Text } else if t.contains("blob") || t.is_empty() || t == "any" { .Any } else if t.contains("real") || t.contains("floa") || t.contains("doub") { .Real } else { .Number }
+}
+
+/// The type that its values get here. SQLite only takes the declared one as a hint; these are the rules of DuckDB.
+fn LiteCol.type(c: LiteCol) -> Type {
+    let t = c.said.lower()
+    if t.contains("int") || t.contains("bool") { return of(.I64) }
+    if t.contains("char") || t.contains("clob") || t.contains("text") { return of(.Text) }
+    if t.contains("blob") || t.is_empty() { return of(.Blob) }
+    if t.contains("real") || t.contains("floa") || t.contains("doub") { return of(.F64) }
+    if t == "date" { return of(.Date) }
+    if t == "time" || t.starts_with("time(") { return of(.Time) }
+    if t.contains("time") { return of(.Stamp) }
+    if t.contains("dec") || t.contains("num") { of(.F64) } else { of(.Text) }
+}
+
+/// A value the way SQLite keeps it: with a type of its own, whatever its column says.
+enum LiteValue { Null, Int { v: i64 }, Real { v: f64 }, Text { v: Vec<u8> }, Blob { v: Vec<u8> } }
+
+/// What stands for the value in rows that are older than the column. Nothing if it would have to be calculated.
+fn LiteCol.absent(c: LiteCol) -> Option<LiteValue> {
+    let v = c.given.view_of()
+    let minus = false
+    while v.len() > 1 {
+        if v[0].sign('(') && lite_past(v, 0) == v.len() { v = v[1..v.len() - 1] }
+        else if v[0].sign('-') || v[0].sign('+') { if v[0].sign('-') { minus = !minus }; v = v[1..v.len()] } else { break }
+    }
+    if v.len() == 0 { return .Some(.Null) }
+    let like = c.like()
+    if v.len() != 1 { return .None }
+    let w = v[0]
+    if w.kind == .Number {
+        let d: Vec<u8> = if minus { ['-'] } else { [] }
+        for x in w.d { if x != '_' { d.push(x) } }
+        if w.d.len() > 2 && low(w.d[1]) == 'x' { return lite_hex(w.d, minus, like) }
+        let x = lite_number(d) ?? return .None
+        if like == .Text && x is .Real { v } {
+            let o = std.bytes.Bytes.new()
+            push_real(mut o, v, false)
+            // SQLite writes very large and very exact ones in a way of its own.
+            return if d.len() > 15 || std.bytes.find_byte_opt(o.view_of(), 101).is_some() { .None } else { .Some(.Text { v: std.slice.to_vec(o.view_of()) }) }
+        }
+        return .Some(if like == .Any { move x } else { x.as_like(like) })
+    }
+    if minus { return .None }
+    match w.kind {
+        .Blob => .Some(.Blob { v: lite_bytes(w.d) ?? return .None })
+        .Word if w.is("null") => .Some(.Null)
+        .Word if w.is("true") || w.is("false") => .Some(LiteValue.Int { v: if w.is("true") { 1 } else { 0 } }.as_like(like))
+        .Word if w.is("current_time") || w.is("current_date") || w.is("current_timestamp") => .None
+        .Sign => .None
+        _ => .Some(LiteValue.Text { v: w.d.clone() }.as_like(like))
+    }
+}
+
+/// A number as SQLite reads it: whole if it can be.
+fn lite_number(d: [u8]) -> Option<LiteValue> {
+    if read_int(d) is .Some(x) { return .Some(.Int { v: x }) }
+    let x = read_real(d) ?? return .None
+    .Some(.Real { v: x })
+}
+
+fn lite_hex(d: [u8], minus: bool, like: LiteLike) -> Option<LiteValue> {
+    let x: u64 = 0
+    if d.len() > 18 { return .None }
+    for i in 2..d.len() { if d[i] != '_' { x = (x << 4) | (lite_nibble(d[i]) ?? return .None) } }
+    let n = x.to_i64()
+    if minus && n == std.i64.MIN { return .None }
+    .Some(LiteValue.Int { v: if minus { -n } else { n } }.as_like(like))
+}
+
+fn lite_nibble(c: u8) -> Option<u64> { if digit(c) { .Some((c - '0').to_u64()) } else if low(c) >= 'a' && low(c) <= 'f' { .Some((low(c) - 'a').to_u64() + 10) } else { .None } }
+
+fn lite_bytes(d: [u8]) -> Option<Vec<u8>> {
+    let v: Vec<u8> = []
+    if d.len() % 2 != 0 { return .None }
+    for i in 0..d.len() / 2 { v.push((((lite_nibble(d[2 * i]) ?? return .None) << 4) | (lite_nibble(d[2 * i + 1]) ?? return .None)).to_u8()) }
+    .Some(v)
+}
+
+/// What a column makes of a value that is put into it.
+fn LiteValue.as_like(x: LiteValue, like: LiteLike) -> LiteValue {
+    let y = x.clone()
+    if like == .Any { return y }
+    if like == .Text {
+        return match y { .Int { v } => .Text { v: std.bytes.of_str("$v") }, _ => y }
+    }
+    if y is .Text { v } { if !lite_plain(v) { return y }; y = lite_number(v) ?? return y }
+    match y {
+        .Int { v } => if like == .Real { .Real { v: v.to_f64() } } else { y }
+        .Real { v } => if like != .Real && v == v.trunc() && v.abs() < 9e18 { .Int { v: v.to_i64() } } else { y }
+        _ => y
+    }
+}
+
+/// Whether a text is a number by its letters alone: no `inf`, no `nan`.
+fn lite_plain(d: [u8]) -> bool { for c in d { if !digit(c) && c != '.' && c != '-' && c != '+' && low(c) != 'e' && !is_space(c) { return false } }; d.len() > 0 }

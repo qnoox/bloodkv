@@ -6,7 +6,7 @@
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
-#   tables   files, and SQL, compared with DuckDB, pyarrow, openpyxl, xlrd, xlwt and LibreOffice, as far as they are there
+#   tables   files, and SQL, compared with DuckDB, SQLite, pyarrow, openpyxl, xlrd, xlwt and LibreOffice, as far as they are there
 #            (PYTHONPATH says where). SQLTESTS=path/to/duckdb/test/sql runs the tests of DuckDB that have to pass, too
 #   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
@@ -50,7 +50,7 @@ tables() {
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
   make -s build/desk || return 1
   local r=0
-  printf '%s\n' text duck parquet sheets parse calls sql sqltraps | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
+  printf '%s\n' text duck lite parquet sheets parse calls sql sqltraps | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
   if [ -d "${SQLTESTS:-}" ] && [ -f tests/tables/green.txt ]; then xargs python3 tests/tables/sqltest.py build/desk "$SQLTESTS" < tests/tables/green.txt > "$out/tables-sqltest.txt" 2>&1 || r=1; tail -1 "$out/tables-sqltest.txt"
   else echo "left out: the tests of DuckDB, SQLTESTS says where they are"; fi
   return $r

@@ -1,0 +1,367 @@
+/// SQLite.
+namespace tables
+
+/// The tables in a file. Those that SQLite made for itself are not among them. What cannot be read is, and says why.
+pub fn lite_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { Trouble } {
+    o.only("SQLite", ["all_varchar", "ignore_errors"])?
+    let v: Vec<Sheet> = []
+    // For SQLite, an empty file is a database without tables.
+    if Files.size(file)? == 0 { return v }
+    // The first page is the root of a table like any other, which lists them all.
+    let r = LiteReader.over(lite_open(file)?, "sqlite_schema", 1, lite_table(b"(type TEXT, name TEXT, own TEXT, root INTEGER, sql TEXT)")?, false, false)?
+    let all = o.flag("all_varchar")? ?? false
+    let b = Batch.new(r.fields)
+    for part in 0..r.parts {
+        r.seek(part)
+        while r.next([0, 1, 2, 3, 4], [], mut b)? {
+            for i in 0..b.n {
+                let kind = std.text.from_utf8_lossy(b.cols[0].text(i))
+                let s = Sheet { name: std.text.from_utf8_lossy(b.cols[1].text(i)), fields: [] }
+                if (kind != "table" && kind != "view") || s.name.lower().starts_with("sqlite_") { continue }
+                let sql = b.cols[4].text(i)
+                let words = lite_words(sql)
+                if kind == "view" { s.closed = "is a view, of which SQLite only keeps the question, in its own kind of SQL. Ask it here in this way: ${std.text.from_utf8_lossy(sql)}" }
+                else if words.len() > 3 && words[1].is("virtual") {
+                    let by = ""
+                    for j in 0..words.len() - 1 { if by.is_empty() && words[j].is("using") { by = " (${lite_str(words[j + 1])})" } }
+                    s.closed = "is a virtual table$by: a part of a program answers for it, the file does not have its rows"
+                } else if b.cols[3].ints[i] < 1 || b.cols[3].ints[i] > std.u32.MAX.to_i64() { fail lite_bad("table ${s.name} has no first page") }
+                else {
+                    match try lite_table(sql) {
+                        .Ok(t) => for c in t.cols { if c.calc != .Never { s.fields.push(Field { name: c.name.clone(), type: if all { of(.Text) } else { c.type() } }) } }
+                        .Err(e) => s.closed = "cannot be read, because the text that describes it is not understood: ${e.msg}"
+                    }
+                    s.found.v.push(("root", .Int { v: b.cols[3].ints[i] }))
+                    s.found.v.push(("sql", .Text { v: std.slice.to_vec(sql) }))
+                    for x in o.v { s.found.v.push((x.0.clone(), x.1.clone())) }
+                }
+                v.push(move s)
+            }
+            b.clear()
+        }
+    }
+    v
+}
+
+/// How a column comes out of a row.
+struct LitePlan {
+    col: LiteCol
+    type: Type
+    place: u64 = 0              // of its value among those of a row
+    id: bool = false            // it is the number of the row
+    loose: bool = false         // it takes everything
+    absent: Option<LiteValue>   // the value in rows that end before it
+}
+
+/// A value that is wanted: where it is in a row, of which column it is, and to which column of the batch it goes.
+@derive(Copy) struct LiteWant { place: u64, col: u64, to: u64 }
+
+/// Where the wanted values of some rows are, before they are put into columns.
+struct LitePick {
+    want: Vec<LiteWant> = []    // in the order of a row
+    own: Vec<u64> = []          // columns of the batch that get the number of the row
+    ids: Vec<i64> = []          // the number of each row
+    kind: Vec<u32> = []         // for `ROWS` rows of the first of `want`, then of the second ...
+    spot: Vec<u32> = []
+    // A row that goes on in other pages, which stands behind the others and waits.
+    far: bool = false
+    id: i64 = 0
+    at: u64 = 0
+    have: u64 = 0
+    size: u64 = 0
+    need: u64 = 0
+}
+
+const LITE_ABSENT: u32 = 0xffff_ffff
+
+/// Goes from one page with rows to the next.
+struct LiteWalk {
+    todo: Vec<LiteStep> = []    // the next one is the last
+    seen: Set<u64> = Set.new()  // pages that had their turn: nothing in a tree comes twice
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    first: u64 = 0              // the pages in `buf`
+    have: u64 = 0
+    off: u64 = 0
+    up: std.bytes.Bytes = std.bytes.Bytes.new() // a page that is not a leaf and has rows all the same
+    held: u64 = 0
+    own: bool = false           // whether the rows are in `up`
+    node: LiteNode = LiteNode { leaf: true, index: false, cells: 0, at: 0, right: 0 }
+    cell: u64 = 0
+    cells: u64 = 0
+    from: i64 = 0               // the numbers that the rows to come may have
+    to: i64 = 0
+    low: i64 = std.i64.MIN      // and those that somebody wants
+    high: i64 = std.i64.MAX
+}
+
+pub struct LiteReader {
+    fields: Vec<Field> = []
+    parts: u64 = 0
+    f: LiteFile
+    name: str
+    cols: Vec<LitePlan> = []
+    places: u64 = 0             // how many values a row has at most
+    index: bool                 // the rows lie in a tree like that of an index
+    all: bool                   // everything is text
+    pass: bool                  // what does not fit is NULL
+    steps: Vec<LiteStep> = []
+    each: u64 = 1               // so many of them are a part
+    part: u64 = 0
+    ready: u64 = LITE_NONE      // the part that the following belongs to
+    w: LiteWalk = LiteWalk {}
+    pick: LitePick = LitePick {}
+    long: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Reads the table `sheet`, one of those from `lite_sheets`.
+pub fn LiteReader.open(file: u64, sheet: Sheet, o: Options) -> LiteReader needs { Files } fails { Trouble } {
+    o.only("SQLite", ["all_varchar", "ignore_errors"])?
+    if !sheet.closed.is_empty() { fail Trouble { msg: "${sheet.name} ${sheet.closed}" } }
+    let f = sheet.found.clone()
+    if f.get("root").is_none() { for s in lite_sheets(file, o)? { if s.name == sheet.name { return LiteReader.open(file, s, o)? } } }
+    let root = f.count("root")? ?? fail Trouble { msg: "there is no table ${sheet.name} any more" }
+    let sql: Vec<u8> = if f.get("sql") is .Some(x) { if x is .Text { v } { v.clone() } else { [] } } else { [] }
+    LiteReader.over(lite_open(file)?, sheet.name, root.to_u64(), lite_table(sql)?, o.flag("all_varchar")? ?? f.flag("all_varchar")? ?? false, o.flag("ignore_errors")? ?? f.flag("ignore_errors")? ?? false)?
+}
+
+/// With this many pieces, a table can be read by several at once.
+const LITE_PIECES: u64 = 64
+
+/// Reads the table that begins on page `root`.
+fn LiteReader.over(f: LiteFile, name: str, root: u64, t: LiteTable, all: bool, pass: bool) -> LiteReader needs { Files } fails { Trouble } {
+    let r = LiteReader { f, name: name.clone(), index: t.keyed, all, pass }
+    // Which value of a row belongs to which column.
+    let order: Vec<(u64, str)> = []
+    if t.keyed { for k in t.key { if !order.any({ x => x.0 == k.0 && x.1 == k.1 }) { order.push((k.0, k.1.clone())) } } }
+    let keys = order.len()
+    for j in 0..t.cols.len() {
+        let inside = false
+        for k in 0..keys { if order[k].0 == j { inside = true } }
+        if !inside && t.cols[j].calc != .Never { order.push((j, "")) }
+    }
+    for j in 0..t.cols.len() {
+        let c = t.cols[j].clone()
+        if c.calc == .Never { continue }
+        let p = LitePlan { type: if all { of(.Text) } else { c.type() }, id: t.alias == .Some(j), absent: c.absent(), loose: all, col: move c }
+        for k in 0..order.len() { if order[k].0 == j { p.place = k; break } }
+        r.fields.push(Field { name: p.col.name.clone(), type: p.type.clone() })
+        r.cols.push(move p)
+    }
+    r.places = order.len()
+    // All pages of a level are of one kind, so the first tells how far down this is.
+    r.steps = [LiteStep { page: root }]
+    let d = std.bytes.Bytes.new()
+    let leaf = false
+    loop {
+        f.load(r.steps[0].page, 1, mut d)?
+        leaf = lite_node(f, d.view_of(), r.steps[0].page)?.leaf
+        if leaf || r.steps.len() >= LITE_PIECES { break }
+        let below: Vec<LiteStep> = []
+        for s in r.steps {
+            if s.cell != LITE_NONE { below.push(s); continue }
+            f.load(s.page, 1, mut d)?
+            let n = lite_node(f, d.view_of(), s.page)?
+            if n.index != r.index { fail lite_bad("page ${s.page} belongs to something else than table $name") }
+            if n.leaf { below.push(s) } else { lite_below(f, d.view_of(), n, s, mut below)? }
+        }
+        r.steps = move below
+    }
+    if leaf { r.each = LITE_RUN / f.page }
+    if r.index { r.each = r.each * 2 }
+    r.parts = (r.steps.len() + r.each - 1) / r.each
+    r
+}
+
+pub fn LiteReader.seek(mut r: LiteReader, part: u64) { r.part = part; r.ready = LITE_NONE }
+
+fn LiteReader.begin(mut r: LiteReader, want: [u64], limits: [Limit]) {
+    let k = LitePick {}
+    for i in 0..want.len() { if r.cols[want[i]].id { k.own.push(i) } else { k.want.push(LiteWant { place: r.cols[want[i]].place, col: want[i], to: i }) } }
+    k.want.sort_by { a, b => a.place.cmp(b.place) }
+    k.ids = Vec.filled(ROWS, 0)
+    k.kind = Vec.filled(ROWS * k.want.len(), 0)
+    k.spot = Vec.filled(ROWS * k.want.len(), 0)
+    r.pick = move k
+    r.w.low = std.i64.MIN
+    r.w.high = std.i64.MAX
+    for l in limits {
+        if !r.cols[l.col].id || r.all { continue }
+        if l.low is .Int { v } { r.w.low = std.num.max(r.w.low, v) }
+        if l.high is .Int { v } { r.w.high = std.num.min(r.w.high, v) }
+    }
+    r.w.todo.clear()
+    r.w.seen.clear()
+    r.w.cell = 0
+    r.w.cells = 0
+    let to = std.num.min(r.steps.len(), (r.part + 1) * r.each)
+    for i in r.part * r.each..to { r.w.todo.push(r.steps[r.part * r.each + to - 1 - i]) }
+    r.ready = r.part
+}
+
+/// Puts page `no` into `w.buf`, together with those that are wanted soon if they lie near.
+fn LiteWalk.fetch(mut w: LiteWalk, f: LiteFile, no: u64) needs { Files } fails { Trouble } {
+    if no < w.first || no >= w.first + w.have {
+        let last = no
+        let i = w.todo.len()
+        while i > 0 {
+            i -= 1
+            let s = w.todo[i]
+            if s.cell != LITE_NONE { continue }
+            if s.page <= last || s.page - last > LITE_GAP || (s.page - no + 1) * f.page > LITE_RUN || s.page > f.pages || s.from > w.high { break }
+            last = s.page
+        }
+        w.have = 0
+        f.load(no, last - no + 1, mut w.buf)?
+        w.first = no
+        w.have = last - no + 1
+    }
+    w.off = (no - w.first) * f.page
+}
+
+/// Goes to the next page that has rows. False when there is none.
+fn LiteWalk.turn(mut w: LiteWalk, f: LiteFile, index: bool) -> bool needs { Files } fails { Trouble } {
+    loop {
+        let s = w.todo.pop() catch { _ => return false }
+        if s.to < w.low || s.from > w.high { continue }
+        if s.cell != LITE_NONE {
+            if w.held != s.page { w.held = 0; f.load(s.page, 1, mut w.up)?; w.held = s.page }
+            w.node = lite_node(f, w.up.view_of(), s.page)?
+            w.own = true
+            w.cell = s.cell
+            w.cells = std.num.min(s.cell + 1, w.node.cells)
+            return true
+        }
+        if !w.seen.insert(s.page) { fail lite_bad("page ${s.page} comes twice in a table") }
+        w.fetch(f, s.page)?
+        let d = w.buf.view_range(w.off, w.off + f.page + LITE_PAD)
+        let n = lite_node(f, d, s.page)?
+        if n.index != index { fail lite_bad("page ${s.page} belongs to something else than this table") }
+        if n.leaf {
+            w.cells = n.cells
+            w.node = move n
+            w.own = false
+            w.cell = 0
+            w.from = s.from
+            w.to = s.to
+            return true
+        }
+        let below: Vec<LiteStep> = []
+        lite_below(f, d, n, s, mut below)?
+        below.reverse()
+        w.todo.append_move(move below)
+    }
+}
+
+/// How many bytes a value of this kind takes.
+@inline
+fn lite_size(kind: u64) -> u64 { if kind >= 12 { (kind - 12) / 2 } else { match kind { 1 => 1, 2 => 2, 3 => 3, 4 => 4, 5 => 6, 6 | 7 => 8, _ => 0 } } }
+
+/// Finds the wanted values in the record at `at`, which has `size` bytes, `have` of them here. Answers how many are needed.
+@inline
+fn lite_record(d: [u8], at: u64, have: u64, size: u64, row: u64, mut k: LitePick) -> u64 fails { Trouble } {
+    let p = at
+    let h = lite_num(d, mut p)
+    if h > size { fail lite_bad("a row is shorter than its beginning") }
+    if h > have { return size }
+    let end = at + h
+    let next = end
+    let need = h
+    let place: u64 = 0
+    let i: u64 = 0
+    while i < k.want.len() {
+        if p >= end { while i < k.want.len() { k.kind[i * ROWS + row] = LITE_ABSENT; i += 1 }; break }
+        let kind = lite_num(d, mut p)
+        if p > end || kind >= LITE_ABSENT.to_u64() { fail lite_bad("the beginning of a row is wrong") }
+        let n = lite_size(kind)
+        if place == k.want[i].place {
+            need = next + n - at
+            if need > size { fail lite_bad("a row is shorter than its values") }
+            while i < k.want.len() && k.want[i].place == place { k.kind[i * ROWS + row] = kind.to_u32(); k.spot[i * ROWS + row] = next.to_u32(); i += 1 }
+        }
+        next += n
+        place += 1
+    }
+    need
+}
+
+/// Finds the wanted values of up to `n` rows from cell `w.cell` on. There are fewer where a row goes on in other pages: that one waits in `k`.
+@overflow(wrap)
+fn lite_rows(f: LiteFile, d: [u8], w: LiteNode, cell: u64, n: u64, index: bool, places: u64, mut from: i64, to: i64, mut k: LitePick) -> u64 fails { Trouble } {
+    k.far = false
+    for i in 0..n {
+        let p = w.cell(f, d, cell + i)?
+        if !w.leaf { p += 4 }
+        let size = lite_num(d, mut p)
+        if !index {
+            let id = lite_num(d, mut p).to_i64()
+            if id < from || id > to { fail lite_bad("row $id is not where it belongs") }
+            from = id + 1
+            k.ids[i] = id
+        }
+        let have = if size <= f.room / 8 { size } else { lite_local(f, index, size) }
+        if p + have + (if have < size { 4 } else { 0 }) > f.room || size == 0 { fail lite_bad("a row lies outside of its page") }
+        // More values than columns: then the text that describes the table was not understood after all.
+        if i == 0 { lite_fits(d, p, have, places)? }
+        let need = lite_record(d, p, have, size, i, mut k)?
+        if need > have {
+            if size > f.pages * f.room || size > std.i32.MAX.to_u64() { fail lite_bad("a row would have $size bytes") }
+            k.far = true
+            k.at = p
+            k.have = have
+            k.size = size
+            k.need = need
+            k.id = k.ids[i]
+            return i
+        }
+    }
+    n
+}
+
+fn lite_fits(d: [u8], at: u64, have: u64, places: u64) fails { Trouble } {
+    let p = at
+    let h = lite_num(d, mut p)
+    if h > have { return }
+    let n: u64 = 0
+    while p < at + h { let _ = lite_num(d, mut p); n += 1 }
+    if n > places { fail Trouble { msg: "a row of the SQLite file has $n values, but its table $places columns" } }
+}
+
+/// No batch gets much larger than this, whatever is in the rows.
+const LITE_MUCH: u64 = 1 << 24
+
+/// Fills `b`, which is empty and has a column for each in `want`, with the next rows of this part. False when there are none left.
+pub fn LiteReader.next(mut r: LiteReader, want: [u64], limits: [Limit], mut b: Batch) -> bool needs { Files } fails { Trouble } {
+    if r.part >= r.parts { return false }
+    if r.ready != r.part { r.begin(want, limits) }
+    while b.n < ROWS {
+        if r.w.cell >= r.w.cells { if r.w.turn(r.f, r.index)? { continue } else { break } }
+        let n = std.num.min(ROWS - b.n, r.w.cells - r.w.cell)
+        r.w.cell += n
+        if want.len() == 0 { b.n += n; continue }
+        let from = r.w.from
+        let d = if r.w.own { r.w.up.view_of() } else { r.w.buf.view_range(r.w.off, r.w.off + r.f.page + LITE_PAD) }
+        let k = lite_rows(r.f, d, r.w.node, r.w.cell - n, n, r.index, r.places, mut from, r.w.to, mut r.pick)?
+        lite_put(r.name, r.cols, r.f.text, r.pass, d, r.pick, k, mut b)?
+        r.w.from = from
+        r.w.cell -= n - k
+        b.n += k
+        if r.pick.far {
+            r.long.clear()
+            r.long.push_bytes(d[r.pick.at..r.pick.at + r.pick.have])
+            let first = std.bytes.load_u32_be(d, r.pick.at + r.pick.have).to_u64()
+            lite_rest(r.f, first, r.pick.need - r.pick.have, mut r.w.seen, mut r.tail, mut r.long)?
+            for _ in 0..LITE_PAD { r.long.push_byte(0) }
+            let (size, need) = (r.pick.size, r.pick.need)
+            if lite_record(r.long.view_of(), 0, need, size, 0, mut r.pick)? > need { fail lite_bad("the beginning of a row is wrong") }
+            r.pick.ids[0] = r.pick.id
+            lite_put(r.name, r.cols, r.f.text, r.pass, r.long.view_of(), r.pick, 1, mut b)?
+            r.w.cell += 1
+            b.n += 1
+        }
+        let much = false
+        for c in b.cols { if c.data.len() > LITE_MUCH { much = true } }
+        if much { break }
+    }
+    b.n > 0
+}

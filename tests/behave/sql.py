@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
-import json, os, re, subprocess, sys, tempfile, threading, time, urllib.request
+import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
 from rig import WINDOWS, Conn, Err, Server, eq, fails, main, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from s3 import S3
@@ -326,10 +326,80 @@ def test_sheets_and_databases():
     eq(go(f"ATTACH 'shop.duckdb' AS shop; SELECT count(*) AS n FROM shop.{table} s JOIN 'a.csv' a ON a.id = s.id"), "n\n2\n")
     eq(tool("--csv", "--open", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
     eq(tool("--csv", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
+    eq(go("ATTACH IF NOT EXISTS 'shop.duckdb' AS s; ATTACH IF NOT EXISTS 'shop.duckdb' AS s; ATTACH IF NOT EXISTS 'other.duckdb' AS s; SELECT count(*) AS n FROM s.shop"), "n\n3\n")
+    assert "already exists" in tool("ATTACH 'shop.duckdb' AS s; ATTACH 'shop.duckdb' AS s", bad=True, cwd=d)
     go("COPY (SELECT i AS id, 'x' AS name FROM range(3000) r(i)) TO 'p.parquet'")
     eq(go("SELECT file_name, name, type FROM parquet_schema('p.parquet') WHERE name = 'name'"), "file_name,name,type\np.parquet,name,BYTE_ARRAY\n")
     eq(go("SELECT num_rows FROM parquet_file_metadata('p.parquet')"), "num_rows\n3000\n")
     eq(go("SELECT count(DISTINCT path_in_schema) AS n, sum(num_values)::BIGINT AS v FROM parquet_metadata('p.parquet')"), "n,v\n2,6000\n")
+
+
+def app(path, *more):
+    """The database of an app."""
+    c = sqlite3.connect(path, isolation_level=None)
+    c.executescript("""create table users(id integer primary key, name text not null, born date);
+        create table orders(id integer primary key, user int references users(id), total decimal(10,2), at datetime);
+        insert into users values (1, 'Ann', '1990-05-01'), (2, 'Bo', null), (7, 'Cy', '2001-12-31');
+        insert into orders values (1, 1, 9.5, '2024-01-01 10:00:00'), (2, 1, 20, '2024-02-01'), (3, 2, 1.25, 1700000000);
+        create view names as select name from users; create virtual table box using rtree(id, a, b);""")
+    for q in more: c.execute(q)
+    return c
+
+
+def test_files_of_sqlite():
+    d = folder()
+    at = lambda n: os.path.join(d, n)
+    go = lambda q, **k: tool(q, cwd=d, **k) if k.get("bad") else tool("--csv", q, cwd=d)
+    app(at("app.sqlite")).close(); shutil.copy(at("app.sqlite"), at("app.db")); shutil.copy(at("app.sqlite"), at("app.data"))
+    c = sqlite3.connect(at("one.db3")); c.executescript("create table t(id integer primary key, v real); insert into t values (3, 0.5), (4, 1.5); create view w as select 1"); c.close()
+    # The only table, one of several, and a file whose name says little.
+    eq(go("SELECT * FROM 'one.db3' WHERE id > 3"), "id,v\n4,1.5\n")
+    said = go("SELECT * FROM 'app.sqlite'", bad=True)
+    assert "has 5 tables: users, orders, box_rowid, box_node, box_parent. ATTACH it" in said, said
+    for n in ("app.sqlite", "app.db"): eq(go(f"SELECT name FROM read_sqlite('{n}', sheet = 'users') ORDER BY 1 DESC LIMIT 1"), "name\nCy\n")
+    eq(go("SELECT sheet FROM sheets('app.db')"), "sheet\nusers\norders\nbox_rowid\nbox_node\nbox_parent\n")
+    # Together with another file.
+    for n in ("app.sqlite", "app.db", "app.data"):
+        eq(go(f"ATTACH '{n}' AS x (TYPE sqlite, READ_ONLY); SELECT u.name, a.name AS b, sum(o.total) AS s, max(o.at) AS at FROM x.orders o JOIN x.users u ON u.id = o.user JOIN 'a.csv' a ON a.id = u.id GROUP BY ALL ORDER BY 1"),
+           "name,b,s,at\nAnn,Ana,29.5,2024-02-01 00:00:00\nBo,Bo,1.25,2023-11-14 22:13:20\n")
+    eq(go("ATTACH 'app.db'; SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_name = 'orders'"), "table_name,column_name,data_type\norders,id,BIGINT\norders,user,BIGINT\norders,total,DOUBLE\norders,at,TIMESTAMP\n")
+    eq(tool("--csv", "app.sqlite", "SELECT count(*) AS n FROM users", cwd=d), "n\n3\n"); eq(tool("--csv", "app.db", "SELECT count(*) AS n FROM users", cwd=d), "n\n3\n")
+    eq(go("SELECT count(*) AS n, min(id) AS a FROM read_sqlite(['one.db3', 'one.db3'])"), "n,a\n4,3\n")
+    # What has no rows here says so. Nothing is written.
+    for q, says in (("SELECT * FROM x.names", "select name from users"), ("SELECT * FROM x.box", "virtual table (rtree)"), ("SELECT * FROM x.nothing", "does not exist"), ("INSERT INTO x.users VALUES (9, 'x', NULL)", "read"), ("CREATE TABLE x.y AS SELECT 1", "does not exist")):
+        said = go(f"ATTACH 'app.db' AS x; {q}", bad=True); assert says in said, (q, said)
+    said = go("COPY (SELECT 1 AS a) TO 'new.sqlite'", bad=True); assert "only read" in said and not os.path.exists(at("new.sqlite")), said
+    # A folder is still the files it was before.
+    os.mkdir(at("some")); shutil.copy(at("a.csv"), at("some")); shutil.copy(at("one.db3"), at("some"))
+    eq(go("SELECT count(*) AS n FROM 'some/'"), "n\n2\n"); eq(go("SELECT count(*) AS n FROM 'some/*'"), "n\n2\n"); eq(go("SELECT count(*) AS n FROM 'some/*.db3'"), "n\n2\n")
+    # A database of DuckDB is one under any name, too, and an own table called app.db comes before a file.
+    go("COPY (SELECT 5 AS five) TO 'd.duckdb' (SHEET 'f')"); os.rename(at("d.duckdb"), at("d.db"))
+    eq(go("SELECT * FROM 'd.db'"), "five\n5\n"); eq(go("CREATE TABLE \"app.db\" AS SELECT 6 AS six; SELECT * FROM 'app.db'"), "six\n6\n")
+
+
+def test_sqlite_while_it_is_used():
+    """The app goes on writing while its database is attached."""
+    d = folder()
+    c = app(os.path.join(d, "app.db"), "pragma journal_mode=wal", "pragma wal_autocheckpoint=0", "insert into users values (8, 'Di', null)")
+    if WINDOWS: return
+    import pty
+    # One question after the other is only taken from somebody who types.
+    keys, end = pty.openpty()
+    p = subprocess.Popen([os.path.abspath(BIN), "sql", "--csv"], cwd=d, stdin=end, stdout=subprocess.PIPE); os.close(end)
+    def upto():
+        t = b""
+        while not t.endswith(b"\n\rsql> \x1b[K"): t += os.read(p.stdout.fileno(), 65536)
+        return t[:-len(b"\rsql> \x1b[K")].decode()
+    def ask(q): os.write(keys, q.encode() + b"\r"); return upto().split("\x1b[K\r\n")[1]
+    upto(); ask("ATTACH 'app.db' AS x;")
+    eq(ask("SELECT count(*) AS n FROM x.users;"), "n\n4\n")
+    for q, n in (("insert into users values (9, 'Ed', null)", 5), ("pragma wal_checkpoint(truncate)", 5), ("delete from users where id < 3", 3), ("pragma journal_mode=delete", 3), ("insert into users values (10, 'Flo', null)", 4), ("begin", 4), ("drop table users", 4)):
+        c.execute(q); eq((q, ask("SELECT count(*) AS n FROM x.users;")), (q, "n\n%d\n" % n))
+    os.write(keys, b"\x04"); p.wait(30); p.stdout.close(); os.close(keys)
+    # Half a change is not shown.
+    c.execute("rollback"); c.execute("pragma cache_size=2"); c.execute("begin"); c.executemany("insert into orders(at) values (?)", [("x" * 3000,)] * 50)
+    said = tool("ATTACH 'app.db' AS x; SELECT count(*) FROM x.orders", bad=True, cwd=d); assert "is not complete" in said, said
+    c.execute("rollback"); c.close()
 
 
 def test_tool_with_a_server():
@@ -362,6 +432,8 @@ def test_the_guides():
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
         go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'; COPY (SELECT i AS id, 'n' || i AS name, 'Paris' AS city FROM range(3) r(i)) TO 'users.csv'")
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
+        for n in ("app.sqlite", "app.db"): app(os.path.join(d, n)).close()
+        c2 = sqlite3.connect(os.path.join(d, "notes.sqlite")); c2.executescript("create table notes(id integer primary key, text); insert into notes values (1, 'x')"); c2.close()
         os.makedirs(os.path.join(d, "more"), exist_ok=True)
         go("; ".join(f"COPY (SELECT day, land, amount FROM ({sale})) TO '{x}'" for x in ("january.csv", "orders.xlsx", "more/a.csv", "plan.csv")))
         n = 0
@@ -391,6 +463,12 @@ def test_buckets():
         eq(go("SELECT * FROM 's3://kv/data/a.csv'"), "id,name\n1,Ana\n2,Bo\n")
         eq(go("SELECT count(*) AS k, sum(n) AS s FROM 's3://kv/data/logs/*.csv'"), "k,s\n3,6\n")
         eq(go("SELECT count(*) AS k, sum(v) AS s FROM 's3://kv/data/big.csv'"), "k,s\n300000,%d\n" % (3 * sum(range(300000))))
+        # The database of an app, first by itself, then with the log that has its newest rows.
+        c = app(d + "/s3.db", "pragma journal_mode=wal", "pragma wal_autocheckpoint=0"); c.execute("insert into users values (8, 'Di', null)")
+        for end, n in (("", 3), ("-wal", 4)):
+            b.files["data/app.db" + end] = open(d + "/s3.db" + end, "rb").read()
+            eq(go("ATTACH 's3://kv/data/app.db' AS x; SELECT count(*) AS n FROM x.users"), "n\n%d\n" % n)
+        c.close()
         go("COPY (SELECT id FROM 's3://kv/data/big.csv' WHERE id < 5) TO 's3://kv/out/few.csv'")
         eq(b.files["out/few.csv"], b"id\n0\n1\n2\n3\n4\n")
         b.whole = True

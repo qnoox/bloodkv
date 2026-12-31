@@ -131,7 +131,7 @@ SELECT o.land, o.amount, p.amount AS planned FROM orders o JOIN 'plan.csv' p USI
 
 What only needs the server is done there. For the rest its table travels, packed, so a large one takes a while.
 
-`COPY orders TO 'shop.duckdb'` keeps a table in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read.
+`COPY orders TO 'shop.duckdb'` keeps a table in a file that DuckDB can open as well, and `ATTACH 'shop.duckdb'` brings its tables back. A database that is attached can only be read. So can the database of an app: `ATTACH 'app.sqlite'` shows its tables beside files and keys, [with its newest changes](formats.md#sqlite).
 
 ## What a server allows
 
