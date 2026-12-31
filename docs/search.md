@@ -73,6 +73,26 @@ print([(d.id, round(float(d.far), 2)) for d in found.docs])  # [('forest', 0.34)
 
 Whatever stands before `=>` filters first, so there are always as many as asked for if there are as many that match. `@look:[VECTOR_RANGE 0.3 $like]` finds all within a distance and can be a part of any query. `FLAT` compares with every vector, `HNSW` has a graph for when there are many. In a JSON document, a vector is a list of numbers.
 
+## Words and vectors together
+
+Words find what is written, vectors what is meant. `FT.HYBRID` asks for both at once and makes one list of the two, which is what a program wants that looks up documents for a language model. Here `<9 1 1>` stands for the bytes of three numbers, as `numbers(9, 1, 1)` makes them above.
+
+```
+FT.CREATE notes PREFIX 1 n: SCHEMA text TEXT kind TAG look VECTOR HNSW 6 TYPE FLOAT32 DIM 3 DISTANCE_METRIC COSINE
+HSET n:1 text "How to change a tyre"       kind car  look <9 1 1>
+HSET n:2 text "Flat again: what to do now" kind car  look <8 2 1>
+HSET n:3 text "Tyre prices"                kind shop look <1 2 9>
+
+FT.HYBRID notes SEARCH tyre VSIM @look $like PARAMS 2 like <8 1 1>
+  → total_results 3 results [n:1 0.0325] [n:3 0.0323] [n:2 0.0161]
+FT.HYBRID notes SEARCH "tyre @kind:{car}" VSIM @look $like KNN 2 K 1 FILTER "@kind:{car}" LOAD 1 @text PARAMS 2 like <1 2 8>
+  → total_results 2 results [text "How to change a tyre"] [text "Flat again: what to do now"]
+```
+
+A document gets points for its place in each list, `1 / (60 + place)`, so one that is in both comes first. The 60 is `CONSTANT`: `COMBINE RRF 2 CONSTANT 10`. `COMBINE LINEAR 4 ALPHA 0.3 BETA 0.7` adds up the scores themselves instead, 0.3 times that of the words and 0.7 times that of the vector. Of each list the best 20 count, or as many as `WINDOW` says. After the vector, `KNN 2 K 10` takes the 10 nearest, which is also what happens without it, and `RANGE 2 RADIUS 0.2` all within a distance. `FILTER` is for the vectors only: words have it in their own query.
+
+What was found goes through the same steps as in [`FT.AGGREGATE`](#sums-and-groups): `LOAD`, `APPLY`, `FILTER`, `GROUPBY`, `SORTBY` and `LIMIT`, which is 10 unless you say otherwise. `YIELD_SCORE_AS name` behind the query, behind the vector and in `COMBINE` shows the score of each. In redis-py it is `ft().hybrid_search`, in redisvl `HybridQuery`.
+
 ## While somebody types
 
 A list of texts to suggest is a key of its own and needs no index. Each text has a score; the best of those that begin with what was typed come first, whatever is large or small, in any language.

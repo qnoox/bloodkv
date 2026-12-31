@@ -16,6 +16,7 @@ import struct
 import sys
 import time
 
+import fuzz_hybrid
 import fuzz_search
 import fuzz_suggest
 from resp import Conn, Err
@@ -1613,8 +1614,8 @@ def worker(db, a, out):
     seed = a.seed * 1000 + db
     R.seed(seed)
     ours, theirs = Conn(a.ours), Conn(a.theirs)
-    if a.only in ("search", "suggest"):  # which have all of the server for themselves: an index is only in database 0, and FLUSHALL is what ends it
-        n = (fuzz_search if a.only == "search" else fuzz_suggest).run(ours, theirs, seed, a.seconds, a.most, lambda *x: out.put(x))
+    if a.only in ("search", "suggest", "hybrid"):  # which have all of the server for themselves: an index is only in database 0, and FLUSHALL is what ends it
+        n = {"search": fuzz_search, "suggest": fuzz_suggest, "hybrid": fuzz_hybrid}[a.only].run(ours, theirs, seed, a.seconds, a.most, lambda *x: out.put(x))
         out.put((seed, n, None, None, None, None))
         return
     ours, theirs = Typed(a.ours), Typed(a.theirs)

@@ -42,11 +42,10 @@ def test_what_is_there():
         eq(lines(c, "server"), [])
         # LangChain wants a search from 2.6 on, redisvl one from 2.8.10 on, and RedisInsight offers small vectors from 2.10 on.
         assert 21000 <= ver["search"] < 80000, ver
-        # Whoever finds 8 or higher may use these. Raise the versions when they are there, and look again who does what.
-        eq(c.call("COMMAND", "INFO", "ft.hybrid"), [None])
+        # Whoever finds 8 or higher may use this. Raise the versions when it is there, and look again who does what.
         fails(c.call("FT.CREATE", "i", "SCHEMA", "v", "VECTOR", "SVS-VAMANA", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2"))
         assert max(ver.values()) < 80000, ver
-        for x in ("bf.add", "cf.add", "cms.incrby", "topk.add", "tdigest.add"), ("json.set", "json.merge"), ("ft.search", "ft.aggregate"), ("ts.add", "ts.mrange"), ("vadd", "vsim"):
+        for x in ("bf.add", "cf.add", "cms.incrby", "topk.add", "tdigest.add"), ("json.set", "json.merge"), ("ft.search", "ft.aggregate", "ft.hybrid"), ("ts.add", "ts.mrange"), ("vadd", "vsim"):
             eq([bool(i) for i in c.call("COMMAND", "INFO", *x)], [True] * len(x))
 
 

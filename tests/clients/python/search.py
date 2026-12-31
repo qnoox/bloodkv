@@ -17,7 +17,7 @@ from langgraph.store.redis import RedisStore
 from redisvl.extensions.cache.llm import SemanticCache
 from redisvl.extensions.router import Route, SemanticRouter
 from redisvl.index import SearchIndex
-from redisvl.query import CountQuery, FilterQuery, TextQuery, VectorQuery, VectorRangeQuery
+from redisvl.query import CountQuery, FilterQuery, HybridQuery, TextQuery, VectorQuery, VectorRangeQuery
 from redisvl.query.filter import Num, Tag
 from redisvl.redis.connection import supports_svs
 from redisvl.utils.vectorize import CustomTextVectorizer
@@ -51,6 +51,14 @@ def with_redisvl():
     eq([d["text"] for d in i.query(FilterQuery((Num("price") > 1) & (Tag("kind") == "fruit"), ["text"]))], ["green pear"])
     eq([d["text"] for d in i.query(TextQuery("boat", "text", return_fields=["text"]))], ["a boat at sea"])
     eq(i.query(CountQuery(Tag("kind") == "fruit")), 2)
+    # Words and a vector in one question: the apple has the word and is as far as the pear, the boat is near.
+    both = lambda **more: i.query(HybridQuery("a red one", "text", vector("boat sea"), "v", return_fields=["text"], yield_combined_score_as="best", **more))
+    eq([(d["text"], round(float(d["best"]), 4)) for d in both()], [("red apple", 0.0325), ("a boat at sea", 0.0323), ("green pear", 0.032)])
+    got = both(combination_method="LINEAR", linear_alpha=0.1, yield_text_score_as="words", yield_vsim_score_as="near", num_results=2)
+    eq([d["text"] for d in got], ["a boat at sea", "red apple"])
+    for d in got: eq(round(float(d["best"]), 4), round(0.1 * float(d["words"]) + 0.9 * float(d["near"]), 4))
+    eq([d["text"] for d in both(vector_search_method="RANGE", range_radius=0.1, range_epsilon=0.1, combination_method="RRF")], ["a boat at sea", "red apple", "green pear"])
+    eq([d["text"] for d in both(vector_search_method="KNN", knn_ef_runtime=50, filter_expression=Tag("kind") == "fruit")], ["red apple", "green pear"])
     eq(SearchIndex.from_existing("docs", redis_url=url).schema.field_names, i.schema.field_names)
     # SVS-VAMANA is not there, and it does not take it.
     eq(supports_svs(r), False)

@@ -362,6 +362,7 @@ ft.info 2 r 0 0 0 search s
 ft._list -1 r 0 0 0 search s
 ft.config -2 r 0 0 0 search s
 ft.aggregate -3 r 0 0 0 search s
+ft.hybrid -7 r 0 0 0 search s
 ft.cursor -2 r 0 0 0 search s
 ft.sugadd -4 wd 1 1 1 search o
 ft.sugget -3 r 1 1 1 search o
