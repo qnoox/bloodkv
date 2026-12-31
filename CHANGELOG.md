@@ -2,6 +2,7 @@
 
 ## 0.1.1
 
+- **Every change has a name.** `HISTORY key WITHIDS` gives each change an id like `1798666830978-0`, and `ASOF`, `REVERT`, `rewind --to` and `export --at` take it: what was there right after that change, also when the next one came in the same millisecond. The dashboard's timeline uses it, and it works in the library and in WebAssembly. Nothing on the disk has changed, so it works for logs from 0.1.0 as well.
 - **Charts on a board filter each other.** Click a bar, a point, a slice or a name in a legend, and every tile that reads the same column shows only that; click again to take it away. One control sets the range of time for the whole board. Both are part of the board's file, and older boards stay as they are.
 - **`MIGRATE` could stop for good at a large value.** When the network took only a part of it at once, the server waited for an answer that could not come before the rest, whatever the timeout said, and every later `MIGRATE` waited behind it. How large depends on the system: a list with 800,000 items was enough on some machines. In a cluster, moving a slot uses `MIGRATE`, too.
 - **A long answer in the workbench stays where it is** when the window gets another size. It jumped back to the first row, and what was being typed into a filter was gone.

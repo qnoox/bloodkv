@@ -54,6 +54,17 @@ def test_the_past():
         t = db("HISTORY", "a")[1][0] + 1
         eq(db("ASOF", t, "GET", "a"), b"one"); eq(db("REVERT", "a", t), "OK"); eq(db("GET", "a"), b"one")
         objects(lambda: db("ASOF", t, "DEL", "a"), "ERR ASOF takes")
+        # Changes in one go have the same time, or nearly, and names of their own.
+        for k in ("q", "r"): db.all([["QPUSH", k, "job", "ID", "j1"], ["QPOP", k], ["DEL", k], ["SET", k, "x"]])
+        v = {k: [i.decode() for i, _ in db("HISTORY", k, "WITHIDS")] for k in "qr"}
+        eq([int(i.split("-")[0]) for i in v["q"]], [x for x, _ in db("HISTORY", "q")]); eq(len({*v["q"], *v["r"]}), 8)
+        eq([db("ASOF", i, "TYPE", "q") for i in v["q"]], ["string", "none", "jobs", "jobs"])
+        ready = lambda i: db("ASOF", i, "QINFO", "q")[1]
+        eq((ready(v["q"][3]), ready(v["q"][2])), (1, 0)); eq(db("REVERT", "r", v["r"][3]), "OK"); eq(db("QINFO", "r")[1], 1)
+        objects(lambda: db("ASOF", v["r"][0] + "9", "GET", "r"), "ERR there is no change"); objects(lambda: db("REVERT", "r", v["r"][0] + "x"), "ERR a change is named by")
+    # The same names after the folder was closed and opened, here or by the server.
+    with BloodKV(d) as db: eq([i.decode() for i, _ in db("HISTORY", "q", "WITHIDS")], v["q"]); eq(ready(v["q"][3]), 1)
+    with Server(dir=d) as s: eq([i.decode() for i, _ in s.conn().call("HISTORY", "q", "WITHIDS")], v["q"]); eq(s.conn().call("ASOF", v["q"][3], "QINFO", "q")[1], 1)
     with BloodKV() as db: objects(lambda: db("HISTORY", "a"), "ERR the past is only kept in files")
 
 

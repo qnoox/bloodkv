@@ -1,0 +1,138 @@
+/// The names of single changes. `1798666830978-0` is the first one of that millisecond.
+///
+/// The number is not in the files. It says how many changes the log has from the same millisecond before this one,
+/// whatever keys they are about, in the order of the log. So it is the same wherever the same log is: after a
+/// restart, on a server that follows this one, in files of an older version. A transaction is one change, as nobody
+/// saw anything in between, and a note is none.
+namespace store
+
+/// A frame gets its time before all shards are held for it, and one of them may be busy with a long command. What is in
+/// the frame can be that much younger, in ms. Something even later has no number.
+const LATE: i64 = 1000
+
+/// Whether the clock was set back at some point, which shows between two files: every start begins one. What was changed
+/// before then keeps the shard it is in from going back, so for a while everything there happens in one millisecond.
+/// Then no file can be left out, and only counting all of them tells how many changes that one had.
+fn set_back(dir: str, logs: [File], starts: [i64]) -> bool needs { Files } fails { std.sys.IoError } {
+    for i in 1..logs.len() { if end_time(dir, logs[i - 1])? / 1000 > starts[i] { return true } }
+    false
+}
+
+/// When the last frame of a file was written. It looks for that from behind.
+fn end_time(dir: str, f: File) -> i64 needs { Files } fails { std.sys.IoError } {
+    let r = Reader.open(dir, f)?
+    let t: Option<i64> = .None
+    let part = BLOCK
+    let bad: Option<std.sys.IoError> = .None
+    while t.is_none() && bad.is_none() {
+        r.at = r.size.saturating_sub(part)
+        let all = r.at == 0
+        try { if r.later()? is .Some(x) { t = .Some(x.1) } } catch { std.sys.IoError { kind, path } => bad = .Some(std.sys.IoError { kind, path }) }
+        if all { break }
+        part = part * 16
+    }
+    r.close()
+    if bad is .Some(e) { fail e }
+    // The first frame is not looked for.
+    t ?? snap_time(dir, f)?
+}
+
+/// One change of a millisecond that was asked for, which is the one at `want`. `n` is its number, or nothing when some
+/// before it are gone.
+@derive(Copy) struct Counted { want: u64, n: Option<u64>, us: i64, epoch: u64, nth: u64 }
+
+/// Calls `f` with every change of the milliseconds in `want`, which are in order. Answers which of them began before
+/// the log did.
+fn count_off(dir: str, want: [i64], f: (Counted) -> ()) -> Vec<bool> needs { Files } fails { std.sys.IoError, Damaged } {
+    let all = files_in(dir)?
+    let logs = all.clone()
+    logs.retain { x => !x.snap && x.len > 0 }
+    let starts: Vec<i64> = []
+    for x in logs { starts.push(snap_time(dir, x)? / 1000) }
+    let odd = set_back(dir, logs, starts)?
+    // Where each has to begin. That depends on nothing but the log, or a change would not have the same name every time.
+    let from: Vec<u64> = []
+    for ms in want { let i = logs.len(); while i > 1 && (odd || starts[i - 1] >= ms - LATE) { i -= 1 }; from.push(i.saturating_sub(1)) }
+    let n: Vec<u64> = Vec.filled(want.len(), 0)
+    let dark: Vec<bool> = Vec.filled(want.len(), false)
+    let lo: u64 = 0 // those before this one are through
+    let next: u64 = 0
+    for i in 0..logs.len() {
+        if lo == want.len() { break }
+        if from[lo] > i { continue }
+        let to = if i + 1 < logs.len() { logs[i + 1].epoch } else { std.u64.MAX }
+        let r = Reader.open(dir, logs[i])?
+        let why = ""
+        let lost: Option<u64> = .None // a frame that does not follow on the one before
+        loop {
+            let x = (try r.next()).ok() ?? .Broken
+            if x == .Locked { why = "${logs[i].name()} ${r.why}" }
+            if x != .Frame || r.epoch >= to { break }
+            let now = r.us / 1000
+            if r.epoch != next && r.epoch > 1 {
+                // A snapshot stands for what is missing, and tells until when that was.
+                let until = now
+                for s in all { if s.snap && s.epoch == r.epoch { until = ((try snap_time(dir, s)).ok() ?? std.i64.MAX) / 1000 } }
+                for j in lo..want.len() { if from[j] <= i && want[j] <= until { dark[j] = true } }
+            }
+            next = r.epoch + 1
+            let hi = lo
+            while hi < want.len() && from[hi] <= i && (odd || want[hi] <= now + LATE) { hi += 1 }
+            if hi > lo && engine.any_from(body_of(r), { us => spot(want[lo..hi], us / 1000).is_some() }) {
+                let nth: u64 = 0
+                for e in engine.records(body_of(r)) ?? [] {
+                    if e.db != engine.REC_NOTE { if spot(want[lo..hi], e.us / 1000) is .Some(j) {
+                        let k = lo + j
+                        f(Counted { want: k, n: if dark[k] { .None } else { .Some(n[k]) }, us: e.us, epoch: r.epoch, nth })
+                        n[k] += 1
+                    } }
+                    nth += 1
+                }
+            }
+            while !odd && lo < want.len() && from[lo] <= i && want[lo] < now { lo += 1 }
+            if lo == want.len() { break }
+        }
+        r.close()
+        if why.len() > 0 { fail Damaged { msg: why } }
+    }
+    dark
+}
+
+/// Where `x` is in `v`, which is in order.
+fn spot(v: [i64], x: i64) -> Option<u64> {
+    let (a, b) = (0u64, v.len())
+    while a < b { let m = (a + b) / 2; if v[m] < x { a = m + 1 } else { b = m } }
+    if a < v.len() && v[a] == x { .Some(a) } else { .None }
+}
+
+/// The numbers of some changes. One whose millisecond began before the log did has none.
+fn numbers(dir: str, v: [Event]) -> Vec<Option<u64>> needs { Files } fails { std.sys.IoError, Damaged } {
+    let want: Vec<i64> = []
+    let at: Map<(u64, u64), Option<u64>> = Map.new()
+    for x in v { want.push(x.us / 1000); at.insert((x.epoch, x.nth), .None) }
+    want.sort()
+    want.dedup()
+    let _ = count_off(dir, want) { c => if at.contains((c.epoch, c.nth)) { at.insert((c.epoch, c.nth), c.n) } }?
+    let out: Vec<Option<u64>> = []
+    for x in v { out.push(at.get((x.epoch, x.nth)) ?? .None) }
+    out
+}
+
+/// Right after change `n` of the millisecond `ms`, if there is one.
+fn find_change(dir: str, ms: i64, n: u64) -> Option<When> needs { Files } fails { NoPast, Damaged, std.sys.IoError } {
+    let hit: Option<When> = .None
+    let dark = count_off(dir, [ms]) { c => if c.n is .Some(x) { if x == n { hit = .Some(When { us: c.us, epoch: c.epoch, nth: c.nth }) } } }?
+    if hit.is_none() && dark[0] { fail NoPast { msg: "history does not go back that far" } }
+    hit
+}
+
+/// Takes the name of a change apart. Nothing when `d` is something else, such as a date or `-5m`.
+fn id_of(d: [u8]) -> Option<(i64, u64)> fails { engine.Bad } {
+    let p: u64 = 0
+    while p < d.len() && d[p] >= '0' && d[p] <= '9' { p += 1 }
+    if p < 5 || p == d.len() || d[p] != '-' { return .None }
+    let ms = engine.parse_int(d[0..p]) ?? -1
+    let n = engine.parse_uint(d[p + 1..d.len()])
+    if ms < 0 || ms > 9_000_000_000_000_000 || n.is_none() { fail engine.Bad { msg: "ERR a change is named by its time and a number, like 1798666830978-0. HISTORY key WITHIDS tells them" } }
+    .Some((ms, n ?? 0))
+}

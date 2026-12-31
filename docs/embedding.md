@@ -86,6 +86,13 @@ db("ASOF", "-5m", "GET", "price");
 db("REVERT", "price", "-5m");                        // undo
 ```
 
+JavaScript's clock knows only milliseconds, and a call takes less than that. So here `ASOF` with the time of a change shows what all changes of that millisecond have made, not what was there before them as on a server. [Ids](time-travel.md#two-changes-in-one-millisecond) tell them apart:
+
+```js
+db("HISTORY", "price", "WITHIDS");                   // [["1767225600123-1", ["SET", "price", "99"]], ["1767225600123-0", ["SET", "price", "10"]]]
+db("ASOF", "1767225600123-0", "GET", "price");       // "10"
+```
+
 The last 24 hours are kept, and 16 MB of them at most, if you do not say otherwise.
 
 ### Somewhere else

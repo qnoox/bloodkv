@@ -26,7 +26,7 @@ The number is the time of the change to 12, as `HISTORY` shows it: use the one y
 
 | | |
 |---|---|
-| `HISTORY key [COUNT n] [SINCE time]` | The changes made to a key, newest first, each with its time in milliseconds. |
+| `HISTORY key [COUNT n] [SINCE time] [WITHIDS]` | The changes made to a key, newest first, each with its time in milliseconds or, `WITHIDS`, with its [id](#two-changes-in-one-millisecond). |
 | `ASOF time command key ...` | Any reading command, answered as it would have been back then: `ASOF -2h ZRANGE scores 0 9 REV`. Also a [question in SQL](sql.md): `ASOF -1d SQL "SELECT count(*) FROM hashes('user:*')"`. |
 | `REVERT key time` | Puts one key back. That is an ordinary change, so it can be reverted too. |
 | `bloodkv rewind --to TIME` | Puts everything back, with the server stopped. What came after stays in the history: rewind forward again if you went too far. |
@@ -34,9 +34,59 @@ The number is the time of the change to 12, as `HISTORY` shows it: use the one y
 
 With the time of a change from `HISTORY`, you get what was there right before it. One millisecond more, and you get what it made of that. So `REVERT price 1798337152784` takes back exactly that change and all after it.
 
-A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:00Z`, or more exactly `2026-01-31T12:00:00.25Z`), or seconds or milliseconds since 1970.
+A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:00Z`, or more exactly `2026-01-31T12:00:00.25Z`), seconds or milliseconds since 1970, or the id of a change.
 
 The dashboard shows the same as a timeline next to each key, and agents get it through MCP as the tools `key_history` and `undo`.
+
+## Two changes in one millisecond
+
+A program that changes a key twice in a row does both in the same millisecond, so the time does not tell them apart. `WITHIDS` gives each change a name of its own, like the id of a stream entry: the time, and a number.
+
+```
+> QPUSH mail hello ID j1
+"j1"
+> QPOP mail
+1) 1) "j1"
+   2) "hello"
+   3) (integer) 1
+> HISTORY mail WITHIDS
+1) 1) "1798700744758-1"
+   2) 1) "QPOP"
+      2) "mail"
+2) 1) "1798700744758-0"
+   2) 1) "QPUSH"
+      2) "mail"
+      3) "hello"
+      4) "ID"
+      5) "j1"
+> ASOF 1798700744758-0 QLIST mail ready
+1)  1) "id"
+    2) "j1"
+    3) "body"
+    4) "hello"
+    5) "state"
+    6) "ready"
+    7) "tries"
+    8) (integer) 0
+    9) "priority"
+   10) (integer) 0
+   11) "due-in"
+   12) (integer) 0
+> REVERT mail 1798700744758-0
+OK
+```
+
+**An id means right after that change.** That differs from a time, which is a moment before it: `REVERT mail 1798700744758-0` keeps the `QPUSH` and takes back what came later, `REVERT mail 1798700744758` takes back both.
+
+Ids go wherever `HISTORY`, `ASOF` and `REVERT` take a time, also with `SINCE`, `ASOF id SQL "..."`, `as_of := 'id'`, and in `bloodkv rewind --to` and `bloodkv export --at`.
+
+The number counts the changes to **all keys** in that millisecond, in the order of the log. So an id is a moment for the whole database, and `ASOF id MGET a b` shows both keys at that moment, whichever of them was changed. It also means that the ids of one key can have holes: `-3`, `-8`, `-9`.
+
+- A transaction or a script is one change, whatever it does to how many keys. Nobody could see anything in between, and all its lines in `HISTORY` have the same id.
+- The number is not written down but counted from the log. So ids work in a log from before there were any, and a change has the same id after a restart, after a crash, after `BGREWRITEAOF`, and on every replica that has it in its log.
+- Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`.
+- In a cluster every server counts for itself, as the past of a key [stays where it was made](cluster.md).
+- When a machine's clock is set back and the server starts again, some milliseconds come a second time. Their ids can then mean another change, or have no number.
 
 ## Somebody ran FLUSHALL
 

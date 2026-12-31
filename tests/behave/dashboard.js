@@ -59,6 +59,21 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.fill('input[aria-label="New job"]', "to eve"); await p.click("#view .add >> text=Add"); await seen("#view td", "to eve");
   await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view .facts", "1 ready");
   eq(await cells(), [["ready", "to ann", "j1", "0"]], "a queue as it was");
+  // Two changes in one millisecond, each with a state of its own.
+  let quick, both;
+  for (let i = 0; !both; i++) {
+    quick = "quick" + i;
+    await fetch(at + "/pipeline", { method: "POST", body: JSON.stringify([["QPUSH", quick, "to fay", "ID", "j1"], ["QPOP", quick]]), headers: { Authorization: `Bearer ${password}` } });
+    const [[a], [b]] = await cmd("HISTORY", quick); both = a === b;
+    if (!both) await cmd("DEL", quick);
+  }
+  await p.press("#pattern", "Enter"); await pick(quick); await seen("#view .facts", "1 active");
+  await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view .facts", "1 ready");
+  eq(await cells(), [["ready", "to fay", "j1", "0"]], "between two changes in one millisecond");
+  eq(await p.locator('.past li button[aria-current="true"]').allInnerTexts().then((x) => x.map((y) => /QPUSH/.test(y))), [true], "the timeline marks just that one");
+  await p.locator(".past li button").nth(1).click(); await seen("#view .facts", "1 active"); await p.locator(".past li button").last().click(); await seen("#view .facts", "1 ready");
+  await p.click("text=Bring this back"); await p.locator(".then").waitFor({ state: "detached" }); await seen("#view .facts", "1 ready");
+  eq(await cmd("QPOP", quick), [["j1", "to fay", 1]], "and it can be brought back"); await cmd("DEL", quick); await p.press("#pattern", "Enter");
   await pick("door"); await seen("#view td", "alice");
   eq(await cells(), [["Held by", "alice"], ["Token", String(token)], ["Ends", "in 10 min"]], "a lock shows who holds it");
 

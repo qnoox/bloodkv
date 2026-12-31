@@ -4,8 +4,20 @@ namespace store
 /// The past that was asked for is not there.
 pub struct NoPast { msg: str }
 
-/// One change to a key.
-pub struct Event { us: i64, args: Vec<Vec<u8>> }
+/// One change to a key, and where in the log it is: `nth` in frame `epoch`. Those of a transaction are in one place.
+pub struct Event { us: i64, args: Vec<Vec<u8>>, epoch: u64 = 0, nth: u64 = 0 }
+
+/// A moment of the past: a time or, with an `epoch`, right after what is `nth` in that frame of the log.
+@derive(Copy) pub struct When { us: i64, epoch: u64 = 0, nth: u64 = 0 }
+
+/// Whether a record of the log, `nth` in frame `epoch`, had happened by then.
+fn When.after(w: When, epoch: u64, nth: u64, e: engine.Rec) -> bool { if w.epoch == 0 { e.us <= w.us } else { epoch < w.epoch || (epoch == w.epoch && nth <= w.nth) } }
+
+/// Whether the frame just read is the last one that matters.
+fn When.ends(w: When, r: Reader) -> bool { if w.epoch == 0 { r.us > w.us } else { r.epoch >= w.epoch } }
+
+/// Whether a snapshot was made no later.
+fn When.knows(w: When, dir: str, f: File) -> bool needs { Files } fails { std.sys.IoError } { if w.epoch == 0 { snap_time(dir, f)? <= w.us } else { f.epoch <= w.epoch } }
 
 /// The names a logged command touches, with their databases in front. Whole-database commands
 /// answer `true`.
@@ -35,8 +47,8 @@ fn each_command(d: [u8], r: engine.Rec, mut v: Vec<engine.Span>, f: (u64, engine
     }
 }
 
-/// The last `count` changes to a key since `since`, newest first.
-pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i64) -> Vec<Event> needs { Files } fails { std.sys.IoError, Damaged } {
+/// The last `count` changes to a key since `since`, newest first. A change that this names is among them.
+pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: When) -> Vec<Event> needs { Files } fails { std.sys.IoError, Damaged } {
     let all = files_in(dir)?
     let name = engine.scoped(no, key)
     let got: Vec<Event> = []
@@ -56,11 +68,13 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
             let x = (try r.next()).ok() ?? .Broken
             if x == .Locked { why = "${all[i].name()} ${r.why}" }
             if x != .Frame { break }
-            if r.us < since { continue }
+            if if since.epoch == 0 { r.us < since.us } else { r.epoch < since.epoch } { continue }
             late = true
             let d = body_of(r)
+            let nth: u64 = std.u64.MAX
             for e in engine.records(d) ?? [] {
-                if e.us < since { continue }
+                nth = nth.wrapping_add(1)
+                if if since.epoch == 0 { e.us < since.us } else { r.epoch == since.epoch && nth < since.nth } { continue }
                 each_command(d, e, mut v) { n, a =>
                     let wide = touched(db, n, a, mut at, mut names)
                     let hit = false
@@ -70,7 +84,7 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
                         let w: Vec<Vec<u8>> = []
                         let q = engine.unwrapped(a)
                         for j in 0..q.n() { w.push(engine.own(q.get(j))) }
-                        here.push(Event { us: e.us, args: move w })
+                        here.push(Event { us: e.us, args: move w, epoch: r.epoch, nth })
                         if here.len() > count * 2 + 64 { here.drop_front(here.len() - count) }
                     }
                 }
@@ -84,18 +98,18 @@ pub fn history(dir: str, db: engine.Db, no: u64, key: [u8], count: u64, since: i
     got
 }
 
-/// The time of the oldest state that can still be had, or 0 when all of the past is there.
-pub fn earliest(dir: str) -> i64 needs { Files } fails { std.sys.IoError } {
-    for f in files_in(dir)? { return if f.snap { snap_time(dir, f)? } else if f.epoch == 1 { 0 } else { std.i64.MAX } }
-    0
+/// Whether all that was there at `w` can still be had.
+pub fn reaches(dir: str, w: When) -> bool needs { Files } fails { std.sys.IoError } {
+    for f in files_in(dir)? { return if f.snap { w.knows(dir, f)? } else { f.epoch == 1 && w.us >= 0 } }
+    w.us >= 0
 }
 
-/// Fills `out`, an empty database, with what `keys` were at time `t`. The keys come with their
+/// Fills `out`, an empty database, with what `keys` were at `w`. The keys come with their
 /// database in front. Only they, and what they were made from, are brought back.
-pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
+pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, w: When) needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
     let all = files_in(dir)?
     let base: Option<u64> = .None
-    for i in 0..all.len() { if all[i].snap { if snap_time(dir, all[i])? <= t { base = .Some(i) } } }
+    for i in 0..all.len() { if all[i].snap { if w.knows(dir, all[i])? { base = .Some(i) } } }
     let expect: u64 = 1
     if base is .Some(b) { expect = all[b].epoch } else if all.len() == 0 || all[0].epoch != 1 { fail NoPast { msg: "history does not go back that far" } }
     let logs: Vec<u64> = []
@@ -112,7 +126,7 @@ pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { Files
     let v: Vec<engine.Span> = []
     let at: Vec<u64> = []
     let names: Vec<Vec<u8>> = []
-    walk(dir, all, logs, expect, t) { d, e =>
+    walk(dir, all, logs, expect, w) { d, e =>
         each_command(d, e, mut v) { n, a =>
             let _ = touched(out, n, a, mut at, mut names)
             if a.is(0, b"swapdb") { links.push([engine.own(b"swap"), [(engine.parse_uint(a.get(1)) ?? 0).to_u8()], [(engine.parse_uint(a.get(2)) ?? 0).to_u8()]]) }
@@ -139,7 +153,7 @@ pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, t: i64) needs { Files
         }
     }
     let o = engine.Out.new(false)
-    walk(dir, all, logs, expect, t) { d, e =>
+    walk(dir, all, logs, expect, w) { d, e =>
         each_command(d, e, mut v) { n, a =>
             let hit = touched(out, n, a, mut at, mut names)
             for k in names { if want.contains(k) { hit = true } }
@@ -168,8 +182,8 @@ fn made_of(links: Vec<Vec<Vec<u8>>>, keys: Vec<Vec<u8>>) -> Set<Vec<u8>> {
     move want
 }
 
-/// Calls `f` with every record from epoch `expect` on, up to time `t`.
-fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8], engine.Rec) -> ()) needs { Files } fails { std.sys.IoError, NoPast, Damaged } {
+/// Calls `f` with every record from epoch `expect` on, up to `w`.
+fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, w: When, f: ([u8], engine.Rec) -> ()) needs { Files } fails { std.sys.IoError, NoPast, Damaged } {
     let next = expect
     let tie = NO_TIE
     let clear = false
@@ -189,8 +203,9 @@ fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8],
             tie = r.knot()
             clear = !r.sealed()
             let d = body_of(r)
-            for e in engine.records(d) ?? [] { if e.us <= t { f(d, e) } }
-            if r.us > t { over = true; break }
+            let nth: u64 = 0
+            for e in engine.records(d) ?? [] { if w.after(r.epoch, nth, e) { f(d, e) }; nth += 1 }
+            if w.ends(r) { over = true; break }
         }
         r.close()
         if why.len() > 0 { fail Damaged { msg: why } }
@@ -199,15 +214,15 @@ fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, t: i64, f: ([u8],
     }
 }
 
-/// Rewrites history's end: makes the state at time `t` the current one. Nothing is deleted; the
+/// Rewrites history's end: makes the state at `w` the current one. Nothing is deleted; the
 /// state becomes a new snapshot after all that happened since.
-pub fn rewind(dir: str, db: engine.Db, t: i64, now: i64) -> Found needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
-    if earliest(dir)? > t { fail NoPast { msg: "history does not go back that far" } }
+pub fn rewind(dir: str, db: engine.Db, w: When, now: i64) -> Found needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
+    if !reaches(dir, w)? { fail NoPast { msg: "history does not go back that far" } }
     let lock = claim(dir)?
     let bad: Option<Damaged> = .None
     let io: Option<std.sys.IoError> = .None
     let f = Found { next: 0, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
-    try { Safe.ready(dir, true)?; f = recover(dir, db, .Some(t), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    try { Safe.ready(dir, true)?; f = recover(dir, db, .Some(w), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
     let st = Store.new(dir, move lock, f)
     if bad.is_none() && io.is_none() {
         st.turn(db, now, true, true)
@@ -263,22 +278,31 @@ pub fn look_back(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o
 fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
     if engine.ieq(d[0], b"history") {
         let count: u64 = 10
-        let since: i64 = 0
+        let since = When { us: 0 }
+        let ids = false
         let i: u64 = 2
         while i < d.len() {
             if i + 1 < d.len() && engine.ieq(d[i], b"count") { count = std.num.clamp(engine.parse_uint(d[i + 1]) ?? fail engine.Bad { msg: engine.NOT_INT }, 1, 100_000) }
-            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = moment(d[i + 1], now)? }
+            else if i + 1 < d.len() && engine.ieq(d[i], b"since") { since = when_of(dir, d[i + 1], now)? }
+            else if engine.ieq(d[i], b"withids") { ids = true; i += 1; continue }
             else { fail engine.Bad { msg: engine.SYNTAX } }
             i += 2
         }
         let v = history(dir, db, no, d[1], count, since)?
+        let n = if ids { numbers(dir, v)? } else { [] }
         o.arr(v.len())
-        for x in v { o.arr(2); o.int(x.us / 1000); o.arr(x.args.len()); for w in x.args { o.bulk(w) } }
+        for i in 0..v.len() {
+            o.arr(2)
+            let ms = v[i].us / 1000
+            if !ids { o.int(ms) } else if n[i] is .Some(x) { o.bulk("$ms-$x") } else { o.bulk("$ms") }
+            o.arr(v[i].args.len())
+            for w in v[i].args { o.bulk(w) }
+        }
         return []
     }
     let look = engine.ieq(d[0], b"asof")
-    let at = moment(d[if look { 1 } else { 2 }], now)?
-    if at > now { fail engine.Bad { msg: "ERR that time is still to come" } }
+    let at = when_of(dir, d[if look { 1 } else { 2 }], now)?
+    if at.epoch == 0 && at.us > now { fail engine.Bad { msg: "ERR that time is still to come" } }
     let twin = engine.Db.new(1, db.databases(), db.sk.key, 1)
     let out: Vec<Vec<u8>> = []
     let bad: Option<engine.Bad> = .None
@@ -300,8 +324,8 @@ fn past_reply(dir: str, db: engine.Db, no: u64, now: i64, d: [Vec<u8>], mut o: e
 }
 
 /// Brings the keys of one question back into `twin`, then reads them or tells how to put them in place.
-fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
-    let c = engine.Call.new(at)
+fn visit(dir: str, twin: engine.Db, no: u64, at: When, d: [Vec<u8>], look: bool, mut o: engine.Out) -> Vec<Vec<u8>> needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    let c = engine.Call.new(at.us)
     c.db = no
     c.v3 = o.v3
     c.nested = true
@@ -328,6 +352,16 @@ fn visit(dir: str, twin: engine.Db, no: u64, at: i64, d: [Vec<u8>], look: bool, 
     if bytes.len() == 0 { return [engine.own(b"DEL"), d[1].clone()] }
     [engine.own(b"RESTORE"), d[1].clone(), engine.own("$exp"), move bytes, engine.own(b"REPLACE"), engine.own(b"ABSTTL")]
 }
+
+/// Reads a moment of the past: a time as `moment` has it, or a change by its id, which is looked up in `dir`.
+pub fn when_of(dir: str, d: [u8], now: i64) -> When needs { Files } fails { engine.Bad, NoPast, Damaged, std.sys.IoError } {
+    let .Some((ms, n)) = id_of(d)? else { return When { us: moment(d, now)? } }
+    if find_change(dir, ms, n)? is .Some(w) { return w }
+    fail engine.Bad { msg: if ms > now / 1000 { "ERR that time is still to come" } else { "ERR there is no change $ms-$n" } }
+}
+
+/// Whether `d` could be a moment of the past, as far as one can tell without looking anything up.
+pub fn sounds_like_when(d: [u8], now: i64) fails { engine.Bad } { if id_of(d)?.is_none() { let _ = moment(d, now)? } }
 
 /// Reads a point in time: seconds or milliseconds since 1970, `2026-01-31T12:00:00Z`, or how long
 /// ago, like `-90s`, `-5m`, `-2h`, `-1d`. Answers microseconds.

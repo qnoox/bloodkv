@@ -121,18 +121,31 @@ def tables(c, mode, r, done):
     return bad
 
 
+def names(c, mode, r, known):
+    """How many ids do not mean the change they meant. `known` has what some counters were right after one, and gets more."""
+    bad = 0
+    for i in range(8):
+        now, ids = int(c.call("GET", f"n{i}") or 0), [x for x, _ in c.call("HISTORY", f"n{i}", "COUNT", 200, "WITHIDS")]
+        if len(set(ids)) != len(ids): print(f"{mode} round {r}: two changes of counter {i} have the same id"); bad += 1
+        for j in random.sample(range(len(ids)), min(len(ids), 2)): known[i, ids[j]] = b"%d" % (now - j)
+    for (i, x), n in known.items():
+        got = c.call("ASOF", x, "GET", f"n{i}")
+        if got != n: print(f"{mode} round {r}: counter {i} was {n} after {x}, and not {got}"); bad += 1
+    return bad
+
+
 def main():
     bad = 0
     for mode in ("always", "everysec"):
         d = tempfile.mkdtemp(prefix="crash-")
-        acked, seen, looks, done = [0] * 8, [[0] * 8 for _ in range(3)], 0, [0] * 2
+        acked, seen, looks, done, known = [0] * 8, [[0] * 8 for _ in range(3)], 0, [0] * 2, {}
         for r in range(ROUNDS):
             p = start(d, mode, SLOWLY if r % 2 else [])
             c = Conn(PORT)
             if r == 0:
                 for i in range(8): c.call("TS.CREATE", f"s{i}"); c.call("TS.CREATE", f"s{i}:sum"); c.call("TS.CREATERULE", f"s{i}", f"s{i}:sum", "AGGREGATION", "sum", 3)
                 for q in ["CREATE TABLE everybody (c INT, n INT)"] + [f"CREATE TABLE t{i} (n INT, v INT)" for i in range(len(done))]: c.call("SQL", q)
-            bad += tables(c, mode, r, done)
+            bad += tables(c, mode, r, done) + names(c, mode, r, known)
             for i in range(8):
                 n = int(c.call("GET", f"n{i}") or 0)
                 a, b = int(c.call("GET", f"a{i}") or 0), int(c.call("GET", f"b{i}") or 0)
