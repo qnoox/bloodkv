@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""What `used_memory` says is what the system sees: the limit has to hold whatever the data looks like."""
-import json, os, random, subprocess, sys
+"""What the server says that it uses is what the system sees, and the limit holds whatever the data looks like."""
+import json, os, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
-from rig import Conn, Err, Server, main, resident
+from rig import WINDOWS, Conn, Err, Server, eq, main, resident, until
 
 LIMIT = 60 << 20
 # How much more than it says a server may take when it is full, and after as much has come and gone again. Whatever comes and
@@ -98,6 +98,76 @@ def test_the_limit_holds_for_every_kind_of_data():
     with ThreadPoolExecutor(3) as pool:
         bad = [x for x in pool.map(far, SHAPES) if x]
     assert not bad, "resident memory, by what the server says it uses:\n  " + "\n  ".join(bad)
+
+
+def everything(c): return dict(l.split(":", 1) for l in c.call("INFO").decode().split("\r\n") if ":" in l)
+
+
+def held(p):
+    """How much memory a process has, by `ps` where there is one: it knows how large the pages of this system are."""
+    r = not WINDOWS and shutil.which("ps") and subprocess.run(["ps", "-o", "rss=", "-p", str(p.pid)], capture_output=True, text=True)
+    return int(r.stdout) * 1024 if r and r.returncode == 0 else resident(p)
+
+
+def agree(says, sees): return abs(says - sees) < sees / 10 + (2 << 20)
+
+
+def test_info_says_how_much_memory_the_process_has():
+    with Server("--appendonly", "no", "--threads", "2") as s:
+        c = s.conn()
+        # Not only after the first second. By then all threads run, so it is a bit more.
+        i = everything(c)
+        rss = int(i["used_memory_rss"])
+        assert held(s.p) / 4 < rss < held(s.p) * 1.5, (rss, held(s.p))
+        assert float(i["mem_fragmentation_ratio"]) >= 1, i["mem_fragmentation_ratio"]
+        for n in range(100): eq(c.call("SET", "k:%d" % n, os.urandom(1 << 20)), "OK")
+        until(lambda: agree(info(c, "used_memory_rss"), held(s.p)), 20)
+        i = everything(c)
+        rss, used = int(i["used_memory_rss"]), int(i["used_memory"])
+        assert 100 << 20 < used < rss, (used, rss)
+        assert abs(float(i["mem_fragmentation_ratio"]) - rss / used) < 0.02, (i["mem_fragmentation_ratio"], rss / used)
+
+
+def test_the_size_of_a_page_is_asked_for():
+    """Some kernels for ARM have pages of 16 or 64 KB. Here somebody else answers how large they are, and the rest stays as it is."""
+    if not sys.platform.startswith("linux") or WINDOWS or not shutil.which("cc"): return print("     left out: only on Linux, with a C compiler")
+    with tempfile.TemporaryDirectory() as d:
+        lib = os.path.join(d, "pages.so")
+        subprocess.run(["cc", "-shared", "-fPIC", "-xc", "-", "-o", lib], input=b"int getpagesize(void) { return 65536; }", check=True)
+        with Server("--appendonly", "no", "--threads", "2", within=["env", "LD_PRELOAD=" + lib]) as s:
+            with open("/proc/%d/maps" % s.p.pid) as f:
+                if lib not in f.read(): return print("     left out: a static build, nobody can answer for the system")
+            c = s.conn()
+            times = 65536 // os.sysconf("SC_PAGE_SIZE")
+            until(lambda: agree(info(c, "used_memory_rss") / times, resident(s.p)), 20)
+
+
+def spent(p):
+    """How much processor time a process has taken, in seconds. On Windows nobody is asked."""
+    if WINDOWS: return None
+    if os.path.exists("/proc/self/stat"):
+        with open("/proc/%d/stat" % p.pid) as f: t = f.read().rpartition(")")[2].split()
+        return (int(t[11]) + int(t[12])) / os.sysconf("SC_CLK_TCK")
+    t = 0
+    for x in subprocess.check_output(["ps", "-o", "time=", "-p", str(p.pid)], text=True, env={**os.environ, "LC_ALL": "C"}).split(":"): t = t * 60 + float(x)
+    return t
+
+
+def test_info_says_how_much_processor_time_it_took():
+    with Server("--appendonly", "no", "--threads", "2") as s:
+        c = s.conn(timeout=60)
+        def said(which): return float(everything(c)["used_cpu_" + which])
+        def after(which, more, work):
+            """Works until it is that much more."""
+            was = said(which)
+            def enough():
+                work()
+                return said(which) >= was + more
+            until(enough, 60)
+        # A script only counts, and to answer a small question is mostly the work of the system.
+        after("user", 0.5, lambda: c.call("EVAL", "local n = 0 for i = 1, 1000000 do n = n + i end return n", 0))
+        after("sys", 0.1, lambda: [c.call("PING") for _ in range(500)])
+        if spent(s.p) is not None: until(lambda: abs(said("user") + said("sys") - spent(s.p)) < 0.1 + spent(s.p) / 10, 20)
 
 
 if __name__ == "__main__":

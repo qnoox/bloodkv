@@ -69,7 +69,7 @@ PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH" make
 
 `make lib`, the C library alone, does without.
 
-**Memory.** The process takes more than `used_memory` says and `maxmemory` allows, and on a Mac the gap is wider than on Linux. The system there keeps part of the memory that it is given back, and leaves more room between the blocks. Measured on macOS 15 with 60 MB of data: 15 to 27 % more when the server is full, against 15 % at most on Linux, and up to 80 % more after large hashes and sorted sets have come and gone, against about 40 %. So for a server that may take 180 MB, set `maxmemory 100mb`. `INFO` does not say on a Mac how much the process takes, `ps -o rss= -p` does.
+**Memory.** The process takes more than `used_memory` says and `maxmemory` allows, and on a Mac the gap is wider than on Linux. The system there keeps part of the memory that it is given back, and leaves more room between the blocks. Measured on macOS 15 with 60 MB of data: 15 to 27 % more when the server is full, against 15 % at most on Linux, and up to 80 % more after large hashes and sorted sets have come and gone, against about 40 %. So for a server that may take 180 MB, set `maxmemory 100mb`. How much the process takes is in `INFO`, as `used_memory_rss`.
 
 ## Windows
 
