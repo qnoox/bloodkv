@@ -151,7 +151,7 @@ function still(box) {
   const c = box.cloneNode(true), from = [...box.querySelectorAll("svg")], to = [...c.querySelectorAll("svg")];
   from.forEach((s, i) => to[i].replaceWith(picture(s)));
   for (const x of c.querySelectorAll("button, input, select, textarea, .plot-by, [hidden]")) x.remove();
-  for (const x of [c, ...c.querySelectorAll("*")]) for (const a of ["tabindex", "title", "role", "data-cell"]) x.removeAttribute(a);
+  for (const x of [c, ...c.querySelectorAll("*")]) for (const a of ["tabindex", "title", "role", "data-cell", "data-part", "aria-pressed"]) x.removeAttribute(a);
   // Colours of a legend are names of the style sheet's.
   const now = [...box.querySelectorAll(".keys i")]; [...c.querySelectorAll(".keys i")].forEach((x, i) => { x.style.background = getComputedStyle(now[i]).backgroundColor; });
   return c.innerHTML;

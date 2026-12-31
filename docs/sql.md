@@ -167,7 +167,7 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - **Chart.** Bars, lines, areas, points, parts, heat maps and distributions, chosen by what the answer looks like. *Save as SVG* keeps one.
 - **Overview.** What is in each column: how many are empty, how many different, from where to where, and which are the most frequent.
 - **Plan.** What the engine does for the question, step by step, with the rows and the time of each.
-- **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read.
+- **Boards.** *Pin* puts an answer or a chart on a board, which asks again every few seconds if you like. *Save as a file* keeps it for somebody else, who drops it on the page. A board only holds questions, and only such that read. Its charts [filter each other](#boards-that-filter).
 - **Notebooks.** Text, questions and charts one below the other, each with its answer. Shift and Enter runs a cell and goes on to the next. A notebook is a plain `.sql` file, so it can be compared and committed like code, and still runs as a whole anywhere else:
 
   ```sql
@@ -183,6 +183,29 @@ The page is part of the binary, and so is the SQL that runs in it. It fetches no
 - **Show it around.** A notebook or a board can be saved as one page that shows the answers as they are now, without a server and without a script. Notebooks also as Markdown or for Jupyter. *A link* carries the question itself: who follows it sees the question, and an answer only if the server lets them.
 - **Save.** The whole answer as CSV, Excel, Parquet or any other format that can be written.
 - **Keys as of.** The same question, about the keys as they were.
+
+### Boards that filter
+
+Click a bar, a point, a slice or a name in a legend, and all other tiles show only that. The chart itself keeps all of its parts, with the others pale, so that the next one is a click away. A second click takes the filter away, and so does its button at the top. With the keyboard, Tab goes from chart to chart, the arrow keys from part to part, and Enter chooses.
+
+- **Which tiles follow.** Those that read a file, a table or keys with a column of that name, whether they show it or not: they are asked as if only these rows were there, so that a sum is the sum of what is left. Otherwise those whose answer has such a column. A tile that knows neither stays as it is. It gets a dashed edge, and says by what it is not filtered.
+- **Months and days.** A bar for `date_trunc('month', day) AS month` or `strftime(day, '%Y-%m') AS month` stands for all days of that month, also where there is only a `day`. What was worked out in another way, like `upper(land) AS land`, is only looked for in answers.
+- **Time.** One control sets the range for the whole board: the last hour, the last 7 days, from day to day. Each question goes by the column of time that it speaks of, or else by the first one that it could. Where there are several to choose from, `by` chooses one for all. Days begin at midnight, UTC.
+
+Filters and the range are part of the board: they are there after a reload, in *Save as a file*, and in words in *Save as a page*. In the file they look like this, and can be written by hand:
+
+```json
+{
+  "bloodkv": "board",
+  "name": "Sales",
+  "every": 0,
+  "only": [{ "column": "land", "is": "de" }, { "column": "amount", "from": 10, "until": 20 }],
+  "time": { "last": "7 days" },
+  "tiles": [{ "title": "Sold", "query": "SELECT sum(amount) AS sold FROM 'sales.csv'", "look": "rows" }]
+}
+```
+
+`until` is the first value that does not belong to it, and `"is": null` means empty. `time` can also be `{ "from": "2026-01-01", "to": "2026-01-31" }`, with both days, and `"column"` in it names the column. `"tile": 0` in a filter names the chart that it was chosen in, which goes on to show everything.
 
 ## Differences from DuckDB
 

@@ -57,6 +57,11 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await page.click('#b-tabs button[aria-label="New query"]');
     await page.fill("#b-text", "SELECT sum(age) AS years FROM 'people.csv'"); await page.press("#b-text", "Control+Enter");
     await page.locator("#b-got", { hasText: "42" }).waitFor();
+    // Boards filter without a server, too.
+    const bar = { kind: "bar", x: 0, y: [1], by: -1 }, figure = (t) => page.locator("#b-board .figure", { hasText: new RegExp(`^${t}$`) }).waitFor();
+    await page.setInputFiles("#b-file", { name: "people.board.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify({ bloodkv: "board", name: "People", tiles: [{ title: "Each", query: "SELECT name, age FROM 'people.csv'", look: "plot", plot: bar }, { title: "All", query: "SELECT sum(age) AS years FROM 'people.csv'" }] })) });
+    await figure(42); await page.locator('#b-board [aria-label="Ana: 41"]').click(); await figure(41); await page.locator("#board-only button").click(); await figure(42);
+    await page.click('#b-tabs button[aria-label="Close People"]'); await page.locator("#b-text").waitFor();
 
     // So are files on the web: in parts where the other side says how long they are, and as a whole where it does not.
     const question = async (q, want) => { await page.fill("#b-text", q); await page.press("#b-text", "Control+Enter"); await page.locator("#b-got", { hasText: want }).waitFor(); };
