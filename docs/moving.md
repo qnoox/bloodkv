@@ -92,7 +92,7 @@ bloodkv export dump.rdb            # reads the files in ./bloodkv-data, or in --
 Redis and Valkey load this file from 7.2 on. **Redis 7.0 and older cannot read it.** Not everything goes along, and the command says how many keys it left out:
 
 - vector sets, queues, locks, tables, and hashes with fields that run out,
-- JSON documents, filters, estimates and time series, unless you say `--modules`. Then only a server with those modules can read the file.
+- JSON documents, filters, estimates, time series and suggestions, unless you say `--modules`. Then only a server with those modules can read the file.
 
 ## How sure is that?
 

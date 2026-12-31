@@ -6,6 +6,7 @@ from redis.commands.search.aggregation import AggregateRequest, Desc
 from redis.commands.search.field import NumericField, TagField, TextField, VectorField
 from redis.commands.search.index_definition import IndexDefinition, IndexType
 from redis.commands.search.query import NumericFilter, Query
+from redis.commands.search.suggestion import Suggestion
 
 port, n = int(os.environ["PORT"]), 0
 
@@ -66,6 +67,9 @@ for protocol in (2, 3):
     for i in range(5): r.hset("v:%d" % i, "v", struct.pack("<2f", i, 0))
     got = near.search(Query("*=>[KNN 2 @v $v AS far]").sort_by("far").return_fields("far").dialect(2), {"v": struct.pack("<2f", 3.25, 0)})
     eq([(d.id, d.far) for d in got.docs] if protocol == 2 else [(d["id"], d["extra_attributes"]["far"]) for d in got["results"]], [("v:3", "0.0625"), ("v:4", "0.5625")]); eq(near.dropindex(), "OK")
+    eq(r.ft().sugadd("words", Suggestion("desk lamp", 5), Suggestion("desktop", 3, payload="p:3")), 2)
+    eq([str(x) for x in r.ft().sugget("words", "DE")], ["desk lamp", "desktop"]); eq([(x.string, x.payload) for x in r.ft().sugget("words", "dekt", fuzzy=True, with_scores=True, with_payloads=True)], [("desktop", "p:3")])
+    eq((r.ft().sugdel("words", "desktop"), r.ft().suglen("words")), (1, 1))
     r.json().set("j:1", "$", {"name": "chair", "of": ["oak", "steel"]}); eq(r.ft("j").create_index([TextField("$.name", as_name="name"), TagField("$.of[*]", as_name="of")], definition=IndexDefinition(prefix=["j:"], index_type=IndexType.JSON)), "OK")
     got = r.ft("j").search("@of:{oak} chair"); eq(got.docs[0].id if protocol == 2 else got["results"][0]["id"], "j:1"); eq(shop.aliasadd("other"), "OK"); eq(r.ft("other").dropindex(), "OK"); eq(r.execute_command("FT._LIST") in (["j"], {"j"}), True)
     # What only this server has.

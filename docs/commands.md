@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-423 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+427 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -404,6 +404,10 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **FT.CONFIG** &lt;GET &lt;option \| &#42;&gt; \| SET option value&gt; | Returns settings of the search, which are fixed. |
 | **FT.AGGREGATE** index query [VERBATIM] [ADDSCORES] [LOAD &lt;count field [AS name] [field ...] \| &#42;&gt;] [GROUPBY count @name [@name ...] [REDUCE function count [arg ...] [AS name] ...]] [SORTBY count @name [ASC \| DESC] ... [MAX num]] [APPLY expression [AS name]] [FILTER expression] [LIMIT offset num] [WITHCURSOR [COUNT count] [MAXIDLE ms]] [TIMEOUT ms] [PARAMS count name value [name value ...]] [DIALECT dialect] | Takes the documents that fit a query through steps: groups, sums, sorts and computes. |
 | **FT.CURSOR** &lt;READ index cursor [COUNT count] \| DEL index cursor&gt; | Returns more rows of an aggregate, or gives up the rest. |
+| **FT.SUGADD** key text score [INCR] [PAYLOAD payload] | Adds a text to suggest while somebody types, or gives it another score. With INCR it is added to the one it has. |
+| **FT.SUGGET** key prefix [FUZZY] [WITHSCORES] [WITHPAYLOADS] [MAX max] | Returns the best of the texts that begin with a prefix, with FUZZY also those that nearly do. |
+| **FT.SUGDEL** key text | Removes a text from those to suggest. |
+| **FT.SUGLEN** key | Returns how many texts there are to suggest. |
 
 ## Job queues
 

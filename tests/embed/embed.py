@@ -75,7 +75,8 @@ def test_search():
         for i in range(2000): db("HSET", "a:%d" % i, "t", "red shoes" if i % 2 else "a lamp", "n", i)
         eq(db("FT.CREATE", "x", "PREFIX", 1, "a:", "SCHEMA", "t", "TEXT", "n", "NUMERIC"), "OK")
         eq(db("FT.SEARCH", "x", "shoe @n:[0 9]", "NOCONTENT")[0], 5); db("DEL", "a:1")
-    with BloodKV(d) as db: eq(db("FT.SEARCH", "x", "shoe @n:[0 9]", "LIMIT", 0, 0), [4]); eq(db("FT._LIST"), ["x"])
+    with BloodKV(d) as db: eq(db("FT.SEARCH", "x", "shoe @n:[0 9]", "LIMIT", 0, 0), [4]); eq(db("FT._LIST"), ["x"]); db("FT.SUGADD", "s", "Shoe", 2); db("FT.SUGADD", "s", "shop", 1)
+    with BloodKV(d) as db: eq(db("FT.SUGGET", "s", "SHO"), [b"Shoe", b"shop"])
 
 
 def test_server_and_library_share_files():

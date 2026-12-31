@@ -17,6 +17,7 @@ import sys
 import time
 
 import fuzz_search
+import fuzz_suggest
 from resp import Conn, Err
 
 R = random.Random()
@@ -1376,6 +1377,8 @@ def norm(c, r):
         return nearly(r)
     if name.startswith("TS."):
         return without(r)
+    if name == "FT.SUGGET" and isinstance(r, list) and "WITHPAYLOADS" in c:  # equal scores come in any order
+        return sorted(zip(*[map(rough, r[i::3]) for i in range(3)]), key=repr)
     if isinstance(r, list):
         if name in PAIRED or (name in ("HRANDFIELD", "ZRANDMEMBER") and len(c) > 3):
             return sorted(zip(map(rough, r[::2]), map(rough, r[1::2])), key=repr)
@@ -1610,8 +1613,8 @@ def worker(db, a, out):
     seed = a.seed * 1000 + db
     R.seed(seed)
     ours, theirs = Conn(a.ours), Conn(a.theirs)
-    if a.only == "search":  # which has all of the server for itself: an index is only in database 0, and FLUSHALL is what ends it
-        n = fuzz_search.run(ours, theirs, seed, a.seconds, a.most, lambda *x: out.put(x))
+    if a.only in ("search", "suggest"):  # which have all of the server for themselves: an index is only in database 0, and FLUSHALL is what ends it
+        n = (fuzz_search if a.only == "search" else fuzz_suggest).run(ours, theirs, seed, a.seconds, a.most, lambda *x: out.put(x))
         out.put((seed, n, None, None, None, None))
         return
     ours, theirs = Typed(a.ours), Typed(a.theirs)
@@ -1790,6 +1793,7 @@ def moved(ours, theirs, k):
         "MBbloomCF": [["CF.INFO"], ["CF.DEBUG"], ["CF.SCANDUMP", 0], ["CF.SCANDUMP", 1]],
         "CMSk-TYPE": [["CMS.INFO"], ["CMS.QUERY"] + ["i%d" % i for i in range(400)]],
         "TopK-TYPE": [["TOPK.INFO"], ["TOPK.LIST", "WITHCOUNT"], ["TOPK.COUNT"] + ["i%d" % i for i in range(400)]],
+        "trietype0": [["FT.SUGLEN"], ["FT.SUGGET", "", "MAX", 100000, "WITHSCORES", "WITHPAYLOADS"]],
         "TDIS-TYPE": [["TDIGEST.INFO"], ["TDIGEST.QUANTILE"] + [i / 50 for i in range(51)]],
         "TSDB-TYPE": [["TS.INFO"], ["TS.RANGE", "-", "+"], ["TS.GET"]],
     }.get(kind)
