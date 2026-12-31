@@ -2,6 +2,7 @@
 
 ## 0.1.1
 
+- **Scripts that calculate are two to ten times as fast as before.** A loop over three million numbers takes 17 ms instead of 86, and 300,000 `INCR` in one script a little over half the time. [Next to Redis and Valkey](docs/speed.md#where-it-is-slower)
 - **SQL reads SQLite files:** `SELECT * FROM 'app.sqlite'` and `ATTACH 'app.db'`, also in the browser, on the web and in buckets, with the newest changes from the `-wal` file beside them. `COPY ... TO 'x.sqlite'` without a format is an error now; it used to write CSV into a file of that name. `ATTACH IF NOT EXISTS` of a file no longer fails the second time.
 - **Every change has a name.** `HISTORY key WITHIDS` gives each change an id like `1798666830978-0`, and `ASOF`, `REVERT`, `rewind --to` and `export --at` take it: what was there right after that change, also when the next one came in the same millisecond. The dashboard's timeline uses it, and it works in the library and in WebAssembly. Nothing on the disk has changed, so it works for logs from 0.1.0 as well.
 - **Charts on a board filter each other.** Click a bar, a point, a slice or a name in a legend, and every tile that reads the same column shows only that; click again to take it away. One control sets the range of time for the whole board. Both are part of the board's file, and older boards stay as they are.

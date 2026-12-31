@@ -177,9 +177,9 @@ priv fn rand_range(mut vm: VmState, lo: i64, hi: i64) -> i64 {
     }
 }
 
-priv fn bit_result(u: u32) -> Vec<Val> {
-    [.Num(u.to_i32().to_i64().to_f64())]
-}
+priv fn bit_num(u: u32) -> Val { .Num(u.to_i32().to_i64().to_f64()) }
+
+priv fn bit_result(u: u32) -> Vec<Val> { [bit_num(u)] }
 
 @overflow(wrap)
 priv fn bit_lshift(u: u32, n: u32) -> u32 {
@@ -462,6 +462,60 @@ priv fn call_str_byte(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails
     ChargedVals { vals: move out, bytes: out_bytes }
 }
 
+/// The error a script gets when the host says no.
+priv fn host_failed(mut vm: VmState, kind: ErrorKind, message: str) -> LuaErr fails { LuaErr } {
+    vm.error_val = .None
+    if kind is .Host && !vm.chunk_name.is_empty() {
+        // Scripts see a failed command as a table with the message in `err`.
+        let t = new_table(mut vm)?
+        let text = intern_text(mut vm, message)?
+        table_rawset_str(mut vm, t, "err", text)?
+        vm.error_val = .Some(.Table(t))
+    }
+    LuaErr { kind, msg: message.clone() }
+}
+
+/// Room for the arguments of a call that is kept for the next one, up to this many bytes.
+priv const KEPT_WORDS: u64 = 65_536
+
+/// Calls the host with the `argc` values from `at` on, if they are all texts and numbers and it takes them that
+/// way: nothing is copied more than once then. Otherwise nothing has happened yet.
+priv fn call_brief(mut vm: VmState, closure_id: u32, at: u64, argc: u64) -> Option<Val> needs { Host } fails { LuaErr } {
+    if argc == 0 { return .None }
+    for i in at..at + argc { if !(vm.stack[i] is .Str(_) || vm.stack[i] is .Num(_)) { return .None } }
+    let u = vm.closures[closure_id.to_u64()].upvals[0].to_u64()
+    let .Closed(.Str(name)) = vm.upvals[u] else { return .None }
+    let saved_mem = vm.budget.mem_bytes
+    budget_charge_steps(mut vm.budget, 2 + argc)?
+    budget_charge_mem(mut vm.budget, std.u64.saturating_mul(argc, 64))?
+    let text: Vec<u8> = std.mem.take(mut vm.words)
+    let ends: Vec<u32> = std.mem.take(mut vm.word_ends)
+    text.clear()
+    ends.clear()
+    for i in at..at + argc {
+        match vm.stack[i] {
+            .Str(id) => {
+                let n = vm.strings[id.to_u64()].len()
+                if text.len() + n > 1 << 30 { vm.budget.mem_bytes = saved_mem; return .None }
+                budget_charge_mem(mut vm.budget, n)?
+                budget_charge_byte_steps(mut vm.budget, n)?
+                text.push_bytes(vm.strings[id.to_u64()])
+            },
+            .Num(x) => push_num(mut text, x),
+            _ => {},
+        }
+        ends.push(text.len().to_u32())
+    }
+    vm.budget.mem_bytes = saved_mem
+    let res: Result<Option<Value>, Error> = try { Host.brief(vm.strings[name.to_u64()], text, ends)? }
+    if text.cap() <= KEPT_WORDS && ends.cap() <= KEPT_WORDS / 4 { vm.words = move text; vm.word_ends = move ends }
+    match res {
+        .Ok(.Some(v)) => .Some(value_from_public(mut vm, v, 0)?),
+        .Ok(.None) => .None,
+        .Err(Error { kind, message }) => fail host_failed(mut vm, kind, message)?,
+    }
+}
+
 priv fn call_host(
     mut vm: VmState,
     closure_id: u32,
@@ -489,17 +543,7 @@ priv fn call_host(
     let host_res: Result<Vec<Value>, Error> = try { Host.call(name, pub_args)? }
     let raw_vals: Vec<Value> = match host_res {
         .Ok(vs) => vs,
-        .Err(Error { kind, message }) => {
-            vm.error_val = .None
-            if kind is .Host && !vm.chunk_name.is_empty() {
-                // Scripts see a failed command as a table with the message in `err`.
-                let t = new_table(mut vm)?
-                let text = intern_text(mut vm, message)?
-                table_rawset_str(mut vm, t, "err", text)?
-                vm.error_val = .Some(.Table(t))
-            }
-            fail LuaErr { kind, msg: message }
-        },
+        .Err(Error { kind, message }) => fail host_failed(mut vm, kind, message)?,
     }
     budget_charge_steps(mut vm.budget, 1 + raw_vals.len() / 16)?
     let ret_bytes = std.u64.saturating_mul(raw_vals.len(), 16)

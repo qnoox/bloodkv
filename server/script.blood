@@ -163,12 +163,14 @@ struct Job {
     stays: bool    // holds the shards of its keys only, next to others that run
     slot: u64 = cluster.NONE // in a cluster, the slot its keys are in
     cross: bool = false // they may be in several
+    spans: Vec<engine.Span> = [] // room for `locked_brief`
 }
 
 priv layer Bridge(srv: view Server, job: view std.sync.Mutex<Vec<Job>>): lua.Host needs { std.sys.Clock, Relief } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         locked_host(srv, job, name, args)?
     }
+    fn brief(name: [u8], text: [u8], ends: [u32]) -> Option<lua.Value> fails { lua.Error } { locked_brief(srv, job, name, text, ends)? }
     fn print(_line: str) {}
     fn tick() -> bool { locked_pulse(srv, job) }
 }
@@ -181,6 +183,29 @@ fn locked_host(srv: Server, job: std.sync.Mutex<Vec<Job>>, name: str, args: [lua
     }
     if bad is .Some(e) { fail e }
     out
+}
+
+/// Most commands come this way: `text` is already what a command is made of.
+fn locked_brief(srv: Server, job: std.sync.Mutex<Vec<Job>>, name: [u8], text: [u8], ends: [u32]) -> Option<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
+    let raise = name.eq(b"__call")
+    if !raise && !name.eq(b"__pcall") { return .None }
+    let out: Option<lua.Value> = .None
+    std.sync.Mutex.with(job) { mut j =>
+        let v = std.mem.take(mut j[0].spans)
+        v.clear()
+        let a: u32 = 0
+        for b in ends { v.push(engine.Span { a, b }); a = b }
+        out = .Some(command(srv, mut j[0], engine.Args { d: text, v }))
+        j[0].spans = move v
+    }
+    if raise && out is .Some(v) { if error_of(v) is .Some(m) { fail host_err(m) } }
+    out
+}
+
+/// The message, if a command gave back an error.
+fn error_of(v: lua.Value) -> Option<str> {
+    if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { return .Some(std.text.from_utf8_lossy(m)) } } }
+    .None
 }
 
 fn locked_pulse(srv: Server, job: std.sync.Mutex<Vec<Job>>) -> bool needs { std.sys.Clock, Relief } {
@@ -208,8 +233,10 @@ fn host_err(msg: str) -> lua.Error { lua.Error.host(msg) }
 
 fn host(srv: Server, mut j: Job, name: str, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Clock, Relief } fails { lua.Error } {
     if name == "__call" || name == "__pcall" {
-        let v = command(srv, mut j, args)
-        if name == "__call" { if v is .Table(t) { if t.len() == 1 && t[0].key == lua.Value.from_str("err") { if t[0].value is .Str(m) { fail host_err(std.text.from_utf8_lossy(m)) } } } }
+        let v = if args.len() == 0 { failed("ERR Please specify at least one argument for this call") } else {
+            match (try { as_command(args)? }) { .Err(e) => failed(e.message), .Ok((d, v)) => command(srv, mut j, engine.Args { d, v }) }
+        }
+        if name == "__call" { if error_of(v) is .Some(m) { fail host_err(m) } }
         return [move v]
     }
     host_rest(srv, mut j, name, args)?
@@ -347,7 +374,7 @@ fn as_command(args: [lua.Value]) -> (Vec<u8>, Vec<engine.Span>) fails { lua.Erro
         let at = d.len()
         match x {
             .Str(s) => d.push_bytes(s)
-            .Num(n) => if std.f64.trunc(n) == n && std.f64.abs(n) < 1.0e17 { d.push_bytes(std.bytes.of_str("${n.to_i64()}")) } else { d.push_bytes(lua.num_text_exact(n)) }
+            .Num(n) => lua.push_num(mut d, n)
             _ => fail host_err("ERR Command arguments must be strings or integers")
         }
         v.push(engine.Span { a: at.to_u32(), b: d.len().to_u32() })
@@ -369,36 +396,29 @@ fn turn_down(srv: Server, mut j: Job, row: u64, msg: str) -> lua.Value {
 }
 
 /// Runs one command for a script; a failure comes back as a table with `err`.
-fn command(srv: Server, mut j: Job, args: [lua.Value]) -> lua.Value needs { std.sys.Clock, Relief } {
-    if args.len() == 0 { return failed("ERR Please specify at least one argument for this call") }
-    match (try { as_command(args)? }) {
-        .Err(e) => failed(e.message)
-        .Ok((d, v)) => {
-            let a = engine.Args { d, v }
-            let .Some(row) = srv.db.lookup(a.get(0)) else { return failed("ERR Unknown command called from script") }
-            let sp = engine.spec(row)
-            if !engine.arity_ok(sp, a.n()) { return turn_down(srv, mut j, row, "ERR Wrong number of args calling command from script") }
-            if a.n() > 1 && sub_named(sp.id) { let r: u64 = 0; let why = engine.sub_fault(sp, a, mut r); if why.len() > 0 { return turn_down(srv, mut j, row, if why.starts_with("ERR unknown") { "ERR Unknown command called from script" } else { "ERR Wrong number of args calling command from script" }) } }
-            if ((sp.flags & (engine.NOS | engine.SCR)) != 0 && sp.id != .Debug) || (sp.id == .Cluster && a.is(1, b"reset")) { return turn_down(srv, mut j, row, "ERR This command is not allowed from script") }
-            if !j.cn.free { let why = refusal(srv, j.cx, j.cn, row, a, "lua"); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
-            if out_of_date(srv, j.cx, sp) { return turn_down(srv, mut j, row, "ERR Can not execute the command on a stale replica") }
-            if j.ro && (sp.flags & (engine.W | engine.PUB)) != 0 { return turn_down(srv, mut j, row, "ERR Write commands are not allowed from read-only scripts.") }
-            if j.cx.conf.min_copies > 0 && !j.wrote && (sp.flags & engine.W) != 0 && too_few(srv, j.cx) { return turn_down(srv, mut j, row, TOO_FEW) }
-            if (sp.flags & engine.W) != 0 && !j.wrote && no_room(srv, j.cx) { return turn_down(srv, mut j, row, room_text(srv)) }
-            if j.tight && !j.wrote && (sp.flags & engine.OOM) != 0 { return turn_down(srv, mut j, row, engine.OOM_MSG) }
-            if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
-            if j.stays && !holds(srv, j.w, sp, a) { return turn_down(srv, mut j, row, "ERR This script was not expected to touch that key") }
-            j.o.b.truncate(0)
-            let gate = j.cn.pass(j.cx, sp.id)
-            if gate != 0 && (sp.flags & engine.W) != 0 && stand(srv) != ALONE { return turn_down(srv, mut j, row, engine.READONLY) }
-            if gate != 0 { let why = strays(srv, mut j, sp, a, gate); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
-            j.cx.in_script = true
-            run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
-            j.cx.in_script = false
-            let at: u64 = 0
-            from_reply(j.o.b, mut at)
-        }
-    }
+fn command(srv: Server, mut j: Job, a: engine.Args) -> lua.Value needs { std.sys.Clock, Relief } {
+    let .Some(row) = srv.db.lookup(a.get(0)) else { return failed("ERR Unknown command called from script") }
+    let sp = engine.spec(row)
+    if !engine.arity_ok(sp, a.n()) { return turn_down(srv, mut j, row, "ERR Wrong number of args calling command from script") }
+    if a.n() > 1 && sub_named(sp.id) { let r: u64 = 0; let why = engine.sub_fault(sp, a, mut r); if why.len() > 0 { return turn_down(srv, mut j, row, if why.starts_with("ERR unknown") { "ERR Unknown command called from script" } else { "ERR Wrong number of args calling command from script" }) } }
+    if ((sp.flags & (engine.NOS | engine.SCR)) != 0 && sp.id != .Debug) || (sp.id == .Cluster && a.is(1, b"reset")) { return turn_down(srv, mut j, row, "ERR This command is not allowed from script") }
+    if !j.cn.free { let why = refusal(srv, j.cx, j.cn, row, a, "lua"); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
+    if out_of_date(srv, j.cx, sp) { return turn_down(srv, mut j, row, "ERR Can not execute the command on a stale replica") }
+    if j.ro && (sp.flags & (engine.W | engine.PUB)) != 0 { return turn_down(srv, mut j, row, "ERR Write commands are not allowed from read-only scripts.") }
+    if j.cx.conf.min_copies > 0 && !j.wrote && (sp.flags & engine.W) != 0 && too_few(srv, j.cx) { return turn_down(srv, mut j, row, TOO_FEW) }
+    if (sp.flags & engine.W) != 0 && !j.wrote && no_room(srv, j.cx) { return turn_down(srv, mut j, row, room_text(srv)) }
+    if j.tight && !j.wrote && (sp.flags & engine.OOM) != 0 { return turn_down(srv, mut j, row, engine.OOM_MSG) }
+    if (sp.flags & engine.W) != 0 { j.wrote = true; if j.slow { std.sync.Mutex.with(srv.run) { mut r => r.wrote = true } } }
+    if j.stays && !holds(srv, j.w, sp, a) { return turn_down(srv, mut j, row, "ERR This script was not expected to touch that key") }
+    j.o.b.truncate(0)
+    let gate = j.cn.pass(j.cx, sp.id)
+    if gate != 0 && (sp.flags & engine.W) != 0 && stand(srv) != ALONE { return turn_down(srv, mut j, row, engine.READONLY) }
+    if gate != 0 { let why = strays(srv, mut j, sp, a, gate); if why.len() > 0 { return turn_down(srv, mut j, row, why) } }
+    j.cx.in_script = true
+    run_held(srv, mut j.cx, mut j.cn, a, mut j.w, mut j.o)
+    j.cx.in_script = false
+    let at: u64 = 0
+    from_reply(j.o.b, mut at)
 }
 
 /// Why a script may not touch the keys of this command, if this server is in a cluster and they are elsewhere.

@@ -1,0 +1,722 @@
+/// The loop that runs functions, in two halves. `run_quick` does what most instructions are most of the time:
+/// numbers, variables, fields that are there, calls of Lua functions. It takes the parts of the machine it needs
+/// one by one and calls next to nothing, so that they stay in registers. Whatever is not that simple it leaves as
+/// it is, and `step` does that one instruction, in full: strings that are numbers, metamethods, errors, all that
+/// needs room. So `step` knows every instruction, and `run_quick` may give up on any.
+namespace lua
+
+/// How many instructions remember where they found a field; two may share a place.
+priv const HINTS: u64 = 256
+/// Why `run_quick` stopped, always before an instruction and with everything in its place.
+@derive(Copy, Eq)
+priv enum Halt {
+    /// This instruction is for `step`.
+    Step
+    /// As many steps have passed as were allowed at a time.
+    Look
+}
+
+/// The place in an array, counted from 0, that a number is the key of; past any end if it is no such number.
+@inline
+@overflow(wrap)
+priv fn place_in_array(x: f64) -> u64 {
+    let i = x.to_u64()
+    if i.to_f64() == x { i - 1 } else { std.u64.MAX }
+}
+
+@inline
+@overflow(wrap)
+priv fn hop_by(pc: u64, off: i16) -> u64 { pc + off.to_i64().to_u64() }
+
+@inline(never)
+@overflow(wrap)
+priv fn run_quick(
+    floor: u64,
+    max_frames: u64,
+    globals: u32,
+    sip: std.crypto.SipKey,
+    protos: [LoadedProto],
+    closures: [Closure],
+    strings: [Vec<u8>],
+    mut stack: [Val],
+    mut frames: Vec<CallFrame>,
+    mut tables: [Table],
+    mut upvals: [Upval],
+    mut hints: [u32; 256],
+    mut b: Budget,
+    mut top: u64,
+    mut last_ret: u64,
+) -> Halt {
+    let stop = std.num.min(b.pause_at, b.max_steps)
+    if b.steps >= stop { return .Look }
+    let left = stop - b.steps
+    let why: Halt = .Step
+
+    // The function that runs.
+    let now = frames.len() - 1
+    let pi = frames[now].proto.to_u64()
+    let code: [Inst] = protos[pi].insts
+    let consts: [Val] = protos[pi].consts
+    let salt = pi * 37
+    let base = frames[now].base
+    let pc = frames[now].pc
+
+    while true {
+        if left == 0 { why = .Look; break }
+        left -= 1
+        let op = code[pc]
+        pc += 1
+        match op {
+            .Move { to, from } => { stack[base + to.to_u64()] = stack[base + from.to_u64()]; continue },
+            .Const { to, lo, hi } => { stack[base + to.to_u64()] = consts[wide(lo, hi)]; continue },
+            .Nil(to) => { stack[base + to.to_u64()] = .Nil; continue },
+            .True(to) => { stack[base + to.to_u64()] = .Bool(true); continue },
+            .False(to) => { stack[base + to.to_u64()] = .Bool(false); continue },
+            .GetUpval { to, up } => {
+                let u = closures[frames[now].closure.to_u64()].upvals[up.to_u64()].to_u64()
+                let v: Val = match upvals[u] { .Open(s) => stack[s], .Closed(x) => x }
+                stack[base + to.to_u64()] = v
+                continue
+            },
+            .SetUpval { up, from } => {
+                let v = stack[base + from.to_u64()]
+                let u = closures[frames[now].closure.to_u64()].upvals[up.to_u64()].to_u64()
+                if upvals[u] is .Open(s) { stack[s] = v } else { upvals[u] = .Closed(v) }
+                continue
+            },
+            .GetGlobal { to, lo, hi } => {
+                if consts[wide(lo, hi)] is .Str(id) {
+                    let h = (pc + salt) & (HINTS - 1)
+                    let t = globals.to_u64()
+                    let i = hints[h].to_u64()
+                    if i >= tables[t].entries.len() || !(tables[t].entries[i].key is .Str(x) && x == id) {
+                        let l = left
+                        i = table_seek_field(tables[t], sip, id, mut hints[h], mut l)
+                        left = l
+                    }
+                    if i != NOWHERE {
+                        let v = tables[t].entries[i].val
+                        if !(v is .Nil) { stack[base + to.to_u64()] = v; continue }
+                    }
+                }
+            },
+            .GetK { to, of, key } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let t = tid.to_u64()
+                    let v: Val = .Nil
+                    match consts[key.to_u64()] {
+                        .Str(id) => {
+                            let h = (pc + salt) & (HINTS - 1)
+                            let i = hints[h].to_u64()
+                            if i >= tables[t].entries.len() || !(tables[t].entries[i].key is .Str(x) && x == id) {
+                                let l = left
+                                i = table_seek_field(tables[t], sip, id, mut hints[h], mut l)
+                                left = l
+                            }
+                            if i != NOWHERE { v = tables[t].entries[i].val }
+                        },
+                        .Num(x) => {
+                            let i = place_in_array(x)
+                            if i < tables[t].array.len() { v = tables[t].array[i] } else {
+                                let l = left
+                                v = table_look_up(tables[t], sip, .Num(x), mut l)
+                                left = l
+                            }
+                        },
+                        _ => {},
+                    }
+                    if !(v is .Nil) || tables[t].metatable is .None { stack[base + to.to_u64()] = v; continue }
+                }
+            },
+            .Get { to, of, key } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let t = tid.to_u64()
+                    let k = stack[base + key.to_u64()]
+                    let i: u64 = if k is .Num(x) { place_in_array(x) } else { std.u64.MAX }
+                    let v: Val = .Nil
+                    if i < tables[t].array.len() { v = tables[t].array[i] } else {
+                        let l = left
+                        v = table_look_up(tables[t], sip, k, mut l)
+                        left = l
+                    }
+                    if !(v is .Nil) || tables[t].metatable is .None { stack[base + to.to_u64()] = v; continue }
+                }
+            },
+            .Method { to, of, key } => {
+                let me = stack[base + of.to_u64()]
+                if me is .Table(tid) && consts[key.to_u64()] is .Str(id) {
+                    let t = tid.to_u64()
+                    let h = (pc + salt) & (HINTS - 1)
+                    let i = hints[h].to_u64()
+                    if i >= tables[t].entries.len() || !(tables[t].entries[i].key is .Str(x) && x == id) {
+                        let l = left
+                        i = table_seek_field(tables[t], sip, id, mut hints[h], mut l)
+                        left = l
+                    }
+                    if i != NOWHERE {
+                        let v = tables[t].entries[i].val
+                        if !(v is .Nil) {
+                            stack[base + to.to_u64()] = v
+                            stack[base + to.to_u64() + 1] = me
+                            continue
+                        }
+                    }
+                }
+            },
+            .Set { of, key, from } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let t = tid.to_u64()
+                    let k = stack[base + key.to_u64()]
+                    let v = stack[base + from.to_u64()]
+                    let i: u64 = if k is .Num(x) { place_in_array(x) } else { std.u64.MAX }
+                    if i < tables[t].array.len() && !(v is .Nil) && !(tables[t].array[i] is .Nil) && !tables[t].frozen {
+                        tables[t].array[i] = v
+                        continue
+                    }
+                    if tables[t].metatable is .None {
+                        b.steps = stop - left
+                        let done = table_put(mut tables[t], sip, k, v, mut b)
+                        stop = std.num.min(b.pause_at, b.max_steps)
+                        left = if stop > b.steps { stop - b.steps } else { stop = b.steps; 0 }
+                        if done { continue }
+                    }
+                }
+            },
+            .SetK { of, key, from } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let t = tid.to_u64()
+                    let v = stack[base + from.to_u64()]
+                    let k = consts[key.to_u64()]
+                    if k is .Str(id) && !(v is .Nil) && !tables[t].frozen {
+                        let h = (pc + salt) & (HINTS - 1)
+                        let i = hints[h].to_u64()
+                        if i >= tables[t].entries.len() || !(tables[t].entries[i].key is .Str(x) && x == id) {
+                            let l = left
+                            i = table_seek_field(tables[t], sip, id, mut hints[h], mut l)
+                            left = l
+                        }
+                        if i != NOWHERE && !(tables[t].entries[i].val is .Nil) {
+                            tables[t].entries[i].val = v
+                            continue
+                        }
+                    }
+                    if tables[t].metatable is .None {
+                        b.steps = stop - left
+                        let done = table_put(mut tables[t], sip, k, v, mut b)
+                        stop = std.num.min(b.pause_at, b.max_steps)
+                        left = if stop > b.steps { stop - b.steps } else { stop = b.steps; 0 }
+                        if done { continue }
+                    }
+                }
+            },
+            .Init { of, key, from } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let k = stack[base + key.to_u64()]
+                    let v = stack[base + from.to_u64()]
+                    b.steps = stop - left
+                    let done = table_put(mut tables[tid.to_u64()], sip, k, v, mut b)
+                    stop = std.num.min(b.pause_at, b.max_steps)
+                    left = if stop > b.steps { stop - b.steps } else { stop = b.steps; 0 }
+                    if done { continue }
+                }
+            },
+            .InitAt { of, lo, hi } => {
+                if stack[base + of.to_u64()] is .Table(tid) {
+                    let v = stack[base + of.to_u64() + 1]
+                    b.steps = stop - left
+                    let done = table_put(mut tables[tid.to_u64()], sip, .Num(wide(lo, hi).to_f64()), v, mut b)
+                    stop = std.num.min(b.pause_at, b.max_steps)
+                    left = if stop > b.steps { stop - b.steps } else { stop = b.steps; 0 }
+                    if done { continue }
+                }
+            },
+            .Add { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x + y); continue },
+            .AddK { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && consts[r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x + y); continue },
+            .Sub { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x - y); continue },
+            .SubK { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && consts[r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x - y); continue },
+            .Mul { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x * y); continue },
+            .MulK { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && consts[r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x * y); continue },
+            .Div { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x / y); continue },
+            .DivK { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && consts[r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(x / y); continue },
+            .Mod { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(lua_mod(x, y)); continue },
+            .ModK { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && consts[r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Num(lua_mod(x, y)); continue },
+            .Unm { to, from } => if stack[base + from.to_u64()] is .Num(x) { stack[base + to.to_u64()] = .Num(-x); continue },
+            .Not { to, from } => { stack[base + to.to_u64()] = .Bool(!is_truthy(stack[base + from.to_u64()])); continue },
+            .Len { to, from } => match stack[base + from.to_u64()] {
+                .Str(id) => { stack[base + to.to_u64()] = .Num(strings[id.to_u64()].len().to_f64()); continue },
+                .Table(tid) => {
+                    // The end that was found the last time still is one: nothing behind it, and it is there.
+                    let t = tid.to_u64()
+                    let n = tables[t].array.len()
+                    if n > 0 && tables[t].len_hint == n && tables[t].buckets.is_empty() && !(tables[t].array[n - 1] is .Nil) { stack[base + to.to_u64()] = .Num(n.to_f64()); continue }
+                },
+                _ => {},
+            },
+            .Eq { to, a, b: r } => {
+                let (x, y) = (stack[base + a.to_u64()], stack[base + r.to_u64()])
+                let same = values_rawequal(x, y)
+                if same || !(x is .Table(_) && y is .Table(_)) { stack[base + to.to_u64()] = .Bool(same); continue }
+            },
+            .Lt { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Bool(x < y); continue },
+            .Le { to, a, b: r } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { stack[base + to.to_u64()] = .Bool(x <= y); continue },
+            .Jump { lo, hi } => { pc = wide(lo, hi); continue },
+            .If { from, lo, hi } => { if is_truthy(stack[base + from.to_u64()]) { pc = wide(lo, hi) }; continue },
+            .IfNot { from, lo, hi } => { if !is_truthy(stack[base + from.to_u64()]) { pc = wide(lo, hi) }; continue },
+            .IfEq { a, b: r, off } => {
+                let (x, y) = (stack[base + a.to_u64()], stack[base + r.to_u64()])
+                if values_rawequal(x, y) { pc = hop_by(pc, off); continue }
+                if !(x is .Table(_) && y is .Table(_)) { continue }
+            },
+            .IfNe { a, b: r, off } => {
+                let (x, y) = (stack[base + a.to_u64()], stack[base + r.to_u64()])
+                if values_rawequal(x, y) { continue }
+                if !(x is .Table(_) && y is .Table(_)) { pc = hop_by(pc, off); continue }
+            },
+            // Constants are no tables.
+            .IfEqK { a, k, off } => { if values_rawequal(stack[base + a.to_u64()], consts[k.to_u64()]) { pc = hop_by(pc, off) }; continue },
+            .IfNeK { a, k, off } => { if !values_rawequal(stack[base + a.to_u64()], consts[k.to_u64()]) { pc = hop_by(pc, off) }; continue },
+            .IfLt { a, b: r, off } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if x < y { pc = hop_by(pc, off) }; continue },
+            .UnlessLt { a, b: r, off } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if !(x < y) { pc = hop_by(pc, off) }; continue },
+            .IfLtK { a, k, off } => if stack[base + a.to_u64()] is .Num(x) && consts[k.to_u64()] is .Num(y) { if x < y { pc = hop_by(pc, off) }; continue },
+            .UnlessLtK { a, k, off } => if stack[base + a.to_u64()] is .Num(x) && consts[k.to_u64()] is .Num(y) { if !(x < y) { pc = hop_by(pc, off) }; continue },
+            .IfKLt { k, b: r, off } => if consts[k.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if x < y { pc = hop_by(pc, off) }; continue },
+            .UnlessKLt { k, b: r, off } => if consts[k.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if !(x < y) { pc = hop_by(pc, off) }; continue },
+            .IfLe { a, b: r, off } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if x <= y { pc = hop_by(pc, off) }; continue },
+            .UnlessLe { a, b: r, off } => if stack[base + a.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if !(x <= y) { pc = hop_by(pc, off) }; continue },
+            .IfLeK { a, k, off } => if stack[base + a.to_u64()] is .Num(x) && consts[k.to_u64()] is .Num(y) { if x <= y { pc = hop_by(pc, off) }; continue },
+            .UnlessLeK { a, k, off } => if stack[base + a.to_u64()] is .Num(x) && consts[k.to_u64()] is .Num(y) { if !(x <= y) { pc = hop_by(pc, off) }; continue },
+            .IfKLe { k, b: r, off } => if consts[k.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if x <= y { pc = hop_by(pc, off) }; continue },
+            .UnlessKLe { k, b: r, off } => if consts[k.to_u64()] is .Num(x) && stack[base + r.to_u64()] is .Num(y) { if !(x <= y) { pc = hop_by(pc, off) }; continue },
+            .Call { at, argc, retc } => {
+                let f = base + at.to_u64()
+                if stack[f] is .Closure(c) && closures[c.to_u64()].kind is .Lua(p) {
+                    let to = p.to_u64()
+                    let given = argc.to_u64()
+                    let takes = protos[to].num_params.to_u64()
+                    // Only where others have been before, so that all of it is paid for.
+                    if frames.len() < max_frames && f + 1 + protos[to].size <= stack.len() && !(protos[to].is_vararg && given > takes) {
+                        left = left.saturating_sub(1 + protos[to].size)
+                        for i in std.num.min(given, takes)..protos[to].num_locals.to_u64() { stack[f + 1 + i] = .Nil }
+                        frames[now].pc = pc
+                        frames.push(CallFrame { closure: c, proto: p, pc: 0, base: f + 1, fn_slot: f, retc, varargs: [], vararg_bytes: 0 })
+                        now += 1
+                        pi = to
+                        code = protos[pi].insts
+                        consts = protos[pi].consts
+                        salt = pi * 37
+                        base = f + 1
+                        pc = 0
+                        top = base + protos[pi].size
+                        continue
+                    }
+                } else if stack[f] is .Native(n) && (retc == 2 || retc == 0) {
+                    let v = plain_native(n, stack[f + 1..f + 1 + argc.to_u64()], strings)
+                    if !(v is .Nil) {
+                        stack[f] = v
+                        if retc == 0 { last_ret = 1 }
+                        continue
+                    }
+                }
+            },
+            .Return | .ReturnOpen => {
+                let (from, n): (u64, u64) = match op {
+                    .Return { from, count } => (base + from.to_u64(), count.to_u64()),
+                    .ReturnOpen { from, fixed } => (base + from.to_u64(), fixed.to_u64() + last_ret),
+                    _ => (0, 0),
+                }
+                // Not the last one, and it leaves nothing behind that needs care.
+                if now > floor && !protos[pi].shares && frames[now].vararg_bytes == 0 {
+                    let to = frames[now].fn_slot
+                    let retc = frames[now].retc.to_u64()
+                    let up = frames[now - 1].proto.to_u64()
+                    let least = frames[now - 1].base + protos[up].size
+                    if least <= stack.len() {
+                        let want = if retc == 0 { n } else { retc - 1 }
+                        left = left.saturating_sub(want)
+                        for i in 0..want { stack[to + i] = if i < n { stack[from + i] } else { .Nil } }
+                        if retc == 0 { last_ret = n }
+                        let _ = try frames.pop()
+                        now -= 1
+                        pi = up
+                        code = protos[pi].insts
+                        consts = protos[pi].consts
+                        salt = pi * 37
+                        base = frames[now].base
+                        pc = frames[now].pc
+                        top = std.num.max(least, if retc == 0 { to + n } else { 0 })
+                        continue
+                    }
+                }
+            },
+            .ForPrep { at, lo, hi } => {
+                let r = base + at.to_u64()
+                if stack[r] is .Num(i) && stack[r + 1] is .Num(limit) && stack[r + 2] is .Num(by) {
+                    if if by > 0.0 { i <= limit } else { by <= 0.0 && limit <= i } { stack[r + 3] = .Num(i) } else { pc = wide(lo, hi) }
+                    continue
+                }
+            },
+            .ForLoop { at, lo, hi } => {
+                let r = base + at.to_u64()
+                if stack[r] is .Num(i) && stack[r + 1] is .Num(limit) && stack[r + 2] is .Num(by) {
+                    let next = i + by
+                    stack[r] = .Num(next)
+                    if if by > 0.0 { next <= limit } else { by <= 0.0 && limit <= next } { stack[r + 3] = .Num(next); pc = wide(lo, hi) }
+                    continue
+                }
+            },
+            .TForCall { at, vars } => {
+                // `pairs` and `ipairs`, without a call.
+                let r = base + at.to_u64()
+                if stack[r + 1] is .Table(tid) && stack[r] is .Native(.Base(f)) && (f == .Next || f == .IpairsAux) {
+                    let t = tid.to_u64()
+                    let found: After = .Odd
+                    if f == .Next {
+                        let l = left
+                        found = table_after(tables[t], sip, stack[r + 2], mut hints[(pc + salt) & (HINTS - 1)], mut l)
+                        left = l
+                    } else if stack[r + 2] is .Num(x) {
+                        let i = place_in_array(x + 1.0)
+                        if i < tables[t].array.len() { let v = tables[t].array[i]; found = if v is .Nil { .End } else { .Pair(.Num(x + 1.0), v) } }
+                        else if i != std.u64.MAX && tables[t].buckets.is_empty() { found = .End }
+                    }
+                    let n = vars.to_u64()
+                    if !(found is .Odd) {
+                        for i in 0..n { stack[r + 3 + i] = .Nil }
+                        if n > 2 { left = left.saturating_sub(n) }
+                        if found is .Pair(k, v) { stack[r + 3] = k; if n > 1 { stack[r + 4] = v } }
+                        continue
+                    }
+                }
+            },
+            .TForLoop { at, lo, hi } => {
+                let r = base + at.to_u64()
+                let k = stack[r + 3]
+                if !(k is .Nil) { stack[r + 2] = k; pc = wide(lo, hi) }
+                continue
+            },
+            _ => {},
+        }
+        // Nothing has been done: this one is for `step`.
+        pc -= 1
+        left += 1
+        break
+    }
+    frames[now].pc = pc
+    b.steps = stop - left
+    why
+}
+
+/// What small built-in functions that scripts call over and over make of numbers; nil if it is not that simple.
+@inline(never)
+priv fn plain_native(f: Native, args: [Val], strings: [Vec<u8>]) -> Val {
+    if args.is_empty() { return .Nil }
+    if f is .String(g) {
+        let .Str(id) = args[0] else { return .Nil }
+        let n = strings[id.to_u64()].len()
+        if g == .Len { return .Num(n.to_f64()) }
+        if g != .Byte || args.len() > 2 { return .Nil }
+        let i = if args.len() == 1 { 0 } else if args[1] is .Num(x) { place_in_array(x) } else { n }
+        return if i < n { .Num(strings[id.to_u64()][i].to_f64()) } else { .Nil }
+    }
+    let .Num(x) = args[0] else { return .Nil }
+    if args.len() == 1 {
+        return match f {
+            .Math(.Floor) => .Num(std.f64.floor(x)),
+            .Math(.Ceil) => .Num(std.f64.ceil(x)),
+            .Math(.Abs) => .Num(std.f64.abs(x)),
+            .Math(.Sqrt) => .Num(std.f64.sqrt(x)),
+            _ => .Nil,
+        }
+    }
+    let .Num(y) = args[1] else { return .Nil }
+    if args.len() > 2 { return .Nil }
+    match f {
+        .Math(.Min) => .Num(if y < x { y } else { x }),
+        .Math(.Max) => .Num(if y > x { y } else { x }),
+        .Bit(.Band) => bit_num(f64_to_u32_bit(x) & f64_to_u32_bit(y)),
+        .Bit(.Bor) => bit_num(f64_to_u32_bit(x) | f64_to_u32_bit(y)),
+        .Bit(.Bxor) => bit_num(f64_to_u32_bit(x) ^ f64_to_u32_bit(y)),
+        .Bit(.Lshift) => bit_num(bit_lshift(f64_to_u32_bit(x), f64_to_u32_bit(y))),
+        .Bit(.Rshift) => bit_num(bit_rshift(f64_to_u32_bit(x), f64_to_u32_bit(y))),
+        _ => .Nil,
+    }
+}
+
+/// `a % b`: its sign is that of `b`.
+@inline
+priv fn lua_mod(x: f64, y: f64) -> f64 { x - std.f64.floor(x / y) * y }
+
+fn VmState.run_ops(mut vm: VmState, target_depth: u64) needs { Host } fails { LuaErr } {
+    while vm.frames.len() > target_depth {
+        let now = vm.frames.len() - 1
+        let size = vm.protos[vm.frames[now].proto.to_u64()].size
+        let end = vm.frames[now].base + size
+        if end > vm.stack.len() || end > vm.stack_peak { vm.reserve_stack(vm.frames[now].base, size)? }
+        if vm.top < end { vm.top = end }
+        let why = run_quick(
+            target_depth, std.num.min(vm.max_depth, vm.frame_peak), vm.globals, vm.hash_key, vm.protos, vm.closures, vm.strings,
+            mut vm.stack[0..std.num.min(vm.stack.len(), vm.stack_peak)], mut vm.frames, mut vm.tables[0..vm.tables.len()], mut vm.upvals[0..vm.upvals.len()], mut vm.hints, mut vm.budget, mut vm.top, mut vm.last_ret,
+        )
+        if why == .Look && vm.budget.steps >= vm.budget.pause_at { vm.look_after()? }
+        vm.step()?
+    }
+}
+
+/// Runs one instruction, whatever it takes.
+@inline(never)
+priv fn VmState.step(mut vm: VmState) needs { Host } fails { LuaErr } {
+    budget_charge_steps(mut vm.budget, 1)?
+    let fi: u64 = vm.frames.len() - 1
+    let pi: u64 = vm.frames[fi].proto.to_u64()
+    let pc: u64 = vm.frames[fi].pc
+    let base: u64 = vm.frames[fi].base
+    let op: Inst = vm.protos[pi].insts[pc]
+    vm.frames[fi].pc = pc + 1
+
+    match op {
+        .Move { to, from } => vm.stack[base + to.to_u64()] = vm.stack[base + from.to_u64()],
+        .Const { to, lo, hi } => vm.stack[base + to.to_u64()] = vm.protos[pi].consts[wide(lo, hi)],
+        .Nil(to) => vm.stack[base + to.to_u64()] = .Nil,
+        .True(to) => vm.stack[base + to.to_u64()] = .Bool(true),
+        .False(to) => vm.stack[base + to.to_u64()] = .Bool(false),
+        .GetUpval { to, up } => {
+            let uid: u64 = vm.closures[vm.frames[fi].closure.to_u64()].upvals[up.to_u64()].to_u64()
+            let v: Val = match vm.upvals[uid] {
+                .Open(s) => vm.stack[s],
+                .Closed(cv) => cv,
+            }
+            vm.stack[base + to.to_u64()] = v
+        },
+        .SetUpval { up, from } => {
+            let v: Val = vm.stack[base + from.to_u64()]
+            let uid: u64 = vm.closures[vm.frames[fi].closure.to_u64()].upvals[up.to_u64()].to_u64()
+            if vm.upvals[uid] is .Open(s) { vm.stack[s] = v } else { vm.upvals[uid] = .Closed(v) }
+        },
+        .GetGlobal { to, lo, hi } => {
+            let key: Val = vm.protos[pi].consts[wide(lo, hi)]
+            let v: Val = get_table(mut vm, .Table(vm.globals), key)?
+            vm.stack[base + to.to_u64()] = v
+        },
+        .SetGlobal { from, lo, hi } => {
+            let key: Val = vm.protos[pi].consts[wide(lo, hi)]
+            vm.set_table(.Table(vm.globals), key, vm.stack[base + from.to_u64()])?
+        },
+        .Get { to, of, key } => {
+            let v: Val = get_table(mut vm, vm.stack[base + of.to_u64()], vm.stack[base + key.to_u64()])?
+            vm.stack[base + to.to_u64()] = v
+        },
+        .GetK { to, of, key } => {
+            let v: Val = get_table(mut vm, vm.stack[base + of.to_u64()], vm.protos[pi].consts[key.to_u64()])?
+            vm.stack[base + to.to_u64()] = v
+        },
+        .Method { to, of, key } => {
+            let obj: Val = vm.stack[base + of.to_u64()]
+            let method: Val = get_table(mut vm, obj, vm.protos[pi].consts[key.to_u64()])?
+            vm.stack[base + to.to_u64()] = method
+            vm.stack[base + to.to_u64() + 1] = obj
+        },
+        .Set { of, key, from } => vm.set_table(vm.stack[base + of.to_u64()], vm.stack[base + key.to_u64()], vm.stack[base + from.to_u64()])?,
+        .SetK { of, key, from } => vm.set_table(vm.stack[base + of.to_u64()], vm.protos[pi].consts[key.to_u64()], vm.stack[base + from.to_u64()])?,
+        .NewTable(to) => {
+            let tid: u32 = new_table(mut vm)?
+            vm.stack[base + to.to_u64()] = .Table(tid)
+        },
+        .Init { of, key, from } => if vm.stack[base + of.to_u64()] is .Table(tid) {
+            table_rawset(mut vm, tid, vm.stack[base + key.to_u64()], vm.stack[base + from.to_u64()])?
+        },
+        .InitAt { of, lo, hi } => if vm.stack[base + of.to_u64()] is .Table(tid) {
+            table_rawset_int(mut vm, tid, wide(lo, hi).to_i64(), vm.stack[base + of.to_u64() + 1])?
+        },
+        .InitOpen { of, lo, hi } => if vm.stack[base + of.to_u64()] is .Table(tid) {
+            let first: i64 = wide(lo, hi).to_i64()
+            for i in 0..vm.last_ret {
+                table_rawset_int(mut vm, tid, first + i.to_i64(), vm.stack[base + of.to_u64() + 1 + i])?
+            }
+        },
+        .Add { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Add)?,
+        .Sub { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Sub)?,
+        .Mul { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Mul)?,
+        .Div { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Div)?,
+        .Mod { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Mod)?,
+        .Pow { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.stack[base + b.to_u64()], .Pow)?,
+        .AddK { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.protos[pi].consts[b.to_u64()], .Add)?,
+        .SubK { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.protos[pi].consts[b.to_u64()], .Sub)?,
+        .MulK { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.protos[pi].consts[b.to_u64()], .Mul)?,
+        .DivK { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.protos[pi].consts[b.to_u64()], .Div)?,
+        .ModK { to, a, b } => vm.count(base + to.to_u64(), base + a.to_u64(), vm.protos[pi].consts[b.to_u64()], .Mod)?,
+        .Concat { to, from, count } => {
+            let v: Val = vm.join(base + from.to_u64(), count.to_u64())?
+            vm.stack[base + to.to_u64()] = v
+        },
+        .Unm { to, from } => {
+            let a: Val = vm.stack[base + from.to_u64()]
+            let v: Val = .Nil
+            if value_to_num(mut vm, a)? is .Some(x) { v = .Num(-x) } else {
+                let mm: Val = vm.get_mm(a, "__unm")?
+                if mm is .Nil {
+                    vm.blame = 1
+                    fail runtime_err("attempt to perform arithmetic on a ${value_type_name(a)} value")
+                }
+                v = call_for_one(mut vm, mm, [a, a])?
+            }
+            vm.stack[base + to.to_u64()] = v
+        },
+        .Not { to, from } => vm.stack[base + to.to_u64()] = .Bool(!is_truthy(vm.stack[base + from.to_u64()])),
+        .Len { to, from } => {
+            let a: Val = vm.stack[base + from.to_u64()]
+            let n: u64 = match a {
+                .Str(sid) => vm.strings[sid.to_u64()].len(),
+                .Table(tid) => table_rawlen(mut vm, tid)?,
+                _ => { vm.blame = 1; fail runtime_err("attempt to get length of a ${value_type_name(a)} value") },
+            }
+            vm.stack[base + to.to_u64()] = .Num(n.to_f64())
+        },
+        .Eq { to, a, b } => { let r = vm.eq(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])?; vm.stack[base + to.to_u64()] = .Bool(r) },
+        .Lt { to, a, b } => { let r = lua_lt(mut vm, vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])?; vm.stack[base + to.to_u64()] = .Bool(r) },
+        .Le { to, a, b } => { let r = vm.le(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])?; vm.stack[base + to.to_u64()] = .Bool(r) },
+        .Jump { lo, hi } => vm.frames[fi].pc = wide(lo, hi),
+        .If { from, lo, hi } => if is_truthy(vm.stack[base + from.to_u64()]) { vm.frames[fi].pc = wide(lo, hi) },
+        .IfNot { from, lo, hi } => if !is_truthy(vm.stack[base + from.to_u64()]) { vm.frames[fi].pc = wide(lo, hi) },
+        .IfEq { a, b, off } => if vm.eq(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .IfNe { a, b, off } => if !vm.eq(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .IfEqK { a, k, off } => if vm.eq(vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .IfNeK { a, k, off } => if !vm.eq(vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .IfLt { a, b, off } => if lua_lt(mut vm, vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .UnlessLt { a, b, off } => if !lua_lt(mut vm, vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .IfLtK { a, k, off } => if lua_lt(mut vm, vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .UnlessLtK { a, k, off } => if !lua_lt(mut vm, vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .IfKLt { k, b, off } => if lua_lt(mut vm, vm.protos[pi].consts[k.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .UnlessKLt { k, b, off } => if !lua_lt(mut vm, vm.protos[pi].consts[k.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .IfLe { a, b, off } => if vm.le(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .UnlessLe { a, b, off } => if !vm.le(vm.stack[base + a.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .IfLeK { a, k, off } => if vm.le(vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .UnlessLeK { a, k, off } => if !vm.le(vm.stack[base + a.to_u64()], vm.protos[pi].consts[k.to_u64()])? { vm.hop(fi, off) },
+        .IfKLe { k, b, off } => if vm.le(vm.protos[pi].consts[k.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .UnlessKLe { k, b, off } => if !vm.le(vm.protos[pi].consts[k.to_u64()], vm.stack[base + b.to_u64()])? { vm.hop(fi, off) },
+        .Call { at, argc, retc } => vm.enter_call(base + at.to_u64(), argc.to_u64(), retc, .Normal, true)?,
+        .CallOpen { at, fixed, retc } => vm.enter_call(base + at.to_u64(), fixed.to_u64() + vm.last_ret, retc, .Normal, true)?,
+        .TailCall { at, argc } => vm.enter_call(base + at.to_u64(), argc.to_u64(), 0, .Tail, true)?,
+        .TailCallOpen { at, fixed } => vm.enter_call(base + at.to_u64(), fixed.to_u64() + vm.last_ret, 0, .Tail, true)?,
+        .Return { from, count } => vm.return_from(base + from.to_u64(), count.to_u64())?,
+        .ReturnOpen { from, fixed } => vm.return_from(base + from.to_u64(), fixed.to_u64() + vm.last_ret)?,
+        .Vararg { to, retc } => {
+            let dst: u64 = base + to.to_u64()
+            let avail: u64 = vm.frames[fi].varargs.len()
+            let count: u64 = if retc == 0 { avail } else { (retc - 1).to_u64() }
+            vm.reserve_stack(dst, count)?
+            for i in 0..count { vm.stack[dst + i] = if i < avail { vm.frames[fi].varargs[i] } else { .Nil } }
+            if retc == 0 { vm.last_ret = count; vm.top = dst + count }
+        },
+        .Closure { to, lo, hi } => {
+            let sub: u32 = wide(lo, hi).to_u32()
+            let spi: u64 = sub.to_u64()
+            let nuv: u64 = vm.protos[spi].upvals.len()
+            let cbytes = std.u64.saturating_add(32, std.u64.saturating_mul(nuv, 4))
+            budget_charge_mem(mut vm.budget, cbytes)?
+            let cur_cid: u64 = vm.frames[fi].closure.to_u64()
+            let uvs_res: Result<Vec<u32>, LuaErr> = try {
+                let uvs: Vec<u32> = Vec.with_capacity(nuv)
+                for i in 0..nuv {
+                    match vm.protos[spi].upvals[i] {
+                        .Local(s) => uvs.push(vm.capture_local(base + s.to_u64())?),
+                        .Upval(u) => uvs.push(vm.closures[cur_cid].upvals[u.to_u64()]),
+                    }
+                }
+                uvs
+            }
+            budget_release_mem(mut vm.budget, cbytes)
+            let cid: u32 = push_closure(mut vm, .Lua(sub), uvs_res?)?
+            vm.stack[base + to.to_u64()] = .Closure(cid)
+        },
+        .CloseUpvals(slot) => vm.close_upvals(base + slot.to_u64()),
+        .ForPrep { at, lo, hi } => {
+            let r: u64 = base + at.to_u64()
+            let .Some(init) = value_to_num(mut vm, vm.stack[r])? else {
+                fail runtime_err("'for' initial value must be a number")
+            }
+            let .Some(limit) = value_to_num(mut vm, vm.stack[r + 1])? else {
+                fail runtime_err("'for' limit must be a number")
+            }
+            let .Some(by) = value_to_num(mut vm, vm.stack[r + 2])? else {
+                fail runtime_err("'for' step must be a number")
+            }
+            vm.stack[r] = .Num(init)
+            vm.stack[r + 1] = .Num(limit)
+            vm.stack[r + 2] = .Num(by)
+            if (by > 0.0 && init <= limit) || (by <= 0.0 && limit <= init) { vm.stack[r + 3] = .Num(init) } else { vm.frames[fi].pc = wide(lo, hi) }
+        },
+        .ForLoop { at, lo, hi } => {
+            let r: u64 = base + at.to_u64()
+            let init: f64 = match vm.stack[r] { .Num(x) => x, _ => 0.0 }
+            let limit: f64 = match vm.stack[r + 1] { .Num(x) => x, _ => 0.0 }
+            let by: f64 = match vm.stack[r + 2] { .Num(x) => x, _ => 0.0 }
+            let next: f64 = init + by
+            vm.stack[r] = .Num(next)
+            if (by > 0.0 && next <= limit) || (by <= 0.0 && limit <= next) {
+                vm.stack[r + 3] = .Num(next)
+                vm.frames[fi].pc = wide(lo, hi)
+            }
+        },
+        .TForCall { at, vars } => vm.next_of_loop(base + at.to_u64(), vars.to_u64())?,
+        .TForLoop { at, lo, hi } => {
+            let r: u64 = base + at.to_u64()
+            if !(vm.stack[r + 3] is .Nil) {
+                vm.stack[r + 2] = vm.stack[r + 3]
+                vm.frames[fi].pc = wide(lo, hi)
+            }
+        },
+        .CoEnd => vm.co_end()?,
+    }
+}
+
+priv fn VmState.hop(mut vm: VmState, fi: u64, off: i16) {
+    vm.frames[fi].pc = hop_by(vm.frames[fi].pc, off)
+}
+
+/// Arithmetic with anything: `to` and `a` are places on the stack.
+priv fn VmState.count(mut vm: VmState, to: u64, a: u64, b: Val, op: ArithOp) needs { Host } fails { LuaErr } {
+    let r: Val = vm.arith(vm.stack[a], b, op)?
+    vm.stack[to] = r
+}
+
+/// `count` values from `from` on, put together.
+priv fn VmState.join(mut vm: VmState, from: u64, count: u64) -> Val needs { Host } fails { LuaErr } {
+    if count > 2 {
+        let plain = true
+        for i in from..from + count { if !(vm.stack[i] is .Str(_) || vm.stack[i] is .Num(_)) { plain = false; break } }
+        if plain { return vm.join_plain(from, count)? }
+    }
+    // From the right, as each one may have something to say about what comes behind it.
+    let v: Val = vm.stack[from + count - 1]
+    for i in 1..count {
+        let r: Result<Val, LuaErr> = try { vm.concat(vm.stack[from + count - 1 - i], v)? }
+        match r {
+            .Ok(x) => v = x,
+            .Err(e) => { if vm.blame != 0 { vm.later = i - 1 }; fail e },
+        }
+    }
+    v
+}
+
+/// The same for texts and numbers only: all at once, so that nothing is copied twice.
+priv fn VmState.join_plain(mut vm: VmState, from: u64, count: u64) -> Val fails { LuaErr } {
+    let nums: Vec<Vec<u8>> = []
+    let total: u64 = 0
+    for i in from..from + count {
+        match vm.stack[i] {
+            .Num(x) => { let d = format_num_lua(mut vm.budget, x)?; total += d.len(); nums.push(move d) },
+            .Str(id) => total = std.u64.saturating_add(total, vm.strings[id.to_u64()].len()),
+            _ => {},
+        }
+    }
+    budget_charge_byte_steps(mut vm.budget, total)?
+    let bytes = std.u64.saturating_add(32, total)
+    budget_charge_mem(mut vm.budget, bytes)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let k: u64 = 0
+    for i in from..from + count {
+        if vm.stack[i] is .Str(id) { out.push_bytes(vm.strings[id.to_u64()]) } else { out.push_bytes(nums[k]); k += 1 }
+    }
+    budget_release_mem(mut vm.budget, bytes)
+    .Str(intern_vec(mut vm, out.into_vec())?)
+}
