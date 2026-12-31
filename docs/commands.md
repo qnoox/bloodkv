@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-427 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+428 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -403,6 +403,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **FT._LIST** | Returns the names of all search indexes. |
 | **FT.CONFIG** &lt;GET &lt;option \| &#42;&gt; \| SET option value&gt; | Returns settings of the search, which are fixed. |
 | **FT.AGGREGATE** index query [VERBATIM] [ADDSCORES] [LOAD &lt;count field [AS name] [field ...] \| &#42;&gt;] [GROUPBY count @name [@name ...] [REDUCE function count [arg ...] [AS name] ...]] [SORTBY count @name [ASC \| DESC] ... [MAX num]] [APPLY expression [AS name]] [FILTER expression] [LIMIT offset num] [WITHCURSOR [COUNT count] [MAXIDLE ms]] [TIMEOUT ms] [PARAMS count name value [name value ...]] [DIALECT dialect] | Takes the documents that fit a query through steps: groups, sums, sorts and computes. |
+| **FT.HYBRID** index [2] SEARCH query [SCORER scorer] [YIELD_SCORE_AS name] VSIM @field $vector [KNN count K k [EF_RUNTIME ef] \| RANGE count RADIUS radius [EPSILON epsilon]] [FILTER query \| FILTER count query [POLICY &lt;ADHOC \| BATCHES&gt;] [BATCH_SIZE size]] [YIELD_SCORE_AS name] [COMBINE &lt;RRF count [CONSTANT constant] [WINDOW window] \| LINEAR count [ALPHA alpha BETA beta] [WINDOW window]&gt; [YIELD_SCORE_AS name]] [LOAD &lt;count field [AS name] [field ...] \| &#42;&gt;] [GROUPBY count @name [@name ...] [REDUCE function count [arg ...] [AS name] ...]] [APPLY expression [AS name]] [SORTBY count @name [ASC \| DESC] ... \| NOSORT] [FILTER expression] [LIMIT offset num] [PARAMS count name value [name value ...]] [TIMEOUT ms] | Finds by words and by the nearest vectors at once and puts both in one order. |
 | **FT.CURSOR** &lt;READ index cursor [COUNT count] \| DEL index cursor&gt; | Returns more rows of an aggregate, or gives up the rest. |
 | **FT.SUGADD** key text score [INCR] [PAYLOAD payload] | Adds a text to suggest while somebody types, or gives it another score. With INCR it is added to the one it has. |
 | **FT.SUGGET** key prefix [FUZZY] [WITHSCORES] [WITHPAYLOADS] [MAX max] | Returns the best of the texts that begin with a prefix, with FUZZY also those that nearly do. |

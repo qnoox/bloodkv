@@ -1,0 +1,688 @@
+/// `FT.HYBRID`: what words find and what is near a vector, in one order.
+///
+/// Both are looked for as `FT.SEARCH` does it, one after the other, and the best of each are kept, as many as
+/// `WINDOW` says. A document gets points in each of the two lists, and their sum is its place in the third.
+/// From there it goes through the steps that `FT.AGGREGATE` has, see `Tour`.
+namespace engine
+
+/// How points are given: with `ranks` by the place in a list, 1 / (base + place), otherwise score times `words` or `near`.
+@derive(Copy) struct Mix { ranks: bool, base: f64, words: f64, near: f64, window: u64 }
+
+/// The points of a document in `Tour.points`: what the words gave, what the vector gave, and both.
+const BY_WORDS: u64 = 0
+const BY_NEAR: u64 = 1
+const BY_BOTH: u64 = 2
+
+/// The search for vectors that goes with the one for words in `Tour.h`, and what is made of the two.
+struct Blend {
+    near: Hunt
+    mix: Mix
+    metric: Metric
+    one: bool           // both scores have the same name, so that of the vector goes first
+    said: Vec<str>      // what the answer warns of
+    shown: std.Set<u64> // the documents that were read, by the hash of their keys
+}
+
+@derive(Copy, Eq) enum Todo { Limit, Sort, Group, Apply, Filter }
+
+/// The arguments as they were read, those after the two searches only by where they stand.
+struct Request {
+    text: u64
+    scorer: Option<Vec<u8>>
+    words_as: Vec<u8>
+    field: Vec<u8>
+    vector: Vec<u8>
+    k: Option<u64>      // none with `RANGE`
+    radius: f64
+    opts: Vec<(Vec<u8>, Vec<u8>, bool)>
+    filter: Option<u64>
+    near_as: Vec<u8>
+    blank: bool         // it was given and is empty
+    mix: Mix
+    both_as: Vec<u8>
+    params: Vec<Param>
+    ms: i64
+    unsorted: bool
+    loads: Vec<u64>
+    steps: Vec<(Todo, u64)>
+    odd: str            // what is wrong with a name to load, told when the rest and the queries are right
+}
+
+const NEAR_NUM: u64 = 10
+const NO_DIALECT: str = "DIALECT is not supported in FT.HYBRID or any of its subqueries. Please check the documentation on search-default-dialect configuration."
+const NO_ORDER: str = "NOSORT is not allowed with SORTBY"
+const TAIL: [str; 14] = ["LIMIT", "SORTBY", "NOSORT", "PARAMS", "TIMEOUT", "DIALECT", "FORMAT", "EXPLAINSCORE", "COMBINE", "GROUPBY", "APPLY", "LOAD", "FILTER", "VERBATIM"]
+
+fn named_in(v: [str], x: str) -> bool { for w in v { if w == x { return true } }; false }
+fn odd_syntax(msg: str) -> Bad { Bad { msg: "SEARCH_SYNTAX $msg" } }
+fn no_word(d: [u8], what: str) -> Bad { Bad { msg: "SEARCH_ARG_UNRECOGNIZED Unknown argument `${shown(d)}` in $what" } }
+
+/// Reads `FT.HYBRID index [2] SEARCH query ... VSIM @field $vector ...` and all that comes after it.
+fn read_request(a: Args) -> Request fails { Bad } {
+    let q = Request {
+        text: 0, scorer: .None, words_as: [], field: [], vector: [], k: .Some(NEAR_NUM), radius: 0.0, opts: [], filter: .None, near_as: [], blank: false,
+        mix: Mix { ranks: true, base: 60.0, words: 0.3, near: 0.7, window: 20 }, both_as: [], params: [], ms: 500, unsorted: false, loads: [], steps: [], odd: ""
+    }
+    let r = ArgWalk { at: 2 }
+    let n = int_like(a.get(2)) ?? 0
+    if n > 0 && n <= 0xffff_ffff {
+        if n != 2 { fail bad_arg("FT.HYBRID currently supports only two subqueries") }
+        r.at += 1
+        if !r.is(a, b"search") { fail odd_syntax("SEARCH keyword is required") }
+    }
+    if !r.took(a, b"search") { fail odd_syntax("Invalid subqueries count: expected an unsigned integer") }
+    if r.left(a) == 0 { fail bad_arg("No query string provided for SEARCH") }
+    q.text = r.at
+    r.at += 1
+    loop {
+        if r.took(a, b"scorer") { q.scorer = .Some(r.text(a, "SCORER")?) }
+        else if r.took(a, b"yield_score_as") { q.words_as = r.text(a, "YIELD_SCORE_AS")? }
+        else { break }
+    }
+    if r.is(a, b"dialect") { fail bad_arg(NO_DIALECT) }
+    if r.left(a) > 0 && !r.is(a, b"vsim") { fail no_word(a.get(r.at), "SEARCH") }
+    q.read_near(mut r, a)?
+    q.read_tail(mut r, a)?
+    q
+}
+
+/// `VSIM @field $vector [KNN ... | RANGE ...] [FILTER ...] [YIELD_SCORE_AS name]`
+fn Request.read_near(mut q: Request, mut r: ArgWalk, a: Args) fails { Bad } {
+    if !r.took(a, b"vsim") { fail odd_syntax("VSIM argument is required") }
+    if r.left(a) == 0 { fail odd_syntax("Missing vector field name") }
+    let t = a.get(r.at)
+    if t.len() == 0 || t[0] != '@' { fail odd_syntax("Missing @ prefix for vector field name") }
+    q.field = own(prop(t))
+    r.at += 1
+    if r.left(a) == 0 { fail odd_syntax("Missing vector argument") }
+    let t = a.get(r.at)
+    if t.len() == 0 || t[0] != '$' { fail odd_syntax("Invalid vector argument, expected a parameter name starting with $$") }
+    q.vector = own(t[1..t.len()])
+    r.at += 1
+    if r.took(a, b"knn") { q.read_aim(mut r, a, true)? } else if r.took(a, b"range") { q.k = .None; q.read_aim(mut r, a, false)? }
+    if r.took(a, b"filter") {
+        if r.left(a) == 0 { fail bad_arg("Missing argument count for FILTER") }
+        let n = int_like(a.get(r.at)) ?? -1
+        if n < 0 { q.filter = .Some(r.at); r.at += 1 } else { q.read_filter(mut r, a, n.to_u64())? }
+    }
+    while r.took(a, b"yield_score_as") {
+        if q.near_as.len() > 0 || q.blank { fail Bad { msg: "SEARCH_PARAM_DUP Duplicate YIELD_SCORE_AS argument" } }
+        if r.left(a) == 0 { fail bad_arg("Missing argument value for YIELD_SCORE_AS") }
+        q.near_as = own(a.get(r.at))
+        q.blank = q.near_as.len() == 0
+        r.at += 1
+    }
+    if r.is(a, b"dialect") { fail bad_arg(NO_DIALECT) }
+}
+
+/// `KNN n K 10 EF_RUNTIME 100` or `RANGE n RADIUS 0.2 EPSILON 0.01`, from the count on.
+fn Request.read_aim(mut q: Request, mut r: ArgWalk, a: Args, knn: bool) fails { Bad } {
+    if r.left(a) == 0 { fail bad_arg("Missing argument count") }
+    let n = int_like(a.get(r.at)) ?? -1
+    if n < 0 || n > 0xffff_ffff { fail bad_arg("Invalid argument count: expected an unsigned integer") }
+    r.at += 1
+    if n == 0 || n % 2 != 0 { fail odd_syntax("Invalid argument count: $n (must be a positive even number for key/value pairs)") }
+    let had: Vec<str> = []
+    for i in 0..n / 2 {
+        if r.left(a) == 0 { fail odd_syntax("Expected arguments $n, but ${i * 2} were provided") }
+        let up = shown(plain_case(a.get(r.at), true))
+        let known = match up { "K" | "EF_RUNTIME" | "SHARD_K_RATIO" => knn, "RADIUS" | "EPSILON" => !knn, "RERANK" => true, _ => false }
+        if !known { fail no_word(a.get(r.at), if knn { "KNN" } else { "RANGE" }) }
+        r.at += 1
+        if had.contains(up) { fail Bad { msg: "SEARCH_PARAM_DUP Duplicate $up argument" } }
+        if r.left(a) == 0 { fail bad_arg("Missing argument value for $up") }
+        let v = a.get(r.at)
+        r.at += 1
+        let wrong = "Invalid $up value"
+        match up {
+            "K" => {
+                let k = int_like(v) ?? 0
+                if k < 1 { fail odd_syntax(wrong) }
+                q.k = .Some(k.to_u64())
+            }
+            "EF_RUNTIME" => {
+                let ef = int_like(v) ?? 0
+                if ef < 1 { fail odd_syntax(wrong) }
+                q.opts.push((own(up), own("$ef"), false))
+            }
+            "SHARD_K_RATIO" => {
+                // It would be a hint for a cluster that asks all of its servers.
+                let bad = "SEARCH_QUERY_BAD Invalid shard k ratio value"
+                let x = number_param(v) ?? fail Bad { msg: "$bad '${shown(v)}'" }
+                let t: Vec<u8> = []
+                push_g(mut t, x)
+                if !(x > 0.0 && x <= 1.0) { fail Bad { msg: "$bad: Shard k ratio must be greater than 0 and at most 1 (got ${shown(t)})" } }
+            }
+            "RADIUS" => {
+                q.radius = number_param(v) ?? -1.0
+                if !(q.radius >= 0.0) { fail odd_syntax(wrong) }
+            }
+            "EPSILON" => {
+                if !((number_param(v) ?? 0.0) > 0.0) { fail odd_syntax(wrong) }
+                q.opts.push((own(up), own(v), false))
+            }
+            _ => fail Bad { msg: "SEARCH_OPTION_INVALID Invalid option (RERANK is only valid for disk-based HNSW indexes)" }
+        }
+        had.push(move up)
+    }
+    if !had.contains(if knn { "K" } else { "RADIUS" }) { fail bad_arg("Missing required argument ${if knn { "K" } else { "RADIUS" }}") }
+}
+
+/// `FILTER n query [POLICY ADHOC|BATCHES] [BATCH_SIZE n]`, from the count on.
+fn Request.read_filter(mut q: Request, mut r: ArgWalk, a: Args, n: u64) fails { Bad } {
+    r.at += 1
+    if n > r.left(a) { fail odd_syntax("Not enough arguments in FILTER, specified $n but provided only ${r.left(a)}") }
+    if n == 0 { fail bad_arg("Missing filter-expression for FILTER") }
+    q.filter = .Some(r.at)
+    let end = r.at + n
+    r.at += 1
+    let had: Vec<str> = []
+    while r.at < end {
+        let up = shown(plain_case(a.get(r.at), true))
+        if up != "POLICY" && up != "BATCH_SIZE" { fail bad_arg("${shown(a.get(r.at))}: Unknown argument") }
+        if had.contains(up) { fail bad_arg("$up: Argument specified multiple times") }
+        r.at += 1
+        if r.at == end { fail bad_arg("$up: $AC_NONE") }
+        let v = a.get(r.at)
+        if up == "BATCH_SIZE" { q.opts.push((own(up), own(v), false)) }
+        else if ieq(v, b"adhoc") { q.opts.push((own("HYBRID_POLICY"), own("adhoc_bf"), false)) }
+        else if ieq(v, b"batches") { q.opts.push((own("HYBRID_POLICY"), own("batches"), false)) }
+        else { fail bad_arg("POLICY: Invalid value for argument") }
+        r.at += 1
+        had.push(move up)
+    }
+}
+
+/// The number of arguments that follow, one or more, and as many are there.
+fn ArgWalk.few(mut r: ArgWalk, a: Args, what: str) -> u64 fails { Bad } {
+    let n = if r.left(a) > 0 { int_like(a.get(r.at)) ?? -1 } else { -1 }
+    if n < 0 || n > 0xffff_ffff { fail bad_arg("$what: Failed to parse the argument count") }
+    if n == 0 && what == "GROUPBY" { fail bad_arg("Bad arguments for GROUPBY: Expected at least one property") }
+    if n == 0 || (n > 0xffff && what == "GROUPBY") { fail bad_arg("$what: Invalid argument count") }
+    if n.to_u64() > r.left(a) - 1 { fail bad_arg("$what: Not enough arguments were provided based on argument count") }
+    r.at += 1
+    n.to_u64()
+}
+
+/// What is wrong with a name.
+fn odd_name(t: [u8], what: str) -> str {
+    if t.len() > 0 && (t[0] == '@' || t[0] == '$') { "" } else { "Missing prefix: name requires '@' prefix, JSON path require '$$' prefix, got: ${shown(t)} in $what" }
+}
+
+/// What comes after the two searches, in any order.
+fn Request.read_tail(mut q: Request, mut r: ArgWalk, a: Args) fails { Bad } {
+    let had: Vec<str> = []
+    while r.left(a) > 0 {
+        let up = shown(plain_case(a.get(r.at), true))
+        if !named_in(TAIL, up) { fail bad_arg("${shown(a.get(r.at))}: Unknown argument") }
+        if had.contains(up) && up != "APPLY" && up != "LOAD" { fail bad_arg("$up: Argument specified multiple times") }
+        r.at += 1
+        let from = r.at
+        match up {
+            "LIMIT" => { let _ = r.span(a)?; q.steps.push((.Limit, from)) }
+            "SORTBY" => {
+                let n = r.few(a, up)?
+                if q.unsorted { fail bad_arg(NO_ORDER) }
+                let i = r.at
+                r.at += n
+                while i < r.at {
+                    let odd = odd_name(a.get(i), up)
+                    if odd != "" { fail bad_arg(odd) }
+                    i += 1
+                    if i < r.at && (a.is(i, b"asc") || a.is(i, b"desc")) { i += 1 }
+                }
+                q.steps.push((.Sort, from))
+            }
+            "GROUPBY" => {
+                let n = r.few(a, up)?
+                for i in r.at..r.at + n { check_group(a.get(i))? }
+                r.at += n
+                while r.took(a, b"reduce") {
+                    let name = r.text(a, "REDUCE")?
+                    let _ = r.list(a, shown(name))?
+                    if r.took(a, b"as") { let _ = r.text(a, "AS")? }
+                }
+                q.steps.push((.Group, from))
+            }
+            "APPLY" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                r.at += 1
+                if r.took(a, b"as") { if r.left(a) == 0 { fail bad_arg("AS needs argument") }; r.at += 1 }
+                q.steps.push((.Apply, from))
+            }
+            "FILTER" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                r.at += 1
+                q.steps.push((.Filter, from))
+            }
+            "LOAD" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                r.at += 1
+                q.loads.push(from)
+                if !a.get(from).eq(b"*") {
+                    let n = int_like(a.get(from)) ?? 0
+                    if n < 1 { fail bad_arg("Bad arguments for LOAD: Expected number of fields or `*`") }
+                    if n.to_u64() > r.left(a) { fail bad_arg("Not enough arguments for LOAD") }
+                    let i = r.at
+                    r.at += n.to_u64()
+                    while i < r.at {
+                        if q.odd == "" { q.odd = odd_name(a.get(i), up) }
+                        i += 1
+                        if i < r.at && a.is(i, b"as") {
+                            if i + 1 == r.at { fail bad_arg("LOAD path AS name - must be accompanied with NAME") }
+                            if q.odd == "" && a.is(i + 1, b"as") { q.odd = "Alias for LOAD cannot be `AS`" }
+                            i += 2
+                        }
+                    }
+                }
+            }
+            "PARAMS" => { let _ = r.few(a, up)?; r.at = from; r.params(a, mut q.params)? }
+            "TIMEOUT" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                q.ms = int_like(a.get(from)) ?? fail bad_arg("$up: $AC_ODD")
+                r.at += 1
+            }
+            "DIALECT" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                let n = int_like(a.get(from)) ?? fail bad_arg("$up: $AC_ODD")
+                fail bad_arg(if n < 1 { "$up: Value below minimum" } else if n > 4 { "$up: Value above maximum" } else { "$NO_DIALECT" })
+            }
+            "FORMAT" => {
+                if r.left(a) == 0 { fail bad_arg("$up: $AC_NONE") }
+                if r.is(a, b"expand") { fail Bad { msg: "SEARCH_VALUE_BAD EXPAND format is not supported" } }
+                if !r.took(a, b"string") { fail bad_arg("$up: Invalid value for argument") }
+            }
+            "EXPLAINSCORE" => fail bad_arg("EXPLAINSCORE is not supported")
+            "NOSORT" => q.unsorted = true
+            _ => q.read_mix(mut r, a)?
+        }
+        had.push(move up)
+        if q.unsorted && had.contains("SORTBY") { fail bad_arg(NO_ORDER) }
+    }
+    q.pair_up(a)
+}
+
+/// `SORTBY` and `LIMIT` are one step where the first of them stands, so what is sorted by is known from there on. With
+/// `LIMIT 0 0` nothing is sorted, and nobody looks at the names.
+fn Request.pair_up(mut q: Request, a: Args) {
+    let (limit, sort): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..q.steps.len() {
+        match q.steps[i].0 { .Limit => limit = .Some(i), .Sort => sort = .Some(i), .Group => { limit = .None; sort = .None }, _ => {} }
+        if limit is .Some(k) {
+            if sort is .Some(n) {
+                let none = int_like(a.get(q.steps[k].1 + 1)) == .Some(0)
+                let (x, j) = (if none { q.steps[k] } else { q.steps[n] }, i)
+                let to = std.num.min(k, n)
+                if !none && to == n { return }
+                while j > to { q.steps[j] = q.steps[j - 1]; j -= 1 }
+                q.steps[to] = x
+                if none { let _ = try q.steps.remove(to + 1) }
+                return
+            }
+        }
+    }
+}
+
+/// The two numbers of a `LIMIT`.
+fn ArgWalk.span(mut r: ArgWalk, a: Args) -> (u64, u64) fails { Bad } {
+    if r.left(a) < 2 { fail bad_arg("LIMIT: Not enough arguments were provided") }
+    let from = int_like(a.get(r.at)) ?? -1
+    let n = int_like(a.get(r.at + 1)) ?? -1
+    r.at += 2
+    if from < 0 { fail bad_arg("LIMIT offset must be a non-negative integer") }
+    if n < 0 { fail bad_arg("LIMIT count must be a non-negative integer") }
+    if n == 0 && from != 0 { fail Bad { msg: "SEARCH_LIMIT_OVER The `offset` of the LIMIT must be 0 when `num` is 0" } }
+    if n.to_u64() > FOUND_MAX { fail Bad { msg: "SEARCH_LIMIT_OVER LIMIT exceeds maximum of $FOUND_MAX" } }
+    if from > std.i64.MAX - n { fail bad_arg("LIMIT offset + count overflow") }
+    (std.num.min(from.to_u64(), NUM_ALL), n.to_u64())
+}
+
+/// `COMBINE RRF n [CONSTANT x] [WINDOW n] [YIELD_SCORE_AS name]` or `COMBINE LINEAR n [ALPHA x BETA x] ...`, where the
+/// name may also stand behind it.
+fn Request.read_mix(mut q: Request, mut r: ArgWalk, a: Args) fails { Bad } {
+    if r.left(a) == 0 { fail bad_arg("COMBINE: $AC_NONE") }
+    q.mix.ranks = r.took(a, b"rrf")
+    if !q.mix.ranks && !r.took(a, b"linear") { fail bad_arg("COMBINE: Invalid value for argument") }
+    let what = if q.mix.ranks { "RRF" } else { "LINEAR" }
+    if r.left(a) == 0 { fail bad_arg("Missing $what argument count") }
+    let n = int_like(a.get(r.at)) ?? fail bad_arg("Invalid $what argument count, error: $AC_ODD")
+    if n < 0 || n > 0xffff_ffff { fail bad_arg("Invalid $what argument count, error: $AC_OUT") }
+    r.at += 1
+    if n % 2 != 0 { fail bad_arg("$what expects pairs of key value arguments, argument count must be an even number") }
+    if n.to_u64() > r.left(a) { fail odd_syntax("Not enough arguments in $what, specified $n but provided only ${r.left(a)}") }
+    let had: Vec<str> = []
+    for _ in 0..n / 2 {
+        let up = shown(plain_case(a.get(r.at), true))
+        let known = match up { "CONSTANT" => q.mix.ranks, "ALPHA" | "BETA" => !q.mix.ranks, "WINDOW" | "YIELD_SCORE_AS" => true, _ => false }
+        if !known { fail bad_arg("${shown(a.get(r.at))}: Unknown argument") }
+        if had.contains(up) { fail bad_arg("$up: Argument specified multiple times") }
+        let v = a.get(r.at + 1)
+        r.at += 2
+        if up == "YIELD_SCORE_AS" { q.both_as = own(v) }
+        else if up == "WINDOW" {
+            let w = int_like(v) ?? fail bad_arg("$up: $AC_ODD")
+            if w < 1 { fail bad_arg("$up: Value below minimum") }
+            if w > 0x7fff_ffff { fail bad_arg("$up: $AC_OUT") }
+            q.mix.window = std.num.min(w.to_u64(), FOUND_MAX)
+        }
+        else {
+            let x = number_param(v) ?? fail bad_arg("$up: $AC_ODD")
+            match up { "ALPHA" => q.mix.words = x, "BETA" => q.mix.near = x, _ => q.mix.base = x }
+        }
+        had.push(move up)
+    }
+    if had.contains("ALPHA") != had.contains("BETA") { fail odd_syntax("Missing value for ${if had.contains("ALPHA") { "BETA" } else { "ALPHA" }}") }
+    if r.took(a, b"yield_score_as") {
+        if r.left(a) == 0 { fail bad_arg("Missing argument value for YIELD_SCORE_AS") }
+        if had.contains("YIELD_SCORE_AS") { fail bad_arg("YIELD_SCORE_AS specified more than once") }
+        q.both_as = own(a.get(r.at))
+        r.at += 1
+    }
+}
+
+/// The query for the nearest vectors, out of those that the filter lets through.
+fn Request.aim(q: Request, f: Def, a: Args) -> Query fails { Bad } {
+    let g = if q.filter is .Some(i) { read_query(f, a.get(i), q.params, true)? } else { Query { nodes: [], root: NO_NODE, fixes: [], aims: [], knn: .None, fars: [], weighs: false } }
+    if g.aims.len() > 0 { fail Bad { msg: "SEARCH_VECTOR_NOT_ALLOWED Vector expressions are not allowed in FT.HYBRID VSIM FILTER" } }
+    if g.weighs { fail Bad { msg: "SEARCH_WEIGHT_NOT_ALLOWED Weight attributes are not allowed in FT.HYBRID VSIM FILTER" } }
+    let field = f.find(q.field) ?? fail odd_syntax("Unknown field `${shown(q.field)}`")
+    if f.fields[field].kind != .Vec { fail odd_syntax("Expected a VECTOR field `${shown(q.field)}`") }
+    if q.blank { fail odd_syntax("Invalid value () for `yield_distance_as`") }
+    // A filter of which nothing is left, such as a stop word, lets nothing through.
+    if q.filter.is_some() && g.root == NO_NODE { g.root = g.nodes.len().to_u32(); g.nodes.push(QNode.new(.Nothing)) }
+    let base = g.root
+    let n = QNode.new(if q.k.is_some() { .Knn } else { .Near })
+    n.field = field
+    n.far = q.radius
+    if q.k.is_some() && base != NO_NODE { n.kids.push(base) }
+    g.root = g.nodes.len().to_u32()
+    let t = Target.new(g.root, field)
+    t.far = q.radius
+    t.param = q.vector.clone()
+    t.opts = q.opts.clone()
+    t.own = q.near_as.len() > 0
+    t.name = if t.own { q.near_as.clone() } else { own("__${shown(q.field)}_score") }
+    if q.k is .Some(k) { t.k = .Some(std.num.min(k, q.mix.window)); g.knn = .Some(0) }
+    g.nodes.push(move n)
+    g.aims.push(move t)
+    if q.k.is_none() && base != NO_NODE {
+        let both = QNode.new(.And)
+        both.kids = [base, g.root]
+        g.root = g.nodes.len().to_u32()
+        g.nodes.push(move both)
+    }
+    g.take_aim(f, q.params)?
+    g.check(f)?
+    if twin_bytes(f.lang, "english") { g.grow(f)? }
+    g
+}
+
+/// Two options that do not go with `POLICY ADHOC`.
+fn Request.check_policy(q: Request) fails { Bad } {
+    for (name, x, _) in q.opts {
+        if !twin_bytes(x, "adhoc_bf") || !twin_bytes(name, "HYBRID_POLICY") { continue }
+        for (other, _, _) in q.opts {
+            let up = shown(other)
+            if up == "EF_RUNTIME" || up == "BATCH_SIZE" { fail Bad { msg: "SEARCH_ADHOC_${up}_IRRELEVANT '${if up == "BATCH_SIZE" { "batch size" } else { "EF_RUNTIME" }}' is irrelevant for the selected policy ($up is irrelevant for the 'adhoc_bf' hybrid policy)" } }
+        }
+    }
+}
+
+fn From.reads(x: From, name: [u8]) -> bool { x is .Raw(t) && twin_bytes(t, name) }
+
+/// Gives a name to a value in front of all steps, also when something else had it.
+fn Sight.put(mut s: Sight, name: [u8], move from: From) { if s.find(name) is .Some(i) { s.cols[i].from = move from } else { let _ = s.add(name, move from) } }
+
+/// The steps that come after the two are one, and the names that they can use.
+fn Request.plan(q: Request, f: Def, a: Args) -> Plan fails { Bad } {
+    let sight = Sight { fields: f.fields.clone(), json: f.json, first: true, cols: [], all: false, lax: false }
+    let p = Planner { acts: [], orders: [], sights: [], now: move sight, grouped: false, sorted: false, count: .None, score: false, cursor: false, chunk: CHUNK, idle: IDLE_MAX, strict: true }
+    if q.words_as.len() > 0 { let _ = p.now.add(q.words_as, .Point(BY_WORDS)) }
+    for i in q.loads { let r = ArgWalk { at: i }; p.load(mut r, a)? }
+    if q.loads.len() == 0 { p.now.put("__key", .Key); if q.both_as.len() == 0 { p.now.put("__score", .Point(BY_BOTH)) } }
+    // `LOAD` takes the scores for fields of the document.
+    let unseen = own("__${shown(q.field)}_score")
+    for c in mut p.now.cols {
+        if c.from.reads("__score") { c.from = .Point(BY_BOTH) }
+        else if q.near_as.len() == 0 && c.from.reads(unseen) { c.from = .Point(BY_NEAR) }
+    }
+    if q.near_as.len() > 0 { if !(p.now.find(q.near_as) is .Some(i) && p.now.cols[i].from is .Point(BY_BOTH)) { p.now.put(q.near_as, .Point(BY_NEAR)) } }
+    else if p.now.find(unseen).is_none() { let i = p.now.add(unseen, .Point(BY_NEAR)); p.now.cols[i].veil = true }
+    if q.both_as.len() > 0 {
+        let known = q.loads.len() == 0 || p.now.find("__score").is_some()
+        if p.now.find(q.both_as).is_some() || (known && twin_bytes(q.both_as, "__score")) { fail Bad { msg: "SEARCH_FIELD_DUP Could not create score alias, name already exists in query, score alias: ${shown(q.both_as)}" } }
+        // It is known by either name and shown under the new one.
+        if p.now.find("__score") is .Some(i) { p.now.cols[i].name = q.both_as.clone() } else { let _ = p.now.add(q.both_as, .Point(BY_BOTH)) }
+        if known { let i = p.now.add("__score", .Point(BY_BOTH)); p.now.cols[i].veil = true }
+    }
+    let picky = false
+    for (what, i) in q.steps {
+        let r = ArgWalk { at: i }
+        match what {
+            .Limit => {
+                let (off, num) = r.span(a)?
+                let k = p.arrange()
+                p.orders[k].limited = true
+                p.orders[k].off = off
+                p.orders[k].num = num
+            }
+            .Sort => p.order_by(mut r, a)?
+            .Group => p.groupby(mut r, a)?
+            .Apply | .Filter => { p.apply(mut r, a, what == .Filter)?; picky = true }
+        }
+        if p.acts.len() > 1024 { fail Bad { msg: "SEARCH_LIMIT_OVER Too many steps" } }
+    }
+    if !q.unsorted { let _ = p.arrange() }
+    for k in mut p.orders { if !k.limited { k.off = 0; k.num = ARRANGE_NUM } }
+    let Planner { acts, orders, sights, now, .. } = move p
+    sights.push(move now)
+    for x in mut sights[0].cols { if (x.from is .Raw(_) || x.from is .Field(_)) && f.hidden(x.name) { x.veil = true } }
+    // A formula may leave out a document or fail with it, so then all are looked at, whatever `LIMIT` says.
+    Plan { sights: move sights, acts: move acts, orders: move orders, count: if picky { .Some(true) } else { .None }, score: false, cursor: false, chunk: CHUNK, idle: IDLE_MAX }
+}
+
+/// `SORTBY n @name [ASC|DESC] ...`, which was looked through before.
+fn Planner.order_by(mut p: Planner, mut r: ArgWalk, a: Args) fails { Bad } {
+    let (i, n) = r.list(a, "SORTBY")?
+    let to = i + n
+    let k = p.arrange()
+    let by: Vec<(u64, bool)> = []
+    while i < to {
+        let name = prop(a.get(i))
+        let c = p.now.lookup(name, true) ?? p.now.cols.len()
+        if c == p.now.cols.len() || (c >= p.orders[k].cols && !p.now.known(c)) { fail Bad { msg: "SEARCH_PROP_NOT_FOUND Property `${shown(name)}` not loaded nor in schema" } }
+        if by.len() == 8 { fail Bad { msg: "SEARCH_LIMIT_OVER Cannot sort by more than 8 fields" } }
+        i += 1
+        let down = i < to && a.is(i, b"desc")
+        if down || (i < to && a.is(i, b"asc")) { i += 1 }
+        by.push((c, down))
+    }
+    p.orders[k].sorts = true
+    p.orders[k].by = move by
+}
+
+fn Tour.pair(f: Def, a: Args, c: Call, shards: u64, sk: std.crypto.SipKey) -> Tour fails { Bad } {
+    let q = read_request(a)?
+    let w = Wishes.new(f)
+    w.ask.params = q.params.clone()
+    w.ask.scores = true
+    w.ask.num = q.mix.window
+    w.ask.ms = q.ms
+    w.scorer = q.scorer.clone()
+    let (ask, words) = Wishes.query(move w, f, a.get(q.text), c.v3, true)?
+    if words.aims.len() > 0 { fail Bad { msg: "SEARCH_VECTOR_NOT_ALLOWED Vector expressions are not allowed in FT.HYBRID SEARCH" } }
+    // Tags only choose here, they give no points.
+    for i in 0..words.nodes.len() { if words.nodes[i].kind == .Tag { words.nodes[i].weight = 0.0; for k in words.nodes[i].kids.clone() { words.nodes[k.to_u64()].weight = 0.0 } } }
+    let aim = q.aim(f, a)?
+    if q.odd != "" { fail bad_arg(q.odd) }
+    q.check_policy()?
+    let plan = q.plan(f, a)?
+    let far = Quarry.new(f.lang)
+    far.num = q.mix.window
+    far.ms = q.ms
+    far.fars.push(aim.aims[0].name.clone())
+    // The nearest first. But all within a radius that a filter lets through come in the order in which they were indexed,
+    // as they do in the module: nothing to sort by leaves just that.
+    far.sorts = true
+    far.sort_far = if q.k.is_some() || q.filter.is_none() { .Some(0) } else { .None }
+    let metric = f.fields[aim.aims[0].field].shape.metric
+    let near = Hunt.new(move far, move aim, f.name, f.id, c.v3, shards)
+    let t = Tour.over(Hunt.new(move ask, move words, f.name, f.id, c.v3, shards), move plan, f, c, sk, q.ms, false)
+    t.leg = .Pair
+    t.pair.push(Blend { near: move near, mix: q.mix, metric, one: q.near_as.len() > 0 && twin_bytes(q.near_as, q.words_as), said: [], shown: Set.new() })
+    t
+}
+
+/// The next shard that is wanted to find the best, which are in order after that. None of them is read.
+fn Hunt.seek(mut h: Hunt) -> Option<u64> { let j = h.next(); if h.step == .Read || h.step == .Done { .None } else { j } }
+
+/// The next shard for one of the two searches. In the end their documents are the list.
+fn Tour.pair_up(mut t: Tour) -> Option<u64> {
+    if t.at == 0 { if t.h.seek() is .Some(j) { return .Some(j) }; t.at = 1 }
+    if !t.h.gone { if t.pair[0].near.seek() is .Some(j) { return .Some(j) } }
+    if t.pair[0].near.gone { t.h.gone = true }
+    if t.h.gone { return .None }
+    t.at = 0
+    t.leg = .Read
+    t.blend()
+    // Only counted.
+    if t.plan.acts.len() == 1 && t.plan.acts[0] is .Order(k) && !t.plan.orders[k].sorts && t.plan.orders[k].num == 0 { t.leg = .Over }
+    .None
+}
+
+/// How good a distance is, from 0 to 1. With `IP` it grows with the distance, as it does in the module.
+fn Metric.score(m: Metric, d: f64) -> f64 { match m { .L2 => 1.0 / (1.0 + d), .Ip => (1.0 + d) / 2.0, .Cosine => (1.0 + (1.0 - d)) / 2.0 } }
+
+fn Mix.points(m: Mix, place: u64, weight: f64, score: f64) -> f64 { if m.ranks { 1.0 / (m.base + (place + 1).to_f64()) } else { weight * score } }
+
+/// Makes one list of the two, the documents with the most points first.
+fn Tour.blend(mut t: Tour) {
+    let m = t.pair[0].mix
+    let top: f64 = 0.0
+    if t.h.ask.scorer == .Norm { for x in t.h.tops { top = std.num.max(top, x) } }
+    let seat: std.Map<u64, u64> = Map.new()
+    let v: Vec<f64> = []
+    let best = std.mem.take(mut t.h.best)
+    for i in 0..std.num.min(best.len(), m.window) {
+        let s = if top > 0.0 { best[i].score / top } else { best[i].score }
+        seat.insert((best[i].shard.to_u64() << 32) | best[i].row.to_u64(), i)
+        t.list.push(Mark { seq: best[i].seq, score: m.points(i, m.words, s), row: best[i].row, shard: best[i].shard, near: i.to_u32() })
+        v.push(s)
+        v.push(NAN)
+        v.push(0.0)
+    }
+    let best = std.mem.take(mut t.pair[0].near.best)
+    for i in 0..std.num.min(best.len(), m.window) {
+        let s = t.pair[0].metric.score(best[i].dist[0].to_f64())
+        let more = m.points(i, m.near, s)
+        if seat.lookup((best[i].shard.to_u64() << 32) | best[i].row.to_u64()) is .Some(k) {
+            // When it was written to in between, what the words were found in is gone.
+            if t.list[k].seq != best[i].seq { t.list[k].seq = best[i].seq; t.list[k].score = 0.0; v[k * 3 + BY_WORDS] = NAN }
+            t.list[k].score += more
+            v[k * 3 + BY_NEAR] = s
+            continue
+        }
+        t.list.push(Mark { seq: best[i].seq, score: more, row: best[i].row, shard: best[i].shard, near: t.list.len().to_u32() })
+        v.push(NAN)
+        v.push(s)
+        v.push(0.0)
+    }
+    for x in t.list {
+        let k = x.near.to_u64() * 3
+        v[k + BY_BOTH] = x.score
+        if t.pair[0].one && v[k + BY_NEAR].is_nan() { v[k + BY_NEAR] = v[k + BY_WORDS] }
+    }
+    t.points = move v
+    t.list.sort_by { a, b =>
+        // What is not a number comes last.
+        let (x, y) = (if a.score.is_nan() { 0.0 - std.f64.INFINITY } else { a.score }, if b.score.is_nan() { 0.0 - std.f64.INFINITY } else { b.score })
+        if x != y { if x > y { .Less } else { .Greater } } else if a.seq != b.seq { if a.seq < b.seq { .Less } else { .Greater } } else { a.shard.cmp(b.shard) }
+    }
+    t.flow.total = t.list.len()
+    if t.h.late { t.pair[0].said.push("Timeout limit was reached (SEARCH)") }
+    if t.pair[0].near.late { t.pair[0].said.push("Timeout limit was reached (VSIM)") }
+    t.h.late = false
+}
+
+fn Tour.points_of(t: Tour, i: u64) -> [f64] from { t } {
+    if t.points.len() == 0 { return t.points[0..0] }
+    let k = t.list[i].near.to_u64() * 3
+    t.points[k..k + 3]
+}
+
+fn Shard.name_at(s: Shard, k: u64, r: u64) -> u64 { s.sk.hash13(Keyed.key(s.ks[0].ents[s.finder.list[k].rows[r].at.to_u64()])) }
+
+/// Documents of shard `j` that have changed since they were found: one that still is found by a search that had found it
+/// keeps its points and its place, but is shown as it is now. The place in the index can have gone to another one, which
+/// may have been read before.
+fn Tour.recheck(mut t: Tour, mut s: Shard, k: u64, j: u64, changed: [u64]) {
+    let sets: Vec<Vec<u64>> = []
+    for side in 0..2 {
+        let can = std.num.clamp(t.flow.m.work, 0, WORK_HELD)
+        let v = s.finder.list[k].view_of(s.sk.key, if side == 0 { t.h.q } else { t.pair[0].near.q }, can)
+        sets.push(if side == 0 { t.h.finds(mut s, k, j, mut v) } else { t.pair[0].near.finds(mut s, k, j, mut v) })
+        t.flow.m.work -= can - v.work
+    }
+    for i in changed {
+        let r = t.list[i].row.to_u64()
+        let at = t.list[i].near.to_u64() * 3
+        let still = (!t.points[at + BY_WORDS].is_nan() && bit_in(sets[0], r)) || (!t.points[at + BY_NEAR].is_nan() && bit_in(sets[1], r))
+        if !still || !t.pair[0].shown.insert(s.name_at(k, r)) { t.flow.total -= std.num.min(t.flow.total, 1); continue }
+        let l = t.line(s, k, r, t.list[i].seq, t.list[i].score, [], t.points_of(i))
+        if !t.took_in(l.size()) { return }
+        t.slots[i - t.from] = .Some(move l)
+    }
+}
+
+/// All rows of a shard that fit now.
+fn Hunt.finds(h: Hunt, mut s: Shard, k: u64, j: u64, mut v: View) -> Vec<u64> {
+    if h.q.root == NO_NODE { return [] }
+    h.ring_in(mut s, k, j, mut v)
+    s.finder.list[k].sift(h.q, h.q.root.to_u64(), h, mut v)
+}
+
+/// A value that is not there ends the answer, but is no error: there is a warning, and the rows that got through before.
+fn Tour.falls_short(mut t: Tour, msg: str) -> bool {
+    if t.pair.len() == 0 || !msg.starts_with("SEARCH_VALUE_NOT_FOUND") { return false }
+    t.pair[0].said.push("$msg (POST PROCESSING)")
+    // None gets past a step that puts them in order before all have come.
+    for i in t.flow.at..t.plan.acts.len() { if t.plan.acts[i] is .Order(_) { t.flow.out = [] } }
+    true
+}
+
+/// The answer. The time it took is not known here, see `Out.took`.
+fn Tour.tell_pair(mut t: Tour, mut o: Out) {
+    if t.h.late { t.pair[0].said.push("Timeout limit was reached (POST PROCESSING)") }
+    o.map(4)
+    o.simple("total_results")
+    o.int(t.flow.total.to_i64())
+    o.simple("results")
+    o.arr(t.flow.out.len())
+    let cols = t.plan.places(t.plan.acts.len())
+    for l in t.flow.out { l.tell(cols, mut o) }
+    o.simple("warnings")
+    o.arr(t.pair[0].said.len())
+    for x in t.pair[0].said { o.simple(x) }
+    o.simple("execution_time")
+    o.b.push_bytes(blank_time(o.v3))
+}
+
+/// What stands in an answer in the place of the time.
+fn blank_time(v3: bool) -> Vec<u8> { if v3 { own(b",0\r\n") } else { own(b"$1\r\n0\r\n") } }
+
+/// Puts in how long an `FT.HYBRID` took whose answer begins at `from`, unless that is an error.
+pub fn Out.took(mut o: Out, from: u64, ns: u64) {
+    let blank = blank_time(o.v3)
+    if o.b.len() < from + blank.len() || o.b.byte(from) == '-' || !twin_bytes(o.b.view_of()[o.b.len() - blank.len()..o.b.len()], blank) { return }
+    o.b.truncate(o.b.len() - blank.len())
+    o.float(ns.to_f64() / 1.0e6)
+}
+
+/// A row, only names and values.
+fn Line.tell(l: Line, cols: [Place], mut o: Out) {
+    let n = l.more.len()
+    for i in 0..cols.len() { if cols[i].name.len() > 0 && !cols[i].veil && !(l.v[i] is .Gone) { n += 1 } }
+    o.map(n)
+    for i in 0..cols.len() { if cols[i].name.len() > 0 && !cols[i].veil && !(l.v[i] is .Gone) { o.bulk(cols[i].name); l.v[i].show(mut o) } }
+    for (k, x) in l.more { o.bulk(k); x.show(mut o) }
+}
