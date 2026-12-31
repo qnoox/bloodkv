@@ -3,6 +3,7 @@
 ## 0.1.1
 
 - **`MIGRATE` could stop for good at a large value.** When the network took only a part of it at once, the server waited for an answer that could not come before the rest, whatever the timeout said, and every later `MIGRATE` waited behind it. How large depends on the system: a list with 800,000 items was enough on some machines. In a cluster, moving a slot uses `MIGRATE`, too.
+- **A long answer in the workbench stays where it is** when the window gets another size. It jumped back to the first row, and what was being typed into a filter was gone.
 - **Tried on Windows itself.** It is built on Windows Server 2025 and passes the tests that make sense there. Until now it had only been tried with Wine. [What is different there](docs/install.md#windows)
 
 ## 0.1.0

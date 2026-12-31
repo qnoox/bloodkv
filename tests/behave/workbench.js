@@ -54,6 +54,10 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT i, i % 7 AS d FROM range(300000) t(i)", "300,000 rows");
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 26 * 200000; });
   await p.locator(".sheet .line", { hasText: "200005" }).first().waitFor(); checks.push("any row can be reached");
+  // The table is as large as the window lets it be. Whoever is somewhere in it stays there, and what is typed into a filter stays, too.
+  const size = p.viewportSize(); await p.fill('.sheet input >> nth=0', "typing"); await p.setViewportSize({ width: size.width - 60, height: size.height - 80 }); await p.waitForTimeout(500);
+  eq(await p.evaluate(() => [Math.round(document.querySelector(".sheet").scrollTop / 26), [...document.querySelectorAll(".sheet .line")].some((x) => x.innerText.includes("200005")), document.activeElement.value]), [200000, true, "typing"], "another size of the window changes nothing");
+  await p.fill('.sheet input >> nth=0', ""); await p.setViewportSize(size); await p.waitForTimeout(500);
   await p.locator('.sheet button[role="columnheader"]').first().click(); await p.locator('.sheet button[role="columnheader"]').first().click();
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 0; });
   await p.waitForFunction(() => document.querySelector(".sheet .line")?.innerText.includes("299999")); checks.push("a long answer can be sorted");
