@@ -109,7 +109,7 @@ Look around and do the same. Short names, few comments, and those say why. Text 
 ## Making a release
 
 1. Write the new number into `server/state.blood`, and as a heading over what is new into `CHANGELOG.md`.
-2. In `main`, start [`release.yml`](.github/workflows/release.yml): *Actions → release → Run workflow*. It builds and tests for Linux, macOS and Windows, tries the packages, and makes the release only when all of it is there: the tag, archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image, and brings the Homebrew formula and the links in `docs/install.md` up to date. If something fails on the way, there is no release, and nothing to clean up.
+2. In `main`, start [`release.yml`](.github/workflows/release.yml): *Actions → release → Run workflow*. It builds and tests for Linux and macOS, tries the packages, and makes the release only when all of it is there: the tag, archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image, and brings the Homebrew formula and the links in `docs/install.md` up to date. If something fails on the way, there is no release, and nothing to clean up.
 
 PyPI and npm have to know once that this repository may publish there. No password is kept anywhere; GitHub vouches for the workflow.
 

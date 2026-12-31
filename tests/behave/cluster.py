@@ -570,6 +570,9 @@ def test_a_file_that_cannot_be_written():
         # With best-effort, it goes on as if nothing were.
         eq(c.call("CONFIG", "SET", "cluster-config-save-behavior", "best-effort"), "OK")
         in_the_way(c)
+        # `a` and `c` had taken the same epoch, one without a vote and one with. If `c` had to give way, `b` has to know first, or
+        # it takes the same one again.
+        until(lambda: b.nodes()[c.id()]["epoch"] == c.nodes()[c.id()]["epoch"], 10)
         eq(str(b.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); until(lambda: c.nodes()[b.id()]["epoch"] == b.nodes()[b.id()]["epoch"], 10)
         eq(str(c.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); epoch = c.info("cluster_my_epoch")
         until(lambda: b.nodes()[c.id()]["epoch"] == int(epoch), 10); os.rmdir(c.dir + "/nodes.conf")
