@@ -10,6 +10,7 @@ Compatible with Redis 7.2 and Valkey 8 as clients see them, and with [most of wh
 |---|---|
 | JavaScript | ioredis, redis (node-redis), @upstash/redis, BullMQ, Bun's built-in client |
 | Python | redis-py, RQ, Celery |
+| Python, vectors and agents | langchain-redis, langchain-community, langgraph-checkpoint-redis, llama-index-vector-stores-redis, redisvl, redis-om |
 | Go | go-redis |
 | Ruby | redis-rb, Sidekiq |
 | PHP | phpredis, Predis |
@@ -66,7 +67,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 | **Cluster** | The same settings, commands and protocol between the servers, so both kinds can be in one cluster. A Valkey cannot be the replica of a BloodKV, only the other way round. Not there: `CLUSTER MIGRATESLOTS` and what belongs to it, `CLUSTERSCAN`. [What else is different](cluster.md#what-is-different) |
 | **`MIGRATE`** | Everywhere but in `MULTI` and scripts. |
 | **TLS** | The same settings and commands. Only TLS 1.2 and 1.3. [More](tls.md). |
-| **Modules** | None can be loaded. JSON documents, vector sets and what RedisBloom has are built in: [Bloom and cuckoo filters, counts, top lists, t-digests](building-blocks.md#have-i-seen-this-before), [time series](time-series.md) and [search](search.md), with [some differences](#search). `MODULE LIST` is empty. |
+| **Modules** | None can be loaded. JSON documents, vector sets and what RedisBloom has are built in: [Bloom and cuckoo filters, counts, top lists, t-digests](building-blocks.md#have-i-seen-this-before), [time series](time-series.md) and [search](search.md), with [some differences](#search). `MODULE LIST`, `HELLO` and `INFO modules` name them, as some programs do not start otherwise: `search` 2.10.34, `ReJSON` 2.8.19, `bf` 2.8.24, `timeseries` 1.12.17 and `vectorset` 1. But for the last one, these are versions for Redis 7.4, so that no program expects what came with Redis 8, such as `FT.HYBRID`. |
 | **Filters and estimates** | The same answers as RedisBloom, down to its false positives, and the same bytes in `BF.SCANDUMP`, `CF.SCANDUMP` and in .rdb files. Smaller limits: 2 GB for a value, 65,536 rows for `CMS` and `TOPK`, 1,000,000 for the `COMPRESSION` of a t-digest. With `maxmemory`, one that would not fit is refused. The `bf-*` and `cf-*` settings are not there; their defaults apply. Filters written by RedisBloom 1 cannot be read. |
 | **Time series** | The same answers as RedisTimeSeries 8.12, and the same bytes in .rdb files. Labels and rules work in every database, not only in the first one, and after `SWAPDB`, too. A reply can have 4,194,304 buckets with nothing in them (`EMPTY`), and `GROUPBY`, `TS.NRANGE` and `TS.NREVRANGE` can put 32 million samples together; beyond that there is an error. As in Redis, `DUMP` leaves out the rules. The settings `ts-num-threads`, `ts-libmr-protocol` and `ts-topology-events` are not there. |
 | **JSON paths** | Filters know `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~`, `&&`, `\|\|`, `!` and parentheses. What Redis 8 has added to them is not there: `in`, `size` and the like, arithmetic, and functions such as `length()`. |
@@ -84,7 +85,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 
 | | |
 |---|---|
-| **Not there** | `FT.HYBRID`; shapes (`GEOSHAPE`); synonyms, dictionaries, spelling and suggestions (`FT.SYN*`, `FT.DICT*`, `FT.SPELLCHECK`, `FT.SUG*`); `FT.PROFILE`; `HIGHLIGHT` and `SUMMARIZE`; `PHONETIC`, `FILTER` and `TEMPORARY` in `FT.CREATE`; `EXPLAINSCORE`; `WITHCURSOR` in `FT.SEARCH`; `HLL` and `HLL_SUM` (`COUNT_DISTINCTISH` is there and exact); `matched_terms()`. They give an error that says so. |
+| **Not there** | `FT.HYBRID`; shapes (`GEOSHAPE`); synonyms, dictionaries, spelling and suggestions (`FT.SYN*`, `FT.DICT*`, `FT.SPELLCHECK`, `FT.SUG*`); `FT.PROFILE`; `HIGHLIGHT` and `SUMMARIZE`; `PHONETIC`, `FILTER` and `TEMPORARY` in `FT.CREATE`; `EXPLAINSCORE`; `WITHCURSOR` in `FT.SEARCH`; `HLL` and `HLL_SUM` (`COUNT_DISTINCTISH` is there and exact); `matched_terms()`. They give an error that says so. Of redisvl, `HybridQuery` needs `FT.HYBRID`; `AggregateHybridQuery` works. |
 | **Query language** | Always dialect 2. `DIALECT` 1, 3 and 4 are accepted and change nothing. |
 | **Languages** | Any can be given, but only English words are reduced to their stem. |
 | **Scores** | `BM25STD`, which is the default, `BM25STD.TANH`, `BM25STD.NORM` and `DOCSCORE`. `TFIDF` and the others can only be named in an `FT.AGGREGATE` without scores, as redis-py always does. With a pattern such as `lam*`, a document counts one of its words that fit, and it need not be the one RediSearch takes. |

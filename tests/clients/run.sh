@@ -61,7 +61,9 @@ need() { command -v "$1" > /dev/null || { echo "$1 is not installed"; return 3; 
 each() { for f in "$@"; do timeout 120 $run "$f" || return 1; done; }
 in_node() { need node && { [ -d node_modules ] || npm install --silent --no-audit --no-fund; } && run=node each ioredis.mjs redis.mjs upstash.mjs mcp.mjs bullmq.mjs && watched node watched.mjs && clustered node clustered.mjs; }
 in_bun() { need bun && { [ -d node_modules ] || bun install --silent; } && run="bun run" each ioredis.mjs redis.mjs upstash.mjs && timeout 60 bun run native.mjs; }
-in_python() { need python3 && { [ -d venv ] || { python3 -m venv venv && venv/bin/pip install -q -r requirements.txt; }; } && run=venv/bin/python each redis_py.py queues.py && watched venv/bin/python watched.py && clustered venv/bin/python clustered.py; }
+with() { [ -d "$1" ] || { python3 -m venv "$1" && "$1/bin/pip" install -q -r "$2"; }; }
+# What searches has its own redis-py, so that the newest one is tested above, whatever the others get along with.
+in_python() { need python3 && with venv requirements.txt && with search search.txt && with asking asking.txt && run=venv/bin/python each redis_py.py queues.py && run=search/bin/python each search.py && run=asking/bin/python each asking.py && watched venv/bin/python watched.py && clustered venv/bin/python clustered.py; }
 in_go() { need go && { [ -f go.sum ] || go mod tidy > setup.txt 2>&1 || { tail setup.txt; return 1; }; } && go build -o check . && timeout 120 ./check && watched ./check watched && clustered ./check clustered; }
 in_ruby() { need bundle && export BUNDLE_PATH=$PWD/gems && { [ -f Gemfile.lock ] || bundle install --quiet; } && timeout 120 bundle exec ruby check.rb && watched bundle exec ruby watched.rb; }
 in_php() { need composer && { [ -d vendor ] || composer install -q --no-interaction; } && timeout 120 php check.php; }
@@ -91,5 +93,5 @@ one() {
   printf '%-7s %-7s %3ss  %s\n' "$how" "$1" $((SECONDS - from)) "$(if [ $how = FAILED ]; then echo "$out" | tail -40; else echo "$out" | grep 'checks$\|installed$\|built-in' | paste -sd'|' | sed 's/|/, /g'; fi)"
   [ $how != FAILED ]
 }
-export -f one need each free group disband watched clustered; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
+export -f one need each with free group disband watched clustered; for l in node bun python go ruby php java rust c shell; do export -f "in_$l"; done; export here bin work
 printf '%s\n' "${langs[@]}" | xargs -P "${JOBS:-4}" -I{} bash -c 'one {}' || { echo "some clients failed"; exit 1; }
