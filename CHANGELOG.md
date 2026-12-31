@@ -1,5 +1,20 @@
 # Changes
 
+## Not released yet
+
+- **Look into a Redis or Valkey that is there.** `bloodkv open redis://...` shows in the browser what is in it, and `bloodkv open dump.rdb` what is in a file: as a copy in memory, read only, that follows every change and is gone when you end it. [How, and what it costs](docs/open.md)
+- **The page finds the kinds of keys in their names** (`user:*`, `user:*:cart`), counts them exactly, and shows for each its type, its memory and how many run out. For a copy of a Redis this comes first, with a line that says of what it is a copy and since when.
+- **The dashboard shows tables:** the columns with their types and the rows, now and at every moment of the timeline, and opens them in SQL with one click. The timeline says what became of a table ("made with 3 columns", "2 rows more") instead of showing raw bytes. A set of vectors lists its members with their attributes.
+- **A misspelt setting in a config file is an error now,** as on the command line: the server names the file, the line and the setting that was probably meant, shows all such lines at once, and does not start. A file with such a mistake that started until now has to be corrected. Names that are not close to any setting, as in files for other programs or newer versions, get a line of their own, and the server starts. Settings that only Redis or Valkey use stay together on one line. `backup`, `restore`, `check`, `rewind` and `export` say the same about the file given with `--config`, and go on.
+- **`FT.SUGADD`, `FT.SUGGET`, `FT.SUGDEL` and `FT.SUGLEN`:** suggestions while somebody types, with the same scores as Redis, also with a typo (`FUZZY`). Such keys come over from Redis and go back.
+- **`MODULE LIST`, `HELLO` and `INFO modules` name what is built in:** search, JSON, filters, time series and vector sets. The Redis stores of LangChain (langchain-community) and LlamaIndex, and older versions of redisvl, which did not start without that, work now. The versions are those for Redis 7.4, so that no program expects what only Redis 8 has.
+- The dashboard opens when the disk is full, and for users who may not `PING`: the red line stays at the top until it is over, and everything that reads works below it. A user who lacks another right (`INFO`, `SCAN`, `CONFIG GET` and so on) sees the rest, and which one is missing.
+- The console in the browser shows answers to `SQL` as a table, knows `HELP`, and says where the database is chosen when one types `SELECT`. In the page without a server, `MULTI` only takes what is typed, and `WATCH` works.
+- `/metrics` now tells whether the disk can be written: `bloodkv_aof_last_write_ok`, `bloodkv_aof_last_rewrite_ok` and `bloodkv_rdb_last_save_ok` are 1 or 0. The role and `maxmemory_policy` are there as `bloodkv_instance_info`, and the time commands take as `bloodkv_commands_latency_seconds`. An error from a script with a colon in its first word no longer makes the page unreadable for Prometheus.
+- `INFO` and `/metrics` now say on a Mac, too, how much memory and processor time the server takes. On ARM machines with memory pages of 16 or 64 KB, such as a Raspberry Pi 5, the memory is no longer shown too small. And the numbers are there from the first client on, not only after a second.
+- An option that does not exist is called that by every tool, with the closest one that does, instead of "needs a value". `bloodkv --help` is in order, and `bloodkv -p` names `--port`. `bloodkv sql --url` works as its help says. Commands that are only for the log are no longer in `COMMAND LIST`, `COMMAND COUNT`, `help` and the suggestions; `TDIGEST._READ_ADD` is refused for clients, and `TABLE._MAKE` does not take a table whose columns cannot be read.
+- A command that waits in vain (`BLPOP`, `XREAD BLOCK`, `WAIT` and so on) is counted in `INFO commandstats` before it is answered, not a moment later.
+
 ## 0.1.1
 
 - **Scripts that calculate are two to ten times as fast as before.** A loop over three million numbers takes 17 ms instead of 86, and 300,000 `INCR` in one script a little over half the time. [Next to Redis and Valkey](docs/speed.md#where-it-is-slower)
