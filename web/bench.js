@@ -571,18 +571,21 @@ function show_origin(i) {
   $("origin").hidden = false;
 }
 function clock_of(ms) { const d = new Date(ms), t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }); return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString()} ${t}`; }
-/** A time as `as_of` takes it, in ms. */
+/** A time as `as_of` takes it, in ms: the same forms as the server knows, for which one without a zone is UTC. What it does not know is NaN. */
 function moment_of(t) {
-  const back = /^-(\d+(?:\.\d+)?)\s*(ms|s|m|h|d|w)$/i.exec(t);
-  if (back) return Date.now() - Number(back[1]) * { ms: 1, s: 1000, m: 60000, h: 3600000, d: 86400000, w: 604800000 }[back[2].toLowerCase()];
-  return /^\d{11,}(-\d+)?$/.test(t) ? Number(t.split("-")[0]) : Date.parse(t);
+  const back = /^-(\d+)(ms|s|m|h|d|)$/.exec(t); if (back) return Date.now() - Number(back[1]) * { ms: 1, "": 1000, s: 1000, m: 60000, h: 3600000, d: 86400000 }[back[2]];
+  if (/^\d+-\d+$/.test(t)) return Number(t.split("-")[0]);
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t) * (Number(t) > 1e11 ? 1 : 1000);
+  const day = /^(\d{4}-\d\d-\d\d).(\d\d:\d\d:\d\d(?:\.\d+)?)(z|[+-]\d\d:\d\d)?$/i.exec(t);
+  return day ? Date.parse(`${day[1]}T${day[2]}${day[3] || "Z"}`.toUpperCase()) : NaN;
 }
 /** Redis does not keep what was. An empty answer about the time before the copy would be wrong. */
 function not_known(...times) {
   const since = bench.copy?.since;
   return since && times.some((t) => t && moment_of(String(t)) < since) ? `Not known: this copy begins at ${clock_of(since)}, and what was before is not in it.` : "";
 }
-const AS_OF = /\bas_?of\b\s*(?::=|=>|=)?\s*'([^']+)'/gi;
+/** The times in a question. Comments and texts are read as well, so that nothing inside of them counts. */
+const AS_OF = /--[^\n]*|\/\*[\s\S]*?\*\/|"[^"]*"|\bas_of\s*(?::=|=>|=)\s*'([^']+)'|'[^']*'/gi;
 /** The times that can be chosen, and which of them are known. */
 function thens() {
   const s = $("b-then"), since = bench.copy?.since; if (!since) return;

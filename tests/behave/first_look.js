@@ -12,7 +12,7 @@ const redis = (...cmds) => new Promise((yes, no) => {
 });
 
 (async () => {
-  const b = await chromium.launch(), p = await b.newPage({ viewport: { width: 1280, height: 800 } }), wrong = []; page = p; p.setDefaultTimeout(10000);
+  const b = await chromium.launch(), p = await b.newPage({ viewport: { width: 1280, height: 800 }, timezoneId: "America/New_York" }), wrong = []; page = p; p.setDefaultTimeout(10000);
   const rules = (await fetch(at + "/")).headers.get("content-security-policy");
   // WEB=web tries the files of a folder without building the server again.
   await p.route((u) => (process.env.WEB && (/\.(js|css|lz)$/.test(u.pathname) || u.pathname === "/")) || (fields && u.pathname === "/bench.js"), async (r) => {
@@ -72,6 +72,11 @@ const redis = (...cmds) => new Promise((yes, no) => {
   // ---- what was before is not known ----
   await p.locator("#b-tabs .pick").nth(1).click(); await p.fill("#b-text", "SELECT count(*) FROM hashes('user:*', as_of = '-1h')"); await p.press("#b-text", "Control+Enter");
   await p.locator("#b-got", { hasText: "Not known: this copy begins at" }).waitFor(); checks.push("for a time before the copy it says that this is not known");
+  // The server reads a time without a zone as UTC. The browser is in New York here.
+  const known = (list) => p.evaluate((v) => v.map((x) => !not_known(x)), list), s = await p.evaluate(() => bench.copy.since), forms = (ms) => { const d = new Date(ms).toISOString(), ny = new Date(ms - 18000000).toISOString().slice(0, 19); return [d, d.slice(0, 19), d.slice(0, 19).replace("T", " "), ny + "-05:00", String(ms), `${ms}-0`, String(Math.floor(ms / 1000)), (ms / 1000).toFixed(3)]; };
+  eq([await known(forms(s - 5000)), await known(forms(s + 2000))], [Array(8).fill(false), Array(8).fill(true)], "however the time is written");
+  eq(await known(["-1h", "-3000", "-1d", "-3600s", "-0s", "-1ms", ""]), [false, false, false, false, true, true, true], "or how long ago it was");
+  eq(await p.evaluate(async () => { const v = []; for (const q of ["SELECT 1 AS a -- as_of = '-1h'", "SELECT 'as_of = ''-1h''' AS a", "SELECT 1 AS a FROM keys('*', As_Of := '-1h')"]) v.push(await sql(q).then(() => "asked", (e) => e.message.slice(0, 9))); return v; }), ["asked", "asked", "Not known"], "a comment or a text about it does not count");
   await p.focus("#b-then"); eq(await p.evaluate(() => { const o = [...document.querySelector("#b-then").options].find((o) => o.value === "-1d"); return [o.disabled, /not known/.test(o.textContent)]; }), [true, true], "also in the list of times");
   await p.selectOption("#b-then", { index: await p.evaluate(() => document.querySelector("#b-then").options.length - 1) }); await p.fill("#b-text", "SELECT count(*) AS n FROM hashes('user:*') WHERE plan = 'gold'"); await p.press("#b-text", "Control+Enter"); await state("1 row"); await soon(() => column(0), ["0"], "and what was when it was opened can be asked for");
   await p.click('nav a[href="#keys"]'); await p.fill("#pattern", "queue"); await p.press("#pattern", "Enter"); await p.locator("#list button", { hasText: "queue" }).click(); await p.locator("#view .past", { hasText: "What was before" }).waitFor();
