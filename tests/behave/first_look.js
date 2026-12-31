@@ -88,6 +88,7 @@ const redis = (...cmds) => new Promise((yes, no) => {
   await p.click('nav a[href="#sql"]'); await p.locator("#b-tabs .pick").first().click(); eq((await kind("user:*"))[2], "300 keys", "and what it had is still there");
 
   await p.setViewportSize({ width: 360, height: 760 }); await p.waitForTimeout(200); eq(await p.evaluate(() => [document.documentElement.scrollWidth <= innerWidth, document.querySelector("#b-kinds").scrollWidth <= innerWidth]), [true, true], "it fits a phone");
+  eq(await p.evaluate(() => new Set([...document.querySelectorAll("#b-kinds .k-bar")].filter((x) => x.tagName === "TD").map((x) => Math.round(x.getBoundingClientRect().width))).size), 1, "and its bars have one scale");
   if (shots) await p.screenshot({ path: shots + "/phone.png" });
   eq(wrong, [], "the browser has nothing to complain about");
   await b.close(); console.log(`first_look.js: ok, ${checks.length} checks`);
