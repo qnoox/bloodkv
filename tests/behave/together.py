@@ -136,6 +136,23 @@ def test_events_come_in_the_order_of_what_happened(r):
     r.call("CONFIG", "SET", "notify-keyspace-events", "")
 
 
+def test_who_waits_for_streams_hears_of_a_wrong_key_only_when_something_comes(r):
+    w = beside(r)
+    r.call("XGROUP", "CREATE", "s2", "g", "$", "MKSTREAM")
+    for touch in ["XGROUP", "CREATECONSUMER", "s2", "g", "a"], ["XREADGROUP", "GROUP", "g", "b", "STREAMS", "s2", ">"], ["XGROUP", "CREATE", "s2", "h", "$"]:
+        r.call("DEL", "s1")
+        w.send("XREAD", "BLOCK", 0, "STREAMS", "s1", "s2", "$", "$")
+        until(lambda: b"blocked_clients:1" in r.call("INFO", "clients"))
+        r.call("SET", "s1", "no stream"); r.call(*touch)
+        eq(b"blocked_clients:1" in r.call("INFO", "clients"), True)
+        r.call("XADD", "s2", "*", "f", "v")
+        eq(str(w.read()), "WRONGTYPE Operation against a key holding the wrong kind of value")
+        r.call("DEL", "s1"); w.send("XREAD", "BLOCK", 0, "STREAMS", "s1", "s2", "$", "$")
+        until(lambda: b"blocked_clients:1" in r.call("INFO", "clients"))
+        r.call("XADD", "s2", "*", "f", "w")
+        eq([(k, [v for _, v in es]) for k, es in w.read()], [(b"s2", [[b"f", b"w"]])])
+
+
 def test_the_first_list_named_is_served_first(r):
     w = beside(r)
     for a, b in (("one", "two"), ("two", "one")):

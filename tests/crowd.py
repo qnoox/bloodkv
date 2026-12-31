@@ -254,7 +254,10 @@ def act(steps, at):
             if a == b and p == q and not quiet and not (short and p[i] and "b" in p[i]["flags"]): break
             if time.time() > end:
                 if p == q and not quiet and all(x[0] == y[0] and unsaid(x[1], u[1], k in changing) == unsaid(y[1], v[1], k in changing) for k, (x, y, u, v) in enumerate(zip(a, b, *before))): break
-                if any("b" in q[k]["flags"] and "b" not in p[k]["flags"] and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
+                if any("b" in q[k]["flags"] and ("b" not in p[k]["flags"] or len(a[k][1]) > len(b[k][1])) and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
+                # SWAPDB brings several keys at once. Which of them is looked at first is a matter of luck, with Valkey as well, and
+                # with it who gets what, when somebody waits for more than one.
+                if len(waits) > 1 and ["SWAPDB", 0, 1] in cmds and any(len({x for c in asked.get(k, []) for x in c[1:] if isinstance(x, str) and len(x) == 2 and x[0] in "lzx"}) > 1 for k in waits): return None
                 why = [] if not quiet else ["client %d hears nothing, and does not wait for anything" % i]
                 for k in range(CLIENTS):
                     if a[k] != b[k]:
