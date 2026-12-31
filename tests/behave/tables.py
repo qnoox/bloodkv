@@ -19,6 +19,15 @@ def table(r):
 def ask(c, q, *params): return table(c.call("SQL", q, *params))
 
 
+def seal(d):
+    """The checksum behind what DUMP gives."""
+    c = 0
+    for b in d:
+        c ^= b
+        for _ in range(8): c = (c >> 1) ^ (0x95ac9329ac4bc9b5 if c & 1 else 0)
+    return d + c.to_bytes(8, "little")
+
+
 def safe(c): eq(c.call("WAITAOF", 1, 0, 5000)[0], 1)
 
 
@@ -316,12 +325,38 @@ def test_garbage():
             c.call("RESTORE", "g", 0, bytes(x[:g.randrange(len(x))] if i % 5 == 0 else x), "REPLACE")
         # Blobs with a right checksum around them, but nonsense inside.
         for i in range(200):
-            head = b"1 3 0,1,2\nCREATE TABLE t(a INTEGER, b VARCHAR, c DOUBLE);"
+            good = head = b"1 3 0,1,2\nCREATE TABLE t(a INTEGER, b VARCHAR, c DOUBLE);"
             blob = g.choice((b"BKS\x01", b"PAR1", b"")) + bytes(g.randrange(256) for _ in range(g.randrange(60))) + g.choice((b"", b"PAR1"))
             if i % 3 == 0: head = g.choice((b"", b"1 1 0\n", b"1 9 0,0,0\nCREATE TABLE t(a INT);", b"\xff\xfe", b"1 1 0\nDROP TABLE sales;", b"1 1 0\nCREATE TABLE t AS SELECT 1;", b"1 99999999999999999999 0\nCREATE TABLE t(a INT);", head[:-1]))
             c.call("TABLE._MAKE", "g", "ANY", head, g.choice((1, 5, 2048, 1048576)), blob)
+            if head != good:
+                # Some of these are turned away by now, so they come the other way, too.
+                eq(c.call("TABLE._MAKE", "g", "ANY", good, g.choice((1, 5, 2048, 1048576)), blob), 1)
+                d = c.call("DUMP", "g"); at = d.index(good); eq(d[at - 1], len(good))
+                eq(c.call("RESTORE", "g", 0, seal(d[:at - 1] + bytes([len(head)]) + head + d[at + len(good):-8]), "REPLACE"), "OK")
             for q in ("SELECT * FROM g", "SELECT count(*) FROM g", "UPDATE g SET a = 1", "INSERT INTO g VALUES (1, 'x', 1)", "SHOW TABLES", "ALTER TABLE g ADD COLUMN z INT DEFAULT 1", "DELETE FROM g WHERE a = 1"): c.call("SQL", q)
         eq(ask(c, "SELECT count(*) FROM sales"), [[20003]]); eq(c.call("PING"), "PONG")
+
+
+def test_what_no_table_is_made_of():
+    """`bloodkv sql` tells a server about tables with commands that anybody could send. A head that nobody can read makes no table."""
+    good = b"1 1 0\nCREATE TABLE t(a INTEGER);"
+    with Server() as s:
+        c = s.conn(True)
+        for bad in ("nonsense", "", b"\xff", "1 1 0", "1 1 0\nnonsense", "2 1 0\nCREATE TABLE t(a INTEGER);", "1 1 0,0\nCREATE TABLE t(a INTEGER);", "1 x 0\nCREATE TABLE t(a INTEGER);"):
+            fails(c.call("TABLE._MAKE", "t", "ANY", bad), "ERR this says nothing about columns")
+            fails(c.call("EVAL", "return redis.call('TABLE._MAKE', KEYS[1], 'NX', ARGV[1])", 1, "t", bad), "ERR this says nothing about columns")
+        eq(c.call("EXISTS", "t"), 0)
+        eq(c.call("TABLE._MAKE", "t", "NX", good), 1); eq(ask(c, "SELECT * FROM t"), [])
+        ask(c, "INSERT INTO t VALUES (1)"); one = c.call("DUMP", "t")
+        # Wherever the head is: behind what is cut, and behind what looks like one.
+        for more in (("HEAD", "x"), ("OF", 1, 2, "HEAD", "x"), ("CUT", 0, 1, 5, 1, 1, "HEAD", "HEAD", "x"), ("ADD", 1, 1, "HEAD", "HEAD", "x")):
+            fails(c.call("TABLE._CHANGE", "t", 7, *more), "ERR this says nothing about columns")
+        for more in (("ADD", 1, 1, "HEAD"), ("CUT", 0, 1, 5, 1, 1, "HEAD"), ("HEAD", good)): eq(c.call("TABLE._CHANGE", "t", 7, *more), 0)
+        for more in (("HEAD",), ("OF",), ("OF", 1), ("CUT", 0), ("CUT", 0, 1, 5, 2**64 - 1), ("CUT", 0, 1, 5, 2**63, "HEAD", "x"), ("ADD",), ("ADD", 2**64 - 1), ("ADD", -1, "HEAD", "x"), ("x", "HEAD", "x")):
+            fails(c.call("TABLE._CHANGE", "t", 7, *more), "ERR syntax")
+        eq(c.call("DUMP", "t"), one); eq(ask(c, "SELECT * FROM t"), [[1]]); ask(c, "DROP TABLE t"); eq(c.call("EXISTS", "t"), 0)
+        c.call("MULTI"); fails(c.call("TABLE._MAKE", "t", "ANY", "nonsense"), "ERR this says"); fails(c.call("EXEC"), "EXECABORT")
 
 
 def test_large():

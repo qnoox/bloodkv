@@ -17,6 +17,58 @@ def test_help_and_version():
     for tool in ("cli", "sql", "open", "bench"): assert run(tool, "--help").startswith(b"bloodkv " + tool.encode()), tool
 
 
+def test_help_in_its_order():
+    """First what there is, then what the words in it mean, and that once."""
+    t = run("--help").decode()
+    tools = [t.index("\n  bloodkv " + x) for x in ("[config-file]", "sentinel", "cli", "sql", "open", "bench", "check", "rewind", "export", "backup DEST", "backup --list", "restore")]
+    eq(tools, sorted(tools))
+    for x in ("DIR is ", "A TIME is ", "A DESTINATION is ", "the main key"): eq(t.count(x), 1); assert t.index(x) > tools[-1], x
+
+
+def wrong(*args):
+    """What a tool complains about."""
+    p = subprocess.run([BIN, *map(str, args)], input=b"", capture_output=True, timeout=60)
+    assert p.returncode == 1 and p.stdout == b"" and p.stderr.startswith(b"bloodkv: "), (args, p)
+    return p.stderr[9:].decode().rstrip("\n")
+
+
+def test_wrong_options():
+    """An option that does not exist is that, whatever stands behind it, and whichever tool it is."""
+    for tool in ("cli", "sql", "bench", "check", "rewind", "export", "backup", "restore"):
+        for a in (["--wombat"], ["--wombat", "1"], ["--wombat=secret"]): eq(wrong(tool, *a), "there is no option --wombat, see bloodkv %s --help" % tool)
+        eq(wrong(tool, "-p" if tool in ("cli", "sql", "bench") else "--dir"), "%s needs a value" % ("-p" if tool in ("cli", "sql", "bench") else "--dir"))
+    for tool, typed, meant in (("cli", "--scan", None), ("cli", "-z", None), ("cli", "--cacrt", "cacert"), ("cli", "-port", "port"), ("cli", "--port=7000", "port"), ("cli", "--aliv", "alive"),
+                               ("sql", "--jsno", "json"), ("sql", "--opne", "open"), ("bench", "--thread", "threads"), ("bench", "--inscure", "insecure"), ("bench", "--tsl", "tls"), ("bench", "--alive", None),
+                               ("check", "--dri", "dir"), ("check", "--at", None), ("rewind", "--too", "to"), ("export", "--module", "modules"), ("check", "--encryption-key-fil", "encryption-key-file"),
+                               ("backup", "--onec", "once"), ("backup", "--intervall", "interval"), ("restore", "--att", "at"), ("restore", "--s3-regoin", "s3-region")):
+        for a in ([typed], [typed, "1"]): eq(wrong(tool, *a), "there is no option %s, %s" % (typed.split("=")[0], "did you mean --%s?" % meant if meant else "see bloodkv %s --help" % tool))
+    eq(wrong("backup", "--at"), "there is no option --at here: `bloodkv restore` has it")
+    eq(wrong("restore", "x", "y", "--once"), "there is no option --once here: `bloodkv backup` has it")
+    eq(wrong("bench", "nonsense"), "what is 'nonsense'?"); eq(wrong("bench", "-n", "x"), "-n takes a number above 0")
+    eq(wrong("check", "x", "--help"), "--help comes first: bloodkv check --help")
+    # Everything that the help names is there.
+    for tool in ("cli", "sql", "bench"):
+        for o in set(re.findall(r"(?<![\w-])--?[\w-]+", run(tool, "--help").decode())) - {"--help", "-"}:
+            p = subprocess.run([BIN, tool, o], input=b"", capture_output=True, timeout=60)
+            assert b"there is no option" not in p.stderr, (tool, o, p.stderr)
+    # The server has settings, and no short names for them.
+    eq(wrong("-p", 7000), "expected --setting, got '-p', did you mean --port?"); eq(wrong("-prot", 7000), "expected --setting, got '-prot', did you mean --port?"); eq(wrong("open", "-p", 7000), "expected --setting, got '-p', did you mean --port?")
+    eq(wrong("-z"), "expected --setting, got '-z'")
+
+
+def test_right_options():
+    with Server() as s:
+        c = s.client(); c.call("SET", "k", "v")
+        for a in (["-p", s.port], ["--port", s.port, "-h", "127.0.0.1"], ["--url", "redis://127.0.0.1:%d/0" % s.port], ["-u", "redis://127.0.0.1:%d" % s.port, "-2", "--raw"], ["-3", "--host", "127.0.0.1", "-p", s.port]):
+            eq(run("cli", *a, "GET", "k"), b"v\n"); eq(run("cli", *a, "-n", 1, "DBSIZE"), b"0\n")
+            eq(run("sql", *a, "--csv", "SELECT key FROM keys()"), b"key\nk\n")
+            assert b"/s " in run("bench", *a, "-n", 200, "-c", 2, "-r", 10, "-t", "ping")
+        eq(run("sql", "SELECT $1 AS x", "--csv", "--nothing", "-p", s.port).split(b"\n")[1], b"--nothing")  # behind the question, everything else is a value
+        d = tempfile.mkdtemp(prefix="bloodkv-test-"); os.mkdir(d + "/b")
+        for a in (["check", "--dir", s.dir], ["check", "--dir=" + s.dir], ["export", "--modules", d + "/x.rdb", "--dir", s.dir], ["backup", d + "/b", "--dir", s.dir, "--once", "--keep", "3", "--interval=5"], ["backup", "--list", d + "/b"], ["restore", d + "/b", d + "/r"]): run(*a)
+        shutil.rmtree(d)
+
+
 def test_where_what_it_says_goes():
     s = Server("--logfile", "logs/kv.log", "--pidfile", "kv.pid")
     try:
@@ -108,7 +160,7 @@ class Terminal:
         while text not in self.seen:
             assert time.time() < end and select.select([self.fd], [], [], 5)[0], "no %r in %r" % (text, self.seen)
             self.seen += re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", os.read(self.fd, 65536).decode("utf-8", "replace"))
-        self.seen = self.seen.split(text, 1)[1]
+        self.gone, self.seen = self.seen.split(text, 1)
 
     def type(self, text): os.write(self.fd, text.encode())
 
@@ -149,8 +201,10 @@ def test_the_prompt():
         t.type("incr l\r"); t.until("(error) WRONGTYPE")
         t.type("help zadd\r"); t.until("ZADD key"); t.until("sorted set")
         t.type("help client id\r"); t.until("CLIENT ID")
-        t.type("help\r"); t.until("asof")
+        t.type("help\r"); t.until("asof"); all = t.gone; t.until(ps); all += t.gone; assert "tdigest.add" in all and not re.search("_seeded|_read_add|ts._with|table._", all), all
         t.type("json.\t\t"); t.until("json.arrappend"); t.type("\x15")
+        t.type("table.\t\tx\r"); t.until("ERR unknown command 'table.x'")  # nothing to suggest
+        t.type("help tdigest._read_add\r"); t.until("The log says it this way")  # but whoever has met it can ask
         t.type("select 2\r"); t.until("127.0.0.1:%d[2]> " % s.port)
         t.type("dbsize\r"); t.until("(integer) 0")
         t.type("set 'open\r"); t.until("quote stays open")
@@ -161,6 +215,22 @@ def test_the_prompt():
         t = Terminal("cli", "-p", s.port); t.until(ps); t.type("\x04"); eq(t.end(), 0)
         t = Terminal("cli", "-p", s.port, "subscribe", "news"); t.until('"subscribe"'); s.client().call("publish", "news", "hello"); t.until('"hello"')
         os.close(t.fd); os.kill(t.pid, 9); os.waitpid(t.pid, 0)
+
+
+def test_commands_only_for_the_log():
+    """No list has them, but who asks for one by its name gets an answer."""
+    inner = [b"topk._add_seeded", b"topk._incrby_seeded", b"tdigest._read_add", b"ts._with", b"table._make", b"table._change"]
+    with Server() as s:
+        c = s.client(); names = [n for n in c.call("COMMAND", "LIST") if b"|" not in n]
+        eq(set(names) & set(inner), set()); eq(len(names), len(set(names)))
+        eq(c.call("COMMAND", "COUNT"), len(names)); eq([x[0] for x in c.call("COMMAND")], names); eq([x[0] for x in c.call("COMMAND", "INFO")], names); eq(c.call("COMMAND", "DOCS")[::2], names)
+        eq(c.call("COMMAND", "LIST", "FILTERBY", "PATTERN", "table.*"), []); assert b"ft._list" in names
+        eq([x[0] for x in c.call("COMMAND", "INFO", *inner)], inner); eq(c.call("COMMAND", "DOCS", *inner)[::2], inner)
+        # Whoever writes rules for users has to see them all.
+        assert set(inner[4:]) <= set(c.call("ACL", "CAT", "write"))
+        c.call("TDIGEST.CREATE", "d"); c.call("TDIGEST.ADD", "d", 1, 2)
+        for a in (("TDIGEST._READ_ADD", "d", 3), ("TS._WITH", "", 1, "k", "TS.ADD", "k", 1, 1)): rig.fails(c.call(*a), "ERR this command is only for the log")
+        eq(c.call("TDIGEST.MAX", "d"), b"2")
 
 
 def test_bench():

@@ -2,7 +2,7 @@
 
 Made by `tools/gen_docs.py` from the tables the server itself is built from. `COMMAND DOCS name` says the same, and so do the hints in `bloodkv cli` and the dashboard.
 
-429 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
+423 commands. A drop 🩸 marks those that neither Redis nor Valkey has.
 
 ## Strings
 
@@ -333,8 +333,6 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TOPK.COUNT** key item [item ...] | Returns about how often items were counted. Out of date: use TOPK.LIST with WITHCOUNT. |
 | **TOPK.LIST** key [WITHCOUNT] | Returns the most frequent items, the most frequent first. |
 | **TOPK.INFO** key | Returns the shape of a top-k list. |
-| **TOPK._ADD_SEEDED** key seed item [item ...] | TOPK.ADD with a given start of chance. This is how Redis tells its replicas what to do. |
-| **TOPK._INCRBY_SEEDED** key seed item increment [item increment ...] | TOPK.INCRBY with a given start of chance. This is how Redis tells its replicas what to do. |
 
 ## Quantiles and ranks
 
@@ -354,7 +352,6 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TDIGEST.BYREVRANK** key rank [rank ...] | Returns the numbers at these places, counted from the largest, about. |
 | **TDIGEST.TRIMMED_MEAN** key low_cut_quantile high_cut_quantile | Returns the mean of the numbers between two quantiles, about. |
 | **TDIGEST.INFO** key | Returns what is known about a t-digest. |
-| **TDIGEST._READ_ADD** key value [value ...] 🩸 | TDIGEST.ADD to a t-digest that was read before. The log says it this way, as reading sorts the numbers. |
 
 ## Time series
 
@@ -381,7 +378,6 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **TS.MREVRANGE** from to [LATEST] [FILTER_BY_TS timestamp ...] [FILTER_BY_VALUE min max] [WITHLABELS \| SELECTED_LABELS label ...] [EXCLUDEEMPTY] [COUNT n] [[ALIGN &lt;start \| end \| timestamp&gt;] AGGREGATION aggregator[,aggregator ...] bucket-ms [BUCKETTIMESTAMP &lt;start \| mid \| end&gt;] [EMPTY]] FILTER condition [condition ...] [GROUPBY label REDUCE reducer] | The same as TS.MRANGE, the newest first. |
 | **TS.QUERYINDEX** condition [condition ...] | Returns the names of all time series whose labels fit. |
 | **TS.QUERYLABELS** &lt;LABELS \| VALUES label&gt; [FILTER condition [condition ...]] | Returns the labels that time series have, or the values of one. |
-| **TS._WITH** settings numkeys key [key ...] command [argument ...] 🩸 | A command on time series together with all keys that it looked at. Only the log says it this way. |
 
 ## Search
 
@@ -447,8 +443,6 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 
 | Command | What it does |
 |---|---|
-| **TABLE._MAKE** key &lt;NX \| ANY&gt; head [rows part ...] 🩸 | A table with the parts that SQL has packed. Internal: this is what CREATE TABLE becomes in the log. |
-| **TABLE._CHANGE** key mark [OF count mark] [HEAD head] [CUT from count mark n [rows part ...] ...] [ADD n [rows part ...]] 🩸 | Puts parts of a table in the place of others or behind them, unless somebody has changed those in the meantime. Internal: this is what INSERT, UPDATE and DELETE become in the log. |
 | **SQL** query [value ...] 🩸 | Answers a question in SQL about keys, like SELECT * FROM hashes('user:*') WHERE age &gt; $1, and about files that the owner of the server allows. |
 
 ## Keys
@@ -572,3 +566,16 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 | **ACL** | A container for Access List Control commands. |
 | **CLUSTER** | A container for Cluster commands. |
 | **MODULE** | A container for module commands. |
+
+## Only in the log
+
+What some commands become in the log, and what `bloodkv sql` tells the server about tables. `HISTORY` and `MONITOR` may show them. `COMMAND LIST` leaves them out: for each of them there is one that people use.
+
+| Command | What it does |
+|---|---|
+| **TOPK._ADD_SEEDED** key seed item [item ...] | TOPK.ADD with a given start of chance. This is how Redis tells its replicas what to do. |
+| **TOPK._INCRBY_SEEDED** key seed item increment [item increment ...] | TOPK.INCRBY with a given start of chance. This is how Redis tells its replicas what to do. |
+| **TDIGEST._READ_ADD** key value [value ...] 🩸 | TDIGEST.ADD to a t-digest that was read before. The log says it this way, as reading sorts the numbers. |
+| **TS._WITH** settings numkeys key [key ...] command [argument ...] 🩸 | A command on time series together with all keys that it looked at. Only the log says it this way. |
+| **TABLE._MAKE** key &lt;NX \| ANY&gt; head [rows part ...] 🩸 | A table with the parts that SQL has packed. Internal: this is what CREATE TABLE becomes in the log. |
+| **TABLE._CHANGE** key mark [OF count mark] [HEAD head] [CUT from count mark n [rows part ...] ...] [ADD n [rows part ...]] 🩸 | Puts parts of a table in the place of others or behind them, unless somebody has changed those in the meantime. Internal: this is what INSERT, UPDATE and DELETE become in the log. |

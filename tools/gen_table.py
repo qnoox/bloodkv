@@ -1,4 +1,4 @@
-# name arity flags first last step group [scope]   -- scope: o one, m many, a all, s server, k special keys
+# name arity flags first last step group [scope]   -- scope: o one, m many, a all, s server, k special keys; flag l: only for the log, no list names it
 import os
 # subcommand:arity:flags, as for commands; @ is for a key right after the subcommand
 SUBS = """
@@ -325,8 +325,8 @@ topk.query -3 r 1 1 1 topk o
 topk.count -3 r 1 1 1 topk o
 topk.list -2 r 1 1 1 topk o
 topk.info 2 r 1 1 1 topk o
-topk._add_seeded -4 wd 1 1 1 topk o
-topk._incrby_seeded -5 wd 1 1 1 topk o
+topk._add_seeded -4 wdl 1 1 1 topk o
+topk._incrby_seeded -5 wdl 1 1 1 topk o
 tdigest.create -2 wd 1 1 1 tdigest o
 tdigest.reset 2 wd 1 1 1 tdigest o
 tdigest.add -3 wd 1 1 1 tdigest o
@@ -341,7 +341,7 @@ tdigest.byrank -3 r 1 1 1 tdigest o
 tdigest.byrevrank -3 r 1 1 1 tdigest o
 tdigest.trimmed_mean 4 r 1 1 1 tdigest o
 tdigest.info 2 r 1 1 1 tdigest o
-tdigest._read_add -3 wd 1 1 1 tdigest o
+tdigest._read_add -3 wdl 1 1 1 tdigest o
 ft.create -5 wd 0 0 0 search a
 ft._createifnx -5 wd 0 0 0 search a
 ft.alter -6 wd 0 0 0 search a
@@ -384,9 +384,9 @@ ts.mrange -4 r 0 0 0 timeseries a
 ts.mrevrange -4 r 0 0 0 timeseries a
 ts.queryindex -2 r 0 0 0 timeseries a
 ts.querylabels -2 r 0 0 0 timeseries a
-ts._with -5 wM 0 0 0 timeseries k
-table._make -4 wd 1 1 1 sql o
-table._change -4 wd 1 1 1 sql o
+ts._with -5 wMl 0 0 0 timeseries k
+table._make -4 wdl 1 1 1 sql o
+table._change -4 wdl 1 1 1 sql o
 ping -1 F 0 0 0 connection s
 echo 2 F 0 0 0 connection s
 hello -1 Fnx 0 0 0 connection s
@@ -451,7 +451,7 @@ readwrite 1 F 0 0 0 connection s
 asking 1 F 0 0 0 connection s
 module -2 an 0 0 0 server s
 """
-flag={'w':'W','r':'R','d':'OOM','a':'ADM','p':'PUB','n':'NOS','b':'BLK','F':'FAST','M':'MOV','x':'NOAUTH','v':'SCR'}
+flag={'w':'W','r':'R','d':'OOM','a':'ADM','p':'PUB','n':'NOS','b':'BLK','F':'FAST','M':'MOV','x':'NOAUTH','v':'SCR','l':'LOG'}
 scope={'o':'.One','m':'.Many','a':'.All','s':'.Server','k':'.Asks'}
 rows=[]
 for l in T.strip().splitlines():
@@ -474,6 +474,7 @@ out=['/// Every command: its name, how many arguments it takes, where its keys a
 'pub const MOV: u32 = 256 // keys depend on other arguments',
 'pub const NOAUTH: u32 = 512 // allowed before a password',
 'pub const SCR: u32 = 1024 // runs a script',
+'pub const LOG: u32 = 2048 // how the log says something: no list names it',
 '',
 '/// What a command locks. `Asks` finds its keys with `keys_of`.',
 '@derive(Copy, Eq) pub enum Scope { One, Many, All, Server, Asks }','',
@@ -520,6 +521,7 @@ out+=['    }','}','',
 '@derive(Copy) pub struct Spec { id: Cmd, name: Name, arity: i64, flags: u32, first: i64, last: i64, step: i64, topic: Topic, scope: Scope }','',
 f'pub const COMMANDS: u64 = {len(rows)}','',
 'pub fn spec(i: u64) -> Spec { TABLE[i] }','',
+'/// Whether people get to see a command where all are listed.','pub fn listed(i: u64) -> bool { (TABLE[i].flags & LOG) == 0 }','',
 'const TABLE: ['+f'Spec; {len(rows)}] = [']
 for n,v,ar,fs,a,b,c,g,s in rows:
     p=pack(n)
