@@ -62,7 +62,7 @@ usage:
   bloodkv sentinel config-file                    watch over others, and replace a primary that is gone
   bloodkv cli [-h HOST] [-p PORT] [command]       talk to one (cli --help)
   bloodkv sql [\"SELECT ...\"]                     ask about files, buckets and keys (sql --help)
-  bloodkv open [FILE]                             look at it in the browser (open --help)
+  bloodkv open [FILE | redis://HOST]              look at it in the browser (open --help)
   bloodkv bench [-p PORT] [-c 50] [-P 1]          measure one (bench --help)
 $TOOL_HELP
 $BACKUP_HELP
@@ -321,7 +321,7 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
     let n = if conf.threads > 0 { conf.threads } else { std.num.clamp(std.os.cpu_count(), 1, 64) }
     let shards = engine.parse_uint(table[find(table, "shards") ?? 0].val) ?? 64
 
-    let main_key = if sentinel { "" } else { key_env() }
+    let main_key = if sentinel { "" } else if welcome.guest.on() { welcome.guest.key.clone() } else { key_env() }
     if !sentinel { conf.keys.hold(main_key)? }
     // Listen first: a taken port should be the first thing to hear about.
     let doors: Vec<Door> = []
@@ -370,7 +370,7 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
         busy: std.sync.Atomic.new(0)
         kill: std.sync.Atomic.new(0)
         disk: Disk.new()
-        pair: Pair.new()
+        pair: Pair.new(welcome.guest)
         sentry: Sentry.new(sentinel, move known)
         circle: Circle.new(move mesh, move bus)
         ferry: Ferry.new()
@@ -425,8 +425,9 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
     // Whoever looks for it there finds it, too.
     if conf.log.len() > 0 && why.len() == 0 { for x in extras.strays { complain(x) } }
     if why.len() == 0 { why = accounts(srv, conf, extras.users) }
-    if conf.leader.len() > 0 {
-        std.sync.Mutex.with(srv.pair.goal) { mut g => g.host = conf.leader.clone(); g.port = conf.leader_port }
+    if conf.leader.len() > 0 || welcome.guest.on() {
+        let (host, port) = if welcome.guest.on() { (if welcome.guest.file.len() > 0 { welcome.guest.from.clone() } else { welcome.guest.host.clone() }, welcome.guest.port) } else { (conf.leader.clone(), conf.leader_port) }
+        std.sync.Mutex.with(srv.pair.goal) { mut g => g.host = host.clone(); g.port = port }
         std.sync.Atomic.store(srv.pair.stand, BEHIND, .SeqCst)
         std.sync.Atomic.store(srv.pair.since, clock.us() / 1000, .Relaxed)
         srv.db.follow()
@@ -447,17 +448,17 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
 
 /// From the first client to the last. Answers how many changes are lost, and why.
 fn serve_till_end(all: std.sync.Shared<Server>, srv: Server, conf: Conf, sentinel: bool, welcome: Welcome, lib: CipherLib, keys: store.Ring, n: u64, files: u64, log_file: u64) -> (u64, str) needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } {
-    say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}${if conf.tls.port > 0 { ", TLS port ${conf.tls.port}" } else { "" }}, $n threads, ${srv.db.shards()} shards. Server initialized")
+    let guest = welcome.guest.on()
+    if !guest { say("bloodkv $VERSION, PID: ${std.sys.Process.pid()}, port ${conf.port}${if conf.tls.port > 0 { ", TLS port ${conf.tls.port}" } else { "" }}, $n threads, ${srv.db.shards()} shards. Server initialized") }
     if sentinel && conf.outside().is_none() { say("other Sentinels on other machines cannot reach this one: give it a password with requirepass, or set protected-mode no if the network is safe") }
     if files < conf.maxclients + 256 { say("only $files files may be open at once, so not all ${conf.maxclients} clients that maxclients allows will fit${if std.os.windows() { "" } else { ": raise the limit with ulimit -n" }}") }
     let pidfile = if conf.pidfile.len() > 0 { placed(Cx.new(srv, 0), conf.pidfile) } else { "" }
     if pidfile.len() > 0 { try { write_whole(pidfile, "${std.sys.Process.pid()}\n")? } catch { std.sys.IoError { kind, .. } => complain("cannot write $pidfile: $kind") } }
     note_used(srv)
-    say("Ready to accept connections")
-    welcome.show()
+    if !guest { say("Ready to accept connections"); welcome.show() }
     // Before any thread starts, so that all of them leave these signals to us.
     let sigs: Vec<std.sys.SignalWatcher> = Vec.new_linear()
-    try { sigs.push_linear(std.sys.Signals.open(if std.os.windows() { [.Int, .Term, .Quit] } else { [.Int, .Term] })?) } catch { std.sys.IoError { .. } => {} }
+    try { sigs.push_linear(std.sys.Signals.open(if std.os.windows() { [.Int, .Term, .Quit] } else if guest { ends() } else { [.Int, .Term] })?) } catch { std.sys.IoError { .. } => {} }
     let how: u64 = 0
     scope {
         let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
@@ -487,7 +488,7 @@ fn serve_till_end(all: std.sync.Shared<Server>, srv: Server, conf: Conf, sentine
             let r: std.tasks.Task<(), std.tasks.NoError> = fork { resolver(srv) }
             slow.push_linear(move r)
         }
-        how = wait_for_end(srv, sigs)
+        how = wait_for_end(srv, sigs, welcome)
         // Who closes the window of a program gives it a few seconds. Windows ends it as soon as nobody waits for that
         // any more, so there the watching goes on until all is written.
         if !std.os.windows() { hang_up(mut sigs) }
@@ -531,12 +532,13 @@ fn serve_till_end(all: std.sync.Shared<Server>, srv: Server, conf: Conf, sentine
     }
     let left = if (how & Q_NOSAVE) != 0 { 0 } else { std.sync.Atomic.load(srv.disk.unsaved, .Acquire) }
     let why = fault(srv)
-    if left == 0 { say("bloodkv is now ready to exit, bye bye...") }
+    if left == 0 && !guest { say("bloodkv is now ready to exit, bye bye...") }
     sigs.drain_with { move w => let _ = try std.sys.Signals.close(move w) }
     close_all(srv)
     if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
     // The system takes back memory faster than we can give it, and somebody may wait for our end. Only `make tuned` needs the long way: what was counted is written at the end of it.
-    if left == 0 && std.sys.Env.var_non_empty("LLVM_PROFILE_FILE").is_none() { std.os.exit(0) }
+    let code = welcome.leave(srv)
+    if left == 0 && std.sys.Env.var_non_empty("LLVM_PROFILE_FILE").is_none() { std.os.exit(code) }
     (left, why)
 }
 
@@ -588,7 +590,7 @@ fn bring_back(srv: Server, conf: Conf) -> str needs { store.Files, std.sys.Clock
             st.blind = true
         }
     }
-    if conf.leader.len() > 0 { st.follow(srv.db, cx.clock.us(), true); srv.db.led(true) }
+    if conf.leader.len() > 0 || srv.pair.guest.on() { st.follow(srv.db, cx.clock.us(), true); srv.db.led(true) }
     if conf.persist {
         cx.tick()
         begin_log(srv, cx, mut st)
@@ -654,11 +656,14 @@ fn hang_up(mut sigs: Vec<std.sys.SignalWatcher>) needs { std.sys.Signals } {
 }
 
 /// Sits until a signal or SHUTDOWN, and until everything is safe. Answers how to stop.
-fn wait_for_end(srv: Server, sigs: Vec<std.sys.SignalWatcher>) -> u64 needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio } {
+fn wait_for_end(srv: Server, sigs: Vec<std.sys.SignalWatcher>, welcome: Welcome) -> u64 needs { std.sys.Signals, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let cx = Cx.new(srv, 0)
     let how: u64 = 0
+    let face = Ticker {}
     loop {
         how = asked(srv, mut cx, sigs)
+        // Nothing of a copy is kept, so nobody has to wait until it is written.
+        if welcome.guest.on() && (how != 0 || welcome.watch(srv, mut face)) { how = how | Q_NOW | Q_NOSAVE }
         if (how & Q_ABORT) != 0 || (how != 0 && is_needed(srv, how)) { go_on(srv) } else if how != 0 && rehearse(srv, how) {
             let more = if (how & Q_NOW) != 0 { Q_NOW } else { see_off(srv, mut cx, sigs) }
             if (more & Q_ABORT) == 0 { how = how | more; if (how & Q_HAND) != 0 && srv.circle.on { hand_down(srv, mut cx) }; break }

@@ -1,0 +1,749 @@
+/// `bloodkv open` with the address of a Redis or Valkey server, or with an `.rdb` file: a copy to look at, read only,
+/// that goes away when the program ends.
+///
+/// It follows the server the way `redis.blood` does, but as a guest and not as a replica. It asks for `SYNC`, as
+/// `redis-cli --replica` does: then it is never late in the eyes of the other server, does not have to say how far it is,
+/// and so does not count for `WAIT` and `min-replicas-to-write`. It calls itself by a name that is no address, so that no
+/// Sentinel takes it for a replica that it could use. And after the second copy that breaks off it gives up, because each
+/// one costs the other server work.
+namespace server
+
+/// Whose data this server shows. All of it is empty anywhere but in such a copy.
+pub struct Guest {
+    from: str = ""     // the address without user and password, or the file as it was typed
+    host: str = ""
+    port: u64 = 0
+    user: str = ""
+    pass: str = ""
+    armor: Armor = Armor {}
+    file: str = ""     // where the file is, if it is one
+    size: u64 = 0      // what it uses there, 0 when nobody says
+    room: u64 = 0      // bytes that it may take here, 0 for as many as it wants
+    key: str = ""      // the main key for what lies on the disk. It is made up, and nowhere but in the memory
+    dir: str = ""      // the folder that goes away with this program
+}
+
+/// How it goes with the copy, for the page and for the terminal.
+pub struct Tale {
+    born: i64 = 0      // when it was complete, ms
+    took: u64 = 0      // ms
+    keys: u64 = 0
+    dead: u64 = 0      // keys of a file whose time was up
+    gaps: str = ""
+    size: u64 = 0      // what the source uses, as it said last
+    loaded: u64 = 0    // keys, so far
+    got: u64 = 0       // bytes, so far
+    all: u64 = 0       // 0 when nobody knows
+    down: str = ""     // why the link is down
+    over: str = ""     // why nobody tries again
+    asked: bool = false // for a copy that is not here yet
+    fresh: bool = false // it is from this visit
+    broken: u64 = 0    // copies that broke off, one after the other
+    pause: i64 = 0     // before the next try, ms
+}
+
+pub fn Guest.on(g: Guest) -> bool { g.from.len() > 0 }
+
+const ALIAS: str = "bloodkv-open"
+const ONLY_COPY: str = "ERR this is a copy that `bloodkv open` has made. It cannot follow another server, or go on without the one it is from"
+const ENDING: str = "it is being shut down"
+/// How long a copy has to have been of use before it does not matter any more that others broke off, ms.
+const GOOD_WHILE: i64 = 60_000
+const FOR_EVER: i64 = 1_000_000_000_000
+
+/// It does not go on: `why` is for the person who opened it.
+fn end_with(srv: Server, why: str) { std.sync.Mutex.with(srv.pair.tale) { mut x => if x.over.len() == 0 { x.over = why.clone() } } }
+
+fn is_over(srv: Server) -> bool { std.sync.Mutex.with(srv.pair.tale) { mut x => x.over.len() > 0 } }
+
+/// Notes how far the copy is. Says why it may not go on, if it takes too much.
+fn heft(srv: Server, im: engine.Import) -> str {
+    std.sync.Mutex.with(srv.pair.tale) { mut x => x.loaded = im.keys }
+    if srv.pair.guest.room == 0 || count_used(srv) <= srv.pair.guest.room { "" } else { too_much(srv) }
+}
+
+fn too_much(srv: Server) -> str {
+    let there = std.sync.Mutex.with(srv.pair.tale) { mut x => x.size }
+    "it needs more than the ${amount(srv.pair.guest.room)} that it may take here${if there > 0 { ", and uses ${amount(there)} there" } else { "" }}. --any-size takes all there is, --maxmemory says how much that may be"
+}
+
+/// The copy is here.
+fn all_here(srv: Server, cx: Cx, im: engine.Import, ms: u64) needs { std.sys.Clock } {
+    let now = cx.clock.us() / 1000
+    std.sync.Mutex.with(srv.pair.tale) { mut x =>
+        x.born = now
+        x.took = ms
+        x.keys = im.keys
+        x.dead = im.expired
+        x.gaps = im.gaps()
+        x.asked = false
+        x.fresh = true
+    }
+}
+
+/// How many databases there are to look at: up to the last one with anything in it, and as many as Redis has at least. All that
+/// there can be are there, because nobody says how many the source has.
+fn filled(srv: Server, mut w: engine.World) -> u64 {
+    let n: u64 = 16
+    each_shard(srv, mut w) { mut s => for d in n..s.ks.len() { if s.ks[d].len() > 0 { n = d + 1 } } }
+    n
+}
+
+/// What `INFO replication` tells besides.
+fn Pair.show_guest(p: Pair, mut t: std.bytes.Bytes) {
+    let x = std.sync.Mutex.with(p.tale) { mut x => x.clone() }
+    t.push_bytes("copy_of:${p.guest.from}\r\n")
+    if x.born > 0 { t.push_bytes("copy_since:${x.born}\r\n") }
+    if x.over.len() > 0 { t.push_bytes("copy_ended:${x.over}\r\n") }
+}
+
+// ---- the thread that listens ----
+
+/// A file is there at once. After that there is nothing to do.
+fn leaf(srv: Server, mut p: std.sys.Poller, ver: u64, session: u64) -> Visit needs { std.sys.Poll } {
+    std.sync.Atomic.store(srv.pair.link, 2, .Release)
+    hand_in(srv, ver, session, .All { at: 0 }, [])
+    let none: Vec<std.sys.PollEvent> = []
+    while std.sync.Atomic.load(srv.stop, .Acquire) < 2 && std.sync.Atomic.load(srv.pair.bad, .Acquire) < session { let _ = try std.sys.Poll.wait(mut p, mut none, .Some(100_000_000)) }
+    Visit { why: "", wait: FOR_EVER }
+}
+
+/// Decides after a visit whether there is a next one.
+fn weigh(srv: Server, cx: Cx, mut r: Visit) {
+    let up = std.sync.Atomic.load(srv.pair.link, .Acquire) == 4
+    std.sync.Mutex.with(srv.pair.tale) { mut x =>
+        if up { x.pause = 0 }
+        if x.asked || (x.fresh && cx.c.now - x.born < GOOD_WHILE) { x.broken += 1 } else if up { x.broken = 0 }
+        x.asked = false
+        x.fresh = false
+        if r.why.len() > 0 { x.down = r.why.clone() }
+        if x.broken >= 2 && x.over.len() == 0 { x.over = "the copy broke off twice, the last time because ${if x.down.len() > 0 { x.down.clone() } else { "it made no sense" }}. Each one costs that server work, so this does not ask for a third" }
+        x.pause = std.num.clamp(x.pause * 2, 1000, 10_000)
+        r = Visit { why: "", wait: if x.over.len() > 0 { FOR_EVER } else { std.num.max(r.wait, x.pause) } }
+    }
+}
+
+/// What a guest keeps in mind during one visit.
+struct Manners {
+    sync: str = ""      // why it may not use `SYNC`
+    psync: str = ""     // and `PSYNC`
+    known: bool = false // it has told how it is
+    state: Facts = Facts {}
+    every: i64 = 0      // it lets go of those who say nothing for longer, ms. Nobody has to say anything after `SYNC`
+    pause: i64 = 0
+    next: i64 = 0       // when to say something
+    look: bool = false  // it wants to hear how far its replicas are. That may mean that it ends
+    looked: i64 = 0
+}
+
+/// One stay with the source, from `AUTH` until one of the two has enough. In session 0 it only looks how the source is.
+fn dwell(srv: Server, mut cx: Cx, mut p: std.sys.Poller, sock: std.os.Fd, ver: u64, session: u64, mut copy: Vec<store.Intake>, l: Ossl, mut veil: Vec<Veil>) -> Visit needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, store.Files, std.sys.Stdio } {
+    let t = Stay { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0, part: std.bytes.Bytes.new(), step: .Ask, over: false, got: 0, next: 0, size: 0, epoch: 0, parted: false, why: "", wait: 1000 }
+    let m = Manners {}
+    let pass = srv.pair.guest.pass.clone()
+    if pass.len() > 0 {
+        t.step = .Auth
+        if srv.pair.guest.user.len() > 0 { t.ask(["AUTH", srv.pair.guest.user.clone(), pass]) } else { t.ask(["AUTH", pass]) }
+    }
+    t.ask(["INFO"])
+    let events: Vec<std.sys.PollEvent> = []
+    cx.tick()
+    if session > 0 { std.sync.Atomic.store(srv.pair.read, 0, .Release) }
+    let from = cx.c.now
+    let heard = cx.c.now
+    let stuck = false
+    loop {
+        if std.sync.Atomic.load(srv.stop, .Acquire) >= 2 || std.sync.Atomic.load(srv.pair.ver, .Acquire) != ver { return Visit { why: "", wait: 0 } }
+        if session > 0 && std.sync.Atomic.load(srv.pair.bad, .Acquire) >= session { return Visit { why: "", wait: 1000 } }
+        cx.refresh(srv)
+        cx.tick()
+        if session == 0 && cx.c.now - from > 3000 { return Visit { why: "", wait: 0 } }
+        if t.step == .Talk {
+            if std.sync.Atomic.load(srv.pair.link, .Acquire) == 4 && srv.pair.guest.room > 0 && std.sync.Atomic.load(srv.used, .Relaxed) > srv.pair.guest.room.to_i64() { end_with(srv, too_much(srv)); return Visit { why: "", wait: 0 } }
+            if std.sync.Atomic.swap(srv.pair.nod, 0, .AcqRel) != 0 { m.look = true }
+            // A server that is told to stop waits up to ten seconds for its replicas to say that they have everything, and all who
+            // write there wait, too. Nobody should wait for this one: so it leaves.
+            if m.look && m.known && cx.c.now - m.looked >= 2000 {
+                m.look = false
+                if is_ending(srv, mut cx, ver) { return Visit { why: ENDING, wait: 2000 } }
+                cx.tick()
+                m.looked = cx.c.now
+            }
+            if m.next > 0 && cx.c.now >= m.next && t.tx.len() == 0 {
+                // After a copy it may say nothing before it has heard this, but it may not be listening yet. Never how far this is.
+                if m.every == 0 && t.got > 0 { m.next = 0 } else {
+                    t.ask(["REPLCONF", "ACK", "0"])
+                    m.pause = if m.every > 0 && t.got > 0 { m.every } else { m.pause * 2 }
+                    m.next = cx.c.now + m.pause
+                }
+            }
+        }
+        if !t.push(sock, l, mut veil) { return Visit { why: t.why.clone(), wait: t.wait } }
+        events.clear()
+        if stuck {
+            heard = cx.c.now
+            let _ = try std.sys.Poll.wait(mut p, mut events, .Some(1_000_000))
+        } else if !t.pull(srv, cx, mut p, mut events, sock, l, mut veil, mut heard) { return Visit { why: t.why.clone(), wait: t.wait } }
+        if cx.c.now - heard > cx.conf.link_ms { return Visit { why: "nothing was heard for ${cx.conf.link_ms / 1000} seconds", wait: 1000 } }
+        while t.step != .Load && t.step != .Talk && t.why.len() == 0 {
+            let .Some(end) = std.bytes.find_byte_opt(t.rx, '\n') else { break }
+            let line = std.text.from_utf8_lossy(t.rx.view_of()[0..end]).trim()
+            if t.step == .Ask && line.starts_with("$$") {
+                let to = end + 1 + (engine.parse_uint(line[1..line.len()]) ?? 0)
+                if t.rx.len() < to + 2 { break }
+                m.state = read_facts(std.text.from_utf8_lossy(t.rx.view_of()[end + 1..to]))
+                m.known = true
+                t.rx.consume(to + 2)
+                if session == 0 { return Visit { why: if m.state.ending { ENDING } else { "" }, wait: 0 } }
+                std.sync.Mutex.with(srv.pair.tale) { mut x => x.size = m.state.used }
+                if m.state.ending { return Visit { why: ENDING, wait: 2000 } }
+                if m.state.loading { return Visit { why: "it is still loading its data", wait: 1000 } }
+                t.introduce(cx.conf.port, ALIAS)
+                continue
+            }
+            t.rx.consume(end + 1)
+            if line.len() > 0 { t.hear_host(srv, cx, ver, session, line, mut m, mut copy) }
+            if session == 0 && t.step != .Ask { return Visit { why: "", wait: 0 } }
+        }
+        let was = t.step
+        stuck = t.why.len() == 0 && match t.step { .Load | .Talk => t.hear_redis(srv, cx, ver, session, mut copy), _ => false }
+        if was == .Load {
+            let got = if t.step == .Load { t.got } else { t.size }
+            std.sync.Mutex.with(srv.pair.tale) { mut x => x.got = std.num.max(got, x.got); x.all = t.size }
+            if srv.pair.guest.room > 0 && std.num.max(got, t.size) > srv.pair.guest.room { end_with(srv, too_much(srv)); return Visit { why: "", wait: 0 } }
+            if t.step == .Talk { m.pause = 100; m.next = if t.mark.len() > 0 || m.every > 0 { cx.c.now } else { 0 } }
+        }
+        if t.why.len() > 0 { return Visit { why: t.why.clone(), wait: t.wait } }
+        if is_over(srv) { return Visit { why: "", wait: 0 } }
+    }
+}
+
+/// Whether the source has been told to stop.
+fn is_ending(srv: Server, mut cx: Cx, ver: u64) -> bool needs { Crypt, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, store.Files, std.sys.Stdio } {
+    let .Ok(q) = (try std.sys.Poll.open()) else { return false }
+    let told = ""
+    let r = visit(srv, mut cx, mut q, srv.pair.guest.host, srv.pair.guest.port, ver, 0, store.NOWHERE, mut told)
+    let _ = try std.sys.Poll.close(mut q)
+    r.why == ENDING
+}
+
+/// Whether the source would say something else a moment later.
+fn is_passing(msg: str) -> bool {
+    for x in ["NOMASTERLINK", "LOADING", "MASTERDOWN", "BUSY", "ERR Can't SYNC while", "ERR max number"] { if msg.starts_with(x) { return true } }
+    false
+}
+
+/// Reads one line of what the source answers before the copy begins.
+fn Stay.hear_host(mut t: Stay, srv: Server, cx: Cx, ver: u64, session: u64, line: str, mut m: Manners, mut copy: Vec<store.Intake>) needs { store.Files, std.sys.Stdio } {
+    let bad = line.starts_with("-")
+    let msg = if bad { line[1..line.len()].clone() } else { "" }
+    match t.step {
+        .Auth => {
+            if bad && is_passing(msg) { t.why = move msg; return }
+            if bad { end_with(srv, "it does not take the password any more: $msg"); return }
+            t.step = .Ask
+        }
+        .Ask => {
+            if msg.starts_with("NOAUTH") { end_with(srv, "it wants a password now"); return }
+            if is_passing(msg) { t.why = move msg; return }
+            t.introduce(cx.conf.port, ALIAS)
+        }
+        .Greet => {
+            if msg.starts_with("NOPERM") { end_with(srv, srv.pair.guest.lacks(msg)); return }
+            t.due -= 1
+            if t.due == 0 { t.ask_copy(srv, mut m) }
+        }
+        .Psync | .Size if bad => {
+            std.sync.Mutex.with(srv.pair.tale) { mut x => x.asked = false }
+            if is_passing(msg) { t.why = move msg; return }
+            if t.step == .Psync { m.psync = move msg } else { m.sync = move msg }
+            t.ask_copy(srv, mut m)
+        }
+        .Psync => {
+            let w = words(line)
+            if w[0] == "+FULLRESYNC" && w.len() > 2 && engine.parse_uint(w[2]).is_some() {
+                t.id = w[1].clone()
+                t.base = engine.parse_uint(w[2]) ?? 0
+                t.step = .Size
+                std.sync.Mutex.with(srv.pair.tale) { mut x => x.asked = true }
+            } else if w[0] == "+CONTINUE" {
+                t.step = .Talk
+                m.pause = m.every
+                m.next = cx.c.now + m.every
+                hand_in(srv, ver, session, .Rest, engine.own(if w.len() > 1 { w[1].clone() } else { "" }))
+            } else { t.why = "it answers in a way that makes no sense" }
+        }
+        _ => {
+            let told = ""
+            std.sync.Mutex.with(srv.pair.tale) { mut x => x.got = 0; x.all = 0; x.loaded = 0 }
+            t.hear_line(srv, cx, ver, session, line, "", mut told, mut copy)
+        }
+    }
+}
+
+/// Asks for the data. After a link that broke only for what was missed, if nobody minds: after `PSYNC` the source wants to
+/// hear something every now and then, and then this looks like one of its replicas for a few seconds.
+fn Stay.ask_copy(mut t: Stay, srv: Server, mut m: Manners) {
+    let id = std.sync.Mutex.with(srv.pair.elder) { mut e => e.id.clone() }
+    t.id = ""
+    t.base = 0
+    let quiet = m.known && !m.state.minds
+    m.every = if quiet { 1000 } else { 50_000 }
+    if id.len() > 0 && quiet && m.psync.len() == 0 {
+        t.base = std.sync.Atomic.load(srv.pair.heeded, .Acquire)
+        t.ask(["PSYNC", id, "${t.base + 1}"])
+        t.step = .Psync
+        return
+    }
+    if m.sync.len() == 0 {
+        m.every = 0
+        t.ask(["SYNC"])
+        t.step = .Size
+        std.sync.Mutex.with(srv.pair.tale) { mut x => x.asked = true }
+        return
+    }
+    if m.psync.len() == 0 {
+        if m.known && m.state.minds { end_with(srv, "it takes changes only while enough replicas are there (min-replicas-to-write), and with the rights of this user the copy would count as one: allow it +sync"); return }
+        t.ask(["PSYNC", "?", "-1"])
+        t.step = .Psync
+        return
+    }
+    end_with(srv, if m.sync.starts_with("NOPERM") || m.psync.starts_with("NOPERM") { srv.pair.guest.lacks(m.sync) } else { SHUT_OFF })
+}
+
+const SHUT_OFF: str = "it does not let anybody copy its data (SYNC and PSYNC are forbidden), as is usual with hosted servers. What works: have the service write a backup, download that .rdb file, and open it: bloodkv open dump.rdb"
+
+fn Guest.lacks(g: Guest, msg: str) -> str {
+    let who = if g.user.len() > 0 { g.user.clone() } else { "default" }
+    "the user $who may not copy its data ($msg). It takes: ACL SETUSER $who +sync +psync +replconf +info"
+}
+
+/// What a server says about itself.
+struct Facts {
+    name: str = ""
+    ours: bool = false      // it is BloodKV
+    used: u64 = 0           // bytes
+    keys: u64 = 0
+    top: u64 = 0            // the highest database with anything in it
+    minds: bool = false     // it takes changes only while enough replicas are there
+    loading: bool = false
+    ending: bool = false
+    part: bool = false      // it is one of a cluster
+}
+
+/// Reads the answer to `INFO`.
+fn read_facts(t: str) -> Facts {
+    let f = Facts {}
+    for x in t.split("\n") {
+        let x = x.trim()
+        let at = std.bytes.find_byte_opt(x, ':') ?? continue
+        let v = x[at + 1..x.len()].clone()
+        let name = x[0..at].clone()
+        match name {
+            "bloodkv_version" => { f.ours = true; f.name = "BloodKV $v" }
+            "valkey_version" => if !f.ours { f.name = "Valkey $v" }
+            "redis_version" => if f.name.len() == 0 { f.name = "Redis $v" }
+            "used_memory" => f.used = engine.parse_uint(v) ?? 0
+            "min_slaves_good_slaves" => f.minds = true
+            "loading" => f.loading = v == "1"
+            "shutdown_in_milliseconds" => f.ending = true
+            "cluster_enabled" => f.part = v == "1"
+            _ => if name.starts_with("db") && v.starts_with("keys=") {
+                let no = engine.parse_uint(name[2..name.len()]) ?? continue
+                f.top = std.num.max(f.top, no)
+                f.keys += engine.parse_uint(v.split(",")[0][5..v.split(",")[0].len()]) ?? 0
+            }
+        }
+    }
+    f
+}
+
+// ---- before it begins ----
+
+const ADDRESS: str = "an address looks like redis://user:password@host:port/db. With encryption it is rediss://, and valkey:// and valkeys:// mean the same"
+
+/// Settings that would leave something behind, or make something else of this than a copy.
+const NOT_HERE: [str; 23] = ["dir", "dbfilename", "save", "appendonly", "appendfsync", "backup", "import", "replicaof", "slaveof", "masterauth", "masteruser", "databases", "encryption", "encryption-key-file", "encryption-key-command", "cluster-enabled", "cluster-config-file", "tls-replication", "tls-cluster", "aclfile", "logfile", "pidfile", "daemonize"]
+
+/// Whether `bloodkv open` is to make a copy of `what`: it is an address, or a file that Redis or Valkey wrote.
+fn is_copy(what: str) -> bool needs { std.sys.Fs } {
+    if what.contains("://") { return true }
+    let .Some(st) = (try std.sys.Fs.stat(what)).ok() else { return false }
+    st.kind != .Dir && (engine.lower(what).ends_with(".rdb") || engine.rdb_notes(beginning(what)).is_some())
+}
+
+/// The first bytes of a file.
+fn beginning(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    match try std.sys.Fs.open(path, .Read) { .Ok(fd) => { let _ = try std.sys.Fs.read_at(fd, 0, 4096, mut b); let _ = try std.sys.Fs.close(move fd) }, .Err(_) => {} }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// `bloodkv open redis://...` and `bloodkv open dump.rdb`: looks what is there, asks if that is much, and shows it.
+/// `yes` answers the question, `any` takes it however large it is.
+fn open_copy(what: str, rest: Vec<str>, browser: bool, yes: bool, any: bool, lib: CipherLib, keys: store.Ring) -> u8 needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
+    let extras = Extras {}
+    let table = gather(rest, false, mut extras)?
+    for x in table { if x.set && NOT_HERE.any({ n => n == x.name }) { fail engine.Bad { msg: "--${x.name} is not for a copy: it is read only, and nothing of it is kept" } } }
+    let conf = load(table)
+    let g = Guest {}
+    let ask = ""
+    let known = true
+    let seen = Facts {}
+    if what.contains("://") {
+        let r = Remote.new()
+        seen = g.meet(what, conf, mut r, mut known)?
+        if r.db > 0 { ask = "&db=${r.db}" }
+        say("${if seen.name.len() > 0 { seen.name.clone() } else { "The server" }} at ${r.name()}${if known { " has ${thousands(seen.keys)} ${if seen.keys == 1 { "key" } else { "keys" }} and uses ${amount(seen.used)}" } else { " does not say how much it holds, because this user may not use INFO" }}.")
+        if seen.part { say("It is one of a cluster, and has only its part of the keys.") }
+    } else { seen = g.leaf_facts(what)? }
+    g.size = seen.used
+    let free = free_memory()
+    g.room = if conf.maxmemory > 0 { conf.maxmemory } else if any { 0 } else if free > 0 { free - free / 10 } else if seen.used > 0 { std.num.max(seen.used * 2, 1_073_741_824) } else { 0 }
+    say("All of it is copied into the memory of this computer: about as much again, and more while you ask. ${if free > 0 { "${amount(free)} are free" } else { "Look first whether that is free" }}.")
+    if g.file.len() == 0 { say("Your data there is not changed. That server has to make the copy once, as it does for a new replica.") }
+    if g.room > 0 && g.size > g.room { fail engine.Bad { msg: "that is more than ${if conf.maxmemory > 0 { "--maxmemory allows" } else { "fits. --any-size copies it all the same, and the computer may run out of memory" }}" } }
+    let large = if !known { "Nobody knows how much that is" } else if g.size > 1_073_741_824 { "That is more than 1 GB" } else if free > 0 && g.size > free / 4 { "That is more than a quarter of the free memory" } else { "" }
+    if large.len() > 0 && !yes && !any {
+        if !std.sys.Stdio.is_tty(0) { fail engine.Bad { msg: "${engine.lower(large[0..1])}${large[1..large.len()]}. To copy it all the same, add --yes to the command" } }
+        let _ = try std.sys.Stdio.write_out("$large. Copy it? [y/N] ")
+        let b = std.bytes.Bytes.new()
+        let _ = try std.sys.Stdio.read_in_max(mut b, 256)
+        if !engine.lower(b.view_of()).starts_with("y") { say("Nothing was copied."); return 1 }
+    }
+    let key = given(rest, "--requirepass") ?? made_up()?
+    let port = given(rest, "--port") ?? "${free_port()?}"
+    g.key = "${made_up()?}${made_up()?}"
+    // Whatever ends this program from here on, the folder goes first. These stay open until then, so a second Ctrl and C changes nothing.
+    let sigs: Vec<std.sys.SignalWatcher> = Vec.new_linear()
+    if (try std.sys.Signals.open(ends())) is .Ok(w) { sigs.push_linear(move w) }
+    let bad = ""
+    try {
+        let hold = g.move_in()?
+        let more: Vec<str> = []
+        for x in [("--bind", "127.0.0.1"), ("--port", port.clone()), ("--requirepass", key.clone()), ("--dir", "${g.dir}/data"), ("--appendonly", "yes"), ("--appendfsync", "no"), ("--save", ""), ("--databases", "255")] { more.push(x.0.clone()); more.push(x.1.clone()) }
+        for x in rest { more.push(x.clone()) }
+        bad = run_copy(more, Welcome { link: "http://127.0.0.1:$port/#key=${link_safe(key)}$ask", browser, guest: g.clone() }, lib, keys)
+        let _ = g.move_out()
+        let _ = try std.sys.Fs.close(move hold)
+    } catch { engine.Bad { msg } => bad = msg.clone(), std.os.Errno { code } => bad = "system error $code" }
+    sigs.drain_with { move w => let _ = try std.sys.Signals.close(move w) }
+    if bad.len() > 0 { fail engine.Bad { msg: bad } }
+    0
+}
+
+/// Runs the server until its end. Answers what went wrong.
+fn run_copy(args: Vec<str>, w: Welcome, lib: CipherLib, keys: store.Ring) -> str needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } {
+    try { serve_all(args, false, w, lib, keys)?; "" } catch { engine.Bad { msg } => msg.clone(), std.sys.IoError { kind, path } => "$path: $kind", std.os.Errno { code } => "system error $code" }
+}
+
+/// The signals that end it. That of a terminal which is closed is not among them after `nohup`.
+fn ends() -> Vec<std.sys.Signal> needs { std.sys.Fs, std.sys.Stdio } {
+    if std.os.windows() { return [.Int, .Term] }
+    let deaf = !std.sys.Stdio.is_tty(1) && !std.sys.Stdio.is_tty(2)
+    if (try std.sys.Fs.read("/proc/self/status")) is .Ok(d) {
+        for x in std.text.from_utf8_lossy(d).split("\n") { if x.starts_with("SigIgn:") { let h = x.trim(); deaf = (std.bytes.find_byte_opt("13579bdf", h.byte(h.len() - 1))).is_some() } }
+    }
+    if deaf { [.Int, .Term] } else { [.Int, .Term, .Hup] }
+}
+
+/// Reads the address and asks the server how it is. `r` is how to get there, `known` whether it has told.
+fn Guest.meet(mut g: Guest, what: str, conf: Conf, mut r: Remote, mut known: bool) -> Facts needs { std.sys.Host, Crypt } fails { engine.Bad } {
+    let end = std.bytes.find(what, 0, what.len(), b"://")
+    let scheme = engine.lower(what[0..end])
+    if scheme != "redis" && scheme != "rediss" && scheme != "valkey" && scheme != "valkeys" { fail engine.Bad { msg: ADDRESS } }
+    let env = std.mem.take(mut r.pass)
+    // Whatever is wrong with the address, nothing of it may be repeated: any part of it can be the password.
+    if (try read_url("$scheme${what[end..what.len()]}", mut r)).is_err() || (r.host.contains(":") && !what.contains("[")) || r.host.contains("/") { fail engine.Bad { msg: ADDRESS } }
+    if r.db > 254 { fail engine.Bad { msg: "a copy has the databases 0 to 254" } }
+    let named = r.user != "default"
+    let safe = scheme == "rediss" || scheme == "valkeys"
+    for x in ["tls-ca-cert-file", "tls-ca-cert-dir", "tls-client-cert-file", "tls-cert-file"] { if !safe && (match x { "tls-ca-cert-file" => conf.tls.ca.clone(), "tls-ca-cert-dir" => conf.tls.ca_dir.clone(), "tls-cert-file" => conf.tls.cert.clone(), _ => conf.tls.own_cert.clone() }).len() > 0 { fail engine.Bad { msg: "--$x is for an encrypted connection: the address has to begin with ${scheme}s://" } } }
+    r.armor.conf = conf.tls.clone()
+    r.armor.conf.clients = "yes" // that is about those who come to us
+    r.armor.on = safe
+    let given = r.pass.len() > 0
+    if given { complain("The password is part of the command, so it stays in the history of this terminal, and others on this computer can see it in the list of programs. Without it you are asked for it.") } else { r.pass = env }
+    r.begin()?
+    let host = r.name()
+    let tries: u64 = 0
+    let typed = false
+    let facts = Facts {}
+    loop {
+        let no = ""
+        if named && r.pass.len() == 0 && !typed { no = "NOAUTH" } else { facts = r.look_in(mut known, mut no)? }
+        if no.len() == 0 { break }
+        if !typed && r.pass.len() > 0 { fail engine.Bad { msg: "$host does not take the password${if given { "" } else { " from BLOODKV_PASSWORD" }}${if named { " for the user ${r.user}" } else { "" }}: $no" } }
+        if !std.sys.Stdio.is_tty(0) { fail engine.Bad { msg: "$host wants a password. Put it into the variable BLOODKV_PASSWORD, or do this in a terminal, where you are asked for it" } }
+        if tries == 3 { fail engine.Bad { msg: "$host does not take the password: $no" } }
+        if tries > 0 { complain("That is not the password.") }
+        tries += 1
+        typed = true
+        let d = try { std.sys.Tty.prompt_no_echo("Password${if named { " of ${r.user}" } else { "" }} (you will not see it while you type): ", 65_536)? } catch { std.sys.IoError { .. } => fail engine.Bad { msg: "there was no password" } }
+        r.pass = std.text.from_utf8_lossy(d)
+    }
+    if facts.ours { fail engine.Bad { msg: "$host is a BloodKV server and needs no copy: it shows its data itself, at http${if safe { "s" } else { "" }}://$host/ in a browser" } }
+    if facts.top > 254 { fail engine.Bad { msg: "$host has something in database ${facts.top}, and a copy has the databases 0 to 254" } }
+    if facts.loading { fail engine.Bad { msg: "$host is still loading its data. Try again when it is done" } }
+    g.from = "$scheme://$host${if r.db > 0 { "/${r.db}" } else { "" }}"
+    g.host = r.host.clone()
+    g.port = r.port
+    g.user = r.user.clone()
+    g.pass = r.pass.clone()
+    g.armor = r.armor.clone()
+    facts
+}
+
+/// Connects, and asks a server how it is. `no` is what it says when it wants a password, or another one.
+fn Remote.look_in(mut r: Remote, mut known: bool, mut no: str) -> Facts needs { std.sys.Host, Crypt } fails { engine.Bad } {
+    let l = Link { fd: dial(r.host, r.port)?, rx: std.bytes.Bytes.new(), at: 0, lib: r.armor.lib, veil: [] }
+    let bad = ""
+    let f = Facts {}
+    try {
+        if r.armor.on {
+            l.veil.push(r.armor.cover(r.host) ?? fail engine.Bad { msg: "OpenSSL has no memory left" })
+            pass_on(l.fd, mut l.veil[0])?
+            while !l.veil[0].up { if !l.more()? && !l.veil[0].up { fail engine.Bad { msg: "it closed the connection before it was encrypted" } } }
+        }
+        let x: Vec<u8> = []
+        if r.pass.len() > 0 || r.user != "default" {
+            if r.user.len() > 0 { x = l.ask_soon([engine.own(b"AUTH"), engine.own(r.user), engine.own(r.pass)])? }
+            // Redis before version 6 has no users.
+            if x.len() == 0 || line_of(x).contains("wrong number") { r.user = ""; x = l.ask_soon([engine.own(b"AUTH"), engine.own(r.pass)])? }
+            let t = line_of(x)
+            if t.contains("no password is set") || t.contains("without any password") { r.pass = "" } else if x[0] == '-' { no = move t }
+        }
+        if no.len() == 0 {
+            x = l.ask_soon([engine.own(b"INFO")])?
+            let t = line_of(x)
+            known = x[0] == '$'
+            if known { f = read_facts(std.text.from_utf8_lossy(x)) } else if t.starts_with("NOAUTH") { no = move t } else if !t.starts_with("NOPERM") && !t.starts_with("ERR unknown command") { bad = move t }
+        }
+        if no.len() > 0 && !no.starts_with("NOAUTH") && !no.starts_with("WRONGPASS") && !no.contains("invalid password") { bad = std.mem.take(mut no) }
+        if bad.starts_with("DENIED") { bad = "it takes nobody from another computer, because it has no password (protected mode). Do this on that computer, or go through a tunnel: ssh -L 6380:127.0.0.1:${r.port} ${r.host}" }
+    } catch { engine.Bad { msg } => bad = msg.clone() }
+    l.close()
+    if bad.len() > 0 { fail engine.Bad { msg: "${r.name()}: ${for_open(bad)}" } }
+    f
+}
+
+/// Takes in what comes next, but does not wait for ever. False when nothing will.
+fn Link.more(mut l: Link) -> bool needs { Crypt, std.sys.Net, std.sys.Poll } fails { engine.Bad } {
+    let got: Vec<std.sys.PollEvent> = []
+    try {
+        let p = std.sys.Poll.open()?
+        let raw = l.fd.borrow().raw_fd()
+        let ok = try std.sys.Poll.register(mut p, raw, std.sys.Token { raw: T_LINK }, std.sys.Interest.of(.Readable))
+        if ok.is_ok() { let _ = try std.sys.Poll.wait(mut p, mut got, .Some(20_000_000_000)); let _ = try std.sys.Poll.deregister(mut p, raw) }
+        std.sys.Poll.close(mut p)?
+    } catch { std.sys.IoError { .. } => {} }
+    if got.len() == 0 { fail engine.Bad { msg: "it does not answer${if l.veil.len() > 0 && !l.veil[0].up { ", and may not speak TLS" } else { "" }}" } }
+    hear_some(l.fd, l.lib, mut l.veil, mut l.rx)? > 0
+}
+
+/// `ask`, but not for ever.
+fn Link.ask_soon(mut l: Link, a: [Vec<u8>]) -> Vec<u8> needs { Crypt, std.sys.Net, std.sys.Poll } fails { engine.Bad } {
+    let b = std.bytes.Bytes.new()
+    put_request(mut b, a)
+    l.send(b)?
+    let s = Scan { at: 0, left: [] }
+    while !s.go(l.rx) { if !l.more()? { fail engine.Bad { msg: "it closed the connection" } } }
+    let out = engine.own(l.rx.view_of()[0..s.at])
+    l.rx.consume(s.at)
+    out
+}
+
+/// The tools have other names for what the settings say.
+fn for_open(msg: str) -> str {
+    let t = std.text.replace(msg, "--cacert FILE names the authority that signed it; --insecure looks past that", "--tls-ca-cert-file FILE names the authority that signed it")
+    std.text.replace(std.text.replace(t, "--cert and --key", "--tls-client-cert-file and --tls-client-key-file"), "--sni NAME says which one it should have", "The address has to be the name that stands in it")
+}
+
+/// What a file says about itself.
+fn Guest.leaf_facts(mut g: Guest, what: str) -> Facts needs { std.sys.Fs, std.sys.Stdio } fails { engine.Bad, std.sys.IoError } {
+    let len = std.sys.Fs.stat(what)?.len
+    if len == 0 { fail engine.Bad { msg: "$what is empty" } }
+    // One that nobody may read is not empty.
+    std.sys.Fs.close(std.sys.Fs.open(what, .Read)?)?
+    let notes = engine.rdb_notes(beginning(what)) ?? fail engine.Bad { msg: "$what is no .rdb file: it does not begin like one" }
+    let f = Facts {}
+    let when = ""
+    for x in notes {
+        match x.0 {
+            "redis-ver" => f.name = "Redis ${x.1}"
+            "valkey-ver" => f.name = "Valkey ${x.1}"
+            "ctime" => when = clock_text((engine.parse_int(x.1) ?? 0) * 1_000_000)
+            "used-mem" => f.used = engine.parse_uint(x.1) ?? 0
+            _ => {}
+        }
+    }
+    g.from = what.clone()
+    g.file = std.sys.Fs.resolve(what)?
+    say("$what: ${amount(len)}${if f.name.len() > 0 { ", written by ${f.name}" } else { "" }}${if when.len() > 0 { " at $when" } else { "" }}${if f.used > 0 { ", which used ${amount(f.used)} for it" } else { "" }}.")
+    f.used = std.num.max(f.used, len)
+    f
+}
+
+fn amount(n: u64) -> str {
+    let x = n.to_f64()
+    let t = std.bytes.Bytes.new()
+    let (by, name): (f64, str) = if n < 1_048_576 { (1024.0, "KB") } else if n < 1_073_741_824 { (1_048_576.0, "MB") } else { (1_073_741_824.0, "GB") }
+    engine.push_fixed(mut t, x / by, if x / by < 9.95 { 1 } else { 0 }, false)
+    "${std.bytes.Bytes.into_str_lossy(move t)} $name"
+}
+
+/// Memory that programs can still have, 0 when the system does not say. A container may have less than the computer.
+fn free_memory() -> u64 needs { std.sys.Fs } {
+    let free = note_in("/proc/meminfo", "MemAvailable:") * 1024
+    if free == 0 { return 0 }
+    let at = ""
+    if (try std.sys.Fs.read("/proc/self/cgroup")) is .Ok(d) { for x in std.text.from_utf8_lossy(d).split("\n") { if x.starts_with("0::/") { at = x[3..x.len()].trim() } } }
+    loop {
+        let dir = "/sys/fs/cgroup${if at == "/" { "" } else { at }}"
+        free = std.num.min(free, left_in("$dir/memory.max", "$dir/memory.current", "$dir/memory.stat", "inactive_file"))
+        if at.len() < 2 { break }
+        at = at[0..std.bytes.rfind(at, b"/") ?? 0].clone()
+    }
+    std.num.min(free, left_in("/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat", "total_inactive_file"))
+}
+
+/// What a limit leaves. What the system only remembers of files does not count: it lets go of that.
+fn left_in(limit: str, used: str, stat: str, idle: str) -> u64 needs { std.sys.Fs } {
+    let most = note_in(limit, "")
+    if most == 0 { std.u64.MAX } else { most.saturating_sub(note_in(used, "").saturating_sub(note_in(stat, idle))) }
+}
+
+/// The number behind `name` in a file of the system, 0 when there is none.
+fn note_in(path: str, name: str) -> u64 needs { std.sys.Fs } {
+    let .Ok(d) = (try std.sys.Fs.read(path)) else { return 0 }
+    for x in std.text.from_utf8_lossy(d).split("\n") {
+        let w = words(x)
+        if name.len() == 0 { return if w.len() > 0 { engine.parse_uint(w[0]) ?? 0 } else { 0 } }
+        if w.len() > 1 && w[0] == name { return engine.parse_uint(w[1]) ?? 0 }
+    }
+    0
+}
+
+// ---- its folder ----
+
+/// Folders of such copies begin like this. Behind it stand 32 digits that nobody can guess.
+const SHED: str = "bloodkv-open-"
+const SHED_NOTE: str = "This folder belongs to a `bloodkv open` that is running, and goes away with it.\nWhat is in it is encrypted with a key that is only in the memory of that program.\n"
+
+/// Makes the folder and holds on to it, so that no other `bloodkv open` takes it for one that was left behind.
+fn Guest.move_in(mut g: Guest) -> std.os.Fd needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.os.Libc } fails { engine.Bad, std.os.Errno } {
+    let at = std.sys.temp_dir()
+    clear_sheds(at)
+    let dir = "$at/$SHED${made_up()?}"
+    let bad = ""
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        g.dir = dir.clone()
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/owner"), .CreateNew, 0o600)?
+        // First the lock and then the note: without the note it is nobody's.
+        let ok = try { std.sys.Fs.lock(fd, .Exclusive)?; std.sys.Fs.write_all(fd, SHED_NOTE)?; "" } catch { std.sys.IoError { kind, .. } => "$kind" }
+        if ok.len() == 0 { return fd }
+        let _ = try std.sys.Fs.close(move fd)
+        bad = "$dir/owner: $ok"
+    } catch { std.sys.IoError { kind, path } => bad = "$path: $kind" }
+    let _ = g.move_out()
+    fail engine.Bad { msg: "there is no place for the copy, $bad. Another one can be named with the variable TMPDIR" }
+}
+
+/// Deletes the folder with all there is in it. False when that did not work.
+fn Guest.move_out(g: Guest) -> bool needs { std.sys.Fs } {
+    if g.dir.len() == 0 { return true }
+    let _ = try std.sys.Fs.remove_tree(g.dir)
+    (try std.sys.Fs.lstat(g.dir)).is_err()
+}
+
+/// Removes what copies left behind whose program was killed. Only what is certainly ours, and only what nobody uses any more.
+fn clear_sheds(at: str) needs { std.sys.Fs, std.os.Libc } {
+    // Where others may put things in the place of ours, nothing is certain.
+    let .Ok(top) = (try std.sys.Fs.stat(at)) else { return }
+    if !std.os.windows() && (top.mode & 0o022) != 0 && (top.mode & 0o1000) == 0 { return }
+    let .Ok(all) = (try std.sys.Fs.list(at)) else { return }
+    for x in all {
+        if x.name.len() != SHED.len() + 32 || !x.name.starts_with(SHED) { continue }
+        let digits = true
+        let d: [u8] = x.name
+        for c in d[SHED.len()..d.len()] { if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { digits = false } }
+        let dir = "$at/${x.name}"
+        if !digits || !is_mine(dir) { continue }
+        let .Ok(fd) = (try std.sys.Fs.open("$dir/owner", .ReadWriteNoFollow)) else { continue }
+        let b = std.bytes.Bytes.new()
+        let free = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() && (try std.sys.Fs.read_at(fd, 0, 4096, mut b)).is_ok()
+        if free && b.view_of().eq(SHED_NOTE) { let _ = try std.sys.Fs.remove_tree(dir) }
+        let _ = try std.sys.Fs.close(move fd)
+    }
+}
+
+/// Whether `dir` is a folder that belongs to the user of this program, and to nobody else.
+fn is_mine(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { return false }
+    if st.kind != .Dir { return false }
+    if std.os.windows() { return true } // there everybody has a place of their own for such things
+    let .Some(me) = std.os.current_euid() else { return false }
+    let .Ok(fd) = (try std.sys.Fs.open(dir, .ReadNonBlockNoFollow)) else { return false }
+    let so = try { let s = std.os.Fd.fstat(fd)?; std.sys.stat_uid(s) == me && std.sys.stat_ino(s) == st.inode && (std.sys.stat_mode(s) & 0o7777) == 0o700 } catch { std.os.Errno { .. } => false }
+    let _ = try std.sys.Fs.close(move fd)
+    so
+}
+
+// ---- what the terminal shows ----
+
+/// What was said so far. `at` is when the line changed that is written over and over.
+struct Ticker { line: str = "", at: u64 = 0, from: u64 = 0, shown: bool = false, down: bool = false, over: bool = false }
+
+fn put(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_no_sigpipe(t) }
+
+/// The line about what goes on. Where nothing can be written over, only its beginning, and once.
+fn Ticker.now(mut f: Ticker, what: str, more: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if !std.sys.Stdio.is_tty(1) { if f.line != what { put("$what ...\n"); f.line = what.clone() }; return }
+    let t = "$what ... $more"
+    if f.line == t || std.sys.Clock.now() - f.at < 100_000_000 { return }
+    f.at = std.sys.Clock.now()
+    put("\r\x1b[K$t")
+    f.line = move t
+}
+
+fn Ticker.wipe(mut f: Ticker) needs { std.sys.Stdio } { if f.line.len() > 0 && std.sys.Stdio.is_tty(1) { put("\r\x1b[K") }; f.line = "" }
+
+/// Tells how it goes with the copy, and opens the browser once it is there. True when there is nothing to show and never will be.
+fn Welcome.watch(w: Welcome, srv: Server, mut f: Ticker) -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let x = std.sync.Mutex.with(srv.pair.tale) { mut x => x.clone() }
+    let link = std.sync.Atomic.load(srv.pair.link, .Acquire)
+    if f.from == 0 { f.from = std.sys.Clock.now() }
+    let from = if w.guest.file.len() > 0 { w.guest.from.clone() } else { "${w.guest.host}:${w.guest.port}" }
+    if !f.shown && x.born > 0 {
+        f.wipe()
+        let secs = std.bytes.Bytes.new()
+        engine.push_fixed(mut secs, (std.sys.Clock.now() - f.from).to_f64() / 1_000_000_000.0, 1, false)
+        put("Got ${thousands(x.keys)} ${if x.keys == 1 { "key" } else { "keys" }}${if x.got > 0 { ", ${amount(x.got)}" } else { "" }}, after ${std.bytes.Bytes.into_str_lossy(move secs)} seconds.\n")
+        if x.dead > 0 && w.guest.file.len() > 0 { put("${thousands(x.dead)} more had run out since the file was written, and are not shown.\n") }
+        if x.gaps.len() > 0 { put("Not shown, because BloodKV has nothing like it: ${x.gaps}.\n") }
+        w.show()
+        put("Ctrl and C ends it. Nothing is kept.\n")
+        f.shown = true
+        return false
+    }
+    if !f.shown {
+        if x.over.len() > 0 { f.wipe(); complain("bloodkv: $from: ${x.over}"); return true }
+        if link < 2 && x.down.len() > 0 { f.now("Waiting for $from, trying again", x.down) }
+        else if x.loaded > 0 || (x.all > 0 && x.got == x.all) || w.guest.file.len() > 0 { f.now("Putting it in place", if x.loaded > 0 { "${thousands(x.loaded)} keys" } else { "" }) }
+        else if link == 2 { f.now("Getting the copy", if x.all > 0 { "${amount(x.got)} of ${amount(x.all)}" } else { amount(x.got) }) }
+        else { f.now("Waiting for the copy", "") }
+        return false
+    }
+    if x.over.len() > 0 { if !f.over { f.over = true; complain("$from: ${x.over}. What is here stays, as it was then.") }; return false }
+    if link == 0 && x.down.len() > 0 && !f.down { f.down = true; complain("The link to $from is gone: ${x.down}. What is here stays, and this tries again.") }
+    if link == 4 && f.down { f.down = false; put("The link to $from is back, and nothing is missing.\n") }
+    false
+}
+
+/// The end: deletes the copy, and answers what to tell the system.
+fn Welcome.leave(w: Welcome, srv: Server) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if !w.guest.on() { return 0 }
+    if !w.guest.move_out() { complain("${w.guest.dir} could not be deleted. Nobody can read what is in it, because the key was only in the memory of this program") }
+    std.sync.Mutex.with(srv.pair.tale) { mut x => if x.born == 0 && x.over.len() > 0 { 1 } else { 0 } }
+}
