@@ -233,6 +233,9 @@ def act(steps, at):
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
         if blocks and i not in waits: asked[i] = cmds
         changing = {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") for c in cmds) else set())
+        # Valkey keeps news for those who track by prefix until it has read all that came in. Whether a HELLO right behind the
+        # change counts for it already is up to the network: the same commands lead to one answer or the other.
+        if any(c[0] == "HELLO" for c in cmds[1:]) and any("BCAST" in c for _, v in steps[:n + 1] for c in v): changing.add(i)
         before = a, b
         # One that gives up by itself: wait until it has.
         short = 0.02 in cmds[0] and not (p[i] and "b" in p[i]["flags"])
