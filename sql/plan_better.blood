@@ -138,7 +138,9 @@ fn Base.push(mut b: Base, move p: Plan, move xs: Vec<X>) -> Plan fails { tables.
             let (a, c) = (p.kid(0), p.kid(1))
             let (o1, o2) = (a.out.clone(), c.out.clone())
             // Who reads it goes by the place of a column.
-            p.kids = [just(b.push(move a, [])?, o1), just(b.push(move c, move go)?, o2)]
+            a = just(b.push(move a, [])?, o1)
+            sized_read(mut c, p.table, b.job.guess(a).n)
+            p.kids = [move a, just(b.push(move c, move go)?, o2)]
             p
         }
         _ => {
@@ -150,6 +152,8 @@ fn Base.push(mut b: Base, move p: Plan, move xs: Vec<X>) -> Plan fails { tables.
         }
     }
 }
+/// Who reads it knows then how much there is.
+fn sized_read(mut p: Plan, table: u64, n: f64) { if p.op == .Read && p.table == table { p.size = n }; for k in mut p.kids { sized_read(mut k, table, n) } }
 /// With exactly these columns, in this order.
 fn just(move p: Plan, out: [Slot]) -> Plan {
     if p.out.len() == out.len() { let same = true; for i in 0..out.len() { if out[i].id != p.out[i].id { same = false } }; if same { return move p } }
@@ -239,7 +243,7 @@ fn Base.push_join(mut b: Base, move p: Plan, move go: Vec<X>) -> Plan fails { ta
         if (p.how == .Left || p.how == .Semi || p.how == .Anti || p.how == .Mark || p.how == .Single) && u.within(other) && !u.is_empty() { to_right.push(move x) } else if (p.how == .Right || p.how == .Semi) && u.within(own) && !u.is_empty() { to_left.push(move x) } else { p.on.push(move x) }
     }
     if move naked is .Some(x) { p.on.push(move x) }
-    if p.how == .Semi && l.op == .Join && l.how == .Inner {
+    if p.how == .Semi && l.in_a_row() {
         // Perhaps it belongs to only one of the tables that are joined.
         let need = Ids {}
         for x in p.on { x.uses(mut need) }
@@ -259,6 +263,8 @@ fn Base.push_join(mut b: Base, move p: Plan, move go: Vec<X>) -> Plan fails { ta
     left_with(move p, move up)
 }
 
+/// Whether these are tables next to each other, perhaps with conditions: see `flat`.
+fn Plan.in_a_row(p: Plan) -> bool { if p.op == .Filter { return p.kids[0].op == .Join && p.kids[0].how == .Inner && !p.xs.any({ x => !x.fixed() }) }; p.op == .Join && p.how == .Inner }
 /// All tables of joins in a row.
 fn flat(move p: Plan, mut to: Vec<Plan>, mut conds: Vec<X>) {
     if p.op == .Join && p.how == .Inner { for x in std.mem.replace(mut p.on, []) { split_and(x.clone(), mut conds) }; let (a, c) = (p.kid(0), p.kid(1)); flat(move a, mut to, mut conds); flat(move c, mut to, mut conds); return }
@@ -317,7 +323,7 @@ fn Base.cluster_with(mut b: Base, move p: Plan, move go: Vec<X>, move semi: Opti
         let at: Option<u64> = .None
         for i in 0..n { if left.within(gives[i]) { at = .Some(i) } }
         let whole_n = 1.0
-        for g in guesses { whole_n = whole_n * g.n }
+        for g in guesses { whole_n = at_most(whole_n * g.n, PLENTY) }
         let every = Guess { n: whole_n }
         for g in guesses { every.cols.append_move(g.cols.clone()) }
         for x in links { whole_n = whole_n * every.link(x) }
@@ -335,14 +341,31 @@ fn Base.cluster_with(mut b: Base, move p: Plan, move go: Vec<X>, move semi: Opti
     left_with(move r, move wild)
 }
 
-fn equal_to(same: [Vec<(u32, u64, f64)>], id: u32) -> Option<u64> { same.find_index({ c => c.any({ m => m.0 == id }) }) }
-fn member(id: u32, guesses: [Guess], gives: [Ids]) -> (u32, u64, f64) { let r: u64 = 0; for i in 0..gives.len() { if gives[i].has(id) { r = i } }; (id, r, if guesses[r].of(id) is .Some(k) { guesses[r].cols[k].kinds } else { at_least(guesses[r].n, 1.0) }) }
+/// One of the columns in an equality between tables: which table it belongs to, and how many kinds of it to count with.
+@derive(Copy) struct Tie { id: u32, table: u64, kinds: f64, log: f64 = 0.0, hint: Hint }
+fn equal_to(same: [Vec<Tie>], id: u32) -> Option<u64> { same.find_index({ c => c.any({ m => m.id == id }) }) }
+fn member(id: u32, guesses: [Guess], gives: [Ids]) -> Tie {
+    let r: u64 = 0
+    for i in 0..gives.len() { if gives[i].has(id) { r = i } }
+    let n = at_least(guesses[r].n, 1.0)
+    let h = if guesses[r].of(id) is .Some(k) { guesses[r].cols[k] } else { Hint { id, kinds: n, all: n, rows: n } }
+    Tie { id, table: r, kinds: at_least(h.kinds, 1.0), hint: h }
+}
+/// What nobody has counted has no more kinds than what it is equal to.
+fn agree(mut v: Vec<Tie>) {
+    let (most, sure) = (0.0f64, false)
+    for m in v {
+        if m.hint.sure == .Count { most = if sure { at_least(most, m.hint.all) } else { m.hint.all }; sure = true } else if !sure && (most == 0.0 || m.hint.all < most) { most = m.hint.all }
+    }
+    for m in mut v { m.kinds = at_least(m.hint.within(most), 1.0); m.log = std.f64.ln(m.kinds) }
+}
 /// In which order to join: all of them are tried when there are few tables, and otherwise the smallest next step is taken each time.
 fn ordered_joins(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move links: Vec<X>) -> Plan {
     let n = rels.len()
     if n == 1 { let p = rels.pop() catch { _ => Plan { op: .Empty } }; return Plan.filter(move p, move links) }
+    if n > BITS { return in_pieces(move rels, guesses, gives, move links) }
     // Columns that are all equal. Between two sets of tables, one comparison for each of these is enough.
-    let same: Vec<Vec<(u32, u64, f64)>> = []       // column, table, how many kinds
+    let same: Vec<Vec<Tie>> = []
     let types: Vec<X> = []
     let other: Vec<X> = []
     for x in move links {
@@ -363,16 +386,18 @@ fn ordered_joins(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move link
         let k: u64 = 0
         while k < same[c].len() {
             let m = same[c][k]
-            let first = same[c].find_index({ o => o.1 == m.1 }) ?? k
+            let first = same[c].find_index({ o => o.table == m.table }) ?? k
             if first == k { k += 1; continue }
-            if same[c][first].0 != m.0 { let e = types[c].clone(); e.kids[0].id = same[c][first].0; e.kids[1].id = m.0; let r = std.mem.replace(mut rels[m.1], Plan { op: .Empty }); rels[m.1] = Plan.filter(move r, [move e]) }
+            if same[c][first].id != m.id { let e = types[c].clone(); e.kids[0].id = same[c][first].id; e.kids[1].id = m.id; let r = std.mem.replace(mut rels[m.table], Plan { op: .Empty }); rels[m.table] = Plan.filter(move r, [move e]) }
             let _ = try same[c].remove(k)
         }
+        agree(mut same[c])
     }
     let sizes: Vec<f64> = []
-    for g in guesses { sizes.push(at_least(g.n, 1.0)) }
+    for g in guesses { sizes.push(std.f64.ln(clamped(g.n, 1.0, PLENTY))) }
     let f = Field { n: move sizes, same: move same, eq: move types, other: [], uses: [] }
-    for x in other { let m: u64 = 0; let u = x.used(); for i in 0..n { if u.meets(gives[i]) { m |= 1u64 << i } }; f.uses.push(m); let every = Guess { n: 1000.0 }; for g in guesses { every.cols.append_move(g.cols.clone()) }; f.weight.push(every.link(x)) }
+    f.twins()
+    for x in other { let m: u64 = 0; let u = x.used(); for i in 0..n { if u.meets(gives[i]) { m |= 1u64 << i } }; f.uses.push(m); let every = Guess { n: 1000.0 }; for g in guesses { every.cols.append_copy(g.cols) }; f.weight.push(std.f64.ln(clamped(every.link(x), 1.0e-30, 1.0))) }
     f.other = move other
     let tree = if n <= 10 { f.best() } else { f.greedy() }
     let ready: Vec<Option<Plan>> = []
@@ -380,26 +405,67 @@ fn ordered_joins(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move link
     let done: Vec<bool> = Vec.filled(f.other.len(), false)
     f.build(tree, tree.len() - 1, mut ready, mut done)
 }
-/// The tables of a join and what holds them together. Sets of tables are bits.
-struct Field { n: Vec<f64>, same: Vec<Vec<(u32, u64, f64)>>, eq: Vec<X>, other: Vec<X>, uses: Vec<u64>, weight: Vec<f64> = [] }
+/// More tables than there are bits: the first of them are joined, and then count as one.
+const BITS: u64 = 64
+fn in_pieces(move rels: Vec<Plan>, guesses: [Guess], gives: [Ids], move links: Vec<X>) -> Plan {
+    let rest: Vec<Plan> = []
+    while rels.len() > BITS { rest.insert(0, rels.pop() catch { _ => break }) catch { _ => {} } }
+    let all = Ids {}
+    let one = Guess { n: 1.0 }
+    for i in 0..BITS { all.join(gives[i]); one.n = at_most(at_least(one.n, guesses[i].n), PLENTY); one.cols.append_copy(guesses[i].cols) }
+    let (own, more) = apart_by(move links, { x => x.used().within(all) })
+    rest.insert(0, ordered_joins(move rels, guesses[0..BITS], gives[0..BITS], move own)) catch { _ => {} }
+    let (g, v): (Vec<Guess>, Vec<Ids>) = ([move one], [move all])
+    for i in BITS..guesses.len() { g.push(guesses[i].clone()); v.push(gives[i].clone()) }
+    ordered_joins(move rest, g, v, move more)
+}
+/// The tables of a join and what holds them together. Sets of tables are bits. `n`, `weight` and the numbers in `twin` are logarithms:
+/// the product of many tables is more than a number can hold.
+struct Field { n: Vec<f64>, same: Vec<Vec<Tie>>, eq: Vec<X>, other: Vec<X>, uses: Vec<u64>, weight: Vec<f64> = [], twin: Vec<(u64, u64, f64)> = [] }
+/// Two tables that have more than one column in common, like both parts of a key: these do not leave out rows independently of
+/// each other. So many times more rows are left than all of them by themselves would make one think.
+fn Field.twins(mut f: Field) {
+    for k in 1..f.n.len() { for i in 0..k {
+        let (all, most, count, a, c) = (1.0f64, 0.0f64, 0u64, 0.0f64, 0.0f64)
+        let (of, one) = ((0u32, 0u32), true)
+        for v in f.same {
+            let (x, y) = (v.find_index({ m => m.table == i }) ?? continue, v.find_index({ m => m.table == k }) ?? continue)
+            let d = at_least(v[x].kinds, v[y].kinds)
+            all = all * d
+            most = at_least(most, d)
+            if count == 0 { of = (v[x].hint.of, v[y].hint.of) } else if of.0 != v[x].hint.of || of.1 != v[y].hint.of { one = false }
+            a = v[x].hint.rows
+            c = v[y].hint.rows
+            count += 1
+        }
+        if count > 1 && one { let r = all / capped(all, most, a, c); if r > 1.0 { f.twin.push((i, k, std.f64.ln(r))) } }
+    } }
+}
 /// `a` and `b` are places of other branches, or for a single table `a` is that and `b` nothing.
 @derive(Copy) struct Branch { set: u64, a: u64, b: u64 }
 const ALONE: u64 = 0xffff
 
 fn Field.size(f: Field, set: u64) -> f64 {
-    let r = 1.0
-    for i in 0..f.n.len() { if (set >> i) & 1 != 0 { r = r * f.n[i] } }
+    let r = 0.0
+    for i in 0..f.n.len() { if (set >> i) & 1 != 0 { r = r + f.n[i] } }
     for c in f.same {
         // One of each table, and of these all but the one with the fewest kinds.
-        let (low, all, had, k) = (0.0f64, 1.0f64, 0u64, 0u64)
-        for m in c { if (set >> m.1) & 1 == 0 || (had >> m.1) & 1 != 0 { continue }; had |= 1u64 << m.1; k += 1; all = all * at_least(m.2, 1.0); if low == 0.0 || m.2 < low { low = m.2 } }
-        if k > 1 { r = r / (all / at_least(low, 1.0)) }
+        let (low, all, had, k) = (0.0f64, 0.0f64, 0u64, 0u64)
+        for m in c { if (set >> m.table) & 1 == 0 || (had >> m.table) & 1 != 0 { continue }; had |= 1u64 << m.table; k += 1; all = all + m.log; if k == 1 || m.log < low { low = m.log } }
+        if k > 1 { r = r - (all - low) }
     }
-    for i in 0..f.other.len() { if f.uses[i] & ~set == 0 { r = r * f.weight[i] } }
-    at_least(r, 1.0)
+    for i in 0..f.other.len() { if f.uses[i] & ~set == 0 { r = r + f.weight[i] } }
+    // Once for each table that has such a one before it.
+    let i: u64 = 0
+    while i < f.twin.len() {
+        let (k, more) = (f.twin[i].1, 0.0f64)
+        while i < f.twin.len() && f.twin[i].1 == k { if (set >> k) & (set >> f.twin[i].0) & 1 != 0 { more = at_least(more, f.twin[i].2) }; i += 1 }
+        r = r + more
+    }
+    if r <= 0.0 { 1.0 } else if r > 460.0 { PLENTY } else { std.f64.exp(r) }
 }
 fn Field.linked(f: Field, a: u64, b: u64) -> bool {
-    for c in f.same { let (x, y) = (false, false); for m in c { if (a >> m.1) & 1 != 0 { x = true }; if (b >> m.1) & 1 != 0 { y = true } }; if x && y { return true } }
+    for c in f.same { let (x, y) = (false, false); for m in c { if (a >> m.table) & 1 != 0 { x = true }; if (b >> m.table) & 1 != 0 { y = true } }; if x && y { return true } }
     for u in f.uses { if u & a != 0 && u & b != 0 && u & ~(a | b) == 0 { return true } }
     false
 }
@@ -430,7 +496,7 @@ fn Field.best(f: Field) -> Vec<Branch> {
             if pick != 0 { break }
         }
         cost[s] = low
-        how[s] = pick
+        how[s] = if pick != 0 { pick } else { s & (s - 1) }
     }
     let v: Vec<Branch> = []
     let _ = f.unfold(how, end - 1, mut v)
@@ -447,7 +513,7 @@ fn Field.greedy(f: Field) -> Vec<Branch> {
     let v: Vec<Branch> = []
     let live: Vec<u64> = []
     let size: Vec<f64> = []
-    for i in 0..f.n.len() { let bit: u64 = if i < 64 { 1u64 << i } else { 0 }; v.push(Branch { set: bit, a: i, b: ALONE }); live.push(i); size.push(f.n[i]) }
+    for i in 0..f.n.len() { let bit: u64 = if i < 64 { 1u64 << i } else { 0 }; v.push(Branch { set: bit, a: i, b: ALONE }); live.push(i); size.push(std.f64.exp(f.n[i])) }
     while live.len() > 1 {
         let (x, y, low) = (0u64, 1u64, 1.0e300f64)
         for i in 0..live.len() { for k in 0..i {
@@ -474,7 +540,12 @@ fn Field.build(f: Field, tree: [Branch], at: u64, mut rels: Vec<Option<Plan>>, m
     let on: Vec<X> = []
     for i in 0..f.same.len() {
         let (l, r): (Option<u32>, Option<u32>) = (.None, .None)
-        for m in f.same[i] { if (a >> m.1) & 1 != 0 && l.is_none() { l = .Some(m.0) }; if (c >> m.1) & 1 != 0 && r.is_none() { r = .Some(m.0) } }
+        for m in f.same[i] { if (a >> m.table) & 1 != 0 && l.is_none() { l = .Some(m.id) }; if (c >> m.table) & 1 != 0 && r.is_none() { r = .Some(m.id) } }
+        // Tables that have more in common stay together: then it is seen that these are one key.
+        for t in f.twin {
+            let (u, v) = if (a >> t.0) & (c >> t.1) & 1 != 0 { (t.0, t.1) } else if (a >> t.1) & (c >> t.0) & 1 != 0 { (t.1, t.0) } else { continue }
+            if f.same[i].find_index({ m => m.table == u }) is .Some(j) { if f.same[i].find_index({ m => m.table == v }) is .Some(k) { l = .Some(f.same[i][j].id); r = .Some(f.same[i][k].id); break } }
+        }
         if l is .Some(p) { if r is .Some(q) { let e = f.eq[i].clone(); e.kids[0].id = p; e.kids[1].id = q; on.push(move e) } }
     }
     for i in 0..f.other.len() { if !done[i] && f.uses[i] & ~(a | c) == 0 && f.uses[i] & a != 0 && f.uses[i] & c != 0 { done[i] = true; on.push(f.other[i].clone()) } }

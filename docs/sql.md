@@ -157,6 +157,18 @@ A question that needs more memory ends with `Out of Memory Error`, and nothing e
 
 `EXPLAIN` in front of a question shows the steps it will take, `EXPLAIN ANALYZE` answers it and shows how many rows each step handed on, and how long it took. In the workbench this is the view *Plan*.
 
+In which order tables are joined makes much of the difference. Nobody has to write them down in a good one: with up to ten tables all orders are weighed against each other, and with more the smallest next step is taken each time. (An outer join stays where it is.) How many rows a step leaves is guessed from what the files say of their columns, which is the number `~` in `EXPLAIN`:
+
+| | Rows | Smallest and largest value, NULLs | How many different values |
+|---|---|---|---|
+| DuckDB files | yes | yes | yes |
+| Parquet | yes | where the program that wrote it kept them | from the size of the dictionaries, where all pages use one |
+| Tables of the database itself | yes | of whole numbers and dates, but not how many NULLs | from these, and in a primary key |
+| Excel | yes | | |
+| CSV, JSON | | | |
+
+Nothing is read for this but what the file has written down. What is not known is guessed from the number of rows, and where that is not known, from 100,000 of them. Numbers that are wrong can make a question slow, but not its answer wrong.
+
 ## The workbench
 
 The page is part of the binary, and so is the SQL that runs in it. It fetches nothing from anywhere else.
