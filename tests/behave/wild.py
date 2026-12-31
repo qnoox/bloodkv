@@ -41,6 +41,11 @@ HSET words a hello t world b red,blue n 5 g 13.36,38.11""".split("\n")]
 BITS = "a b hello wor* *l* %helo% w'h?l*' \"a b\" @a:x @b:{red|b*} @n:[N N] @n:[(N N] @n>=N @n==N @g:[N N N km] @t|a:( ( ) | - ~ : = > < >= $p $ { } [ ] \" ' * % => =>{$weight:N;} =>{$slop:N;$inorder:true;} =>[KNN @ isempty(@a) ismissing(@b) \\ ; , + N".split()
 
 
+def every(c):
+    """What COMMAND says of all commands, those too that are only for the log and in no list."""
+    return c.call("COMMAND") + c.call("COMMAND", "INFO", *"topk._add_seeded topk._incrby_seeded tdigest._read_add ts._with table._make table._change".split())
+
+
 def arg():
     k = rnd.random()
     if k < 0.36: return rnd.choice(NUMS)
@@ -92,7 +97,7 @@ def command(table):
 
 def test_wild_arguments():
     s = Server("--maxmemory", "400mb", "--save", "")
-    table = [(n.decode(), ar, first) for n, ar, _, first, *_ in s.conn().call("COMMAND")]
+    table = [(n.decode(), ar, first) for n, ar, _, first, *_ in every(s.conn())]
     table = [t for t in table if t[0] not in SKIP and not t[0].startswith(("bl", "bz", "br", "wait"))]
     assert len(table) > 200, len(table)
     r, stops = s.conn(timeout=3), {}
@@ -175,7 +180,7 @@ def test_everything_from_within():
         return a, b, c
     r, others = s.conn(timeout=5), crowd()
     leave_out = set("shutdown quit monitor debug subscribe psubscribe ssubscribe unsubscribe punsubscribe sunsubscribe replicaof slaveof follow reset hello auth multi exec discard client config acl".split())
-    table = [(n.decode(), ar, first) for n, ar, _, first, *_ in r.call("COMMAND") if n.decode() not in leave_out]
+    table = [(n.decode(), ar, first) for n, ar, _, first, *_ in every(r) if n.decode() not in leave_out]
     table += [(x, 1, 0) for x in ("info replication", "info everything", "wait 1 0", "waitaof 1 0 0", "waitaof 0 3 0", "blpop none 0", "xread BLOCK 0 STREAMS none $", "lock lock you 100 WAIT 0", "client list", "client info", "config get *", "acl list", "memory stats", "object encoding str", "script load x")]
     table += [(x, 1, 0) for x in """client id|client getname|client setname x|client setinfo lib-name x|client no-evict on|client no-touch on|client tracking on|client tracking on bcast prefix a|client tracking on optin
 client caching yes|client tracking off|client tracking on noloop|client trackinginfo|client getredir|client unblock 3|client unblock 4 error|client kill id 4|client kill type pubsub|client kill maxage 0 skipme yes|client pause 1|client pause 1 write|client unpause|client reply on

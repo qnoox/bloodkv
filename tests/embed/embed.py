@@ -27,6 +27,7 @@ def test_every_type():
         eq(db("BLPOP", "none", 0), None)  # nobody else could ever fill it
         assert db("LOCK", "door", "me", 10000) > 0; eq(db("LOCK", "door", "you", 10000), None)
         assert db("MEMORY", "USAGE", "l") > 0 and db("COMMAND", "COUNT") > 290
+        names = db("COMMAND", "DOCS")[::2]; eq(db("COMMAND", "COUNT"), len(names)); assert b"table._make" not in names and b"zadd" in names
         objects(lambda: db("INCR", "l"), "WRONGTYPE"); objects(lambda: db("GET"), "ERR wrong number"); objects(lambda: db("SUBSCRIBE", "x"), "ERR 'subscribe' needs the server")
 
 
