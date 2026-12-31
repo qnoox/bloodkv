@@ -46,6 +46,7 @@ const apart = {
     await enter("looker", "not it"); await seen("#wrong", /password/i); eq(await p.locator("#keys").isVisible(), false, "a wrong password shows nothing");
     await enter("looker"); await keys(2); await seen("#p-mem", /B$/); await fine("a user without PING gets in");
     await go("activity"); await p.locator("svg.plot").nth(3).waitFor(); await seen("#slow", "This user may not run SLOWLOG GET."); await seen("#clients", "This user may not run CLIENT LIST."); await go("console"); await seen("#hints", "This user may not run COMMAND DOCS.");
+    await p.fill("#line", "HELP"); await p.press("#line", "Enter"); await seen("#out .bad", "No help here: This user may not run COMMAND DOCS.");
     await fine("and learns what else is kept back");
     await cmd("ACL", "SETUSER", "looker", "resetpass", ">another"); await seen("#wrong", /password/i);
     eq(await p.locator("main > section:visible").count(), 0, "a password that is over leads to the login");
@@ -182,11 +183,34 @@ const apart = {
   await seen("#hints .usage", "key field"); await p.press("#line", "ArrowUp");
   eq(await p.inputValue("#line"), "ZRANGE score 0 -1", "arrow up brings the last line back");
 
+  // Each answer as its parts: a table as its rows, all else as text.
+  const answer = async (l) => {
+    const n = await p.locator("#out > *").count();
+    await p.fill("#line", l); await p.press("#line", "Enter"); await p.waitForFunction((n) => document.querySelectorAll("#out > *").length > n + 1, n);
+    return p.evaluate((n) => [...document.querySelectorAll("#out > *")].slice(n + 1).map((e) => (e.querySelector("table") ? [...e.querySelectorAll("tr")].map((r) => [...r.cells].map((c) => [...c.children].map((x) => x.textContent).join(" "))) : e.innerText.trim())), n);
+  };
+  eq(await answer('SQL "SELECT 1 AS a"'), [[["a integer"], ["1"]]], "an answer to SQL is a table");
+  eq(await answer(`SQL "SELECT NULL AS n, 'NULL' AS t, ['x', NULL, 'NULL', 'a, b', ' '] AS l, {x: 1, y: {z: NULL}} AS s, MAP{'2': 'b', '1': 'a'} AS m, 9007199254740993 AS big, 1.50::DECIMAL(5,2) AS d, true AS b, '<b>x</b>' AS h"`).then((x) => x[0][1]),
+    ["NULL", "NULL", "[x, NULL, 'NULL', 'a, b', ' ']", "{'x': 1, 'y': {'z': NULL}}", "{'2': b, '1': a}", "9007199254740993", "1.50", "true", "<b>x</b>"], "with NULL and nested values, and every digit");
+  eq(await p.locator("#out table").last().locator(".null").count(), 1, "NULL does not look like the word");
+  eq([await answer('SQL "SELECT 1 AS a WHERE false"'), await answer('SQL "CREATE TEMP TABLE here(a INT)"'), (await answer('SQL "EXPLAIN SELECT 1"'))[0].split("\n")[0]], [[[["a integer"]], "0 rows"], ["OK"], "PROJECTION  (~1 rows)"], "no rows, nothing to say, and a plan");
+  const [long, note] = await answer('SQL "SELECT range AS i, repeat(\'wide \', 9) AS a, repeat(\'wide \', 9) AS b, repeat(\'wide \', 9) AS c, repeat(\'wide\', 90) AS d FROM range(1300)"');
+  eq([long.length, long.at(-1)[0], note.split("\n")[0]], [41, "39", "40 of 1,300 rows, 1,260 more"], "a long answer is cut and says so");
+  await p.click("#out .rest button"); await seen("#out .rest", "540 of 1,300 rows, 760 more"); await p.click("#out .rest button"); await p.click("#out .rest button"); await p.locator("#out .rest button").waitFor({ state: "detached" });
+  eq([await p.locator("#out table").last().locator("tr").count(), await p.locator("#out .rest").last().innerText()], [1301, "1,300 rows"], "all of it is there");
+  const slides = () => p.evaluate(() => { const x = [...document.querySelectorAll("#out .scroll")].at(-1), o = document.getElementById("out"); return [x.scrollWidth > x.clientWidth, o.scrollWidth <= o.clientWidth]; });
+  eq([await slides(), await fits()], [[true, true], true], "a wide one scrolls by itself");
+  const all = await answer("HELP");
+  eq([all[0].startsWith("string\n"), all.some((x) => /^hash\n.*HGETALL/.test(x)), await answer("help hget")], [true, true, ["HGET key field\nReturns the value of a field in a hash."]], "HELP knows all commands, and each of them");
+  eq([await answer("help config get").then((x) => x[0].split("\n")[0]), await answer("help config").then((x) => x.length > 4), await answer("help nothing")], ["CONFIG GET parameter [parameter ...]", true, ["There is no command called NOTHING."]], "their parts, too");
+  eq([await answer("select 3"), await answer("MULTI").then((x) => /needs a connection that lasts/.test(x[0])), await p.inputValue("#db")], [["(error) SELECT does nothing here: the console uses the database chosen at the top of the page, now 0"], true, "0"], "SELECT names the choice, and a transaction needs a connection");
+  eq(await answer("INCRBY huge 9007199254740993"), ["(integer) 9007199254740993"], "a large number keeps its digits");
+
   await p.click('a[href="#activity"]'); await p.locator("svg.plot").nth(3).waitFor(); await seen("#commands td", "XADD"); await seen("#clients td", "default");
   await p.locator("svg.plot").first().hover(); await p.locator("#tip").waitFor(); await p.check("#as-table"); await seen("#samples th", "Memory"); await p.uncheck("#as-table");
   checks.push("activity shows charts, commands and clients");
   await p.setViewportSize({ width: 360, height: 700 });
-  for (const s of ["keys", "console", "activity"]) { await p.click(`a[href="#${s}"]`); await p.locator("#" + s).waitFor(); eq(await fits(), true, `${s} fits a phone`); }
+  for (const s of ["keys", "console", "activity"]) { await p.click(`a[href="#${s}"]`); await p.locator("#" + s).waitFor(); eq(await fits(), true, `${s} fits a phone`); if (s === "console") eq(await slides(), [true, true], "and its tables scroll by themselves"); }
   await p.click("#leave"); await p.locator("#login").waitFor();
   eq(wrong, [], "the browser has nothing to complain about");
   await b.close();

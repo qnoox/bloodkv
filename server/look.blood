@@ -147,16 +147,20 @@ function text(b64) {
   for (const b of bytes) s += b >= 32 && b < 127 && b !== 92 ? String.fromCharCode(b) : "\\x" + b.toString(16).padStart(2, "0");
   return Object.assign(new String(s), { raw: true });
 }
-const open_up = (x) => (typeof x === "string" ? text(x) : Array.isArray(x) ? x.map((y) => (y && y.error ? new Error(y.error) : open_up(y))) : x);
+const open_up = (x) => (typeof x === "string" ? text(x) : Array.isArray(x) ? x.map((y) => (y && y.error ? new Error(y.error) : open_up(y))) : x && typeof x === "object" ? named(x) : x);
+/** Only answers to SQL have these: values with names, which are packed like all text. */
+const named = (x) => new Map(Object.entries(x).map(([k, v]) => [String(text(k)), open_up(v)]));
+/** Whole numbers that a page would round keep all their digits, where the browser tells them. */
+const exact = (_, v, was) => (typeof v === "number" && !Number.isSafeInteger(v) && /^-?\d+$/.test(was?.source) ? BigInt(was.source) : v);
 
 class Locked extends Error { }
 
-async function post(path, body) {
+async function post(path, body, revive) {
   const headers = { "Content-Type": "application/json", "Upstash-Encoding": "base64", "X-DB": String(state.db) };
   if (state.auth) headers.Authorization = state.auth;
   let r;
   try { r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) }); } catch { throw new Error("The server does not answer."); }
-  const x = await r.json();
+  const x = revive ? JSON.parse(await r.text(), revive) : await r.json();
   if (r.status === 401) throw new Locked(x.error);
   return x;
 }
@@ -444,10 +448,70 @@ function split(line) {
 function lay(x, pad = "") {
   if (x === null) return "(nil)";
   if (x instanceof Error) return `(error) ${x.message}`;
-  if (typeof x === "number") return `(integer) ${x}`;
+  if (typeof x === "number" || typeof x === "bigint") return `(integer) ${x}`;
   if (Array.isArray(x)) return x.length ? x.map((y, i) => { const n = `${i + 1}) `; return (i ? pad : "") + n + lay(y, pad + " ".repeat(n.length)); }).join("\n") : "(empty)";
   const s = String(x);
   return pad || /^\s|\s$|^$/.test(s) ? JSON.stringify(s) : s;
+}
+
+/** A value from an answer to SQL, written like `bloodkv sql` writes it. Inside of another one, a text that could be taken for something else has quotes. */
+function as_text(x, inside) {
+  if (x === null) return "NULL";
+  if (Array.isArray(x)) return `[${x.map((y) => as_text(y, true)).join(", ")}]`;
+  if (x instanceof Map) return `{${[...x].map(([k, v]) => `${quoted(k)}: ${as_text(v, true)}`).join(", ")}}`;
+  const s = String(x);
+  return inside && (/^$|^\s|\s$|["'(),:=[\\\]{}]/.test(s) || /^null$/i.test(s)) ? quoted(s) : s;
+}
+const quoted = (s) => `'${s.replace(/['\\]/g, "\\$&")}'`;
+
+const ROWS = 40;
+/** The answer to a question in SQL as a table. Rows are only unpacked once they are shown. */
+function sheet({ heads, types, rows }) {
+  if (!heads.length) return el("div", {}, "OK");
+  const value = (x) => as_text(open_up(x));
+  // A plan has lines of its own.
+  if (heads.join() === "explain_key,explain_value") return el("div", {}, rows.map((r) => value(r[1]).trimEnd()).join("\n"));
+  const side = types.map((t) => (is_number(t) ? "num" : null)), body = el("tbody"), note = el("div", { class: "row rest" });
+  let n = 0;
+  const more = (k) => {
+    body.append(...rows.slice(n, n + k).map((r) => el("tr", {}, r.map((x, i) => el("td", { class: side[i] }, el("div", { class: x === null ? "null" : null }, cut(value(x), 1000)))))));
+    n = Math.min(n + k, rows.length);
+    const all = rows.length.toLocaleString("en-US"), left = rows.length - n;
+    fill(note, el("span", { class: "none" }, left ? `${n.toLocaleString("en-US")} of ${all} rows, ${left.toLocaleString("en-US")} more` : `${all} rows`), left ? el("button", { onclick: () => more(PAGE) }, "Show more") : null);
+  };
+  more(ROWS);
+  return [el("div", { class: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: side[i], scope: "col", title: types[i] }, el("div", {}, h), el("small", {}, cut(types[i].toLowerCase(), 40)))))), body)), rows.length === 1 ? null : note];
+}
+
+/** What there is to know about the commands, once somebody wants to. */
+async function learn() {
+  if (state.words.size) return;
+  const docs = read_docs(await run("COMMAND", "DOCS"));
+  state.topics = [...new Set(docs.map(([, d]) => d.group))];
+  state.words = new Map(docs.sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+}
+const read_docs = (l) => twos(l).map(([name, d]) => [String(name).toUpperCase(), Object.fromEntries(twos(d.map(String)))]);
+
+/** HELP as `bloodkv cli` has it: all commands by topic, or what one of them takes and does. */
+async function help(name, sub) {
+  try { await learn(); } catch (e) { throw new Error(barred(e) ? `No help here: ${barred(e)}` : e.message); }
+  if (!name) return state.topics.map((t) => el("div", {}, el("b", {}, t), el("div", { class: "names" }, [...state.words].filter(([, d]) => d.group === t).map(([w]) => w).join("  "))));
+  if (!state.words.has(name)) return el("div", {}, `There is no command called ${name}.`);
+  // The page without a server knows of no parts.
+  const parts = await run("COMMAND", "LIST", "FILTERBY", "PATTERN", `${name}|*`).then((l) => (l.length ? run("COMMAND", "DOCS", ...l.map(String).sort()) : l)).then(read_docs).catch(() => []);
+  const all = [[name, state.words.get(name)], ...parts.map(([w, d]) => [w.replace("|", " "), d])], one = all.filter(([w]) => w === `${name} ${sub}`);
+  return (one.length ? one : all).map(([w, d]) => el("div", {}, el("b", {}, w), ` ${d.syntax}`, el("div", { class: "names hint" }, d.summary)));
+}
+
+/** What the console shows for a command. */
+async function answer(cmd) {
+  if (/^(help|\?)$/i.test(cmd[0])) return help(...cmd.slice(1).map((w) => w.toUpperCase()));
+  // What stands behind a # is sent nowhere. The page without a server tells by it what was typed from what the page itself asks.
+  const { error, result: r } = await post("/#console", cmd, exact);
+  if (error !== undefined) throw new Error(/^select$/i.test(cmd[0]) && /needs a connection that lasts/.test(error) ? `SELECT does nothing here: the console uses the database chosen at the top of the page, now ${state.db}` : error);
+  if (!r || typeof r !== "object" || Array.isArray(r)) return el("div", {}, lay(r === "OK" ? r : open_up(r)));
+  const { columns, types, rows } = Object.fromEntries(Object.entries(r).map(([k, v]) => [text(k), v]));
+  return sheet({ heads: columns.map((x) => String(text(x))), types: types.map((x) => String(text(x))), rows });
 }
 
 const past = JSON.parse(kept("lines") || "[]"); let place = past.length;
@@ -457,18 +521,15 @@ async function submit(line) {
   out.append(el("div", { class: "q" }, line));
   past.push(line); if (past.length > 200) past.shift(); place = past.length;
   keep("lines", JSON.stringify(past));
-  try { out.append(el("div", {}, lay(await run(...split(line))))); } catch (e) { if (e instanceof Locked) return trouble(e); out.append(el("div", { class: "bad" }, `(error) ${e.message}`)); }
+  try { out.append(...[await answer(split(line))].flat().filter(Boolean)); } catch (e) { if (e instanceof Locked) return trouble(e); out.append(el("div", { class: "bad" }, `(error) ${e.message}`)); }
   out.scrollTop = out.scrollHeight;
 }
 
 async function open_console() {
-  if (!$("out").children.length) $("out").append(el("div", { class: "hint" }, "Any command works here. Try ", el("code", {}, "SET hello world"), ", ", el("code", {}, "HISTORY hello"), " or ", el("code", {}, "ASOF -1m GET hello"), "."));
+  if (!$("out").children.length) $("out").append(el("div", { class: "hint" }, "Any command works here. Try ", el("code", {}, "SET hello world"), ", ", el("code", {}, "HISTORY hello"), " or ", el("code", {}, "ASOF -1m GET hello"), ". ", el("code", {}, "HELP"), " lists them all."));
   $("line").focus();
   if (!state.words.size) {
-    try {
-      const docs = twos(await run("COMMAND", "DOCS")).map(([name, d]) => [String(name).toUpperCase(), Object.fromEntries(twos(d.map(String)))]);
-      state.words = new Map(docs.sort((a, b) => (a[0] < b[0] ? -1 : 1)));
-    } catch (e) { state.mute = barred(e); }
+    try { await learn(); } catch (e) { state.mute = barred(e); }
     hint();
   }
 }
@@ -744,6 +805,12 @@ td.act button { padding: 0 6px; font-size: 12px; }
 #out .q { color: var(--soft); margin-top: 10px; }
 #out .q::before { content: "› "; color: var(--blood); }
 #out .bad { color: var(--blood-ink); }
+#out .names { padding-left: 2ch; }
+#out table { width: auto; margin-top: 4px; }
+#out td div, #out th div { width: max-content; max-width: min(60ch, 70vw); }
+#out .num div { margin-left: auto; }
+#out th small { font-size: 11px; font-weight: 400; white-space: nowrap; }
+#out .null { color: var(--soft); font-size: 11px; }
 #ask { display: flex; gap: 10px; align-items: center; padding: 12px 24px; border-top: 1px solid var(--edge); background: var(--card); }
 #ask span { color: var(--blood); font-size: 18px; }
 #ask input { flex: 1; font-family: var(--mono); }

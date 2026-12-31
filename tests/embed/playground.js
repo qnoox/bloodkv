@@ -49,6 +49,28 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await ask("REVERT user:1001 " + (Date.now() - 60000), /^OK$/);
     await ask("SET mine 1", /^OK$/);
     await ask("NONSENSE", /unknown command/);
+    await ask("HELP hget", /^HGET key field\n/);
+
+    // What is typed between MULTI and EXEC is a transaction. What the page itself asks meanwhile is not, and goes on.
+    const beats = async () => { const n = await page.evaluate("samples.length"); await page.waitForFunction((n) => samples.length > n + 1, n); eq(await page.locator("#trouble").isVisible(), false); };
+    const type = async (...lines) => { for (const [line, want] of lines) await ask(line, want); }, OK = /^OK$/, QUEUED = /^QUEUED$/;
+    const look = async (value) => { await page.click('a[href="#keys"]'); await page.click('button[data-key="mine"]'); await page.locator("#view pre", { hasText: value }).waitFor(); }, back = () => page.click('a[href="#console"]');
+    await type(["MULTI", OK], ["SET mine 2", QUEUED], ["GET mine", QUEUED], ["LPUSH mine x", QUEUED], ["INFO", QUEUED], ["CONFIG GET databases", QUEUED]);
+    await beats(); await look(/^1$/); await back();
+    await page.selectOption("#db", "3"); await back(); await ask("SET far 1", QUEUED); await page.selectOption("#db", "0"); await back();
+    await ask("EXEC", /^1\) "OK"\n2\) "2"\n3\) \(error\) WRONGTYPE .*\n4\) "bloodkv_version:.*\n5\) 1\) "databases"\n   2\) "16"\n6\) "OK"$/);
+    await type(["GET mine", /^2$/], ["EXISTS far", /0$/], ["EXEC", /EXEC without MULTI/], ["DISCARD", /DISCARD without MULTI/]);
+    await page.selectOption("#db", "3"); await back(); await type(["GET far", /^1$/], ["DEL far", /1$/]); await page.selectOption("#db", "0"); await back();
+    await type(["MULTI", OK], ["SET mine 3", QUEUED], ["DISCARD", OK], ["GET mine", /^2$/]);
+    // One that the engine does not take spoils all of it.
+    for (const [line, why] of [["NONSENSE", /unknown command/], ["GET", /wrong number/], ["MULTI", /can not be nested/], ["SELECT 1", /chosen at the top of the page, now 0$/]]) await type(["MULTI", OK], ["SET mine 3", QUEUED], [line, why], ["EXEC", /EXECABORT/], ["GET mine", /^2$/]);
+    // WATCH sees what is changed in the console and in the rest of the page, and nothing else.
+    await type(["WATCH mine", OK], ["GET mine", /^2$/]); await beats(); await type(["MULTI", OK], ["WATCH mine", /not allowed inside a transaction/], ["INCR mine", QUEUED], ["EXEC", /^1\) \(integer\) 3$/]);
+    await type(["WATCH mine", OK], ["SET mine 3", OK], ["MULTI", OK], ["INCR mine", QUEUED], ["EXEC", /^\(nil\)$/], ["MULTI", OK], ["INCR mine", QUEUED], ["EXEC", /^1\) \(integer\) 4$/]);
+    await type(["WATCH none mine", OK], ["MULTI", OK], ["SET mine lost", QUEUED]); await look(/^4$/); await page.click("#view >> text=Edit"); await page.fill("textarea", "5"); await page.click("text=Save"); await page.locator("#view pre", { hasText: /^5$/ }).waitFor(); await back();
+    await type(["EXEC", /^\(nil\)$/], ["WATCH mine", OK], ["SET mine 6", OK], ["UNWATCH", OK], ["MULTI", OK], ["UNWATCH", QUEUED], ["EXEC", /^1\) "OK"$/]);
+    await type(["SET mine 6 PX 200", OK], ["WATCH mine", OK]); await page.waitForTimeout(250); await type(["MULTI", OK], ["SET mine lost", QUEUED], ["EXEC", /^\(nil\)$/], ["SET mine 1", OK]);
+    await type(["SELECT 1", /^\(error\) SELECT does nothing here: .* now 0$/], ["HELLO 3", /needs a connection that lasts/], ["DBSIZE", /1$/]); await beats();
 
     // Files are asked by the engine in the page.
     await page.click('a[href="#sql"]');
@@ -86,10 +108,12 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await page.locator("#commands td", { hasText: "PTTL" }).waitFor();
     eq(await page.locator("#trouble").isVisible(), false);
 
-    // After a reload all of it is there again, the past included.
+    // After a reload all of it is there again, the past included. A transaction that was open is gone, as with a connection that ended.
+    await back(); await type(["MULTI", OK], ["SET mine lost", QUEUED]);
     await page.goto("about:blank"); await page.goto(at);
-    await page.click('button[data-key="mine"]');
+    await look(/^1$/);
     await page.locator(".past li", { hasText: "FLUSHALL" }).waitFor();
+    await back(); await type(["EXEC", /EXEC without MULTI/], ["GET mine", /^1$/]); await page.click('a[href="#keys"]');
     eq(await page.locator("button[data-key]").count(), 1);
     // A second tab does not get in the way of the first.
     const second = await tabs.newPage();
