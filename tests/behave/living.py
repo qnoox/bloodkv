@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How the server treats its clients and itself: large replies, limits, slow scripts, restarts. Everything here
 runs twice, once with io_uring and once with plain polling."""
-import json, math, os, random, re, signal, socket, sys, threading, time, urllib.request
+import itertools, json, math, os, random, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request
 import rig
 from rig import Err, eq, fails, main, until
 
@@ -295,6 +295,66 @@ def test_settings_in_any_form():
         s.start(wait=False)
         assert s.p.wait(5) != 0
         assert say in s.output(), (args, s.output())
+
+
+def said(conf, *args):
+    """What a server says at the start about its config file."""
+    s = rig.Server(*args, conf=conf)
+    try: s.client(); return list(itertools.takewhile(lambda l: not l.startswith("bloodkv "), s.output().splitlines()))
+    finally: s.stop()
+
+
+def test_a_file_with_misspelt_settings():
+    d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
+    path, more, log = (os.path.join(d, x) for x in ("a.conf", "more.conf", "kv.log"))
+    lines = ["# mine", "maxmmory 100mb", "", "jemalloc-bg-thread yes", "Apendfsync always", "hzz-of-nothing 5", "rdb-del-sync-files no", "include " + more,
+             "maxmemory=100mb", "loglevel: warning", "jemaloc-bg-thread no", "inclde " + more, "slaveoff 1.2.3.4 5", "[server]"]
+    open(path, "w").write("\n".join(lines) + "\n")
+    open(more, "w").write("\nset-max-inset-entries 7\n")
+    none = "there is no setting called '%s'"
+    want = ["ignoring settings that do nothing here: jemalloc-bg-thread rdb-del-sync-files"] + ["%s, line %d does nothing: %s" % x for x in (
+        (path, 2, none % "maxmmory" + ", did you mean 'maxmemory'?"),
+        (path, 5, none % "apendfsync" + ", did you mean 'appendfsync'?"),
+        (path, 6, none % "hzz-of-nothing"),
+        (more, 2, none % "set-max-inset-entries" + ", did you mean 'set-max-intset-entries'?"),
+        (path, 9, "a space has to follow 'maxmemory'"),
+        (path, 10, "a space has to follow 'loglevel'"),
+        (path, 11, none % "jemaloc-bg-thread" + ", did you mean 'jemalloc-bg-thread'?"),
+        (path, 12, none % "inclde" + ", did you mean 'include'?"),
+        (path, 13, none % "slaveoff" + ", did you mean 'slaveof'?"),
+        (path, 14, "it does not begin with the name of a setting"))]
+    eq(said(path), want)
+    # Once more in the log, for those who look there.
+    eq(said(path, "--logfile", log), want)
+    eq(open(log).read().splitlines()[:len(want) - 1], want[1:])
+    # Some other file altogether.
+    open(path, "wb").write(b"\xff\0 \n" * 100_000 + b"a" * 1_000_000)
+    eq((len(said(path)), said(path)[-1]), (21, "there are more lines like these"))
+
+
+def test_files_of_others():
+    """What Redis and Valkey know is never called a mistake."""
+    d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
+    path = os.path.join(d, "a.conf")
+    open(path, "w").write("slaveof no one\nlist-max-ziplist-value 64\nsearch-timeout 5\nsupervised no\nbio_cpulist 1\ngopher-enabled no\nactiverehashing yes\n")
+    eq(said(path), ["ignoring settings that do nothing here: list-max-ziplist-value search-timeout supervised bio_cpulist gopher-enabled"])
+    real = os.environ.get("REFERENCE") or shutil.which("valkey-server") or shutil.which("redis-server")
+    if not real: print("left out: neither valkey-server nor redis-server found"); return
+    port = rig.free_port()
+    p = subprocess.Popen([real, "--port", str(port), "--dir", d, "--save", ""], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    def reach():
+        try: return rig.Conn(port)
+        except OSError: return None
+    try:
+        c = until(reach)
+        got = c.call("CONFIG", "GET", "*")[::2]
+        assert len(got) > 150, got
+        ours = rig.Server("--maxmemory", "0")
+        try: rest = [x for x in got if ours.client().call("CONFIG", "GET", x) == []]
+        finally: ours.stop()
+        open(path, "wb").write(b"".join(b"%s 1\n" % x for x in rest))
+        eq(said(path), ["ignoring settings that do nothing here: " + b" ".join(rest).decode()])
+    finally: p.terminate(); p.wait()
 
 
 @both

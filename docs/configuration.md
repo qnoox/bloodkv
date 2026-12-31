@@ -46,7 +46,16 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
 | `pidfile` | none | A file with the number of the process, for as long as it runs |
 
-A misspelt setting on the command line is an error that names the one you probably meant. In a file it is ignored, so that files made for Redis or Valkey work, and the server says so at the start.
+A misspelt setting on the command line is an error that names the one you probably meant.
+
+Config files made for Redis or Valkey work. What the server says about them at the start:
+
+```
+ignoring settings that do nothing here: jemalloc-bg-thread rdb-del-sync-files
+kv.conf, line 12 does nothing: there is no setting called 'maxmmory', did you mean 'maxmemory'?
+```
+
+The first line is about settings that Redis or Valkey know and BloodKV has no use for. A line like the second one is about a mistake: nobody knows this setting, so the line has no effect. With `logfile`, it stands in the log as well.
 
 ## Other ports and addresses while it runs
 
