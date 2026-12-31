@@ -57,6 +57,8 @@ curl localhost:6379/sql -d '{"query": "SELECT type, count(*) AS n FROM keys() GR
 
 Open `http://localhost:6379` in a browser: keys of every type, a timeline for each, [SQL for files and keys](sql.md#the-workbench), a console, and what the server is up to. It is part of the binary and fetches nothing from anywhere else.
 
+When something is wrong with the server, a [full disk](configuration.md#when-the-disk-is-full) for example, it says so at the top until it is over, and everything that reads goes on below. A user who lacks a right sees the rest, and which command is missing: `INFO` for the numbers, `SCAN` for the list of keys.
+
 ![The dashboard](images/keys-light.png)
 
 ## For AI agents
