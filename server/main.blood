@@ -103,13 +103,18 @@ fn split_line(t: str) -> Vec<str> {
     v
 }
 
+/// A line of a config file, or a setting from the command line.
+struct ConfLine { words: Vec<str>, file: str = "", at: u64 = 0 }
+
 /// Reads a config file, and those it includes, into words by line.
-fn read_conf(path: str, depth: u64, mut lines: Vec<Vec<str>>) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
+fn read_conf(path: str, depth: u64, mut lines: Vec<ConfLine>) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
     if depth > 16 { fail engine.Bad { msg: "config files include each other" } }
     let t = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    let at: u64 = 0
     for l in t.split("\n") {
         let w = split_line(l)
-        if w.len() == 2 && engine.lower(w[0]) == "include" { read_conf(w[1], depth + 1, mut lines)? } else if w.len() > 0 { lines.push(move w) }
+        at += 1
+        if w.len() == 2 && engine.lower(w[0]) == "include" { read_conf(w[1], depth + 1, mut lines)? } else if w.len() > 0 { lines.push(ConfLine { words: move w, file: path.clone(), at }) }
     }
 }
 
@@ -117,6 +122,7 @@ fn read_conf(path: str, depth: u64, mut lines: Vec<Vec<str>>) needs { std.sys.Fs
 struct Extras {
     users: Vec<Vec<str>> = []
     ignored: Vec<str> = []
+    strays: Vec<str> = []         // about lines with a setting that nobody knows
     names: Vec<(str, str)> = []   // other names for commands
     watch: Vec<Vec<str>> = []     // what a Sentinel is to know, from the file
     more: Vec<Vec<str>> = []      // and from the command line
@@ -126,14 +132,40 @@ struct Extras {
 const ONE_WORD: [str; 22] = ["dir", "requirepass", "aclfile", "masterauth", "masteruser", "unixsocket", "logfile", "pidfile", "import", "backup", "sql-dir", "cluster-config-file", "encryption-key-file",
     "tls-cert-file", "tls-key-file", "tls-key-file-pass", "tls-client-cert-file", "tls-client-key-file", "tls-client-key-file-pass", "tls-ca-cert-file", "tls-ca-cert-dir", "dbfilename"]
 
+/// Whether a server stops at a line of its config file with a setting that nobody knows, instead of saying so and going on.
+const STRAYS_STOP: bool = false
+
+/// Notes a line of a config file whose setting is unknown here and to those that such files are made for.
+fn Extras.stray(mut x: Extras, v: Vec<Param>, others: Vec<str>, name: str, l: ConfLine) {
+    // This may be no config file at all.
+    if x.strays.len() == 20 { x.strays.push("there are more lines like these") }
+    if x.strays.len() > 20 { return }
+    let d: [u8] = name
+    let n: u64 = 0
+    while n < d.len() && std.bytes.find_byte_opt("abcdefghijklmnopqrstuvwxyz0123456789-_.", d[n]).is_some() { n += 1 }
+    let bare = name[0..n].clone()
+    let known: Vec<str> = []
+    for y in v { known.append_move(names_of(y)) }
+    known.append_move(["user", "include", "rename-command", "sentinel"])
+    // Those of the search module are about so much that one of them is close to anything.
+    for y in others { if !y.starts_with("search-") { known.push(y.clone()) } }
+    let near = if n < 100 { nearest(known, bare) } else { "" }
+    let why = if n == 0 || n >= 100 { "it does not begin with the name of a setting" }
+        else if name == bare && near == bare { "wrong number of words after '$bare'" }
+        else if near == bare || others.contains(bare) { "a space has to follow '$bare'" }
+        else { "there is no setting called '$bare'${if near.len() > 0 { ", did you mean '$near'?" } else { "" }}" }
+    x.strays.push("${l.file}, line ${l.at}${if STRAYS_STOP { "" } else { " does nothing" }}: $why")
+}
+
 /// Settings from the config file, then the command line on top.
 fn gather(args: Vec<str>, sentinel: bool, mut x: Extras) -> Vec<Param> needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
     let v = params()
     if sentinel { assign(mut v, [("port", "26379"), ("http", "no"), ("appendonly", "no"), ("threads", "1"), ("shards", "1"), ("dir", ".")], true)? }
     let i: u64 = 0
-    let lines: Vec<Vec<str>> = []
+    let lines: Vec<ConfLine> = []
     if args.len() > 0 && !args[0].starts_with("-") { read_conf(args[0], 0, mut lines)?; i = 1 }
     let from_file = lines.len()
+    let others = elsewhere()
     // Next to `--name value` go `--name=value`, and `"--name value"` as one word. After a config
     // file the first name may even come without its dashes.
     while i < args.len() {
@@ -154,13 +186,14 @@ fn gather(args: Vec<str>, sentinel: bool, mut x: Extras) -> Vec<Param> needs { s
         let name = engine.lower(w[0])
         if w.len() > 1 && i < args.len() && !args[i].starts_with("--") && ONE_WORD.any({ n => n == alias(name) }) { fail engine.Bad { msg: "'$name' takes one value, and more came. Put quotes around one with spaces. A config file goes before all settings: bloodkv FILE --$name ..." } }
         while i < args.len() && !args[i].starts_with("--") { w.push(args[i].clone()); i += 1 }
-        lines.push(move w)
+        lines.push(ConfLine { words: move w })
     }
     let saves: Vec<str> = []
     let saved = false
     let bound = false
     let at: u64 = 0
-    for w in lines {
+    for l in lines {
+        let w = l.words
         at += 1
         let name = engine.lower(w[0])
         let rest: Vec<str> = []
@@ -180,7 +213,10 @@ fn gather(args: Vec<str>, sentinel: bool, mut x: Extras) -> Vec<Param> needs { s
         }
         if name == "loadmodule" { fail engine.Bad { msg: "'$name' is not supported" } }
         // A file written for another server may set things that do not exist here.
-        if at <= from_file && find(v, alias(name)).is_none() { x.ignored.push(move name); continue }
+        if at <= from_file && find(v, alias(name)).is_none() {
+            if others.contains(name) { x.ignored.push(move name) } else { x.stray(v, others, name, l) }
+            continue
+        }
         let .Some(k) = find(v, alias(name)) else {
             let near = meant(v, name)
             fail engine.Bad { msg: "there is no setting called '$name'${if near.len() > 0 { ", did you mean '$near'?" } else { ". `bloodkv cli config get '*'` lists them all" }}" }
@@ -263,7 +299,9 @@ fn listen_at(path: str, mode: u32) -> i32 needs { std.sys.Net, std.sys.Unix, std
 fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, keys: store.Ring) needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
     let extras = Extras {}
     let table = gather(args, sentinel, mut extras)?
+    if STRAYS_STOP && extras.strays.len() > 0 { fail engine.Bad { msg: std.text.join(extras.strays, "\n") } }
     if extras.ignored.len() > 0 { say("ignoring settings that do nothing here: ${std.text.join(extras.ignored, " ")}") }
+    for x in extras.strays { complain(x) }
     let conf_path = if args.len() > 0 && !args[0].starts_with("-") { (try std.sys.Fs.resolve(args[0])).ok() ?? args[0].clone() } else { "" }
     if sentinel {
         // Programs run there, and their paths begin there.
@@ -384,6 +422,8 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
     let why = ""
     let log_file: u64 = 0  // which one it is, to notice when somebody moves it away
     if conf.log.len() > 0 { let path = placed(Cx.new(srv, 0), conf.log); why = log_to(path); log_file = file_at(path) }
+    // Whoever looks for it there finds it, too.
+    if conf.log.len() > 0 && why.len() == 0 { for x in extras.strays { complain(x) } }
     if why.len() == 0 { why = accounts(srv, conf, extras.users) }
     if conf.leader.len() > 0 {
         std.sync.Mutex.with(srv.pair.goal) { mut g => g.host = conf.leader.clone(); g.port = conf.leader_port }
