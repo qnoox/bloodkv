@@ -255,6 +255,9 @@ const apart = {
   await p.press("#pattern", "Enter"); await seen("#list-note", "17 keys"); await pick("temp"); await seen("#view .facts", "1,200 items");
   await p.click("#view .rest button"); await seen("#view .rest", "1,000 of 1,200"); await p.click("#view .rest button"); await p.locator("#view .rest").waitFor({ state: "detached" });
   const ends = await cells(); eq([ends.length, ends[0][1], ends.at(-1)[1]], [1200, "599.5", "0"], "a time series shows its samples, the newest first");
+  await p.evaluate(() => all([["FT.SUGADD", "hints", "coffee", "2"], ["FT.SUGADD", "hints", "<b>cocoa", "5"], ["FT.SUGADD", "hints", "tea", "1"]])); await p.fill("#pattern", "hints"); await seen("#list-note", "1 key"); await p.click('[data-key="hints"]');
+  await seen("#view .facts", "suggestions"); await seen("#view .facts", "3 items"); eq((await cells()).map((r) => r[0]), ["<b>cocoa", "coffee", "tea"], "suggestions show their texts, the best first");
+  await cmd("DEL", "hints"); await p.fill("#pattern", ""); await p.press("#pattern", "Enter"); await seen("#list-note", "17 keys");
 
   await p.click('a[href="#console"]'); await p.locator("#line").waitFor();
   const say = async (l, t) => { await p.fill("#line", l); await p.press("#line", "Enter"); await seen("#out div", t); };
