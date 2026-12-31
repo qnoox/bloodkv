@@ -284,17 +284,20 @@ def test_settings_in_any_form():
         (["--loglevel", "verbose", "--save"], {"save": b""}),
         (["--save", "", "--loglevel", "verbose"], {"save": b"", "loglevel": b"verbose"}),
         (["--save", "60", "5", "--save", "20", "7"], {"save": b"900 1 300 10 60 5 20 7"}),
+        (["--requirepass", ""], {"requirepass": b""}), (["--logfile", "", "--bind", "127.0.0.1", "-::1"], {"logfile": b"", "bind": b"127.0.0.1 -::1"}),
     ):
         s = rig.Server(*args, conf=path)
         try:
             for k, v in want.items(): eq((args, s.client().call("config", "get", k)[1]), (args, v))
         finally: s.stop()
     for args, say in ((["--port"], "port"), (["--nonsense", "1"], "nonsense"), (["--maxmemory", "lots"], "maxmemory"), (["what"], "what"),
-                      (["--max-memory", "1"], "did you mean 'maxmemory'?"), (["--unixsocketperm", "9"], "chmod")):
+                      (["--max-memory", "1"], "did you mean 'maxmemory'?"), (["--unixsocketperm", "9"], "chmod"),
+                      # A config file at the end would become part of what stands before it.
+                      (["--dir", rig.tempfile.gettempdir(), path], "A config file goes before all settings"), (["--requirepass", "hush", path], "'requirepass' takes one value"), (["--logfile", "a", "b"], "'logfile' takes one value")):
         s = rig.Server(*args, start=False)
         s.start(wait=False)
         assert s.p.wait(5) != 0
-        assert say in s.output(), (args, s.output())
+        assert say in s.output() and "hush" not in s.output(), (args, s.output())
 
 
 @both
