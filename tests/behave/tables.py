@@ -384,6 +384,18 @@ def web(s, body):
     except urllib.error.HTTPError as e: return json.load(e)
 
 
+def test_what_repeats():
+    """Long texts that repeat a lot become tiny when they are packed. They have to come back all the same, also after a restart."""
+    with tempfile.TemporaryDirectory(prefix="bloodkv-", ignore_cleanup_errors=True) as d:
+        with Server(dir=d) as s:
+            c = s.conn(True, 60)
+            ask(c, "CREATE TABLE t AS SELECT i, repeat('wide ', 10000) AS a, repeat(chr((97 + i % 3)::INT), 100000) AS b FROM range(20) r(i)")
+            eq(ask(c, "SELECT count(*), sum(length(a)), min(a = repeat('wide ', 10000)), sum(length(b)), min(b = repeat(chr((97 + i % 3)::INT), 100000)) FROM t"), [[20, "1000000", True, "2000000", True]])
+            ask(c, "DELETE FROM t WHERE i < 5"); ask(c, "UPDATE t SET a = 'short' WHERE i = 7")
+        with Server(dir=d) as s:
+            eq(ask(s.conn(True, 60), "SELECT count(*), sum(length(a)), sum(length(b)) FROM t"), [[15, "700005", "1500000"]])
+
+
 def test_over_http():
     """What a program that has the engine itself does, like the page: it takes the parts, and brings new ones."""
     with Server("--enable-debug-command", "yes") as s:
