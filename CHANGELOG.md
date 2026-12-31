@@ -6,7 +6,7 @@
 - **A long answer in the workbench stays where it is** when the window gets another size. It jumped back to the first row, and what was being typed into a filter was gone.
 - A client that listens to what it publishes itself, and changes the protocol with `HELLO` in the same transaction, gets what came before that in the protocol it had, as in Redis and Valkey.
 - A client that has its notes about stale copies sent to itself (`CLIENT TRACKING ON REDIRECT` with its own id) gets them, too, if a `HELLO 3` came along with that. It got none.
-- A client that waits with `XREAD` for several streams, one of which has become something else, no longer gets an error just because another was touched. It hears of it when there is something to read, as in Redis and Valkey.
+- A client that waits with `XREAD` for several streams, one of which has become something else, no longer gets an error just because another was touched, by `XACK` or `EXPIRE` for example. As in Redis and Valkey, it hears of it when another is new, gets an entry or loses a group.
 - **Tried on Windows itself.** It is built on Windows Server 2025 and passes the tests that make sense there. Until now it had only been tried with Wine. [What is different there](docs/install.md#windows)
 
 ## 0.1.0

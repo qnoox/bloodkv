@@ -136,21 +136,40 @@ def test_events_come_in_the_order_of_what_happened(r):
     r.call("CONFIG", "SET", "notify-keyspace-events", "")
 
 
-def test_who_waits_for_streams_hears_of_a_wrong_key_only_when_something_comes(r):
+def test_who_waits_for_streams_hears_of_a_wrong_key_when_another_is_new_or_gets_something(r):
     w = beside(r)
-    r.call("XGROUP", "CREATE", "s2", "g", "$", "MKSTREAM")
-    for touch in ["XGROUP", "CREATECONSUMER", "s2", "g", "a"], ["XREADGROUP", "GROUP", "g", "b", "STREAMS", "s2", ">"], ["XGROUP", "CREATE", "s2", "h", "$"]:
-        r.call("DEL", "s1")
+    waits = lambda: b"blocked_clients:1" in r.call("INFO", "clients")
+    wrong = "WRONGTYPE Operation against a key holding the wrong kind of value"
+    def wait(*first):
+        r.call("DEL", "s1", "s2")
+        for c in first: r.call(*c)
         w.send("XREAD", "BLOCK", 0, "STREAMS", "s1", "s2", "$", "$")
-        until(lambda: b"blocked_clients:1" in r.call("INFO", "clients"))
-        r.call("SET", "s1", "no stream"); r.call(*touch)
-        eq(b"blocked_clients:1" in r.call("INFO", "clients"), True)
-        r.call("XADD", "s2", "*", "f", "v")
-        eq(str(w.read()), "WRONGTYPE Operation against a key holding the wrong kind of value")
-        r.call("DEL", "s1"); w.send("XREAD", "BLOCK", 0, "STREAMS", "s1", "s2", "$", "$")
-        until(lambda: b"blocked_clients:1" in r.call("INFO", "clients"))
-        r.call("XADD", "s2", "*", "f", "w")
-        eq([(k, [v for _, v in es]) for k, es in w.read()], [(b"s2", [[b"f", b"w"]])])
+        until(waits)
+        r.call("SET", "s1", "no stream")
+    there = ["XADD", "s2", "1-1", "f", "v"], ["XADD", "s2", "1-2", "f", "v"], ["XGROUP", "CREATE", "s2", "g", "0"], ["XREADGROUP", "GROUP", "g", "a", "COUNT", 1, "STREAMS", "s2", ">"]
+    # Only touched.
+    wait(*there)
+    for c in (["XGROUP", "CREATECONSUMER", "s2", "g", "b"], ["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s2", ">"], ["XACK", "s2", "g", "1-1"], ["XCLAIM", "s2", "g", "d", 0, "1-2"], ["XGROUP", "CREATE", "s2", "h", "$"], ["XGROUP", "SETID", "s2", "g", "0"],
+              ["XGROUP", "DELCONSUMER", "s2", "g", "a"], ["EXPIRE", "s2", 1000], ["PERSIST", "s2"], ["XDEL", "s2", "1-1"], ["XTRIM", "s2", "MAXLEN", 0], ["XSETID", "s2", "3-3"], ["SET", "s1", "still none"]):
+        r.call(*c)
+        eq((c, waits()), (c, True))
+    r.call("XADD", "s2", "4-4", "f", "v")
+    eq(str(w.read()), wrong)
+    for first, c in ((there, ["XGROUP", "DESTROY", "s2", "g"]), ((), ["XGROUP", "CREATE", "s2", "g", "$", "MKSTREAM"]), ((), ["XADD", "s2", "1-1", "f", "v"]), ((), ["EVAL", "redis.call('XGROUP', 'CREATE', KEYS[1], 'g', '$', 'MKSTREAM'); redis.call('EXPIRE', KEYS[1], 1000)", 1, "s2"])):
+        wait(*first); r.call(*c)
+        eq((c, str(w.read())), (c, wrong))
+    # Without one that is no stream it goes on as ever.
+    wait(*there); r.call("DEL", "s1"); r.call("XGROUP", "DESTROY", "s2", "g"); r.call("XADD", "s2", "4-4", "f", "w")
+    eq(w.read(), [[b"s2", [[b"4-4", [b"f", b"w"]]]]])
+
+
+def test_who_had_no_copies_hears_nothing_of_a_flush_in_the_same_transaction(r):
+    r.call("HELLO", 3)
+    inside(r, ["FLUSHDB"], ["CLIENT", "TRACKING", "ON"])
+    eq(r.call("PING"), "PONG")
+    inside(r, ["CLIENT", "TRACKING", "OFF"], ["CLIENT", "TRACKING", "ON"], ["FLUSHDB"], ["PING"])
+    eq(heard(r, 1), [[b"invalidate", None]])
+    r.call("CLIENT", "TRACKING", "OFF")
 
 
 def test_the_first_list_named_is_served_first(r):
