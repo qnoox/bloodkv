@@ -535,7 +535,7 @@ def test_changing_roles_in_a_transaction():
     with x, y:
         cx.call("SET", "k", 1)
         same(cx, cy)
-        other = y.conn()
+        other = y.conn(); other.call("PING")       # so that the server knows of it
         for c in (("MULTI",), ("REPLICAOF", "NO", "ONE"), ("CLIENT", "KILL", "TYPE", "normal")):
             cy.call(*c)
         eq(cy.call("EXEC")[:2], ["OK", 1])
