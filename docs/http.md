@@ -70,6 +70,8 @@ Open `http://localhost:6379` in a browser: keys of every type, a timeline for ea
 
 When something is wrong with the server, a [full disk](configuration.md#when-the-disk-is-full) for example, it says so at the top until it is over, and everything that reads goes on below. A user who lacks a right sees the rest, and which command is missing: `INFO` for the numbers, `SCAN` for the list of keys.
 
+Of a [table](sql.md#tables) you see the columns with their types and the first rows, now and at every moment of its timeline, and *Open in SQL* goes on from there. The timeline says what became of it: `made with 3 columns`, `2 rows more`, `changed`. The history knows how many rows came, but of those that went only in which parts of the table they were. So `3 rows less` is there as long as the timeline reaches back to where the table was made, and otherwise it says `changed`. A set of vectors shows its members in alphabetical order, with what is attached to them.
+
 In the console, `HELP` lists all commands and `HELP zadd` explains one. An answer to `SQL` is a table, which begins with the first 40 rows. It uses the database chosen at the top of the page, so there is no `SELECT`, and each line is a request of its own: `MULTI`, `WATCH` and `SUBSCRIBE` need a connection that lasts, for example `bloodkv cli`.
 
 ![The dashboard](images/keys-light.png)
