@@ -72,6 +72,87 @@ const apart = {
     await fine("and one who may do nothing at all sees that"); await p.setViewportSize({ width: 360, height: 700 });
     for (const s of ["keys", "console", "activity"]) { await go(s); eq(await fits(), true, `${s} of that user fits a phone`); }
   },
+
+  /** Tables and sets of vectors: what is in them, now and in the past, and what their timeline says. */
+  async tables({ p, seen, cmd, fits }) {
+    const IMG = "<img src=x onerror=document.title='broken'>", sql = async (q) => { const r = await cmd("SQL", q); eq(r.error, undefined, q.slice(0, 60)); }, name = (k) => `"${k.replaceAll('"', '""')}"`;
+    const pick = async (k) => { await p.fill("#pattern", k.slice(0, 6)); await p.waitForFunction((k) => { const b = [...document.querySelectorAll("#list button")].find((b) => b.dataset.key === k); if (b) { document.getElementById("view").replaceChildren(); b.click(); } return b; }, k); await p.waitForFunction((k) => document.querySelector("#view h1")?.textContent === k && document.querySelector("#view .past"), k); };
+    const table = () => p.evaluate(() => [...document.querySelectorAll("#view .scroll tr")].map((r) => [...r.cells].map((c) => (c.children.length ? [...c.children].map((x) => x.textContent).join(" ") : c.textContent)))), line = () => p.locator(".past .did").allInnerTexts(), facts = () => p.locator("#view > .facts span").allInnerTexts().then((v) => v.filter((x) => !/memory/.test(x)));
+    const back = async (n) => { const b = p.locator(".past li button").nth(n), t = await b.locator("time").innerText(); await b.click(); await p.waitForFunction((n) => document.querySelectorAll(".past li button")[n]?.getAttribute("aria-current"), n); if (n) await seen(".then", t); };
+    await p.goto(at); await seen("#view", "This database is empty");
+
+    const odd = `it's "a" sélect; -- ${IMG}`;
+    await sql(`CREATE TABLE ${name(odd)}(day DATE, ${name(IMG)} VARCHAR, "n" DECIMAL(9,2))`);
+    await sql(`INSERT INTO ${name(odd)} VALUES ('2026-01-01', '${IMG.replaceAll("'", "''")}', 1.5), ('2026-01-02', NULL, 2), (NULL, 'NULL', 3)`);
+    await sql(`DELETE FROM ${name(odd)} WHERE n = 2`); await sql(`UPDATE ${name(odd)} SET n = n + 1`); await sql(`ALTER TABLE ${name(odd)} ADD COLUMN more INTEGER`); await sql(`INSERT INTO ${name(odd)} VALUES (NULL, 'last', NULL, 9)`);
+    await p.press("#pattern", "Enter"); await pick(odd);
+    const heads = ["day date", IMG + " varchar", "n decimal(9,2)"];
+    eq([await facts(), await table()], [["table", "4 columns", "3 rows"], [[...heads, "more integer"], ["2026-01-01", IMG, "2.50", "NULL"], ["NULL", "NULL", "4.00", "NULL"], ["NULL", "last", "NULL", "9"]]], "a table shows its columns, with their types, and its rows");
+    eq(await p.locator("#view .scroll .null").count(), 5, "NULL does not look like the word");
+    eq(await line(), ["as it is", "1 row more", "1 column more", "changed", "1 row less", "3 rows more", "made with 3 columns"], "its timeline speaks as people do");
+    await back(4); eq([await facts(), await table()], [["table", "3 columns", "2 rows"], [heads, ["2026-01-01", IMG, "1.50"], ["NULL", "NULL", "3.00"]]], "and shows it as it was");
+    await back(6); eq([await facts(), await table(), await p.locator("#view .rows").innerText().then((x) => /No rows\.$/.test(x))], [["table", "3 columns", "0 rows"], [heads], true], "without any rows, too");
+
+    // The same under SQL, now and then.
+    const got = () => p.locator("#b-got .sheet").innerText().then((x) => [/last/.test(x), /1\.5/.test(x)]), ask = async (n) => { await p.click('a[href="#keys"]'); await back(n); await p.click("#view >> text=Open in SQL"); await seen("#b-state", /rows/); await p.locator("#b-got .sheet .line").first().waitFor(); };
+    await ask(4); eq([await got(), /as_of = '\d+-\d+'/.test(await p.inputValue("#b-text")), await p.locator("#b-tabs .tab").count()], [[false, true], true, 1], "a button opens it under SQL as it was");
+    await ask(0); eq([await got(), await p.inputValue("#b-text"), await p.locator("#b-tabs .tab").count()], [[true, false], `SELECT *\nFROM server.${name(odd)}\nLIMIT 1000;`, 2], "and as it is");
+    await p.selectOption("#b-then", "-1h"); await ask(0); eq([await got(), await p.inputValue("#b-then"), await p.locator("#b-tabs .tab").count()], [[true, false], "", 2], "which is now, whatever was chosen there, and in the tab that is there already");
+    await p.click('a[href="#keys"]');
+
+    // What the timeline does not know it does not say.
+    await back(6); await p.click("text=Bring this back"); await p.locator(".then").waitFor({ state: "detached" }); await sql(`INSERT INTO ${name(odd)} VALUES (NULL, 'a', 1), (NULL, 'b', 2)`); await sql(`DELETE FROM ${name(odd)} WHERE n = 2`); await cmd("EXPIRE", odd, "5000"); await cmd("DEL", odd);
+    await p.fill("#pattern", ""); await p.evaluate((k) => show(k), odd); await seen("#view", "This key is gone");
+    eq((await line()).slice(1, 7), ["deleted", "EXPIRE 5000", "changed", "2 rows more", "RESTORE", "1 row more"], "after something else, rows that went cannot be counted");
+    const pack = (...v) => p.evaluate((v) => told([["1-1", v.map((x) => btoa(x))]])[0][1], v);
+    eq([await pack("TABLE._LATER", "k", "BKS\x01\x00"), await pack("TABLE._CHANGE", "k", "1", "FOLD", "\x01\xff"), await pack("TABLE._MAKE", "k", "NX", "\x01\xff", "2", "\xff"), await pack("restore", "k", "0", "\x01")], ["TABLE._LATER", "TABLE._CHANGE", "made and 2 rows", "RESTORE"], "and of what it does not know it says the name");
+
+    // Many rows, columns and letters.
+    await sql("CREATE TABLE long AS SELECT range AS i, range / 4 AS q, 'land ' || range % 5 AS land FROM range(250)"); await pick("long");
+    eq(await line(), ["as it is", "made with 3 columns and 250 rows"], "a table that is made of something has rows at once"); eq(await p.locator(".past .did").last().evaluate((e) => e.scrollWidth <= e.clientWidth), true, "and all of that can be read");
+    const steps = []; for (;;) { steps.push([(await table()).length - 1, (await p.locator("#view .rest").allInnerTexts())[0]?.split("\n")[0] || ""]); if (!steps.at(-1)[1]) break; await p.click("#view .rest button"); await p.waitForFunction((n) => document.querySelectorAll("#view tbody tr").length > n, steps.at(-1)[0]); }
+    eq([steps, new Set((await table()).slice(1).map((r) => r[0])).size, (await table()).at(-1)], [[[100, "100 of 250"], [200, "200 of 250"], [250, ""]], 250, ["249", "62.25", "land 4"]], "its rows come a page at a time");
+    await sql(`CREATE TABLE wide AS SELECT ${Array.from({ length: 400 }, (_, i) => `range + ${i} AS c${i}`).join(", ")} FROM range(1000)`); await pick("wide");
+    eq([(await table()).length - 1, (await table())[0].length, await p.locator("#view .rest").innerText().then((x) => x.split("\n")[0])], [50, 400, "50 of 1,000"], "a very wide one has shorter pages");
+    await sql("CREATE TABLE deep AS SELECT (SELECT string_agg(md5(range::VARCHAR), '') FROM range(20000)) AS t, repeat('w', 3000) AS w, [range, NULL] AS l, {a: 'NULL', b: 1} AS s, 170141183460469231731687303715884105727 AS h, 'ab'::BLOB AS b FROM range(20)"); let bytes = 0; const count = async (r) => { if (r.request().postData()?.includes("LIMIT")) bytes += (await r.body().catch(() => "")).length; };
+    p.on("response", count); await pick("deep"); await p.waitForTimeout(100); p.off("response", count);
+    const [, one] = await table(); eq([one.map((x) => x.length).slice(0, 2), one[0].at(-1), one.slice(2), bytes > 10000 && bytes < 100000], [[1000, 1000], "…", ["[0, NULL]", "{'a': 'NULL', 'b': 1}", "170141183460469231731687303715884105727", "ab"], true], "of long values only the start is sent and shown");
+
+    // Changes that are large: only as many as come in time, whole ones, and the older ones when asked.
+    await sql("CREATE TABLE heavy AS SELECT random() AS x FROM range(200000)"); for (let i = 0; i < 4; i++) await sql("UPDATE heavy SET x = x + 1");
+    const some = await p.evaluate(async () => { const g = await history_of("heavy", null, 0); return [g.cut, g.list.length, told(g.list).every(([id, d]) => /^\d+-\d+$/.test(id) && d === "changed"), g.list.flat(2).every((x) => x.length <= WORD_MOST)]; });
+    eq([some[0], some[1] > 0 && some[1] < 5, ...some.slice(2)], [true, true, true, true], "older changes are not waited for");
+    await p.evaluate(async () => document.querySelector("#view .past").replaceWith(past_list("heavy", await history_of("heavy", null, 0), null))); await seen(".past .rest", /Older changes take longer: these are \d+(\.\d)? MB already/);
+    for (let i = 0; i < 9 && (await p.locator(".past .rest").count()); i++) { await p.evaluate(() => { state.past.most = 5000; }); await p.click(".past .rest button"); await p.waitForTimeout(500); }
+    eq((await line()).at(-1), "made with 1 column and 200,000 rows", "until they are asked for");
+
+    // Vectors.
+    const add = (n, ...more) => cmd("VADD", "films", "VALUES", "3", String(n), "1", "0.5", ...more);
+    await add(1, "alien"); await pick("films"); eq([await table(), await facts()], [[["Member"], ["alien"]], ["vectors", "1 item"]], "a set of vectors shows its members");
+    await add(2, IMG, "SETATTR", `{"by": "${IMG}"}`); await add(3, "b".repeat(3000)); await p.evaluate(() => show("films"));
+    await seen("#view th", "Attributes"); eq(await table(), [["Member", "Attributes"], [IMG, `{"by": "${IMG}"}`], ["alien", ""], ["b".repeat(999) + "…", ""]], "and what is attached to them");
+    await seen("#view .facts", "vector-dim 3"); await cmd("VSETATTR", "films", IMG, '{"by": "nobody"}'); await cmd("VREM", "films", "alien"); await p.evaluate(() => show("films")); await p.locator("#view td", { hasText: "alien" }).waitFor({ state: "detached" });
+    await back(4); eq([(await table()).slice(1, 3), await facts()], [[[IMG, `{"by": "${IMG}"}`], ["alien", ""]], ["vectors", "2 items"]], "as they were, too"); await back(5); eq(await table(), [["Member"], ["alien"]], "before anything was attached");
+    await cmd("DEL", "films"); await p.evaluate(async () => { const c = []; for (let i = 0; i < 1200; i++) c.push(["VADD", "films", "VALUES", "2", String(i), "1", "m" + i, ...(i % 2 ? ["SETATTR", `{"i":${i}}`] : [])]); await all(c); await show("films"); });
+    const all = async () => { for (let i = 0; i < 2; i++) { const n = await p.locator("#view tbody tr").count(); await p.click("#view .rest button"); await p.waitForFunction((n) => document.querySelectorAll("#view tbody tr").length > n, n); } const v = (await table()).slice(1); return [v.length, new Set(v.map((r) => r[0])).size, v.every(([m, a]) => a === (m.slice(1) % 2 ? `{"i":${m.slice(1)}}` : "")), await p.locator("#view .rest").count()]; };
+    eq(await all(), [1200, 1200, true, 0], "thousands of them a page at a time"); await back(1); eq(await all(), [1200, 1200, true, 0], "and in the past");
+
+    await p.selectOption("#db", "1"); await pick("bytes"); for (const n of [500, 1000, 1150]) { await seen("#view .rest", `${n.toLocaleString("en-US")} of 1,300`); if (n < 1150) await p.click("#view .rest button"); }
+    eq([await p.locator("#view .rest").innerText(), await p.locator("#view tbody tr").count(), (await table()).at(-1)], ["1,150 of 1,300. The names of the others are no text, and cannot be asked for from here.", 1150, ["\\xff729"]], "and names that are no text as far as they go"); await p.selectOption("#db", "0"); await seen("#view", "Pick a key");
+
+    await p.setViewportSize({ width: 360, height: 700 }); await sql(`CREATE TABLE "${"n".repeat(300)}"(a INTEGER)`); await cmd("VADD", "vast", "VALUES", "1", "1", "v".repeat(5000), "SETATTR", `{"a":"${"w".repeat(5000)}"}`);
+    for (const k of ["long", "wide", "deep", "films", "vast", "n".repeat(300)]) { await pick(k); eq([await fits(), await p.evaluate(() => { const v = document.getElementById("view"); return v.scrollWidth <= v.clientWidth; })], [true, true], `${k.slice(0, 9)} fits a phone`); }
+    await p.setViewportSize({ width: 1280, height: 800 });
+
+    await p.evaluate(() => { self.BLOODKV_ALONE = true; }); await pick("long"); eq([await p.locator("#view .split .none").innerText(), await p.locator("#view >> text=Open in SQL").count()], ["Tables are read by SQL, which needs a server for keys. This page has none.", 0], "a page without a server says that it cannot show a table"); await p.evaluate(() => { delete self.BLOODKV_ALONE; });
+
+    // Without the right to ask, the reason.
+    const enter = async (user, ...may) => { eq((await cmd("ACL", "SETUSER", user, "reset", "on", ">pw", "~*", ...may)).result, "OK", `a user ${may.join(" ")}`); await p.evaluate((a) => { state.auth = a; }, "Basic " + Buffer.from(user + ":pw").toString("base64")); };
+    await enter("asker", "+@all", "-sql", "-vgetattr"); await pick("long");
+    eq([await p.locator("#view .split .none").innerText(), await p.locator("#view >> text=Open in SQL").count(), await line()], ["This user may not run SQL.", 0, ["as it is", "made with 3 columns and 250 rows"]], "a user who may not run SQL sees that");
+    await pick("films"); eq([await p.locator("#view .split .none").first().innerText(), (await table())[0], (await table())[1]], ["This user may not run VGETATTR.", ["Member"], ["m0"]], "or that what is attached is kept back");
+    eq([await p.title(), await p.locator("#trouble").isVisible(), await p.locator("img").count()], ["BloodKV", false, 2], "nothing of what was shown has become a part of the page");
+  },
 };
 
 (async () => {

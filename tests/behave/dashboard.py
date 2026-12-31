@@ -42,5 +42,15 @@ def test_rights():
     with Server("--requirepass", "sesame", "--databases", "4") as s: browse(s, "sesame", "rights")
 
 
+def test_tables():
+    """What is in tables and in sets of vectors, and what their timeline says."""
+    if not can_browse(): return
+    with Server() as s:
+        # Names that are no text cannot come from the page.
+        c = s.client(); c.call("select", 1)
+        for i in range(1300): c.call("vadd", "bytes", "values", 1, 1, b"\xff%d" % i if i % 2 else b"t%d" % i)
+        browse(s, "", "tables")
+
+
 if __name__ == "__main__":
     main(globals())

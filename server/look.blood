@@ -155,12 +155,13 @@ const exact = (_, v, was) => (typeof v === "number" && !Number.isSafeInteger(v) 
 
 class Locked extends Error { }
 
-async function post(path, body, revive) {
+async function mail_out(path, body) {
   const headers = { "Content-Type": "application/json", "Upstash-Encoding": "base64", "X-DB": String(state.db) };
   if (state.auth) headers.Authorization = state.auth;
-  let r;
-  try { r = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) }); } catch { throw new Error("The server does not answer."); }
-  const x = revive ? JSON.parse(await r.text(), revive) : await r.json();
+  try { return await fetch(path, { method: "POST", headers, body: JSON.stringify(body) }); } catch { throw new Error("The server does not answer."); }
+}
+async function post(path, body, revive) {
+  const r = await mail_out(path, body), x = revive ? JSON.parse(await r.text(), revive) : await r.json();
   if (r.status === 401) throw new Locked(x.error);
   return x;
 }
@@ -263,7 +264,8 @@ const READ = {
   list: range("LRANGE", "LLEN", (l) => l.map((x) => [x])),
   zset: range("ZRANGE", "ZCARD", twos, "WITHSCORES"),
   stream: { count: "XLEN", ask: (k, from = "+") => ["XREVRANGE", k, from, "-", "COUNT", String(PAGE)], take: (l) => [l, l.length < PAGE ? null : `(${l.at(-1)[0]}`] },
-  vectorset: { ask: (k) => ["VINFO", k], count: "VCARD" },
+  // The members with their names in order. A name that is no text cannot be sent back to say where to go on.
+  vectorset: { ask: (k, from = "-") => ["VRANGE", k, from, "+", String(PAGE)], take: (l) => { const last = l.findLast((x) => !x.raw); return [l.map((x) => [x]), l.length < PAGE || last === undefined ? null : `(${last}`, l.length === PAGE && last === undefined ? "The names of the others are no text, and cannot be asked for from here." : ""]; }, once: true },
   jobs: { ask: (k) => ["QINFO", k] },
   lock: { ask: (k) => ["LOCKINFO", k] },
   "MBbloom--": { ask: (k) => ["BF.INFO", k] },
@@ -276,20 +278,65 @@ const READ = {
 
 /** Reads one page more of what `got` holds so far. */
 async function next_page(got) {
-  const how = READ[got.type], [rows, next] = how.take(await got.run(...how.ask(got.key, got.next)), got.next);
-  got.next = next; got.pages++;
+  const how = got.how, [rows, next, why] = how.take(await got.run(...how.ask(got.key, got.next)), got.next);
+  got.next = next; got.why = why; got.pages++;
   // A hash or set that grows between two pages may give an entry twice.
-  const fresh = how.ask(got.key)[0].endsWith("SCAN") ? rows.filter(([x]) => !got.seen.has(String(x)) && got.seen.add(String(x))) : rows;
+  const fresh = how.once || how.ask(got.key)[0].endsWith("SCAN") ? rows.filter(([x]) => !got.seen.has(String(x)) && got.seen.add(String(x))) : rows;
   got.shown += fresh.length;
+  if (got.tagged) await add_tags(got, fresh);
   return fresh;
 }
+
+/** What is attached to these members of a set of vectors. In the past each question reads the log again, so there one of them asks for all at once,
+ *  as long as they are not too many. */
+const MANY = 10000;
+async function add_tags(got, rows) {
+  if (!rows.length) return;
+  if (!got.at) { const v = await all(rows.map(([m]) => ["VGETATTR", got.key, String(m)])); got.mute = barred(v[0]); rows.forEach((r, i) => r.push(v[i] instanceof Error ? null : v[i])); return; }
+  if (!got.tags) {
+    if (got.total > MANY) got.mute = "What was attached to them is not shown here: there are too many. ASOF with VGETATTR tells it for one of them.";
+    const from = rows.find(([m]) => !m.raw);
+    got.tags = new Map(got.mute || !from ? [] : twos(await got.run("VSIM", got.key, "ELE", String(from[0]), "COUNT", String(got.total), "WITHATTRIBS", "TRUTH")).map(([m, a]) => [String(m), a]));
+  }
+  for (const r of rows) r.push(got.tags.get(String(r[0])) ?? null);
+}
+
+/** The start of a value as it stands in a table, and whether that was all. */
+const LONG = 1000, start_of = (x) => cut(String(x), LONG);
+
+/** Tables are read by SQL, a page at a time, as text of which only the start is sent. The first question is about all there is to know, as in the
+ *  past each of them reads the log again: its first row has the number of rows and what the columns are. */
+async function open_table(got) {
+  if (self.BLOODKV_ALONE) { got.mute = "Tables are read by SQL, which needs a server for keys. This page has none."; return; }
+  const t = `server."${got.key.replaceAll('"', '""')}"`, some = (n, from) => `SELECT left(CAST(COLUMNS(*) AS VARCHAR), ${LONG + 1}) FROM ${t} LIMIT ${n} OFFSET ${from}`;
+  const m = await got.run("SQL", `SELECT (SELECT count(*) FROM ${t}), typeof(COLUMNS(x.*)) FROM (SELECT 1) LEFT JOIN (SELECT * FROM ${t} LIMIT 0) AS x ON true UNION ALL (SELECT NULL, * FROM (${some(100, 0)}))`);
+  const [n, ...types] = m.get("rows").find((r) => r[0] !== null);
+  got.heads = m.get("columns").slice(1).map(String); got.types = types.map(String); got.total = n;
+  // Very wide ones have shorter pages.
+  const page = Math.max(10, Math.min(100, Math.floor(20000 / types.length))), rows = m.get("rows").filter((r) => r[0] === null).map((r) => r.slice(1)).slice(0, page);
+  const place = (l, from) => [l, l.length < page ? null : String(from + page)];
+  got.how = { ask: (k, from) => ["SQL", some(page, from)], take: (r, from) => place(r.get("rows"), Number(from)) };
+  got.rows = rows; got.shown = rows.length; got.pages = 1; got.next = place(rows, 0)[1];
+}
+/** The same table on the page for SQL, as it is or as it was. */
+const open_sql = (key, at) => safe(async () => {
+  const text = `SELECT *\nFROM ${at ? `tables(${quote(key)}, as_of = ${quote(at)})` : `server.${name_of(key)}`}\nLIMIT 1000;`;
+  location.hash = "#sql"; await open_bench();
+  // The question itself says what time it is about.
+  $("b-then").value = "";
+  const i = bench.tabs.findIndex((t) => t.text === text);
+  if (i < 0) add_tab(text, key.slice(0, 30)); else { bench.at = i; save_tabs(); show_tab(); }
+  await ask_all([text.slice(0, -1)]);
+});
 
 const STATES = ["ready", "delayed", "active", "dead"];
 
 /** Reads a key of a known type, as it is or as `at` left it: a value, or the first `pages` pages of its entries. */
 async function read(key, type, at, pages) {
-  const how = READ[type], got = { key, type, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", at, ...c) : run(...c)) };
+  const how = READ[type], got = { key, type, at, how, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", at, ...c) : run(...c)) };
+  if (type === "table") { try { await open_table(got); while (got.next && got.pages < pages) got.rows.push(...await next_page(got)); } catch (e) { if (e instanceof Locked) throw e; got.shut = !!barred(e); got.mute = barred(e) || e.message.replace(/^ERR /, ""); } return got; }
   if (!how) return got;
+  if (type === "vectorset") { got.value = await got.run("VINFO", key) || []; const f = facts(got.value); got.total = f.size; got.tagged = f["attributes-count"] > 0; }
   if (how.count) { const n = await got.run(how.count, key); got.total = Array.isArray(n) ? facts(n).totalSamples : n; }
   if (how.take) { do got.rows.push(...await next_page(got)); while (got.next !== null && got.pages < pages); return got; }
   got.value = await got.run(...how.ask(key));
@@ -307,23 +354,23 @@ async function show(name, at, pages = 1) {
   const key = String(name);
   state.key = key; state.at = at || null;
   for (const b of $("list").querySelectorAll("button")) if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
-  const [kind, ttl, bytes, past] = await all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key], ["HISTORY", key, "COUNT", "50", "WITHIDS"]]);
-  const history = Array.isArray(past) ? past : [];
+  const [[kind, ttl, bytes], past] = await Promise.all([all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key]]), history_of(key, at)]);
   let type = "", got = {}, no = barred(kind);
   // What it was then may have been another type.
   if (!no) try { type = String(at ? await run("ASOF", at, "TYPE", key) : kind); got = await read(key, type, at, pages); } catch (e) { no = barred(e); if (!no) throw e; }
   if (state.key !== key || state.at !== (at || null)) return;
-  if (type === "none" && !at && !history.length) { state.key = null; nothing(); return; }
+  if (type === "none" && !at && !past.list.length) { state.key = null; nothing(); return; }
   const now = !at, value = got.value, many = got.total ?? null;
   fill($("view"),
     el("div", { class: "top" }, el("h1", {}, key),
+      !no && type === "table" && !got.shut && !self.BLOODKV_ALONE ? el("button", { onclick: open_sql(key, at) }, "Open in SQL") : null,
       now && !no && type === "string" && !(value && value.raw) ? el("button", { onclick: () => editor(key, String(value), "SET") }, "Edit") : null,
       now && !no && type === "ReJSON-RL" ? el("button", { onclick: () => editor(key, pretty(String(value)), "JSON.SET") }, "Edit") : null,
       now && type && type !== "none" ? el("button", { onclick: safe(async () => { await run("DEL", key); await load_keys(); await show(key); }) }, "Delete") : null),
-    el("p", { class: "facts" }, type && el("span", {}, type === "none" ? (at ? "did not exist then" : "deleted") : WORDS[type] || type),
-      many !== null ? el("span", {}, type === "string" ? size(many) : `${many.toLocaleString("en-US")} ${type === "jobs" ? "job" : "item"}${many === 1 ? "" : "s"}`) : null,
+    el("p", { class: "facts" }, type && el("span", {}, type === "none" ? (at ? "did not exist then" : "deleted") : WORDS[type] || type), got.heads ? el("span", {}, so_many(got.heads.length, "column")) : null,
+      many !== null ? el("span", {}, type === "string" ? size(many) : so_many(many, type === "jobs" ? "job" : type === "table" ? "row" : "item")) : null,
       now && bytes > 0 ? el("span", {}, `${size(bytes)} in memory`) : null, now && type !== "none" && !(ttl instanceof Error) ? expiry(key, ttl) : null),
-    el("div", { class: "split" }, el("div", {}, at ? then_bar(key, at, type) : null, no ? el("p", { class: "none" }, no) : type === "none" ? el("p", { class: "none" }, at ? "There was no such key at this time." : "This key is gone, but its past is still here.") : body(got, now)), past_list(key, history, at, barred(past))));
+    el("div", { class: "split" }, el("div", {}, at ? then_bar(key, at, type) : null, no ? el("p", { class: "none" }, no) : type === "none" ? el("p", { class: "none" }, at ? "There was no such key at this time." : "This key is gone, but its past is still here.") : body(got, now)), past_list(key, past, at)));
 }
 
 function expiry(key, ttl) {
@@ -338,6 +385,7 @@ function expiry(key, ttl) {
   return el("button", { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
 }
 
+const so_many = (n, what) => `${n.toLocaleString("en-US")} ${what}${n === 1 ? "" : "s"}`;
 function pretty(s) { try { return JSON.stringify(JSON.parse(s), null, 2); } catch { return s; } }
 
 function body(got, now) {
@@ -351,6 +399,9 @@ function body(got, now) {
   if (type === "zset") return [form(["score", "member"], (s, m) => run("ZADD", key, s, m)), pages(got, ["Score", "Member"], ([m, s]) => [String(s), String(m), gone(m, "ZREM", key, String(m))], [0])];
   if (type === "list") return [form(["item"], (x) => run("RPUSH", key, x)), pages(got, ["", "Item"], ([x], i) => [String(i), String(x)], [0])];
   if (type === "stream") return pages(got, ["ID", "Fields"], ([id, f]) => [String(id), twos(f).map((p) => p.join("=")).join("  ")]);
+  if (type === "vectorset") return [el("p", { class: "facts" }, twos(value).map(([k, v]) => el("span", {}, `${k} ${v}`))), got.mute ? el("p", { class: "none row" }, got.mute) : null,
+    pages(got, got.tagged && !got.mute ? ["Member", "Attributes"] : ["Member"], ([m, a]) => [el("td", { class: "wide" }, start_of(m)), got.tagged && !got.mute ? start_of(a ?? "") : null])];
+  if (type === "table") return got.mute ? el("p", { class: "none" }, got.mute) : table_rows(got);
   if (type === "TSDB-TYPE") return pages(got, ["Time", "Value"], ([t, v]) => [clock(t), String(v)], [1]);
   if (type === "jobs") return [
     form(["job"], (x) => run("QPUSH", key, x)),
@@ -370,8 +421,8 @@ function body(got, now) {
 
 /** Under a table that does not show everything: how much it shows, and a button for more. */
 function rest(got, more) {
-  if (got.shown >= got.total || got.next === null) return null;
-  return el("div", { class: "row rest" }, el("span", { class: "none" }, `${got.shown.toLocaleString("en-US")} of ${got.total.toLocaleString("en-US")}`), el("button", { onclick: more }, "Show more"));
+  if (got.shown >= got.total || got.next === null && !got.why) return null;
+  return el("div", { class: "row rest" }, el("span", { class: "none" }, `${got.shown.toLocaleString("en-US")} of ${got.total.toLocaleString("en-US")}${got.why ? ". " + got.why : ""}`), got.next === null ? null : el("button", { onclick: more }, "Show more"));
 }
 
 /** A table that grows by a page at a time. */
@@ -385,6 +436,17 @@ function pages(got, heads, row, nums) {
   box.append(note() || "");
   return box;
 }
+
+/** The rows of a table under its columns, which are there without any rows, too. */
+function table_rows(got) {
+  const nums = got.types.map((t, i) => (is_number(t) ? i : -1)), body = el("tbody"), note = el("div");
+  const put = (rows) => { body.append(...lines(rows.map((r) => r.map((x, i) => el("td", { class: nums[i] === i ? "num" : null }, el("div", { class: x === null ? "null" : null }, x === null ? "NULL" : start_of(x)))))));
+    fill(note, rest(got, safe(async () => put(await next_page(got)))), got.shown ? null : el("p", { class: "none" }, "No rows.")); };
+  put(got.rows);
+  return el("div", { class: "rows" }, el("div", { class: "scroll" }, el("table", {}, head_row(got.heads, got.types), body)), note);
+}
+/** The names of columns, and under them what they are. */
+const head_row = (heads, types) => el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: is_number(types[i]) ? "num" : null, scope: "col", title: types[i] }, el("div", {}, h), el("small", {}, cut(types[i].toLowerCase(), 40))))));
 
 function grid(heads, rows, nums = []) {
   if (!rows.length) return el("p", { class: "none" }, "Nothing in here.");
@@ -403,10 +465,93 @@ function add(names, f, then) {
 const ms_of = (id) => Number(id.split("-")[0]);
 const right_after = (id) => (id.includes("-") ? id : String(ms_of(id) + 1));
 
-function past_list(key, history, at, no) {
-  const row = (label, sub, when) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: "did", title: sub }, sub)));
-  return el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, no || (history.length ? "Pick a moment to see what the key was." : "No changes on record.")),
-    el("ol", {}, history.length ? row("Now", "as it is", null) : null, history.map(([id, cmd]) => row(clock(ms_of(id)), cmd.map(String).filter((_, i) => i !== 1).join(" ").slice(0, 200), right_after(id)))));
+/** The changes of a key, the newest first, each with its id and the command, whose words stay packed. The log has with each change of a table the rows
+ *  it wrote, and with each value all of it. So of long words only the start is kept, and older changes are not waited for longer than `most` ms. */
+const WORD_MOST = 1 << 16;
+async function history_of(key, at, most = 700) {
+  const old = state.past;
+  // Only from one moment to another. What took long to come is not asked for twice.
+  if (at && old?.key === key && old.db === state.db && old.size > 1 << 20) return old;
+  const db = state.db, r = await mail_out("/", ["HISTORY", key, "COUNT", "50", "WITHIDS"]), got = { key, db, most, size: 0, list: [], no: "", cut: false };
+  let t = "";
+  if (!r.body) t = await r.text(); else {
+    const from = r.body.getReader(), out = new TextDecoder(); let inside = false, kept = 0, began = 0;
+    for (;;) {
+      const { done, value } = await from.read();
+      if (done) break;
+      got.size += value.length; began ||= performance.now();
+      const s = out.decode(value, { stream: true });
+      for (let i = 0; i < s.length;) {
+        let j = s.indexOf('"', i); if (j < 0) j = s.length;
+        if (inside) { const x = s.slice(i, Math.min(j, i + WORD_MOST - kept)); t += x; kept += x.length; } else t += s.slice(i, j);
+        if (j < s.length) { t += '"'; inside = !inside; kept = 0; }
+        i = j + 1;
+      }
+      // The words are packed, so there are no brackets in them.
+      const end = got.size > 1 << 20 && performance.now() - began > most ? t.lastIndexOf("]],[") : -1;
+      if (end > 0) { from.cancel(); t = t.slice(0, end + 2) + "]}"; got.cut = true; break; }
+    }
+  }
+  const x = JSON.parse(t);
+  if (r.status === 401) throw new Locked(x.error);
+  if (x.error !== undefined) got.no = barred(new Error(x.error)); else got.list = x.result.map(([id, cmd]) => [String(text(id)), cmd]);
+  return (state.past = got);
+}
+
+/** The start of a packed word, which may end within a letter. */
+function begin_of(b64, n = 400) {
+  if (b64.length <= n) return String(text(b64));
+  try { return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(b64.slice(0, n)), (c) => c.charCodeAt(0)), { stream: true }); } catch { return String(text(b64.slice(0, n))); }
+}
+/** A table says of its columns, in the first line, by which names its parts know them: `1 4 0,2,3`. */
+const ids_in = (head) => /^1 \d+ ([\d,]+)\n/.exec(begin_of(head, WORD_MOST))?.[1].split(",").length;
+
+/** What each change did, and whether that is said in plain words, as where a table was made or changed. An entry says how many rows came, but of parts that went only which ones.
+ *  How many rows were in those is known as long as all that has become of the table since it was made is here, too. */
+function told(list) {
+  let cols, parts, table = false, plain;
+  const rows_in = (v) => { const n = []; for (let i = 0; i < v.length; i += 2) n.push(Number(begin_of(v[i]))); return n; }, sum = (v) => v.reduce((a, b) => a + b, 0);
+  const more = (n, what) => (n ? `${so_many(Math.abs(n), what)} ${n > 0 ? "more" : "less"}` : "");
+  const tell = (cmd) => {
+    const name = begin_of(cmd[0]).toUpperCase(), word = (i) => begin_of(cmd[i] ?? "");
+    if (name === "TABLE._MAKE") {
+      cols = ids_in(cmd[3]); parts = rows_in(cmd.slice(4)); table = plain = true;
+      return [cols ? `made with ${so_many(cols, "column")}` : "made", sum(parts) ? so_many(sum(parts), "row") : ""].filter(Boolean).join(" and ");
+    }
+    if (name === "TABLE._CHANGE") {
+      let had = cols, came = 0, went = 0, i = 3, off = 0;
+      table = true;
+      while (i < cmd.length) {
+        const w = word(i).toUpperCase(), n = (k) => Number(word(i + k));
+        if (w === "OF") { if (parts && parts.length !== n(1)) parts = undefined; i += 3; }
+        else if (w === "HEAD") { cols = ids_in(cmd[i + 1]); i += 2; }
+        else if (w === "CUT" || w === "ADD") {
+          const at = i + (w === "CUT" ? 4 : 1), k = Number(word(at)), v = rows_in(cmd.slice(at + 1, at + 1 + 2 * k)), gone = w === "CUT" ? n(2) : 0, from = w === "CUT" ? n(1) + off : parts?.length;
+          if (parts && from + gone > parts.length) parts = undefined;
+          if (gone && !parts) went = NaN; else if (parts) went += sum(parts.splice(from, gone, ...v));
+          came += sum(v); off += k - gone; i = at + 1 + 2 * k;
+        } else { parts = cols = undefined; return name; }
+      }
+      plain = true;
+      return [had && cols && more(cols - had, "column"), more(came - went, "row")].filter(Boolean).join(", ") || "changed";
+    }
+    const was = table;
+    // Whatever else happened to it, only these leave it as it is.
+    if (!/^(P?EXPIRE(AT)?|PERSIST)$/.test(name)) { cols = parts = undefined; table = false; }
+    if (was && /^(DEL|UNLINK)$/.test(name)) { plain = true; return "deleted"; }
+    // What is packed or meant for the log alone says nothing to anybody.
+    if (name === "RESTORE" || name.includes("._")) return name;
+    return cmd.slice(0, 200).filter((_, i) => i !== 1).map((x) => begin_of(x)).join(" ").slice(0, 200);
+  };
+  return list.toReversed().map(([id, cmd]) => { plain = false; return [id, tell(cmd), plain]; }).reverse();
+}
+
+function past_list(key, past, at) {
+  const row = (label, sub, when, plain) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: plain ? "did plain" : "did", title: sub }, sub)));
+  const box = el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, past.no || (past.list.length ? "Pick a moment to see what the key was." : "No changes on record.")),
+    el("ol", {}, past.list.length ? row("Now", "as it is", null) : null, told(past.list).map(([id, did, plain]) => row(clock(ms_of(id)), did, right_after(id), plain))),
+    past.cut ? el("div", { class: "row rest" }, el("span", { class: "none" }, `Older changes take longer: these are ${size(past.size)} already.`), el("button", { onclick: safe(async () => box.replaceWith(past_list(key, await history_of(key, null, past.most * 4), at))) }, "Show older")) : null);
+  return box;
 }
 
 function then_bar(key, at, type) {
@@ -480,7 +625,7 @@ function sheet({ heads, types, rows }) {
     fill(note, el("span", { class: "none" }, left ? `${n.toLocaleString("en-US")} of ${all} rows, ${left.toLocaleString("en-US")} more` : `${all} rows`), left ? el("button", { onclick: () => more(PAGE) }, "Show more") : null);
   };
   more(ROWS);
-  return [el("div", { class: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, heads.map((h, i) => el("th", { class: side[i], scope: "col", title: types[i] }, el("div", {}, h), el("small", {}, cut(types[i].toLowerCase(), 40)))))), body)), rows.length === 1 ? null : note];
+  return [el("div", { class: "scroll" }, el("table", {}, head_row(heads, types), body)), rows.length === 1 ? null : note];
 }
 
 /** What there is to know about the commands, once somebody wants to. */
@@ -796,6 +941,7 @@ td.act button { padding: 0 6px; font-size: 12px; }
 .past li + li button::after { content: ""; position: absolute; left: 6px; top: -10px; height: 18px; border-left: 2px solid var(--edge); }
 .past time { font-size: 12px; font-variant-numeric: tabular-nums; }
 .past .did { display: block; font: 12px/1.45 var(--mono); color: var(--soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.past .plain { white-space: normal; }
 .then { display: flex; gap: 10px; align-items: center; background: var(--wash); border-radius: 9px; padding: 8px 14px; margin-bottom: 12px; flex-wrap: wrap; }
 .then span { flex: 1; }
 
@@ -806,11 +952,13 @@ td.act button { padding: 0 6px; font-size: 12px; }
 #out .q::before { content: "› "; color: var(--blood); }
 #out .bad { color: var(--blood-ink); }
 #out .names { padding-left: 2ch; }
-#out table { width: auto; margin-top: 4px; }
-#out td div, #out th div { width: max-content; max-width: min(60ch, 70vw); }
-#out .num div { margin-left: auto; }
-#out th small { font-size: 11px; font-weight: 400; white-space: nowrap; }
-#out .null { color: var(--soft); font-size: 11px; }
+#out table, .rows table { width: auto; }
+#out table { margin-top: 4px; }
+#out td div, #out th div, .rows td div, .rows th div { width: max-content; max-width: min(60ch, 70vw); }
+.rows td div { white-space: pre-wrap; }
+#out .num div, .rows .num div { margin-left: auto; }
+#out th small, .rows th small { font-size: 11px; font-weight: 400; white-space: nowrap; }
+#out .null, .rows .null { color: var(--soft); font-size: 11px; }
 #ask { display: flex; gap: 10px; align-items: center; padding: 12px 24px; border-top: 1px solid var(--edge); background: var(--card); }
 #ask span { color: var(--blood); font-size: 18px; }
 #ask input { flex: 1; font-family: var(--mono); }
