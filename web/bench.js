@@ -31,7 +31,7 @@ function restart(why = "The engine was started again. Tables that were made in t
   bench.wait.clear();
 }
 const where = () => (bench.alone ? null : { url: "/sql", headers: { "X-DB": String(state.db), ...(state.auth ? { Authorization: state.auth } : {}) } });
-const sql = (query, more = {}) => call("ask", { query, rows: 10000, ...more });
+const sql = (query, more = {}) => { const no = not_known(more.as_of, ...[...query.matchAll(AS_OF)].map((m) => m[1])); return no ? Promise.reject(new Error(no)) : call("ask", { query, rows: 10000, ...more }); };
 const name_of = (x) => (/^[a-z_][a-z0-9_]*$/.test(x) && !WORDS_SQL.has(x) ? x : '"' + x.replaceAll('"', '""') + '"');
 const quote = (x) => "'" + String(x).replaceAll("'", "''") + "'";
 
@@ -61,11 +61,11 @@ function dyed(t) {
 // ---- the editor ----
 
 const tab = () => bench.tabs[bench.at];
-const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board, flat }) => ({ name, text, ...(board ? { board } : {}), ...(flat ? { flat } : {}) })) });
+const save_tabs = () => store("tabs", { at: bench.at, v: bench.tabs.map(({ name, text, board, flat, kinds }) => ({ name, text, ...(board ? { board } : {}), ...(flat ? { flat } : {}), ...(kinds ? { kinds } : {}) })) });
 function add_tab(text = "", name) {
   const now = tab();
   // An empty one is used up first.
-  if (now && !now.text.trim() && !now.got && !now.board) { now.text = text; if (name) now.name = name; } else { bench.tabs.push({ name: name || next_name(), text }); bench.at = bench.tabs.length - 1; }
+  if (now && !now.text.trim() && !now.got && !now.board && !now.kinds) { now.text = text; if (name) now.name = name; } else { bench.tabs.push({ name: name || next_name(), text }); bench.at = bench.tabs.length - 1; }
   save_tabs(); show_tab();
 }
 const next_name = () => { let n = 1; while (bench.tabs.some((t) => t.name === "Query " + n)) n++; return "Query " + n; };
@@ -75,11 +75,12 @@ function show_tab() {
     el("button", { class: "shut", "aria-label": "Close " + t.name, onclick: () => shut_tab(i) }, "×"))),
     el("button", { class: "quiet", "aria-label": "New query", onclick: () => { bench.tabs.push({ name: next_name(), text: "" }); bench.at = bench.tabs.length - 1; save_tabs(); show_tab(); $("b-text").focus(); } }, "+"),
     el("button", { class: "quiet", title: "SQL, words and charts, one below the other", onclick: () => new_note() }, "+ Notebook"));
-  const b = !!tab().board, n = is_note(tab());
-  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b || n;
-  $("b-board").hidden = !b; $("b-note").hidden = !n; board_turn++; clearTimeout(board_wait);
+  const b = !!tab().board, n = is_note(tab()), k = !!tab().kinds;
+  for (const x of ["b-code", "b-grip", "b-bar", "b-got"]) $(x).hidden = b || n || k;
+  $("b-board").hidden = !b; $("b-note").hidden = !n; $("b-kinds").hidden = !k; clearTimeout(kinds_wait); board_turn++; clearTimeout(board_wait);
   if (b) return show_board();
   if (n) return show_note();
+  if (k) return show_kinds();
   $("b-cells").hidden = !MARK.test(tab().text);
   $("b-text").value = tab().text; paint(); show_got(); pin_list();
 }
@@ -258,7 +259,7 @@ function show_got() {
   $("b-tools").hidden = !g || !!g.error || !g.columns.length;
   $("b-state").textContent = "";
   if (!g) return fill(box, welcome_sql());
-  if (g.error) return fill(box, el("pre", { class: "bad", role: "alert" }, g.error));
+  if (g.error) return fill(box, /^Not known/.test(g.error) ? el("p", { class: "empty", role: "alert" }, g.error) : el("pre", { class: "bad", role: "alert" }, g.error));
   if (!g.columns.length) { $("b-state").textContent = took(g.ms); return fill(box, el("p", { class: "empty" }, "Done.")); }
   for (const b of $("b-looks").children) b.setAttribute("aria-pressed", String(b.value === g.look));
   if (g.look === "rows") rows_view(g, box); else if (g.look === "plot") safe(plot_view)(g, box); else if (g.look === "plan") safe(plan_view)(g, box); else safe(overview)(g, box);
@@ -371,23 +372,29 @@ async function write_out(g, end) {
 async function show_tree() {
   const f = $("b-find").value.trim().toLowerCase(), has = (...t) => !f || t.some((x) => x.toLowerCase().includes(f));
   const group = (id, title, kids, none, ...more) => el("details", { open: bench.open.has(id) || !!f, ontoggle: (e) => { if (f) return; if (e.target.open) bench.open.add(id); else bench.open.delete(id); } }, el("summary", {}, title, more), kids.length ? el("ul", {}, kids) : none && el("p", { class: "none" }, none));
-  const thing = (name, from, note, columns) => {
-    const cols = bench.cols.get(name);
+  const thing = (name, from, note, columns, k) => {
+    // Two kinds may have the same name and not the same type.
+    const id = k ? from : name, cols = bench.cols.get(id);
     return el("li", {}, el("div", { class: "thing" },
-      columns && el("button", { class: "fold", "aria-expanded": String(bench.open.has("." + name)), "aria-label": "Columns of " + name, onclick: safe(async () => { if (!bench.open.delete("." + name)) { bench.open.add("." + name); await columns_of(name, from); } show_tree(); }) }, bench.open.has("." + name) ? "▾" : "▸"),
-      el("button", { class: "name", title: name, onclick: () => { const q = `SELECT *\nFROM ${from}\nLIMIT 1000;`; add_tab(q, name.split("/").at(-1).slice(0, 30)); ask_all([q.slice(0, -1)]); } }, name), el("small", {}, note)),
-      bench.open.has("." + name) && cols && el("ul", { class: "cols" }, cols.map((c) => el("li", {}, el("button", { title: "Put it into the query", onclick: () => type_in(name_of(c.name)) }, c.name), el("small", {}, c.type.toLowerCase())))));
+      columns && el("button", { class: "fold", "aria-expanded": String(bench.open.has("." + id)), "aria-label": "Columns of " + seen_name(name), onclick: safe(async () => { if (!bench.open.delete("." + id)) { bench.open.add("." + id); await columns_of(id, from, k); } show_tree(); }) }, bench.open.has("." + id) ? "▾" : "▸"),
+      el("button", { class: "name", title: seen_name(name), onclick: k ? () => safe(ask_kind)(k) : () => { const q = `SELECT *\nFROM ${from}\nLIMIT 1000;`; add_tab(q, name.split("/").at(-1).slice(0, 30)); ask_all([q.slice(0, -1)]); } }, seen_name(name) || "(no name)"), el("small", {}, note)),
+      bench.open.has("." + id) && cols && el("ul", { class: "cols" }, cols.map((c) => el("li", {}, el("button", { title: "Put it into the query", onclick: () => type_in(name_of(c.name)) }, c.name), el("small", {}, c.type.toLowerCase())))));
   };
   fill($("b-tree"),
     group("files", "Files", [...bench.files].filter(([n]) => has(n)).map(([n, x]) => thing(n, quote(n), size(x.size), true)), "Drop some anywhere on this page."),
     !!bench.there?.length && group("there", "Files on the server", bench.there.filter((n) => has(n)).map((n) => thing(n, quote(n), "", true))),
-    group("tables", "Tables", bench.tables.filter((t) => has(t.name)).map((t) => thing(t.name, t.from, t.kind, true)), bench.alone ? "CREATE TABLE makes one, for as long as this page is open." : "CREATE TABLE makes one, for as long as this page is open. CREATE TABLE server.name makes one that stays, on the server."),
-    !bench.alone && group("keys", "Keys", bench.keys.filter((k) => has(k.name)).map((k) => thing(k.name, `${KEY_CALLS[k.type]}(${quote(k.name)})`, `${k.type.replace("ReJSON-RL", "json").replace("TSDB-TYPE", "series")} · ${short(k.n)}`, true)), "None that SQL can show."),
+    group("tables", "Tables", bench.tables.filter((t) => has(t.name)).map((t) => thing(t.name, t.from, t.kind, true)), bench.alone || bench.copy ? "CREATE TABLE makes one, for as long as this page is open." : "CREATE TABLE makes one, for as long as this page is open. CREATE TABLE server.name makes one that stays, on the server."),
+    !bench.alone && group("keys", "Keys", [...bench.keys].filter((k) => KEY_CALLS[k.type] && has(k.name)).sort((a, b) => b.n - a.n || (a.name < b.name ? -1 : 1)).slice(0, 200).map((k) => thing(k.name, only_of(k).from, `${type_name(k.type)} · ${k.about ? "≈ " : ""}${short(k.n)}`, true, k)), kinds.at ? "None that SQL can show." : " ",
+      el("button", { class: "quiet", title: "All kinds of keys, with how many there are and what they take", onclick: (e) => { e.preventDefault(); open_kinds(); } }, "All kinds")),
     group("past", "Earlier questions", bench.past.filter((x) => has(x.query)).slice(0, f ? 100 : 30).map((x) => el("li", {}, el("button", { class: "past", title: x.query, onclick: () => add_tab(x.query + ";") }, x.query.replace(/\s+/g, " ").slice(0, 80)), el("small", {}, `${took(x.ms)} · ${new Date(x.when).toLocaleString([], { dateStyle: "short", timeStyle: "short" })}`))), "Nothing yet."));
 }
-async function columns_of(name, from) {
+async function fields_of(from) {
   const r = await sql(`DESCRIBE SELECT * FROM ${from}`), a = r.columns.indexOf("column_name"), b = r.columns.indexOf("column_type");
-  bench.cols.set(name, r.rows.map((x) => ({ name: x[a], type: x[b] })));
+  return r.rows.map((x) => ({ name: x[a], type: x[b] }));
+}
+async function columns_of(id, from, k) {
+  const v = await fields_of(from), no = k ? await others_have(k).catch(() => []) : [];
+  bench.cols.set(id, v.filter((c) => !no.includes(c.name)));
 }
 async function refresh_tables() {
   try {
@@ -400,16 +407,198 @@ async function refresh_tables() {
   } catch { bench.tables = []; }
   show_tree();
 }
-/** Keys by the part of their name before the first colon. */
-async function refresh_keys() {
-  if (bench.alone) return;
+// ---- the keys of the server, by kind ----
+
+/** What is asked: this many names are looked at, and then all keys are counted, a few times at most until every key has its kind. */
+const NAMES = 10000, KIND_ROUNDS = 4, KIND_PATIENCE = 6000;
+const kinds = { v: [], rows: [], left: null, turn: 0 };
+/** Which kind a key is of, as a number, in SQL. NULL when it fits none. */
+function kind_case(v) {
+  const test = (k) => (k.glob !== undefined ? `key GLOB ${quote(k.glob)}` : k.parts.length < 2 ? `key = ${quote(k.parts[0])}` : `${k.parts[0] && !k.odd ? `starts_with(key, ${quote(k.parts[0])}) AND ` : ""}regexp_full_match(key, ${quote(kind_rule(k, true))})`);
+  const row = (l) => l.map((k) => ` WHEN ${test(k)} THEN ${v.indexOf(k)}`).join(""), found = v.filter((k) => k.glob === undefined).sort(by_rank), typed = v.filter((k) => k.glob !== undefined);
+  const by_type = [...new Set(found.map((k) => k.type))].map((t) => ` WHEN ${quote(t)} THEN CASE${row(found.filter((k) => k.type === t))} END`).join("");
+  const rest = by_type ? `CASE type${by_type} END` : "NULL";
+  return typed.length ? `CASE${row(typed)} ELSE ${rest} END` : rest;
+}
+/** Counts every key once: how many, how many of them run out, and what they take. */
+async function count_kinds(v) {
+  const r = await call("far", { query: `SELECT kind, type, count(*), count(expires), sum(bytes) FROM (SELECT type, expires, bytes, ${kind_case(v)} AS kind FROM keys()) GROUP BY ALL` });
+  const all = r.rows.map(([i, type, n, out, bytes]) => ({ kind: i === null ? null : v[i], type, n: Number(n), out: Number(out), bytes: Number(bytes) })), left = all.filter((x) => !x.kind);
+  const sum = (k) => left.reduce((s, x) => s + x[k], 0);
+  return { rows: all.filter((x) => x.kind).map(({ kind, ...x }) => ({ ...kind, ...x, name: kind_name(kind) })), left: left.length ? { n: sum("n"), out: sum("out"), bytes: sum("bytes") } : null };
+}
+/** Looks for the kinds. With `again`, only what fits none of the known ones is looked at. */
+async function look_for_kinds(again) {
+  const turn = ++kinds.turn, db = state.db, gone = () => turn !== kinds.turn || db !== state.db, from = performance.now(), typed = typed_kinds();
+  const done = (x) => { if (!gone()) { Object.assign(kinds, x, { db, error: null, ms: performance.now() - from, at: Date.now() }); bench.keys = kinds.rows; kinds_changed(); } };
+  if (kinds.db !== db) for (const id of [...bench.cols.keys()]) if (/^\w+\('/.test(id)) { bench.cols.delete(id); bench.open.delete("." + id); }
+  let v = again && kinds.db === db ? kinds.v : [], got = null, seen = v.length ? kinds.seen : 0, guess = null, wait;
   try {
-    const r = await sql(`SELECT type, CASE WHEN contains(key, ':') THEN split_part(key, ':', 1) || ':*' ELSE key END AS name, count(*) AS n FROM keys() WHERE type IN (${Object.keys(KEY_CALLS).map(quote).join(", ")}) GROUP BY ALL ORDER BY n DESC, name LIMIT 200`);
-    bench.keys = r.rows.map(([type, name, n]) => ({ type, name, n }));
-  } catch { bench.keys = []; }
+    for (let round = 0; round < KIND_ROUNDS; round++) {
+      if (v.length) { const c = await count_kinds(v); if (gone()) return; const stuck = got && got.left && c.left && c.left.n >= got.left.n; got = c; if (!c.left || stuck || performance.now() - from > KIND_PATIENCE) break; }
+      const few = `SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out FROM keys()`;
+      const s = await call("kinds", { query: `SELECT * FROM (${v.length ? `SELECT * EXCLUDE (kind) FROM (SELECT type, left(key, 1000) AS key, bytes, expires IS NOT NULL AS out, ${kind_case(v)} AS kind FROM keys()) WHERE kind IS NULL` : few}) USING SAMPLE ${NAMES}`, own: v.length ? [] : typed.map((k) => k.glob) });
+      if (gone()) return;
+      seen += s.seen; if (!s.seen) { if (!v.length) got = { rows: [], left: null }; break; }
+      const first = !v.length; v = more_kinds(first ? s.typed : v, s.found);
+      // Counting takes a while when there are very many, or does not work at all: until then, what can be said from the names.
+      if (first && !kinds.rows.some((k) => !k.about && kinds.db === db)) {
+        guess = async (error = null) => { const all = await run("DBSIZE"), of = (n) => Math.round(n / s.seen * all); if (!gone() && (error || !got)) { done({ v, seen: s.seen, left: null, rows: [...s.own, ...s.found].map((k) => ({ ...k, name: kind_name(k), n: of(k.n), bytes: k.bytes / s.seen * all, out: of(k.out), about: true })) }); if (error) { kinds.error = error; kinds_changed(); } } };
+        wait = setTimeout(() => guess().catch(() => {}), 700);
+      }
+    }
+    if (v.length && !got) got = await count_kinds(v);
+  } catch (e) {
+    clearTimeout(wait); if (guess && !got) return guess(e.message);
+    throw e;
+  }
+  clearTimeout(wait);
+  done({ v, seen, ...got });
+}
+async function refresh_keys(again) {
+  if (bench.alone) return;
+  try { await look_for_kinds(again === true); } catch (e) { kinds.error = e.message; if (kinds.db !== state.db) kinds.rows = bench.keys = []; kinds_changed(); }
+  if (again === true) return;
   // Only there when the server may show a folder (sql-dir).
   try { bench.there = (await call("far", { query: "SELECT file FROM glob('**') LIMIT 2000" })).rows.map((r) => r[0]).filter((n) => KNOWN.test(n)).slice(0, 300); } catch { bench.there = []; }
   show_tree();
+}
+function kinds_changed() { show_tree(); if (tab()?.kinds) show_kinds(); }
+
+/** Patterns that somebody has typed over what was found, for this database. */
+const typed_kinds = () => (stored("kinds", {})[state.db] || []).map(kind_from);
+function type_kinds(v) { store("kinds", { ...stored("kinds", {}), [state.db]: v }); }
+
+/** What stands after FROM and in WHERE to see one kind: its own keys, even where the pattern fits others. */
+function only_of(k) {
+  const call = KEY_CALLS[k.type], name = kind_glob(k), w = only_kind(k, kinds.rows.filter((x) => x.type === k.type), !kinds.left);
+  if (!name) w.unshift("key = ''");
+  if (!call) w.unshift(`type = ${quote(k.type)}`);
+  return { from: `${call || "keys"}(${quote(name || "*")})`, where: w.length ? `\nWHERE ${w.join("\n  AND ")}` : "" };
+}
+/** Fields that only the other keys of a pattern have: a table takes its columns from all that fit. Here they would be empty. */
+async function others_have(k) {
+  const { from, where } = only_of(k); if (!where || !["hash", "stream"].includes(k.type)) return [];
+  const names = (await fields_of(from)).map((c) => c.name).filter((c) => c !== "key"); if (!names.length) return [];
+  const r = await call("far", { query: `SELECT ${names.map((c) => `count(${name_of(c)})`).join(", ")} FROM ${from}${where}` });
+  return names.filter((_, i) => !Number(r.rows[0][i]));
+}
+/** Asks for the first rows of a kind, in the tab that has the question already or in a new one. */
+async function ask_kind(k) {
+  $("b-kinds").classList.add("waits");
+  const no = await others_have(k).catch(() => []).finally(() => $("b-kinds").classList.remove("waits"));
+  const { from, where } = only_of(k), q = `SELECT *${no.length ? ` EXCLUDE (${no.map(name_of).join(", ")})` : ""}\nFROM ${from}${where}\nLIMIT 1000;`, at = bench.tabs.findIndex((t) => t.text === q);
+  if (at >= 0) { bench.at = at; save_tabs(); show_tab(); } else add_tab(q, seen_name(k.name).slice(0, 30) || "(no name)");
+  return ask_all([q.slice(0, -1)]);
+}
+/** What cannot be seen in a name is written as redis-cli does. */
+const seen_name = (t) => t.replace(/[\0-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g, (c) => (c < "\x80" ? "\\x" + c.charCodeAt(0).toString(16).padStart(2, "0") : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
+const type_name = (t) => ({ "ReJSON-RL": "json", "TSDB-TYPE": "series" })[t] || (KEY_CALLS[t] ? t : WORDS[t] || t);
+
+/** The first thing one sees of a copy: what is in there. It is a tab of its own, and stays up to date while one looks. */
+const KINDS_SHOWN = 12;
+let kinds_wait;
+function show_kinds() {
+  clearTimeout(kinds_wait);
+  const box = $("b-kinds"), { rows, left } = kinds, mine = tab();
+  if (box.querySelector("input") || box.hidden) return;
+  if (!kinds.at && !kinds.error) return fill(box, el("p", { class: "empty" }, "Looking at the names of the keys…"));
+  const sum = (x) => rows.reduce((s, k) => s + k[x], left?.[x] || 0), total = sum("n"), about = rows.some((k) => k.about), tilde = about ? "≈ " : "", many = (n, one) => `${n.toLocaleString("en-US")} ${one}${n === 1 ? "" : "s"}`;
+  if (kinds.error && !rows.length) return fill(box, el("p", { class: "empty" }, kinds.error.replace(/^(ERR|NOPERM) /, "")));
+  if (!total) { fill(box, el("div", { class: "empty" }, el("p", {}, "This database is empty."), others_full())); return again_soon(mine); }
+  const by = mine.sort || "bytes", order = { bytes: (a, b) => b.bytes - a.bytes, n: (a, b) => b.n - a.n, type: (a, b) => (type_name(a.type) < type_name(b.type) ? -1 : 1), name: (a, b) => (a.name < b.name ? -1 : 1), out: (a, b) => b.out / b.n - a.out / a.n };
+  const all = [...rows].sort((a, b) => order[by](a, b) || b.bytes - a.bytes || b.n - a.n || (a.name < b.name ? -1 : 1)), most = Math.max(1, ...all.map((k) => k.bytes)), shown = mine.all || all.length <= KINDS_SHOWN + 2 ? all : all.slice(0, KINDS_SHOWN);
+  const head = (x, text, cls) => el("th", { scope: "col", class: cls, "aria-sort": by === x ? (x === "name" || x === "type" ? "ascending" : "descending") : null }, el("button", { onclick: () => { mine.sort = x; show_kinds(); } }, text));
+  const run_out = (k) => (!k.out ? "never" : k.out === k.n ? "all" : k.out * 100 < k.n ? "< 1 %" : `${Math.min(99, Math.round(k.out / k.n * 100))} %`);
+  const row = (k) => { const id = k.type + " " + k.name; return el("tr", { onclick: (e) => { if (!e.target.closest("button, input") && !String(getSelection())) safe(ask_kind)(k); } },
+    el("td", { class: "k-name" }, el("button", { class: "k-go", "data-id": id, title: k.name.length > 40 ? seen_name(k.name) : null, onclick: () => safe(ask_kind)(k) }, k.name === "" ? "(no name)" : starred(k)), kind_glob(k) === "*" && el("small", {}, "no pattern"),
+      k.parts.length < 2 && k.glob === undefined ? null : el("button", { class: "k-edit quiet", "aria-label": `Change the pattern ${seen_name(k.name)}`, title: "Change the pattern", onclick: (e) => edit_kind(k, e.target.closest("td")) }, "✎"),
+      k.glob !== undefined && el("button", { class: "k-edit quiet on", title: "Back to what was found", "aria-label": `Forget the pattern ${seen_name(k.name)}`, onclick: () => { type_kinds(typed_kinds().map((x) => x.glob).filter((x) => x !== k.glob)); safe(refresh_keys)(); } }, "×")),
+    el("td", { class: "k-type" }, type_name(k.type)), el("td", { class: "num k-n" }, tilde + k.n.toLocaleString("en-US"), el("span", {}, k.n === 1 ? " key" : " keys")),
+    el("td", { class: "num k-size" }, tilde + size(k.bytes)), el("td", { class: "k-bar", "aria-hidden": "true" }, el("i", { style: { width: Math.max(0.6, k.bytes / most * 100) + "%" } })),
+    el("td", { class: "k-out" + (k.out ? " some" : ""), title: k.out && k.out < k.n ? `${k.out.toLocaleString("en-US")} of ${k.n.toLocaleString("en-US")} have a time when they run out` : null }, run_out(k))); };
+  const had = box.contains(document.activeElement) && document.activeElement.dataset.id, top = box.scrollTop;
+  fill(box, el("div", { class: "kinds" },
+    el("header", {}, el("h1", {}, `${tilde}${many(total, "key")}, ${many(rows.length, "kind")}`), el("p", {}, `${tilde}${size(sum("bytes"))} ${bench.copy ? "in this copy" : "in memory"}. Click on a kind to see it as a table.`)),
+    el("table", {}, el("thead", {}, el("tr", {}, head("name", "Kind"), head("type", "Type", "k-type"), head("n", "Keys", "num"), head("bytes", "Memory", "num"), el("th", { class: "k-bar" }), head("out", "Runs out", "k-out"))),
+      el("tbody", {}, shown.map(row),
+        left && el("tr", { class: "k-left" }, el("td", { class: "k-name" }, "of no kind that was found"), el("td", { class: "k-type" }), el("td", { class: "num k-n" }, left.n.toLocaleString("en-US"), el("span", {}, " keys")), el("td", { class: "num k-size" }, size(left.bytes)), el("td", { class: "k-bar" }), el("td", { class: "k-out" }, run_out(left))))),
+    shown.length < all.length && el("p", { class: "k-more" }, el("button", { onclick: () => { mine.all = true; show_kinds(); } }, `${all.length - shown.length} more kinds`), ` ${tilde}${many(all.slice(shown.length).reduce((s, k) => s + k.n, 0), "key")}, ${size(all.slice(shown.length).reduce((s, k) => s + k.bytes, 0))}`),
+    el("p", { class: "k-how" }, about ? `Estimated from ${kinds.seen.toLocaleString("en-US")} names${kinds.error ? `, because counting all of them did not work: ${kinds.error}` : ". All of them are being counted…"}` : `Found by looking at ${kinds.seen >= total ? "all names" : `${kinds.seen.toLocaleString("en-US")} names`}. ${kinds.error ? `The numbers are from ${new Date(kinds.at).toLocaleTimeString()}; counting once more did not work: ${kinds.error}` : "The numbers are counted, not estimated."} A pattern that is wrong can be changed: ✎`)));
+  if (had) [...box.querySelectorAll("[data-id]")].find((b) => b.dataset.id === had)?.focus();
+  box.scrollTop = top;
+  again_soon(mine);
+}
+/** The stars of a pattern in a colour of their own: a name may have some, too. */
+const starred = (k) => (k.glob !== undefined ? seen_name(k.glob) : k.parts.flatMap((p, i) => [i ? el("i", {}, "*") : null, seen_name(p)]));
+/** Counts once more while the list can be seen, not more often than a twentieth of the time. */
+function again_soon(mine) {
+  clearTimeout(kinds_wait);
+  kinds_wait = setTimeout(async () => {
+    if (tab() !== mine || $("sql").hidden) return;
+    if (document.hidden || bench.busy || $("b-kinds").querySelector("input")) return again_soon(mine);
+    await refresh_keys(true);
+  }, Math.max(4000, (kinds.ms || 0) * 20));
+}
+function edit_kind(k, cell) {
+  const i = el("input", { value: kind_glob(k), "aria-label": "Pattern", spellcheck: "false", autocomplete: "off", autocapitalize: "off" }), back = () => { cell.replaceChildren(); show_kinds(); };
+  fill(cell, el("form", { onsubmit: safe(async (e) => { e.preventDefault(); const p = i.value.trim(), old = typed_kinds().map((x) => x.glob).filter((x) => x !== k.glob && x !== p); if (!p || p === kind_glob(k)) return back(); type_kinds([p, ...old]); cell.replaceChildren(); await refresh_keys(); }) }, i, el("button", {}, "Set"), el("button", { type: "button", class: "quiet", onclick: back }, "Cancel")));
+  i.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); back(); } }); i.focus(); i.select();
+}
+/** Where the keys are when there are none here. */
+function others_full() {
+  const v = Object.entries(bench.info || {}).filter(([k]) => /^db\d+$/.test(k) && Number(k.slice(2)) !== state.db).map(([k, x]) => [k.slice(2), Number(parts(x).keys)]).filter(([, n]) => n);
+  return v.length ? el("p", {}, "There are keys in ", v.slice(0, 20).map(([d, n]) => el("button", { onclick: () => { $("db").value = d; $("db").dispatchEvent(new Event("change")); } }, `database ${d}: ${n.toLocaleString("en-US")}`))) : null;
+}
+
+// ---- a copy of another server ----
+
+/** Notes from INFO whether this is a copy that `bloodkv open` has made, and says so on every part of the page. */
+function show_origin(i) {
+  bench.info = i;
+  if (i.copy_of === undefined) return void ($("origin").hidden = true);
+  const was = bench.copy, up = i.master_link_status !== "down", since = Number(i.copy_since) || 0, at = /^\w+:\/\/(.*?)(?::6379)?(?:\/(\d+))?$/.exec(i.copy_of);
+  // It says for how many seconds, and what is wanted here is a time that stays the same.
+  const gone = up && !i.copy_ended ? 0 : was?.gone || Date.now() - 1000 * (Number(i.master_link_down_since_seconds) || 0);
+  bench.copy = { since, gone, file: !at };
+  document.body.classList.add("copied");
+  const soft = i.master_software || "Redis", bits = [];
+  if (!at) bits.push([el("b", {}, i.copy_of), i.master_software ? `, written by ${soft}` : ""], "read only");
+  else {
+    bits.push(["A copy of ", el("b", {}, soft), " at ", el("b", {}, at[1]), at[2] ? `, database ${at[2]}` : ""], "read only");
+    if (i.copy_ended) bits.push(el("span", { class: "gone" }, `it does not follow any more: ${i.copy_ended}`));
+    else if (!since) bits.push(up ? "the first copy is on its way" : el("span", { class: "gone" }, "the source does not answer"), up ? null : "trying again");
+    else if (!up) bits.push(el("span", { class: "gone" }, `the source is gone since ${clock_of(gone)}, this is what it had`), "trying again");
+    else bits.push(i.master_sync_in_progress === "1" ? "a new copy is on its way, this is the old one" : "up to date");
+    if (since) bits.push(`open since ${clock_of(since)}`);
+  }
+  if (i.master_values_left_out) bits.push(`left out, because BloodKV does not know them: ${i.master_values_left_out}`);
+  if (Number(i.master_commands_left_out)) bits.push(`${Number(i.master_commands_left_out).toLocaleString("en-US")} changes that could not be made here`);
+  const line = el("p", {}, el("i", { class: gone ? "dot off" : "dot", "aria-hidden": "true" }), bits.filter(Boolean).map((x, n) => [n ? " · " : "", el("span", {}, x)]));
+  if ($("origin").textContent !== line.textContent) fill($("origin"), ...line.childNodes);
+  $("origin").hidden = false;
+}
+function clock_of(ms) { const d = new Date(ms), t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }); return d.toDateString() === new Date().toDateString() ? t : `${d.toLocaleDateString()} ${t}`; }
+/** A time as `as_of` takes it, in ms: the same forms as the server knows, for which one without a zone is UTC. What it does not know is NaN. */
+function moment_of(t) {
+  const back = /^-(\d+)(ms|s|m|h|d|)$/.exec(t); if (back) return Date.now() - Number(back[1]) * { ms: 1, "": 1000, s: 1000, m: 60000, h: 3600000, d: 86400000 }[back[2]];
+  if (/^\d+-\d+$/.test(t)) return Number(t.split("-")[0]);
+  if (/^\d+(\.\d+)?$/.test(t)) return Number(t) * (Number(t) > 1e11 ? 1 : 1000);
+  const day = /^(\d{4}-\d\d-\d\d).(\d\d:\d\d:\d\d(?:\.\d+)?)(z|[+-]\d\d:\d\d)?$/i.exec(t);
+  return day ? Date.parse(`${day[1]}T${day[2]}${day[3] || "Z"}`.toUpperCase()) : NaN;
+}
+/** Redis does not keep what was. An empty answer about the time before the copy would be wrong. */
+function not_known(...times) {
+  const since = bench.copy?.since;
+  return since && times.some((t) => t && moment_of(String(t)) < since) ? `Not known: this copy begins at ${clock_of(since)}, and what was before is not in it.` : "";
+}
+/** The times in a question. Comments and texts are read as well, so that nothing inside of them counts. */
+const AS_OF = /--[^\n]*|\/\*[\s\S]*?\*\/|"[^"]*"|\bas_of\s*(?::=|=>|=)\s*'([^']+)'|'[^']*'/gi;
+/** The times that can be chosen, and which of them are known. */
+function thens() {
+  const s = $("b-then"), since = bench.copy?.since; if (!since) return;
+  if (!s.querySelector(`[value="${since}"]`)) { s.querySelector(".start")?.remove(); s.append(el("option", { value: String(since), class: "start" }, "")); }
+  for (const o of s.options) { const no = not_known(o.value); o.dataset.name ||= o.textContent; o.disabled = !!no; o.textContent = o.value === String(since) ? `when it was opened, ${clock_of(since)}` : o.dataset.name + (no ? ": not known" : ""); }
 }
 
 // ---- files ----
@@ -449,10 +638,21 @@ async function dropped(items) {
 
 // ---- beginning ----
 
+function open_kinds() {
+  let at = bench.tabs.findIndex((t) => t.kinds); if (at < 0) at = bench.tabs.push({ name: "Kinds", text: "", kinds: true }) - 1;
+  bench.at = at; save_tabs(); show_tab();
+}
+/** The list of kinds comes first when a copy is opened. One that was open before is another one now. */
+function first_kinds() {
+  if (bench.copy.since === stored("copy", 0) && bench.tabs.some((t) => t.kinds)) return;
+  store("copy", bench.copy.since); bench.tabs = bench.tabs.filter((t) => !t.kinds && (t.text.trim() || t.board)); bench.tabs.unshift({ name: "Kinds", text: "", kinds: true }); bench.at = 0; save_tabs();
+}
 async function open_bench() {
   if (!bench.begun) {
     bench.begun = true;
+    if (!bench.alone) show_origin(await run("INFO", "replication").then(read_info, () => ({})));
     const t = stored("tabs", null); bench.tabs = t?.v?.length ? t.v : [{ name: "Query 1", text: "" }]; bench.at = Math.min(t?.at || 0, bench.tabs.length - 1); bench.past = stored("past", []);
+    if (bench.copy) first_kinds();
     show_tab(); show_tree(); refresh_tables();
   } else if (bench.ready) await send("server", where());
   refresh_keys();
@@ -485,6 +685,7 @@ function begin_bench() {
   $("b-stop").addEventListener("click", stop_it);
   $("b-tidy").addEventListener("click", safe(tidy_up));
   $("b-then").parentElement.hidden = !!bench.alone;
+  for (const e of ["pointerdown", "focus", "keydown"]) $("b-then").addEventListener(e, thens);
   $("b-live").checked = stored("live", true);
   $("b-live").addEventListener("change", (e) => { store("live", e.target.checked); peek(); });
   $("b-find").addEventListener("input", show_tree);

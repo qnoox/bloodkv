@@ -2,12 +2,12 @@
 """Puts the dashboard (web/) into server/look.blood, so that it is part of the binary."""
 import pathlib, re
 root = pathlib.Path(__file__).resolve().parent.parent
-files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_BOARD_JS", "board.js"), ("PAGE_NOTE_JS", "note.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
+files = [("PAGE_HTML", "index.html"), ("PAGE_JS", "app.js"), ("PAGE_CSS", "app.css"), ("PAGE_LOGO", "logo.svg"), ("PAGE_BENCH_JS", "bench.js"), ("PAGE_PLOT_JS", "plot.js"), ("PAGE_BOARD_JS", "board.js"), ("PAGE_NOTE_JS", "note.js"), ("PAGE_KINDS_JS", "kinds.js"), ("PAGE_ENGINE_JS", "engine.js"), ("PAGE_BENCH_CSS", "bench.css")]
 out = ["/// The files of the dashboard. Generated from web/ by tools/gen_web.py; do not edit.", "namespace server", ""]
 
 # The scripts of the page share their names: one that is there twice would stop the second script as a whole.
 owner = {}
-for file in ("app.js", "plot.js", "board.js", "note.js", "bench.js"):
+for file in ("app.js", "plot.js", "board.js", "note.js", "kinds.js", "bench.js"):
     for line in (root / "web" / file).read_bytes().decode().split("\n"):
         m = re.match(r"(?:async )?(?:function|const|let|class) ([\w$]+)(.*)", line)
         if not m: continue

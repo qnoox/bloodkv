@@ -27,6 +27,9 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.goto(at + "/#sql"); await p.fill("#pass", password); await p.press("#pass", "Enter"); await p.locator("#b-text").waitFor();
   await p.locator("#b-tree button", { hasText: "user:*" }).waitFor();
   checks.push("the keys of the server are there");
+  eq([await p.locator("#origin").isVisible(), await p.locator("#b-kinds").isVisible(), await p.locator("#b-tabs .pick").allInnerTexts()], [false, false, ["Query 1"]], "a server that is no copy begins with an empty question");
+  await p.locator("#b-tree summary button", { hasText: "All kinds" }).click(); await p.locator("#b-kinds tr", { hasText: "user:*" }).waitFor(); eq(await p.locator("#b-kinds tbody .k-n").allInnerTexts(), ["30"], "all kinds of keys can be looked at");
+  await p.click('#b-tabs button[aria-label="Close Kinds"]');
 
   await p.uncheck("#b-live");
   await wipe(); await p.setInputFiles("#b-file", dir + "/sales.csv"); await state("1,000 rows");

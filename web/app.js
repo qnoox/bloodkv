@@ -249,7 +249,7 @@ async function show(name, at, pages = 1) {
   const now = !at, value = got.value, many = got.total ?? null;
   fill($("view"),
     el("div", { class: "top" }, el("h1", {}, key),
-      !no && type === "table" && !got.shut && !self.BLOODKV_ALONE ? el("button", { onclick: open_sql(key, at) }, "Open in SQL") : null,
+      !no && type === "table" && !got.shut && !self.BLOODKV_ALONE ? el("button", { class: "reads", onclick: open_sql(key, at) }, "Open in SQL") : null,
       now && !no && type === "string" && !(value && value.raw) ? el("button", { onclick: () => editor(key, String(value), "SET") }, "Edit") : null,
       now && !no && type === "ReJSON-RL" ? el("button", { onclick: () => editor(key, pretty(String(value)), "JSON.SET") }, "Edit") : null,
       now && type && type !== "none" ? el("button", { onclick: safe(async () => { await run("DEL", key); await load_keys(); await show(key); }) }, "Delete") : null),
@@ -268,7 +268,7 @@ function expiry(key, ttl) {
     f.addEventListener("keydown", (x) => { if (x.key === "Escape") safe(show)(key); });
     e.currentTarget.replaceWith(f); s.focus(); s.select();
   };
-  return el("button", { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
+  return el(bench.copy ? "span" : "button", bench.copy ? {} : { onclick: change, title: "Change when it expires" }, ttl > 0 ? `expires in ${span(ttl / 1000)}` : "never expires");
 }
 
 const so_many = (n, what) => `${n.toLocaleString("en-US")} ${what}${n === 1 ? "" : "s"}`;
@@ -434,7 +434,7 @@ function told(list) {
 
 function past_list(key, past, at) {
   const row = (label, sub, when, plain) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: plain ? "did plain" : "did", title: sub }, sub)));
-  const box = el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, past.no || (past.list.length ? "Pick a moment to see what the key was." : "No changes on record.")),
+  const box = el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, past.no || (past.list.length ? "Pick a moment to see what the key was." : bench.copy?.since ? `No changes since ${clock_of(bench.copy.since)}.` : "No changes on record.") + (bench.copy?.since ? ` What was before ${clock_of(bench.copy.since)} is not known.` : "")),
     el("ol", {}, past.list.length ? row("Now", "as it is", null) : null, told(past.list).map(([id, did, plain]) => row(clock(ms_of(id)), did, right_after(id), plain))),
     past.cut ? el("div", { class: "row rest" }, el("span", { class: "none" }, `Older changes take longer: these are ${size(past.size)} already.`), el("button", { onclick: safe(async () => box.replaceWith(past_list(key, await history_of(key, null, past.most * 4), at))) }, "Show older")) : null);
   return box;
@@ -601,6 +601,7 @@ async function ask_open(...cmds) {
 let last = null;
 function show_info(info, deep) {
   const i = read_info(info), t = Date.now();
+  show_origin(i);
   const n = Number(i.total_commands_processed), out = Number(i.total_net_output_bytes);
   let keys = 0; for (const [k, v] of Object.entries(i)) if (/^db\d+$/.test(k)) keys += Number(parts(v).keys);
   const gap = last ? (t - last.t) / 1000 : 0;
@@ -683,6 +684,7 @@ function arrive() {
   if (!/^#(ask|sql|file|key)=/.test(location.hash)) return;
   const x = new URLSearchParams(location.hash.slice(1).replaceAll("+", "%2B"));
   history.replaceState(null, "", "#sql");
+  if (x.get("db")) { state.db = Number(x.get("db")) || 0; keep("db", state.db); }
   if (x.get("key")) { state.auth = "Basic " + btoa("default:" + x.get("key")); keep("auth", state.auth); }
   brought = x;
 }
@@ -713,7 +715,7 @@ $("login").addEventListener("submit", (e) => {
   const bytes = new TextEncoder().encode(`${$("user").value || "default"}:${$("pass").value}`);
   state.auth = "Basic " + btoa(String.fromCharCode(...bytes)); keep("auth", state.auth); go();
 });
-$("leave").addEventListener("click", () => { try { sessionStorage.clear(); localStorage.removeItem("bloodkv.tabs"); localStorage.removeItem("bloodkv.past"); } catch { } location.reload(); });
+$("leave").addEventListener("click", () => { try { sessionStorage.clear(); localStorage.removeItem("bloodkv.tabs"); localStorage.removeItem("bloodkv.past"); localStorage.removeItem("bloodkv.kinds"); } catch { } location.reload(); });
 $("db").addEventListener("change", () => { state.db = Number($("db").value); keep("db", state.db); state.key = null; nothing(); fill($("list")); fill($("list-note")); go(); });
 let soon; $("pattern").addEventListener("input", () => { clearTimeout(soon); soon = setTimeout(safe(() => load_keys()), 200); });
 $("find").addEventListener("submit", (e) => { e.preventDefault(); safe(() => load_keys())(); });
