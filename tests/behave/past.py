@@ -194,5 +194,35 @@ def test_where_the_history_ends():
                 eq(got, b"%d" % (n - j) if "-" in i else Err("ERR history does not go back that far"))
 
 
+
+def test_what_a_user_may_not_read():
+    """A command that sets several keys tells of a key only what it set there."""
+    with Server() as r:
+        c = r.conn()
+        c.call("ACL", "SETUSER", "shop", "on", ">pw", "~shop:*", "%W~drop:*", "+@all"); c.call("ACL", "SETUSER", "drop", "on", ">pw", "~drop:*", "+history")
+        lines = {"m": ("MSET", "shop:m", "1", "secret:m", "hidden", "drop:m", "hidden", "shop:x", "2"),
+                 "n": ("MSETNX", "secret:n", "hidden", "shop:n", "1"),
+                 "e": ("MSETEX", 3, "secret:e", "hidden", "shop:e", "1", "shop:f", "2", "EX", "1000"),
+                 "j": ("JSON.MSET", "secret:j", "$", '"hidden"', "shop:j", "$", "1"),
+                 "t": ("TS.MADD", "secret:t", "7", "4711", "shop:t", "7", "1")}
+        c.call("TS.CREATE", "secret:t"); c.call("TS.CREATE", "shop:t")
+        for x in lines.values(): assert not isinstance(c.call(*x), Err), x
+        c.call("EVAL", "redis.call('MSET', KEYS[1], 'hidden', KEYS[2], 'open')", 2, "secret:l", "shop:l")
+        at_once(c, "MULTI", "MSET shop:q 1 secret:q hidden", "EXEC"); c.call("COPY", "secret:m", "shop:c")
+        whole = lambda k: c.call("HISTORY", k)[0][1]
+        u = r.conn(); eq(u.call("AUTH", "shop", "pw"), "OK")
+        seen = lambda k: u.call("HISTORY", k)[0][1]
+        fails(u.call("HISTORY", "secret:m"), "NOPERM"); fails(u.call("HISTORY", "drop:m"), "NOPERM")
+        eq(seen("shop:m"), [b"MSET", b"shop:m", b"1", b"shop:x", b"2"]); eq(seen("shop:x"), seen("shop:m"))
+        eq(seen("shop:n")[-2:], [b"shop:n", b"1"]); eq(len(seen("shop:n")), 3)
+        e = seen("shop:e"); eq(e[:6], [b"MSETEX", b"2", b"shop:e", b"1", b"shop:f", b"2"]); eq(e[6:], whole("shop:e")[8:])
+        eq(seen("shop:j"), [b"JSON.MSET", b"shop:j", b"$", b"1"]); eq(seen("shop:t"), [b"TS.MADD", b"shop:t", b"7", b"1"])
+        eq(seen("shop:l")[-2:], [b"shop:l", b"open"]); eq(seen("shop:q"), [b"MSET", b"shop:q", b"1"]); eq(seen("shop:c"), [b"COPY", b"secret:m", b"shop:c"])
+        for k in "mxnefjtlqc": assert b"hidden" not in b" ".join(seen("shop:" + k)) and b"4711" not in seen("shop:" + k), seen("shop:" + k)
+        # Whoever may read everything gets it as it was, and also a user who may read all of its keys.
+        eq(whole("shop:m"), [str(x).encode() for x in lines["m"]]); eq(whole("secret:t"), [str(x).encode() for x in lines["t"]])
+        c.call("ACL", "SETUSER", "shop", "%R~secret:*", "%R~drop:*"); eq(seen("shop:m"), whole("shop:m")); eq(seen("shop:e"), whole("shop:e"))
+
+
 if __name__ == "__main__":
     main(globals())
