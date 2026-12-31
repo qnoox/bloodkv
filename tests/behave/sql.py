@@ -483,6 +483,33 @@ def test_a_duckdb_file_is_changed_only_when_that_is_allowed():
     eq(seen(away), "1001,504500")
 
 
+def test_a_duckdb_file_that_is_in_use():
+    """DuckDB and we never have a file at the same time while one of us changes it, whatever the system has for that."""
+    try: import duckdb
+    except ImportError: return print("     left out: there is no DuckDB for Python")
+    d = tempfile.mkdtemp(prefix="bloodkv-sql-")
+    db = os.path.join(d, "shop.duckdb")
+    c = duckdb.connect(db); c.execute("CREATE TABLE t AS SELECT i FROM range(1000) x(i)"); c.close()
+    put = "ATTACH 'shop.duckdb' AS s (READ_WRITE); INSERT INTO s.t VALUES (5)"
+    count = lambda: tool("--csv", "ATTACH 'shop.duckdb' AS s; SELECT count(*) AS n FROM s.t", cwd=d)
+    for ro in (False, True):
+        c = duckdb.connect(db, read_only=ro)
+        said = tool(put, bad=True, cwd=d)
+        assert "open in another program" in said or "another program has it open" in said, said
+        eq(c.execute("SELECT count(*) FROM t").fetchall(), [(1000,)])
+        c.close()
+    tool(put, cwd=d); eq(count(), "n\n1001\n")
+    # And the other way round.
+    size = os.path.getsize(db)
+    p = subprocess.Popen([os.path.abspath(BIN), "sql", "ATTACH 'shop.duckdb' AS s (READ_WRITE); INSERT INTO s.t SELECT hash(i) % 1000000 FROM range(12000000) x(i)"], cwd=d, stdout=subprocess.DEVNULL)
+    until(lambda: os.path.getsize(db) != size or p.poll() is not None)
+    try: duckdb.connect(db).close(); opened = True
+    except duckdb.IOException: opened = False
+    eq((opened and p.poll() is None, p.wait(60)), (False, 0))
+    c = duckdb.connect(db); eq(c.execute("SELECT count(*) FROM t").fetchall(), [(12001001,)]); c.close()
+    eq(count(), "n\n12001001\n")
+
+
 def test_http_and_agents():
     with Server() as s:
         c = s.conn()

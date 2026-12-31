@@ -1,5 +1,5 @@
 """Starts a server of its own for a test file, and runs every function in it called test_*."""
-import atexit, os, random, shutil, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
+import atexit, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from resp import Conn, Err, Push  # noqa: F401  (tests take them from here)
@@ -150,6 +150,10 @@ def resident(p):
     """How much memory a process has, in bytes."""
     if os.path.exists("/proc/self/statm"):
         with open("/proc/%d/statm" % p.pid) as f: return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    if WINDOWS:
+        # "bloodkv.exe","4864","Console","1","51,234 K", with whatever the language puts between the digits.
+        said = subprocess.check_output(["tasklist", "/fi", "pid eq %d" % p.pid, "/fo", "csv", "/nh"], text=True, errors="replace")
+        return int(re.sub(r"\D", "", said.strip().split('","')[4])) * 1024
     return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(p.pid)])) * 1024
 
 
