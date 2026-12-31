@@ -113,8 +113,9 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   // Charts on a board that filter each other, and one range of time for all of them.
   const rows = Array.from({ length: 5000 }, (_, i) => ({ month: i % 12 + 1, day: i % 28 + 1, land: ["de", "fr", "se"][i % 7 % 3] })), many = (f) => rows.filter(f).length.toLocaleString("en-US");
   const odd = ["it's", 'a"b;--', "\\", "ü 100% _", "' OR 1=1 --", "$1", ""], bar = { kind: "bar", x: 0, y: [1], by: -1 };
-  await p.setInputFiles("#b-file", { name: "visits.csv", mimeType: "text/csv", buffer: Buffer.from("day,land\n" + rows.map((r) => `2026-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")},${r.land}\n`).join("")) });
-  await p.setInputFiles("#b-file", { name: "odd.csv", mimeType: "text/csv", buffer: Buffer.from("word,size,big,seen\n" + odd.map((w, i) => `${w && '"' + w.replaceAll('"', '""') + '"'},${i / 10},${9007199254740993n + BigInt(i)},2026-05-0${i + 1} 12:30:00\n`).join("")) });
+  // A file comes to the front once it has been read, so that has to be over before a board is opened.
+  await wipe(); await p.setInputFiles("#b-file", { name: "visits.csv", mimeType: "text/csv", buffer: Buffer.from("day,land\n" + rows.map((r) => `2026-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")},${r.land}\n`).join("")) }); await state("1,000 rows");
+  await wipe(); await p.setInputFiles("#b-file", { name: "odd.csv", mimeType: "text/csv", buffer: Buffer.from("word,size,big,seen\n" + odd.map((w, i) => `${w && '"' + w.replaceAll('"', '""') + '"'},${i / 10},${9007199254740993n + BigInt(i)},2026-05-0${i + 1} 12:30:00\n`).join("")) }); await state("7 rows");
   const board = (name, tiles, more = {}) => JSON.stringify({ bloodkv: "board", name, every: 0, ...more, tiles: tiles.map(([title, query, plot]) => ({ title, query, look: plot ? "plot" : "rows", ...(plot ? { plot } : {}) })) }, null, 2);
   const open = async (text) => { await p.setInputFiles("#b-file", { name: "x.board.json", mimeType: "application/json", buffer: Buffer.from(text) }); await p.locator("#board-note", { hasText: "As of" }).waitFor(); };
   const text_now = async () => { const [f] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a file")]); await f.saveAs(dir + "/now.board.json"); return readFileSync(dir + "/now.board.json", "utf8"); };
