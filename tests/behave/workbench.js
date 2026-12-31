@@ -28,6 +28,10 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.locator("#b-tree button", { hasText: "user:*" }).waitFor();
   checks.push("the keys of the server are there");
   eq([await p.locator("#origin").isVisible(), await p.locator("#b-kinds").isVisible(), await p.locator("#b-tabs .pick").allInnerTexts()], [false, false, ["Query 1"]], "a server that is no copy begins with an empty question");
+  const q = await b.newPage(); q.setDefaultTimeout(8000); let slow = 0;
+  await q.route((u) => u.pathname === "/", async (r) => { if ((r.request().postData() || "").includes('"replication"')) { slow++; await q.waitForTimeout(1000); } return r.continue(); });
+  await q.goto(at + "/#sql"); await q.fill("#pass", password); await q.press("#pass", "Enter"); await q.fill("#b-text", "SELECT 41 + 1 AS n"); await q.waitForTimeout(1500);
+  eq([slow, await q.inputValue("#b-text"), (await q.locator("#b-dye").innerText()).trim()], [1, "SELECT 41 + 1 AS n", "SELECT 41 + 1 AS n"], "what is typed at once stays, also when the server takes its time"); await q.close();
   await p.locator("#b-tree summary button", { hasText: "All kinds" }).click(); await p.locator("#b-kinds tr", { hasText: "user:*" }).waitFor(); eq(await p.locator("#b-kinds tbody .k-n").allInnerTexts(), ["30"], "all kinds of keys can be looked at");
   await p.click('#b-tabs button[aria-label="Close Kinds"]');
 
