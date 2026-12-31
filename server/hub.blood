@@ -67,29 +67,32 @@ fn letter(form: Form, parts: [[u8]]) -> Vec<u8> {
 
 /// Sends a message to everyone on a channel; answers how many that is. Nobody gets it before log frame
 /// `epoch` is as safe as `appendfsync` asks for.
-pub fn publish(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64) -> u64 { publish_or_count(srv, name, msg, shard, epoch, true) }
+pub fn publish(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64) -> u64 { publish_or_count(srv, name, msg, shard, epoch, true, NOBODY) }
 
 /// `PUBLISH` in a transaction: says how many will hear it, once the transaction is over.
 pub fn publish_later(srv: Server, mut c: engine.Call, name: [u8], msg: [u8], shard: bool, epoch: u64, led: bool) -> u64 {
     c.epoch = std.num.max(c.epoch, epoch)
     c.events.push(engine.Event { db: 0, name: "", key: engine.own(name), word: .Some(engine.Said { text: engine.own(msg), shard, led }) })
-    publish_or_count(srv, name, msg, shard, epoch, false)
+    publish_or_count(srv, name, msg, shard, epoch, false, NOBODY)
 }
 
-fn publish_or_count(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64, now: bool) -> u64 {
+const NOBODY: Sub = Sub { to: 0, form: .V2 }
+
+/// `was`: a client that gets it in this form, whatever it speaks by now.
+fn publish_or_count(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64, now: bool, was: Sub) -> u64 {
     let n: u64 = 0
     std.sync.Mutex.with(srv.hub) { mut h =>
         let found = if shard { h.shards.find(srv.db.sk, name) } else { h.chans.find(srv.db.sk, name) }
         if found is .Some(i) {
             let word: [u8] = if shard { b"smessage"[..] } else { b"message"[..] }
             let subs = if shard { h.shards.ents[i].subs.clone() } else { h.chans.ents[i].subs.clone() }
-            if now { for s in subs { post_after(srv, .Bytes, s.to, epoch, letter(s.form, [word, name, msg])) } }
+            if now { for s in subs { post_after(srv, .Bytes, s.to, epoch, letter(if s.to == was.to { was.form } else { s.form }, [word, name, msg])) } }
             n += subs.len()
         }
         if !shard {
             for p in h.pats {
                 if !engine.glob(p.name, name, false) { continue }
-                if now { for s in p.subs { post_after(srv, .Bytes, s.to, epoch, letter(s.form, [b"pmessage", p.name, name, msg])) } }
+                if now { for s in p.subs { post_after(srv, .Bytes, s.to, epoch, letter(if s.to == was.to { was.form } else { s.form }, [b"pmessage", p.name, name, msg])) } }
                 n += p.subs.len()
             }
         }
@@ -99,10 +102,10 @@ fn publish_or_count(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64,
 
 /// `PUBLISH` and `SPUBLISH`: the same, and the replicas tell it to those who listen there. Only the
 /// ones here are counted. `led`: it comes from the server that leads this one. In a cluster, all the others are told.
-pub fn publish_wide(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64, led: bool) -> u64 {
+pub fn publish_wide(srv: Server, name: [u8], msg: [u8], shard: bool, epoch: u64, led: bool, was: Sub = NOBODY) -> u64 {
     if srv.circle.on { if !led { shout(srv, name, msg, shard, epoch) } }
     else if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 && (led || stand(srv) == ALONE) { pass_word(srv, name, msg, shard, epoch) }
-    publish(srv, name, msg, shard, epoch)
+    publish_or_count(srv, name, msg, shard, epoch, true, was)
 }
 
 /// Passes on what a command stirred up: keyspace events and copies gone stale.
@@ -114,10 +117,15 @@ pub fn spread(srv: Server, mut c: engine.Call, notify: u32) {
 /// The same, but what client `me` should hear goes to `near`, so it can come ahead of a reply.
 pub fn spread_near(srv: Server, mut c: engine.Call, notify: u32, me: u64, mut near: Vec<u8>) {
     if c.events.len() > 0 {
+        let turns = std.mem.take(mut c.turns)
+        let n: u64 = 0
         for e in std.mem.take(mut c.events) {
-            if e.word is .Some(w) { let _ = publish_wide(srv, e.key, w.text, w.shard, c.epoch, w.led); continue }
-            if (notify & engine.N_KEYSPACE) != 0 { publish(srv, prefixed("__keyspace@${e.db}__:", e.key), e.name, false, c.epoch) }
-            if (notify & engine.N_KEYEVENT) != 0 { publish(srv, "__keyevent@${e.db}__:${e.name}", e.key, false, c.epoch) }
+            let was = NOBODY
+            for t in turns { if n < t.at { was = Sub { to: t.to, form: if t.v3 { .V3 } else { .V2 } }; break } }
+            n += 1
+            if e.word is .Some(w) { let _ = publish_wide(srv, e.key, w.text, w.shard, c.epoch, w.led, was); continue }
+            if (notify & engine.N_KEYSPACE) != 0 { publish_or_count(srv, prefixed("__keyspace@${e.db}__:", e.key), e.name, false, c.epoch, true, was) }
+            if (notify & engine.N_KEYEVENT) != 0 { publish_or_count(srv, "__keyevent@${e.db}__:${e.name}", e.key, false, c.epoch, true, was) }
         }
     }
     if c.stale.len() == 0 { return }

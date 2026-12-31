@@ -94,6 +94,16 @@ def test_subscriptions_follow_the_protocol(r):
     r.call("UNSUBSCRIBE")
 
 
+def test_what_was_published_before_the_protocol_changed_comes_in_the_old_one(r):
+    r.call("CONFIG", "SET", "notify-keyspace-events", "K$")
+    r.call("HELLO", 3); r.call("SUBSCRIBE", "news"); r.call("SSUBSCRIBE", "part"); r.call("PSUBSCRIBE", "__keyspace@0__:*")
+    inside(r, ["PUBLISH", "news", "1"], ["SPUBLISH", "part", "2"], ["SET", "k", 3], ["HELLO", 2], ["PUBLISH", "news", "4"], ["SET", "k", 5], ["HELLO", 3], ["PUBLISH", "news", "6"])
+    eq([(type(m), m[-1]) for m in heard(r, 6)], [(Push, b"1"), (Push, b"2"), (Push, b"set"), (list, b"4"), (list, b"set"), (Push, b"6")])
+    r.call("PUBLISH", "news", "7")
+    eq([type(m) for m in heard(r, 1)], [Push])
+    r.call("UNSUBSCRIBE"); r.call("SUNSUBSCRIBE"); r.call("PUNSUBSCRIBE"); r.call("HELLO", 2); r.call("CONFIG", "SET", "notify-keyspace-events", "")
+
+
 def test_events_come_in_the_order_of_what_happened(r):
     ear = beside(r)
     r.call("CONFIG", "SET", "notify-keyspace-events", "EA")
