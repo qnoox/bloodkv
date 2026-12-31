@@ -162,8 +162,9 @@ def test_they_stay_the_same():
         crowd(c, r, 100); same(cz)
         late, all_ = every(cz), every(c)
         assert sum("-" in i for h in late.values() for i, _ in h) > 100
+        first = min((i.split("-")[0] for h in late.values() for i, _ in h), key=int)
         for k in late:
-            for (i, x), (j, y) in zip(late[k], all_[k]): assert x == y and i in (j, late["m"][-1][0]) and j.startswith(i), (k, i, j)
+            for (i, x), (j, y) in zip(late[k], all_[k]): assert x == y and i in (j, first) and j.startswith(i), (k, i, j, first)
         eq(cz.call("ASOF", m[0], "GET", "m"), Err("ERR history does not go back that far"))
         s.kill(); s.start(); c = s.conn()
         eq(every(c), all_)
