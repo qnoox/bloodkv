@@ -635,6 +635,7 @@ def test_sources_that_do_not_let_us():
 
 @of_real
 def test_nothing_stays_behind(path):
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)  # started with nohup, a copy stays when the terminal goes, as it should
     with Real(path) as s, s.c() as c:
         fill(c, 50); c.call("SET", "mark", "find-me-" * 1000); c.call("SET", "large", random.randbytes(200_000))
         for sig in signal.SIGINT, signal.SIGTERM, signal.SIGHUP:
