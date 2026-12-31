@@ -100,5 +100,21 @@ def test_the_limit_holds_for_every_kind_of_data():
     assert not bad, "resident memory, by what the server says it uses:\n  " + "\n  ".join(bad)
 
 
+
+def test_what_was_deleted_takes_nothing_at_the_start():
+    """A start reads the whole log. What was made and deleted in it needs memory once, not all of it at the same time."""
+    big = [b"x" * 100] * 1000
+    make = [("list", lambda c: c.call("RPUSH", "l", *big)), ("hash", lambda c: c.call("HSET", "l", *(x for j in range(500) for x in (b"f%d" % j, b"x" * 200)))),
+            ("index", lambda c: c.call("FT.CREATE", "l", "SCHEMA", "t", "TEXT", "n", "NUMERIC"))]
+    for name, f in make:
+        with Server("--threads", "2") as s:
+            c, empty = s.conn(), resident(s.p)
+            for _ in range(400): f(c); c.call(*("FT.DROPINDEX", "l") if name == "index" else ("DEL", "l"))
+            assert info(c, "used_memory") < 1 << 20
+            s.stop(); s.start()
+            more = (resident(s.p) - empty) / (1 << 20)
+            assert s.conn().call("DBSIZE") == 0 and more < 35, (name, more)
+
+
 if __name__ == "__main__":
     main(globals())

@@ -102,4 +102,12 @@ await rejects(open(new Uint8Array(3)));
   for (const p of there.values()) if (p[0].startsWith("snap-") && !p[1]) { p[2] = p[2].slice(); p[2][40] ^= 1; }
   await rejects(begin(), /no snapshot .* can be read/);
 }
+
+// What is deleted is given back.
+{
+  const db = await open({ module }), big = Array(1000).fill("x".repeat(100)), held = () => process.memoryUsage().external / 1048576;
+  const some = (n) => { for (let i = 0; i < n; i++) { db("RPUSH", "k", ...big); db("DEL", "k"); } };
+  some(50); const had = held(); some(1000);
+  assert(held() - had < 30, `${had} MB, then ${held()} MB`); await db.close();
+}
 console.log("ok");
