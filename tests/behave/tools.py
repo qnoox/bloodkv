@@ -56,6 +56,22 @@ def test_wrong_options():
     eq(wrong("-z"), "expected --setting, got '-z'")
 
 
+def test_a_config_file_with_misspelt_settings():
+    """The tools read only some of the settings, so they say it and go on."""
+    with Server() as s: s.client().call("SET", "a", 1)
+    d = tempfile.mkdtemp(prefix="bloodkv-test-")
+    conf = os.path.join(d, "kv.conf")
+    open(conf, "w").write("dir '%s'\nmaxmmory 1gb\nwombat 5\nbackup-kep 5\njemalloc-bg-thread no\nport 7000\n" % s.dir)
+    os.mkdir(d + "/copy")
+    where = {"backup": [d + "/copy", "--once"], "check": [], "rewind": ["--to", "-1s"], "export": [d + "/a.rdb"]}
+    where["restore"] = [d + "/copy", d + "/back"]
+    for tool, more in where.items():
+        p = subprocess.run([BIN, tool, *more, "--config", conf], capture_output=True, timeout=60)
+        eq((tool, p.returncode), (tool, 0))
+        eq(p.stderr.decode().splitlines()[:3], ["%s, line %d does nothing: there is no setting called '%s'%s" % (conf, *x) for x in (
+            (2, "maxmmory", ", did you mean 'maxmemory'?"), (3, "wombat", ""), (4, "backup-kep", ", did you mean 'backup-keep'?"))])
+
+
 def test_right_options():
     with Server() as s:
         c = s.client(); c.call("SET", "k", "v")

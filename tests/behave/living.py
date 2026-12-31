@@ -307,32 +307,93 @@ def said(conf, *args):
     finally: s.stop()
 
 
+def refused(conf, *args):
+    """What a server says that does not start because of its config file."""
+    s = rig.Server(*args, conf=conf, start=False)
+    s.start(wait=False)
+    eq(s.p.wait(10), 1)
+    t = s.output(); assert t.startswith("bloodkv: "), t
+    return t[9:].splitlines()
+
+
+NONE = "there is no setting called '%s'"
+
+
 def test_a_file_with_misspelt_settings():
+    """Nothing starts with them, and all are told at once."""
     d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
-    path, more, log = (os.path.join(d, x) for x in ("a.conf", "more.conf", "kv.log"))
-    lines = ["# mine", "maxmmory 100mb", "", "jemalloc-bg-thread yes", "Apendfsync always", "hzz-of-nothing 5", "rdb-del-sync-files no", "include " + more,
-             "maxmemory=100mb", "loglevel: warning", "jemaloc-bg-thread no", "inclde " + more, "slaveoff 1.2.3.4 5", "[server]"]
+    path, more = (os.path.join(d, x) for x in ("a.conf", "more.conf"))
+    lines = ["# mine", "maxmmory 100mb", "", "jemalloc-bg-thread yes", "Apendfsync always", "hzz-of-nothing 5", "include " + more, "maxmemory=100mb", "loglevel: warning",
+             "jemaloc-bg-thread no", "inclde " + more, "slaveoff 1.2.3.4 5", "[server]", "hash_max_listpack_value 5", "include a b", "--maxmemory=5mb"]
     open(path, "w").write("\n".join(lines) + "\n")
     open(more, "w").write("\nset-max-inset-entries 7\n")
-    none = "there is no setting called '%s'"
-    want = ["ignoring settings that do nothing here: jemalloc-bg-thread rdb-del-sync-files"] + ["%s, line %d does nothing: %s" % x for x in (
-        (path, 2, none % "maxmmory" + ", did you mean 'maxmemory'?"),
-        (path, 5, none % "apendfsync" + ", did you mean 'appendfsync'?"),
-        (path, 6, none % "hzz-of-nothing"),
-        (more, 2, none % "set-max-inset-entries" + ", did you mean 'set-max-intset-entries'?"),
-        (path, 9, "a space has to follow 'maxmemory'"),
-        (path, 10, "a space has to follow 'loglevel'"),
-        (path, 11, none % "jemaloc-bg-thread" + ", did you mean 'jemalloc-bg-thread'?"),
-        (path, 12, none % "inclde" + ", did you mean 'include'?"),
-        (path, 13, none % "slaveoff" + ", did you mean 'slaveof'?"),
-        (path, 14, "it does not begin with the name of a setting"))]
-    eq(said(path), want)
+    eq(refused(path), ["%s, line %d%s: %s" % x for x in (
+        (path, 2, "", NONE % "maxmmory" + ", did you mean 'maxmemory'?"),
+        (path, 5, "", NONE % "apendfsync" + ", did you mean 'appendfsync'?"),
+        (path, 6, " does nothing", NONE % "hzz-of-nothing"),
+        (more, 2, "", NONE % "set-max-inset-entries" + ", did you mean 'set-max-intset-entries'?"),
+        (path, 8, "", "a space has to follow 'maxmemory'"),
+        (path, 9, "", "a space has to follow 'loglevel'"),
+        (path, 10, "", NONE % "jemaloc-bg-thread" + ", did you mean 'jemalloc-bg-thread'?"),
+        (path, 11, "", NONE % "inclde" + ", did you mean 'include'?"),
+        (path, 12, "", NONE % "slaveoff" + ", did you mean 'slaveof'?"),
+        (path, 13, " does nothing", "it does not begin with the name of a setting"),
+        (path, 14, "", NONE % "hash_max_listpack_value" + ", did you mean 'hash-max-listpack-value'?"),
+        (path, 15, "", "wrong number of words after 'include'"),
+        (path, 16, " does nothing", NONE % "--maxmemory" + ", did you mean 'maxmemory'?"))])
+
+
+def test_any_misspelt_setting():
+    with rig.Server() as s: names = [x.decode() for x in s.client().call("CONFIG", "GET", "*")[::2]]
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    def typo(x):
+        i, c = random.randrange(len(x)), random.choice("abcdefghijklmnopqrstuvwxyz-")
+        return random.choice((x[:i] + x[i + 1:], x[:i] + c + x[i:], x[:i] + c + x[i + 1:], x[:i] + x[i + 1:i + 2] + x[i:i + 1] + x[i + 2:]))
+    # Every wrong word has to be there on its own, or one of them could stop the server for all.
+    for _ in range(80):
+        x = random.choice(names)
+        t = typo(x) if len(x) < 9 or random.random() < .5 else typo(typo(x))
+        if t in names or len(t) < 2 or t.startswith("--"): continue
+        open(path, "w").write(t + " 1\n")
+        got = refused(path)
+        assert len(got) == 1 and got[0].startswith("%s, line 1: %s, did you mean '" % (path, NONE % t)), (x, t, got)
+
+
+def test_settings_from_elsewhere():
+    """Names that are not close to any may be those of another program or a newer version: these files start."""
+    d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
+    path, log = os.path.join(d, "a.conf"), os.path.join(d, "kv.log")
+    # KeyDB has these.
+    names = """active-client-balancing active-replica allow-rdb-resize-op allow-write-during-load db-s3-object delete-on-evict enable-async-commands enable-async-rehash
+        enable-keydb-fastsync enable-motd enable-pro flash-disable-key-cache force-backlog-disk-reserve force-eviction-percent is-flash-enabled loading-process-events-interval-keys
+        max-rand-count max-snapshot-slip maxstorage min-clients-per-thread multi-master multi-master-no-forward multithread-load-enabled overload-protect-percent
+        prefetch-enabled rdbfuzz-mode repl-backlog-disk-reserve replica-quorum replica-weighting-factor scratch-file-path semi-ordered-set-bucket-size server-thread-affinity
+        server-threads soft-shutdown storage-cache-mode storage-flush-period storage-provider storage-provider-options testmode time-thread-priority tls-allowlist
+        tls-auditlog-blocklist tls-rotation use-fork version-override""".split()
+    for i in range(0, len(names), 20):
+        open(path, "w").write("".join(x + " 1\n" for x in names[i:i + 20]))
+        eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: %s" % (path, n + 1, NONE % x) for n, x in enumerate(names[i:i + 20])])
+    # And this is how a file of Dragonfly looks.
+    open(path, "w").write("--pidfile=/x\n--log_dir=/x\n--dir=/x\n--max_log_size=20\njemalloc-bg-thread yes\n")
+    want = ["%s, line %d does nothing: " % (path, i) + NONE % x for i, x in ((1, "--pidfile"), (2, "--log_dir"), (3, "--dir"), (4, "--max_log_size"))]
+    got = said(path); eq((got[0], [x.split(", did you")[0] for x in got[1:]]), ("ignoring settings that do nothing here: jemalloc-bg-thread", want))
     # Once more in the log, for those who look there.
-    eq(said(path, "--logfile", log), want)
-    eq(open(log).read().splitlines()[:len(want) - 1], want[1:])
+    eq(said(path, "--logfile", log), got); eq(open(log).read().splitlines()[:4], got[1:])
     # Some other file altogether.
     open(path, "wb").write(b"\xff\0 \n" * 100_000 + b"a" * 1_000_000)
     eq((len(said(path)), said(path)[-1]), (21, "there are more lines like these"))
+
+
+def test_a_value_on_a_line_of_its_own():
+    """Nobody knows what it is, so nobody gets to read it in the log."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    lost = "%s, line %d does nothing: there is no setting of this name. A value goes on the same line as its setting"
+    for text in ("cluster-announce-hostname\nWombat17\n", "masteruser\n# here\n\nWombat17 and more\n", "masteruser\ndatabase\n", "masteruser \\\nV29tYmF0MTc=\n", "wombat17\n"):
+        open(path, "w").write(text)
+        eq(said(path), [lost % (path, text.count("\n"))])
+    open(path, "w").write("masterusr:\nWombat17\nmaxmmory=100mb\nmasteruser\nmaxmmory 5\n")
+    eq(refused(path), ["%s, line 1: %s, did you mean 'masteruser'?" % (path, NONE % "masterusr"), lost % (path, 2), "%s, line 3: %s, did you mean 'maxmemory'?" % (path, NONE % "maxmmory"),
+                       "%s, line 5: there is no setting of this name, did you mean 'maxmemory'?" % path])
 
 
 def test_files_of_others():

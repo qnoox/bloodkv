@@ -46,16 +46,26 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
 | `pidfile` | none | A file with the number of the process, for as long as it runs |
 
-A misspelt setting on the command line is an error that names the one you probably meant.
+## Misspelt settings
 
-Config files made for Redis or Valkey work. What the server says about them at the start:
+A misspelt setting is an error that names the one you probably meant, on the command line and in a config file. The server does not start until the line is right or gone, and it tells all of them at once:
+
+```
+bloodkv: kv.conf, line 12: there is no setting called 'maxmmory', did you mean 'maxmemory'?
+kv.conf, line 15: a space has to follow 'appendfsync'
+```
+
+Config files made for Redis or Valkey work. The server starts with them, and says what has no effect:
 
 ```
 ignoring settings that do nothing here: jemalloc-bg-thread rdb-del-sync-files
-kv.conf, line 12 does nothing: there is no setting called 'maxmmory', did you mean 'maxmemory'?
+kv.conf, line 20 does nothing: there is no setting called 'active-replica'
 ```
 
-The first line is about settings that Redis or Valkey know and BloodKV has no use for. A line like the second one is about a mistake: nobody knows this setting, so the line has no effect. With `logfile`, it stands in the log as well.
+- The first line is about settings that Redis or Valkey know and BloodKV has no use for.
+- A line like the second one is about a name that nobody knows, and that is not close to any other. It may belong to another program or a newer version. With `logfile`, it stands in the log as well.
+- Close means one letter too many, missing, wrong or in the wrong place, or two of them in a name with seven letters or more.
+- `backup`, `restore`, `check`, `rewind` and `export` read only some of the settings. With `--config` they say the same about the file, and go on.
 
 ## Other ports and addresses while it runs
 
