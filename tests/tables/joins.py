@@ -141,6 +141,21 @@ def differ(said, want):
     return None if rows == want else f"{len(rows)} rows, DuckDB has {len(want)}; the first of them {rows[:2]} and {want[:2]}"
 
 
+def theirs(con, q, error):
+    """What DuckDB answers. Once in many thousand questions DuckDB 2.0 refuses one with an error of its own, "Type INT128 with value 16823 can't be
+    cast because the value is out of range for the destination type INT8", as it packs numbers tighter than they are. So it is asked again, then
+    without that. Nothing if it stays with it."""
+    for how in ("", "", "compressed_materialization,statistics_propagation"):
+        con.execute(f"set disabled_optimizers='{how}'")
+        try:
+            return con.execute(q).fetchall()
+        except error as e:
+            print(f"     DuckDB refuses: {q}\n     {e}", flush=True)
+        finally:
+            con.execute("reset disabled_optimizers")
+    return None
+
+
 def work(plan):
     """How many rows came out of all joins."""
     rows = [int(n) for how, n in re.findall(r"(\w+_JOIN|CROSS_PRODUCT)  \((\d+) rows", plan)]
@@ -208,24 +223,31 @@ def main():
             wrong = [f"{q}\n  {why}" for q, said in zip(texts, ours.ask(texts)) if (why := differ(said, con.execute(q).fetchall()))]
             bad += len(wrong)
             print(f"FAIL {name}, up to 130 tables: " + "\n  ".join(wrong) if wrong else f"ok   {name}, up to 130 tables", flush=True)
-        r, end, n, before, large = random.Random(seed), time.time() + seconds, 0, bad, 0
+        r, end, n, before, large, refused = random.Random(seed), time.time() + seconds, 0, bad, 0, 0
         while time.time() < end and bad - before < 5:
             texts = [ask(r) for _ in range(40)]
-            want = [con.execute(q).fetchall() for q in texts]
+            want = [theirs(con, q, duckdb.ConversionException) for q in texts]
+            refused += want.count(None)
             # Millions of pairs tell no more than some, and take long.
-            texts, want = zip(*((q, w) for q, w in zip(texts, want) if sum(row[" g, " in q] for row in w) < 500_000))
+            texts, want = zip(*((q, w) for q, w in zip(texts, want) if w is None or sum(row[" g, " in q] for row in w) < 500_000))
+            alone = {}
             for name, ours in files:
                 for q, w, said in zip(texts, want, ours.ask(texts)):
                     if "Out of Memory Error" in (said or ""):
                         # Some have millions of pairs on the way to a short answer, in any order. That is no wrong answer, as long as it is rare.
                         large += 1
+                    elif w is None:
+                        # Then all kinds of files have to say the same, at least.
+                        if said is not None and alone.setdefault(q, said) != said:
+                            bad += 1
+                            print(f"FAIL {name}: {q}\n  {said[:300]}, but before {alone[q][:300]}", flush=True)
                     elif why := differ(said, w):
                         bad += 1
                         print(f"FAIL {name}: {q}\n  {why}", flush=True)
             n += len(texts)
-        if large > 4 + n * len(files) // 100:
+        if large > 4 + n * len(files) // 100 or refused > 3:
             bad += 1
-        print(f"{'ok  ' if bad == before else 'FAIL'} {n} random joins over {len(files)} kinds of files, seed {seed}" + (f", {large} took too much memory" if large else ""))
+        print(f"{'ok  ' if bad == before else 'FAIL'} {n} random joins over {len(files)} kinds of files, seed {seed}" + (f", {large} took too much memory" if large else "") + (f", {refused} without an answer of DuckDB" if refused else ""))
     return 1 if bad else 0
 
 
