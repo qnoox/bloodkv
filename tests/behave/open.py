@@ -608,6 +608,7 @@ def test_it_asks_when_there_is_much():
         for answer in "n\n", "\n":
             o = Copy(str(f), wait="Nothing was copied", tty=[("[y/N]", answer)]); eq(o.code(), 1)
         eq({a[0] for a in f.asked}, {b"INFO"})
+    if not os.path.exists("/proc/meminfo"): return print("     left out: this system does not say how much memory is free")
     with Fake(INFO=state(1 << 50)) as f:
         o = Copy(str(f), "--yes", wait="--any-size"); eq(o.code(), 1); assert "more than fits" in o.said, o.said
 
