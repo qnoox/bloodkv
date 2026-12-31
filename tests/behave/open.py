@@ -114,7 +114,7 @@ POLITE = {"AUTH", "INFO", "REPLCONF", "SYNC", "PSYNC"}
 
 class Copy:
     """A `bloodkv open` of a server or an .rdb file, in a folder of its own that has to be empty in the end."""
-    def __init__(self, *args, env=None, wait="Ctrl and C", tty=None, seconds=30, within=(), dir=None):
+    def __init__(self, *args, env=None, wait="Ctrl and C", tty=None, seconds=30, dir=None, browser=False):
         self.mine = not dir
         self.d = dir or tempfile.mkdtemp(prefix="bloodkv-copy-")
         self.said, self.link, self.at = "", None, time.time()
@@ -122,7 +122,7 @@ class Copy:
         out = subprocess.PIPE
         if tty is not None:
             self.tty, theirs = os.openpty(); out = theirs
-        self.p = subprocess.Popen([*within, BIN, "open", "--no-browser", *args], stdin=subprocess.DEVNULL if tty is None else theirs, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+        self.p = subprocess.Popen([BIN, "open", *([] if browser else ["--no-browser"]), *args], stdin=subprocess.DEVNULL if tty is None else theirs, stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
                                   env={**{k: v for k, v in os.environ.items() if k not in ("BLOODKV_PASSWORD", "REDISCLI_AUTH")}, "TMPDIR": self.d, **(env or {})})
         if tty is not None: os.close(theirs)
         self.out = threading.Thread(target=self.read, daemon=True); self.out.start()
@@ -182,6 +182,7 @@ class Real:
     def start(self):
         self.p = subprocess.Popen([self.path, "--port", str(self.port), "--dir", self.d, "--save", "", "--bind", "127.0.0.1", "--repl-diskless-sync-delay", "0", *self.args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         def there():
+            assert self.p.poll() is None, "it does not start"
             try: Conn(self.port).close(); return True
             except OSError: return False
         until(there, 20)
@@ -304,7 +305,8 @@ def everything(c, dbs=(0,)):
         eq(c.call("SELECT", db), "OK")
         at = b"0"
         while True:
-            at, some = c.call("SCAN", at, "COUNT", 1000)
+            got = c.call("SCAN", at, "COUNT", 1000); assert isinstance(got, list), got
+            at, some = got
             for k in some:
                 t = c.call("TYPE", k)
                 v = {"string": lambda: c.call("GET", k), "hash": lambda: sorted(pairs(c.call("HGETALL", k))), "list": lambda: c.call("LRANGE", k, 0, -1), "set": lambda: sorted(c.call("SMEMBERS", k)),
@@ -355,6 +357,20 @@ def test_a_copy_has_every_key_while_somebody_writes(path):
         eq(set(tap.names()), {"INFO", "REPLCONF", "SYNC"})
         eq(c.call("CONFIG", "GET", "*"), settings)
         same(everything(c, (0, 77, 200)), there)
+
+
+@of_real
+def test_the_browser_opens_when_the_copy_is_there(path):
+    d = tempfile.mkdtemp(prefix="bloodkv-bin-")
+    with open(d + "/" + ("open" if sys.platform == "darwin" else "xdg-open"), "w") as f: f.write('#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s/seen"\n' % d); os.chmod(f.name, 0o755)
+    for x in "sh", "uname": os.symlink(shutil.which(x), d + "/" + x)
+    with Real(path, "--repl-diskless-sync-delay", "2") as s, s.c() as c:
+        fill(c, 5)
+        with Copy(str(s), wait="Waiting for the copy", env={"PATH": d}, browser=True) as o:
+            time.sleep(1); eq((os.path.exists(d + "/seen"), "Open " in o.said), (False, False))
+            until(lambda: "Ctrl and C" in o.said, 20); until(lambda: os.path.exists(d + "/seen")); time.sleep(0.3)
+            eq(open(d + "/seen").read(), re.search("Open (.*\n)", o.said)[1])
+    shutil.rmtree(d)
 
 
 @of_real
@@ -507,6 +523,25 @@ def test_too_much(path):
             for i in range(400): c.call("SET", "k%d" % i, "x%d" % i * 20_000)
             until(lambda: "What is here stays" in o.said, 20); assert "it needs more than the 20 MB" in o.info("copy_ended"), o.said
             assert o.c().call("DBSIZE") > 0
+
+
+@of_real
+def test_a_full_disk(path):
+    d = tempfile.mkdtemp(prefix="bloodkv-small-")
+    if not sys.platform.startswith("linux") or subprocess.run(["mount", "-t", "tmpfs", "-o", "size=8m", "none", d], capture_output=True).returncode: os.rmdir(d); return print("     left out: no right to make a small disk")
+    try:
+        with Real(path) as s, Tap(s.port) as tap, s.c() as c:
+            for i in range(20): c.call("SET", "k%d" % i, random.randbytes(100_000))
+            # It takes the copy, but not what comes later.
+            with Copy(str(tap), dir=d) as o:
+                for i in range(200): c.call("SET", "k%d" % (i % 20), random.randbytes(100_000))
+                until(lambda: o.info("copy_ended"), 20); until(lambda: "What is here stays" in o.said)
+                assert "TMPDIR" in o.info("copy_ended"), o.said
+                eq((o.info("master_link_status"), o.c().call("DBSIZE")), ("down", 20))
+            # Not even the copy.
+            for i in range(200): c.call("SET", "k%d" % i, random.randbytes(100_000))
+            tap.asked.clear(); o = Copy(str(tap), dir=d, wait="TMPDIR"); eq((o.code(), tap.names().count("SYNC")), (1, 1))
+    finally: subprocess.run(["umount", d]); os.rmdir(d)
 
 
 def state(used, **more): return {"redis_version": "7.0.15", "used_memory": used, **more, "db0": "keys=5,expires=0,avg_ttl=0"}
