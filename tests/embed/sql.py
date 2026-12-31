@@ -3,7 +3,8 @@
 import datetime as dt, decimal, os, subprocess, sys, tempfile, threading, time, uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path[:0] = [os.path.join(HERE, "../../examples/embed"), os.path.join(HERE, "../behave")]
+sys.path[:0] = [os.path.join(HERE, "../../examples/embed"), os.path.join(HERE, "../behave"), os.path.join(HERE, "..")]
+import deep
 from rig import Server, eq, main
 from bloodkv import BloodKV, Error
 
@@ -273,6 +274,25 @@ def test_deep_questions_on_a_small_stack():
                 said["with", n] = db.sql("WITH a0 AS (SELECT 1 AS x)" + "".join(f", a{k} AS (SELECT x + 1 AS x FROM a{k - 1})" for k in range(1, n)) + f" SELECT * FROM a{n - 1}")[0][0]
     was = threading.stack_size(512 << 10); t = threading.Thread(target=work); t.start(); threading.stack_size(was); t.join()
     eq((said["add", 240], said["add", 480], said["add", 5000], said["paren", 480], said["column", 240], said["not", 100], said["with", 5000]), (240, 480, "Parser Error", 1, 300239, True, 5000)); eq(len(said), 36)
+
+
+def test_deep_in_every_shape():
+    """Whatever a text can be deep in, from little to very much: it is answered, or refused in the same words as everywhere, and soon."""
+    with BloodKV() as db:
+        for k, (text, rows) in deep.SHAPES.items():
+            for n in (20, 130, 1000):
+                t = time.time()
+                try: r = [list(x) for x in db.sql(text(n))]
+                except Error as e: r = str(e)
+                assert time.time() - t < 30, (k, n)
+                if isinstance(r, str): assert n > 20 and "Max expression depth limit of " in r, (k, n, r[:300])
+                elif rows: eq(r, rows(n))
+        eq([list(x) for x in db.sql(deep.DOUBLING["conditions"])], [[1 << 27], [1 << 28]])
+        for k, q in deep.DOUBLING.items():
+            if k != "conditions": objects(lambda: db.sql(q), "Max expression depth limit of 1000 exceeded")
+        # Planning is over when the time is.
+        t = time.time(); objects(lambda: db.sql(deep.SHAPES["side by side"][0](4000), timeout=1), "takes longer than it may"); assert time.time() - t < 10
+        eq(db.sql("SELECT 1")[0][0], 1)
 
 
 def test_a_child_can_ask():

@@ -232,7 +232,7 @@ Filters and the range are part of the board: they are there after a reload, in *
 
 ## Differences from DuckDB
 
-- An expression or a query can be nested 500 deep, in DuckDB 1000.
+- An expression can be nested 500 deep, in DuckDB 1000. Queries in queries, and views of views, go 89 deep, and macros that use other macros 60. A `WITH` can have some hundred queries that each read the one before. What is deeper is an error, `Max expression depth limit`, and `SET max_expression_depth` does not change that.
 - `0xFF` and `0b101` are numbers.
 - Both ways to write a lambda work: `lambda x: x + 1` and `x -> x + 1`.
 - Time zones are UTC and fixed offsets (`+02:00`, `Etc/GMT-2`), and names such as `Europe/Berlin` if the system knows them.

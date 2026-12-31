@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
-import json, os, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.request
-from rig import WINDOWS, Conn, Err, Server, eq, fails, main, until
+import json, os, random, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from rig import WINDOWS, Conn, Err, Server, eq, fails, main, resident, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import deep
 from s3 import S3
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else None
@@ -12,9 +14,13 @@ def ask(c, q, *params):
     """Rows as lists. The reply is a map, which is a flat list in RESP2."""
     r = c.call("SQL", q, *params)
     if isinstance(r, Err): raise AssertionError(str(r))
-    m = r if isinstance(r, dict) else dict(zip(r[::2], r[1::2]))
+    return ask_rows(r)
+
+
+def ask_rows(r):
+    """The rows of an answer as `ask` gives them."""
     text = lambda x: x.decode() if isinstance(x, bytes) else [text(y) for y in x] if isinstance(x, list) else x
-    return text(m[b"rows"])
+    return text((r if isinstance(r, dict) else dict(zip(r[::2], r[1::2])))[b"rows"])
 
 
 def names(c, q):
@@ -214,6 +220,118 @@ def test_deep_expressions():
         fails(c.call("SQL", "SELECT 0" + "+1" * 5000), "ERR Parser Error: Max expression depth limit"); eq(ask(s.conn(), "SELECT 1"), [[1]])
 
 
+TOO_DEEP = "Error: Max expression depth limit of "
+# So many of these are no problem, whatever it is.
+FINE = 20
+
+
+def deep_questions(sizes):
+    for name, (text, rows) in deep.SHAPES.items():
+        for n in sizes: yield "%s, %d" % (name, n), text(n), rows and rows(n), n <= FINE
+
+
+def right(what, got, want, must):
+    """`got` is rows, or what an error says."""
+    if isinstance(got, str): assert TOO_DEEP in got and not must, (what, got[:300])
+    elif want is not None: assert got == want, (what, str(got)[:300], str(want)[:300])
+
+
+def test_deep_in_every_shape():
+    """What can be nested in SQL, from a little to more than anybody would: it is answered, and right, or there is an error. The server stays."""
+    with Server() as s:
+        def some(k):
+            c = s.conn(timeout=60)
+            for i, (what, q, want, must) in enumerate(deep_questions((FINE, 130, 400, 3000))):
+                if i % 4 != k: continue
+                r = c.call("SQL", q)
+                right(what, r[4:] if isinstance(r, Err) else ask_rows(r), want, must); eq((what, c.call("PING")), (what, "PONG"))
+            for i, (what, q) in enumerate(deep.DOUBLING.items()):
+                if i % 4 != k: continue
+                r = c.call("SQL", q)
+                right(what, r[4:] if isinstance(r, Err) else ask_rows(r), [[1 << 27], [1 << 28]], False)
+        with ThreadPoolExecutor(4) as pool: list(pool.map(some, range(4)))
+        eq((s.p.poll(), ask(s.conn(), "SELECT 1")), (None, [[1]]))
+
+
+def test_deep_on_every_way():
+    """The same for browsers, for agents, and for the command line."""
+    with Server() as s:
+        def post(path, body):
+            r = urllib.request.Request("http://127.0.0.1:%d%s" % (s.port, path), json.dumps(body).encode(), {"Content-Type": "application/json"})
+            try: return json.loads(urllib.request.urlopen(r, timeout=60).read())
+            except urllib.error.HTTPError as e: return json.loads(e.read())
+        def way(x):
+            what, q, want, must = x
+            r = post("/sql", {"query": q})
+            right(what, r["result"]["rows"] if "result" in r else r["error"], want, must)
+            r = post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": q}}})["result"]
+            if r.get("isError"): right(what, r["content"][0]["text"], want, must)
+            p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input=q, capture_output=True, text=True, timeout=60)
+            if p.returncode: assert p.returncode == 1 and TOO_DEEP in p.stderr and not must, (what, p.returncode, p.stderr[-300:])
+            eq((what, s.conn().call("PING")), (what, "PONG"))
+        with ThreadPoolExecutor(4) as pool: list(pool.map(way, deep_questions((FINE, 300, 3000))))
+        eq((s.p.poll(), ask(s.conn(), "SELECT 1")), (None, [[1]]))
+
+
+def test_deep_by_chance():
+    """Shapes in shapes, as they come, for some seconds. The seed is in what fails."""
+    with Server() as s:
+        until_then = time.time() + 5
+        def some(seed):
+            r, c, n = random.Random(seed), s.conn(timeout=60), 0
+            while time.time() < until_then:
+                q = deep.mix(r)
+                try: a = c.call("SQL", q); c.call("PING")
+                except OSError as e: raise AssertionError("seed %d, question %d, %r: %s ... %s" % (seed, n, e, q[:300], q[-300:]))
+                assert not isinstance(a, Err) or TOO_DEEP in a, (seed, n, a[:200], q[:1000]); n += 1
+            return n
+        with ThreadPoolExecutor(4) as pool: done = list(pool.map(some, range(4)))
+        eq((s.p.poll(), min(done) > 3), (None, True))
+
+
+def test_deep_in_a_script():
+    """The tool does short statements where it is, and what turns out to be deep on a thread with more stack: each once, in their order."""
+    views = "CREATE TEMP VIEW v0 AS SELECT 1 AS x;\n" + "".join("CREATE TEMP VIEW v%d AS SELECT x + 1 AS x FROM v%d;\n" % (k, k - 1) for k in range(1, 81))
+    long = "SELECT 7 AS x, '%s' AS y;\n" % ("y" * 3000)
+    script = "SELECT 1 AS x;\n" + views + "SELECT x FROM v80;\nSELECT 2 AS x;\n" + long + "CREATE SEQUENCE s;\nSELECT x, nextval('s') AS n FROM v80;\nSELECT nextval('s') AS n;\n"
+    answers = [{"x": 1}, {"x": 81}, {"x": 2}, {"x": 7, "y": "y" * 3000}, {"x": 81, "n": 1}, {"n": 2}]
+    # Within a transaction, what fails ends it.
+    within = "BEGIN;\nCREATE TABLE t(x INT);\n" + views.replace(" v", " w") + "INSERT INTO t SELECT x FROM w80;\nCOMMIT;\nSELECT x FROM t;\n"
+    p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input=script + within, capture_output=True, text=True, timeout=60)
+    eq((p.stderr, [json.loads(l) for l in p.stdout.splitlines()]), ("", answers + [{"x": 81}]))
+    # What comes after an error is not done, and what was before is.
+    p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input="SELECT 1 AS x;\nSELECT * FROM (" + deep.SHAPES["with"][0](5000) + ");\nSELECT 2 AS x;\n", capture_output=True, text=True, timeout=60)
+    eq((p.returncode, p.stdout), (1, '{"x":1}\n')); assert TOO_DEEP in p.stderr, p.stderr[-300:]
+    with Server() as s:
+        c = s.conn(); c.call("SET", "n", "5")
+        p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson", "-p", str(s.port)], input=views + "SELECT value, x FROM strings('n'), v80;\n" * 3 + "SELECT value FROM strings('n');\n" * 20, capture_output=True, text=True, timeout=60)
+        eq((p.stderr, [json.loads(l) for l in p.stdout.splitlines()]), ("", [{"value": "5", "x": 81}] * 3 + [{"value": "5"}] * 20))
+
+
+def test_deep_questions_give_back():
+    """The memory that their threads needed for being deep is not kept."""
+    def stacks(s):
+        """What is there of the stacks for questions, in KB: nothing else is that large."""
+        n = large = 0
+        with open("/proc/%d/smaps" % s.p.pid) as f:
+            for l in f:
+                w = l.split()
+                if w[0].endswith("-") or "-" in w[0]: large = len(w) == 5 and w[1].startswith("rw") and int(w[0].split("-")[1], 16) - int(w[0].split("-")[0], 16) >= 60 << 20
+                elif w[0] == "Rss:" and large: n += int(w[1])
+        return n
+    with Server() as s:
+        def some(_):
+            c = s.conn(timeout=60)
+            for _ in range(5): eq(ask(c, deep.SHAPES["with"][0](400)), [[400]])
+        def all_of_them():
+            with ThreadPoolExecutor(12) as pool: list(pool.map(some, range(12)))
+            return resident(s.p) >> 20
+        first = all_of_them()
+        assert all_of_them() < first + 40 and first < 200, (first, all_of_them())
+        if os.path.exists("/proc/self/smaps"): assert until(lambda: stacks(s) < 1000), stacks(s)
+
+
+
 def test_nobody_waits():
     """Who leaves takes the question along, whether it is being answered or still waits for its turn."""
     with Server("--sql-timeout", "60000") as s:
@@ -233,12 +351,20 @@ def test_more_than_fits_into_the_memory():
     os.mkdir(temp)
     for x in ("bloodkv-sql-12.tmp", "mine.txt"):
         with open(os.path.join(temp, x), "w") as f: f.write("x")
-    held = lambda s: [x for x in os.scandir("/proc/%d/fd" % s.p.pid) if "bloodkv-sql-" in os.readlink(x.path)] if os.path.isdir("/proc/self/fd") else []
+    def held(s):
+        """The files that the server has open, opened here, too: one that is closed there meanwhile is left out."""
+        v = []
+        for x in os.scandir("/proc/%d/fd" % s.p.pid) if os.path.isdir("/proc/self/fd") else []:
+            try:
+                if "bloodkv-sql-" in os.readlink(x.path): v.append(open(x.path, "rb"))
+            except FileNotFoundError: pass
+        return [f for f in v if "bloodkv-sql-" in os.readlink("/proc/self/fd/%d" % f.fileno())]
     with Server("--sql-memory", "20mb", "--sql-timeout", "60000", dir=d) as s:
         eq(os.listdir(temp), ["mine.txt"])                                      # what a crash has left is gone
         c = s.conn(timeout=60)
-        marked = "(SELECT range i, 'MARK' || (range * 7919) % 1000003 t FROM range(1000000))"
-        rows = sorted((["MARK%d" % (i * 7919 % 1000003), i] for i in range(1000000)))[500000:500002]
+        # Long enough that random bytes are not the same by chance: 22 MB have any four letters once in 200 times.
+        marked = "(SELECT range i, 'MARKMARK' || (range * 7919) % 1000003 t FROM range(1000000))"
+        rows = sorted((["MARKMARK%d" % (i * 7919 % 1000003), i] for i in range(1000000)))[500000:500002]
         eq(ask(c, "SELECT t, i FROM %s ORDER BY t, i LIMIT 2 OFFSET 500000" % marked), rows)
         eq(ask(c, "SELECT count(*), sum(n) FROM (SELECT t, count(*) n FROM %s GROUP BY t)" % marked)[0][0], 1000000)
         eq(ask(c, "SELECT count(*) FROM %s a JOIN %s b USING (t)" % (marked, marked)), [[1000000]])
@@ -255,10 +381,8 @@ def test_more_than_fits_into_the_memory():
         # Who leaves takes the files along. While they are there, nothing in them can be read.
         x = s.conn(); x.send("SQL", "SELECT count(*) FROM (SELECT DISTINCT a.t, b.range FROM %s a, range(50) b)" % marked)
         if os.path.isdir("/proc/self/fd"):
-            until(lambda: any(os.stat(f.path).st_size > 5000000 for f in held(s)))
-            for f in held(s):
-                with open(f.path, "rb") as g: eq(b"MARK" in g.read(5000000), False)
-            eq(os.stat(held(s)[0].path).st_mode & 0o777, 0o600)
+            for f in until(lambda: [f for f in held(s) if os.fstat(f.fileno()).st_size > 5000000]):
+                eq((b"MARKMARK" in f.read(5000000), os.fstat(f.fileno()).st_mode & 0o777), (False, 0o600))
         x.close()
         until(lambda: not held(s))
         eq(os.listdir(temp), ["mine.txt"])
