@@ -68,6 +68,10 @@ There are others for [replicas](replication.md#settings) and [backups](backup.md
 
 Open `http://localhost:6379` in a browser: keys of every type, a timeline for each, [SQL for files and keys](sql.md#the-workbench), a console, and what the server is up to. It is part of the binary and fetches nothing from anywhere else.
 
+When something is wrong with the server, a [full disk](configuration.md#when-the-disk-is-full) for example, it says so at the top until it is over, and everything that reads goes on below. A user who lacks a right sees the rest, and which command is missing: `INFO` for the numbers, `SCAN` for the list of keys.
+
+In the console, `HELP` lists all commands and `HELP zadd` explains one. An answer to `SQL` is a table, which begins with the first 40 rows. It uses the database chosen at the top of the page, so there is no `SELECT`, and each line is a request of its own: `MULTI`, `WATCH` and `SUBSCRIBE` need a connection that lasts, for example `bloodkv cli`.
+
 ![The dashboard](images/keys-light.png)
 
 ## For AI agents

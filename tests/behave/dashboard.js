@@ -1,17 +1,94 @@
-// The dashboard in a real browser: node dashboard.js PORT PASSWORD (run by dashboard.py)
-const { chromium } = require("playwright");
-const [port, password] = process.argv.slice(2), at = `http://127.0.0.1:${port}`;
+// The dashboard in a real browser: node dashboard.js PORT PASSWORD, and for one of the parts in `apart` its name and what it needs (run by dashboard.py)
+const { chromium } = require("playwright"), fs = require("node:fs");
+const [port, password, part, ...more] = process.argv.slice(2), at = `http://127.0.0.1:${port}`;
 const checks = []; let page;
 const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(want)) throw new Error(`${what}\n  got  ${JSON.stringify(got)}\n  want ${JSON.stringify(want)}`); checks.push(what); };
+
+const apart = {
+  /** A disk that is full: `hog` is the file that fills it. */
+  async full({ p, seen, cmd, fits }, hog) {
+    const red = () => p.locator("#trouble").innerText(), full = /^MISCONF Errors writing to the log: .*No space left on device$/;
+    await p.goto(at); await seen("#list-note", /^\d+ keys/);
+    eq([full.test(await red()), full.test((await cmd("PING")).error), await p.locator("#login").isVisible()], [true, true, false], "with a full disk the page says so, and shows the keys");
+    await p.fill("#pattern", "greeting"); await seen("#list-note", "1 key"); await p.click('[data-key="greeting"]'); await seen("#view pre", "hello"); await seen(".past .did", "hello");
+    await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view pre", "hi");
+    eq(full.test(await red()), true, "a key and its past can be read, and the red line stays");
+    await p.click("text=Bring this back"); await p.waitForTimeout(200);
+    eq([full.test(await red()), (await cmd("GET", "greeting")).result], [true, "hello"], "nothing changes");
+    await p.click('a[href="#sql"]'); await p.fill("#b-text", "SELECT key, type FROM keys('greeting')"); await p.press("#b-text", "Control+Enter"); await seen("#b-got", "string");
+    await p.click('a[href="#console"]'); await p.locator("#line").waitFor();
+    for (const [l, a] of [["GET greeting", "hello"], ["SET greeting no", "(error) MISCONF"]]) { await p.fill("#line", l); await p.press("#line", "Enter"); await seen("#out div", a); }
+    await p.locator("#line").pressSequentially("hge"); await seen("#hints button", "HGETALL");
+    await p.click('a[href="#activity"]'); await p.locator("svg.plot").nth(3).waitFor(); await seen("#commands td", "SET"); await seen("#clients td", "default");
+    eq(full.test(await red()), true, "SQL, the console and the activity work, too");
+    await p.setViewportSize({ width: 360, height: 700 });
+    for (const s of ["keys", "sql", "console", "activity"]) { await p.click(`a[href="#${s}"]`); await p.locator("#" + s).waitFor(); eq([await fits(), full.test(await red())], [true, true], `${s} fits a phone with the red line`); }
+    await p.evaluate(() => trouble(new Error("/volumes/" + "f".repeat(64)))); eq(await fits(), true, "and so does a long path in it"); await p.evaluate(() => trouble(null));
+    await p.click('a[href="#keys"]'); await p.locator('[data-key="greeting"]').waitFor();
+    fs.rmSync(hog); await p.locator("#trouble").waitFor({ state: "hidden" });
+    await p.click("#new"); await p.fill('input[aria-label="Name of the key"]', "room"); await p.fill("textarea", "again"); await p.click("text=Save"); await seen("#view pre", "again");
+    eq((await cmd("GET", "room")).result, "again", "with room the red line leaves by itself, and keys can be changed");
+    try { for (const f = fs.openSync(hog, "w"); ;) fs.writeSync(f, Buffer.alloc(4096)); } catch { }
+    while (!(await cmd("SET", "filler", "x".repeat(3000))).error); await seen("#trouble", full);
+    checks.push("and it comes while one is looking");
+  },
+
+  /** Users that lack a right the page asks for. */
+  async rights({ p, seen, cmd, fits }) {
+    await cmd("MSET", "app:1", "mine", "other", "not mine");
+    const user = async (name, ...may) => { const r = await cmd("ACL", "SETUSER", name, "reset", "on", ">" + name, ...may); eq(r.result, "OK", `a user ${may.join(" ") || "without any right"}`); };
+    const enter = async (name, pass = name) => { await p.fill("#user", name); await p.fill("#pass", pass); await p.press("#pass", "Enter"); }, leave = async () => { await p.click('a[href="#keys"]'); await p.click("#leave"); await p.locator("#login").waitFor(); };
+    const keys = async (n) => { await seen("#list-note", `${n} keys`); await p.click('[data-key="app:1"]'); await seen("#view pre", "mine"); }, fine = async (what) => eq([await p.locator("#trouble").isVisible(), await p.locator("#login").isVisible()], [false, false], what);
+    const go = (s) => p.click(`a[href="#${s}"]`), pulse = () => p.locator("#p-mem").innerText();
+    await p.goto(at); await p.locator("#login").waitFor();
+
+    await user("looker", "~*", "+@read", "+info", "+config|get");
+    await enter("looker", "not it"); await seen("#wrong", /password/i); eq(await p.locator("#keys").isVisible(), false, "a wrong password shows nothing");
+    await enter("looker"); await keys(2); await seen("#p-mem", /B$/); await fine("a user without PING gets in");
+    await go("activity"); await p.locator("svg.plot").nth(3).waitFor(); await seen("#slow", "This user may not run SLOWLOG GET."); await seen("#clients", "This user may not run CLIENT LIST."); await go("console"); await seen("#hints", "This user may not run COMMAND DOCS.");
+    await p.fill("#line", "HELP"); await p.press("#line", "Enter"); await seen("#out .bad", "No help here: This user may not run COMMAND DOCS.");
+    await fine("and learns what else is kept back");
+    await cmd("ACL", "SETUSER", "looker", "resetpass", ">another"); await seen("#wrong", /password/i);
+    eq(await p.locator("main > section:visible").count(), 0, "a password that is over leads to the login");
+
+    await user("blind", "~*", "+@all", "-info"); await enter("blind"); await go("keys"); await keys(2); eq(await pulse(), "–", "without INFO the numbers at the top are missing");
+    await go("activity"); await seen("#charts", "This user may not run INFO."); await seen("#commands", "This user may not run INFO."); await seen("#clients td", "blind"); await seen("#slow", "None so far."); await p.check("#as-table"); await seen("#charts", "This user may not run INFO."); await p.uncheck("#as-table");
+    await cmd("ACL", "LOG", "RESET"); await p.waitForTimeout(2500); eq((await cmd("ACL", "LOG")).result, [], "it is not asked for again every second"); await fine("the rest works"); await leave();
+
+    await user("unsure", "~*", "+@all", "-config|get"); await enter("unsure"); await keys(2); await fine("a user without CONFIG GET gets in");
+    eq([await p.locator("#db option").count(), /^This user may not run CONFIG GET\. /.test(await p.getAttribute("#db", "title"))], [16, true], "how many databases there are is a guess, and it says so");
+    await p.selectOption("#db", "9"); await seen("#trouble", "there are only 4 databases"); eq(await p.locator("#list button").count(), 0, "a database that is not there shows no keys");
+    await p.reload(); await keys(2); eq(await p.inputValue("#db"), "0", "and the page does not get stuck there"); await fine("nor says anything is wrong"); await leave();
+
+    await user("lost", "~*", "+@all", "-scan"); await enter("lost"); await seen("#view", "This user may not run SCAN, which lists the keys."); await seen("#list-note", "The keys cannot be listed"); await seen("#p-mem", /B$/); await fine("a user without SCAN gets in");
+    await go("console"); await p.fill("#line", "GET app:1"); await p.press("#line", "Enter"); await seen("#out div", "mine"); await go("activity"); await p.locator("svg.plot").nth(3).waitFor(); await leave();
+
+    await user("part", "~app:*", "+@all"); await enter("part"); await keys(2); eq(await p.locator('[data-key="other"] .kind').innerText(), "?", "a key that this user may not read has no type");
+    await p.click('[data-key="other"]'); await seen("#view", "This user may not read this key."); eq(await p.locator("#view button").count(), 0, "and nothing to press"); await fine("but nothing is wrong"); await leave();
+
+    await user("poor", "~*", "+scan", "+type"); await enter("poor"); await p.click('[data-key="app:1"]'); await seen("#view", "This user may not run STRLEN."); await seen(".past", "This user may not run HISTORY."); await fine("what is missing of a key is said beside it"); await leave();
+
+    await user("nobody"); await enter("nobody"); await seen("#view", "This user may not run SCAN"); await go("activity"); await seen("#charts", "This user may not run INFO."); await seen("#clients", "This user may not run CLIENT LIST."); await go("sql"); await p.locator("#b-text").waitFor(); await go("console"); await seen("#hints", "This user may not run COMMAND DOCS.");
+    await fine("and one who may do nothing at all sees that"); await p.setViewportSize({ width: 360, height: 700 });
+    for (const s of ["keys", "console", "activity"]) { await go(s); eq(await fits(), true, `${s} of that user fits a phone`); }
+  },
+};
 
 (async () => {
   const b = await chromium.launch(), p = await b.newPage({ viewport: { width: 1280, height: 800 } }), wrong = [];
   page = p;
   p.setDefaultTimeout(5000);
   p.on("pageerror", (e) => wrong.push(e.message));
-  p.on("console", (m) => { if (m.type() === "error" && !/status of 40[01]/.test(m.text())) wrong.push(m.text()); });
+  p.on("console", (m) => { if (m.type() === "error" && !(part ? /status of 40[013]/ : /status of 40[01]/).test(m.text())) wrong.push(m.text()); });
   const seen = (s, t) => p.locator(s, { hasText: t }).first().waitFor();
   const cmd = async (...c) => (await (await fetch(at, { method: "POST", body: JSON.stringify(c), headers: { Authorization: `Bearer ${password}` } })).json()).result;
+
+  const fits = () => p.evaluate(() => document.documentElement.scrollWidth <= innerWidth);
+  if (part) {
+    const say = async (...c) => (await fetch(at, { method: "POST", body: JSON.stringify(c), headers: password ? { Authorization: `Bearer ${password}` } : {} })).json();
+    await apart[part]({ p, seen, cmd: say, fits }, ...more);
+    eq(wrong, [], "the browser has nothing to complain about"); await b.close(); console.log(`${checks.length} checks`); return;
+  }
 
   await p.goto(at);
   await p.fill("#pass", "not it"); await p.press("#pass", "Enter"); await seen("#wrong", /password/i);
@@ -106,11 +183,34 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await seen("#hints .usage", "key field"); await p.press("#line", "ArrowUp");
   eq(await p.inputValue("#line"), "ZRANGE score 0 -1", "arrow up brings the last line back");
 
+  // Each answer as its parts: a table as its rows, all else as text.
+  const answer = async (l) => {
+    const n = await p.locator("#out > *").count();
+    await p.fill("#line", l); await p.press("#line", "Enter"); await p.waitForFunction((n) => document.querySelectorAll("#out > *").length > n + 1, n);
+    return p.evaluate((n) => [...document.querySelectorAll("#out > *")].slice(n + 1).map((e) => (e.querySelector("table") ? [...e.querySelectorAll("tr")].map((r) => [...r.cells].map((c) => [...c.children].map((x) => x.textContent).join(" "))) : e.innerText.trim())), n);
+  };
+  eq(await answer('SQL "SELECT 1 AS a"'), [[["a integer"], ["1"]]], "an answer to SQL is a table");
+  eq(await answer(`SQL "SELECT NULL AS n, 'NULL' AS t, ['x', NULL, 'NULL', 'a, b', ' '] AS l, {x: 1, y: {z: NULL}} AS s, MAP{'2': 'b', '1': 'a'} AS m, 9007199254740993 AS big, 1.50::DECIMAL(5,2) AS d, true AS b, '<b>x</b>' AS h"`).then((x) => x[0][1]),
+    ["NULL", "NULL", "[x, NULL, 'NULL', 'a, b', ' ']", "{'x': 1, 'y': {'z': NULL}}", "{'2': b, '1': a}", "9007199254740993", "1.50", "true", "<b>x</b>"], "with NULL and nested values, and every digit");
+  eq(await p.locator("#out table").last().locator(".null").count(), 1, "NULL does not look like the word");
+  eq([await answer('SQL "SELECT 1 AS a WHERE false"'), await answer('SQL "CREATE TEMP TABLE here(a INT)"'), (await answer('SQL "EXPLAIN SELECT 1"'))[0].split("\n")[0]], [[[["a integer"]], "0 rows"], ["OK"], "PROJECTION  (~1 rows)"], "no rows, nothing to say, and a plan");
+  const [long, note] = await answer('SQL "SELECT range AS i, repeat(\'wide \', 9) AS a, repeat(\'wide \', 9) AS b, repeat(\'wide \', 9) AS c, repeat(\'wide\', 90) AS d FROM range(1300)"');
+  eq([long.length, long.at(-1)[0], note.split("\n")[0]], [41, "39", "40 of 1,300 rows, 1,260 more"], "a long answer is cut and says so");
+  await p.click("#out .rest button"); await seen("#out .rest", "540 of 1,300 rows, 760 more"); await p.click("#out .rest button"); await p.click("#out .rest button"); await p.locator("#out .rest button").waitFor({ state: "detached" });
+  eq([await p.locator("#out table").last().locator("tr").count(), await p.locator("#out .rest").last().innerText()], [1301, "1,300 rows"], "all of it is there");
+  const slides = () => p.evaluate(() => { const x = [...document.querySelectorAll("#out .scroll")].at(-1), o = document.getElementById("out"); return [x.scrollWidth > x.clientWidth, o.scrollWidth <= o.clientWidth]; });
+  eq([await slides(), await fits()], [[true, true], true], "a wide one scrolls by itself");
+  const all = await answer("HELP");
+  eq([all[0].startsWith("string\n"), all.some((x) => /^hash\n.*HGETALL/.test(x)), await answer("help hget")], [true, true, ["HGET key field\nReturns the value of a field in a hash."]], "HELP knows all commands, and each of them");
+  eq([await answer("help config get").then((x) => x[0].split("\n")[0]), await answer("help config").then((x) => x.length > 4), await answer("help nothing")], ["CONFIG GET parameter [parameter ...]", true, ["There is no command called NOTHING."]], "their parts, too");
+  eq([await answer("select 3"), await answer("MULTI").then((x) => /needs a connection that lasts/.test(x[0])), await p.inputValue("#db")], [["(error) SELECT does nothing here: the console uses the database chosen at the top of the page, now 0"], true, "0"], "SELECT names the choice, and a transaction needs a connection");
+  eq(await answer("INCRBY huge 9007199254740993"), ["(integer) 9007199254740993"], "a large number keeps its digits");
+
   await p.click('a[href="#activity"]'); await p.locator("svg.plot").nth(3).waitFor(); await seen("#commands td", "XADD"); await seen("#clients td", "default");
   await p.locator("svg.plot").first().hover(); await p.locator("#tip").waitFor(); await p.check("#as-table"); await seen("#samples th", "Memory"); await p.uncheck("#as-table");
   checks.push("activity shows charts, commands and clients");
   await p.setViewportSize({ width: 360, height: 700 });
-  for (const s of ["keys", "console", "activity"]) { await p.click(`a[href="#${s}"]`); await p.locator("#" + s).waitFor(); eq(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${s} fits a phone`); }
+  for (const s of ["keys", "console", "activity"]) { await p.click(`a[href="#${s}"]`); await p.locator("#" + s).waitFor(); eq(await fits(), true, `${s} fits a phone`); if (s === "console") eq(await slides(), [true, true], "and its tables scroll by themselves"); }
   await p.click("#leave"); await p.locator("#login").waitFor();
   eq(wrong, [], "the browser has nothing to complain about");
   await b.close();

@@ -23,33 +23,72 @@ const about = {
   SLOWLOG: () => [],
   CONFIG: (no, cmd) => (cmd[2] === "databases" ? ["databases", "16"] : []),
   CLIENT: (no, cmd) => { if (!/^list$/i.test(cmd[1])) throw new BloodError("ERR this needs the server"); return `id=1 addr=this-tab name= user=you lib-name=WebAssembly age=${Math.ceil((Date.now() - born) / 1000)} idle=0 cmd=${latest || "-"}\n`; },
+  UNWATCH: () => "OK",
 };
 
 // ---- instead of the network ----
 
 const b64 = (d) => { let s = ""; for (const b of bytes_of(d)) s += String.fromCharCode(b); return btoa(s); };
-/** The shape the server answers in, with every string in base64. */
-function shape(x) {
-  if (x === null || typeof x === "number" || typeof x === "boolean") return x;
-  if (typeof x === "bigint") return Number(x);
+/** The shape the server answers in, with every string in base64, but for an OK that is all there is. */
+function shape(x, deep) {
+  if (x === null || typeof x === "number" || typeof x === "bigint" || typeof x === "boolean") return x;
   if (x instanceof BloodError) return { error: x.message };
-  if (Array.isArray(x)) return x.map(shape);
-  return x === "OK" ? x : b64(x);
+  if (Array.isArray(x)) return x.map((y) => shape(y, true));
+  return x === "OK" && !deep ? x : b64(x);
 }
 
-async function serve(no, cmd) {
+const send = (cmds) => { const d = db.raw(write(cmds)), next = reader(d, false); sent += d.length; return cmds.map(next); };
+
+// The page asks for things all the time, and for that has the same connection to the engine as whoever types in the console. So a
+// transaction waits here until EXEC, and only then goes there as a whole.
+let queue = null, spoiled = false, watched = [];
+/** Another one after every change of a key, and when its time was up. The engine sees nobody who could get in between, but there is the rest of the page. */
+function version(no, key) {
+  db("SELECT", no);
+  const there = db("EXISTS", key);
+  // What empties a database is no change of a key that is not in there.
+  return `${there} ${db("HISTORY", key, "COUNT", 50, "WITHIDS").find(([, [cmd]]) => there || !/^(flush|swapdb)/i.test(cmd))?.[0]}`;
+}
+
+/** What was typed in the console and is about a transaction. Nothing for all else, which is answered as ever. */
+function typed(no, name, cmd) {
+  const no_way = (why) => { spoiled = queue !== null; return new BloodError(why); }, alone = cmd.length === 1;
+  // These would change what the page itself gets.
+  if (name === "SELECT" || name === "HELLO") return no_way(`ERR ${name.toLowerCase()} needs a connection that lasts`);
+  if (!queue) {
+    if (name === "MULTI" && alone) queue = [];
+    else if (name === "WATCH" && !alone) watched.push(...cmd.slice(1).map((key) => [no, key, version(no, key)]));
+    else { if (name === "UNWATCH" || name === "RESET") watched = []; return; }
+    return "OK";
+  }
+  if (alone && /^(EXEC|DISCARD|RESET)$/.test(name)) {
+    const all = queue, bad = spoiled, late = watched.some(([n, key, was]) => version(n, key) !== was);
+    queue = null; spoiled = false; watched = [];
+    if (name === "RESET") return;
+    if (name === "DISCARD") return "OK";
+    if (bad) return new BloodError("EXECABORT Transaction discarded because of previous errors.");
+    if (late) return null;
+    // Each goes to the database that was chosen when it was typed.
+    return send([["MULTI"], ...all.flatMap(([n, c]) => [["SELECT", n], c]), ["EXEC"]]).at(-1).filter((_, i) => i % 2)
+      .map((r, i) => { const [n, c] = all[i], mine = about[c[0].toUpperCase()]; try { return mine ? mine(n, c) : r; } catch (e) { return e; } });
+  }
+  if (name === "WATCH" && !alone) return new BloodError("ERR Command not allowed inside a transaction");
+  // The engine says what it thinks of this one, and forgets it again.
+  const r = send([["MULTI"], cmd, ["DISCARD"]])[1];
+  if (r === "QUEUED") queue.push([no, cmd]); else spoiled = true;
+  return r;
+}
+
+async function serve(no, cmd, by_hand) {
   cmd = cmd.map(String);
   const name = (cmd[0] || "").toUpperCase(), mine = about[name];
   try {
     if (!mine) { ran++; latest = name.toLowerCase(); }
     db("SELECT", no);
     const from = performance.now();
-    let r;
-    if (mine) r = mine(no, cmd);
-    else {
-      const d = db.raw(write([cmd]));
-      sent += d.length;
-      r = reader(d, false)();
+    let r = by_hand ? typed(no, name, cmd) : undefined;
+    if (r === undefined) r = mine ? mine(no, cmd) : send([cmd])[0];
+    if (!mine) {
       const c = calls.get(name) || { n: 0, us: 0, bad: 0 };
       c.n++; c.us += (performance.now() - from) * 1000; c.bad += r instanceof BloodError; calls.set(name, c);
     }
@@ -59,11 +98,12 @@ async function serve(no, cmd) {
 
 const network = window.fetch.bind(window);
 window.fetch = async (path, o) => {
-  if (o?.method !== "POST" || (path !== "/" && path !== "/pipeline")) return network(path, o);
-  const body = JSON.parse(o.body), no = Number(o.headers["X-DB"] || 0);
-  const out = path === "/" ? await serve(no, body) : [];
-  if (path !== "/") for (const c of body) out.push(await serve(no, c));
-  return { status: 200, json: async () => out };
+  if (o?.method !== "POST" || !["/", "/#console", "/pipeline"].includes(path)) return network(path, o);
+  const body = JSON.parse(o.body), no = Number(o.headers["X-DB"] || 0), many = path === "/pipeline";
+  const out = many ? [] : await serve(no, body, path === "/#console");
+  if (many) for (const c of body) out.push(await serve(no, c));
+  const d = JSON.stringify(out, (_, x) => (typeof x === "bigint" ? JSON.rawJSON?.(String(x)) ?? Number(x) : x));
+  return { status: 200, json: async () => JSON.parse(d), text: async () => d };
 };
 
 // ---- something to look at ----
