@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """`bloodkv open`: a file in the browser. The browser is one of ours that writes down what it was given, and a real one where there is."""
-import base64, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import atexit, base64, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 
 from rig import BIN, Conn, Err, eq, fails, free_port, main, openssl, until
 
@@ -153,6 +153,12 @@ class Copy:
         with self.c() as c:
             for l in c.call("INFO", section).decode().splitlines():
                 if l.startswith(name + ":"): return l[len(name) + 1:]
+
+    def ask(self, query, **more):
+        """A question in SQL as the page asks it: the rows, or what is wrong with it."""
+        r = urllib.request.Request(self.base + "sql", data=json.dumps({"query": query, **more}).encode(), headers={"Authorization": "Basic " + base64.b64encode(("default:" + self.has["key"]).encode()).decode()})
+        try: return json.load(urllib.request.urlopen(r, timeout=30))["result"]["rows"]
+        except urllib.error.HTTPError as e: return e.read().decode()
 
     def left(self): return sorted(os.listdir(self.d))
 
@@ -507,6 +513,55 @@ def test_nobody_can_write_into_a_copy(path):
                 got = x.call(n, *["user:1"] * 1); assert isinstance(got, Err), (n, got)
             same(everything(x), was)
         same(everything(c), was); eq(set(tap.names()) - POLITE, set())
+
+
+def in_the_past(o, key, value, n):
+    """All ways into the past, at `copy_since`, before it, and a moment later. `n` strings begin like `key`."""
+    since, like = int(o.info("copy_since")), key.split(":")[0] + ":*"
+    count, dark = "SELECT count(*) FROM strings('%s')" % like, "not known: this copy began at " + time.strftime("%Y-%m-%dT%H:%M:%S.", time.gmtime(since / 1000)) + "%03dZ" % (since % 1000)
+    with o.c() as x:
+        # As soon as the beginning is on the disk. Until then nobody gets a wrong answer.
+        def there():
+            got = x.call("ASOF", since, "GET", key); assert not isinstance(got, Err) or "not known yet" in got, got
+            return not isinstance(got, Err)
+        until(there, 10)
+        for at in since - 1, "-1h", "-1d", 1000000000, "2020-01-31T12:00:00Z", dark.split(" at ")[1][:-5] + "Z" if since % 1000 else since - 1:
+            for a in ("ASOF", at, "GET", key), ("ASOF", at, "SQL", count), ("SQL", count[:-1] + ", as_of = '%s')" % at), ("HISTORY", key, "SINCE", at), ("HISTORY", key, "WITHIDS", "COUNT", 5, "SINCE", at):
+                got = x.call(*a); assert isinstance(got, Err) and dark in got, (a, got)
+            for got in o.ask(count, as_of=str(at)), o.ask(count[:-1] + ", as_of = '%s')" % at), o.ask("SELECT * FROM (%s), (SELECT count(*) FROM strings('%s'))" % (count[:-1] + ", as_of = '%s')" % at, like)): assert dark in got, (at, got)
+        for at in since, "%d.%03d" % (since // 1000, since % 1000), dark.split(" at ")[1]:
+            eq((x.call("ASOF", at, "GET", key), o.ask(count, as_of=str(at)), o.ask(count[:-1] + ", as_of = '%s')" % at), x.call("HISTORY", key, "SINCE", at)), (value, [[n]], [[n]], []))
+        eq(o.ask(count, as_of="%d" % (time.time() * 1000)), [[n]])
+        # What is wrong for other reasons stays what it was.
+        fails(x.call("ASOF", "+1h", "GET", key), "ERR a time is"); fails(x.call("ASOF", int(time.time() * 1000) + 100_000, "GET", key), "ERR that time is still to come"); fails(x.call("REVERT", key, since), "READONLY"); fails(x.call("HISTORY", key, "SINCE"), "ERR syntax")
+    return since
+
+
+@of_real
+def test_nobody_knows_what_was_before_a_copy(path):
+    with Real(path) as s, Tap(s.port) as tap, s.c() as c:
+        fill(c, 30); c.call("SET", "user:1", "first")
+        with Copy(str(tap)) as o, o.c() as x:
+            since = in_the_past(o, "user:1", b"first", 30)
+            time.sleep(0.01); c.call("SET", "user:1", "second"); c.call("SET", "user:new", 1); until(lambda: x.call("GET", "user:new") == b"1")
+            (at, what), = x.call("HISTORY", "user:1"); eq((at > since, what), (True, [b"SET", b"user:1", b"second"]))
+            eq((x.call("ASOF", since, "GET", "user:1"), x.call("ASOF", at, "GET", "user:1"), x.call("ASOF", at + 1, "GET", "user:1"), x.call("ASOF", x.call("HISTORY", "user:1", "WITHIDS")[0][0], "GET", "user:1")), (b"first", b"first", b"second", b"second"))
+            eq((o.ask("SELECT count(*) FROM strings('user:*', as_of = '%d')" % since), o.ask("SELECT count(*) FROM strings('user:*')")), ([[30]], [[31]]))
+            # It begins again with other data, and so does what is known.
+            tap.away = True; s.p.kill(); s.p.wait(); s.start()
+            with s.c() as d: d.call("SET", "user:1", "third")
+            tap.away = False
+            until(lambda: x.call("GET", "user:1") == b"third" and int(o.info("copy_since")) > since, 30)
+            assert in_the_past(o, "user:1", b"third", 1) > since
+            assert "not known" in x.call("ASOF", since, "GET", "user:1")
+    with Copy(rdb_of(path, 50)) as o: in_the_past(o, "user:1", b"first", 50)
+
+
+def rdb_of(path, n):
+    """A file that a real server wrote."""
+    with Real(path) as s, s.c() as c:
+        fill(c, n); c.call("SET", "user:1", "first"); eq(c.call("SAVE"), "OK")
+        f = tempfile.NamedTemporaryFile(prefix="bloodkv-", suffix=".rdb", delete=False); f.write(open(s.d + "/dump.rdb", "rb").read()); f.close(); atexit.register(os.remove, f.name); return f.name
 
 
 @of_real
