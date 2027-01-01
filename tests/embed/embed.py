@@ -132,4 +132,20 @@ def test_big_logs_are_folded():
     with BloodKV(d) as db: eq([db("GET", "k%d" % i) for i in range(3)], want)
 
 
+
+def test_what_is_deleted_is_given_back():
+    try: import resource
+    except ImportError: return  # Windows has no such thing
+    most = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    big = ["x" * 100] * 1000
+    with BloodKV() as db:
+        ways = [["RPUSH", "k", *big]], [["SADD", "k", *("%d%s" % (i, "x" * 90) for i in range(1000))]], [["HSET", "k", *(x for i in range(500) for x in ("f%d" % i, "x" * 180))]], [["JSON.SET", "k", "$", '["%s"]' % '","'.join(big)]]
+        ends = [["DEL", "k"]], [["PEXPIRE", "k", 0]], [["SET", "k", 1], ["DEL", "k"]], [["FLUSHALL"]]
+        for i in range(100): db.all([*ways[i % 4], *ends[i // 4 % 4]])
+        had = most()
+        for i in range(1600): db.all([*ways[i % 4], *ends[i // 4 % 4]])
+        eq(db("DBSIZE"), 0)
+        assert most() - had < 40, (had, most())
+
+
 if __name__ == "__main__": main(globals())
