@@ -23,6 +23,8 @@
 - A client that listens to what it publishes itself, and changes the protocol with `HELLO` in the same transaction, gets what came before that in the protocol it had, as in Redis and Valkey.
 - A client that has its notes about stale copies sent to itself (`CLIENT TRACKING ON REDIRECT` with its own id) gets them, too, if a `HELLO 3` came along with that. It got none.
 - A client that waits with `XREAD` for several streams, one of which has become something else, no longer gets an error just because another was touched, by `XACK` or `EXPIRE` for example. As in Redis and Valkey, it hears of it when another is new, gets an entry or loses a group.
+- A table with long text that repeats a lot was saved, but could not be read afterwards. Now it can, also when an older version has written it.
+- **The library and the WebAssembly module give back the memory of large values that are deleted:** lists, hashes, documents, search indexes and so on from 16 KB on. Until now it was kept for as long as the program ran. And a server that starts no longer holds everything large in memory at once that was deleted since its last snapshot.
 - **Tried on Windows itself.** It is built on Windows Server 2025 and passes the tests that make sense there. Until now it had only been tried with Wine. [What is different there](docs/install.md#windows)
 
 ## 0.1.0
