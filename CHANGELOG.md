@@ -21,6 +21,9 @@
 - **`backup`, `restore`, `check`, `rewind` and `export` stop at a misspelt setting** in their `--config` file, with the same words as the server.
 - **`requirepass` and `masterauth` without a value are an error,** as in Redis and Valkey. `""` means no password, as there.
 - **`password`, `passwd`, `pass`, `auth` and `requirepassword` are an error that names `requirepass`,** in a config file and on the command line.
+- **`HISTORY key PREVIEW 100` shortens long values,** and tells how long each one is. The dashboard's timeline uses it, so a key with large values opens quickly. Whoever opens a moment gets the whole value.
+- Dashboard: members of a set of vectors can be removed, like those of sets and hashes. **Run** with nothing written says what to do.
+- A link to the page without a server shows a title, a text and a picture.
 
 ## 0.1.1
 
