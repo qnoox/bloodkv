@@ -43,7 +43,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `slowlog-log-slower-than` | `10000` | In microseconds |
 | `commandlog-request-larger-than`, `commandlog-reply-larger-than` | `1048576` | Requests and replies with more bytes are noted, and shown by `COMMANDLOG GET 10 LARGE-REPLY`. `-1` for none |
 | `stream-idmp-duration`, `stream-idmp-maxsize` | `100`, `100` | For how many seconds, and how many of each sender, a new stream remembers the names messages were sent under with `XADD ... IDMP`. `XCFGSET` changes it for one stream |
-| `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins |
+| `logfile` | none | Where the server's messages go instead of the terminal, taken from `dir`. When the file is moved away, as by `logrotate`, a new one begins. [Every line has the time](#the-log-file) |
 | `pidfile` | none | A file with the number of the process, for as long as it runs |
 
 ## Misspelt settings
@@ -88,6 +88,26 @@ bloodkv cli config set port 0 tls-port 6379                 # encrypted from now
 - `PING` is refused as well, so that monitoring notices, and [Sentinels](failover.md) have a replica take over. The replicas get all that was acknowledged, even what did not fit.
 - If there is room for the log but not for a snapshot, only the snapshot is missing. Everything else goes on. With `appendonly no` and `save`, the snapshots are all there is: then changes are refused until one works, unless `stop-writes-on-bgsave-error` is `no`.
 - The server **does not stop** while acknowledged changes are in memory only, just like Redis and Valkey when they cannot save. `SIGTERM` then prints how many there are, and `SHUTDOWN` answers with an error. Make room and stop it again, or give them up with `SHUTDOWN FORCE`; the exit code is 1 then. Docker and systemd kill a program that does not stop in time (`docker stop -t`, `TimeoutStopSec`), and that loses them as well.
+
+## The log file
+
+```sh
+bloodkv --port 7000 --logfile srv.log &
+bloodkv cli -p 7000 replicaof 127.0.0.1 7001
+cat bloodkv-data/srv.log
+```
+
+```
+2027-01-01T06:25:06.591Z bloodkv 0.1.1, PID: 4365, port 7000, 4 threads, 64 shards. Server initialized
+2027-01-01T06:25:06.591Z Ready to accept connections
+2027-01-01T06:25:07.592Z following 127.0.0.1:7001 from now on
+2027-01-01T06:25:07.592Z cannot follow 127.0.0.1:7001 at the moment: Connection refused. Trying again until it works
+```
+
+- Every line begins with the date and the time, in UTC and to the millisecond, as in RFC 3339 and ISO 8601. That of a [Sentinel](failover.md), too.
+- The time always has 24 characters, so text that is sorted is in order: `sort -s -k 1,1 a.log b.log` makes one story of the files of two servers.
+- On the terminal there is no time, and neither with `logfile /dev/stdout`. systemd and Docker note by themselves when a line came.
+- What others write into the file is there as they wrote it: a program that the server starts, such as the scripts of a Sentinel, and the last words after a crash.
 
 ## In a container
 

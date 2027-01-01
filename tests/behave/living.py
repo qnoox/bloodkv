@@ -378,7 +378,7 @@ def test_settings_from_elsewhere():
     want = ["%s, line %d does nothing: " % (path, i) + NONE % x for i, x in ((1, "--pidfile"), (2, "--log_dir"), (3, "--dir"), (4, "--max_log_size"))]
     got = said(path); eq((got[0], [x.split(", did you")[0] for x in got[1:]]), ("ignoring settings that do nothing here: jemalloc-bg-thread", want))
     # Once more in the log, for those who look there.
-    eq(said(path, "--logfile", log), got); eq(open(log).read().splitlines()[:4], got[1:])
+    eq(said(path, "--logfile", log), got); eq(rig.dated(log)[:4], got[1:])
     # Some other file altogether.
     open(path, "wb").write(b"\xff\0 \n" * 100_000 + b"a" * 1_000_000)
     eq((len(said(path)), said(path)[-1]), (21, "there are more lines like these"))

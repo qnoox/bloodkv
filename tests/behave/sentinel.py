@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Servers started with --sentinel: they watch over a primary and its replicas, and replace a primary that is gone."""
-import os, signal, subprocess, threading, time
+import os, shutil, signal, subprocess, threading, time
 import rig
 from rig import BIN, Conn, Err, Server, eq, fails, freeze, main, until
 from copies import DEBUG, info, same
@@ -346,6 +346,24 @@ def test_programs_are_told():
         until(lambda: "-script-timeout %s" % tell in guards[0].output())
     finally:
         close(*guards, *nodes)
+
+
+def test_the_log_file_of_a_sentinel():
+    """Each line begins with the time, once, also when many threads have something to say: eight that run programs, and the one that decides."""
+    since, d, n = time.time() - 0.001, rig.tempfile.mkdtemp(prefix="bloodkv-test-"), 0 if rig.WINDOWS else 60
+    tell = script(d, "tell.sh", "")
+    with open(tell, "w") as f: f.write("#!/no/such/shell\n")
+    more = [x for i in range(n) for x in ("sentinel monitor m%d %s %d 1" % (i, LOCAL, rig.free_port()), "sentinel down-after-milliseconds m%d 100" % i, "sentinel notification-script m%d %s" % (i, tell))]
+    g = Sentinel(rig.free_port(), 1, "--logfile", "watch.log", down=100, lines=more)
+    log = os.path.join(g.dir, "watch.log")
+    try:
+        until(lambda: open(log).read().count("+sdown master m") > n and open(log).read().count("cannot run") >= n, 20)
+        eq(g.stop(), 0)
+        v = rig.dated(log, since)
+        eq(len([x for x in v if x.startswith("+sdown master m")]), n + 1)
+        for x in v: assert x.startswith(("bloodkv ", "other Sentinels ", "Ready ", "+", "-", "cannot run %s: " % tell)) and x.count("cannot run") < 2, x
+    finally:
+        close(g); shutil.rmtree(d)
 
 
 def test_passwords():

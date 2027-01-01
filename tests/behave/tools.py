@@ -101,12 +101,44 @@ def test_where_what_it_says_goes():
         assert not os.path.exists(pid)
         # The next one goes on in the same file.
         s.start()
-        eq(open(file).read().count("Ready to accept connections"), 1)
+        eq(rig.dated(file).count("Ready to accept connections"), 1)
     finally:
         s.stop()
     s = Server("--logfile", "/proc/no/such.log", start=False)
     p = subprocess.run([BIN, "--port", str(s.port), "--dir", s.dir, "--logfile", "/proc/no/such.log"], capture_output=True, timeout=20)
     assert p.returncode != 0 and b"cannot write the log to /proc/no/such.log" in p.stdout + p.stderr, p
+
+
+def test_each_line_of_a_log_file_begins_with_the_time():
+    """In UTC, wherever the server stands. What goes to a terminal, systemd or Docker stays as it is."""
+    since, zone = time.time() - 0.001, os.environ.get("TZ")
+    os.environ["TZ"] = "Asia/Kathmandu"
+    a, b, c = Server("--logfile", "kv.log"), Server(), Server("--logfile", "/dev/stdout") if not rig.WINDOWS else None
+    gone, file = rig.free_port(), os.path.join(a.dir, "kv.log")
+    same = lambda v: [re.sub(r"\d+", "#", x) for x in v]
+    try:
+        for s in (a, b, c):
+            if not s: continue
+            s.client().call("REPLICAOF", "127.0.0.1", gone)
+            until(lambda: str(gone) in (open(file).read() if s is a else s.output()))
+            s.client().call("REPLICAOF", "NO", "ONE")
+            eq(s.stop(), 0)
+        v = rig.dated(file, since)
+        eq(a.output(), "")
+        assert v[0].startswith("bloodkv ") and v[1] == "Ready to accept connections" and "bye" in v[-1], v
+        for s in (b, c):
+            if s: eq(sorted(set(same(s.output().split("\n")[:-1]))), sorted(set(same(v))))
+        # What it says when it cannot start, here in two lines, and after the log has begun.
+        open(os.path.join(a.dir, "two\nlines"), "w").write("nonsense\n")
+        p = subprocess.run([BIN, "--port", str(a.port), "--dir", a.dir, "--logfile", "kv.log", "--aclfile", "two\nlines"], capture_output=True, timeout=20)
+        eq((p.returncode, p.stdout + p.stderr), (1, b""))
+        more = rig.dated(file, since)[len(v):]
+        assert len(more) == 2 and more[0].startswith("bloodkv: ") and more[1].startswith("lines"), more
+    finally:
+        for s in (a, b, c):
+            if s: s.stop()
+        if zone is None: del os.environ["TZ"]
+        else: os.environ["TZ"] = zone
 
 
 def test_one_command():
