@@ -72,7 +72,7 @@ Memory for all the data: 1.4 to 1.9 times what the server says it uses, in the e
 | Memory here | 66 MB | 173 MB |
 | After a few questions over all keys | 172 MB | 713 MB |
 | Longest time that a `GET` on the server took meanwhile | 2.8 ms | 3.2 ms |
-| Room on the disk | 19 MB | 64 MB |
+| Room on the disk | 20 MB | 64 MB |
 
 That is on one machine with 4 cores for both servers, without the 5 seconds that the server may wait.
 
