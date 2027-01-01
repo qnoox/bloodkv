@@ -2,7 +2,10 @@
 
 The documents and queries are those of fuzz_search.py, which compares what FT.SEARCH finds by words and by vectors. So here
 each half is first asked for alone, and only when both servers agree on both, they have to agree on the two together. What
-has to come is also worked out from the halves (`right`), so that it is clear who is right."""
+has to come is also worked out from the halves (`right`), so that it is clear who is right.
+
+In two things BloodKV goes its own way on purpose (`another_way`): with IP the nearest get the best score, and a radius goes
+by distance also with a filter. There it is compared with what is worked out from what the module finds (`found_there`)."""
 import random
 import re
 import struct
@@ -107,15 +110,21 @@ class Question:
                 out += rest.pop(0)
             elif steps:
                 out += steps.pop(0)
-        return self.head + out + sum(rest + steps, [])
+        out += sum(rest + steps, [])
+        if out[:1] == ["FILTER"] and self.filter is None and not self.names[1]:
+            # Right behind the vector it is the filter of that.
+            self.filter, self.head, out = out[1], self.head + out[:2], out[2:]
+        return self.head + out
 
-    def plain(self):
-        """The same without steps, with every score and every document."""
+    def plain(self, sums=None):
+        """The same without steps, with every score and every document. With `sums`, such as (1, 0), all are added up in that way."""
         o = [] if self.window is None else ["WINDOW", self.window]
         o += ["ALPHA", self.weights[0], "BETA", self.weights[1]] if self.linear and self.weights else ["CONSTANT", self.constant] if not self.linear and self.constant is not None else []
+        if sums:
+            o = ["WINDOW", 1000, "ALPHA", sums[0], "BETA", sums[1]]
         head = [x for x in self.head if x != "YIELD_SCORE_AS" and x not in ("wo", "ne")]
         i = head.index("VSIM")
-        return head[:i] + ["YIELD_SCORE_AS", "wo"] + head[i:] + ["YIELD_SCORE_AS", "ne", "COMBINE", "LINEAR" if self.linear else "RRF", len(o), *o, "LIMIT", 0, 1000, "PARAMS", len(self.params), *self.params]
+        return head[:i] + ["YIELD_SCORE_AS", "wo"] + head[i:] + ["YIELD_SCORE_AS", "ne", "COMBINE", "LINEAR" if self.linear or sums else "RRF", len(o), *o, "LIMIT", 0, 1000, "PARAMS", len(self.params), *self.params]
 
     def halves(self):
         """Each half as an FT.SEARCH, with what it is measured by."""
@@ -218,16 +227,42 @@ def right(q, words, near):
     """What has to come: for each document its three scores, the best first."""
     window = 20 if q.window is None else q.window
     metric = VECTORS[q.field][1]
-    good = {"L2": lambda d: 1 / (1 + d), "IP": lambda d: (1 + d) / 2, "COSINE": lambda d: (2 - d) / 2}[metric]
+    near = near[:min(window, q.k or 10) if not q.range else window]
+    most = max([1] + [abs(1 - d) for _, d in near])  # of the products
+    good = {"L2": lambda d: 1 / (1 + d), "IP": lambda d: (1 + (1 - d) / most) / 2, "COSINE": lambda d: (2 - d) / 2}[metric]
     a, b = q.weights or (0.3, 0.7)
     c = 60 if q.constant is None else q.constant
     out = {}
-    for side, v in enumerate((words[:window], [(k, good(d)) for k, d in near[:min(window, q.k or 10) if not q.range else window]])):
+    for side, v in enumerate((words[:window], [(k, good(d)) for k, d in near])):
         for i, (k, s) in enumerate(v):
             row = out.setdefault(k, [None, None, 0.0])
             row[side] = s
             row[2] += (a, b)[side] * s if q.linear else 1 / (c + i + 1)
     return out
+
+
+def is_right(a, want):
+    """Whether the answer to `Question.plain` has all of these, each with its scores, in the order of their points."""
+    have = {r[b"__key"]: [float(r[x]) if x in r else None for x in (b"wo", b"ne", b"__score")] for r in a[1]}
+    order = [float(r[b"__score"]) for r in a[1]]
+    return a[0] == len(a[1]) == len(want) and not a[2] and have.keys() == want.keys() and all(same(have[k], want[k]) for k in want) and not any(x < y for x, y in zip(order, order[1:]))
+
+
+def another_way(q, near):
+    """Whether the module comes to something else, which is not wanted here."""
+    window = 20 if q.window is None else q.window
+    if q.range and q.filter is not None and len(near) > (window if q.linear else 1):
+        return True  # it goes by the order of indexing: for the place, and for what is left out
+    return VECTORS[q.field][1] == "IP" and len(near) > 0 and bool(q.names[1] or q.linear and (q.weights or (0, 1))[1])
+
+
+def found_there(q, theirs):
+    """What the module finds by words, with the points, and near the vector, with the distances, the best first."""
+    words, near = (answers(theirs, q.plain(sums)) for sums in ((1, 0), (0, 1)))
+    if not (type(words) is type(near) is tuple) or words[2] or near[2]:
+        return None
+    far = {"L2": lambda s: 1 / s - 1 if s else float("inf"), "IP": lambda s: 2 * s - 1, "COSINE": lambda s: 2 - 2 * s}[VECTORS[q.field][1]]
+    return [(r[b"__key"], float(r[b"wo"])) for r in words[1] if b"wo" in r], sorted([(r[b"__key"], far(float(r[b"ne"]))) for r in near[1] if b"ne" in r], key=lambda x: x[1])
 
 
 def told(r):
@@ -257,7 +292,7 @@ def same(a, b):
 
 def loose(rows):
     """Lists come in any order, and what is in an object of JSON, too."""
-    short = lambda v: "%.4g" % float(v) if re.fullmatch(rb"-?\d*\.?\d+(e[-+]?\d+)?|-?inf|-?nan", v or b"") else repr(v)
+    short = lambda v: (0, float(v)) if re.fullmatch(rb"-?\d*\.?\d+(e[-+]?\d+)?|-?inf", v or b"") else (1, repr(v))
     plain = lambda k, v: sorted(v, key=short) if isinstance(v, list) else js.dumps(js.loads(v), sort_keys=True).encode() if k == b"$" else v
     return [{k: plain(k, v) for k, v in r.items()} for r in rows]
 
@@ -313,7 +348,7 @@ def run(ours, theirs, seed, seconds, most, out):
         print("left out: no FT.HYBRID next door")
         return 0
     theirs.call("CONFIG", "SET", "search-default-dialect", 2)
-    compared = [0, 0]
+    compared = [0, 0, 0]
     while time.time() < end and len(seen) < most:
         json, log, name = P() < 0.3, [], "ix"
         made = ["FT.CREATE", name, "ON", "JSON" if json else "HASH", *pick([], [], ["SCORE_FIELD", "$.q" if json else "q"]), "SCHEMA", *F.schema(json), *vector_fields(json)]
@@ -341,9 +376,9 @@ def run(ours, theirs, seed, seconds, most, out):
                 c.call("HELLO", 3 if v3 else 2)
             for _ in range(25):
                 q = Question(name, steps(sortable))
+                c = q.all()
                 asks = q.halves()
                 (wa, na), (wb, nb) = (([half(flat(r), far) for r, far in zip(conn.many(asks), (False, True))]) for conn in (ours, theirs))
-                c = q.all()
                 n += 1
                 if P() < 0.25:
                     c = spoiled(c)
@@ -369,17 +404,19 @@ def run(ours, theirs, seed, seconds, most, out):
                     continue  # which one comes first hangs on the last digit
                 odd = q.filter is not None and "$weight" in q.filter or "ADHOC" in c and "EF_RUNTIME" in c  # which is not allowed
                 other = odd or q.filter is not None and re.search(r'(?i)\b(the|is|of|a|and)\b|""|\(\)', q.filter)  # which leaves nothing here and everything there
-                if "{" not in q.words and not other and not (q.range and q.filter is not None):
+                if "{" not in q.words and not other:
                     want, a = right(q, wa, na), answers(ours, q.plain())
                     compared[0] += 1
-                    if isinstance(a, Err) or a[0] != len(want) or a[2]:
+                    if isinstance(a, Err) or not is_right(a, want):
                         differs(("right",), q.plain(), a, want)
-                    else:
-                        have = {r[b"__key"]: [float(r[x]) if x in r else None for x in (b"wo", b"ne", b"__score")] for r in a[1]}
-                        order = [float(r[b"__score"]) for r in a[1]]
-                        if have.keys() != want.keys() or not all(same(have[k], want[k]) for k in want) or any(x < y for x, y in zip(order, order[1:])):
-                            differs(("right",), q.plain(), have, want)
                 a, b = answers(ours, c), answers(theirs, c)
+                if type(a) is type(b) is tuple and another_way(q, nb) and (found := found_there(q, theirs)):
+                    if not tight(found[0]) and not tight(found[1], cut):
+                        want, a = right(q, *found), answers(ours, q.plain())
+                        compared[2] += 1
+                        if isinstance(a, Err) or not is_right(a, want):
+                            differs(("another way", VECTORS[q.field][1], q.range), q.plain(), a, want)
+                    continue
                 compared[1] += 1
                 if isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b) == 3:
                     a, b = ((x[0], loose(x[1]), x[2]) for x in (a, b))
@@ -395,7 +432,7 @@ def run(ours, theirs, seed, seconds, most, out):
                 differs((type(a) is Err, type(b) is Err, "GROUPBY" in c, "SORTBY" in c, a[2] != b[2] if type(a) is type(b) is tuple else 0), c, a, b)
         if len(seen) >= most:
             break
-    if n > 500 and min(compared) * 10 < n:
+    if n > 500 and (min(compared[:2]) * 10 < n or compared[2] * 50 < n):
         out(seed, n, ["compared"], compared, "too few of them", [])
     return n
 

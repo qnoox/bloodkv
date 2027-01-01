@@ -125,6 +125,59 @@ def test_the_lists_are_those_of_a_search():
                 eq(first, (n, rows[3:8], []))
 
 
+def test_the_nearest_count_most():
+    """Worked out here from the vectors, which have any length: as FT.SEARCH measures it, the nearest first, by place and by score,
+    also within a distance and with a filter, and it is the nearest that are kept. A real Redis turns that round in two places."""
+    far = {"L2": lambda q, v: sum((a - b) ** 2 for a, b in zip(q, v)), "IP": lambda q, v: 1 - sum(a * b for a, b in zip(q, v)), "COSINE": lambda q, v: 1 - sum(a * b for a, b in zip(q, v)) / math.hypot(*q) / math.hypot(*v)}
+    with Server(*DEBUG, "--shards", "8") as s:
+        r = s.conn()
+        r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "g", "TAG", *sum([[m, "VECTOR", kind, 6, "TYPE", "FLOAT32", "DIM", 3, "DISTANCE_METRIC", m] for m, kind in (("L2", "FLAT"), ("IP", "HNSW"), ("COSINE", "FLAT"))], []))
+        docs = {}
+        for i in range(800):
+            v, g = [rnd.gauss(0, 1) * rnd.choice((0.1, 1, 30)) for _ in range(3)], rnd.choice("abc"); docs[b"d:%d" % i] = v, g
+            r.call("HSET", "d:%d" % i, "t", "oak", "g", g, *sum([[m, vec(*v)] for m in far], []))
+        for turn in range(150):
+            m, q, only, window = rnd.choice(list(far)), [rnd.gauss(0, 1) * rnd.choice((0.1, 1, 30)) for _ in range(3)], rnd.choice((None, "a")), rnd.choice((1, 7, 50, 1000))
+            want = sorted((far[m](q, v), k) for k, (v, g) in docs.items() if only in (None, g))
+            if turn % 2: radius = rnd.choice(want)[0]; radius += abs(radius) * 1e-3; near_by, want = ("RANGE", 2, "RADIUS", max(radius, 0)), [x for x in want if x[0] <= max(radius, 0)]
+            else: k = rnd.choice((1, 5, 400)); near_by, want = ("KNN", 4, "K", k, "EF_RUNTIME", 800) if m == "IP" else ("KNN", 2, "K", k), want[:k]
+            want = want[:window]; most = max([1] + [abs(1 - d) for d, _ in want])
+            good = {"L2": lambda d: 1 / (1 + d), "IP": lambda d: (1 + (1 - d) / most) / 2, "COSINE": lambda d: 1 - d / 2}[m]
+            for how in "RRF", "LINEAR":
+                n, rows, _ = told(r.call("FT.HYBRID", "x", "SEARCH", "nobody", "VSIM", "@" + m, "$q", *near_by, *(("FILTER", "@g:{a}") if only else ()), "YIELD_SCORE_AS", "near", "COMBINE", how, 2, "WINDOW", window, "LIMIT", 0, 1000, "PARAMS", 2, "q", vec(*q)))
+                what = (m, near_by, only, window, how)
+                assert n == len(rows) == len(want), (what, n, len(rows), len(want)); assert all(0 <= float(x["near"]) <= 1 for x in rows), (what, rows[:3])
+                for i, (x, (d, k)) in enumerate(zip(rows, want)):
+                    # Two may be equally far for a float of 32 bits.
+                    assert x["__key"] == k or near(far[m](q, docs[x["__key"]][0]), d), (what, i, x, k, d)
+                    assert math.isclose(float(x["near"]), good(d), rel_tol=1e-4, abs_tol=1e-5) and near(x["__score"], 0.7 * float(x["near"]) if how == "LINEAR" else 1 / (61 + i)), (what, i, x, good(d))
+
+
+def test_products(r):
+    """IP is COSINE for vectors of length 1. For others there is an order, too, and nothing that is not a number."""
+    r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "c", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "COSINE", "p", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "IP", "b", "VECTOR", "FLAT", 6, "TYPE", "INT8", "DIM", 2, "DISTANCE_METRIC", "IP")
+    for i in range(7): v = vec(math.cos(i / 2), math.sin(i / 2)); r.call("HSET", "d:%d" % i, "t", WORDS[i], "c", v, "p", v)
+    ask = lambda f, q, *c, near_by=(): told(r.call("FT.HYBRID", "x", "SEARCH", "desk|lamp", "VSIM", "@" + f, "$q", *near_by, "YIELD_SCORE_AS", "near", *c, "PARAMS", 2, "q", q))[1]
+    for how in ("COMBINE", "LINEAR", 0), ():
+        a, b = ask("c", vec(0.6, 0.8), *how), ask("p", vec(0.6, 0.8), *how)
+        eq(len(a), 7); eq([x["__key"] for x in a], [x["__key"] for x in b]); assert all(near(x[k], y[k]) for x, y in zip(a, b) for k in ("near", "__score")), (a, b)
+    # Bytes, whose products are large: what the words say still counts, and the vector, too.
+    for i in range(7): r.call("HSET", "d:%d" % i, "b", struct.pack("2b", 100 - i * 30, 20))
+    a = ask("b", struct.pack("2b", 100, 0), "COMBINE", "LINEAR", 4, "ALPHA", 0, "BETA", 1)
+    eq([(x["__key"], round(float(x["near"]), 5)) for x in a], [(b"d:%d" % i, round(1 - i * 0.15, 5)) for i in range(7)])
+    # No product is too large, and none of them hides the order of the rest.
+    for i, v in enumerate([(3e38, 3e38), (1e38, 0), (1, 0), (0, 0), (-1, 0), (-1e38, 0), (-3e38, -3e38)]): r.call("HSET", "d:%d" % i, "p", vec(*v))
+    for q in (1, 1), (3e38, 3e38), (1e-30, 1e-30):
+        for how in ("COMBINE", "LINEAR", 4, "ALPHA", 0, "BETA", 1), ("COMBINE", "LINEAR", 0), ():
+            for near_by in (), ("RANGE", 2, "RADIUS", "inf"):
+                a = ask("p", vec(*q), *how, near_by=near_by); score = {x["__key"]: float(x["near"]) for x in a if "near" in x}
+                assert len(score) == 7 and all(0 <= x <= 1 for x in score.values()) and all(math.isfinite(float(x["__score"])) for x in a), (q, a)
+                v = [score[b"d:%d" % i] for i in range(7)]; assert v == sorted(v, reverse=True) and v[0] > v[3] > v[6], (q, v)
+    # A distance that is none.
+    r.call("HSET", "d:0", "p", vec(float("nan"), 1))
+    assert all(0 <= float(x.get("near", 0)) <= 1 and math.isfinite(float(x["__score"])) for x in ask("p", vec(1, 1), "COMBINE", "LINEAR", 0))
+
+
 def test_who_may(r):
     shop(r); r.call("FT.CREATE", "all", "SCHEMA", "t", "TEXT", "v", "VECTOR", "FLAT", 6, "TYPE", "FLOAT32", "DIM", 2, "DISTANCE_METRIC", "L2")
     ask = lambda name: ("FT.HYBRID", name, "SEARCH", "lamp", "VSIM", "@v", "$q", "PARAMS", 2, "q", vec(3, 0))
