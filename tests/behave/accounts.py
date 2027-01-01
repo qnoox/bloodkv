@@ -65,4 +65,27 @@ def test_users_from_a_file_of_valkey():
             s = Server(conf=conf, start=False); s.start(wait=False); eq(s.p.wait(10), 1); assert "Error in applying operation '%s': Syntax error" % x.split()[0] in s.output(), s.output()
 
 
+def test_a_key_of_another_rule():
+    """Keys that a user may use with one command are not read with another, in an answer about many keys either."""
+    with Server("--appendonly", "yes") as s:
+        c = s.client(); q = "SELECT key FROM keys('*') ORDER BY key"
+        for k in ("a:1", "secret:1"): c.call("SET", k, k)
+        for k in ("a:t", "secret:t"): c.call("TS.CREATE", k, "LABELS", "room", 1, "only", k[0]); c.call("TS.ADD", k, 1, 1)
+        c.call("MSET", "a:m", "1", "secret:m", "hidden")
+        def user(*rules): c.call("ACL", "DELUSER", "u"); eq(c.call("ACL", "SETUSER", "u", "on", "nopass", *rules), "OK"); u = s.client(); eq(u.call("AUTH", "u", "x"), "OK"); return u
+        def rows(r): return [x[0] for x in r] if isinstance(r, list) else r
+        def sees(u):
+            many = [u.call("TS.MGET", "FILTER", "only=s"), u.call("TS.MRANGE", "-", "+", "FILTER", "only=s"), u.call("TS.MREVRANGE", "-", "+", "FILTER", "only=s"), u.call("EVAL", "return redis.pcall('TS.MGET', 'FILTER', 'only=s')", 0)]
+            u.call("MULTI"); u.call("TS.MGET", "FILTER", "only=s"); many += u.call("EXEC")
+            assert len({str(x).startswith("NOPERM") for x in many}) == 1, many
+            return not str(many[0]).startswith("NOPERM"), b"secret:1" in str(u.call("SQL", q)).encode(), b"secret:1" in str(u.call("ASOF", "-0s", "SQL", q)).encode(), b"hidden" in str(u.call("HISTORY", "a:m")).encode()
+        # The commands of other servers: these see one key at a time.
+        u = user("~a:*", "+@all", "(%R~secret:* +exists)"); fails(u.call("GET", "secret:1"), "NOPERM"); eq(u.call("EXISTS", "secret:1"), 1); eq(sees(u), (False,) * 4)
+        eq(rows(u.call("TS.MGET", "FILTER", "only=a")), [b"a:t"]); assert "a:1" in str(u.call("SQL", q))
+        # Each selector for what it allows.
+        for rules, want in ((("(%R~secret:* +@all)",), (True,) * 4), (("(~* +exists)",), (False,) * 4), (("(%R~secret:* +ts.mget +ts.mrange +ts.mrevrange)",), (True, False, False, False)), (("(%R~secret:* +sql)",), (False, True, True, False)),
+                            (("(%R~secret:* +history)",), (False, False, False, True)), (("(%W~secret:* +@all)",), (False,) * 4), (("%R~secret:*",), (True,) * 4), (("allkeys",), (True,) * 4), ((), (False,) * 4)):
+            eq((rules, sees(user("~a:*", "+@all", *rules))), (rules, want))
+
+
 main(globals())
