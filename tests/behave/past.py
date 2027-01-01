@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HISTORY, ASOF and REVERT, down to a single change: many of them happen in one millisecond."""
 import base64, calendar, hashlib, json, os, random, shutil, signal, subprocess, tempfile, time
-from rig import BIN, Conn, Err, Server, digest, eq, fails, free_port, main, until
+from rig import BIN, WINDOWS, Conn, Err, Server, digest, eq, fails, free_port, main, until
 
 DEBUG = ("--enable-debug-command", "yes")
 
@@ -450,6 +450,26 @@ def ask_everybody(d, then, want, marked):
                     with Server("--import", out) as x: eq(x.conn().call("GET", "a").decode(), want[i])
                     os.remove(out)
     shutil.rmtree(copy)
+
+
+def test_old_history_that_cannot_be_deleted():
+    """It would fill the disk. So the log says it once, and once when it works again, and everything else goes on."""
+    if WINDOWS: return  # nobody there takes the place of a file that is in use
+    with Server("--history-hours", "0") as s:
+        c = s.conn(); kept = lambda: sorted(x for x in os.listdir(s.dir) if x[:4] in ("log-", "snap"))
+        def snapshot(n):
+            c.call("SET", "k", n); eq(c.call("SAVE"), "OK")
+        said = lambda: [x.split(" ", 1)[1] if x[:2] == "20" else x for x in open(s.dir + "/stderr.txt", errors="replace").read().splitlines() if "old history" in x]
+        snapshot(1); until(lambda: len(kept()) == 2); eq(said(), [])
+        for n in (1, 2):
+            # A folder with something in it has taken the place of the log file that the next snapshot makes old.
+            old = s.dir + "/" + [x for x in kept() if x.startswith("log-")][-1]; os.rename(old, s.dir + "/aside"); os.mkdir(old); open(old + "/x", "w").close()
+            snapshot(2); until(lambda: len(said()) == 2 * n - 1); snapshot(3); snapshot(4); eq(len(said()), 2 * n - 1)
+            assert said()[-1].startswith("cannot delete old history: %s: " % old) and said()[-1].endswith(". It takes up room on the disk until that works; trying again after every snapshot"), said()
+            assert os.path.isdir(old) and len(kept()) > 2; eq(c.call("GET", "k"), b"4"); eq(c.call("PING"), "PONG")
+            os.remove(old + "/x"); os.rmdir(old); os.rename(s.dir + "/aside", old); snapshot(5); until(lambda: len(said()) == 2 * n); eq(said()[-1], "deleting old history works again"); eq(len(kept()), 2); snapshot(6); eq(len(said()), 2 * n)
+        # A file that somebody else has deleted is no trouble.
+        os.remove(s.dir + "/" + [x for x in kept() if x.startswith("log-")][-1]); snapshot(7); snapshot(8); eq(len(said()), 4); until(lambda: len(kept()) == 2)
 
 
 def test_everybody_refuses_the_same_times():
