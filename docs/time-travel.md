@@ -62,9 +62,44 @@ OK, without an expiry: the old one has passed
 (integer) -1
 ```
 
-From then on the key stays until you delete it or give it a new end, with `EXPIRE code 60`. The dashboard says it above the value, and agents get the same words from `undo`.
+From then on the key stays until you delete it or give it a new end, with `EXPIRE code 60`. When the old end is still to come, the key gets it back, and the answer is `OK`.
 
-When the old end is still to come, the key gets it back, and the answer is `OK`. So a program that wants to know whether it worked looks at how the answer begins.
+**Fields of a hash** can have an end of their own. They come back in the same way, and the answer says how many:
+
+```
+> HSET session user ann code 4711 token x9
+(integer) 3
+> HPEXPIRE session 300 FIELDS 2 code token
+1) (integer) 1
+2) (integer) 1
+> HGETALL session
+"user" => "ann"
+> REVERT session 1798839432273-0
+OK, 2 fields without an expiry: the old ones have passed
+> HGETALL session
+"user" => "ann"
+"code" => "4711"
+"token" => "x9"
+```
+
+A field whose end is still to come keeps it. When the key had an end that has passed, too, the answer is `OK, the key and 2 fields without an expiry: the old ones have passed`.
+
+**A [lock](building-blocks.md#locks-that-are-safe-to-use) does not come back** when its time is over. Without an end nobody else would ever get it. Nothing changes then, and whoever holds it now keeps it:
+
+```
+> LOCK deploy bob 30000
+(integer) 1798839433328000
+> REVERT deploy 1798839432276-0
+OK, but the lock is not back: its time has passed
+> LOCKINFO deploy
+"owner" => "bob"
+"token" => (integer) 1798839433328000
+"ttl" => (integer) 29985
+```
+
+That is so for `LOCK`. A lock that a program makes with `SET lock me NX PX 300` is a text like any other, and comes back without an expiry: delete it then.
+
+The dashboard says the same above the value, and agents get these answers from `undo`. A program that looks at the answer should expect more than `OK`: what begins with `OK, but` has changed nothing, and everything else that begins with `OK` has worked.
 
 ## Two changes in one millisecond
 

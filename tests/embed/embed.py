@@ -66,6 +66,8 @@ def test_the_past():
         # A key whose time is over comes back without an end, and the answer says so. One that still has time keeps it.
         db("SET", "late", "x", "PX", 60); db("SET", "far", "x", "EX", 600); time.sleep(0.02); t = int(time.time() * 1000); time.sleep(0.07); eq(db("EXISTS", "late"), 0); end = db("PEXPIRETIME", "far"); db("DEL", "far")
         eq([db("REVERT", k, t) for k in ("late", "far", "none")], ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq((db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")), (b"x", -1, end))
+        db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); time.sleep(0.01); t = int(time.time() * 1000); time.sleep(0.05)
+        eq([db("REVERT", k, t) for k in "hl"], ["OK, 2 fields without an expiry: the old ones have passed", "OK, but the lock is not back: its time has passed"]); eq((db("HLEN", "h"), db("HPTTL", "h", "FIELDS", 2, "f", "g"), db("LOCKINFO", "l")), (2, [-1, -1], None))
         r = db.all([["MULTI"], ["REVERT", "late", t], ["EXEC"]]); assert str(r[-1][0]).startswith("ERR"), r
         objects(lambda: db("ASOF", v["r"][0] + "9", "GET", "r"), "ERR there is no change"); objects(lambda: db("REVERT", "r", v["r"][0] + "x"), "ERR a change is named by")
     # The same names after the folder was closed and opened, here or by the server.
