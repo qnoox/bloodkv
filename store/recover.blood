@@ -61,6 +61,26 @@ fn beyond(c: engine.Call, db: engine.Db, f: File) -> str {
     if c.beyond == 0 { "" } else { "${f.name()} has something in database ${c.beyond}, and there are only ${db.databases()}: start with more --databases, or in a cluster with more --cluster-databases" }
 }
 
+/// A snapshot that follows on a frame that is in no log says so: it was made where there is none, or by `rewind`. That one
+/// says as well which epoch the log would have gone on with: everything before is known, and nothing has happened since.
+const H_BARE: u8 = 1
+const H_BACK: u8 = 2
+
+/// What the first frame of a snapshot says about the one it follows on.
+struct Front { mark: Mark = NOWHERE, why: u8 = 0, from: u64 = 0 }
+
+fn front_of(dir: str, f: File) -> Front needs { Files } fails { std.sys.IoError } {
+    let r = Reader.peek(dir, f)?
+    let out = Front {}
+    if ((try r.next()).ok() ?? .Broken) == .Frame {
+        let d = body_of(r)
+        out.mark = head_mark(f.epoch, d)
+        if d.len() >= 38 { out.why = d[29]; out.from = std.bytes.load_u64_le(d, 30) }
+    }
+    r.close()
+    out
+}
+
 /// The frame a snapshot follows on. Older versions did not write that down.
 fn head_mark(epoch: u64, d: [u8]) -> Mark {
     if d.len() < 13 || epoch < 2 { return NOWHERE }
@@ -203,7 +223,7 @@ pub fn recover(dir: str, db: engine.Db, until: Option<When>, mend: bool) -> Foun
     }
     if until.is_none() && out.gap.len() == 0 && !out.skipped { out.gap = headless(all) }
     if out.skipped { out.base = true }
-    if until.is_some() && !met { out.short = lacks(dir, every, expect)? }
+    if until.is_some() && !met { out.short = lacks(dir, every, expect, out.last)? }
     db.log_on(false, 0) // Nothing has changed yet.
     if until.is_some() || out.base { top = highest(dir, every)? ; out.next = std.num.max(top, expect) + 1; out.base = true } else { out.next = expect }
     out
@@ -221,30 +241,65 @@ fn headless(all: Vec<File>) -> str {
 }
 
 /// Whether something is missing between the frame before `next`, where the log ends, and the files that come later. `rewind`
-/// leaves numbers out as well, but there nothing has happened in between: it takes one more than the highest there is for a
-/// frame that it does not write, and goes on with a snapshot and a log. The little that is missing after a server without a
-/// log, or with a broken disk, can look the same.
-fn lacks(dir: str, all: Vec<File>, next: u64) -> bool needs { Files } fails { std.sys.IoError } {
+/// leaves numbers out as well, but there nothing has happened in between, and the snapshot says so. Those of 0.1 did not, so
+/// for them it is a guess: they took one more than the highest there is for a frame that is not written, and went on with a
+/// snapshot and a log. The little that was missing then after a server without a log, or with a broken disk, can look the same.
+/// Not if the log ends with an empty frame, `last`: then somebody turned it off, see `sign_off`.
+fn lacks(dir: str, all: Vec<File>, next: u64, last: Mark) -> bool needs { Files } fails { std.sys.IoError } {
     let taken = all.any { f => f.epoch == next }
     for f in all {
         if f.epoch <= next { continue }
-        let rewound = f.snap && (f.epoch == next + 2 || (f.epoch == next + 1 && !taken)) && all.any({ x => !x.snap && x.epoch == f.epoch })
-        return !rewound || !idle(dir, f)?
+        if !f.snap { return true }
+        let x = front_of(dir, f)?
+        if x.why != 0 { return x.why != H_BACK || x.from != next }
+        if !taken && last.epoch + 1 == next && last != NOWHERE && idle(last) { return true }
+        let rewound = (f.epoch == next + 2 || (f.epoch == next + 1 && !taken)) && all.any({ y => !y.snap && y.epoch == f.epoch })
+        return !rewound || !idle(x.mark)
     }
     false
 }
 
+/// Whether it is certain that `rewind` left out the numbers from `next` on, and nothing is missing.
+fn bridged(dir: str, all: Vec<File>, next: u64) -> bool needs { Files } fails { std.sys.IoError } {
+    for f in all { if f.epoch > next { if !f.snap { return false }; let x = front_of(dir, f)?; return x.why == H_BACK && x.from == next } }
+    false
+}
+
 /// Whether the frame that a snapshot follows on is empty, as far as the snapshot can tell.
-fn idle(dir: str, f: File) -> bool needs { Files } fails { std.sys.IoError } {
-    let r = Reader.open(dir, f)?
-    let x = (try r.next()).ok() ?? .Broken
-    let m = if x == .Frame { head_mark(f.epoch, body_of(r)) } else { NOWHERE }
-    r.close()
+fn idle(m: Mark) -> bool {
     if m == NOWHERE { return true }
     let b = std.bytes.Bytes.new()
     let at = begin_frame(mut b, LOG_MAGIC, m.epoch, m.us)
     seal(mut b, at)
     std.bytes.load_u32_le(b, 4) == m.sum
+}
+
+/// The time and the epoch of the last frame of a file. It looks for that from behind, in the last `part` bytes first.
+fn last_frame(dir: str, f: File, part: u64) -> Option<(i64, u64)> needs { Files } fails { std.sys.IoError } {
+    let r = Reader.peek(dir, f)?
+    let hit: Option<(i64, u64)> = .None
+    let part = part
+    let bad: Option<std.sys.IoError> = .None
+    try {
+        while hit.is_none() {
+            r.at = r.size.saturating_sub(part)
+            let all = r.at == 0
+            if r.later()? is .Some(x) { hit = .Some((x.1, x.2)) }
+            if all { break }
+            part = part * 16
+        }
+        // The first frame is not looked for.
+        if hit.is_none() { r.at = 0; if r.next()? == .Frame { hit = .Some((r.us, r.epoch)) } }
+    } catch { std.sys.IoError { kind, path } => bad = .Some(std.sys.IoError { kind, path }) }
+    r.close()
+    if bad is .Some(e) { fail e }
+    hit
+}
+
+/// The epoch that the log goes on with after a file.
+fn leads_to(dir: str, f: File) -> u64 needs { Files } fails { std.sys.IoError } {
+    if f.snap { return f.epoch }
+    if last_frame(dir, f, PEEK)? is .Some(x) { x.1 + 1 } else { f.epoch }
 }
 
 /// The highest epoch any file mentions.
@@ -271,7 +326,8 @@ fn trim(dir: str, f: File, at: Option<u64>) needs { std.sys.Fs } fails { std.sys
 
 /// When a snapshot was made, or the end of time when it cannot be read.
 fn snap_time(dir: str, f: File) -> i64 needs { Files } fails { std.sys.IoError } {
-    let r = Reader.raw(dir, f)?
+    let r = Reader.peek(dir, f)?
+    r.raw = true
     let x = (try r.next()).ok() ?? .Broken
     let us = if x == .Frame { r.us } else { std.i64.MAX }
     r.close()

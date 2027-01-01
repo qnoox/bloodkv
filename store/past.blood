@@ -5,6 +5,7 @@ namespace store
 pub struct NoPast { msg: str }
 
 const GAP: str = "the log has a gap before that time"
+const SHORT: str = "history does not go back that far"
 
 /// One change to a key, and where in the log it is: `nth` in frame `epoch`. Those of a transaction are in one place.
 /// Where its words were shortened, `sizes` tells how long each of them was.
@@ -118,23 +119,83 @@ pub fn reaches(dir: str, w: When) -> bool needs { Files } fails { std.sys.IoErro
 
 /// Fills `out`, an empty database, with everything that was there at `w`.
 pub fn all_as_of(dir: str, out: engine.Db, w: When) needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
-    if !reaches(dir, w)? { fail NoPast { msg: "history does not go back that far${known_from(dir, w)?}" } }
+    if !reaches(dir, w)? { fail NoPast { msg: "$SHORT${known_from(dir, w)?}" } }
     if recover(dir, out, .Some(w), false)?.short { fail NoPast { msg: "$GAP${known_from(dir, w)?}" } }
 }
 
-/// From when on everything is known after `w`, as the end of a sentence. Nothing while there is no snapshot for it yet.
-fn known_from(dir: str, w: When) -> str needs { Files } fails { std.sys.IoError } {
-    for f in files_in(dir)? {
-        if !f.snap || w.knows(dir, f)? { continue }
-        let us = snap_time(dir, f)?
-        if us == std.i64.MAX { continue }
-        // To the next millisecond, so that it can be asked about as it is written here.
-        let ms = (us + 999) / 1000
-        let t = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
-        let more = "${ms % 1000 + 1000}"
-        return ": what was there is known from ${t[0..19]}.${more[1..4]}Z on"
+/// The same for `rewind` and `export`. After all that the files know of, it is what a server would start with.
+pub fn state_at(dir: str, out: engine.Db, w: When) -> Found needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
+    if !reaches(dir, w)? { fail NoPast { msg: "$SHORT${known_from(dir, w)?}" } }
+    let f = recover(dir, out, .Some(w), false)?
+    if f.short && !past_all(dir, w)? { fail NoPast { msg: "$GAP${known_from(dir, w)?}" } }
+    f
+}
+
+/// Whether no file knows of anything later than `w`.
+fn past_all(dir: str, w: When) -> bool needs { Files } fails { std.sys.IoError } {
+    if w.epoch != 0 { return false }
+    for f in files_in(dir)? { let us = if f.snap { snap_time(dir, f)? } else { end_time(dir, f)? }; if us != std.i64.MAX && us > w.us { return false } }
+    true
+}
+
+/// From when on everything is known up to now: in ms, rounded up so that one can ask about that moment. Where nothing was
+/// before the first change, it is the time of that. Nothing as long as nothing has happened, or while there is no snapshot yet
+/// for a log that begins in the middle. It takes a look at both ends of each file, not at what is in them.
+pub fn known_since(dir: str) -> Option<i64> needs { Files } fails { std.sys.IoError } {
+    let all = files_in(dir)?
+    if loose_from(dir) is .Some(e) { if !all.any({ f => f.snap && f.epoch >= e }) { return .None } }
+    let since: Option<i64> = .None
+    let first: Option<File> = .None // the log with the first change since then, where no snapshot comes before
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if all[i].snap && all[i].epoch > 1 { let us = snap_time(dir, all[i])?; if us != std.i64.MAX { since = .Some((us + 999) / 1000); first = .None } }
+        if !all[i].snap && all[i].len > 0 { first = .Some(all[i].clone()) }
+        if all[i].epoch == 1 { return if first is .Some(f) { first_change(dir, f)? } else { since } }
+        if i == 0 || all[i - 1].epoch == all[i].epoch { continue }
+        let next = leads_to(dir, all[i - 1])?
+        if next < all[i].epoch && !bridged(dir, all, next)? { break }
     }
-    ""
+    since
+}
+
+/// When the first change in a file was made, as HISTORY shows it.
+fn first_change(dir: str, f: File) -> Option<i64> needs { Files } fails { std.sys.IoError } {
+    let r = Reader.peek(dir, f)?
+    let ms: Option<i64> = .None
+    if ((try r.next()).ok() ?? .Broken) == .Frame {
+        ms = .Some(r.us / 1000)
+        if engine.records(body_of(r)) is .Some(v) { if v.len() > 0 { ms = .Some(v[0].us / 1000) } }
+    }
+    r.close()
+    ms
+}
+
+/// The first moment after `w` that is known again, in ms, if nobody knows what was at `w`. That begins with a snapshot. There
+/// may be another gap later on. A snapshot made without a log does not count: what was there is over with the next change.
+fn next_known(dir: str, w: When) -> Option<i64> needs { Files } fails { std.sys.IoError } {
+    let all = files_in(dir)?
+    for i in 0..all.len() {
+        if !all[i].snap || w.knows(dir, all[i])? { continue }
+        let us = snap_time(dir, all[i])?
+        if us == std.i64.MAX { continue }
+        // To the next millisecond, so that it can be asked about as it is written.
+        let ms = (us + 999) / 1000
+        let next = all[i].epoch
+        for f in all { if !f.snap && f.epoch == all[i].epoch { if last_frame(dir, f, PEEK)? is .Some(x) { if x.0 > ms * 1000 { return .Some(ms) }; next = x.1 + 1 } } }
+        if !lacks(dir, all, next, NOWHERE)? { return .Some(ms) }
+    }
+    let ms = known_since(dir)? ?? return .None
+    if ms * 1000 > w.us { .Some(ms) } else { .None }
+}
+
+/// The same as the end of a sentence about `w`.
+fn known_from(dir: str, w: When) -> str needs { Files } fails { std.sys.IoError } { if next_known(dir, w)? is .Some(ms) { from_then(ms) } else { "" } }
+
+fn from_then(ms: i64) -> str {
+    let t = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    let more = "${ms % 1000 + 1000}"
+    ": what was there is known from ${t[0..19]}.${more[1..4]}Z on"
 }
 
 /// Whether a snapshot that was begun at `from` or later is there for `w`.
@@ -150,7 +211,7 @@ pub fn as_of(dir: str, out: engine.Db, keys: Vec<Vec<u8>>, w: When) needs { File
     let base: Option<u64> = .None
     for i in 0..all.len() { if all[i].snap { if w.knows(dir, all[i])? { base = .Some(i) } } }
     let expect: u64 = 1
-    if base is .Some(b) { expect = all[b].epoch } else if all.len() == 0 || all[0].epoch != 1 { fail NoPast { msg: "history does not go back that far" } }
+    if base is .Some(b) { expect = all[b].epoch } else if all.len() == 0 || all[0].epoch != 1 { fail NoPast { msg: "$SHORT${known_from(dir, w)?}" } }
     let logs: Vec<u64> = []
     for i in 0..all.len() {
         if all[i].snap { continue }
@@ -224,6 +285,7 @@ fn made_of(links: Vec<Vec<Vec<u8>>>, keys: Vec<Vec<u8>>) -> Set<Vec<u8>> {
 /// Calls `f` with every record from epoch `expect` on, up to `w`.
 fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, w: When, f: ([u8], engine.Rec) -> ()) needs { Files } fails { std.sys.IoError, NoPast, Damaged } {
     let next = expect
+    let last = NOWHERE
     let tie = NO_TIE
     let clear = false
     for i in logs {
@@ -239,6 +301,7 @@ fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, w: When, f: ([u8]
             if r.epoch > next { gap = true; break }
             if !r.goes_on(tie, clear) { why = "${all[i].name()} ${r.why}"; break }
             next += 1
+            last = r.mark()
             tie = r.knot()
             clear = !r.sealed()
             let d = body_of(r)
@@ -248,22 +311,43 @@ fn walk(dir: str, all: Vec<File>, logs: Vec<u64>, expect: u64, w: When, f: ([u8]
         }
         r.close()
         if why.len() > 0 { fail Damaged { msg: why } }
-        if gap { fail NoPast { msg: GAP } }
+        if gap { if bridged(dir, all, next)? { return }; fail NoPast { msg: "$GAP${known_from(dir, w)?}" } }
         if over { return }
     }
-    if lacks(dir, all, next)? { fail NoPast { msg: GAP } }
+    if lacks(dir, all, next, last)? { fail NoPast { msg: "$GAP${known_from(dir, w)?}" } }
 }
 
 /// Rewrites history's end: makes the state at `w` the current one. Nothing is deleted; the
-/// state becomes a new snapshot after all that happened since.
+/// state becomes a new snapshot after all that happened since. When nobody knows that state, everything stays as it is.
 pub fn rewind(dir: str, db: engine.Db, w: When, now: i64) -> Found needs { Files } fails { std.sys.IoError, Damaged, NoPast } {
-    if !reaches(dir, w)? { fail NoPast { msg: "history does not go back that far" } }
+    if !reaches(dir, w)? { fail NoPast { msg: "$SHORT${known_from(dir, w)?}" } }
+    // What was before such a copy goes with it.
+    if copy_due(dir)? is .Some(f) {
+        let r = Reader.at_path(path_of(dir, adopt_name(f.epoch)), true)?
+        let us = if ((try r.next()).ok() ?? .Broken) == .Frame { r.us } else { std.i64.MAX }
+        r.close()
+        if w.epoch != 0 || w.us < us { fail NoPast { msg: "$SHORT${if us == std.i64.MAX { "" } else { from_then((us + 999) / 1000) }}" } }
+    }
+    let new = !std.sys.Fs.exists(path_of(dir, "lock"))?
     let lock = claim(dir)?
     let bad: Option<Damaged> = .None
     let io: Option<std.sys.IoError> = .None
+    let past: Option<NoPast> = .None
+    let from: u64 = 0
     let f = Found { next: 0, base: false, keys: 0, frames: 0, us: 0, lost: 0, notes: [], log_bytes: 0, snap_bytes: 0 }
-    try { Safe.ready(dir, true)?; f = recover(dir, db, .Some(w), false)? } catch { Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    try {
+        f = state_at(dir, db, w)?
+        Safe.ready(dir, true)?
+        let all = files_in(dir)?
+        if all.len() > 0 { from = leads_to(dir, all[all.len() - 1])? }
+    } catch { NoPast { msg } => past = .Some(NoPast { msg }), Damaged { msg } => bad = .Some(Damaged { msg }), std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path }) }
+    if past is .Some(e) {
+        keep_or_close(move lock)
+        if new { let _ = try std.sys.Fs.remove(path_of(dir, "lock")) }
+        fail e
+    }
     let st = Store.new(dir, move lock, f)
+    st.rewound = from
     if bad.is_none() && io.is_none() {
         st.turn(db, now, true, true)
         let note: Vec<u8> = if f.notes.len() > 0 { f.notes[f.notes.len() - 1].clone() } else { [] }

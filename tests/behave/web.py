@@ -448,6 +448,8 @@ def test_numbers_for_prometheus():
         seen = numbers(w)
         eq((seen["bloodkv_up"], seen['bloodkv_commands_total{command="set"}'], seen['bloodkv_db_keys{db="0"}'], seen['bloodkv_errors_total{kind="ERR"}']), (1, 1, 1, 1))
         assert seen["bloodkv_used_memory"] > 0
+        # When the history begins is a moment, and nothing to draw a curve of. INFO has it.
+        until(lambda: b"history_since:" in s.conn().call("INFO")); assert not [x for x in numbers(w) if "history" in x]
         w = Web(t.port)
         w.get("/replicaof/127.0.0.1/%d" % s.port)
         until(lambda: numbers(w).get("bloodkv_master_link_up") == 1)

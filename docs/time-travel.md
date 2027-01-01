@@ -84,7 +84,7 @@ The number counts the changes to **all keys** in that millisecond, in the order 
 
 - A transaction or a script is one change, whatever it does to how many keys. Nobody could see anything in between, and all its lines in `HISTORY` have the same id.
 - The number is not written down but counted from the log. So ids work in a log from before there were any, and a change has the same id after a restart, after a crash, after `BGREWRITEAOF`, and on every replica that has it in its log.
-- Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`.
+- Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`, and [from when on it does](#since-when).
 - In a cluster every server counts for itself, as the past of a key [stays where it was made](cluster.md).
 - When a machine's clock is set back and the server starts again, some milliseconds come a second time. Their ids can then mean another change, or have no number.
 
@@ -108,6 +108,32 @@ OK
 A word is whole when it is as long as its number says. The name of the command is never cut. `PREVIEW 0` tells only what was done and how large it was. The cut is made between bytes, so it can go through a letter that takes more than one.
 
 To see one of them whole, ask for that moment: `ASOF id GET page`, with the id of the change from `HISTORY page PREVIEW 10 WITHIDS`.
+
+## Since when
+
+`INFO persistence` says from when on everything is known, in milliseconds like the times in `HISTORY`:
+
+```
+history_since:1798821914471
+```
+
+The dashboard says it next to the timeline of a key.
+
+- As long as nothing was deleted, that is the time of the first change of all. Before that there was nothing, and nothing is the answer: `ASOF` finds no keys then, and `bloodkv rewind` makes an empty database.
+- Once older files were deleted, and on a replica that got [a copy of the data](replication.md#a-short-interruption-and-a-long-one), it is the time of the snapshot that the log goes on from. So `HISTORY` of a key can be empty although the key is there: it has not been changed since then.
+- After a time without a log it is the moment when there was one again. Some times before it may be known as well, but not all.
+- There is no such line while there is no log, and before the first change.
+
+A question about a time that nobody knows is an error. It names the first moment after it that there is an answer for:
+
+```
+> ASOF -3d GET price
+ERR history does not go back that far: what was there is known from 2027-01-01T16:45:14.471Z on
+```
+
+It begins with `history does not go back that far`, or with `the log has a gap before that time` when there was no log for a while. After several such times it names the end of the one you asked about, and `INFO` the end of the last. `bloodkv rewind` and `bloodkv export` say the same as `ASOF`, and change and write nothing then. A time after everything in the files is now: they take what a server would start with.
+
+Going back with `bloodkv rewind` leaves no gap. The moments before it can be asked about as before, those from the time that was taken back as well.
 
 ## Somebody ran FLUSHALL
 

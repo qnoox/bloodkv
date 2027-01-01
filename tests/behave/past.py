@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """HISTORY, ASOF and REVERT, down to a single change: many of them happen in one millisecond."""
-import os, random, shutil, signal, subprocess, tempfile, time
+import base64, calendar, hashlib, json, os, random, shutil, signal, subprocess, tempfile, time
 from rig import BIN, Conn, Err, Server, digest, eq, fails, free_port, main, until
 
 DEBUG = ("--enable-debug-command", "yes")
@@ -165,7 +165,7 @@ def test_they_stay_the_same():
         first = min((i.split("-")[0] for h in late.values() for i, _ in h), key=int)
         for k in late:
             for (i, x), (j, y) in zip(late[k], all_[k]): assert x == y and i in (j, first) and j.startswith(i), (k, i, j, first)
-        eq(cz.call("ASOF", m[0], "GET", "m"), Err("ERR history does not go back that far"))
+        fails(cz.call("ASOF", m[0], "GET", "m"), "ERR history does not go back that far: what was there is known from 20")
         s.kill(); s.start(); c = s.conn()
         eq(every(c), all_)
         for i in some: eq(reads(c, i), some[i])
@@ -192,7 +192,8 @@ def test_where_the_history_ends():
         for j, (i, _) in enumerate(h):
             if j % 7 == 0 or len(h) - j < 5:
                 got = c.call("ASOF", i if "-" in i else i + "-0", "GET", "m")
-                eq(got, b"%d" % (n - j) if "-" in i else Err("ERR history does not go back that far"))
+                if "-" in i: eq(got, b"%d" % (n - j))
+                else: fails(got, "ERR history does not go back that far")
 
 
 
@@ -205,14 +206,24 @@ def there(c, *times): return [x if isinstance(x, Err) else x[5][0][0] for x in (
 
 
 def unknown(c, why, *times):
-    """SQL does not know what was there, and says from when on it does. So do `as_of` and, in fewer words, ASOF for a single key."""
+    """Nobody knows what was there, and SQL, `as_of` and ASOF for a single key say from when on they do. INFO names the same moment."""
     for t in times:
         got = keys_at(c, t); fails(got, "ERR %s: what was there is known from 20" % why)
         eq(c.call("SQL", "SELECT count(*) FROM keys(as_of = '%s')" % (t if isinstance(t, str) else "%.4f" % t)), got)
-        eq(c.call("ASOF", t if isinstance(t, str) else "%.4f" % t, "EXISTS", "a"), Err("ERR " + why))
+        eq(c.call("ASOF", t if isinstance(t, str) else "%.4f" % t, "EXISTS", "a"), got)
     since = str(got).split(" known from ")[1].split(" ")[0]
     eq([isinstance(x, int) for x in there(c, since)], [True])
+    eq(ms_of(since), known_since(c))
     return since
+
+
+def ms_of(text): return calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")) * 1000 + int(text[20:23])
+
+
+def known_since(c):
+    """What INFO says, in ms, or nothing."""
+    got = [x for x in c.call("INFO", "persistence").decode().split("\r\n") if "since:" in x]; eq(len(got) <= 1, True)
+    return int(got[0].removeprefix("history_since:")) if got else None
 
 
 def again(s, *more):
@@ -311,13 +322,207 @@ def test_sql_about_a_time_before_going_back():
         s.start(); c = s.conn(); c.call("MSET", "c", 1, "d", 1); eq(there(c, "-9d", t0, t1, t2, t3, t4, "-0s"), [0, 0, 1, 2, 2, 1, 3])
 
 
+def test_since_when():
+    """INFO says from when on everything is known. Before the first change there was nothing, so that is where it begins."""
+    with Server("--save", "", "--history-hours", "24") as s:
+        c = s.conn(); eq(known_since(c), None); t0 = some_time_later(); c.call("SET", "a", 1); first = c.call("HISTORY", "a")[0][0]
+        until(lambda: known_since(c), 2); eq((known_since(c), there(c, t0)), (first, [0]))
+        # Nothing of this is news: not a second change, nor a snapshot, nor a start, nor an end without a warning.
+        c.call("SET", "b", 1); snapshot(c); eq(known_since(c), first); c.call("SET", "c", 1)
+        for stop in s.stop, s.kill: stop(); s.start(); c = s.conn(); eq(known_since(c), first)
+        eq([x for x in c.call("INFO").decode().split("\r\n") if "history" in x], ["history_since:%d" % first]); assert b"history" not in c.call("INFO", "replication")
+        # Without a log there is no past, and the one that was there before the gap is not enough.
+        t1 = some_time_later(); c.call("CONFIG", "SET", "appendonly", "no"); until(lambda: known_since(c) is None); c.call("SET", "d", 1)
+        c.call("CONFIG", "SET", "appendonly", "yes"); until(lambda: known_since(c)); now = known_since(c); assert first < t1 * 1000 < now <= time.time() * 1000 + 1, (first, t1, now)
+        eq(there(c, t1, "%d" % now), [3, 4]); c = again(s, "--save", ""); eq(known_since(c), now)
+        # What is not kept any more is not known any more.
+        c.call("CONFIG", "SET", "history-hours", "0"); t2 = some_time_later(); snapshot(c); until(lambda: known_since(c) != now); eq(known_since(c) > t2 * 1000, True); unknown(c, SHORT, t1, t2)
+    with Server("--appendonly", "no", "--save", "") as s:
+        c = s.conn(); c.call("SET", "a", 1); eq(known_since(c), None); eq([x for x in os.listdir(s.dir) if x != "stderr.txt"], [])
+
+
+def test_since_when_on_a_replica():
+    """The past of a replica begins with the copy that it got, or with the first change of all when it was sent all of them."""
+    with Server() as x:
+        cx = x.conn(); cx.call("SET", "a", 1); until(lambda: known_since(cx), 2); first = known_since(cx)
+        with Server("--replicaof", "127.0.0.1 %d" % x.port) as y: cy = y.conn(); linked(cy, 1); until(lambda: known_since(cy) == first)
+        snapshot(cx); t = some_time_later(); cx.call("SET", "b", 1)
+        with Server() as y:
+            cy = y.conn(); cy.call("SET", "own", 1); own = known_since(cy); cy.call("REPLICAOF", "127.0.0.1", x.port); linked(cy, 2)
+            until(lambda: known_since(cy) != own); since = known_since(cy); eq((first < since < t * 1000, known_since(cx)), (True, first))
+            # Nothing happened to `a` since then, and now one can tell that this is no proof of anything.
+            eq(cy.call("HISTORY", "a"), []); eq(there(cy, "%d" % since, t, "-0s"), [1, 1, 2]); unknown(cy, SHORT, "%d" % (since - 2))
+            cy = again(y); eq(known_since(cy), since); cy.call("REPLICAOF", "NO", "ONE"); snapshot(cy); eq(known_since(cy), since)
+
+
+def folder(d):
+    """All that is in a folder, to the last byte."""
+    return {os.path.relpath(os.path.join(a, f), d): hashlib.sha256(open(os.path.join(a, f), "rb").read()).hexdigest() for a, _, fs in os.walk(d) for f in fs}
+
+
+def refused(s, why, *times):
+    """Neither `rewind` nor `export` makes up what nobody knows, and both leave everything as it is. What they name as known is."""
+    out, was, lock = os.path.join(s.dir, "..", "no.rdb"), folder(s.dir), os.path.join(s.dir, "lock")
+    for t in times:
+        for tool in (("rewind", "--to", t, "--dir", s.dir), ("export", "--at", t, "--dir", s.dir, out)):
+            for there in True, False:  # a folder that no server has had yet has no lock
+                if not there: os.remove(lock)
+                said = run(*tool, code=1).decode(); assert said.startswith("bloodkv: %s: what was there is known from 20" % why), said
+                eq((folder(s.dir), os.path.exists(out)), ({k: v for k, v in was.items() if there or k != "lock"}, False))
+                open(lock, "a").close()
+    since = said.split(" known from ")[1].split(" ")[0]
+    assert b"wrote " in run("export", "--at", since, "--dir", s.dir, out); os.remove(out)
+    return since
+
+
+def test_nobody_goes_back_to_what_nobody_knows():
+    ms = lambda t: "%d" % (t * 1000)
+    with Server() as x:
+        cx = x.conn(); t0 = some_time_later(); cx.call("SET", "a", 1); snapshot(cx); t1 = some_time_later(); cx.call("SET", "b", 1)
+        with Server("--replicaof", "127.0.0.1 %d" % x.port) as y:
+            cy = y.conn(); linked(cy, 2); t2 = some_time_later(); cx.call("SET", "c", 1); linked(cy, 3); since = known_since(cy); y.stop()
+            eq(ms_of(refused(y, SHORT, "-9d", ms(t0))), since); assert b"1 keys" in run("rewind", "--dir", y.dir, "--to", ms(t1)); y.start(); eq(known_since(y.conn()), since)
+        # Here the files go back to where nothing was. That is an answer.
+        x.stop(); out = x.dir + "/then.rdb"
+        assert b"wrote 0 keys" in run("export", "--at", "-9d", "--dir", x.dir, out); assert b"wrote 1 keys" in run("export", "--at", ms(t1), "--dir", x.dir, out)
+        assert b"0 keys" in run("rewind", "--to", ms(t0), "--dir", x.dir); x.start(); cx = x.conn(); eq((cx.call("DBSIZE"), there(cx, "-9d", t0, t1, t2)), (0, [0, 0, 1, 2]))
+        # After all that there is comes what there is now. An hour ahead counts as that, too.
+        cx.call("SET", "z", 1); x.stop()
+        for to in "-0s", ms(time.time() + 3600): assert b"1 keys" in run("rewind", "--to", to, "--dir", x.dir) and b"wrote 1 keys" in run("export", "--at", to, "--dir", x.dir, out)
+        x.start()
+    with Server("--save", "") as s:
+        c = s.conn(); c.call("SET", "a", 1); t1 = some_time_later(); c.call("CONFIG", "SET", "appendonly", "no"); t2 = some_time_later(); c.call("SET", "b", 1); t3 = some_time_later()
+        c.call("CONFIG", "SET", "appendonly", "yes"); until(lambda: known_since(c)); since = known_since(c); t4 = some_time_later(); c.call("SET", "c", 1); s.stop()
+        eq(ms_of(refused(s, GAP, ms(t2), ms(t3))), since)
+        for t, n in (t1, 1), (t4, 2), (t1, 1): assert b"%d keys" % n in run("rewind", "--to", ms(t), "--dir", s.dir)
+        s.start(); c = s.conn(); eq(c.call("DBSIZE"), 1); unknown(c, GAP, t2, t3); eq((there(c, t1, t4), known_since(c)), ([1, 2], since))
+    with Server("--history-hours", "0") as s:
+        c = s.conn(); c.call("SET", "a", 1); t1 = some_time_later(); snapshot(c); until(lambda: isinstance(there(c, t1)[0], Err), 10); s.stop(); refused(s, SHORT, "-9d", ms(t1)); s.start()
+
+
+# What a key was after each step, and ? where nobody can know it: between turning the log off and the next snapshot.
+LIVES = {"1 off 2 on 3": "1??23", "1 off 2 bgsave restart 3": "1??223", "1 off 2 on off 3 on 4": "1??2??34", "1 2 to-0 3 to-1": "12132"}
+
+
+def live(s, steps):
+    """Lives through it, and answers the time after each step in ms."""
+    c, then = s.conn(), []
+    for w in steps.split():
+        if w in ("on", "off"): c.call("CONFIG", "SET", "appendonly", "yes" if w == "on" else "no"); until(lambda: isinstance(c.call("HISTORY", "a"), Err) == (w == "off"))
+        elif w == "bgsave": c.call("BGSAVE"); until(lambda: b"rdb_bgsave_in_progress:0" in c.call("INFO", "persistence"), 10)
+        elif w == "restart": s.stop(); s.start(); c = s.conn()
+        elif w.startswith("to-"): s.stop(); run("rewind", "--dir", s.dir, "--to", then[int(w[3:])]); s.start(); c = s.conn()
+        else: c.call("SET", "a", w)
+        then.append(int(some_time_later() * 1000))
+    return then
+
+
+def ask_everybody(d, then, want, marked):
+    """`rewind`, `export`, SQL, ASOF and REVERT about each of these times. All refuse the same ones, and name the next that is known."""
+    copy = tempfile.mkdtemp(); out = copy + ".rdb"
+    def fresh(): shutil.rmtree(copy); shutil.copytree(d, copy); return copy
+    def value(**how):
+        with Server("--history-hours", "1000000", **how) as x: return x.conn().call("GET", "a").decode()
+    with Server("--history-hours", "1000000", dir=d) as s:
+        c = s.conn()
+        for i, t in enumerate(then):
+            one, all = c.call("ASOF", t, "GET", "a"), c.call("ASOF", t, "SQL", "SELECT value FROM strings('a')")
+            if want[i] != "?":
+                eq(all[5], [[want[i].encode()]])
+                # Who went back with 0.1 left no mark, so a single key is not told from a gap. That was so then, too.
+                if marked or not isinstance(one, Err): eq(one, want[i].encode())
+                else: fails(one, "ERR " + GAP)
+                continue
+            until_then = next(x for j, x in enumerate(then) if j > i and want[j] != "?")
+            fails(one, "ERR %s: what was there is known from 20" % GAP); eq((all, c.call("REVERT", "a", t)), (one, one))
+            named = ms_of(one.split(" known from ")[1]); eq(t < named <= until_then, True)
+            eq(c.call("ASOF", named, "GET", "a"), want[then.index(until_then)].encode())
+    for i, t in enumerate(then):
+        for tool in ("rewind", "--dir", fresh(), "--to", t), ("export", "--at", t, "--dir", d, out):
+            there = folder(tool[2] if tool[0] == "rewind" else d)
+            if want[i] == "?":
+                said = run(*tool, code=1).decode(); assert said.startswith("bloodkv: %s: what was there is known from 20" % GAP), said
+                eq((folder(tool[2] if tool[0] == "rewind" else d), os.path.exists(out)), (there, False))
+            else:
+                run(*tool)
+                if tool[0] == "rewind": eq(value(dir=copy), want[i])
+                else:
+                    with Server("--import", out) as x: eq(x.conn().call("GET", "a").decode(), want[i])
+                    os.remove(out)
+    shutil.rmtree(copy)
+
+
+def test_everybody_refuses_the_same_times():
+    for steps, want in LIVES.items():
+        with Server("--save", "") as s: then = live(s, steps); s.stop(); ask_everybody(s.dir, then, want, True); s.start()
+
+
+def test_files_of_0_1_1():
+    """Written by BloodKV 0.1.1, which lived through the same. It left no marks, but an empty frame where the log was turned off. Some are encrypted."""
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "older.json")) as f: older = json.load(f)
+    eq({x["steps"] for x in older}, set(LIVES))
+    for x in older:
+        d = tempfile.mkdtemp()
+        for name, text in x["files"].items():
+            with open(os.path.join(d, name), "wb") as f: f.write(base64.b64decode(text))
+        if x["key"]: os.environ["BLOODKV_ENCRYPTION_KEY"] = x["key"]
+        try: ask_everybody(d, [t for t, _ in x["then"]], LIVES[x["steps"]], False)
+        finally: os.environ.pop("BLOODKV_ENCRYPTION_KEY", None); shutil.rmtree(d)
+
+
+def test_a_server_without_a_log_makes_snapshots():
+    """Only the snapshots are known then, not what was between them. Once a question about that time got what was there before as an answer."""
+    with Server("--save", "") as s:
+        c = s.conn(); c.call("SET", "n", 1); t1 = some_time_later(); c.call("CONFIG", "SET", "appendonly", "no"); c.call("SET", "n", 2); t2 = some_time_later(); c.call("SET", "n", 3)
+        c.call("BGSAVE"); until(lambda: b"rdb_bgsave_in_progress:0" in c.call("INFO", "persistence"), 10); t3 = some_time_later()
+        c = again(s, "--save", ""); c.call("SET", "n", 4); unknown(c, GAP, t2); eq([c.call("ASOF", "%.4f" % t, "GET", "n") for t in (t1, t3)], [b"1", b"3"])
+        eq(t2 * 1000 < known_since(c) < t3 * 1000, True); s.stop(); refused(s, GAP, "%d" % (t2 * 1000)); s.start()
+
+
+def test_going_back_leaves_no_gap():
+    """However often and from wherever one goes back, also right after a start or a crash: all moments before and since have the same answer as they had."""
+    r = random.Random(11)
+    for life in range(4):
+        with Server(*DEBUG, "--appendfsync", "always") as s:
+            c = s.conn(); marks = [(some_time_later(), None)]; n = 0
+            def ask(c): eq([c.call("ASOF", "%.4f" % t, "GET", "n") for t, _ in marks], [v for _, v in marks]); eq([(x[5] or [[None]])[0][0] for x in (c.call("ASOF", "%.4f" % t, "SQL", "SELECT value FROM strings('n')") for t, _ in marks)], [v for _, v in marks])
+            for step in r.sample(["set", "set", "snapshot", "start", "back", "back", "back", "back"], 8) + ["back", "set"]:
+                if step == "set": n += 1; c.call("SET", "n", n)
+                elif step == "snapshot": snapshot(c)
+                else:
+                    r.choice([s.stop, s.kill])(); marks.append((some_time_later(), marks[-1][1]))
+                    if step == "back": t, _ = r.choice(marks); run("rewind", "--dir", s.dir, "--to", "%.4f" % t)
+                    s.start(); c = s.conn()
+                marks.append((some_time_later(), c.call("GET", "n")))
+            ask(c); eq(known_since(c) is None or known_since(c) <= marks[-1][0] * 1000, True); first = known_since(c)
+            s.kill(); s.start(); c = s.conn(); ask(c); eq(known_since(c), first); eq(c.call("HISTORY", "n")[-1][1], [b"SET", b"n", b"1"]); eq(c.call("HISTORY", "n")[-1][0] >= first, True)
+
+
+def test_going_back_is_cut_short():
+    """`rewind` is killed at every call that changes something on the disk. Then all is as it was or as it should be, nothing is missing, and it can be done again."""
+    trace = ["strace", "-f", "-qq", "-o", os.devnull]
+    if not shutil.which("strace") or subprocess.run([*trace, "true"], capture_output=True).returncode: return print("left out: no strace, or it may not be used")
+    with Server("--appendfsync", "always") as s:
+        c = s.conn(); c.call("SET", "n", 1); t1 = some_time_later(); c.call("MSET", "n", 2, "big", "x" * 3_000_000); t2 = some_time_later(); s.stop(); some = tempfile.mkdtemp(); seen = []
+        for call in "write,pwrite64", "fsync,fdatasync", "rename,renameat,renameat2", "openat":
+            for i in range(1, 60):
+                d = os.path.join(some, "%s-%d" % (call.split(",")[0], i)); shutil.copytree(s.dir, d)
+                p = subprocess.run([*trace, "-e", "trace=" + call, "-e", "inject=%s:signal=SIGKILL:when=%d" % (call, i), BIN, "rewind", "--dir", d, "--to", "%d" % (t1 * 1000)], stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+                if p.returncode == 0: shutil.rmtree(d); break
+                with Server(data=d) as x:
+                    c = x.conn(); got = c.call("GET", "n"); seen.append(got); eq(got in (b"1", b"2"), True); eq([c.call("ASOF", "%d" % (t * 1000), "GET", "n") for t in (t1, t2)], [b"1", b"2"]); eq(known_since(c) < t1 * 1000, True); x.stop()
+                    assert b"1 keys" in run("rewind", "--dir", d, "--to", "%d" % (t1 * 1000)); x.start(); eq(x.conn().call("GET", "n"), b"1"); eq([x.conn().call("ASOF", "%d" % (t * 1000), "GET", "n") for t in (t1, t2)], [b"1", b"2"])
+                shutil.rmtree(d)
+        eq(({b"1", b"2"} <= set(seen), len(seen) > 8), (True, True)); shutil.rmtree(some); s.start()
+
+
 def test_the_dashboard_says_what_it_does_not_know():
     """In a real browser. Needs node and Playwright; says so and passes when they are missing."""
     here = os.path.dirname(os.path.abspath(__file__))
     if not shutil.which("node") or subprocess.run(["node", "-e", "require('playwright')"], cwd=here, capture_output=True).returncode: return print("left out: no node with Playwright")
     with Server() as s:
         c = s.conn(); c.call("CONFIG", "SET", "appendonly", "no"); c.call("SET", "a", 1); c.call("CONFIG", "SET", "appendonly", "yes"); snapshot(c); got = keys_at(c, "-1h"); fails(got, "ERR " + GAP)
-        r = subprocess.run(["node", here + "/past.js", str(s.port), s.dir, str(got)[4:]], capture_output=True, text=True, timeout=90)
+        r = subprocess.run(["node", here + "/past.js", str(s.port), s.dir, str(got)[4:], str(known_since(c))], capture_output=True, text=True, timeout=90)
         assert r.returncode == 0, r.stderr[-1500:]
 
 

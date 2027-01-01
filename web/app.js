@@ -437,9 +437,11 @@ function told(list) {
   return list.toReversed().map(([id, cmd]) => { plain = false; return [id, tell(cmd), plain]; }).reverse();
 }
 
+/** From when on the past is known. Of a copy of another server the sentence above it says more. */
+const past_since = () => { const ms = Number(bench.info?.history_since) || 0; return ms && !bench.copy ? `Known from ${clock_of(ms)} on.` : ""; };
 function past_list(key, past, at) {
   const row = (label, sub, when, plain) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: plain ? "did plain" : "did", title: sub }, sub)));
-  const box = el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, past.no || (past.list.length ? "Pick a moment to see what the key was." : bench.copy?.since ? `No changes since ${clock_of(bench.copy.since)}.` : "No changes on record.") + (bench.copy?.since ? ` What was before ${clock_of(bench.copy.since)} is not known.` : "")),
+  const box = el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, past.no || (past.list.length ? "Pick a moment to see what the key was." : bench.copy?.since ? `No changes since ${clock_of(bench.copy.since)}.` : "No changes on record.") + (bench.copy?.since ? ` What was before ${clock_of(bench.copy.since)} is not known.` : ""), " ", past.no ? null : el("span", { class: "since" }, past_since())),
     el("ol", {}, past.list.length ? row("Now", "as it is", null) : null, told(past.list).map(([id, did, plain]) => row(clock(ms_of(id)), did, right_after(id), plain))),
     past.cut ? el("div", { class: "row rest" }, el("span", { class: "none" }, `Older changes take longer: these are ${size(past.size)} already.`), el("button", { onclick: safe(async () => box.replaceWith(past_list(key, await history_of(key, null, past.most * 4), at))) }, "Show older")) : null);
   return box;
@@ -607,6 +609,7 @@ let last = null;
 function show_info(info, deep) {
   const i = read_info(info), t = Date.now();
   show_origin(i);
+  const since = document.querySelector(".past .since"); if (since) since.textContent = past_since();
   const n = Number(i.total_commands_processed), out = Number(i.total_net_output_bytes);
   let keys = 0; for (const [k, v] of Object.entries(i)) if (/^db\d+$/.test(k)) keys += Number(parts(v).keys);
   const gap = last ? (t - last.t) / 1000 : 0;
