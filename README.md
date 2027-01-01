@@ -20,6 +20,7 @@
   <a href="#start">Start</a> ·
   <a href="#any-language">Any language</a> ·
   <a href="#what-is-in-it">What is in it</a> ·
+  <a href="#advanced">Advanced</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#speed">Speed</a> ·
   <a href="#can-i-trust-it">Can I trust it?</a> ·
@@ -45,6 +46,8 @@
 </p>
 
 BloodKV is a key-value server that speaks the protocol of Redis, in one program that needs nothing else. Your Redis client can talk to it, and so can `curl`, your browser, and your AI agent. And it has a memory: **every key has a past that you can look at, query, and bring back.**
+
+**[Try it in your browser](https://qnoox.github.io/bloodkv/)**, without installing anything.
 
 <a id="how-far-is-it"></a>
 
