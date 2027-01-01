@@ -28,9 +28,9 @@ TAKEN = set()
 
 def free_port():
     """One where the port for the other members, 10000 above, is free as well. Whatever the seed is: two runs side by side
-    must not take the same ones."""
+    must not take the same ones. And both are below 32768: from there on, any connection that somebody makes may get them."""
     while True:
-        p = random.SystemRandom().randrange(20000, 32000)
+        p = random.SystemRandom().randrange(10300, 20200)
         if p in TAKEN: continue
         try:
             for x in (p, p + 10000):
@@ -49,7 +49,7 @@ class Member:
     def start(self):
         a = [self.bin, "--port", str(self.port), "--dir", self.dir, "--cluster-enabled", "yes", "--cluster-node-timeout", str(self.timeout), "--enable-debug-command", "yes", "--appendonly", "yes"]
         a += [] if self.real else ["--threads", "2"]
-        self.p = subprocess.Popen(a + self.args, stdout=open(self.dir + "/out.txt", "ab"), stderr=subprocess.STDOUT)
+        with open(self.dir + "/out.txt", "ab") as out: self.p = subprocess.Popen(a + self.args, stdout=out, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
         end = time.time() + 20
         while True:
             try:
@@ -62,8 +62,10 @@ class Member:
 
     def log(self): return open(self.dir + "/out.txt", errors="replace").read()
 
-    def kill(self, sig=signal.SIGKILL):
+    def kill(self, sig=None):
         if self.p and self.p.poll() is None:
+            if os.name == "nt": self.p.kill(); self.p.wait(); return
+            sig = sig or signal.SIGKILL
             self.p.send_signal(signal.SIGCONT)
             self.p.send_signal(sig)
             self.p.wait()

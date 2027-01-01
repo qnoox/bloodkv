@@ -172,4 +172,5 @@ def main():
             print(f"{n} threads: {sum(x <= 1 for x in r)} of {len(r)} at least as fast as DuckDB, {sum(x <= 3 for x in r)} within 3 times, middle {r[len(r) // 2]:.1f}")
 
 
-main()
+if __name__ == "__main__":
+    main()

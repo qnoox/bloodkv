@@ -514,7 +514,10 @@ def test_memory_counts():
         r.call("FT.CREATE", "x", "SCHEMA", "t", "TEXT", "n", "NUMERIC", "SORTABLE", "v", "VECTOR", "HNSW", 6, "TYPE", "FLOAT32", "DIM", 16, "DISTANCE_METRIC", "L2")
         for i in range(200000): r.send("HSET", "x:%d" % i, "t", text(), "n", i, *vec(i)) or (i % 1000 == 999 and [r.read() for _ in range(1000)])
         assert used() < 32 << 20
-        eq(found(r, "x", "*"), sorted(r.call("KEYS", "x:*")))
+        # Keys may still be going while it is asked: what it finds was there just before, and what is there just after, it has found.
+        before = set(r.call("KEYS", "x:*")); got = found(r, "x", "*"); after = set(r.call("KEYS", "x:*"))
+        assert after <= set(got) <= before, (sorted(after - set(got))[:9], sorted(set(got) - before)[:9])
+        eq(len(got), len(set(got)))
 
 
 def test_who_may_search_what(r):

@@ -7,6 +7,8 @@
     tools/pack.py rpm   build/linux-amd64/bloodkv      bloodkv-VERSION-1.ARCH.rpm
     tools/pack.py brew  SHA256SUMS.txt                 bloodkv.rb, for the archives of a release
 
+What answers SQL, bloodkv-sql.wasm or libbloodkv-sql.so, is taken from the same folder.
+
 They are put into build/packages, or where --to says. The same input always makes the same file.
 """
 import argparse, base64, gzip, hashlib, io, json, os, re, shutil, struct, subprocess, sys, tarfile, tempfile, zipfile
@@ -21,6 +23,11 @@ WHEN = 1735689600  # every file is dated 2025-01-01, so that nothing depends on 
 
 def read(*p):
     with open(os.path.join(ROOT, *p), "rb") as f: return f.read()
+
+
+def beside(path):
+    """The one with SQL that belongs to a library: libbloodkv.so, libbloodkv-sql.so"""
+    with open("-sql".join(os.path.splitext(path)), "rb") as f: return f.read()
 
 
 VERSION = re.search(rb'VERSION: str = "([^"]+)"', read("server/state.blood")).group(1).decode()
@@ -71,31 +78,33 @@ def npm(path):
     about = json.loads(read("packages/npm/package.json"))
     about["version"] = VERSION
     files = {"package.json": (json.dumps(about, indent=2) + "\n").encode(), "bloodkv.wasm": wasm, "bloodkv.mjs": read("wasm/bloodkv.mjs"),
+             "bloodkv-sql.wasm": beside(path), "bloodkv-sql.mjs": read("wasm/bloodkv-sql.mjs"),
              "bloodkv.d.mts": read("packages/npm/bloodkv.d.mts"), "README.md": read("packages/npm/README.md"), "LICENSE": read("LICENSE"), "NOTICE": read("NOTICE")}
     return "bloodkv-%s.tgz" % VERSION, tar([("package/" + n, 0o644, d) for n, d in files.items()])
 
 
 def wheel(path, program=None):
     with open(path, "rb") as f: lib = f.read()
-    prog = None
+    sql, prog = beside(path), None
     if program:
         with open(program, "rb") as f: prog = f.read()
         if (prog[:2], machine(prog)) != (lib[:2], machine(lib)): sys.exit("the library and the program are for different machines")
     if lib[:4] == b"\x7fELF":
-        a, b = max(glibc(lib), glibc(prog or lib), (2, 17)); m = {"x86_64": "x86_64", "arm64": "aarch64"}[machine(lib)]
+        a, b = max(glibc(lib), glibc(sql), glibc(prog or lib), (2, 17)); m = {"x86_64": "x86_64", "arm64": "aarch64"}[machine(lib)]
         tag = "manylinux_%d_%d_%s" % (a, b, m)
         if (a, b) == (2, 17): tag += ".manylinux2014_" + m
         name = "libbloodkv.so"
     elif lib[:2] == b"MZ": tag = {"x86_64": "win_amd64", "arm64": "win_arm64"}[machine(lib)]; name = "bloodkv.dll"
     else:
-        a, b = max(macos(lib), macos(prog or lib)); tag = "macosx_%d_%d_%s" % (a, 0 if a > 10 else b, machine(lib)); name = "libbloodkv.dylib"
+        a, b = max(macos(lib), macos(sql), macos(prog or lib)); tag = "macosx_%d_%d_%s" % (a, 0 if a > 10 else b, machine(lib)); name = "libbloodkv.dylib"
     info = "bloodkv-%s.dist-info/" % VERSION
     meta = "\n".join(["Metadata-Version: 2.4", "Name: bloodkv", "Version: " + VERSION, "Summary: A key-value store that speaks the Redis protocol and remembers the past: the server, and a library for your program",
                       "Project-URL: Source, " + HOME, "Project-URL: Issues, " + HOME + "/issues", "Project-URL: Commands, " + HOME + "/blob/main/docs/commands.md",
                       "License-Expression: MIT", "License-File: LICENSE", "License-File: NOTICE", "Keywords: key-value,database,redis,valkey,embedded,cache,queue,vector-search",
                       "Classifier: Development Status :: 3 - Alpha", "Classifier: Programming Language :: Python :: 3", "Classifier: Topic :: Database :: Database Engines/Servers",
                       "Requires-Python: >=3.8", "Description-Content-Type: text/markdown", "", ""]).encode() + read("packages/python.md")
-    files = {"bloodkv/__init__.py": read("examples/embed/bloodkv.py"), "bloodkv/" + name: lib, info + "METADATA": meta, info + "licenses/LICENSE": read("LICENSE"), info + "licenses/NOTICE": read("NOTICE"),
+    files = {"bloodkv/__init__.py": read("examples/embed/bloodkv.py"), "bloodkv/" + name: lib, "bloodkv/" + "-sql".join(os.path.splitext(name)): sql,
+             info + "METADATA": meta, info + "licenses/LICENSE": read("LICENSE"), info + "licenses/NOTICE": read("NOTICE"),
              info + "WHEEL": ("Wheel-Version: 1.0\nGenerator: pack\nRoot-Is-Purelib: false\n" + "".join("Tag: py3-none-%s\n" % t for t in tag.split("."))).encode()}
     if prog: files["bloodkv-%s.data/scripts/bloodkv%s" % (VERSION, ".exe" if prog[:2] == b"MZ" else "")] = prog  # pip puts it next to python
     sums = "".join("%s,sha256=%s,%d\n" % (n, base64.urlsafe_b64encode(hashlib.sha256(d).digest()).rstrip(b"=").decode(), len(d)) for n, d in files.items())
@@ -103,7 +112,7 @@ def wheel(path, program=None):
     b = io.BytesIO()
     with zipfile.ZipFile(b, "w", zipfile.ZIP_DEFLATED) as z:
         for n, d in files.items():
-            i = zipfile.ZipInfo(n, (2025, 1, 1, 0, 0, 0)); i.compress_type = zipfile.ZIP_DEFLATED; i.external_attr = (0o100755 if n.endswith(name) or "/scripts/" in n else 0o100644) << 16  # without the kind of file pip does not make it a program
+            i = zipfile.ZipInfo(n, (2025, 1, 1, 0, 0, 0)); i.compress_type = zipfile.ZIP_DEFLATED; i.external_attr = (0o100755 if n.endswith(os.path.splitext(name)[1]) or "/scripts/" in n else 0o100644) << 16  # without the kind of file pip does not make it a program
             z.writestr(i, d)
     return "bloodkv-%s-py3-none-%s.whl" % (VERSION, tag), b.getvalue()
 
@@ -253,8 +262,8 @@ class Bloodkv < Formula
 
   def install
     bin.install "bloodkv"
-    (include/"bloodkv").install "bloodkv.h"
-    lib.install Dir["libbloodkv.*"]
+    (include/"bloodkv").install "bloodkv.h", "bloodkv-sql.h"
+    lib.install Dir["libbloodkv.*", "libbloodkv-sql.*"]
   end
 
   service do

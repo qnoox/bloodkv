@@ -1,0 +1,338 @@
+/// A question to a database that lies in another library, step by step. What a question needs of its keys it says with an
+/// errand, somebody carries that over and comes back with what there is, and it goes on. This way both libraries know
+/// nothing of each other, and nobody else has to wait for a question: the database is only asked for a moment.
+namespace live
+
+/// What is asked. `memory` is how many bytes the question may take, `ms` how long it may run; 0 for no limit.
+struct Asked { text: str = "", params: Vec<(str, tables.Value, tables.Type)> = [], then: str = "", write: bool = true, files: bool = true, memory: u64 = 0, ms: i64 = 0 }
+
+pub linear struct Quest {
+    room: desk.Room
+    base: sql.Base
+    a: Asked
+    told: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>      // commands that rows have become
+    most: u64                       // bytes that it may take
+    hint: str                       // what to add when there is no such file
+    until: i64
+    all: Vec<sql.Said>              // the statements, from the first step to the last
+    read: bool = false
+    at: u64                         // which one it is about
+    wishes: Vec<desk.Wish>          // the calls of this one, whose keys it needs
+    laid: Vec<bool>                 // and which of them lie ready
+    tries: u64
+    due: Due
+    got: Gathered                   // the answer of the last statement that had one
+    now: Gathered
+}
+
+/// What the errand that is under way is for.
+enum Due { Nothing, Keys { of: Vec<u64> }, Write { key: Option<str> }, Knit { key: str, from: u64, n: u64 }, Knitted }
+
+struct Gathered { fields: Vec<tables.Field> = [], b: Vec<tables.Batch> = [], n: u64 = 0, said: bool = false }
+
+/// How a step ends: with an errand, or with the answer.
+@derive(Copy, Eq) pub enum Step { Errand, Done }
+
+/// Others have changed the same table first, so often that it is no use.
+const SLOWER: str = "TransactionContext Error: Conflict on tuple update: others change the same rows"
+const TRIES: u64 = 30
+
+/// Begins with a question: SQL, or `{"query": "...", "params": [...]}` as for `POST /sql`. What is wrong with it, the first
+/// step says. `most` is how many bytes it may take if it says nothing else.
+pub fn Quest.new(q: [u8], hint: str, most: u64) -> Quest needs { std.sys.Clock, std.sys.Fs } {
+    let r = Quest { room: desk.Room.new(desk.Gate { home: true }, true), base: sql.Base.new(), a: Asked {}, told: std.sync.Shared.new_mutex(std.bytes.Bytes.new()), most: 0, hint: hint.clone(), until: 0, all: [], at: 0, wishes: [], laid: [], tries: 0, due: .Nothing, got: Gathered {}, now: Gathered {} }
+    r.base.home = true
+    try {
+        r.a = read_question(q)?
+        if r.a.memory > 0 { r.base.at_most(r.a.memory); r.most = r.a.memory } else { r.most = most; r.base.memory(most) }
+        if !r.a.files { r.room.no_files() }
+        if !r.a.write { r.room.no_writes() }
+        if r.a.ms > 0 { r.until = std.sys.Clock.wall().ns / 1000 + r.a.ms * 1000 }
+        r.room.limit(r.until)
+        know_zones(mut r.base, r.a.text)
+    } catch { tables.Trouble { msg } => { r.a.text = msg.clone(); r.at = std.u64.MAX } }
+    r
+}
+
+pub fn Quest.close(move q: Quest) needs { std.sys.Fs } {
+    let Quest { room, told, .. } = move q
+    room.tidy()
+    room.close()
+    std.sync.Shared.release_mutex(move told)
+}
+
+/// Whether there are still trees, which take as much stack to be forgotten as they are deep.
+pub fn Quest.deep(q: Quest) -> bool { q.all.len() > 0 }
+
+/// How much stack it may want. The longer the text, the more steps it can have.
+pub fn Quest.tall(q: Quest) -> u64 { std.num.clamp(q.a.text.len() * 4096, TALL / 2, TALL * 8) }
+/// And how much there is for the next step.
+pub fn Quest.stack(mut q: Quest, bytes: u64) { q.base.stack(bytes) }
+
+/// Ends it from another thread.
+pub fn Quest.brake(q: Quest) -> desk.Brake { q.room.brake() }
+
+/// Goes on with what the errand of the last step has brought, for the first step nothing. `o` gets the next errand, or the answer: what the
+/// command `SQL` says in RESP3, with an error in the form of `!`, which has room for more than one line.
+pub fn Quest.step(mut q: Quest, move brought: Vec<u8>, mut o: std.bytes.Bytes) -> Step needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !q.read && q.at == 0 {
+        q.read = true
+        match try { sql.statements_of(q.a.text)? } { .Ok(v) => q.all = move v, .Err(e) => { q.a.text = e.msg.clone(); q.at = std.u64.MAX } }
+    }
+    let end = if q.at == std.u64.MAX { q.a.text.clone() } else {
+        match try { if q.go_on(move brought, mut o)? { return .Errand } } { .Ok(_) => "", .Err(e) => e.msg.clone() }
+    }
+    o.clear()
+    q.all = []
+    q.base = sql.Base.new()
+    if end.len() > 0 {
+        let t = q.told_as(end)
+        if !coded(t) { t = "ERR $t" }
+        o.push_bytes("!${t.len()}\r\n$t\r\n")
+        q.at = std.u64.MAX
+        q.a.text = move end
+        return .Done
+    }
+    let r = engine.Out.new(true)
+    answer(q.got.fields, q.got.b, q.got.n, mut r)
+    q.got = Gathered {}
+    std.mem.swap(mut o, mut r.b)
+    .Done
+}
+
+/// Here nobody has a server that could allow files.
+fn Quest.told_as(q: Quest, msg: str) -> str {
+    let m = msg.replace(" The owner of the server can name a folder for them: sql-dir /some/folder", "").replace(" (sql-timeout)", "").replace(" (sql-memory)", "")
+    if q.hint.is_empty() || !(m.contains("No files found that match the pattern") || m.contains("there is no such file")) { return m }
+    if m.contains("\n\nLINE ") { m.replace("\n\nLINE ", ". ${q.hint}\n\nLINE ") } else { "$m. ${q.hint}" }
+}
+
+fn errand(e: pocket.Errand, mut o: std.bytes.Bytes) -> bool { o = e.write(); true }
+
+/// True when it needs something.
+fn Quest.go_on(mut q: Quest, move brought: Vec<u8>, mut o: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { tables.Trouble } {
+    let due = std.mem.replace(mut q.due, Due.Nothing)
+    if due is .Nothing {} else {
+        if brought.len() == 0 { fail wrong("INTERNAL Error: the errand has brought nothing") }
+        // Small parts that stay small are no reason to complain.
+        let lax = due is .Knit || due is .Knitted
+        if brought[0] == '-' && !lax { fail wrong(std.text.from_utf8_lossy(brought[1..brought.len()])) }
+        let good = brought[0] == '+'
+        match due {
+            .Nothing => {}
+            .Keys { of } => {
+                q.lay(of, move brought)?
+                if q.next_keys(mut o)? { return true }
+            }
+            .Write { key } => {
+                let d: [u8] = brought
+                let at: u64 = 1
+                let last = engine.take_bytes(d, mut at)
+                if key.is_some() && last.eq(b":0\r\n") {
+                    q.tries += 1
+                    if q.tries == TRIES { fail wrong(SLOWER) }
+                    std.sys.Clock.sleep(std.time.Duration { ns: (q.tries * 200_000 + (std.sys.Clock.now() & 0x3FFFF)).to_i64() })
+                    q.forget()
+                    if q.next_keys(mut o)? { return true }
+                } else {
+                    q.over()
+                    if key is .Some(k) { if at < d.len() {
+                        let rows: Vec<u64> = []
+                        for p in pocket.read_table(d, mut at).parts { rows.push(p.rows) }
+                        if desk.knot(rows) is .Some(x) {
+                            q.due = .Knit { key: k.clone(), from: x.0, n: x.1 }
+                            return errand(.Look { then: "", most: std.u64.MAX, wants: [pocket.Want { w: engine.Want { db: pocket.HERE, like: engine.own(k), table: true }, from: x.0, to: x.0 + x.1 }], names: false }, mut o)
+                        }
+                    } }
+                }
+            }
+            .Knit { key, from, n } => if good {
+                let done = try { q.knit(key, from, n, brought)? }
+                q.room.tidy()
+                let c = q.taken()
+                if done.is_ok() && c.len() > 0 { q.due = .Knitted; return errand(.Run { commands: c.into_vec(), about: [] }, mut o) }
+            }
+            .Knitted => {}
+        }
+    }
+    while q.at < q.all.len() {
+        q.now = Gathered {}
+        let r = try { q.run()? }
+        let c = q.taken()
+        let new = q.room.wishes()
+        let key = q.room.drafted()
+        if new.len() > 0 {
+            // Now it is known that these are needed, too. Looking at all of them again makes it one moment.
+            for w in new { if !desk.known_wish(q.wishes, w.key) { q.wishes.push(w.clone()) } }
+            q.forget()
+            if q.next_keys(mut o)? { return true }
+            continue
+        }
+        r?
+        if c.len() == 0 { q.over(); continue }
+        q.due = .Write { key: key.clone() }
+        return errand(.Run { commands: c.into_vec(), about: if key is .Some(k) { engine.own(k) } else { [] } }, mut o)
+    }
+    false
+}
+
+/// Runs the statement whose turn it is, with what lies ready.
+fn Quest.run(mut q: Quest) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { tables.Trouble } {
+    let cell = std.sync.Mutex.new(Gathered {})
+    let r = try { provide { desk.Far.Told(q.told) } { provide { tables.Files.Disk(q.room.d) } { provide { sql.Data.Room(q.room), sql.Answer.Gathered(cell) } { q.base.run_one(q.all[q.at], q.a.text, q.a.params)? } } } }
+    q.now = std.sync.Mutex.into_inner(move cell)
+    r?
+}
+
+/// The statement has done all it had to do.
+fn Quest.over(mut q: Quest) needs { std.sys.Fs } {
+    if q.now.said { q.got = std.mem.replace(mut q.now, Gathered {}) }
+    q.forget()
+    q.wishes = []
+    q.laid = []
+    q.tries = 0
+    q.at += 1
+}
+
+fn Quest.forget(mut q: Quest) needs { std.sys.Fs } { q.room.tidy(); q.laid = Vec.filled(q.wishes.len(), false) }
+
+/// The time that a call wants to see, as it was written.
+fn Quest.then_of(q: Quest, w: desk.Wish) -> str { for x in w.with.v { if tables.same_word(x.0, "as_of") { if x.1 is .Text { v } { return std.text.from_utf8_lossy(v) } } }; q.a.then.clone() }
+
+/// Asks for what does not lie ready yet: all calls that want to see the same time. False when there are none.
+fn Quest.next_keys(mut q: Quest, mut o: std.bytes.Bytes) -> bool fails { tables.Trouble } {
+    let of: Vec<u64> = []
+    let then = ""
+    let wants: Vec<pocket.Want> = []
+    let names = false
+    for i in 0..q.wishes.len() {
+        if q.laid[i] || (of.len() > 0 && q.then_of(q.wishes[i]) != then) { continue }
+        let w = q.wishes[i].clone()
+        then = q.then_of(w)
+        of.push(i)
+        if w.name == "tables" { names = true; continue }
+        if w.of_tables() { let x = kept_want(w, pocket.HERE, .None)?; x.bare = w.name == "shape"; wants.push(pocket.Want { w: move x, to: if w.name == "shape" { 0 } else { std.u64.MAX } }) } else { wants.push(pocket.Want { w: want_of(w, pocket.HERE)? }) }
+    }
+    if of.len() == 0 { return false }
+    if wants.len() > 250 { fail wrong("Binder Error: this asks for too many different keys. A pattern like hashes('user:*') is one") }
+    q.due = .Keys { of: move of }
+    errand(.Look { then, most: q.most, wants: move wants, names }, mut o)
+}
+
+/// Lays ready what a look has brought for these calls.
+fn Quest.lay(mut q: Quest, of: [u64], move d: Vec<u8>) fails { tables.Trouble } {
+    let n: u64 = 0
+    for i in of { if q.wishes[i].name == "table" || q.wishes[i].name == "shape" { n += 1 } }
+    let got = pocket.read_look(d, 1, n) ?? fail wrong("INTERNAL Error: the errand has brought something that makes no sense")
+    let s = Sight { v: [std.bytes.Bytes.from_vec(move d)], skip: got.keys }
+    let t: u64 = 0
+    let j: u64 = 0
+    for i in of {
+        let w = q.wishes[i].clone()
+        q.laid[i] = true
+        if w.name == "tables" { for f in got.names { q.room.keep(keep_of(f, "", true))? }; q.room.keep_all(); continue }
+        if w.of_tables() { q.room.keep(keep_of(got.tables[t], if w.name == "table" { w.key } else { "" }, w.name == "shape"))?; t += 1 } else { let (f, b) = s.table(w, j, .None)?; q.room.grant(w, move f, move b)? }
+        j += 1
+    }
+}
+
+fn keep_of(f: pocket.Found, call: str, bare: bool) -> desk.Keep {
+    let k = desk.Keep { call: call.clone(), key: std.text.from_utf8_lossy(f.key), there: f.kind.is_some(), bare }
+    if f.kind is .Some(x) { if x != .Table { k.other = engine.kind_name(x) } }
+    if std.bytes.is_valid_utf8(f.head) { k.head = std.text.from_utf8_lossy(f.head) }
+    for p in f.parts { k.parts.push(desk.Slice { rows: p.rows, mark: p.mark, len: p.len, d: p.d.clone() }) }
+    k
+}
+
+/// Puts small parts of a table together, see `desk.knot`.
+fn Quest.knit(q: Quest, key: str, from: u64, n: u64, d: [u8]) needs { std.sys.Fs, std.sys.Clock } fails { tables.Trouble } {
+    let got = pocket.read_look(d, 1, 1) ?? fail wrong("INTERNAL Error: the errand has brought something that makes no sense")
+    q.room.keep(keep_of(got.tables[0], "", false))?
+    provide { desk.Far.Told(q.told) } { provide { tables.Files.Disk(q.room.d) } { q.room.knit(key, from, n)? } }
+}
+
+fn Quest.taken(q: Quest) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); std.sync.Shared.with_mutex(q.told) { mut x => std.mem.swap(mut b, mut x) }; b }
+
+const NO_NET: str = "needs a server, or `bloodkv sql` on the command line: this library has no network"
+
+layer desk.Far.Told(t: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): desk.Far {
+    fn list(under: str) -> Vec<(str, u64)> fails { tables.Trouble } { fail wrong("Permission Error: $under $NO_NET") }
+    fn size(address: str) -> u64 fails { tables.Trouble } { fail wrong("Permission Error: $address $NO_NET") }
+    fn read(address: str, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } { fail wrong("Permission Error: $address $NO_NET") }
+    fn put(address: str, path: str) fails { tables.Trouble } { fail wrong("Permission Error: $address $NO_NET") }
+    fn tell(commands: [u8], n: u64) fails { tables.Trouble } { std.sync.Shared.with_mutex(t) { mut x => x.push_bytes(commands) } }
+    fn held(part: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } { fail wrong("INTERNAL Error: parts of tables come along with them here") }
+}
+
+layer sql.Answer.Gathered(c: view std.sync.Mutex<Gathered>): sql.Answer {
+    fn head(fields: [tables.Field]) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut g => g = Gathered { fields: std.slice.to_vec(fields), said: true } } }
+    fn rows(b: tables.Batch) fails { tables.Trouble } { std.sync.Mutex.with(c) { mut g => g.n += b.n; g.b.push(b.clone()) } }
+    fn done(n: Option<u64>) fails { tables.Trouble } {
+        if n is .Some(k) { std.sync.Mutex.with(c) { mut g =>
+            g = Gathered { fields: [col("Count", .I64)], n: 1, said: true }
+            let b = tables.Batch.new(g.fields)
+            b.cols[0].push_int(k.to_i64())
+            b.n = 1
+            g.b.push(move b)
+        } }
+    }
+}
+
+fn read_question(d: [u8]) -> Asked fails { tables.Trouble } {
+    let r = Asked {}
+    let i: u64 = 0
+    while i < d.len() && (d[i] == ' ' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t') { i += 1 }
+    if !std.bytes.is_valid_utf8(d) { fail wrong("Parser Error: the query is not UTF-8") }
+    if i == d.len() || d[i] != '{' { r.text = std.text.from_utf8_lossy(d); return r }
+    let doc = try { std.json.decode_value_bytes(d, 100)? } catch { std.json.Bad { .. } => fail wrong("Parser Error: this begins like a JSON object, but is none") }
+    let types: Vec<Option<str>> = []
+    let asks = false
+    if doc is .Object { keys, values } { for j in 0..keys.len() {
+        let bad = false
+        match keys[j] {
+            "query" => if values[j] is .Str { value } { r.text = value.clone(); asks = true } else { bad = true }
+            "params" => {
+                if values[j] is .List { items } { for k in 0..items.len() { let x = desk.value_of(items[k]); r.params.push(("${k + 1}", x.0, x.1)) } }
+                else if values[j] is .Object { keys: names, values: of } { for k in 0..names.len() { let x = desk.value_of(of[k]); r.params.push((names[k].clone(), x.0, x.1)) } }
+                else { bad = true }
+            }
+            // What is no value of JSON comes as a text, together with its type.
+            "types" => if values[j] is .List { items } { for k in 0..items.len() { types.push(if items[k] is .Str { value } { .Some(value.clone()) } else { .None }) } } else { bad = true }
+            "as_of" => if values[j] is .Str { value } { r.then = value.clone() } else { bad = true }
+            "readonly" => if values[j] is .Bool { value } { r.write = !value } else { bad = true }
+            "files" => if values[j] is .Bool { value } { r.files = value } else { bad = true }
+            "timeout" => { let n = number_in(values[j]); bad = n.is_none(); r.ms = std.num.min(n ?? 0, 1 << 40).to_i64() }
+            "memory" => { let n = number_in(values[j]); bad = n.is_none(); r.memory = n ?? 0 }
+            _ => fail wrong("Parser Error: \"${keys[j]}\" is unknown here. There are \"query\", \"params\", \"types\", \"as_of\", \"readonly\", \"files\", \"timeout\" and \"memory\"")
+        }
+        if bad { fail wrong("Parser Error: \"${keys[j]}\" makes no sense like this") }
+    } }
+    for k in 0..std.num.min(types.len(), r.params.len()) { if types[k] is .Some(t) {
+        let to = sql.parse_type(t)?
+        let c = tables.Col.new(r.params[k].2.clone())
+        c.put(r.params[k].1)
+        r.params[k] = (r.params[k].0.clone(), sql.cast(c, to, false)?.get(0), to.clone())
+    } }
+    if !asks { fail wrong("Parser Error: the JSON object has no \"query\"") }
+    r
+}
+
+fn number_in(x: std.json.Value) -> Option<u64> { if x is .Number { value } { if tables.read_int(value.text) is .Some(n) { if n >= 0 { return .Some(n.to_u64()) } } }; .None }
+
+/// What a question may take on this computer: four fifths of the memory that there is, as with DuckDB.
+pub fn roomy() -> u64 needs { std.sys.Fs } {
+    let all = std.u64.MAX
+    if (try std.sys.Fs.read("/proc/meminfo")).ok() is .Some(d) {
+        for l in std.text.from_utf8_lossy(d).split("\n") { if l.starts_with("MemTotal:") { for w in l.split(" ") { if engine.parse_uint(w) is .Some(kb) { all = kb * 1024 } } } }
+    }
+    // A container may have less.
+    for f in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        if (try std.sys.Fs.read(f)).ok() is .Some(d) { if engine.parse_uint(std.text.from_utf8_lossy(d).trim()) is .Some(n) { all = std.num.min(all, n) } }
+    }
+    if all == std.u64.MAX { all } else { all / 5 * 4 }
+}
+
+/// Makes those time zones known that a text of SQL has the names of, if the system knows them.
+pub fn know_zones(mut b: sql.Base, text: str) needs { std.sys.Fs } {
+    for z in sql.zones_in(text) { if (try std.sys.Fs.read("/usr/share/zoneinfo/$z")) is .Ok(d) { let _ = b.zone(z, d) } }
+}

@@ -51,7 +51,7 @@ BloodKV is a key-value server that speaks the protocol of Redis, in one program 
 > [!WARNING]
 > **Experimental, and work in progress.** Things can break, and still change. Do not give it the only copy of something you need.
 
-**How far is it?** The first version, 0.1.0, is out, and [one line installs it](#start). It has a [lot of tests](#can-i-trust-it), but [they do not pass on every machine yet](https://github.com/qnoox/bloodkv/issues/81), and nobody has run it on Windows itself.
+**How far is it?** The first version, 0.1.0, is out, and [one line installs it](#start). It has a [lot of tests](#can-i-trust-it).
 
 ![A key is deleted by mistake, read as it was a minute ago, and put back.](docs/images/demo.svg)
 
@@ -121,7 +121,7 @@ If a Redis runs on this machine already, take another port: `bloodkv --port 7000
 
 <details><summary>Building it yourself, and on a Mac</summary>
 
-On Linux, or on a Mac with Apple silicon ([not all tests pass there yet](https://github.com/qnoox/bloodkv/issues/81)). [Windows](docs/install.md#windows) is new, and so far only tried with Wine. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
+On Linux, or on a Mac with Apple silicon. [Windows](docs/install.md#windows) is new. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv
@@ -291,7 +291,7 @@ GROUP BY ALL ORDER BY sold DESC;
 
 **[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.8 MB, 1 MB compressed) for browsers, Node and the edge. `make playground` makes a static page of the whole dashboard, for any web server.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.9 MB, 1 MB compressed) for browsers, Node and the edge. `make playground` makes a static page of the whole dashboard, for any web server.
 
 ```js
 import { open } from "./bloodkv.mjs";
@@ -365,7 +365,7 @@ I would love to have company here. Pick whatever fits, and if you get stuck, [as
 | **A machine I do not have** | [Windows](docs/install.md#windows), [many cores](https://github.com/qnoox/bloodkv/issues/14), a Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples), a [client library to test](tests/clients), a binding on top of the [C library](docs/embedding.md): five functions |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22). [Your first command takes ten minutes](CONTRIBUTING.md#your-first-change-in-ten-minutes) |
-| **A weekend** | Scripts that [calculate faster](docs/speed.md#where-it-is-slower), what [search](docs/compatibility.md) does not have yet, or charts that filter each other in the [workbench](docs/PRD-analytics.md) |
+| **A weekend** | What [search](docs/compatibility.md) does not have yet |
 | **A suspicious mind** | Try to make it lose data |
 
 You need not know Blood: whoever has written Rust, Go or Swift can read it, and the tests tell you when something is wrong. [How to begin](CONTRIBUTING.md).

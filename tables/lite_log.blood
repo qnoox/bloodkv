@@ -1,0 +1,72 @@
+/// What lies beside an SQLite file while programs work with it. A write-ahead log (`-wal`) has the latest changes, page by
+/// page, until they are moved into the file. A rollback journal (`-journal`) has the pages as they were before a change that
+/// is not complete. Without a look at them, the file may tell old things, or half of something.
+namespace tables
+
+const LITE_LOG_HEAD: u64 = 32
+const LITE_FRAME: u64 = 24
+
+/// Where in a log the pages are that have changed.
+pub struct LiteLog {
+    page: u64                   // bytes of a page
+    pages: u64                  // of the file, after the last change
+    head: Vec<u8>               // what the log begins with; another beginning is another log
+    spots: Map<u64, u64>        // by the number of a page
+}
+
+/// The sum over whole pairs of numbers that a log has for each of its pages. Which byte of a number comes first is told by the log.
+@overflow(wrap)
+fn lite_sum(d: [u8], big: bool, mut a: u32, mut b: u32) {
+    let i: u64 = 0
+    if big { while i + 8 <= d.len() { a = a + std.bytes.load_u32_be(d, i) + b; b = b + std.bytes.load_u32_be(d, i + 4) + a; i += 8 }; return }
+    while i + 8 <= d.len() { a = a + std.bytes.load_u32_le(d, i) + b; b = b + std.bytes.load_u32_le(d, i + 4) + a; i += 8 }
+}
+
+/// Reads the log `file` up to the last change that is complete. Nothing if there is none: then the file beside it has everything.
+pub fn lite_log(file: u64) -> Option<LiteLog> needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    let b = std.bytes.Bytes.new()
+    Files.read(file, 0, LITE_LOG_HEAD, mut b)?
+    if b.len() < LITE_LOG_HEAD { return .None }
+    let head = std.slice.to_vec(b.view_of())
+    let magic = std.bytes.load_u32_be(head, 0)
+    let page = std.bytes.load_u32_be(head, 8).to_u64()
+    if magic & 0xffff_fffe != 0x377f_0682 || page < 512 || page > 65536 || page & (page - 1) != 0 { return .None }
+    let big = magic & 1 == 1
+    let (s, t): (u32, u32) = (0, 0)
+    lite_sum(head[0..24], big, mut s, mut t)
+    // This is how SQLite sees it, too: a log that was not begun properly has nothing in it.
+    if s != std.bytes.load_u32_be(head, 24) || t != std.bytes.load_u32_be(head, 28) { return .None }
+    if std.bytes.load_u32_be(head, 4) != 3_007_000 { fail Trouble { msg: "the log beside the SQLite file has a form that is not known here" } }
+    let l = LiteLog { page, pages: 0, head: move head, spots: Map.new() }
+    let one = LITE_FRAME + page
+    let many = std.num.max(LITE_RUN / one, 1)
+    let at = LITE_LOG_HEAD
+    let open: Vec<(u64, u64)> = []      // pages of a change whose end has not come yet
+    while at + one <= size {
+        b.clear()
+        let n = std.num.min(many, (size - at) / one)
+        Files.read(file, at, n * one, mut b)?
+        for i in 0..b.len() / one {
+            let d = b.view_range(i * one, (i + 1) * one)
+            let no = std.bytes.load_u32_be(d, 0).to_u64()
+            // What is left of an older log has other numbers here, or the wrong sum.
+            if no == 0 || !d[8..16].eq(l.head.view_of()[16..24]) { return l.done() }
+            lite_sum(d[0..8], big, mut s, mut t)
+            lite_sum(d[LITE_FRAME..one], big, mut s, mut t)
+            if s != std.bytes.load_u32_be(d, 16) || t != std.bytes.load_u32_be(d, 20) { return l.done() }
+            open.push((no, at + i * one + LITE_FRAME))
+            let pages = std.bytes.load_u32_be(d, 4).to_u64()
+            if pages > 0 { for x in open { l.spots.insert(x.0, x.1) }; open.clear(); l.pages = pages }
+        }
+        if b.len() < n * one { break }
+        at += n * one
+    }
+    l.done()
+}
+
+fn LiteLog.done(l: LiteLog) -> Option<LiteLog> { if l.pages > 0 { .Some(l.clone()) } else { .None } }
+
+/// Whether a file beside an SQLite file, which begins with `d`, is needed to undo half a change. SQLite puts the first bytes
+/// there just before it begins to change the file, and takes them away when the change is complete.
+pub fn lite_undo(d: [u8]) -> bool { d.len() >= 8 && d[0..8].eq([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]) }

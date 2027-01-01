@@ -1,0 +1,605 @@
+/// From the code of the parser to what the machine runs.
+///
+/// The parser writes for a stack: `s + i` pushes `s`, pushes `i`, and adds what lies on top. Every value has a
+/// fixed place on that stack, known before anything runs. So this goes through the code once and names the places
+/// in the instructions instead: `add s, i`. One instruction then does what three to five did, and a variable or a
+/// constant is taken from where it is, without a copy. The code of the parser stays, for messages (names.blood).
+namespace lua
+
+/// A jump that is one with its comparison reaches this far, so longer functions keep the two apart. Four
+/// instructions for one of the parser's are more than there can be.
+priv const MAX_NEAR: u64 = 8_000
+
+/// Where a value of the parser's stack is.
+@derive(Copy, Eq)
+priv enum Item {
+    /// In its own place, above the variables.
+    Home
+    /// Still where it came from.
+    Local(u16)
+    Const(u32)
+    Nil
+    True
+    False
+}
+
+/// A jump whose goal is known by its number in the code of the parser only.
+@derive(Copy)
+priv struct Hop {
+    pub at: u64
+    pub goal: u64
+}
+
+/// `slot` is to get this value, but did not yet: often what it is for takes it from where it is.
+@derive(Copy)
+priv struct Owed {
+    pub slot: u16
+    pub item: Item
+}
+
+priv struct Placer {
+    pub code: Vec<Inst>
+    pub from: Vec<u32>      // for each of them, the instruction of the parser
+    pub items: Vec<Item>
+    pub settled: u64        // so many of them are in their own places, at least
+    pub owed: Vec<Owed>
+    pub locals: u64
+    pub most: u64           // so many places are in use at most
+    pub now: u32            // the instruction of the parser that is being looked at
+    pub fresh: u64          // instructions from here on belong to the piece of code that nothing jumps into
+    pub shared: Vec<bool>   // the variables that functions made here use, too: anything may change them
+    pub hops: Vec<Hop>
+}
+
+/// What a function runs, and what it needs for that.
+priv struct Placed {
+    pub code: Vec<Inst>
+    pub from: Vec<u32>
+    pub size: u64
+    pub shares: bool
+}
+
+priv fn low(x: u64) -> u16 { (x & 0xffff).to_u16() }
+priv fn high(x: u64) -> u16 { ((x >> 16) & 0xffff).to_u16() }
+@inline
+priv fn wide(lo: u16, hi: u16) -> u64 { lo.to_u64() | (hi.to_u64() << 16) }
+
+/// Where a jump of the parser goes.
+priv fn goal_of(i: u64, off: i32) -> u64 { ((i + 1).to_i64() + off.to_i64()).to_u64() }
+
+/// `a and b` jumps over `b` with `a` still there, often just to be tested once more: `if a and b then`. Answers
+/// where it gets to in the end, and whether the value is used up on the way.
+priv fn far_goal(ops: [Op], i: u64) -> (u64, bool) {
+    let (to, falsy): (u64, bool) = match ops[i] {
+        .JumpIfFalseKeep(off) => (goal_of(i, off), true),
+        .JumpIfTrueKeep(off) => (goal_of(i, off), false),
+        _ => (i + 1, false),
+    }
+    for _ in 0..100 {
+        match ops[to] {
+            .JumpIfFalse(off) => return (if falsy { goal_of(to, off) } else { to + 1 }, true),
+            .JumpIfFalseKeep(off) => if falsy { to = goal_of(to, off) } else { return (to + 1, true) },
+            .JumpIfTrueKeep(off) => if falsy { return (to + 1, true) } else { to = goal_of(to, off) },
+            _ => break,
+        }
+    }
+    (to, false)
+}
+
+/// Whether something jumps to an instruction, and from where.
+@derive(Copy, Eq)
+priv enum Goal { No, Ahead, Loop }
+
+priv fn goals(ops: [Op]) -> Vec<Goal> {
+    let v: Vec<Goal> = Vec.filled(ops.len() + 1, .No)
+    for i in 0..ops.len() {
+        let to: u64 = match ops[i] {
+            .Jump(off) | .JumpIfFalse(off) => goal_of(i, off),
+            .ForPrep { off, .. } | .ForLoop { off, .. } | .TForLoop { off, .. } => goal_of(i, off),
+            .JumpIfFalseKeep(_) | .JumpIfTrueKeep(_) => { let (to, _) = far_goal(ops, i); to },
+            _ => continue,
+        }
+        if to <= i { v[to] = .Loop } else if v[to] == .No { v[to] = .Ahead }
+    }
+    v
+}
+
+priv fn Placer.put(mut p: Placer, op: Inst) {
+    p.code.push(op)
+    p.from.push(p.now)
+}
+
+/// The own place of the value `i`.
+priv fn Placer.home(p: Placer, i: u64) -> u16 { low(p.locals + i) }
+
+priv fn Placer.use_up_to(mut p: Placer, n: u64) { if n > p.most { p.most = n } }
+
+/// One more value, which the instruction to come leaves in its own place.
+priv fn Placer.push(mut p: Placer, item: Item) {
+    p.items.push(item)
+    p.use_up_to(p.items.len())
+}
+
+priv fn Placer.drop(mut p: Placer, n: u64) {
+    p.items.truncate(p.items.len().saturating_sub(n))
+    if p.settled > p.items.len() { p.settled = p.items.len() }
+}
+
+priv fn Placer.fetch(mut p: Placer, to: u16, item: Item) {
+    match item {
+        .Home => {},
+        .Local(s) => p.put(.Move { to, from: s }),
+        .Const(c) => p.put(.Const { to, lo: low(c.to_u64()), hi: high(c.to_u64()) }),
+        .Nil => p.put(.Nil(to)),
+        .True => p.put(.True(to)),
+        .False => p.put(.False(to)),
+    }
+}
+
+/// Puts the value `i` into its own place.
+priv fn Placer.settle(mut p: Placer, i: u64) {
+    if p.items[i] is .Home { return }
+    p.fetch(p.home(i), p.items[i])
+    p.items[i] = .Home
+}
+
+/// The same with all of them.
+priv fn Placer.settle_all(mut p: Placer) {
+    for i in p.settled..p.items.len() { p.settle(i) }
+    p.settled = p.items.len()
+}
+
+/// From here on the code can be reached another way, or be left: everything has to be where it belongs.
+priv fn Placer.tidy(mut p: Placer) {
+    p.settle_all()
+    p.pay()
+}
+
+priv fn Placer.pay(mut p: Placer) {
+    for o in p.owed { p.fetch(o.slot, o.item) }
+    p.owed.clear()
+}
+
+/// Where the value `i` can be read.
+priv fn Placer.reg(mut p: Placer, i: u64) -> u16 {
+    if p.items[i] is .Local(s) { return s }
+    p.settle(i)
+    p.home(i)
+}
+
+/// The number of the constant that the value `i` is, if an instruction has room for that.
+priv fn Placer.small_const(p: Placer, i: u64) -> Option<u16> {
+    if p.items[i] is .Const(c) && c < 65536 { .Some(c.to_u16()) } else { .None }
+}
+
+/// The variable `s` is about to change: whoever wanted its value takes it now.
+priv fn Placer.part_with(mut p: Placer, s: u16) {
+    for i in p.settled..p.items.len() { if p.items[i] is .Local(x) && x == s { p.settle(i) } }
+    let i: u64 = 0
+    while i < p.owed.len() {
+        let o = p.owed[i]
+        if o.slot == s { let _ = try p.owed.remove(i); continue }
+        if o.item is .Local(x) && x == s { p.fetch(o.slot, o.item); let _ = try p.owed.remove(i); continue }
+        i += 1
+    }
+}
+
+/// The value on top goes into the variable `s`.
+priv fn Placer.store(mut p: Placer, s: u16) {
+    let top = p.items.len() - 1
+    let item = p.items[top]
+    p.drop(1)
+    let n = p.code.len()
+    p.part_with(s)
+    if item is .Local(x) && x == s { return }
+    if item is .Home {
+        // The instruction that has just made the value can put it there at once.
+        if p.code.len() == n && n > p.fresh && aim(mut p.code[n - 1], p.home(top), s) { return }
+        p.put(.Move { to: s, from: p.home(top) })
+        return
+    }
+    if p.shared[s.to_u64()] { p.fetch(s, item); return }
+    if p.owed.len() >= 8 { p.pay() }
+    p.owed.push(Owed { slot: s, item })
+}
+
+/// Lets an instruction that leaves its result in `was` leave it in `to`.
+priv fn aim(mut op: Inst, was: u16, to: u16) -> bool {
+    let new: Inst = match op {
+        .Move { to: t, from } => if t == was { .Move { to, from } } else { return false },
+        .Const { to: t, lo, hi } => if t == was { .Const { to, lo, hi } } else { return false },
+        .Nil(t) => if t == was { .Nil(to) } else { return false },
+        .True(t) => if t == was { .True(to) } else { return false },
+        .False(t) => if t == was { .False(to) } else { return false },
+        .GetUpval { to: t, up } => if t == was { .GetUpval { to, up } } else { return false },
+        .GetGlobal { to: t, lo, hi } => if t == was { .GetGlobal { to, lo, hi } } else { return false },
+        .Get { to: t, of, key } => if t == was { .Get { to, of, key } } else { return false },
+        .GetK { to: t, of, key } => if t == was { .GetK { to, of, key } } else { return false },
+        .NewTable(t) => if t == was { .NewTable(to) } else { return false },
+        .Add { to: t, a, b } => if t == was { .Add { to, a, b } } else { return false },
+        .AddK { to: t, a, b } => if t == was { .AddK { to, a, b } } else { return false },
+        .Sub { to: t, a, b } => if t == was { .Sub { to, a, b } } else { return false },
+        .SubK { to: t, a, b } => if t == was { .SubK { to, a, b } } else { return false },
+        .Mul { to: t, a, b } => if t == was { .Mul { to, a, b } } else { return false },
+        .MulK { to: t, a, b } => if t == was { .MulK { to, a, b } } else { return false },
+        .Div { to: t, a, b } => if t == was { .Div { to, a, b } } else { return false },
+        .DivK { to: t, a, b } => if t == was { .DivK { to, a, b } } else { return false },
+        .Mod { to: t, a, b } => if t == was { .Mod { to, a, b } } else { return false },
+        .ModK { to: t, a, b } => if t == was { .ModK { to, a, b } } else { return false },
+        .Pow { to: t, a, b } => if t == was { .Pow { to, a, b } } else { return false },
+        .Concat { to: t, from, count } => if t == was { .Concat { to, from, count } } else { return false },
+        .Unm { to: t, from } => if t == was { .Unm { to, from } } else { return false },
+        .Not { to: t, from } => if t == was { .Not { to, from } } else { return false },
+        .Len { to: t, from } => if t == was { .Len { to, from } } else { return false },
+        .Eq { to: t, a, b } => if t == was { .Eq { to, a, b } } else { return false },
+        .Lt { to: t, a, b } => if t == was { .Lt { to, a, b } } else { return false },
+        .Le { to: t, a, b } => if t == was { .Le { to, a, b } } else { return false },
+        .Closure { to: t, lo, hi } => if t == was { .Closure { to, lo, hi } } else { return false },
+        _ => return false,
+    }
+    op = new
+    true
+}
+
+/// What the variable `s` holds, on top.
+priv fn Placer.load(mut p: Placer, s: u16) {
+    for o in p.owed { if o.slot == s { p.push(o.item); return } }
+    if p.shared[s.to_u64()] {
+        p.push(.Home)
+        p.put(.Move { to: p.home(p.items.len() - 1), from: s })
+    } else { p.push(.Local(s)) }
+}
+
+/// Where the variable `s` of an assignment can be read, which nobody needs after that.
+priv fn Placer.last_use(mut p: Placer, s: u16) -> u16 {
+    for i in 0..p.owed.len() {
+        if p.owed[i].slot != s { continue }
+        let item = p.owed[i].item
+        let _ = try p.owed.remove(i)
+        if item is .Local(x) { return x }
+        p.fetch(s, item)
+        return s
+    }
+    s
+}
+
+/// Takes `takes` values off and says where the one result goes.
+priv fn Placer.result(mut p: Placer, takes: u64) -> u16 {
+    p.drop(takes)
+    p.push(.Home)
+    p.home(p.items.len() - 1)
+}
+
+/// A jump away from here, taken or not.
+priv fn Placer.hop(mut p: Placer, op: Inst, goal: u64) {
+    p.hops.push(Hop { at: p.code.len(), goal })
+    p.put(op)
+}
+
+@derive(Copy, Eq)
+priv enum CmpOp { Eq, Lt, Le }
+
+/// The comparison `a op b` that is one with a jump, which happens if it comes out as `want`.
+priv fn near(op: CmpOp, want: bool, a: u16, b: u16) -> Inst {
+    match op {
+        .Eq => if want { .IfEq { a, b, off: 0 } } else { .IfNe { a, b, off: 0 } },
+        .Lt => if want { .IfLt { a, b, off: 0 } } else { .UnlessLt { a, b, off: 0 } },
+        .Le => if want { .IfLe { a, b, off: 0 } } else { .UnlessLe { a, b, off: 0 } },
+    }
+}
+
+/// The same with a constant on the right.
+priv fn near_right(op: CmpOp, want: bool, a: u16, k: u16) -> Inst {
+    match op {
+        .Eq => if want { .IfEqK { a, k, off: 0 } } else { .IfNeK { a, k, off: 0 } },
+        .Lt => if want { .IfLtK { a, k, off: 0 } } else { .UnlessLtK { a, k, off: 0 } },
+        .Le => if want { .IfLeK { a, k, off: 0 } } else { .UnlessLeK { a, k, off: 0 } },
+    }
+}
+
+/// The same with a constant on the left: `10 < x`.
+priv fn near_left(op: CmpOp, want: bool, k: u16, b: u16) -> Inst {
+    if op == .Lt { if want { .IfKLt { k, b, off: 0 } } else { .UnlessKLt { k, b, off: 0 } } }
+    else { if want { .IfKLe { k, b, off: 0 } } else { .UnlessKLe { k, b, off: 0 } } }
+}
+
+/// The jump at `i`, if it uses up the value it tests: where it goes, and whether it does so for a false value.
+priv fn plain_jump(ops: [Op], i: u64) -> Option<(u64, bool)> {
+    match ops[i] {
+        .JumpIfFalse(off) => .Some((goal_of(i, off), true)),
+        .JumpIfFalseKeep(_) => { let (to, used) = far_goal(ops, i); if used { .Some((to, true)) } else { .None } },
+        .JumpIfTrueKeep(_) => { let (to, used) = far_goal(ops, i); if used { .Some((to, false)) } else { .None } },
+        _ => .None,
+    }
+}
+
+/// `depth` of a jump's goal: how many values are there. Every way to it has to agree.
+priv fn note_depth(mut depth: Vec<u32>, goal: u64, n: u64) fails { LuaErr } {
+    if depth[goal] != EMPTY_SLOT && depth[goal].to_u64() != n { fail runtime_err("internal VM error: uneven stack") }
+    depth[goal] = n.to_u32()
+}
+
+/// Translates a function: `shared` has a true for every variable that functions made in it use.
+priv fn place_code(ops: [Op], lines: [u32], locals: u64, move shared: Vec<bool>, shares: bool) -> Placed fails { LuaErr } {
+    let n = ops.len()
+    let p = Placer { code: Vec.with_capacity(n), from: Vec.with_capacity(n), items: [], settled: 0, owed: [], locals, most: 0, now: 0, fresh: 0, shared: move shared, hops: [] }
+    let goal = goals(ops)
+    let depth: Vec<u32> = Vec.filled(n + 1, EMPTY_SLOT)
+    let begin: Vec<u32> = Vec.filled(n + 1, EMPTY_SLOT)
+    let near_ok = n <= MAX_NEAR
+    let dead = false // nothing gets here
+    let i: u64 = 0
+    while i < n {
+        if goal[i] != .No && !(dead && goal[i] == .Ahead && depth[i] == EMPTY_SLOT) {
+            if !dead { p.tidy(); note_depth(mut depth, i, p.items.len())? } else {
+                p.items.clear()
+                p.owed.clear()
+                // A loop is a statement of its own: nothing but variables there.
+                if depth[i] == EMPTY_SLOT { depth[i] = 0 }
+                for _ in 0..depth[i] { p.push(.Home) }
+                p.settled = p.items.len()
+                dead = false
+            }
+            begin[i] = p.code.len().to_u32()
+            p.fresh = p.code.len()
+        }
+        if dead { i += 1; continue }
+        p.now = i.to_u32()
+        let len = p.items.len()
+        match ops[i] {
+            .PushNil => p.push(.Nil),
+            .PushTrue => p.push(.True),
+            .PushFalse => p.push(.False),
+            .PushConst(c) => p.push(.Const(c)),
+            .Pop => p.drop(1),
+            .GetLocal(s) => p.load(s),
+            .SetLocal(s) => p.store(s),
+            .GetUpval(up) => p.put(.GetUpval { to: p.result(0), up }),
+            .SetUpval(up) => { let from = p.reg(len - 1); p.drop(1); p.put(.SetUpval { up, from }) },
+            .GetGlobal(c) => p.put(.GetGlobal { to: p.result(0), lo: low(c.to_u64()), hi: high(c.to_u64()) }),
+            .SetGlobal(c) => { let from = p.reg(len - 1); p.drop(1); p.put(.SetGlobal { from, lo: low(c.to_u64()), hi: high(c.to_u64()) }) },
+            .GetTable => {
+                let of = p.reg(len - 2)
+                if p.small_const(len - 1) is .Some(key) { p.put(.GetK { to: p.result(2), of, key }) } else {
+                    let key = p.reg(len - 1)
+                    p.put(.Get { to: p.result(2), of, key })
+                }
+            },
+            .GetField(c) => {
+                let of = p.reg(len - 1)
+                p.push(.Const(c))
+                if p.small_const(len) is .Some(key) { p.put(.GetK { to: p.result(2), of, key }) } else {
+                    let key = p.reg(len)
+                    p.put(.Get { to: p.result(2), of, key })
+                }
+            },
+            .SelfCall(c) => {
+                if c < 65536 {
+                    let of = p.reg(len - 1)
+                    let to = p.result(1)
+                    p.push(.Home)
+                    p.put(.Method { to, of, key: c.to_u16() })
+                } else {
+                    let of = p.reg(len - 1)
+                    let to = p.result(1)
+                    p.push(.Home)
+                    p.put(.Move { to: to + 1, from: of })
+                    p.push(.Const(c))
+                    p.settle(len + 1)
+                    p.put(.Get { to, of: to + 1, key: to + 2 })
+                    p.drop(1)
+                }
+            },
+            .SetTableSlots { tbl, key } => {
+                let from = p.reg(len - 1)
+                let of = p.last_use(tbl)
+                let small: Option<u16> = .None
+                for o in p.owed { if o.slot == key && o.item is .Const(c) && c < 65536 { small = .Some(c.to_u16()) } }
+                if small is .Some(k) {
+                    p.owed.retain { o => o.slot != key }
+                    p.put(.SetK { of, key: k, from })
+                } else { p.put(.Set { of, key: p.last_use(key), from }) }
+                p.drop(1)
+            },
+            .NewTable => p.put(.NewTable(p.result(0))),
+            .SetInit => {
+                let (of, key, from) = (p.reg(len - 3), p.reg(len - 2), p.reg(len - 1))
+                p.drop(2)
+                p.put(.Init { of, key, from })
+            },
+            .SetInitInt(at) => {
+                p.settle(len - 1)
+                p.drop(1)
+                p.put(.InitAt { of: p.home(len - 2), lo: low(at.to_u64()), hi: high(at.to_u64()) })
+            },
+            .SetInitOpen(at) => p.put(.InitOpen { of: p.home(len - 1), lo: low(at.to_u64()), hi: high(at.to_u64()) }),
+            .Arith(op) => {
+                let a = p.reg(len - 2)
+                if op != .Pow && p.small_const(len - 1) is .Some(b) {
+                    let to = p.result(2)
+                    p.put(match op {
+                        .Add => .AddK { to, a, b },
+                        .Sub => .SubK { to, a, b },
+                        .Mul => .MulK { to, a, b },
+                        .Div => .DivK { to, a, b },
+                        .Mod | .Pow => .ModK { to, a, b },
+                    })
+                } else {
+                    let b = p.reg(len - 1)
+                    let to = p.result(2)
+                    p.put(match op {
+                        .Add => .Add { to, a, b },
+                        .Sub => .Sub { to, a, b },
+                        .Mul => .Mul { to, a, b },
+                        .Div => .Div { to, a, b },
+                        .Mod => .Mod { to, a, b },
+                        .Pow => .Pow { to, a, b },
+                    })
+                }
+            },
+            .Concat => {
+                // `a .. b .. c` puts all of them together at once.
+                let count: u64 = 2
+                while count < len && i + 1 < n && goal[i + 1] == .No && ops[i + 1] is .Concat && lines[i + 1] == lines[i] { count += 1; i += 1 }
+                p.settle_all()
+                let from = p.home(len - count)
+                p.put(.Concat { to: p.result(count), from, count: low(count) })
+            },
+            .Unm => { let from = p.reg(len - 1); p.put(.Unm { to: p.result(1), from }) },
+            .Not => {
+                // `if not a` is a jump the other way round.
+                let j = i + 1
+                let turned = true
+                while j < n && goal[j] == .No && ops[j] is .Not { turned = !turned; j += 1 }
+                if j < n && goal[j] == .No && plain_jump(ops, j) is .Some((to, falsy)) {
+                    let from = p.reg(len - 1)
+                    p.drop(1)
+                    p.tidy()
+                    note_depth(mut depth, to, p.items.len())?
+                    p.hop(if falsy != turned { .IfNot { from, lo: 0, hi: 0 } } else { .If { from, lo: 0, hi: 0 } }, to)
+                    i = j + 1
+                    continue
+                }
+                let from = p.reg(len - 1)
+                p.put(.Not { to: p.result(1), from })
+            },
+            .Len => { let from = p.reg(len - 1); p.put(.Len { to: p.result(1), from }) },
+            .Eq | .Lt | .Le | .Gt | .Ge => {
+                // `a > b` is `b < a`.
+                let (op, l, r): (CmpOp, u64, u64) = match ops[i] {
+                    .Eq => (.Eq, len - 2, len - 1),
+                    .Lt => (.Lt, len - 2, len - 1),
+                    .Le => (.Le, len - 2, len - 1),
+                    .Gt => (.Lt, len - 1, len - 2),
+                    _ => (.Le, len - 1, len - 2),
+                }
+                let j = i + 1
+                let turned = false
+                while j < n && goal[j] == .No && ops[j] is .Not { turned = !turned; j += 1 }
+                if near_ok && j < n && goal[j] == .No && plain_jump(ops, j) is .Some((to, falsy)) {
+                    let want = falsy == turned
+                    if op == .Eq && p.items[l] is .Const(_) && !(p.items[r] is .Const(_)) { let t = l; l = r; r = t }
+                    let inst: Inst = if p.items[l] is .Const(_) && op != .Eq && p.small_const(l) is .Some(k) { near_left(op, want, k, p.reg(r)) } else {
+                        let a = p.reg(l)
+                        if p.small_const(r) is .Some(k) { near_right(op, want, a, k) } else { near(op, want, a, p.reg(r)) }
+                    }
+                    p.drop(2)
+                    p.tidy()
+                    note_depth(mut depth, to, p.items.len())?
+                    p.hop(inst, to)
+                    i = j + 1
+                    continue
+                }
+                let (a, b) = (p.reg(l), p.reg(r))
+                let to = p.result(2)
+                p.put(match op { .Eq => .Eq { to, a, b }, .Lt => .Lt { to, a, b }, .Le => .Le { to, a, b } })
+            },
+            .Jump(off) => {
+                p.tidy()
+                note_depth(mut depth, goal_of(i, off), len)?
+                p.hop(.Jump { lo: 0, hi: 0 }, goal_of(i, off))
+                dead = true
+            },
+            .JumpIfFalse | .JumpIfFalseKeep | .JumpIfTrueKeep => {
+                let item = p.items[len - 1]
+                if plain_jump(ops, i) is .Some((to, falsy)) {
+                    let known: Option<bool> = match item { .Const(_) | .True => .Some(!falsy), .Nil | .False => .Some(falsy), _ => .None }
+                    let from: u16 = if known.is_none() { p.reg(len - 1) } else { 0 }
+                    p.drop(1)
+                    if known is .Some(jumps) && !jumps { i += 1; continue }
+                    p.tidy()
+                    note_depth(mut depth, to, p.items.len())?
+                    if known.is_some() { p.hop(.Jump { lo: 0, hi: 0 }, to); dead = true } else {
+                        p.hop(if falsy { .IfNot { from, lo: 0, hi: 0 } } else { .If { from, lo: 0, hi: 0 } }, to)
+                    }
+                } else {
+                    let (to, _) = far_goal(ops, i)
+                    p.tidy()
+                    note_depth(mut depth, to, len)?
+                    let from = p.home(len - 1)
+                    p.hop(if ops[i] is .JumpIfFalseKeep(_) { .IfNot { from, lo: 0, hi: 0 } } else { .If { from, lo: 0, hi: 0 } }, to)
+                    p.drop(1)
+                }
+            },
+            .Call { argc, retc } => {
+                p.settle_all()
+                p.drop(argc.to_u64() + 1)
+                p.put(.Call { at: p.home(p.items.len()), argc, retc })
+                p.take(retc)
+            },
+            .CallOpen { fixed, retc } => {
+                p.settle_all()
+                p.drop(fixed.to_u64() + 1)
+                p.put(.CallOpen { at: p.home(p.items.len()), fixed, retc })
+                p.take(retc)
+            },
+            .TailCall(argc) => { p.settle_all(); p.put(.TailCall { at: p.home(len - argc.to_u64() - 1), argc }); dead = true },
+            .TailCallOpen(fixed) => { p.settle_all(); p.put(.TailCallOpen { at: p.home(len - fixed.to_u64() - 1), fixed }); dead = true },
+            .Return(count) => {
+                let from: u16 = if count == 0 { 0 } else if count == 1 { p.reg(len - 1) } else { p.settle_all(); p.home(len - count.to_u64()) }
+                p.put(.Return { from, count })
+                dead = true
+            },
+            .ReturnOpen(fixed) => { p.settle_all(); p.put(.ReturnOpen { from: p.home(len - fixed.to_u64()), fixed }); dead = true },
+            .Vararg(retc) => { p.settle_all(); p.put(.Vararg { to: p.home(len), retc }); p.take(retc) },
+            .Closure(sub) => p.put(.Closure { to: p.result(0), lo: low(sub.to_u64()), hi: high(sub.to_u64()) }),
+            // Only variables that are shared have to be parted from the functions that share them.
+            .CloseUpvals(slot) => if shares { p.put(.CloseUpvals(slot)) },
+            .ForPrep { base, off } => { p.tidy(); note_depth(mut depth, goal_of(i, off), len)?; p.hop(.ForPrep { at: base, lo: 0, hi: 0 }, goal_of(i, off)) },
+            .ForLoop { base, off } => { p.tidy(); note_depth(mut depth, goal_of(i, off), len)?; p.hop(.ForLoop { at: base, lo: 0, hi: 0 }, goal_of(i, off)) },
+            .TForCall { base, nvars } => { p.tidy(); p.put(.TForCall { at: base, vars: nvars }) },
+            .TForLoop { base, off } => { p.tidy(); note_depth(mut depth, goal_of(i, off), len)?; p.hop(.TForLoop { at: base, lo: 0, hi: 0 }, goal_of(i, off)) },
+            .CoEnd => { p.put(.CoEnd); dead = true },
+        }
+        i += 1
+    }
+    // Two more for the method with a far constant.
+    let size = locals + p.most + 2
+    if size > 65535 { fail LuaErr { kind: .Syntax, msg: "function or expression too complex" } }
+    if !dead { fail runtime_err("internal VM error: code without an end") }
+    for h in p.hops {
+        if begin[h.goal] == EMPTY_SLOT { fail runtime_err("internal VM error: jump to nowhere") }
+        let to = begin[h.goal].to_u64()
+        point(mut p.code[h.at], h.at, to)?
+    }
+    Placed { code: p.code, from: p.from, size, shares }
+}
+
+/// So many results a call leaves on top; none that count if nobody knows how many.
+priv fn Placer.take(mut p: Placer, retc: u16) {
+    for _ in 1..retc { p.push(.Home) }
+    p.settled = p.items.len()
+}
+
+/// Fills in where a jump goes.
+priv fn point(mut op: Inst, at: u64, to: u64) fails { LuaErr } {
+    let (lo, hi) = (low(to), high(to))
+    let far = to.to_i64() - (at.to_i64() + 1)
+    if !(op is .Jump | .If | .IfNot | .ForPrep | .ForLoop | .TForLoop) && (far > 32767 || far < -32768) { fail runtime_err("internal VM error: jump too far") }
+    let off = far.to_i16()
+    op = match op {
+        .Jump => .Jump { lo, hi },
+        .If { from, .. } => .If { from, lo, hi },
+        .IfNot { from, .. } => .IfNot { from, lo, hi },
+        .ForPrep { at: r, .. } => .ForPrep { at: r, lo, hi },
+        .ForLoop { at: r, .. } => .ForLoop { at: r, lo, hi },
+        .TForLoop { at: r, .. } => .TForLoop { at: r, lo, hi },
+        .IfEq { a, b, .. } => .IfEq { a, b, off },
+        .IfNe { a, b, .. } => .IfNe { a, b, off },
+        .IfEqK { a, k, .. } => .IfEqK { a, k, off },
+        .IfNeK { a, k, .. } => .IfNeK { a, k, off },
+        .IfLt { a, b, .. } => .IfLt { a, b, off },
+        .UnlessLt { a, b, .. } => .UnlessLt { a, b, off },
+        .IfLtK { a, k, .. } => .IfLtK { a, k, off },
+        .UnlessLtK { a, k, .. } => .UnlessLtK { a, k, off },
+        .IfKLt { k, b, .. } => .IfKLt { k, b, off },
+        .UnlessKLt { k, b, .. } => .UnlessKLt { k, b, off },
+        .IfLe { a, b, .. } => .IfLe { a, b, off },
+        .UnlessLe { a, b, .. } => .UnlessLe { a, b, off },
+        .IfLeK { a, k, .. } => .IfLeK { a, k, off },
+        .UnlessLeK { a, k, .. } => .UnlessLeK { a, k, off },
+        .IfKLe { k, b, .. } => .IfKLe { k, b, off },
+        .UnlessKLe { k, b, .. } => .UnlessKLe { k, b, off },
+        _ => fail runtime_err("internal VM error: not a jump"),
+    }
+}

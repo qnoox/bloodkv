@@ -2,7 +2,7 @@
 """Cluster mode: who serves a slot, what the others say, and what becomes of clients and keys when a slot moves."""
 import json, os, shutil, signal, socket, ssl as tls, subprocess, tempfile, threading, time, urllib.error, urllib.request
 from contextlib import contextmanager
-from rig import BIN, P256, WINDOWS, Err, digest, eq, fails, freeze, main, openssl, until
+from rig import BIN, P256, WINDOWS, Err, ask_to_stop, digest, eq, fails, freeze, main, openssl, until
 from fleet import SLOTS, Conn, Member, form, free_port, settled, slot  # noqa
 
 NO_SIX = False
@@ -38,7 +38,7 @@ def one(*args, slots=True):
 
 def restart(m, *args):
     """Stops it as an administrator would, and starts it again with other settings."""
-    m.p.terminate(); eq(m.p.wait(20), 0)
+    ask_to_stop(m.p); eq(m.p.wait(20), 0)
     if args: m.args = [str(x) for x in args]
     m.start()
 
@@ -179,6 +179,26 @@ def test_migrate_says_what_is_wrong():
         # Passwords are nobody's business.
         x.call("CONFIG", "SET", "slowlog-log-slower-than", 0); go("AUTH", "secret"); go("AUTH2", "default", "secret")
         assert "secret" not in str(x.call("SLOWLOG", "GET", 10)) and "redacted" in str(x.call("SLOWLOG", "GET", 10))
+
+
+def test_a_large_value_goes_out_bit_by_bit():
+    """The network takes only a part of it at once. The rest has to follow, and whoever stops reading must not hold up everybody else."""
+    with one() as a, one() as b, socket.socket() as l:
+        x = a.conn(); x.s.settimeout(30)
+        big = os.urandom(24 << 20); x.call("SET", "k", big)
+        l.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); l.bind(("127.0.0.1", 0)); l.listen(2)
+        said = []
+        def slow():
+            c = l.accept()[0]; time.sleep(0.3); end = b""
+            while not end.endswith(b"REPLACE\r\n"): d = c.recv(1 << 20); said.append(len(d)); end = (end + d)[-9:]
+            c.sendall(b"+OK\r\n"); said.append(c)
+        t = threading.Thread(target=slow, daemon=True); t.start()
+        eq(x.call("MIGRATE", "127.0.0.1", l.getsockname()[1], "k", 0, 5000, "COPY", "REPLACE"), "OK"); t.join()
+        said.pop().close(); assert sum(said) > len(big), sum(said)
+        with socket.socket() as deaf:
+            deaf.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096); deaf.bind(("127.0.0.1", 0)); deaf.listen(2)
+            t = time.time(); fails(x.call("MIGRATE", "127.0.0.1", deaf.getsockname()[1], "k", 0, 700), "IOERR"); assert 0.6 < time.time() - t < 10, time.time() - t
+        eq(x.call("MIGRATE", "127.0.0.1", b.port, "k", 0, 5000), "OK"); eq(x.call("EXISTS", "k"), 0); eq(b.call("GET", "k"), big)
 
 
 def test_a_key_stays_when_the_other_server_falls_silent():
@@ -550,6 +570,9 @@ def test_a_file_that_cannot_be_written():
         # With best-effort, it goes on as if nothing were.
         eq(c.call("CONFIG", "SET", "cluster-config-save-behavior", "best-effort"), "OK")
         in_the_way(c)
+        # `a` and `c` had taken the same epoch, one without a vote and one with. If `c` had to give way, `b` has to know first, or
+        # it takes the same one again.
+        until(lambda: b.nodes()[c.id()]["epoch"] == c.nodes()[c.id()]["epoch"], 10)
         eq(str(b.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); until(lambda: c.nodes()[b.id()]["epoch"] == b.nodes()[b.id()]["epoch"], 10)
         eq(str(c.call("CLUSTER", "BUMPEPOCH"))[:6], "BUMPED"); epoch = c.info("cluster_my_epoch")
         until(lambda: b.nodes()[c.id()]["epoch"] == int(epoch), 10); os.rmdir(c.dir + "/nodes.conf")

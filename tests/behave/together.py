@@ -76,6 +76,24 @@ def test_a_word_about_copies_holds_for_a_whole_script_or_transaction(r):
         r.call("CLIENT", "TRACKING", "OFF")
 
 
+def test_notes_to_itself_come_when_the_protocol_changed_along_with_it(r):
+    other = beside(r)
+    me = r.call("CLIENT", "ID")
+    for mode in [], ["BCAST"]:
+        r.call("HELLO", 2)
+        r.many([["HELLO", 3], ["CLIENT", "TRACKING", "ON", "REDIRECT", me, *mode], ["GET", "a"]])
+        other.call("SET", "a", 1)
+        eq(heard(r, 1), [[b"invalidate", [b"a"]]])
+        r.call("CLIENT", "TRACKING", "OFF")
+
+
+def test_an_error_names_the_first_prefix_in_the_way(r):
+    r.call("CLIENT", "TRACKING", "ON", "BCAST", "PREFIX", "sb", "PREFIX", "sa")
+    for ask, name in (["s"], "existing prefix 'sa'"), (["x", "xy", "s"], "another provided prefix 'xy'"), (["s", "x", "xy"], "existing prefix 'sa'"):
+        eq(name in str(r.call("CLIENT", "TRACKING", "ON", "BCAST", *[w for p in ask for w in ("PREFIX", p)])), True)
+    r.call("CLIENT", "TRACKING", "OFF")
+
+
 def test_everything_goes_in_a_transaction_that_changes_the_protocol(r):
     r.call("CLIENT", "TRACKING", "ON")
     r.call("MULTI"); r.call("FLUSHDB"); r.call("HELLO", 3)
@@ -94,6 +112,16 @@ def test_subscriptions_follow_the_protocol(r):
     r.call("UNSUBSCRIBE")
 
 
+def test_what_was_published_before_the_protocol_changed_comes_in_the_old_one(r):
+    r.call("CONFIG", "SET", "notify-keyspace-events", "K$")
+    r.call("HELLO", 3); r.call("SUBSCRIBE", "news"); r.call("SSUBSCRIBE", "part"); r.call("PSUBSCRIBE", "__keyspace@0__:*")
+    inside(r, ["PUBLISH", "news", "1"], ["SPUBLISH", "part", "2"], ["SET", "k", 3], ["HELLO", 2], ["PUBLISH", "news", "4"], ["SET", "k", 5], ["HELLO", 3], ["PUBLISH", "news", "6"])
+    eq([(type(m), m[-1]) for m in heard(r, 6)], [(Push, b"1"), (Push, b"2"), (Push, b"set"), (list, b"4"), (list, b"set"), (Push, b"6")])
+    r.call("PUBLISH", "news", "7")
+    eq([type(m) for m in heard(r, 1)], [Push])
+    r.call("UNSUBSCRIBE"); r.call("SUNSUBSCRIBE"); r.call("PUNSUBSCRIBE"); r.call("HELLO", 2); r.call("CONFIG", "SET", "notify-keyspace-events", "")
+
+
 def test_events_come_in_the_order_of_what_happened(r):
     ear = beside(r)
     r.call("CONFIG", "SET", "notify-keyspace-events", "EA")
@@ -106,6 +134,42 @@ def test_events_come_in_the_order_of_what_happened(r):
     r.call("LMOVE", "from", "to", "LEFT", "RIGHT")
     eq([m[2].split(b":")[1] for m in heard(ear, 4)], [b"rpush", b"rpush", b"lpop", b"del"])
     r.call("CONFIG", "SET", "notify-keyspace-events", "")
+
+
+def test_who_waits_for_streams_hears_of_a_wrong_key_when_another_is_new_or_gets_something(r):
+    w = beside(r)
+    waits = lambda: b"blocked_clients:1" in r.call("INFO", "clients")
+    wrong = "WRONGTYPE Operation against a key holding the wrong kind of value"
+    def wait(*first):
+        r.call("DEL", "s1", "s2")
+        for c in first: r.call(*c)
+        w.send("XREAD", "BLOCK", 0, "STREAMS", "s1", "s2", "$", "$")
+        until(waits)
+        r.call("SET", "s1", "no stream")
+    there = ["XADD", "s2", "1-1", "f", "v"], ["XADD", "s2", "1-2", "f", "v"], ["XGROUP", "CREATE", "s2", "g", "0"], ["XREADGROUP", "GROUP", "g", "a", "COUNT", 1, "STREAMS", "s2", ">"]
+    # Only touched.
+    wait(*there)
+    for c in (["XGROUP", "CREATECONSUMER", "s2", "g", "b"], ["XREADGROUP", "GROUP", "g", "c", "STREAMS", "s2", ">"], ["XACK", "s2", "g", "1-1"], ["XCLAIM", "s2", "g", "d", 0, "1-2"], ["XGROUP", "CREATE", "s2", "h", "$"], ["XGROUP", "SETID", "s2", "g", "0"],
+              ["XGROUP", "DELCONSUMER", "s2", "g", "a"], ["EXPIRE", "s2", 1000], ["PERSIST", "s2"], ["XDEL", "s2", "1-1"], ["XTRIM", "s2", "MAXLEN", 0], ["XSETID", "s2", "3-3"], ["SET", "s1", "still none"]):
+        r.call(*c)
+        eq((c, waits()), (c, True))
+    r.call("XADD", "s2", "4-4", "f", "v")
+    eq(str(w.read()), wrong)
+    for first, c in ((there, ["XGROUP", "DESTROY", "s2", "g"]), ((), ["XGROUP", "CREATE", "s2", "g", "$", "MKSTREAM"]), ((), ["XADD", "s2", "1-1", "f", "v"]), ((), ["EVAL", "redis.call('XGROUP', 'CREATE', KEYS[1], 'g', '$', 'MKSTREAM'); redis.call('EXPIRE', KEYS[1], 1000)", 1, "s2"])):
+        wait(*first); r.call(*c)
+        eq((c, str(w.read())), (c, wrong))
+    # Without one that is no stream it goes on as ever.
+    wait(*there); r.call("DEL", "s1"); r.call("XGROUP", "DESTROY", "s2", "g"); r.call("XADD", "s2", "4-4", "f", "w")
+    eq(w.read(), [[b"s2", [[b"4-4", [b"f", b"w"]]]]])
+
+
+def test_who_had_no_copies_hears_nothing_of_a_flush_in_the_same_transaction(r):
+    r.call("HELLO", 3)
+    inside(r, ["FLUSHDB"], ["CLIENT", "TRACKING", "ON"])
+    eq(r.call("PING"), "PONG")
+    inside(r, ["CLIENT", "TRACKING", "OFF"], ["CLIENT", "TRACKING", "ON"], ["FLUSHDB"], ["PING"])
+    eq(heard(r, 1), [[b"invalidate", None]])
+    r.call("CLIENT", "TRACKING", "OFF")
 
 
 def test_the_first_list_named_is_served_first(r):

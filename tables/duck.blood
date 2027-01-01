@@ -8,17 +8,17 @@ pub fn duck_sheets(file: u64, o: Options) -> Vec<Sheet> needs { Files } fails { 
     let v: Vec<Sheet> = []
     for t in dk_tables(mut f)? {
         let s = t.sheet.clone()
-        if s.sql.is_empty() { s.rows = dk_left(mut f, t) catch { Trouble { msg: _ } => .None } }
+        if s.sql.is_empty() { s.rows = dk_left(mut f, t, mut s.told) catch { Trouble { msg: _ } => .None } }
         v.push(move s)
     }
     v
 }
 
-/// The number of rows that are not deleted.
-fn dk_left(mut f: DkFile, t: DkTable) -> Option<u64> needs { Files } fails { Trouble } {
+/// The number of rows that are not deleted, and what is told about the columns.
+fn dk_left(mut f: DkFile, t: DkTable, mut told: Vec<Told>) -> Option<u64> needs { Files } fails { Trouble } {
     let spots: Vec<DkSpot> = []
     let n: u64 = 0
-    for g in dk_groups(mut f, t, mut spots)? { n += g.rows - dk_count(dk_gone(mut f, g)?, g.rows) }
+    for g in dk_groups(mut f, t, mut spots, mut told)? { n += g.rows - dk_count(dk_gone(mut f, g)?, g.rows) }
     .Some(n)
 }
 
@@ -35,7 +35,15 @@ pub struct DuckReader {
     cols: Vec<DkCol> = []
     gone: Vec<u64> = []         // a bit for each deleted row
     out: Vec<bool> = []         // whether nobody wants any of 2048 rows
+    places: bool = false        // two more columns can be asked for, see `DuckReader.with_places`
+    base: u64 = 0               // the place of the first row of the part
+    which: Vec<u64> = []        // which of the columns that are wanted each of `cols` is
 }
+
+/// From now on, the column behind the last is the place of a row in the table, which it keeps while the file is not
+/// changed: each part begins at a multiple of 2048. The one after it says whether the row is deleted, and whoever asks
+/// for that gets all rows.
+pub fn DuckReader.with_places(mut r: DuckReader) { r.places = true }
 
 /// Reads the table `sheet`, one of those from `duck_sheets`.
 pub fn DuckReader.open(file: u64, sheet: Sheet, o: Options) -> DuckReader needs { Files } fails { Trouble } {
@@ -46,7 +54,7 @@ pub fn DuckReader.open(file: u64, sheet: Sheet, o: Options) -> DuckReader needs 
         if all[i].sheet.name != sheet.name || all[i].sheet.schema != sheet.schema { continue }
         if !all[i].sheet.sql.is_empty() { fail Trouble { msg: "${sheet.name} is a view: it has no rows of its own" } }
         let spots: Vec<DkSpot> = []
-        let groups = dk_groups(mut f, all[i], mut spots)?
+        let groups = dk_groups(mut f, all[i], mut spots, mut [])?
         return DuckReader { fields: all[i].sheet.fields.clone(), parts: groups.len(), f: move f, plans: std.mem.take(mut all[i].plans), groups: move groups, spots: move spots }
     }
     fail Trouble { msg: "the DuckDB file has no table ${sheet.name} in schema ${sheet.schema}" }
@@ -61,7 +69,13 @@ fn DuckReader.begin(mut r: DuckReader, want: [u64], limits: [Limit]) needs { Fil
     let (rows, first) = (g.rows, g.first)
     r.gone = dk_gone(mut r.f, g)?
     r.cols.clear()
-    for i in want {
+    r.which.clear()
+    r.base = 0
+    for k in 0..r.part { r.base += (r.groups[k].rows + ROWS - 1) / ROWS * ROWS }
+    for j in 0..want.len() {
+        let i = want[j]
+        if r.places && i >= r.plans.len() { continue }
+        r.which.push(j)
         if r.plans[i].closed() is .Some(x) { fail Trouble { msg: "column ${r.fields[i].name} has type $x: that cannot be read" } }
         let c = dk_col(mut r.f, r.plans[i], r.spots[first + i], rows)?
         r.cols.push(move c)
@@ -73,7 +87,7 @@ fn DuckReader.begin(mut r: DuckReader, want: [u64], limits: [Limit]) needs { Fil
     for l in limits {
         if r.plans[l.col].closed().is_some() { continue }
         let known = false
-        for i in 0..want.len() { if want[i] == l.col { known = true; dk_outside(r.cols[i], l, mut r.out); break } }
+        for i in 0..r.cols.len() { if want[r.which[i]] == l.col { known = true; dk_outside(r.cols[i], l, mut r.out); break } }
         if !known { dk_outside(dk_col(mut r.f, r.plans[l.col], r.spots[first + l.col], rows)?, l, mut r.out) }
     }
     r.ready = r.part
@@ -105,12 +119,17 @@ pub fn DuckReader.next(mut r: DuckReader, want: [u64], limits: [Limit], mut b: B
         if r.out[i] { continue }
         let dead = i * 32 < r.gone.len()
         let left: Vec<u32> = []
+        if r.places && want.any({ w => w > r.plans.len() }) { dead = false }
         if dead {
             for j in 0..n { if (r.gone[i * 32 + j / 64] >> (j & 63).to_u32()) & 1 == 0 { left.push(j.to_u32()) } }
             if left.len() == 0 { continue }
             dead = left.len() < n
         }
-        for j in 0..r.cols.len() { r.cols[j].at = at; dk_read(mut r.f, mut r.cols[j], n, mut b.cols[j])? }
+        for j in 0..r.cols.len() { r.cols[j].at = at; dk_read(mut r.f, mut r.cols[j], n, mut b.cols[r.which[j]])? }
+        if r.places { for k in 0..want.len() {
+            if want[k] == r.plans.len() { for j in 0..n { b.cols[k].push_int((r.base + at + j).to_i64()) } }
+            if want[k] > r.plans.len() { for j in 0..n { let w = i * 32 + j / 64; b.cols[k].push_int(if w < r.gone.len() { ((r.gone[w] >> (j & 63).to_u32()) & 1).to_i64() } else { 0 }) } }
+        } }
         b.n = n
         if dead { b = b.pick(left) }
         return true
@@ -132,7 +151,7 @@ pub struct DuckWriter {
 }
 
 /// A table that is complete, or a view.
-struct DkMade { sheet: Sheet, plans: Vec<DkPlan> = [], spot: DkSpot = DkSpot { piece: 0, skip: 0 }, rows: u64 = 0 }
+struct DkMade { sheet: Sheet, plans: Vec<DkPlan> = [], full: Vec<bool> = [], spot: DkSpot = DkSpot { piece: 0, skip: 0 }, rows: u64 = 0 }
 
 pub fn DuckWriter.open(file: u64, o: Options) -> DuckWriter needs { Files } fails { Trouble } {
     o.only("DuckDB", [])?
@@ -295,14 +314,18 @@ fn dk_push_table(mut o: std.bytes.Bytes, m: DkMade) {
         dk_end(mut o)
     }
     dk_end(mut o)
+    // Which columns always have a value.
+    let n: u64 = 0
+    for x in m.full { if x { n += 1 } }
+    if n > 0 { dk_id(mut o, 202); dk_num(mut o, n) }
+    for i in 0..m.full.len() { if m.full[i] { o.push_byte(1); dk_id(mut o, 100); dk_num(mut o, 1); dk_id(mut o, 200); dk_num(mut o, i); dk_end(mut o) } }
     dk_end(mut o)
     dk_id(mut o, 101)
     m.spot.push(mut o)
     dk_id(mut o, 102)
     dk_num(mut o, m.rows)
+    // No indexes. Newer versions have them in a field of their own, and 0.9 does not take that one, not even empty.
     dk_id(mut o, 103)
-    dk_num(mut o, 0)
-    dk_id(mut o, 104)
     dk_num(mut o, 0)
     dk_end(mut o)
 }

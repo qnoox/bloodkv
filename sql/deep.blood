@@ -1,0 +1,104 @@
+/// How deep SQL may be nested. Whatever is behind a query calls itself for each level: reading, planning, running, and forgetting it again. A
+/// thread has only so much stack for that, and one that runs out of it takes the whole program with it. So what is too deep is refused before.
+///
+/// A text can be deep by itself, which `parse` limits. But a short one can become deep, too: with views and macros that use others, or when each
+/// step of a WITH is done where the next one reads it.
+namespace sql
+
+/// What one step of a plan takes of the stack: 8 KB at most, in all that is done with it, and as much again for other compilers and processors.
+const STEP: u64 = 16 << 10
+/// The same for one level of an expression or a tenth of a query, while it is read. There may be 1000 of them.
+const LEVEL: u64 = 22 << 10
+const LEVELS: u64 = 1000
+/// How deep an expression can be after columns and macros have been replaced by what they stand for. It is worked out by threads with 8 MB.
+const DEEP_X: u64 = 1000
+/// And how many parts it can have, if that made it larger.
+const LARGE_X: u64 = 10_000
+/// How much of conditions is moved down through a plan.
+const MOST_MOVED: u64 = 500_000
+/// A pipe with more steps than this is cut in two, for the same threads.
+const LONG_PIPE: u64 = 100
+
+/// Says how much stack there is for questions. Without that, the height of a plan is not looked at.
+pub fn Base.stack(mut b: Base, bytes: u64) {
+    b.levels = std.num.min(LEVELS, bytes / 4 * 3 / LEVEL)
+    b.steps = (bytes - b.levels * LEVEL) / STEP
+}
+/// Whether the statements so far went so deep that their thread may still hold megabytes for its stack. It gives them back when it ends.
+pub fn Base.went_deep(b: Base) -> bool { b.deepest > 4 << 20 }
+
+fn too_high() -> tables.Trouble { no("Binder Error: Max expression depth limit of 1000 exceeded. Use \"SET max_expression_depth TO x\" to increase the maximum expression depth.") }
+
+/// Whether the last text was refused because there is too little stack for it here. That is found out before anything is done.
+pub fn Base.wants_stack(b: Base) -> bool { b.short }
+fn Base.no_stack(mut b: Base) -> tables.Trouble { b.short = true; too_high() }
+
+/// `n` levels further down.
+fn Base.down(mut b: Base, n: u64) fails { tables.Trouble } {
+    b.w.deep += n
+    if b.w.deep > b.levels { fail b.no_stack() }
+    b.deepest = std.num.max(b.deepest, b.w.deep * LEVEL)
+}
+
+/// A macro or a view is used. Two that use each other twice double what there is to do each time, so there is an end to that.
+fn Base.used_once_more(mut b: Base) needs { Data } fails { tables.Trouble } {
+    b.w.uses += 1
+    if b.w.uses > 50_000 + 4 * b.w.length { fail too_high() }
+    alive()?
+}
+
+/// Refuses a plan that is too high for the stack.
+fn Base.bounded(mut b: Base, p: Plan) fails { tables.Trouble } {
+    let n = p.height()
+    b.deepest = std.num.max(b.deepest, n * STEP)
+    if n > b.steps { fail b.no_stack() }
+}
+/// How many steps lie on top of each other, also when what WITH has made is done where it is read.
+fn Plan.height(p: Plan) -> u64 {
+    let most: u64 = 0
+    let all: u64 = 0
+    for k in p.kids { let n = k.height(); all += n; if n > most { most = n } }
+    1 + if p.op == .With && !p.deep { all } else { most }
+}
+
+/// Whether an expression has at most `left` levels, and all of its parts together are not more than `many`.
+fn X.fits(x: X, left: u64, mut many: u64) -> bool {
+    if left == 0 || many == 0 { return false }
+    many -= 1
+    for k in x.kids { if !k.fits(left - 1, mut many) { return false } }
+    for k in x.body { if !k.fits(left - 1, mut many) { return false } }
+    true
+}
+fn X.parts(x: X) -> u64 { let n: u64 = 1; for k in x.kids { n += k.parts() }; for k in x.body { n += k.parts() }; n }
+
+/// What `x` is when the columns in `map` are replaced by what they stand for. Nothing, if it becomes too large by that: x + x of x + x of x + x ...
+/// doubles with each step.
+@inline(never)
+fn X.replaced(x: X, map: [(u32, X)]) -> Option<X> {
+    let y = x.clone()
+    y.put(map)
+    let many = std.num.max(LARGE_X, x.parts())
+    if y.fits(DEEP_X, mut many) { .Some(move y) } else { .None }
+}
+/// Does that with conditions on their way down. Those that would become too large are `stay`, and are done above. So are all, once that has been
+/// more work than it can be worth: with n steps that have a condition each, all of them take n * n * n.
+@inline(never)
+fn Base.sent_down(mut b: Base, move go: Vec<X>, map: [(u32, X)], mut stay: Vec<X>) -> Vec<X> {
+    let plain = map.all({ m => m.1.op == .Col || m.1.op == .Const })
+    let v: Vec<X> = []
+    for x in move go {
+        if plain { x.put(map); v.push(move x); continue }
+        b.w.moved += x.parts()
+        if b.w.moved > MOST_MOVED { stay.push(move x); continue }
+        match x.replaced(map) { .Some(y) => v.push(move y), .None => stay.push(move x) }
+    }
+    v
+}
+
+/// Types in types: a list of lists of lists ...
+fn type_fits(t: tables.Type, left: u64) -> bool { left > 0 && t.kids.all({ k => type_fits(k.type, left - 1) }) }
+
+/// How many calls lie on top of each other when a batch goes through.
+fn Pipe.length(p: Pipe) -> u64 { let n: u64 = 0; for q in p.pipes { n = std.num.max(n, q.length() + 1) }; n + p.steps.len() }
+/// The same rows from a pipe that is not too long for one more step.
+fn Job.short(mut j: Job, move p: Pipe, types: [tables.Type]) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } { if p.length() < LONG_PIPE { p } else { j.gathered(move p, types)? } }

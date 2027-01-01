@@ -7,8 +7,8 @@ flowchart TB
     R["Redis clients"] ~~~ H["HTTP, SSE"] ~~~ M["MCP"] ~~~ D["dashboard"]
   end
   port --> T["one thread per core<br/>io_uring or epoll"]
-  C["C, Python, ..."] --> E1["embed"]
-  W["browsers, edge"] --> W1["wasm"]
+  C["C, Python, ..."] --> E1["embed, embedsql"]
+  W["browsers, edge"] --> W1["wasm, wasmsql"]
   T --> E
   E1 --> O["home"] --> P["pocket"] --> E
   W1 --> O
@@ -28,8 +28,10 @@ flowchart TB
 | [`cluster/`](../cluster) | Who has which slot, who is gone, who takes over, and what the servers of a cluster tell each other | nothing |
 | [`tables/`](../tables), [`sql/`](../sql) | Files as tables, and SQL | nothing |
 | [`desk/`](../desk) | SQL over files that lie somewhere, for the server and for [`page/`](../page), the module in the browser | files |
+| [`live/`](../live) | Keys as tables, for the server and the library | files, clock |
 | [`server/`](../server) | Connections, protocols, users, scripts, the command line | what a server needs |
 | [`embed/`](../embed), [`wasm/`](../wasm) | The engine as a library | files and clock; files, but only in memory |
+| [`embedsql/`](../embedsql), [`wasmsql/`](../wasmsql) | SQL as a library next to it | the same |
 
 These limits are not a convention. The compiler refuses code in `engine` that would open a file.
 
@@ -49,7 +51,7 @@ Each shard writes what changed into a buffer of its own, while the command still
 
 With `appendfsync always`, replies wait until their frame is synced. All clients that wrote meanwhile share the same sync, so it costs a client some latency but the server little throughput. Whoever reads waits, too, if what they read has just changed: every shard knows the frame of its newest change. So nobody ever sees something that a power cut can take back, and reads of other shards go on at full speed. Messages about a change (`PUBLISH` after a write, keyspace events) wait in the same way.
 
-The log holds commands together with the time they ran at. Nothing in the engine depends on anything but its input and that time, so replaying the log gives the same state, down to stream ids and lock tokens. This is what makes the past readable: `ASOF` loads the keys in question from the last snapshot before the moment and replays the log up to it.
+The log holds commands together with the time they ran at. Nothing in the engine depends on anything but its input and that time, so replaying the log gives the same state, down to stream ids and lock tokens. This is what makes the past readable: `ASOF` loads the keys in question from the last snapshot before the moment and replays the log up to it. The [id of a change](time-travel.md#two-changes-in-one-millisecond) is not in the files: its number is how many changes of the same millisecond come before it in the log, and is counted when somebody asks (`store/ids.blood`).
 
 **Snapshots** need no `fork` and no spare memory for one. One begins at a frame boundary and walks through the keys in small steps. A write to a key that has not been visited yet puts the old value aside first. What comes out is exactly the state at the boundary.
 

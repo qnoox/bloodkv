@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Questions in SQL: about live keys, files, folders and buckets; what a server allows, and what `bloodkv sql` puts together."""
-import json, os, re, subprocess, sys, tempfile, threading, time, urllib.request
-from rig import WINDOWS, Conn, Err, Server, eq, fails, main, until
+import json, os, random, re, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from rig import WINDOWS, Conn, Err, Server, eq, fails, main, resident, until
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import deep
 from s3 import S3
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else None
@@ -12,9 +14,13 @@ def ask(c, q, *params):
     """Rows as lists. The reply is a map, which is a flat list in RESP2."""
     r = c.call("SQL", q, *params)
     if isinstance(r, Err): raise AssertionError(str(r))
-    m = r if isinstance(r, dict) else dict(zip(r[::2], r[1::2]))
+    return ask_rows(r)
+
+
+def ask_rows(r):
+    """The rows of an answer as `ask` gives them."""
     text = lambda x: x.decode() if isinstance(x, bytes) else [text(y) for y in x] if isinstance(x, list) else x
-    return text(m[b"rows"])
+    return text((r if isinstance(r, dict) else dict(zip(r[::2], r[1::2])))[b"rows"])
 
 
 def names(c, q):
@@ -197,6 +203,151 @@ def test_the_past():
         fails(c.call("SQL", "SELECT * FROM keys(as_of = 'soon')"), "ERR")
 
 
+def test_zones_by_name():
+    if not os.path.exists("/usr/share/zoneinfo/Europe/Berlin"): return
+    q = "SET TimeZone = 'Europe/Berlin'; SELECT TIMESTAMPTZ '2026-07-01 12:00:00+00'::VARCHAR, TIMESTAMPTZ '2026-01-01 12:00:00+00'::VARCHAR"
+    with Server() as s: eq(ask(s.conn(), q), [["2026-07-01 14:00:00+02", "2026-01-01 13:00:00+01"]])
+    eq(tool("--csv", q).split("\n")[1], "2026-07-01 14:00:00+02,2026-01-01 13:00:00+01")
+
+
+def test_deep_expressions():
+    """Up to the limit they are answered, beyond it refused. No question takes the server with it."""
+    with Server() as s:
+        c = s.conn()
+        for n in (100, 300, 400, 490):
+            eq(ask(c, "SELECT 0" + "+1" * n), [[n]]); eq(ask(c, f"SELECT max(i{'+1' * n}) FROM range(300000) t(i)"), [[299999 + n]]); eq(ask(c, "SELECT " + "NOT " * n + "true"), [[True]])
+            eq(ask(c, "SELECT ''" + "||'a'" * n), [["a" * n]]); eq(ask(c, "SELECT " + "(" * n + "1" + ")" * n), [[1]]); eq(ask(c, "SELECT " + "CASE WHEN true THEN " * n + "1" + " END" * n), [[1]])
+        fails(c.call("SQL", "SELECT 0" + "+1" * 5000), "ERR Parser Error: Max expression depth limit"); eq(ask(s.conn(), "SELECT 1"), [[1]])
+
+
+def test_what_time_it_is():
+    """now() and its kin next to rows of a table, wherever they stand."""
+    words = ("now()", "current_timestamp", "today()", "current_date", "localtimestamp", "get_current_time()", "transaction_timestamp()")
+    with Server() as s:
+        c = s.conn()
+        for i in range(5): c.call("HSET", "v:%d" % i, "born", "20%d1-01-01" % (i * 2 + 1))
+        eq(ask(c, "SELECT count(*) FROM hashes('v:*') WHERE born::TIMESTAMP < now()"), [[1]])
+        eq(ask(c, "SELECT key FROM hashes('v:*') WHERE born::DATE > today() ORDER BY now(), key LIMIT 1"), [["v:1"]])
+        for n in (1, 2, 5000):
+            for w in words: eq((w, ask(c, f"SELECT count(*), count(DISTINCT {w}), count({w}::VARCHAR), bool_and({w} = {w}) FROM range({n}) t(i) WHERE {w}::VARCHAR > '0' OR i < 0")), (w, [[n, 1, n, True]]))
+            eq(ask(c, f"SELECT bool_and(now()::DATE = today() AND year(now()) >= 2026 AND now() - INTERVAL 1 DAY < now() AND now() BETWEEN '2026-01-01' AND '2200-01-01') FROM range({n})"), [[True]])
+            eq(ask(c, f"SELECT DISTINCT date_part(CASE WHEN i % 2 = 0 THEN 'day' ELSE 'year' END, DATE '2024-02-03')::INT AS p FROM range({n}) t(i) ORDER BY p"), [[3], [2024]][:n])
+        eq(ask(c, "SELECT count(*) FROM (SELECT now(), today(), count(*) FROM range(9) GROUP BY ALL)"), [[1]])
+        eq(ask(c, "SELECT max(n) FROM (SELECT row_number() OVER (PARTITION BY today() ORDER BY now()) AS n FROM range(9))"), [[9]])
+
+
+TOO_DEEP = "Error: Max expression depth limit of "
+# So many of these are no problem, whatever it is.
+FINE = 20
+
+
+def deep_questions(sizes):
+    for name, (text, rows) in deep.SHAPES.items():
+        for n in sizes: yield "%s, %d" % (name, n), text(n), rows and rows(n), n <= FINE
+
+
+def right(what, got, want, must):
+    """`got` is rows, or what an error says."""
+    if isinstance(got, str): assert TOO_DEEP in got and not must, (what, got[:300])
+    elif want is not None: assert got == want, (what, str(got)[:300], str(want)[:300])
+
+
+def test_deep_in_every_shape():
+    """What can be nested in SQL, from a little to more than anybody would: it is answered, and right, or there is an error. The server stays."""
+    with Server() as s:
+        def some(k):
+            c = s.conn(timeout=60)
+            for i, (what, q, want, must) in enumerate(deep_questions((FINE, 130, 400, 3000))):
+                if i % 4 != k: continue
+                r = c.call("SQL", q)
+                right(what, r[4:] if isinstance(r, Err) else ask_rows(r), want, must); eq((what, c.call("PING")), (what, "PONG"))
+            for i, (what, q) in enumerate(deep.DOUBLING.items()):
+                if i % 4 != k: continue
+                r = c.call("SQL", q)
+                right(what, r[4:] if isinstance(r, Err) else ask_rows(r), [[1 << 27], [1 << 28]], False)
+        with ThreadPoolExecutor(4) as pool: list(pool.map(some, range(4)))
+        eq((s.p.poll(), ask(s.conn(), "SELECT 1")), (None, [[1]]))
+
+
+def test_deep_on_every_way():
+    """The same for browsers, for agents, and for the command line."""
+    with Server() as s:
+        def post(path, body):
+            r = urllib.request.Request("http://127.0.0.1:%d%s" % (s.port, path), json.dumps(body).encode(), {"Content-Type": "application/json"})
+            try: return json.loads(urllib.request.urlopen(r, timeout=60).read())
+            except urllib.error.HTTPError as e: return json.loads(e.read())
+        def way(x):
+            what, q, want, must = x
+            r = post("/sql", {"query": q})
+            right(what, r["result"]["rows"] if "result" in r else r["error"], want, must)
+            r = post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": q}}})["result"]
+            if r.get("isError"): right(what, r["content"][0]["text"], want, must)
+            p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input=q, capture_output=True, text=True, timeout=60)
+            if p.returncode: assert p.returncode == 1 and TOO_DEEP in p.stderr and not must, (what, p.returncode, p.stderr[-300:])
+            eq((what, s.conn().call("PING")), (what, "PONG"))
+        with ThreadPoolExecutor(4) as pool: list(pool.map(way, deep_questions((FINE, 300, 3000))))
+        eq((s.p.poll(), ask(s.conn(), "SELECT 1")), (None, [[1]]))
+
+
+def test_deep_by_chance():
+    """Shapes in shapes, as they come, for some seconds. The seed is in what fails."""
+    with Server() as s:
+        until_then = time.time() + 5
+        def some(seed):
+            r, c, n = random.Random(seed), s.conn(timeout=60), 0
+            while time.time() < until_then:
+                q = deep.mix(r)
+                try: a = c.call("SQL", q); c.call("PING")
+                except OSError as e: raise AssertionError("seed %d, question %d, %r: %s ... %s" % (seed, n, e, q[:300], q[-300:]))
+                assert not isinstance(a, Err) or TOO_DEEP in a, (seed, n, a[:200], q[:1000]); n += 1
+            return n
+        with ThreadPoolExecutor(4) as pool: done = list(pool.map(some, range(4)))
+        eq((s.p.poll(), min(done) > 3), (None, True))
+
+
+def test_deep_in_a_script():
+    """The tool does short statements where it is, and what turns out to be deep on a thread with more stack: each once, in their order."""
+    views = "CREATE TEMP VIEW v0 AS SELECT 1 AS x;\n" + "".join("CREATE TEMP VIEW v%d AS SELECT x + 1 AS x FROM v%d;\n" % (k, k - 1) for k in range(1, 81))
+    long = "SELECT 7 AS x, '%s' AS y;\n" % ("y" * 3000)
+    script = "SELECT 1 AS x;\n" + views + "SELECT x FROM v80;\nSELECT 2 AS x;\n" + long + "CREATE SEQUENCE s;\nSELECT x, nextval('s') AS n FROM v80;\nSELECT nextval('s') AS n;\n"
+    answers = [{"x": 1}, {"x": 81}, {"x": 2}, {"x": 7, "y": "y" * 3000}, {"x": 81, "n": 1}, {"n": 2}]
+    # Within a transaction, what fails ends it.
+    within = "BEGIN;\nCREATE TABLE t(x INT);\n" + views.replace(" v", " w") + "INSERT INTO t SELECT x FROM w80;\nCOMMIT;\nSELECT x FROM t;\n"
+    p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input=script + within, capture_output=True, text=True, timeout=60)
+    eq((p.stderr, [json.loads(l) for l in p.stdout.splitlines()]), ("", answers + [{"x": 81}]))
+    # What comes after an error is not done, and what was before is.
+    p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson"], input="SELECT 1 AS x;\nSELECT * FROM (" + deep.SHAPES["with"][0](5000) + ");\nSELECT 2 AS x;\n", capture_output=True, text=True, timeout=60)
+    eq((p.returncode, p.stdout), (1, '{"x":1}\n')); assert TOO_DEEP in p.stderr, p.stderr[-300:]
+    with Server() as s:
+        c = s.conn(); c.call("SET", "n", "5")
+        p = subprocess.run([os.path.abspath(BIN), "sql", "--ndjson", "-p", str(s.port)], input=views + "SELECT value, x FROM strings('n'), v80;\n" * 3 + "SELECT value FROM strings('n');\n" * 20, capture_output=True, text=True, timeout=60)
+        eq((p.stderr, [json.loads(l) for l in p.stdout.splitlines()]), ("", [{"value": "5", "x": 81}] * 3 + [{"value": "5"}] * 20))
+
+
+def test_deep_questions_give_back():
+    """The memory that their threads needed for being deep is not kept."""
+    def stacks(s):
+        """What is there of the stacks for questions, in KB: nothing else is that large."""
+        n = large = 0
+        with open("/proc/%d/smaps" % s.p.pid) as f:
+            for l in f:
+                w = l.split()
+                if w[0].endswith("-") or "-" in w[0]: large = len(w) == 5 and w[1].startswith("rw") and int(w[0].split("-")[1], 16) - int(w[0].split("-")[0], 16) >= 60 << 20
+                elif w[0] == "Rss:" and large: n += int(w[1])
+        return n
+    with Server() as s:
+        def some(_):
+            c = s.conn(timeout=60)
+            for _ in range(5): eq(ask(c, deep.SHAPES["with"][0](400)), [[400]])
+        def all_of_them():
+            with ThreadPoolExecutor(12) as pool: list(pool.map(some, range(12)))
+            return resident(s.p) >> 20
+        first = all_of_them()
+        assert all_of_them() < first + 40 and first < 200, (first, all_of_them())
+        if os.path.exists("/proc/self/smaps"): assert until(lambda: stacks(s) < 1000), stacks(s)
+
+
+
 def test_nobody_waits():
     """Who leaves takes the question along, whether it is being answered or still waits for its turn."""
     with Server("--sql-timeout", "60000") as s:
@@ -207,6 +358,50 @@ def test_nobody_waits():
         start = time.time()
         eq(ask(c, "SELECT 1"), [[1]])
         assert time.time() - start < 5, time.time() - start
+
+
+def test_more_than_fits_into_the_memory():
+    """It goes to files that nobody can find, and nobody can read."""
+    d = tempfile.mkdtemp(prefix="bloodkv-test-")
+    temp = os.path.join(d, "sql-temp")
+    os.mkdir(temp)
+    for x in ("bloodkv-sql-12.tmp", "mine.txt"):
+        with open(os.path.join(temp, x), "w") as f: f.write("x")
+    def held(s):
+        """The files that the server has open, opened here, too: one that is closed there meanwhile is left out."""
+        v = []
+        for x in os.scandir("/proc/%d/fd" % s.p.pid) if os.path.isdir("/proc/self/fd") else []:
+            try:
+                if "bloodkv-sql-" in os.readlink(x.path): v.append(open(x.path, "rb"))
+            except FileNotFoundError: pass
+        return [f for f in v if "bloodkv-sql-" in os.readlink("/proc/self/fd/%d" % f.fileno())]
+    with Server("--sql-memory", "20mb", "--sql-timeout", "60000", dir=d) as s:
+        eq(os.listdir(temp), ["mine.txt"])                                      # what a crash has left is gone
+        c = s.conn(timeout=60)
+        # Long enough that random bytes are not the same by chance: 22 MB have any four letters once in 200 times.
+        marked = "(SELECT range i, 'MARKMARK' || (range * 7919) % 1000003 t FROM range(1000000))"
+        rows = sorted((["MARKMARK%d" % (i * 7919 % 1000003), i] for i in range(1000000)))[500000:500002]
+        eq(ask(c, "SELECT t, i FROM %s ORDER BY t, i LIMIT 2 OFFSET 500000" % marked), rows)
+        eq(ask(c, "SELECT count(*), sum(n) FROM (SELECT t, count(*) n FROM %s GROUP BY t)" % marked)[0][0], 1000000)
+        eq(ask(c, "SELECT count(*) FROM %s a JOIN %s b USING (t)" % (marked, marked)), [[1000000]])
+        eq((held(s), os.listdir(temp)), ([], ["mine.txt"]))
+        # Nobody can choose another folder, nor more than there is.
+        other = tempfile.mkdtemp(prefix="bloodkv-test-")
+        eq(ask(c, "SET temp_directory = '%s'; SET max_temp_directory_size = '1TB'; SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % (other, marked)), [[1000000]])
+        eq(os.listdir(other), []); os.rmdir(other)
+        fails(c.call("SQL", "SET temp_directory = ''; SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % marked), "ERR Out of Memory Error: failed to allocate")
+        c.call("CONFIG", "SET", "sql-temp-size", "1mb")
+        fails(c.call("SQL", "SELECT count(*) FROM (SELECT DISTINCT t FROM %s)" % marked), "ERR Out of Memory Error: failed to offload")
+        eq((held(s), ask(c, "SELECT 1")), ([], [[1]]))
+        c.call("CONFIG", "SET", "sql-temp-size", "1gb")
+        # Who leaves takes the files along. While they are there, nothing in them can be read.
+        x = s.conn(); x.send("SQL", "SELECT count(*) FROM (SELECT DISTINCT a.t, b.range FROM %s a, range(50) b)" % marked)
+        if os.path.isdir("/proc/self/fd"):
+            for f in until(lambda: [f for f in held(s) if os.fstat(f.fileno()).st_size > 5000000]):
+                eq((b"MARKMARK" in f.read(5000000), os.fstat(f.fileno()).st_mode & 0o777), (False, 0o600))
+        x.close()
+        until(lambda: not held(s))
+        eq(os.listdir(temp), ["mine.txt"])
 
 
 def test_what_a_server_allows():
@@ -228,6 +423,7 @@ def test_what_a_server_allows():
         c.call("CONFIG", "SET", "sql-timeout", 200); t = time.time(); fails(c.call("SQL", "SELECT count(*) FROM range(1000000000) a, range(1000) b WHERE a.range % 7 = b.range"), "ERR INTERRUPT"); assert time.time() - t < 5
         c.call("CONFIG", "SET", "sql-timeout", 20000); c.call("CONFIG", "SET", "sql-memory", "20mb")
         big = "SELECT count(*) FROM (SELECT DISTINCT range FROM range(5000000))"
+        eq(ask(c, big), [[5000000]]); c.call("CONFIG", "SET", "sql-temp-size", 0)
         fails(c.call("SQL", big), "ERR Out of Memory Error"); fails(c.call("SQL", "SET memory_limit = '1GB'; " + big), "ERR Permission Error: a question may take 20.0 MiB")
         eq(ask(c, "SET memory_limit = '10MB'; SELECT current_setting('memory_limit')"), [["9.5 MiB"]]); eq(ask(c, "SELECT count(*) FROM range(5000000)"), [[5000000]])
         c.call("CONFIG", "SET", "sql-memory", 100); fails(c.call("SQL", "SELECT * FROM hashes('*')"), "ERR Out of Memory Error")
@@ -252,6 +448,82 @@ def test_what_a_server_allows():
         if links((tempfile.gettempdir(), d + "/away")):
             fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.csv'"), "ERR Permission Error")
             fails(c.call("SQL", "COPY (SELECT 1) TO 'away/no.xlsx' (SHEET 'x')"), "ERR Permission Error")
+
+
+def test_a_duckdb_file_is_changed_only_when_that_is_allowed():
+    d, away = folder(), folder()
+    for x in (d, away): tool("COPY (SELECT i AS id, 'n' || i AS name FROM range(1000) r(i)) TO 'shop.duckdb' (SHEET 'users')", cwd=x)
+    seen = lambda x=d: tool("--csv", "ATTACH 'shop.duckdb' AS s; SELECT count(*) AS n, sum(id) AS k FROM s.users", cwd=x).splitlines()[1]
+    bytes_of = lambda x=d: open(os.path.join(x, "shop.duckdb"), "rb").read()
+    was = bytes_of()
+    put = "INSERT INTO s.users VALUES (5000, 'new')"
+    other = links((away + "/shop.duckdb", d + "/link.duckdb"))
+    with Server("--sql-dir", d) as s:
+        c = s.conn()
+        eq(ask(c, "ATTACH 'shop.duckdb' AS s; SELECT count(*) FROM s.users"), [[1000]])
+        for how in ("(READ_WRITE)", "(ACCESS_MODE 'read_write')"): fails(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}"), "ERR Permission Error")
+        for how in ("", "(READ_ONLY)", "(READ_ONLY false)"): assert "only read" in str(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}")), how
+    eq(bytes_of() == was, True)
+    with Server("--sql-dir", d, "--sql-write", "yes") as s:
+        c = s.conn()
+        write = "ATTACH 'shop.duckdb' AS s (READ_WRITE); "
+        def post(path, body): return urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d%s" % (s.port, path), json.dumps(body).encode(), {"Content-Type": "application/json"})).read().decode()
+        # Not without being asked for, not for whoever only reads, and not outside of the folder.
+        for how in ("", "(READ_ONLY)"): assert "only read" in str(c.call("SQL", f"ATTACH 'shop.duckdb' AS s {how}; {put}")), how
+        for q in (put, "UPDATE s.users SET id = 0", "DELETE FROM s.users", "DROP TABLE s.users", "CREATE TABLE s.x (a INT)", "SELECT 1"): fails(c.call("SQL", json.dumps({"query": write + q, "readonly": True})), "ERR Permission Error")
+        said = post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "sql", "arguments": {"query": write + put}}})
+        assert "Permission Error" in said, said
+        fails(c.call("SQL", f"ATTACH '{away}/shop.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        fails(c.call("SQL", f"ATTACH '../{os.path.basename(away)}/shop.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        if other: fails(c.call("SQL", f"ATTACH 'link.duckdb' AS s (READ_WRITE); {put}"), "ERR Permission Error")
+        eq((bytes_of() == was, bytes_of(away) == was), (True, True))
+        eq(ask(c, write + put), [[1]])
+        eq(ask(c, write + "UPDATE s.users SET id = id + 1 WHERE id < 10; DELETE FROM s.users WHERE id = 999; SELECT count(*), sum(id)::BIGINT FROM s.users"), [[1000, 503511]])
+        eq(ask(c, write + "CREATE TABLE s.old AS SELECT * FROM s.users WHERE id < 100; SELECT count(*) FROM s.old"), [[100]])
+        users(c, 7)
+        eq(ask(c, write + "INSERT INTO s.users SELECT age + 9000, name FROM hashes('user:*'); DELETE FROM s.users WHERE id >= 9000"), [[7]])
+        # Many at the same time: each of them is all there or was told that it is not.
+        done = []
+        def many(n):
+            k = s.conn()
+            for i in range(6): done.append(not isinstance(k.call("SQL", write + f"INSERT INTO s.old SELECT i, 'x' FROM range({1000 * (n + 1)}, {1000 * (n + 1) + 50}) r(i)"), Err))
+        ts = [threading.Thread(target=many, args=(n,)) for n in range(4)]
+        for t in ts: t.start()
+        for t in ts: t.join()
+        assert sum(done) > 0
+        eq(ask(c, "ATTACH 'shop.duckdb' AS s; SELECT count(*) FROM s.old"), [[100 + 50 * sum(done)]])
+    eq(seen(), "1000,503511")
+    # On the command line as well, only when asked.
+    assert "only read" in tool(f"ATTACH 'shop.duckdb' AS s; {put}", bad=True, cwd=away)
+    tool(f"ATTACH 'shop.duckdb' AS s (READ_WRITE); {put}", cwd=away)
+    eq(seen(away), "1001,504500")
+
+
+def test_a_duckdb_file_that_is_in_use():
+    """DuckDB and we never have a file at the same time while one of us changes it, whatever the system has for that."""
+    try: import duckdb
+    except ImportError: return print("     left out: there is no DuckDB for Python")
+    d = tempfile.mkdtemp(prefix="bloodkv-sql-")
+    db = os.path.join(d, "shop.duckdb")
+    c = duckdb.connect(db); c.execute("CREATE TABLE t AS SELECT i FROM range(1000) x(i)"); c.close()
+    put = "ATTACH 'shop.duckdb' AS s (READ_WRITE); INSERT INTO s.t VALUES (5)"
+    count = lambda: tool("--csv", "ATTACH 'shop.duckdb' AS s; SELECT count(*) AS n FROM s.t", cwd=d)
+    for ro in (False, True):
+        c = duckdb.connect(db, read_only=ro)
+        said = tool(put, bad=True, cwd=d)
+        assert "open in another program" in said or "another program has it open" in said, said
+        eq(c.execute("SELECT count(*) FROM t").fetchall(), [(1000,)])
+        c.close()
+    tool(put, cwd=d); eq(count(), "n\n1001\n")
+    # And the other way round.
+    size = os.path.getsize(db)
+    p = subprocess.Popen([os.path.abspath(BIN), "sql", "ATTACH 'shop.duckdb' AS s (READ_WRITE); INSERT INTO s.t SELECT hash(i) % 1000000 FROM range(12000000) x(i)"], cwd=d, stdout=subprocess.DEVNULL)
+    until(lambda: os.path.getsize(db) != size or p.poll() is not None)
+    try: duckdb.connect(db).close(); opened = True
+    except duckdb.IOException: opened = False
+    eq((opened and p.poll() is None, p.wait(60)), (False, 0))
+    c = duckdb.connect(db); eq(c.execute("SELECT count(*) FROM t").fetchall(), [(12001001,)]); c.close()
+    eq(count(), "n\n12001001\n")
 
 
 def test_http_and_agents():
@@ -326,10 +598,80 @@ def test_sheets_and_databases():
     eq(go(f"ATTACH 'shop.duckdb' AS shop; SELECT count(*) AS n FROM shop.{table} s JOIN 'a.csv' a ON a.id = s.id"), "n\n2\n")
     eq(tool("--csv", "--open", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
     eq(tool("--csv", "shop.duckdb", f"SELECT sum(id)::BIGINT AS s FROM {table}", cwd=d), "s\n3\n")
+    eq(go("ATTACH IF NOT EXISTS 'shop.duckdb' AS s; ATTACH IF NOT EXISTS 'shop.duckdb' AS s; ATTACH IF NOT EXISTS 'other.duckdb' AS s; SELECT count(*) AS n FROM s.shop"), "n\n3\n")
+    assert "already exists" in tool("ATTACH 'shop.duckdb' AS s; ATTACH 'shop.duckdb' AS s", bad=True, cwd=d)
     go("COPY (SELECT i AS id, 'x' AS name FROM range(3000) r(i)) TO 'p.parquet'")
     eq(go("SELECT file_name, name, type FROM parquet_schema('p.parquet') WHERE name = 'name'"), "file_name,name,type\np.parquet,name,BYTE_ARRAY\n")
     eq(go("SELECT num_rows FROM parquet_file_metadata('p.parquet')"), "num_rows\n3000\n")
     eq(go("SELECT count(DISTINCT path_in_schema) AS n, sum(num_values)::BIGINT AS v FROM parquet_metadata('p.parquet')"), "n,v\n2,6000\n")
+
+
+def app(path, *more):
+    """The database of an app."""
+    c = sqlite3.connect(path, isolation_level=None)
+    c.executescript("""create table users(id integer primary key, name text not null, born date);
+        create table orders(id integer primary key, user int references users(id), total decimal(10,2), at datetime);
+        insert into users values (1, 'Ann', '1990-05-01'), (2, 'Bo', null), (7, 'Cy', '2001-12-31');
+        insert into orders values (1, 1, 9.5, '2024-01-01 10:00:00'), (2, 1, 20, '2024-02-01'), (3, 2, 1.25, 1700000000);
+        create view names as select name from users; create virtual table box using rtree(id, a, b);""")
+    for q in more: c.execute(q)
+    return c
+
+
+def test_files_of_sqlite():
+    d = folder()
+    at = lambda n: os.path.join(d, n)
+    go = lambda q, **k: tool(q, cwd=d, **k) if k.get("bad") else tool("--csv", q, cwd=d)
+    app(at("app.sqlite")).close(); shutil.copy(at("app.sqlite"), at("app.db")); shutil.copy(at("app.sqlite"), at("app.data"))
+    c = sqlite3.connect(at("one.db3")); c.executescript("create table t(id integer primary key, v real); insert into t values (3, 0.5), (4, 1.5); create view w as select 1"); c.close()
+    # The only table, one of several, and a file whose name says little.
+    eq(go("SELECT * FROM 'one.db3' WHERE id > 3"), "id,v\n4,1.5\n")
+    said = go("SELECT * FROM 'app.sqlite'", bad=True)
+    assert "has 5 tables: users, orders, box_rowid, box_node, box_parent. ATTACH it" in said, said
+    for n in ("app.sqlite", "app.db"): eq(go(f"SELECT name FROM read_sqlite('{n}', sheet = 'users') ORDER BY 1 DESC LIMIT 1"), "name\nCy\n")
+    eq(go("SELECT sheet FROM sheets('app.db')"), "sheet\nusers\norders\nbox_rowid\nbox_node\nbox_parent\n")
+    # Together with another file.
+    for n in ("app.sqlite", "app.db", "app.data"):
+        eq(go(f"ATTACH '{n}' AS x (TYPE sqlite, READ_ONLY); SELECT u.name, a.name AS b, sum(o.total) AS s, max(o.at) AS at FROM x.orders o JOIN x.users u ON u.id = o.user JOIN 'a.csv' a ON a.id = u.id GROUP BY ALL ORDER BY 1"),
+           "name,b,s,at\nAnn,Ana,29.5,2024-02-01 00:00:00\nBo,Bo,1.25,2023-11-14 22:13:20\n")
+    eq(go("ATTACH 'app.db'; SELECT table_name, column_name, data_type FROM information_schema.columns WHERE table_name = 'orders'"), "table_name,column_name,data_type\norders,id,BIGINT\norders,user,BIGINT\norders,total,DOUBLE\norders,at,TIMESTAMP\n")
+    eq(tool("--csv", "app.sqlite", "SELECT count(*) AS n FROM users", cwd=d), "n\n3\n"); eq(tool("--csv", "app.db", "SELECT count(*) AS n FROM users", cwd=d), "n\n3\n")
+    eq(go("SELECT count(*) AS n, min(id) AS a FROM read_sqlite(['one.db3', 'one.db3'])"), "n,a\n4,3\n")
+    # What has no rows here says so. Nothing is written.
+    for q, says in (("SELECT * FROM x.names", "select name from users"), ("SELECT * FROM x.box", "virtual table (rtree)"), ("SELECT * FROM x.nothing", "does not exist"), ("INSERT INTO x.users VALUES (9, 'x', NULL)", "read"), ("CREATE TABLE x.y AS SELECT 1", "does not exist")):
+        said = go(f"ATTACH 'app.db' AS x; {q}", bad=True); assert says in said, (q, said)
+    said = go("COPY (SELECT 1 AS a) TO 'new.sqlite'", bad=True); assert "only read" in said and not os.path.exists(at("new.sqlite")), said
+    # A folder is still the files it was before.
+    os.mkdir(at("some")); shutil.copy(at("a.csv"), at("some")); shutil.copy(at("one.db3"), at("some"))
+    eq(go("SELECT count(*) AS n FROM 'some/'"), "n\n2\n"); eq(go("SELECT count(*) AS n FROM 'some/*'"), "n\n2\n"); eq(go("SELECT count(*) AS n FROM 'some/*.db3'"), "n\n2\n")
+    # A database of DuckDB is one under any name, too, and an own table called app.db comes before a file.
+    go("COPY (SELECT 5 AS five) TO 'd.duckdb' (SHEET 'f')"); os.rename(at("d.duckdb"), at("d.db"))
+    eq(go("SELECT * FROM 'd.db'"), "five\n5\n"); eq(go("CREATE TABLE \"app.db\" AS SELECT 6 AS six; SELECT * FROM 'app.db'"), "six\n6\n")
+
+
+def test_sqlite_while_it_is_used():
+    """The app goes on writing while its database is attached."""
+    d = folder()
+    c = app(os.path.join(d, "app.db"), "pragma journal_mode=wal", "pragma wal_autocheckpoint=0", "insert into users values (8, 'Di', null)")
+    if WINDOWS: return
+    import pty
+    # One question after the other is only taken from somebody who types.
+    keys, end = pty.openpty()
+    p = subprocess.Popen([os.path.abspath(BIN), "sql", "--csv"], cwd=d, stdin=end, stdout=subprocess.PIPE); os.close(end)
+    def upto():
+        t = b""
+        while not t.endswith(b"\n\rsql> \x1b[K"): t += os.read(p.stdout.fileno(), 65536)
+        return t[:-len(b"\rsql> \x1b[K")].decode()
+    def ask(q): os.write(keys, q.encode() + b"\r"); return upto().split("\x1b[K\r\n")[1]
+    upto(); ask("ATTACH 'app.db' AS x;")
+    eq(ask("SELECT count(*) AS n FROM x.users;"), "n\n4\n")
+    for q, n in (("insert into users values (9, 'Ed', null)", 5), ("pragma wal_checkpoint(truncate)", 5), ("delete from users where id < 3", 3), ("pragma journal_mode=delete", 3), ("insert into users values (10, 'Flo', null)", 4), ("begin", 4), ("drop table users", 4)):
+        c.execute(q); eq((q, ask("SELECT count(*) AS n FROM x.users;")), (q, "n\n%d\n" % n))
+    os.write(keys, b"\x04"); p.wait(30); p.stdout.close(); os.close(keys)
+    # Half a change is not shown.
+    c.execute("rollback"); c.execute("pragma cache_size=2"); c.execute("begin"); c.executemany("insert into orders(at) values (?)", [("x" * 3000,)] * 50)
+    said = tool("ATTACH 'app.db' AS x; SELECT count(*) FROM x.orders", bad=True, cwd=d); assert "is not complete" in said, said
+    c.execute("rollback"); c.close()
 
 
 def test_tool_with_a_server():
@@ -362,6 +704,8 @@ def test_the_guides():
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
         go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'; COPY (SELECT i AS id, 'n' || i AS name, 'Paris' AS city FROM range(3) r(i)) TO 'users.csv'")
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
+        for n in ("app.sqlite", "app.db"): app(os.path.join(d, n)).close()
+        c2 = sqlite3.connect(os.path.join(d, "notes.sqlite")); c2.executescript("create table notes(id integer primary key, text); insert into notes values (1, 'x')"); c2.close()
         os.makedirs(os.path.join(d, "more"), exist_ok=True)
         go("; ".join(f"COPY (SELECT day, land, amount FROM ({sale})) TO '{x}'" for x in ("january.csv", "orders.xlsx", "more/a.csv", "plan.csv")))
         n = 0
@@ -391,6 +735,12 @@ def test_buckets():
         eq(go("SELECT * FROM 's3://kv/data/a.csv'"), "id,name\n1,Ana\n2,Bo\n")
         eq(go("SELECT count(*) AS k, sum(n) AS s FROM 's3://kv/data/logs/*.csv'"), "k,s\n3,6\n")
         eq(go("SELECT count(*) AS k, sum(v) AS s FROM 's3://kv/data/big.csv'"), "k,s\n300000,%d\n" % (3 * sum(range(300000))))
+        # The database of an app, first by itself, then with the log that has its newest rows.
+        c = app(d + "/s3.db", "pragma journal_mode=wal", "pragma wal_autocheckpoint=0"); c.execute("insert into users values (8, 'Di', null)")
+        for end, n in (("", 3), ("-wal", 4)):
+            b.files["data/app.db" + end] = open(d + "/s3.db" + end, "rb").read()
+            eq(go("ATTACH 's3://kv/data/app.db' AS x; SELECT count(*) AS n FROM x.users"), "n\n%d\n" % n)
+        c.close()
         go("COPY (SELECT id FROM 's3://kv/data/big.csv' WHERE id < 5) TO 's3://kv/out/few.csv'")
         eq(b.files["out/few.csv"], b"id\n0\n1\n2\n3\n4\n")
         b.whole = True

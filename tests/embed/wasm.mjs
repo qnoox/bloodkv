@@ -44,6 +44,13 @@ await rejects(open(new Uint8Array(3)));
   eq(db("HISTORY", "price").map(([, c]) => c.join(" ")), ["DEL price", "SET price 99", "SET price 10"]);
   eq(db("ASOF", then, "GET", "price"), "10"); eq(db("GET", "price"), null);
   db("REVERT", "price", then); eq(db("GET", "price"), "10");
+  // Here the clock knows only milliseconds, so many changes share one. Each has a name.
+  db.all([...Array(40).keys()].map((i) => ["INCR", i % 2 ? "even" : "odd"])); db.atomic([["INCR", "odd"], ["INCR", "odd"]]);
+  const names = db("HISTORY", "odd", "COUNT", 100, "WITHIDS").map(([id]) => id);
+  eq(names.length, 22); eq(new Set(names).size, 21); eq(names.map((x) => Number(x.split("-")[0])), db("HISTORY", "odd", "COUNT", 100).map(([t]) => t));
+  names.slice(2).forEach((id, i) => { eq(db("ASOF", id, "GET", "odd"), String(20 - i)); eq(db("ASOF", id, "GET", "even") ?? "0", String(19 - i)); });
+  eq(db("ASOF", names[0], "GET", "odd"), "22"); db("REVERT", "odd", names[12]); eq(db("GET", "odd"), "10");
+  throws(() => db("ASOF", names[0].split("-")[0] + "-99999", "GET", "odd"), /there is no change/); throws(() => db("REVERT", "odd", names[0] + "-1"), /a change is named by/);
   db.load(kept); eq(db("GET", "n"), "2"); eq(db("SAVE"), "OK"); await db.sync();
   db.close();
 
@@ -94,5 +101,13 @@ await rejects(open(new Uint8Array(3)));
   // Damage is noticed.
   for (const p of there.values()) if (p[0].startsWith("snap-") && !p[1]) { p[2] = p[2].slice(); p[2][40] ^= 1; }
   await rejects(begin(), /no snapshot .* can be read/);
+}
+
+// What is deleted is given back.
+{
+  const db = await open({ module }), big = Array(1000).fill("x".repeat(100)), held = () => process.memoryUsage().external / 1048576;
+  const some = (n) => { for (let i = 0; i < n; i++) { db("RPUSH", "k", ...big); db("DEL", "k"); } };
+  some(50); const had = held(); some(1000);
+  assert(held() - had < 30, `${had} MB, then ${held()} MB`); await db.close();
 }
 console.log("ok");

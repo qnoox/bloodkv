@@ -22,6 +22,9 @@ struct DkFile {
     version: u64 = 0
     root: u64 = DK_NONE         // where the list of tables begins
     turn: u64 = 0
+    slot: u64 = 1               // which of the two headers is valid
+    free: u64 = DK_NONE         // where it is told which blocks are free
+    count: u64 = 0              // the blocks as the header counts them: the last ones can be missing when nobody uses them
     keep: u64 = 8
     clock: u64 = 0
     v: Vec<DkBlock> = []
@@ -54,6 +57,8 @@ fn dk_open(file: u64) -> DkFile needs { Files } fails { Trouble } {
         if found && turn <= f.turn { continue }
         found = true
         f.turn = turn
+        f.slot = i
+        f.free = std.bytes.load_u64_le(x, 24)
         f.root = std.bytes.load_u64_le(x, 16)
         f.blocks = std.bytes.load_u64_le(x, 32)
         f.alloc = std.bytes.load_u64_le(x, 40)
@@ -66,6 +71,7 @@ fn dk_open(file: u64) -> DkFile needs { Files } fails { Trouble } {
     if !found { fail dk_bad("neither of its headers has the right sum") }
     if f.version < 64 || f.version > 69 { fail dk_version(f.version) }
     if f.alloc < 16_384 || f.alloc > 262_144 || f.alloc & (f.alloc - 1) != 0 { fail dk_bad("its blocks would have ${f.alloc} bytes") }
+    f.count = f.blocks
     if f.blocks > (size - DK_HEAD) / f.alloc { f.blocks = (size - DK_HEAD) / f.alloc }
     f
 }
@@ -103,6 +109,8 @@ struct DkIn {
     skip: u64 = 0           // of that piece
     left: u64 = 0           // no chain has more pieces than the file
     short: bool = false     // whether it failed because more was needed
+    lost: str = ""          // why there is no more than this
+    went: Vec<(u64, u64)> = []      // the pieces that `d` comes from, and how long it was with each of them
 }
 
 fn DkFile.chain(f: DkFile, piece: u64, skip: u64) -> DkIn { DkIn { next: piece, skip, left: f.blocks * DK_PIECES } }
@@ -116,18 +124,32 @@ fn DkIn.more(mut r: DkIn, mut f: DkFile) -> bool needs { Files } fails { Trouble
     if i >= DK_PIECES || r.skip > size { fail dk_bad("there is no piece ${r.next}") }
     let b = f.block(r.next & 0xff_ffff_ffff_ffff)?
     let from = 8 + i * size
+    let here = r.next
     let d = f.v[b].d.view_range(from, from + size)
     r.left -= 1
     r.next = std.bytes.load_u64_le(d, 0)
     r.d.push_bytes(d[(if r.skip > 8 { r.skip } else { 8 })..size])
     r.skip = 0
+    r.went.push((here, r.d.len()))
     true
 }
 
-/// Makes sure that `n` bytes are there, or all that the chain has.
-fn DkIn.want(mut r: DkIn, mut f: DkFile, n: u64) needs { Files } fails { Trouble } { while r.d.len() - r.at < n { if !r.more(mut f)? { break } } }
+/// The pieces that hold what was read so far.
+fn DkIn.pieces(r: DkIn) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in 0..r.went.len() { if i > 0 && r.went[i - 1].1 >= r.at { break }; v.push(r.went[i].0) }
+    v
+}
 
-fn DkIn.need(mut r: DkIn, n: u64) fails { Trouble } { if r.d.len() - r.at < n { r.short = true; fail dk_bad("something ends too early") } }
+/// Makes sure that `n` bytes are there, or all that the chain has. That can be more than belongs to what is read: what
+/// came behind it may be gone by now, and its place free or not even in the file. It counts only when it is needed.
+fn DkIn.want(mut r: DkIn, mut f: DkFile, n: u64) needs { Files } fails { Trouble } {
+    while r.d.len() - r.at < n {
+        match try { r.more(mut f)? } { .Ok(some) => { if !some { break } }, .Err(e) => { if r.d.len() == r.at { fail move e }; r.lost = e.msg.clone(); r.next = DK_NONE; break } }
+    }
+}
+
+fn DkIn.need(mut r: DkIn, n: u64) fails { Trouble } { if r.d.len() - r.at < n { r.short = true; fail if r.lost.is_empty() { dk_bad("something ends too early") } else { Trouble { msg: r.lost.clone() } } } }
 fn DkIn.byte(mut r: DkIn) -> u8 fails { Trouble } { r.need(1)?; r.at += 1; r.d.byte(r.at - 1) }
 fn DkIn.flag(mut r: DkIn) -> bool fails { Trouble } { r.byte()? != 0 }
 fn DkIn.word(mut r: DkIn) -> u64 fails { Trouble } { r.need(8)?; r.at += 8; std.bytes.load_u64_le(r.d.view_of(), r.at - 8) }
@@ -167,7 +189,7 @@ fn DkIn.blob(mut r: DkIn) -> Vec<u8> fails { Trouble } { let n = r.num()?; let a
 fn DkIn.text(mut r: DkIn) -> str fails { Trouble } { let n = r.num()?; let at = r.pass(n)?; r.d.to_str_range(at, at + n) catch { _ => fail dk_bad("a name is not UTF-8") } }
 
 /// The number of things in a list. Each needs a byte at least, or it is not believed.
-fn DkIn.count(mut r: DkIn) -> u64 fails { Trouble } { let n = r.num()?; if n > r.d.len() - r.at { r.short = true; fail dk_bad("a list would have $n parts") }; n }
+fn DkIn.count(mut r: DkIn) -> u64 fails { Trouble } { let n = r.num()?; if n > r.d.len() - r.at { r.short = true; fail if r.lost.is_empty() { dk_bad("a list would have $n parts") } else { Trouble { msg: r.lost.clone() } } }; n }
 
 /// The field that comes next in an object, 0xffff at its end.
 fn DkIn.peek(mut r: DkIn) -> u64 fails { Trouble } { r.need(2)?; std.bytes.load_u16_le(r.d.view_of(), r.at).to_u64() }

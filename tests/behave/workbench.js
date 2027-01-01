@@ -54,6 +54,10 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT i, i % 7 AS d FROM range(300000) t(i)", "300,000 rows");
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 26 * 200000; });
   await p.locator(".sheet .line", { hasText: "200005" }).first().waitFor(); checks.push("any row can be reached");
+  // The table is as large as the window lets it be. Whoever is somewhere in it stays there, and what is typed into a filter stays, too.
+  const size = p.viewportSize(); await p.fill('.sheet input >> nth=0', "typing"); await p.setViewportSize({ width: size.width - 60, height: size.height - 80 }); await p.waitForTimeout(500);
+  eq(await p.evaluate(() => [Math.round(document.querySelector(".sheet").scrollTop / 26), [...document.querySelectorAll(".sheet .line")].some((x) => x.innerText.includes("200005")), document.activeElement.value]), [200000, true, "typing"], "another size of the window changes nothing");
+  await p.fill('.sheet input >> nth=0', ""); await p.setViewportSize(size); await p.waitForTimeout(500);
   await p.locator('.sheet button[role="columnheader"]').first().click(); await p.locator('.sheet button[role="columnheader"]').first().click();
   await p.evaluate(() => { document.querySelector(".sheet").scrollTop = 0; });
   await p.waitForFunction(() => document.querySelector(".sheet .line")?.innerText.includes("299999")); checks.push("a long answer can be sorted");
@@ -104,6 +108,72 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   eq([await wall.locator("article").count(), await wall.locator(".figure").innerText(), await wall.locator("svg").count(), await wall.locator("script, button").count()], [2, "42", 1, 0], "a board can be shown around as a page"); await wall.close();
   await p.click('#b-tabs button[aria-label="Close Board 1"]');
   await wipe(); await p.setInputFiles("#b-file", dir + "/mine.board.json"); await p.locator("#b-board svg.chart").waitFor(); eq(await p.locator("#b-board article").count(), 2, "a board can be saved and opened");
+  await p.click('#b-tabs button[aria-label="New query"]');
+
+  // Charts on a board that filter each other, and one range of time for all of them.
+  const rows = Array.from({ length: 5000 }, (_, i) => ({ month: i % 12 + 1, day: i % 28 + 1, land: ["de", "fr", "se"][i % 7 % 3] })), many = (f) => rows.filter(f).length.toLocaleString("en-US");
+  const odd = ["it's", 'a"b;--', "\\", "ü 100% _", "' OR 1=1 --", "$1", ""], bar = { kind: "bar", x: 0, y: [1], by: -1 };
+  // A file comes to the front once it has been read, so that has to be over before a board is opened.
+  await wipe(); await p.setInputFiles("#b-file", { name: "visits.csv", mimeType: "text/csv", buffer: Buffer.from("day,land\n" + rows.map((r) => `2026-${String(r.month).padStart(2, "0")}-${String(r.day).padStart(2, "0")},${r.land}\n`).join("")) }); await state("1,000 rows");
+  await wipe(); await p.setInputFiles("#b-file", { name: "odd.csv", mimeType: "text/csv", buffer: Buffer.from("word,size,big,seen\n" + odd.map((w, i) => `${w && '"' + w.replaceAll('"', '""') + '"'},${i / 10},${9007199254740993n + BigInt(i)},2026-05-0${i + 1} 12:30:00\n`).join("")) }); await state("7 rows");
+  const board = (name, tiles, more = {}) => JSON.stringify({ bloodkv: "board", name, every: 0, ...more, tiles: tiles.map(([title, query, plot]) => ({ title, query, look: plot ? "plot" : "rows", ...(plot ? { plot } : {}) })) }, null, 2);
+  const open = async (text) => { await p.setInputFiles("#b-file", { name: "x.board.json", mimeType: "application/json", buffer: Buffer.from(text) }); await p.locator("#board-note", { hasText: "As of" }).waitFor(); };
+  const text_now = async () => { const [f] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a file")]); await f.saveAs(dir + "/now.board.json"); return readFileSync(dir + "/now.board.json", "utf8"); };
+  const tile = (n) => p.locator("#b-board .tile").nth(n), pick = (n, name) => tile(n).locator(`[aria-label^=${JSON.stringify(name)}]`).first().click();
+  const soon = async (now, want, what) => { for (let i = 0; i < 80 && JSON.stringify(await now()) !== JSON.stringify(want); i++) await p.waitForTimeout(50); eq(await now(), want, what); };
+  const tiles_say = (want, what) => soon(() => p.evaluate((n) => n.map((i) => document.querySelectorAll("#b-board .tile")[i]?.querySelector(".figure, .empty")?.textContent), Object.keys(want).map(Number)), Object.values(want), what);
+  const chips = () => p.locator("#board-only button").evaluateAll((v) => v.map((x) => x.innerText.replace(/\s+/g, " "))), apart = () => p.locator("#b-board .left").allTextContents();
+
+  const plain_board = board("Filters", [["Lands", "SELECT land, count(*) AS n FROM 'visits.csv' GROUP BY land ORDER BY land", bar], ["Months", "SELECT date_trunc('month', day) AS month, count(*) AS n FROM 'visits.csv' GROUP BY month ORDER BY month", { ...bar, kind: "line" }],
+    ["All", "SELECT count(*) AS n FROM 'visits.csv'"], ["Guests", "SELECT count(*) AS n FROM hashes('user:*')"], ["Fixed", "SELECT 42 AS x"], ["Both", "SELECT strftime(s.day, '%Y-%m') AS month, land, count(*) AS n FROM 'visits.csv' s GROUP BY ALL ORDER BY month", { kind: "stack", x: 0, y: [2], by: 1 }]]);
+  await open(plain_board); await tiles_say({ 2: "5,000", 3: "30", 4: "42" }, "a board without filters shows everything"); await soon(async () => [await chips(), await apart()], [[], ["", "", "", "", "", ""]], "and says nothing about filters");
+  const before = sent.length; await pick(0, "de:"); await tiles_say({ 2: many((r) => r.land === "de"), 3: "10", 4: "42" }, "a click on a bar filters the others, files and live keys");
+  const asked = sent.slice(before).map(([, d]) => d).filter((d) => d.includes("land")); eq([asked.length > 0, asked.every((d) => !/'de'|"de"[^\]]/.test(d) && JSON.parse(d).params[0] === "de")], [true, true], "the value travels apart from the question");
+  eq([await tile(0).locator("[data-part]").count(), await tile(0).locator(".off").count(), await tile(0).locator('[aria-pressed="true"]').getAttribute("aria-label")], [3, 2, `de: ${many((r) => r.land === "de")}`], "the chart itself goes on to show all of its bars, the others pale");
+  await soon(async () => [await chips(), await apart()], [["land de ×"], ["", "", "", "", "not filtered by land", ""]], "what is filtered can be seen, and what does not follow");
+  eq(JSON.parse(await text_now()).only, [{ column: "land", is: "de", tile: 0 }], "the filter is part of the text of the board");
+  await pick(0, "fr:"); await tiles_say({ 2: many((r) => r.land === "fr") }, "another bar takes its place"); await pick(0, "fr:"); await tiles_say({ 2: "5,000", 3: "30" }, "a second click takes the filter away");
+  eq(await text_now(), plain_board, "and leaves nothing behind in the text");
+  await pick(1, "2026-02:"); await tiles_say({ 2: many((r) => r.month === 2), 3: "30" }, "a point of a line stands for the whole month"); await pick(0, "se:"); await tiles_say({ 2: many((r) => r.month === 2 && r.land === "se"), 3: "10" }, "two filters at once");
+  await soon(async () => [await chips(), await apart()], [["month 2026-02 ×", "land se ×"], ["", "", "", "not filtered by month", "not filtered by month, land", ""]], "each has its place");
+  await p.locator("#board-only button").first().focus(); await p.keyboard.press("Enter"); await tiles_say({ 2: many((r) => r.land === "se") }, "a filter can be taken away with the keyboard"); await p.keyboard.press("Enter"); await tiles_say({ 2: "5,000" }, "and the next one after it");
+  await pick(5, "2026-03 · fr:"); await tiles_say({ 2: many((r) => r.month === 3 && r.land === "fr") }, "a part of a stacked bar stands for both"); eq(JSON.parse(await text_now()).only, [{ column: "month", of: "day", is: "2026-03", from: "2026-03-01", until: "2026-04-01", tile: 5 }, { column: "land", is: "fr", tile: 5 }], "months that are text, too"); await pick(5, "2026-03 · fr:"); await tiles_say({ 2: "5,000" }, "and gives both back");
+  await tile(5).locator(".keys [data-part]", { hasText: "se" }).click(); await tiles_say({ 2: many((r) => r.land === "se") }, "a name in the legend can be chosen as well");
+  await tile(5).locator('[data-part][tabindex="0"]').focus(); await p.keyboard.press("Enter"); await tiles_say({ 2: "5,000" }, "a chart can be used with the keyboard"); await p.keyboard.press("ArrowLeft"); await p.keyboard.press(" "); await tiles_say({ 2: many((r) => r.land === "fr") }, "from part to part with the arrows");
+
+  // What is chosen stays with its chart, with the board, and in what is shown around.
+  await p.locator("#b-board article").nth(5).hover(); await p.click('[aria-label="Further to the front: Both"]'); await p.locator("#board-note", { hasText: "As of" }).waitFor(); await tile(4).locator(".off").first().waitFor(); eq(JSON.parse(await text_now()).only[0].tile, 4, "a chart that moves keeps its filter");
+  const filtered = await text_now(), [shown_page] = await Promise.all([p.waitForEvent("download"), p.click("#b-board >> text=Save as a page")]); await shown_page.saveAs(dir + "/filtered.html"); eq(readFileSync(dir + "/filtered.html", "utf8").includes('<p class="note">Only land: fr</p>'), true, "a page to show around says what is left out");
+  await p.click('#b-tabs button[aria-label="Close Filters"]'); await open(filtered); await tiles_say({ 2: many((r) => r.land === "fr"), 3: "10" }, "a board opens with its filters"); eq(await text_now(), filtered, "and is saved as the same text");
+  await p.locator("label", { hasText: "Asks again" }).locator("select").selectOption("2"); await cmd("HSET", "user:30", "land", "fr", "age", "7"); await tiles_say({ 3: "11" }, "it keeps them when it asks again by itself"); await cmd("DEL", "user:30"); await tiles_say({ 3: "10" }, "every time");
+  await p.locator("label", { hasText: "Asks again" }).locator("select").selectOption("0"); await p.locator("#board-only button").click(); await tiles_say({ 3: "30" }, "until they are taken away");
+
+  // One range of time.
+  const time = p.locator("#board-time select").first(); await time.selectOption("own"); await p.fill('#board-time [aria-label="From"]', "2026-02-10"); await p.fill('#board-time [aria-label="To"]', "2026-03-05");
+  await tiles_say({ 2: many((r) => (r.month === 2 && r.day >= 10) || (r.month === 3 && r.day <= 5)), 3: "30" }, "one range of time for the whole board, both days included"); await soon(async () => [await chips(), (await apart())[3]], [["time 2026-02-10 to 2026-03-05 ×"], "not filtered by time"], "it can be seen as well");
+  eq(JSON.parse(await text_now()).time, { from: "2026-02-10", to: "2026-03-05" }, "and is part of the text"); await pick(0, "de:"); await tiles_say({ 2: many((r) => r.land === "de" && ((r.month === 2 && r.day >= 10) || (r.month === 3 && r.day <= 5))) }, "together with a filter");
+  await time.selectOption("7 days"); eq(JSON.parse(await text_now()).time, { last: "7 days" }, "or the last so many days"); await time.selectOption(""); await tiles_say({ 2: many((r) => r.land === "de") }, "or all of it"); await p.locator("#board-only button").click(); await tiles_say({ 2: "5,000" }, "and all is as before"); eq(JSON.parse(await text_now()).time, undefined, "in the text, too");
+  const back = (h) => new Date(Date.now() - h * 36e5).toISOString().slice(0, 19).replace("T", " "); await cmd("HSET", "visit:1", "came", back(0.5), "left", back(0)); await cmd("HSET", "visit:2", "came", back(50), "left", back(0.2));
+  await open(board("Visits", [["All", "SELECT count(*) AS n FROM hashes('visit:*')"], ["Left", "SELECT max(\"left\") IS NOT NULL AS n FROM hashes('visit:*')"], ["Counted", "SELECT count(\"left\") AS n FROM hashes('visit:*')"]], { time: { last: "3 hours" } }));
+  await tiles_say({ 0: "1", 2: "2" }, "each question by the column of time that it speaks of, or by its first one"); eq(await p.locator("#board-time select").first().inputValue(), "3 hours", "a range that somebody wrote is one of the choices");
+  await p.selectOption("#board-by select", "left"); await tiles_say({ 0: "2", 2: "2" }, "or by the one that is chosen"); await p.selectOption("#board-by select", "came"); await tiles_say({ 0: "1", 2: "1" }, "for all");
+
+  // Any value: quotes, nothing at all, numbers that JavaScript would round, ranges, moments.
+  await open(board("Odd", [["Words", "SELECT word, count(*) AS n FROM 'odd.csv' GROUP BY word", { ...bar, kind: "pie" }], ["Sizes", "SELECT size FROM 'odd.csv'", { kind: "histogram", x: 0, y: [], by: -1 }], ["Points", "SELECT seen, size FROM 'odd.csv'", { ...bar, kind: "dots" }], ["Which", "SELECT string_agg(coalesce(word, 'none'), ' + ' ORDER BY size) AS w FROM 'odd.csv'"], ["Big", "SELECT big, 1 AS n FROM 'odd.csv'", { ...bar, kind: "heat", by: 1 }], ["Lost", "SELECT upper(word) AS word, count(*) AS n FROM 'odd.csv' GROUP BY 1 ORDER BY 1", bar]], { only: [{ column: "word", is: odd[0] }] }));
+  await tiles_say({ 3: odd[0] }, "a filter that somebody wrote"); await tile(0).locator("[data-part]").click({ position: { x: 4, y: 87 } }); await tiles_say({ 3: odd.map((x) => x || "none").join(" + ") }, "a click on the slice that is left takes it away");
+  for (const w of odd) { await open(board("Odd one", [["Which", "SELECT string_agg(coalesce(word, 'none'), ' + ') AS w FROM 'odd.csv'"], ["One", "SELECT word, 1 AS n FROM 'odd.csv' WHERE word IS NOT DISTINCT FROM " + (w ? `'${w.replaceAll("'", "''")}'` : "NULL"), bar]])); await tile(1).locator("[data-part]").click(); await tiles_say({ 0: w || "none" }, `the value ${w || "(empty)"}`); await p.click('#b-tabs button[aria-label="Close Odd one"]'); }
+  await p.locator("#b-tabs .pick").getByText("Odd", { exact: true }).click(); await tile(1).locator('[aria-label^="0.2 to"]').click(); await tiles_say({ 3: odd.slice(2, 4).join(" + ") }, "a bar of a distribution is a range"); await tile(1).locator('[aria-label^="0.2 to"]').click();
+  await tile(2).locator("[data-part]").nth(3).click(); await tiles_say({ 3: odd[3] }, "a point"); await tile(2).locator("[data-part]").nth(3).click(); await tile(4).locator('[aria-label^="9007199254740994"]').click(); await tiles_say({ 3: odd[1] }, "a number that JavaScript would round"); await tile(4).locator('[aria-label^="9007199254740994"]').click();
+  await pick(5, "IT'S:"); await tiles_say({ 3: odd.map((x) => x || "none").join(" + ") }, "a value that was worked out is not looked for in the file"); await soon(async () => (await apart())[3], "not filtered by word", "and the board says so");
+  // The same question in other words: a filter gets to the file, wherever it stands in it.
+  const F = "'visits.csv'", ways = [`FROM ${F} SELECT count(*)`, `SELECT count(v.day) FROM ${F} v`, `SELECT count(visits.day) FROM ${F};`, `SELECT count(*) FROM read_csv(${F})`, `SELECT count(*) -- FROM 'x', "land"\nFROM/**/${F} -- the end\n;`, `WITH a AS (SELECT * FROM ${F}), b(n) AS (SELECT count(*) FROM a) SELECT n FROM b`, `SELECT (SELECT count(*) FROM ((SELECT * FROM ${F})))`,
+    `SELECT count(*) FROM (${F} v JOIN (SELECT 1 AS one) ON one = 1)`, `SELECT count(*) FROM range(1), ${F}`, `SELECT count(*) FROM ${F} WHERE extract(year FROM day) = 2026 AND land IS DISTINCT FROM 'x' AND land <> E'\\' FROM \\''`, `SELECT count(*) FROM ${F} WHERE day IN (SELECT day FROM ${F})`, `SELECT sum(n) FROM (SELECT land AS where_from, count(*) AS n FROM ${F} GROUP BY 1)`];
+  await open(board("Ways", ways.map((q, i) => ["Way " + i, q]), { only: [{ column: "Land", is: "de" }] })); await tiles_say(Object.fromEntries(ways.map((_, i) => [i, many((r) => r.land === "de")])), "a filter gets to the file, however the question is written");
+  await p.locator("#board-only button").click(); await tiles_say(Object.fromEntries(ways.map((_, i) => [i, "5,000"])), "and all of them can be asked without");
+  // One that was made before there were filters, in both orders in which its parts have been written.
+  const old = JSON.stringify({ bloodkv: "board", name: "Old", every: 0, tiles: [{ title: "A", query: "SELECT land, count(*) AS n FROM 'visits.csv' GROUP BY land", look: "plot", plot: { ...bar, z: 1 }, wide: false }, { title: "B", query: "SELECT 1 AS x;", look: "rows", wide: true, then: "-1m" }, { title: "C", query: "SELECT land, count(*) AS n FROM 'visits.csv' GROUP BY land", look: "plot", wide: true, plot: bar }] }, null, 2);
+  await open(old); await tiles_say({ 1: "1" }, "an old board opens"); eq(await text_now(), old, "and stays the same text");
+  for (const n of ["Old", "Ways", "Odd", "Visits", "Filters"]) await p.click(`#b-tabs button[aria-label="Close ${n}"]`);
   await p.click('#b-tabs button[aria-label="New query"]');
 
   // Notebooks: SQL, words and charts in one plain file.

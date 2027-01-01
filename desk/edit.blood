@@ -1,0 +1,274 @@
+/// Changing a DuckDB file where it is: ATTACH 'x.duckdb' (READ_WRITE).
+///
+/// While a statement changes it, the file is locked in the way DuckDB does it, so that nobody else has it open meanwhile.
+/// All that is new goes to places that nobody uses and to the disk, then the header that makes it valid, and that to the
+/// disk as well. Whenever this ends too early, the old header is still there, with all that it needs.
+namespace desk
+
+/// A table that is being changed. It is the only one.
+struct Edit { e: tables.DuckEdit, base: u64, file: u64 }
+
+/// The one sink of an `Edit`.
+const EDIT: u64 = 1 << 42
+
+/// What somebody is told who wants to change a table in a file that is not open for that.
+const ONLY_READ: str = "a file that is attached is only read. CREATE TABLE ... AS SELECT and COPY ... TO write new ones, and ATTACH ... (READ_WRITE) opens a DuckDB file to change it"
+
+fn slow(path: str) -> tables.Trouble { oops("TransactionContext Error: $path has been changed by somebody else in the meantime: ask again") }
+
+/// Does something with the open file `raw`.
+fn with_fd<T>(raw: i32, f: std.os.Fd -> Result<T, std.sys.IoError>) -> T fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let r = f(fd)
+    let _ = std.os.into_raw(move fd)
+    r?
+}
+
+/// Opens a file to change it, and locks it. Whatever somebody else has changed until now, `Paper` knows then. The answer is whether that was something.
+fn Drawer.grab(d: Drawer, file: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { tables.Trouble } {
+    let p = d.look(file)?
+    if p.edit.is_some() || p.far || p.mem.is_some() || p.held.is_some() { fail oops("${p.path} cannot be changed") }
+    try {
+        let fd = opened(p.path)?
+        // Another statement needs only a moment. Whoever has it open in DuckDB may keep it for hours.
+        let locked = false
+        let bad: Option<std.sys.IoError> = .None
+        for i in 0..40u64 {
+            let r = try { std.sys.Fs.lock(fd, alone())? }
+            if r is .Err(e) { if e.kind == .WouldBlock || e.kind == .Denied { std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 }); continue }; bad = .Some(e.clone()); break }
+            locked = true
+            break
+        }
+        let s = try { let s = std.sys.Fs.stat_fd(fd)?; (s.len, s.inode, s.modified.ns, std.sys.Fs.stat(std.sys.Fs.resolve(p.path)?)?.inode) }
+        let raw = std.os.into_raw(move fd)
+        let ok = try { d.locked(file, p, raw, locked, bad, s)? }
+        if ok.is_err() { std.sys.Fs.close(std.os.from_raw(raw))? }
+        ok?
+    } catch { std.sys.IoError { kind, path } => fail oops(told(std.sys.IoError { kind, path })), tables.Trouble { msg } => fail oops(msg) }
+}
+/// The lock for whoever changes a file: on Windows, none may reach as far as here.
+fn alone() -> std.os.FlockMode { if std.os.windows() { .ExclusiveNonBlocking } else { .RangeExclusive { start: 0, len: std.sys.MAX_FILE_LEN } } }
+
+/// On Windows, DuckDB has no locks, but lets nobody open what it has open to change it, and does not get what is open to be changed here. That we
+/// are not let in looks as if the file must not be changed at all, so we knock for a while. The lock is for those of us who come together.
+fn opened(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, tables.Trouble } {
+    for i in 0..40u64 {
+        match try { std.sys.Fs.open(path, .ReadWrite)? } {
+            .Ok(fd) => return fd
+            .Err(e) => if !std.os.windows() || e.kind != .Denied { fail e.clone() }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    fail oops("IO Error: $path is open in another program, or must not be changed. Close it there first")
+}
+/// `raw` is it, if it is `locked`. What somebody else has done until then is found by its size and time.
+fn Drawer.locked(d: Drawer, file: u64, p: Paper, raw: i32, locked: bool, bad: Option<std.sys.IoError>, s: Result<(u64, u64, i64, u64), std.sys.IoError>) -> bool needs { std.sys.Fs } fails { tables.Trouble } {
+    if !locked { fail oops(if bad is .Some(e) { "${p.path} cannot be locked: ${told(e.clone())}" } else { "IO Error: ${p.path} is open in another program. Close it there first" }) }
+    no_log(p.path)?
+    let (len, inode, time, there) = match s { .Ok(x) => x, .Err(e) => fail oops(told(e.clone())) }
+    if inode != there { fail slow(p.path) }
+    std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = .Some(raw); v[file].size = len; v[file].inode = inode; v[file].time = time }
+    len != p.size || inode != p.inode || time != p.time
+}
+
+/// Changes that DuckDB has written down elsewhere would be lost: they are for the file as it is now.
+fn no_log(path: str) needs { std.sys.Fs } fails { tables.Trouble } {
+    let real = std.sys.Fs.resolve(path) catch { _ => path.clone() }
+    for p in [path.clone(), real] { for x in [".wal", ".wal.checkpoint", ".wal.recovery"] {
+        let len = try { std.sys.Fs.stat("$p$x")?.len } catch { std.sys.IoError { kind, path } => if kind == .NotFound { 0 } else { fail oops(told(std.sys.IoError { kind, path })) } }
+        if len > 0 { fail oops("$path cannot be changed: $p$x has changes of DuckDB. Open the file in DuckDB and run CHECKPOINT there") }
+    } }
+}
+
+/// Nothing comes of it: the file gets the length that it had, and is free again.
+fn Drawer.let_go(d: Drawer, file: u64, cut: bool) needs { std.sys.Fs } {
+    let p = (try d.look(file)).ok() ?? return
+    let raw = p.edit ?? return
+    if cut { let _ = try { with_fd(raw) { fd => try { if std.sys.Fs.size(fd)? > p.size { std.sys.Fs.truncate(fd, p.size)? } } }? } }
+    let time = p.time
+    if (try { with_fd(raw) { fd => try { std.sys.Fs.stat_fd(fd)?.modified.ns } }? }) is .Ok(t) { time = t }
+    std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = .None; v[file].time = time }
+    let _ = try std.sys.Fs.close(std.os.from_raw(raw))
+}
+
+/// Makes what was written valid.
+fn Drawer.seal(d: Drawer, file: u64, s: tables.DuckSeal) needs { std.sys.Fs } fails { tables.Trouble } {
+    let p = d.look(file)?
+    let raw = p.edit ?? fail oops("${p.path} is not being changed")
+    let first = try { with_fd(raw) { fd => try { std.sys.Fs.sync(fd, .Stable)? } }? }
+    if first is .Err(e) { d.let_go(file, true); fail oops("${told(e.clone())}. Nothing has been changed") }
+    // From here on the length stays as it is: the header may be there, whatever is said.
+    let then = try { with_fd(raw) { fd => try {
+        let i: u64 = 0
+        while i < s.head.len() { i += std.sys.Fs.write_at(fd, s.at + i, s.head.view_range(i, s.head.len()))? }
+        std.sys.Fs.sync(fd, .Stable)?
+    } }? }
+    if then.is_ok() { let _ = try { with_fd(raw) { fd => try { if std.sys.Fs.size(fd)? > s.size { std.sys.Fs.truncate(fd, s.size)? } } }? } }
+    if (try { with_fd(raw) { fd => try { std.sys.Fs.size(fd)? } }? }) is .Ok(n) { std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = n } }
+    d.let_go(file, false)
+    if then is .Err(e) { fail oops("${told(e.clone())}. Look whether the change is there: that is not certain") }
+}
+
+/// Whether ATTACH asks for a file to change it: `(READ_WRITE)` insists, `(READ_ONLY false)` does not.
+fn take_write(mut o: tables.Options) -> (bool, bool) fails { tables.Trouble } {
+    let (want, must) = (false, false)
+    for x in ["read_only", "readonly"] { if take_option(mut o, x) is .Some(v) { want = !(flag_of(.Some(v)) ?? true) } }
+    if take_option(mut o, "read_write") is .Some(v) { must = flag_of(.Some(v)) ?? true; want = must }
+    if take_option(mut o, "access_mode") is .Some(v) {
+        let t = std.text.ascii_lower_str(text_of(v) ?? "")
+        if t == "read_write" { want = true; must = true } else if t == "read_only" { want = false } else if t != "automatic" { fail oops("Invalid Input Error: ACCESS_MODE is read_only, read_write or automatic") }
+    }
+    (want, must)
+}
+
+/// Whether this file may be changed where it is.
+fn Room.may_edit(r: Room, path: str, f: tables.Format) needs { std.sys.Fs } fails { tables.Trouble } {
+    if f != .Duck { fail oops("Not implemented Error: only DuckDB files can be changed where they are") }
+    if tables.on_web(path) || is_far(path) || path.starts_with(PAGE) { fail oops("Not implemented Error: only files on the disk can be changed where they are") }
+    r.inside(r.allowed(path, true)?)?
+}
+
+/// Looks again at the files that may be changed: a session can be long, and others change them as well.
+fn Room.renew_duck(r: Room) needs { tables.Files, std.sys.Fs } fails { tables.Trouble } {
+    let v: Vec<(u64, u64, u64, bool)> = std.sync.Shared.with_mutex(r.s) { mut x =>
+        let v: Vec<(u64, u64, u64, bool)> = []
+        if x.edit.len() == 0 { for i in 0..x.bases.len() { if x.bases[i].write && x.bases[i].ids.all({ k => k.is_none() }) { v.push((i, x.bases[i].file, x.bases[i].turn, x.bases[i].old)) } } }
+        v
+    }
+    for b in v {
+        let new = r.d.renew(b.1)?
+        if !new && !b.3 && tables.duck_turn(b.1)? == b.2 { continue }
+        r.reload(b.0, b.1)?
+    }
+}
+fn Room.reload(r: Room, base: u64, file: u64) needs { tables.Files } fails { tables.Trouble } {
+    let turn = tables.duck_turn(file)?
+    let sheets = tables.sheets(file, .Duck, tables.Options {})?
+    std.sync.Shared.with_mutex(r.s) { mut x =>
+        x.bases[base].ids = Vec.filled(sheets.len(), .None)
+        x.bases[base].rules = Vec.filled(sheets.len(), .None)
+        x.bases[base].sheets = move sheets
+        x.bases[base].turn = turn
+        x.bases[base].old = false
+    }
+}
+/// The size and time of a file as they are now. The answer is whether they are others than before.
+fn Drawer.renew(d: Drawer, file: u64) -> bool needs { std.sys.Fs } fails { tables.Trouble } {
+    let p = d.look(file)?
+    let s = try { std.sys.Fs.stat(std.sys.Fs.resolve(p.path)?)? } catch { std.sys.IoError { kind, path } => fail oops(told(std.sys.IoError { kind, path })) }
+    if s.len == p.size && s.inode == p.inode && s.modified.ns == p.time { return false }
+    all_in(p.path)?
+    std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = s.len; v[file].inode = s.inode; v[file].time = s.modified.ns }
+    true
+}
+
+/// A table in a file that is open to be changed, with all that a statement has to know for it.
+fn Room.dressed(r: Room, at: (u64, u64), move t: sql.Table) -> sql.Table needs { tables.Files } fails { tables.Trouble } {
+    let (write, duck, file, sheet, name, had) = std.sync.Shared.with_mutex(r.s) { mut x => let b = x.bases[at.0]; (b.write, b.format == .Duck, b.file, b.sheets[at.1].clone(), b.name.clone(), b.rules[at.1].clone()) }
+    if !write { if duck { t.why = ONLY_READ }; return move t }
+    let u = had ?? tables.duck_rules(file, sheet)?
+    if had.is_none() { std.sync.Shared.with_mutex(r.s) { mut x => x.bases[at.0].rules[at.1] = .Some(u.clone()) } }
+    if !u.why.is_empty() { t.why = "table \"${sheet.name}\" can only be read here: ${u.why}"; return move t }
+    t.head = .Some(duck_head(sheet, u))
+    t.sizes = u.sizes.clone()
+    t.file = [move name, if sheet.schema.is_empty() { "main" } else { sheet.schema.clone() }, sheet.name.clone()]
+    move t
+}
+/// A table as `sql.Lodger` wants to have it told.
+fn duck_head(s: tables.Sheet, u: tables.DuckRules) -> str {
+    let v: Vec<str> = []
+    let ids: Vec<str> = []
+    for i in 0..s.fields.len() {
+        ids.push("$i")
+        v.push("${tables.quoted(s.fields[i].name)} ${s.fields[i].type.text()}${if u.defaults[i].len() > 0 { " DEFAULT (${u.defaults[i]})" } else { "" }}${if u.full[i] { " NOT NULL" } else { "" }}")
+    }
+    for c in u.checks { v.push("CHECK ($c)") }
+    "1 ${ids.len()} ${std.text.join(ids, ",")}\nCREATE TABLE t(${std.text.join(v, ", ")});"
+}
+
+/// A new table for a file that is attached.
+fn Room.place(r: Room, name: [str]) -> Option<Vec<str>> needs { tables.Files, std.sys.Fs } fails { tables.Trouble } {
+    if name.len() < 2 || name.len() > 3 { return .None }
+    r.renew_duck()?
+    let hit: Option<(str, bool)> = std.sync.Shared.with_mutex(r.s) { mut x => for b in x.bases { if tables.same_word(b.name, name[0]) { return if b.format == .Duck { .Some((b.name.clone(), b.write)) } else { .None } } }; .None }
+    let (base, write) = hit ?? return .None
+    if !write { fail oops("Not implemented Error: $ONLY_READ") }
+    .Some([move base, if name.len() == 3 { name[1].clone() } else { "main" }, name[name.len() - 1].clone()])
+}
+
+/// What is about to happen to a table.
+enum Step { Rows, New { fields: Vec<tables.Field>, full: Vec<bool>, over: bool }, Gone }
+
+/// Begins to change a table: from now on nobody else can open the file.
+fn Room.edit(r: Room, name: [str], step: Step) needs { tables.Files, std.sys.Fs, std.sys.Clock } fails { tables.Trouble } {
+    let hit: Option<u64> = .None
+    let (file, path, may, busy, read, turn) = (0u64, "", false, false, false, 0u64)
+    let was: Option<(tables.Sheet, tables.DuckRules)> = .None
+    std.sync.Shared.with_mutex(r.s) { mut x =>
+        may = x.gate.write
+        busy = x.edit.len() > 0
+        for i in 0..x.bases.len() { if x.bases[i].write && tables.same_word(x.bases[i].name, name[0]) {
+            hit = .Some(i)
+            file = x.bases[i].file
+            path = x.bases[i].path.clone()
+            turn = x.bases[i].turn
+            read = x.bases[i].ids.any({ k => k.is_some() })
+            for j in 0..x.bases[i].sheets.len() {
+                let s = x.bases[i].sheets[j]
+                if s.name != name[2] || (if s.schema.is_empty() { "main" } else { s.schema.clone() }) != name[1] { continue }
+                if x.bases[i].rules[j] is .Some(u) { was = .Some((s.clone(), u.clone())) }
+            }
+        } }
+    }
+    let base = hit ?? fail oops("Catalog Error: Table with name ${name[2]} does not exist!")
+    if !may { fail oops("Permission Error: writing files is not allowed here") }
+    if busy { fail oops("INTERNAL Error: two tables would be changed at once") }
+    r.may_edit(path, .Duck)?
+    let new = r.d.grab(file)?
+    let e = try {
+        let moved = new || tables.duck_turn(file)? != turn
+        // What a statement has read of the file has to be as it was.
+        if moved && read && !(step is .Gone) { fail slow(path) }
+        match step {
+            .New { fields, full, over } => tables.DuckEdit.make(file, tables.Sheet { schema: name[1].clone(), name: name[2].clone(), fields: fields.clone() }, full, over)?
+            .Gone => tables.DuckEdit.wipe(file, tables.Sheet { schema: name[1].clone(), name: name[2].clone(), fields: [] })?
+            .Rows => {
+                let old = was ?? fail slow(path)
+                if moved {
+                    // The statement knows the table as it was. When all it does is to add rows, only its columns and rules matter.
+                    let now: Option<tables.Sheet> = .None
+                    for s in tables.sheets(file, .Duck, tables.Options {})? { if s.name == old.0.name && s.schema == old.0.schema { now = .Some(s.clone()) } }
+                    let s = now ?? fail slow(path)
+                    if duck_head(s, tables.duck_rules(file, s)?) != duck_head(old.0, old.1) { fail slow(path) }
+                }
+                tables.DuckEdit.open(file, old.0.schema, old.0.name)?
+            }
+        }
+    }
+    match move e {
+        .Ok(e) => std.sync.Shared.with_mutex(r.s) { mut x => x.bases[base].old = true; x.edit = [Edit { e: move e, base, file }] }
+        .Err(t) => { r.d.let_go(file, true); fail move t }
+    }
+}
+
+/// Takes the change out while somebody works with it.
+fn Room.on_edit(r: Room, f: (mut tables.DuckEdit) -> Result<(), tables.Trouble>) fails { tables.Trouble } {
+    let e = std.sync.Shared.with_mutex(r.s) { mut x => (try x.edit.pop()).ok() } ?? fail oops("INTERNAL Error: no table is being changed")
+    let t = f(mut e.e)
+    std.sync.Shared.with_mutex(r.s) { mut x => x.edit.push(move e) }
+    t?
+}
+fn Room.edits(r: Room) -> bool { std.sync.Shared.with_mutex(r.s) { mut x => x.edit.len() > 0 } }
+
+/// All of the change, or nothing.
+fn Room.seal(r: Room) needs { tables.Files, std.sys.Fs } fails { tables.Trouble } {
+    let (e, wait) = std.sync.Shared.with_mutex(r.s) { mut x => ((try x.edit.pop()).ok(), x.wishes.len() > 0) }
+    let e = e ?? return
+    // Whoever asks for a table of this file after that gets it as it is then.
+    std.sync.Shared.with_mutex(r.s) { mut x => for i in mut x.bases[e.base].ids { i = .None } }
+    if !wait && !e.e.is_new() { return r.d.let_go(e.file, true) }
+    match try { if wait { fail oops(WAIT) }; e.e.seal()? } {
+        .Ok(s) => r.d.seal(e.file, s)?
+        .Err(t) => { r.d.let_go(e.file, true); fail t.clone() }
+    }
+}

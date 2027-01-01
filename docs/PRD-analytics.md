@@ -45,7 +45,7 @@ What they have, and where BloodKV is with it. A ✓ below marks what is done:
 | CSV, TSV, JSON, NDJSON, Parquet | read, write | read; writes CSV, Parquet | read, write ✓ | phase 1 |
 | Excel `.xlsx` | read, write | read | read, write ✓ | phase 1 |
 | `.xls`, `.ods` | no | read | read, write ✓ | phase 1, reading and writing |
-| `.duckdb` files | its own | open, attach | open, attach, write new ones ✓; change them where they are: open | phase 1 |
+| `.duckdb` files | its own | open, attach | open, attach, write new ones, change them where they are ✓ | phase 1 |
 | Folders and patterns | yes | yes | yes ✓ | phase 1 |
 | `s3://`, `https://` | read, write | browse, read | read, write to `s3://` ✓ | phase 1 |
 | More data than memory | yes | DuckDB's | history and backups only | phase 4 |
@@ -121,7 +121,7 @@ What [DuckLocal](https://ducklocal.app) does well on one desk, in the dashboard 
 | Overview | For each column: empty values, distinct values, range, median and distribution | P0 ✓ |
 | History | Every query that ran, with its time and rows. Searchable | P1 ✓ |
 | Notebooks | Plain `.sql` files with `-- %%` between cells: SQL, text and charts. They can be compared and committed like code, and exported as HTML, Markdown or Jupyter | P1 ✓ |
-| Dashboards | Plain text files, and live ones that change with the data ✓. Charts that filter each other and a range of time for all: [help wanted](../README.md#help-wanted) | P1 |
+| Dashboards | Plain text files, and live ones that change with the data. Charts that filter each other, and one range of time for all | P1 ✓ |
 | Sharing | One HTML file without a server, or a link that only shows this | P1 ✓ |
 | Metrics | A name and one definition for "revenue", for people and agents alike | P2 |
 | Agents | Propose a query, a chart or a dashboard, which a person looks at first | P1 |
@@ -132,7 +132,7 @@ Where it goes further: past states with one slider (`AS OF`), live data, several
 ### 6.7 Speed and size (phase 4)
 
 - P1 All cores work on one query. Data that does not fit into memory goes to disk.
-- P1 The order of joins is worked out from statistics. Parts of files and tables whose smallest and largest value rule them out are not read.
+- P1 ✓ The order of joins is worked out from statistics, those in Parquet and DuckDB files, too. Parts of files and tables whose smallest and largest value rule them out are not read.
 - P0 ✓ The binary stays below 20 MB, and commands on keys are as fast as before while nobody asks questions in SQL. (15 MB was the plan. The SQL engine is in there twice, once for the server and once, packed to 1.7 MB, for the browser.)
 
 ## 7. How it is built

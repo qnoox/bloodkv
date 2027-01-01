@@ -101,6 +101,8 @@ pub const N_NEW: u32 = 8192
 pub struct Event { db: u64, name: str, key: Vec<u8>, word: Option<Said> = .None }
 /// What `PUBLISH` said in a transaction, on channel `key`. It goes out in line with the events.
 pub struct Said { text: Vec<u8>, shard: bool, led: bool }
+/// `HELLO` in a transaction changed the protocol of client `to`. What it hears of the events before number `at` still comes in the one it had.
+@derive(Copy) pub struct Respoken { to: u64, at: u64, v3: bool }
 
 /// A key some client is watching. `ver` moves on every change.
 /// `stale` marks one that SWAPDB replaced by a dead key: its removal changes nothing.
@@ -119,7 +121,8 @@ pub struct Stale { k: Vec<u8>, ids: Vec<u64>, by: u64 }
 
 impl Keyed for Tracked { fn key(e: Self) -> [u8] { e.k } }
 
-/// Large values on their way out. Another thread frees them, so that no client waits for it.
+/// Large values on their way out. Another thread frees them, so that no client waits for it. Without one they go at once,
+/// see `Shard.empty`.
 pub struct Trash {
     n: u64
     tables: Vec<Dict<Entry>>
@@ -145,6 +148,7 @@ const LARGE: u64 = 16_384 // from this size on, values are freed later
 
 pub struct Shard {
     trash: Trash
+    helped: bool  // a thread comes by for the trash, see `Db.take_out`
     id: u64
     sk: Salt
     now: i64      // ms, never goes back
@@ -224,7 +228,7 @@ pub fn Shard.new(id: u64, sk: Salt, dbs: u64, seed: u64) -> Shard {
         lists: Pool.new(), hashes: Pool.new(), sets: Pool.new(), zsets: Pool.new(), streams: Pool.new(),
         docs: Pool.new(), vecs: Pool.new(), jobs: Pool.new(), sketches: Sketches.new(), series: Pool.new(), tables: Pool.new(), pieces: Pool.new(), era: 0,
         mem: 0, cfg: Cfg {}, custom: Custom {}, rng: std.rand.seeded(seed ^ (id * 0x9e37)),
-        trash: Trash.new(), hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [], finder: Finder.new(),
+        trash: Trash.new(), helped: false, hooks: false, bcast: false, watch: Dict.new(), wait: Dict.new(), track: Dict.new(), leases: Dict.new(), stale: [], aside: [], finder: Finder.new(),
         logging: false, silent: false, follow: false, led: false, clk: 0, epoch: 0, last: 0, fence: 0, log: std.bytes.Bytes.new(),
         snapping: false, gen: 0, stray: 0, side: std.bytes.Bytes.new(), late: [],
         filming: false, looking: false, look: 0, look_ms: 0, seen: 0, unseen: 0, wants: [], kept: std.bytes.Bytes.new(),
@@ -262,6 +266,7 @@ pub struct Call {
     epoch: u64    // the newest log frame with a change that was made or seen here
     clk: u64      // the latest tick of the log clock that this caller has seen
     ready: Vec<Vec<u8>> // keys that got data while clients wait for them
+    mild: Vec<Vec<u8>> = [] // those among them that are not new and got nothing that XREAD could read
     enlist: bool  // when it blocks, put `client` in line at every key
     track: bool   // remember that `client` keeps copies of the keys it reads
     events: Vec<Event>
@@ -279,6 +284,7 @@ pub struct Call {
     fate: Fate    // and why the command cannot be served here
     slot: u64
     full: bool = false // no memory is left: a table may change, but not grow
+    turns: Vec<Respoken> = []
 }
 
 pub fn Call.new(us: i64) -> Call {
@@ -508,15 +514,26 @@ pub fn Shard.stirred(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
     c.dirty += 1
     if !s.hooks { return }
     let k = own(Keyed.key(s.ks[c.db].ents[i]))
-    s.wake(mut c, k)
+    s.wake(mut c, k, name, true)
     if (s.cfg.notify & class) != 0 { s.tell(mut c, k, class, name) }
 }
 
 /// Has those who wait for this key looked after.
-fn Shard.wake(s: Shard, mut c: Call, k: [u8]) {
+fn Shard.wake(s: Shard, mut c: Call, k: [u8], why: str, stirred: bool) {
     if s.wait.len() == 0 { return }
     let name = scoped(c.db, k)
-    if s.wait.find(s.sk, name).is_some() && !c.ready.contains(name) { c.ready.push(move name) }
+    if s.wait.find(s.sk, name).is_none() { return }
+    let mild = if stirred { why != "xgroup-destroy" } else { why == "expire" || why == "persist" || why == "xdel" || why == "xtrim" }
+    if !mild { c.take_mild(name) }
+    if c.ready.contains(name) { return }
+    if mild && !c.mild.contains(name) { c.mild.push(name.clone()) }
+    c.ready.push(move name)
+}
+
+/// Whether this key was only touched. It does not count as that any more.
+pub fn Call.take_mild(mut c: Call, name: [u8]) -> bool {
+    for i in 0..c.mild.len() { if c.mild[i].view_of() == name { let _ = c.mild.try_remove(i); return true } }
+    false
 }
 
 @cold
@@ -529,7 +546,7 @@ fn Shard.fire_at(mut s: Shard, mut c: Call, i: u64, class: u32, name: str) {
 /// Tells everyone who asked about this key: watchers, waiting clients, local caches, listeners.
 fn Shard.fire(mut s: Shard, mut c: Call, k: [u8], class: u32, name: str) {
     let by = if class == N_EXPIRED || class == N_EVICTED { 0 } else { c.client }
-    s.wake(mut c, k)
+    s.wake(mut c, k, name, false)
     if s.watch.len() > 0 || s.track.len() > 0 {
         let sk = scoped(c.db, k)
         if s.watch.find(s.sk, sk) is .Some(w) { if s.watch.ents[w].stale && class == N_EXPIRED { s.watch.ents[w].stale = false } else { s.watch.ents[w].ver += 1 } }
@@ -572,6 +589,9 @@ fn Shard.let_go(mut s: Shard, mut c: Call, move e: Entry, class: u32, name: str)
     if s.hooks { s.fire(mut c, Keyed.key(e), class, name) }
 }
 
+/// Frees what was thrown away when nobody else will: in the library, which has no threads, and while a server reads its files.
+fn Shard.empty(mut s: Shard) { if !s.helped && s.trash.n > 0 { s.trash = Trash.new() } }
+
 /// Takes the value of a pool out of use.
 pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
     if id >= PACKED { return }
@@ -591,6 +611,7 @@ pub fn Shard.free(mut s: Shard, kind: Kind, id: u32, size: u64) {
             .Bloom | .Cuckoo | .Grid | .Top | .Digest => s.sketches.drop(kind, id, true, mut s.trash.sketches)
             .Series => s.trash.series.items.push(s.series.take(id, Series.new()))
         }
+        s.empty()
         return
     }
     match kind {
@@ -720,6 +741,7 @@ pub fn Shard.flush(mut s: Shard, mut c: Call, db: Option<u64>) {
         let series = std.mem.replace(mut s.series, Pool.new())
         if s.trash.series.items.len() == 0 { s.trash.series = move series }
     }
+    s.empty()
     s.bcast = bcast
     c.dirty += 1
 }

@@ -3,7 +3,7 @@ namespace desk
 
 /// What is known by a number. Files are opened for each read and closed again: that is a small part of what a large
 /// read takes, several threads can do it at once, and nothing is left open.
-pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>>, m: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>> }
+pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>>, m: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>, logs: std.sync.Shared<std.sync.Mutex<Vec<Log>>> }
 
 struct Paper {
     path: str
@@ -14,11 +14,21 @@ struct Paper {
     far: bool = false // `path` is an address
     mem: Option<u64> = .None    // it is only here, in `m`
     held: Option<u64> = .None   // or a part of a table in a server
+    edit: Option<i32> = .None   // it is being changed where it is, and this is it: open and locked
+    grows: bool = false         // a log: what is there stays, and more comes behind it
+    lite: bool = false          // SQLite: other programs may be writing to it
+    count: u32 = 0              // its changes
+    log: Option<u64> = .None    // the newer pages, in `logs`
+    log_size: u64 = 0           // how long its log was when it was opened, and when that was changed
+    log_time: i64 = 0
 }
 
-pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]), m: std.sync.Shared.new_mutex([]) } }
-pub fn Drawer.close(move d: Drawer) { let Drawer { v, m } = move d; std.sync.Shared.release_mutex(move v); std.sync.Shared.release_mutex(move m) }
-pub fn Drawer.share(d: Drawer) -> Drawer { Drawer { v: d.v.share(), m: d.m.share() } }
+/// The log beside an SQLite file.
+struct Log { paper: Paper, l: tables.LiteLog }
+
+pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]), m: std.sync.Shared.new_mutex([]), logs: std.sync.Shared.new_mutex([]) } }
+pub fn Drawer.close(move d: Drawer) { let Drawer { v, m, logs } = move d; std.sync.Shared.release_mutex(move v); std.sync.Shared.release_mutex(move m); std.sync.Shared.release_mutex(move logs) }
+pub fn Drawer.share(d: Drawer) -> Drawer { Drawer { v: d.v.share(), m: d.m.share(), logs: d.logs.share() } }
 
 /// Lays bytes ready as a file, or a part of a table that the server has.
 fn Drawer.lay(d: Drawer, held: Option<u64>, len: u64, move b: Vec<u8>) -> u64 {
@@ -32,7 +42,7 @@ fn Drawer.clear(d: Drawer) { std.sync.Shared.with_mutex(d.m) { mut m => for b in
 
 /// What went wrong, for people.
 pub fn told(e: std.sys.IoError) -> str {
-    let why = match e.kind { .NotFound => "there is no such file", .Denied | .NotPermitted => "not allowed", .IsDir => "that is a folder", .NotDir => "a part of the path is not a folder", .Exists => "it exists already", _ => "the disk does not answer as it should" }
+    let why = match e.kind { .NotFound => "there is no such file", .Denied | .NotPermitted => if std.os.windows() { "not allowed, or another program has it open" } else { "not allowed" }, .IsDir => "that is a folder", .NotDir => "a part of the path is not a folder", .Exists => "it exists already", _ => "the disk does not answer as it should" }
     "${e.path}: $why"
 }
 
@@ -43,23 +53,104 @@ fn Drawer.look(d: Drawer, file: u64) -> Paper fails { tables.Trouble } {
 
 fn Drawer.put(d: Drawer, move p: Paper) -> u64 { std.sync.Shared.with_mutex(d.v) { mut v => v.push(move p); v.len() - 1 } }
 
-/// An existing file, to read it.
-pub fn Drawer.open(d: Drawer, path: str) -> u64 needs { std.sys.Fs, Far } fails { tables.Trouble } {
-    if is_far(path) { let size = Far.size(path)?; return d.put(Paper { path: path.clone(), size, inode: 0, time: 0, own: false, far: true }) }
-    let s = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+/// An existing file, to read it. It is `plain` when it is known to be no database.
+pub fn Drawer.open(d: Drawer, path: str, plain: bool = false) -> u64 needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    let p = if is_far(path) { Paper { path: path.clone(), size: Far.size(path)?, inode: 0, time: 0, own: false, far: true } } else {
+        near(path)? ?? fail tables.Trouble { msg: told(std.sys.IoError { kind: .NotFound, path: path.clone() }) }
+    }
+    if !p.far { all_in(path)? }
+    let f = tables.format_of(path)
+    if plain || (f.is_some() && f != .Some(.Duck) && f != .Some(.Lite)) { return d.put(move p) }
+    // A database can have any name.
+    let head = std.bytes.Bytes.new()
+    d.fetch(p, 0, 100, mut head)?
+    if head.len() >= 100 && tables.is_lite(head.view_of()) { d.look_beside(mut p, head.view_of())? } else if head.len() >= 100 && tables.is_duck(head.view_of()) && f != .Some(.Duck) && !p.far { moved_in(path)? }
+    d.put(move p)
+}
+
+/// A file on this computer, or nothing if there is none.
+fn near(path: str) -> Option<Paper> needs { std.sys.Fs } fails { tables.Trouble } {
+    let s = try { std.sys.Fs.stat(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { kind, path } => if kind == .NotFound { return .None } else { fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
     if s.kind != .File { fail tables.Trouble { msg: "$path: that is no file" } }
-    all_in(path)?
-    d.put(Paper { path: path.clone(), size: s.len, inode: s.inode, time: s.modified.ns, own: false })
+    .Some(Paper { path: path.clone(), size: s.len, inode: s.inode, time: s.modified.ns, own: false })
 }
 
 /// DuckDB keeps the latest changes in a file of their own, beside the database, until it moves them over. Nobody shall
 /// miss them without a word, nor find them in another database that has taken the place of the old one.
-fn all_in(path: str) needs { std.sys.Fs } fails { tables.Trouble } {
-    if tables.format_of(path) is .Some(f) { if f != .Duck { return } } else { return }
+fn all_in(path: str) needs { std.sys.Fs } fails { tables.Trouble } { if tables.format_of(path) == .Some(.Duck) { moved_in(path)? } }
+fn moved_in(path: str) needs { std.sys.Fs } fails { tables.Trouble } {
     let log = "$path.wal"
     let b = std.bytes.Bytes.new()
     let some = try { if std.sys.Fs.stat(log)?.len > 256 * 1_048_576 { true } else { std.sys.Fs.read_into(log, mut b)?; tables.duck_wal(b.view_of()) } } catch { std.sys.IoError { kind, path } => if kind == .NotFound { false } else { fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
     if some { fail tables.Trouble { msg: "$path: its latest changes are still in $log. Close it in DuckDB, or run CHECKPOINT there" } }
+}
+
+/// The path of what SQLite puts beside a file: `app.db-wal`. A link does not count, but where it leads to.
+fn beside(path: str, end: str) -> str needs { std.sys.Fs } fails { tables.Trouble } {
+    if is_far(path) { let bare = tables.bare_path(path); return "$bare$end${path[bare.len()..path.len()]}" }
+    try { "${std.sys.Fs.resolve(path)?}$end" } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+}
+/// The file there, if there is one.
+fn beside_it(path: str, end: str) -> Option<Paper> needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    let at = beside(path, end)?
+    if !is_far(path) { return near(at)? }
+    let size = try Far.size(at)
+    match size {
+        .Ok(n) => .Some(Paper { path: at, size: n, inode: 0, time: 0, own: false, far: true })
+        // Whoever must not look for it is told the same as for a file that is not there. Any other trouble is trouble.
+        .Err(e) => if at.starts_with(PAGE) || not_there(e.msg) { .None } else { fail e }
+    }
+}
+/// Whether the other side has answered, and has no such file for us.
+fn not_there(msg: str) -> bool { if msg.contains("NoSuchKey") || msg.contains("AccessDenied") { return true }; for x in ["not found", "access denied", "cannot be read from here", "status 400", "status 401", "status 403", "status 404", "status 405", "status 410"] { if msg.ends_with(x) { return true } }; false }
+
+/// Finds the changes to an SQLite file that are not in it yet. `head` is what it begins with.
+fn Drawer.look_beside(d: Drawer, mut p: Paper, head: [u8]) needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    p.lite = true
+    p.count = std.bytes.load_u32_be(head, 24)
+    let logged = head[19] == 2
+    // Each look at a file far away takes a while, so only for the one that there can be.
+    if !p.far || !logged { if beside_it(p.path, "-journal")? is .Some(j) {
+        let b = std.bytes.Bytes.new()
+        if try { d.fetch(j, 0, 8, mut b)? } is .Err(e) { fail vanished(p, "-journal", e)? }
+        if tables.lite_undo(b.view_of()) { fail tables.Trouble { msg: "${p.path}: a change to it is not complete, ${j.path} tells. Either another program is writing just now, or it was interrupted: then open the file once with SQLite, which undoes the change" } }
+    } }
+    if !p.far || logged { if beside_it(p.path, "-wal")? is .Some(w) {
+        w.grows = true
+        p.log_size = w.size
+        p.log_time = w.time
+        let file = d.put(w.clone())
+        let l = match provide { tables.Files.Disk(d) } { try { tables.lite_log(file)? } } { .Ok(x) => x ?? return, .Err(e) => fail vanished(p, "-wal", e)? }
+        if l.page != tables.lite_page(head) { fail tables.Trouble { msg: "${p.path}: its log ${w.path} belongs to another file" } }
+        p.size = l.pages * l.page
+        p.log = .Some(std.sync.Shared.with_mutex(d.logs) { mut v => v.push(Log { paper: move w, l: move l }); v.len() - 1 })
+    } }
+}
+
+/// What lies beside a file can be gone between the look for it and the look into it: whoever was writing is done just now.
+fn vanished(p: Paper, end: str, e: tables.Trouble) -> tables.Trouble needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    if beside_it(p.path, end)?.is_none() { tables.Trouble { msg: "${p.path} has been changed while it was read" } } else { e.clone() }
+}
+
+/// Whether an SQLite file is as it was when it was opened, together with what lies beside it. Of one that is far away or in a page, nobody knows.
+fn Drawer.same(d: Drawer, file: u64) -> bool needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    let p = d.look(file)?
+    if !p.lite || (p.far && !p.path.starts_with(PAGE)) { return true }
+    if p.far { return false }
+    let now = near(p.path)? ?? return false
+    let w = beside_it(p.path, "-wal")?
+    let log = if w is .Some(x) { (x.size, x.time) } else { (0u64, 0i64) }
+    // The length that it had by itself is not kept when there is a log, but then its time is enough.
+    now.inode == p.inode && now.time == p.time && (p.log.is_some() || now.size == p.size) && log.0 == p.log_size && log.1 == p.log_time && beside_it(p.path, "-journal")?.is_none()
+}
+
+/// Forgets the logs of files that nobody has open, which can be large. The files of databases that are attached are `kept`.
+fn Drawer.forget(d: Drawer, kept: Vec<u64>) {
+    let there: Vec<u64> = []
+    std.sync.Shared.with_mutex(d.v) { mut v =>
+        for i in 0..v.len() { if v[i].log is .Some(k) { if kept.contains(i) { there.push(k) } else { v[i].log = .None; v[i].size = 0; v[i].inode = 0 } } }
+    }
+    std.sync.Shared.with_mutex(d.logs) { mut v => for i in 0..v.len() { if !there.contains(i) && v[i].l.spots.len() > 0 { v[i].l.spots = Map.new() } } }
 }
 
 /// A new file. It gets its name with `keep`, so that nobody ever sees half of one, and an old one stays until then.
@@ -99,29 +190,76 @@ fn Drawer.write_mem(d: Drawer, i: u64, at: u64, data: [u8]) {
 /// Removes a new file that nobody wants any more.
 pub fn Drawer.drop(d: Drawer, file: u64) needs { std.sys.Fs } { if (try d.look(file)) is .Ok(p) { if p.mem is .Some(i) { std.sync.Shared.with_mutex(d.m) { mut m => m[i] = std.bytes.Bytes.new() } } else if p.own { let _ = try std.sys.Fs.remove(p.path) } } }
 
+/// Adds bytes of a file that is not only in memory.
+fn Drawer.fetch(d: Drawer, p: Paper, at: u64, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    if p.far { if at < p.size { Far.read(p.path, at, std.num.min(n, p.size - at), mut out)? }; return }
+    let same = true
+    try {
+        let fd = std.sys.Fs.open(p.path, .Read)?
+        let got = try {
+            same = p.is_still(std.sys.Fs.stat_fd(fd)?)
+            let left = if same { n } else { 0 }
+            while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k }
+            // Whoever changes this one does so page by page, and perhaps just now.
+            if p.lite && same {
+                same = p.is_still(std.sys.Fs.stat_fd(fd)?)
+                let b = std.bytes.Bytes.new()
+                if std.sys.Fs.read_at(fd, 24, 4, mut b)? == 4 && std.bytes.load_u32_be(b.view_of(), 0) != p.count { same = false }
+            }
+        }
+        std.sys.Fs.close(move fd)?
+        got?
+    } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
+    if !same { fail tables.Trouble { msg: "${p.path} has been changed while it was read" } }
+}
+
+fn Paper.is_still(p: Paper, s: std.sys.Stat) -> bool { p.own || p.grows || ((s.len == p.size || p.log.is_some()) && s.inode == p.inode && s.modified.ns == p.time) }
+
+/// The same for an SQLite file, some of whose pages are in log `i`.
+fn Drawer.fetch_logged(d: Drawer, p: Paper, i: u64, at: u64, n: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs, Far } fails { tables.Trouble } {
+    // Pieces: whether each is in the log, where, and how long.
+    let v: Vec<(bool, u64, u64)> = []
+    let head: Vec<u8> = []
+    let log: Option<Paper> = std.sync.Shared.with_mutex(d.logs) { mut x =>
+        let page = x[i].l.page
+        head = x[i].l.head.clone()
+        let a = at
+        while a < std.num.min(at.saturating_add(n), p.size) {
+            let k = std.num.min(page - a % page, std.num.min(at.saturating_add(n), p.size) - a)
+            let spot = x[i].l.spots.get_cloned(a / page + 1)
+            if spot is .Some(s) { v.push((true, s + a % page, k)) } else if v.len() > 0 && !v[v.len() - 1].0 { v[v.len() - 1].2 += k } else { v.push((false, a, k)) }
+            a += k
+        }
+        .Some(x[i].paper.clone())
+    }
+    let w = log ?? return
+    let some = false
+    for x in v {
+        let was = out.len()
+        d.fetch(if x.0 { w } else { p }, x.1, x.2, mut out)?
+        if out.len() != was + x.2 { fail tables.Trouble { msg: "${p.path} is shorter than its log ${w.path} says" } }
+        some = some || x.0
+    }
+    if !some { return }
+    // When all changes have been moved, the log begins anew: then it has another head.
+    let b = std.bytes.Bytes.new()
+    d.fetch(w, 0, head.len(), mut b)?
+    if !b.view_of().eq(head) { fail tables.Trouble { msg: "${p.path} has been changed while it was read" } }
+}
+
 pub layer tables.Files.Disk(d: Drawer): tables.Files needs { std.sys.Fs, Far } {
     fn size(file: u64) -> u64 fails { tables.Trouble } { d.look(file)?.size }
     fn read(file: u64, at: u64, n: u64, mut out: std.bytes.Bytes) fails { tables.Trouble } {
         let p = d.look(file)?
         if p.mem is .Some(i) { std.sync.Shared.with_mutex(d.m) { mut m => if at < m[i].len() { out.push_bytes(m[i].view_range(at, std.num.min(at.saturating_add(n), m[i].len()))) } }; return }
         if p.held is .Some(i) { if at < p.size { Far.held(i, at, std.num.min(n, p.size - at), mut out)? }; return }
-        if p.far { if at < p.size { Far.read(p.path, at, std.num.min(n, p.size - at), mut out)? }; return }
-        let same = true
-        try {
-            let fd = std.sys.Fs.open(p.path, .Read)?
-            let got = try {
-                let s = std.sys.Fs.stat_fd(fd)?
-                same = p.own || (s.len == p.size && s.inode == p.inode && s.modified.ns == p.time)
-                let left = if same { n } else { 0 }
-                while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k }
-            }
-            std.sys.Fs.close(move fd)?
-            got?
-        } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } }
-        if !same { fail tables.Trouble { msg: "${p.path} has been changed while it was read" } }
+        // Nobody else can change it now, and we leave alone what is there.
+        if p.edit is .Some(raw) { return try { with_fd(raw) { fd => try { let left = n; while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
+        if p.log is .Some(i) { d.fetch_logged(p, i, at, n, mut out)? } else { d.fetch(p, at, n, mut out)? }
     }
     fn write(file: u64, at: u64, data: [u8]) fails { tables.Trouble } {
         let p = d.look(file)?
+        if p.edit is .Some(raw) { return try { with_fd(raw) { fd => try { let i: u64 = 0; while i < data.len() { i += std.sys.Fs.write_at(fd, at + i, data[i..data.len()])? } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
         if !p.own { fail tables.Trouble { msg: "${p.path} is only open for reading" } }
         if p.mem is .Some(i) { d.write_mem(i, at, data); std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = std.num.max(v[file].size, at + data.len()) }; return }
         try {

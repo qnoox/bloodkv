@@ -6,7 +6,7 @@
 # Needs python3; what else a part needs, it leaves out with a word when it is missing.
 #   unit     the tests inside the packages, with the Blood toolchain
 #   behave   the server as its users see it: network, HTTP, MCP, JSON, vectors, durability, command line
-#   tables   files, and SQL, compared with DuckDB, pyarrow, openpyxl, xlrd, xlwt and LibreOffice, as far as they are there
+#   tables   files, and SQL, compared with DuckDB, SQLite, pyarrow, openpyxl, xlrd, xlwt and LibreOffice, as far as they are there
 #            (PYTHONPATH says where). SQLTESTS=path/to/duckdb/test/sql runs the tests of DuckDB that have to pass, too
 #   embed    the C library from C and Python, and the WebAssembly module
 #   crash    SIGKILL while clients write, then: is everything there that was acknowledged? The same with replicas
@@ -42,7 +42,7 @@ unit() {
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
   # what SQL in the dashboard is made of: not in the repository, and the server does not compile without it
   [ -f server/page.blood ] || python3 tools/gen_web.py --without
-  local r=0; for p in engine store lua sentinel cluster tables sql desk server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
+  local r=0; for p in engine store lua sentinel cluster tables sql desk live server; do printf '%-7s' $p; file "unit-$p" blood test $p || r=1; done; return $r
 }
 behave() { ls tests/behave/*.py | grep -v rig.py | xargs -P 3 -I{} bash -c 'file "$(basename {} .py)" python3 {} "$1"' _ "$bin"; }
 tables() {
@@ -50,7 +50,8 @@ tables() {
   command -v blood > /dev/null || { echo "left out: no Blood toolchain"; return; }
   make -s build/desk || return 1
   local r=0
-  printf '%s\n' text duck parquet sheets parse calls sql sqltraps | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
+  printf '%s\n' text duck duckedit lite parquet sheets parse calls sql sqltraps sqlspill | xargs -P 3 -I{} bash -c 'file "tables-{}" python3 tests/tables/{}.py build/desk' || r=1
+  file "tables-joins" python3 tests/tables/joins.py "$bin" || r=1
   if [ -d "${SQLTESTS:-}" ] && [ -f tests/tables/green.txt ]; then xargs python3 tests/tables/sqltest.py build/desk "$SQLTESTS" < tests/tables/green.txt > "$out/tables-sqltest.txt" 2>&1 || r=1; tail -1 "$out/tables-sqltest.txt"
   else echo "left out: the tests of DuckDB, SQLTESTS says where they are"; fi
   return $r

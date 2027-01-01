@@ -1,0 +1,164 @@
+/// What an SQLite file is made of: pages that form trees, and rows in them, whose ends may lie in other pages.
+/// Written from https://www.sqlite.org/fileformat2.html
+namespace tables
+
+const LITE_MAGIC: [u8; 16] = b"SQLite format 3\0"
+/// So many bytes behind a page can be loaded without looking: no number at its end is longer.
+const LITE_PAD: u64 = 32
+/// No tree of SQLite is deeper.
+const LITE_DEEP: u64 = 20
+/// How much is read at once when pages lie together, and how many others may lie between them.
+const LITE_RUN: u64 = 1_048_576
+const LITE_GAP: u64 = 8
+const LITE_NONE: u64 = std.u64.MAX
+
+fn lite_bad(what: str) -> Trouble { Trouble { msg: "the SQLite file is damaged: $what" } }
+
+/// The format that a file has by its first bytes. Only databases are told like this: their names often say nothing, or something else.
+pub fn format_in(file: u64) -> Option<Format> needs { Files } fails { Trouble } {
+    let d = std.bytes.Bytes.new()
+    Files.read(file, 0, 16, mut d)?
+    if is_lite(d.view_of()) { .Some(.Lite) } else if is_duck(d.view_of()) { .Some(.Duck) } else { .None }
+}
+/// Whether a file that begins with `d` is one of SQLite, or of DuckDB.
+pub fn is_lite(d: [u8]) -> bool { d.len() >= 16 && d[0..16].eq(LITE_MAGIC) }
+pub fn is_duck(d: [u8]) -> bool { d.len() >= 12 && d[8..12].eq(b"DUCK") }
+
+/// How many bytes a page has in the SQLite file that begins with `d`. 0 if it does not say so.
+pub fn lite_page(d: [u8]) -> u64 { let n = std.bytes.load_u16_be(d, 16).to_u64(); if n == 1 { 65536 } else if n < 512 || n & (n - 1) != 0 { 0 } else { n } }
+
+@derive(Copy) struct LiteFile {
+    file: u64
+    page: u64           // bytes of a page
+    room: u64           // of them that are used
+    pages: u64
+    text: u8            // 1 for UTF-8, 2 and 3 for UTF-16
+}
+
+fn lite_open(file: u64) -> LiteFile needs { Files } fails { Trouble } {
+    let size = Files.size(file)?
+    let d = std.bytes.Bytes.new()
+    Files.read(file, 0, 100, mut d)?
+    let h = d.view_of()
+    if h.len() < 100 || !is_lite(h) { fail Trouble { msg: "this is not an SQLite file, or it is encrypted" } }
+    let page = lite_page(h)
+    if page == 0 { fail lite_bad("no page has so many bytes") }
+    if h[19] > 2 { fail Trouble { msg: "the SQLite file says that only a newer version of SQLite can read it" } }
+    let room = page - h[20].to_u64()
+    let form = std.bytes.load_u32_be(h, 44)
+    let text = std.bytes.load_u32_be(h, 56)
+    if room < 480 || h[21] != 64 || h[22] != 32 || h[23] != 32 { fail lite_bad("its header is wrong") }
+    if form > 4 || text > 3 { fail Trouble { msg: "the SQLite file has a form or a kind of text that is not known here" } }
+    let pages = size / page
+    // How many pages there are is only told by those who have also noted when they did.
+    let told = std.bytes.load_u32_be(h, 28).to_u64()
+    if told > pages && std.bytes.load_u32_be(h, 24) == std.bytes.load_u32_be(h, 92) { fail lite_bad("it should have $told pages and has $pages") }
+    LiteFile { file, page, room, pages, text: if text == 0 { 1 } else { text.to_u8() } }
+}
+
+/// Reads `n` pages from `no` on, and leaves some zeros behind them.
+fn LiteFile.load(f: LiteFile, no: u64, n: u64, mut out: std.bytes.Bytes) needs { Files } fails { Trouble } {
+    out.clear()
+    if no == 0 || no > f.pages || n > f.pages - no + 1 { fail lite_bad("it has no page $no") }
+    Files.read(f.file, (no - 1) * f.page, n * f.page, mut out)?
+    if out.len() != n * f.page { fail lite_bad("it ends in the middle of page $no") }
+    for _ in 0..LITE_PAD { out.push_byte(0) }
+}
+
+/// A number of 1 to 9 bytes, the highest first. The last byte counts with all its bits.
+@inline
+fn lite_num(d: [u8], mut at: u64) -> u64 { let b = d[at]; if b < 0x80 { at += 1; b.to_u64() } else { lite_long(d, mut at) } }
+@overflow(wrap)
+fn lite_long(d: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..8 {
+        let b = d[at]
+        at += 1
+        x = (x << 7) | (b & 0x7f).to_u64()
+        if b < 0x80 { return x }
+    }
+    at += 1
+    (x << 8) | d[at - 1].to_u64()
+}
+
+/// What a page of a tree begins with. Those of tables have the number of a row as key, those of indexes a whole record.
+struct LiteNode {
+    leaf: bool
+    index: bool
+    cells: u64
+    at: u64             // where the places of the cells are listed
+    right: u64          // the last page below this one
+}
+
+/// Page `no` of the file, whose bytes `d` begins with.
+fn lite_node(f: LiteFile, d: [u8], no: u64) -> LiteNode fails { Trouble } {
+    let h: u64 = if no == 1 { 100 } else { 0 }
+    let kind = d[h]
+    if kind != 2 && kind != 5 && kind != 10 && kind != 13 { fail lite_bad("page $no is not one of a table") }
+    let leaf = kind >= 10
+    let n = LiteNode { leaf, index: kind == 2 || kind == 10, cells: std.bytes.load_u16_be(d, h + 3).to_u64(), at: h + (if leaf { 8 } else { 12 }), right: if leaf { 0 } else { std.bytes.load_u32_be(d, h + 8).to_u64() } }
+    if n.at + 2 * n.cells > f.room { fail lite_bad("page $no would have ${n.cells} cells") }
+    n
+}
+
+/// Where cell `i` of a page begins.
+@inline
+fn LiteNode.cell(n: LiteNode, f: LiteFile, d: [u8], i: u64) -> u64 fails { Trouble } {
+    let p = std.bytes.load_u16_be(d, n.at + 2 * i).to_u64()
+    if p < n.at + 2 * n.cells || p + 4 > f.room { fail lite_bad("a cell lies outside of its page") }
+    p
+}
+
+/// How much of a record with `size` bytes is in the tree itself.
+fn lite_local(f: LiteFile, index: bool, size: u64) -> u64 {
+    let most = if index { (f.room - 12) * 64 / 255 - 23 } else { f.room - 35 }
+    if size <= most { return size }
+    let least = (f.room - 12) * 32 / 255 - 23
+    let k = least + (size - least) % (f.room - 4)
+    if k <= most { k } else { least }
+}
+
+/// A part of a tree: everything below a page, or only one row that is in that page itself.
+@derive(Copy) struct LiteStep { page: u64, cell: u64 = LITE_NONE, from: i64 = std.i64.MIN, to: i64 = std.i64.MAX, deep: u64 = 0 }
+
+/// What is below a page, in order.
+@overflow(wrap)
+fn lite_below(f: LiteFile, d: [u8], n: LiteNode, s: LiteStep, mut out: Vec<LiteStep>) fails { Trouble } {
+    if s.deep >= LITE_DEEP { fail lite_bad("a table has too many levels") }
+    let from = s.from
+    for i in 0..n.cells {
+        let p = n.cell(f, d, i)?
+        let page = std.bytes.load_u32_be(d, p).to_u64()
+        if n.index { out.push(LiteStep { page, deep: s.deep + 1 }); out.push(LiteStep { page: s.page, cell: i }); continue }
+        p += 4
+        let key = lite_num(d, mut p).to_i64()
+        if key < from || key >= s.to { fail lite_bad("the rows of page ${s.page} are not in order") }
+        out.push(LiteStep { page, from, to: key, deep: s.deep + 1 })
+        from = key + 1
+    }
+    out.push(LiteStep { page: n.right, from, to: s.to, deep: s.deep + 1 })
+}
+
+/// The rest of a record: `n` bytes that begin in page `first` and go on from there.
+fn lite_rest(f: LiteFile, first: u64, n: u64, mut seen: Set<u64>, mut tail: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Files } fails { Trouble } {
+    let each = f.room - 4
+    let no = first
+    let left = n
+    // The pages often lie one behind the other, so more and more of them are read at once as long as that is so.
+    let (at, have, ahead): (u64, u64, u64) = (0, 0, 1)
+    while left > 0 {
+        if !seen.insert(no) { fail lite_bad("page $no belongs to two rows") }
+        if no < at || no >= at + have {
+            if no == at + have && have > 0 { ahead = std.num.min(ahead * 4, LITE_RUN / f.page) } else { ahead = 1 }
+            have = std.num.min(ahead, (left + each - 1) / each)
+            if no > 0 && no <= f.pages { have = std.num.min(have, f.pages - no + 1) }
+            f.load(no, have, mut tail)?
+            at = no
+        }
+        let d = tail.view_range((no - at) * f.page, (no - at + 1) * f.page)
+        let k = std.num.min(left, each)
+        out.push_bytes(d[4..4 + k])
+        no = std.bytes.load_u32_be(d, 0).to_u64()
+        left -= k
+    }
+}

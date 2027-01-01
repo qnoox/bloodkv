@@ -1,0 +1,85 @@
+/// The C interface for questions in SQL. This library has no database: it says what it needs of one, and whoever asks
+/// carries that to `bkv_serve` and back. So the database is free for others while a question is being answered.
+///
+///     uint64_t brake, ask = bks_ask(question, n, &brake);
+///     while (bks_step(ask, brought, brought_n, &n) == 1) { bks_take(ask, ...); bkv_serve(db, ...); }
+///     bks_take(ask, ...); bks_end(ask);
+///
+/// `bkv_sql` in the header does all of it. Any thread may call at any time, and each question is its own.
+namespace embedsql
+
+linear struct Asking { q: live.Quest, out: std.bytes.Bytes, brake: u64 }
+
+/// Begins with a question: SQL, or `{"query": "...", "params": [...]}`, see docs/embedding.md. Answers its number, and in `brake` one for
+/// `bks_stop`. 0: there are too many already.
+@export("bks_ask")
+pub fn ask(question: [u8], mut brake: u64) -> u64 {
+    provide { std.sys.Host } {
+        let q = live.Quest.new(question, "", live.roomy())
+        brake = match std.hot.try_box_new_shared<desk.Brake>(q.brake()) { .Ok(raw) => raw, .Err(b) => { b.close(); 0 } }
+        match std.hot.try_box_new_shared<Asking>(Asking { q: move q, out: std.bytes.Bytes.new(), brake }) { .Ok(raw) => raw, .Err(a) => { a.end(); brake = 0; 0 } }
+    }
+}
+
+fn Asking.end(move a: Asking) needs { std.sys.Fs } {
+    let Asking { q, brake, .. } = move a
+    if std.hot.try_box_into_inner<desk.Brake>(brake) is .Some(b) { b.close() }
+    q.close()
+}
+
+/// Goes on. `brought` is what `bkv_serve` gave for the last step, and empty for the first. 1: the question needs something of the
+/// database, an errand for `bkv_serve`. 2: here is the answer. Both wait for `bks_take`, `n` is how long. 0: there is no such question.
+@export("bks_step")
+pub fn step(ask: u64, brought: [u8], mut n: u64) -> i32 {
+    provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let what = Going { ask, brought: std.slice.to_vec(brought) }
+        let tall = std.hot.try_with_box<Asking, u64>(ask, { a => a.q.tall() }) ?? 0
+        // The threads of some programs have little stack, so it brings its own. What is not used costs nothing, and glibc keeps a stack for the next
+        // thread as long as it has no more than 40 MB.
+        let r = live.on_tall(move what, tall, { move g => go(move g) })
+        n = r.1
+        r.0
+    }
+}
+
+struct Going { ask: u64, brought: Vec<u8> }
+
+fn go(move g: (Going, u64)) -> (i32, u64) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (Going { ask, brought }, stack) = move g
+    let .Some(a) = std.hot.try_box_take<Asking>(ask) else { return (0, 0) }
+    a.q.stack(stack)
+    let s = a.q.step(move brought, mut a.out)
+    let n = a.out.len()
+    std.hot.box_put<Asking>(ask, move a)
+    (if s == .Errand { 1 } else { 2 }, n)
+}
+
+/// Copies what the last step gave. Answers its length; when that is more than fits, nothing is copied.
+@export("bks_take")
+pub fn fetch(ask: u64, mut out: [u8]) -> i64 {
+    let .Some(a) = std.hot.try_box_take<Asking>(ask) else { return -1 }
+    let n = a.out.len()
+    if n <= out.len() { let _ = std.slice.copy_bytes(mut out, a.out) }
+    std.hot.box_put<Asking>(ask, move a)
+    n.to_i64()
+}
+
+/// Stops a question, from any thread, while another one waits for it in `bks_step`. The answer is then an error.
+@export("bks_stop")
+pub fn stop(brake: u64) -> i32 {
+    let .Some(b) = std.hot.try_box_take<desk.Brake>(brake) else { return -1 }
+    b.pull()
+    std.hot.box_put<desk.Brake>(brake, move b)
+    0
+}
+
+/// Forgets a question. 0 when there was one.
+@export("bks_end")
+pub fn end(ask: u64) -> i32 {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let .Some(a) = std.hot.try_box_into_inner<Asking>(ask) else { return -1 }
+        let tall = a.q.tall()
+        if a.q.deep() { live.on_tall(move a, tall, { move a => { let (a, _) = move a; a.end() } }) } else { a.end() }
+        0
+    }
+}

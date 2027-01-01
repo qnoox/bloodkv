@@ -1,0 +1,273 @@
+/// GROUP BY with more groups than fit into the memory: rows are divided into lots by the hash of their keys, and each lot is
+/// a question of its own, small enough. The first row of each group says where it belongs in the answer.
+///
+/// Aggregates with DISTINCT become two steps: first the different values of each group, which are groups themselves, then the
+/// aggregate over those. For the ones with ORDER BY the rows are sorted before.
+namespace sql
+
+/// Columns that are only here: the place of a row among all.
+const PLACE: u32 = 0xfff0_0000
+
+/// Aggregates that see the same rows in the same order.
+struct Fam { once: bool, order: Vec<Key>, args: Vec<X>, filter: Vec<X>, nos: Vec<u64> }
+
+fn total_of(name: str, x: X) -> Total fails { tables.Trouble } { Total { f: choose_total(name, [Given { type: x.type.clone() }])? ?? fail no("INTERNAL Error: no $name"), args: [x.clone()] } }
+/// The column where `x` is. The same thing needs only one, and a constant none, unless it is a key.
+fn seat_of(x: X, key: bool, mut xs: Vec<X>, mut slots: Vec<Slot>) -> X {
+    if x.op == .Const && !key { return x.clone() }
+    if x.fixed() { for i in 0..xs.len() { if xs[i].same(x) { return X.col(slots[i]) } } }
+    xs.push(x.clone())
+    slots.push(Slot { id: PLACE - 1 - slots.len().to_u32(), type: x.type.clone() })
+    X.col(slots[slots.len() - 1])
+}
+fn quiet_project(move xs: Vec<X>, move out: Vec<Slot>) -> Step { Step { plan: Plan { op: .Project, xs: move xs, out: move out, number: NOWHERE } } }
+
+@inline(never)
+fn Job.group_far(mut j: Job, move q: Pipe, node: Plan, from: [u32]) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let lent = j.borrow()
+    // First everything that is asked for, as columns.
+    let xs: Vec<X> = []
+    let slots: Vec<Slot> = []
+    let keys: Vec<X> = []
+    for x in node.xs { keys.push(seat_of(x, true, mut xs, mut slots)) }
+    let totals: Vec<Total> = []
+    for t in node.totals {
+        let n = Total { f: t.f.clone(), args: [], distinct: t.distinct }
+        for a in t.args { n.args.push(seat_of(a, false, mut xs, mut slots)) }
+        for a in t.filter { n.filter.push(seat_of(a, false, mut xs, mut slots)) }
+        for k in t.order { n.order.push(Key { x: seat_of(k.x, false, mut xs, mut slots), down: k.down, null_first: k.null_first }) }
+        totals.push(move n)
+    }
+    place_all(mut xs, from)?
+    q.steps.push(quiet_project(move xs, slots.clone()))
+    let fams: Vec<Fam> = []
+    for i in 0..totals.len() {
+        let t = totals[i]
+        let at = fams.find_index({ f => f.once == t.distinct && same_keys(f.order, t.order) && (!f.once || (same_all(f.args, t.args) && same_all(f.filter, t.filter))) })
+        if at is .Some(k) { fams[k].nos.push(i) } else { fams.push(Fam { once: t.distinct, order: t.order.clone(), args: t.args.clone(), filter: t.filter.clone(), nos: [i] }) }
+    }
+    if fams.is_empty() { fams.push(Fam { once: false, order: [], args: [], filter: [], nos: [] }) }
+    let sets: Vec<Vec<u32>> = if node.sets.len() > 0 { node.sets.clone() } else { let all: Vec<u32> = []; for i in 0..keys.len() { all.push(i.to_u32()) }; [move all] }
+    // Rows that are needed several times are kept, with their places.
+    let simple = sets.len() == 1 && fams.len() == 1 && !fams[0].once && fams[0].order.is_empty()
+    slots.push(Slot { id: PLACE, type: tables.of(.I64) })
+    if !simple { q = j.numbered(move q, types_of(slots), 0, j.room() / 3)? }
+    let done: Vec<Pipe> = []
+    for set in sets {
+        let mine: Vec<X> = [keys[k.to_u64()].clone() for k in set]
+        let r: Vec<Pipe> = []
+        for f in fams { r.push(j.group_fam(q, slots, mine, f, totals, simple)?) }
+        let p = j.side_by_side(move r, mine, fams, totals)?
+        p.steps.push(as_planned(node, set))
+        done.push(move p)
+    }
+    j.leave(q)
+    j.count(lent)
+    if done.len() == 1 { return done.pop() ?? Pipe {} }
+    let parts: u64 = 0
+    for p in done { parts += p.parts }
+    Pipe { src: .Union, pipes: move done, parts }
+}
+
+/// Columns by their place, for a step that has been placed already.
+fn at_place(i: u64, t: tables.Type) -> X { X { op: .Col, id: i.to_u32(), type: t.clone() } }
+
+/// Keys, aggregates and then the place, as what the plan gives.
+fn as_planned(node: Plan, set: [u32]) -> Step {
+    let xs: Vec<X> = []
+    for i in 0..node.xs.len() { xs.push(if set.find_index({ k => k.to_u64() == i }) is .Some(at) { at_place(at, node.xs[i].type) } else { X.lit(.Null, node.xs[i].type.clone()) }) }
+    for i in 0..node.totals.len() { xs.push(at_place(set.len() + i, node.totals[i].f.gives)) }
+    for g in node.grouping { let x: i64 = 0; for k in g { x = x * 2 + if set.find_index({ s => s == k }).is_some() { 0 } else { 1 } }; xs.push(X.int(x)) }
+    quiet_project(move xs, node.out.clone())
+}
+
+/// The rows of a pipe with one column more: numbers from `from` on.
+@inline(never)
+fn Job.numbered(mut j: Job, move p: Pipe, types: [tables.Type], from: i64, most: u64) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let g = Goal { left: std.u64.MAX, pile: [Stack { types: types.to_vec(), most }], number: .Some(from) }
+    flow(p, j, mut g)?
+    j.leave(p)
+    for s in move g.pile { return s.done(mut j)? }
+    Pipe {}
+}
+
+/// What some of the aggregates give: the keys, the aggregates and the place of the first row of the group, in the order of those.
+fn Job.group_fam(mut j: Job, p: Pipe, slots: [Slot], keys: [X], f: Fam, totals: [Total], number: bool) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let own: Vec<Total> = []
+    for i in f.nos { own.push(Total { f: totals[i].f.clone(), args: totals[i].args.clone(), filter: totals[i].filter.clone() }) }
+    let by: Vec<Sorter> = []
+    for k in f.order { if slots.find_index({ s => s.id == k.x.id }) is .Some(i) { if k.x.op == .Col { by.push(Sorter { col: i, down: k.down, null_first: k.null_first }) } } }
+    if by.len() > 0 {
+        let s = Stack { by: move by, types: types_of(slots), most: j.room() / 3 }
+        p.into(mut s, 0, std.u64.MAX, j)?
+        let q = s.done(mut j)?
+        // Several threads would mix up the order.
+        let width = j.width
+        j.width = 1
+        let r = try { if f.once { j.group_once(q, slots, keys, f, own, true)? } else { j.group_lots(q, slots, keys, own, PLACE, false)? } }
+        j.width = width
+        let r = move r?
+        j.leave(q)
+        return move r
+    }
+    if f.once { j.group_once(p, slots, keys, f, own, false)? } else { j.group_lots(p, slots, keys, own, PLACE, number)? }
+}
+/// DISTINCT. `moved` says that the rows have been sorted: of the same values the first one counts, while the group is where its own first row was.
+fn Job.group_once(mut j: Job, p: Pipe, slots: [Slot], keys: [X], f: Fam, own: [Total], moved: bool) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let all: Vec<X> = keys.to_vec()
+    for x in f.args { if x.op != .Const { all.push(x.clone()) } }
+    for x in f.filter { if x.op != .Const { all.push(x.clone()) } }
+    let place = Slot { id: PLACE, type: tables.of(.I64) }
+    let next = Slot { id: PLACE + 1, type: tables.of(.I64) }
+    let more: Vec<Slot> = slots.to_vec()
+    if moved { more.push(next.clone()) }
+    let q = if moved { j.group_lots(p, more, all, [total_of("min", X.col(place))?], PLACE + 1, true)? } else { j.group_lots(p, more, all, [], PLACE, false)? }
+    let out: Vec<Slot> = []
+    for x in all { out.push(Slot { id: x.id, type: x.type.clone() }) }
+    out.push(move place)
+    if moved { out.push(move next) }
+    let r = j.group_lots(q, out, keys, own, PLACE, false)?
+    j.leave(q)
+    r
+}
+
+/// GROUP BY `keys`, lot by lot. `number` says that the column with the places is not there yet.
+fn Job.group_lots(mut j: Job, p: Pipe, slots: [Slot], keys: [X], totals: [Total], place: u32, number: bool) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let by: Vec<u32> = []
+    for k in keys { let at = slots.find_index({ s => s.id == k.id }) ?? fail no("INTERNAL Error: a key got lost"); by.push(at.to_u32()) }
+    let node = Plan { op: .Group, xs: keys.to_vec(), totals: totals.to_vec(), number: NOWHERE }
+    node.totals.push(total_of("min", X.col(Slot { id: place, type: tables.of(.I64) }))?)
+    let types: Vec<tables.Type> = []
+    for k in keys { types.push(k.type.clone()) }
+    for t in node.totals { types.push(t.f.gives.clone()) }
+    let l = p.sift(Sift { to: Lots.new(types_of(slots), 0, j)?, by: by.clone() }, number, j)?
+    let out = Stack { by: [Sorter { col: types.len() - 1 }], types: move types, most: j.room() / 4 }
+    let rows: u64 = 0
+    for x in l.v { rows += x.n }
+    if rows == 0 && keys.is_empty() {
+        // Without GROUP BY there is an answer about no rows, too.
+        let nothing = Pipe {}
+        for b in nothing.group(node, seats(slots), j)? { j.let_go(batch_bytes(b)); let o = b.clone(); out.add(mut o, j)? }
+    }
+    j.group_lot(l, node, by, seats(slots), mut out)?
+    out.done(mut j)?
+}
+fn Job.group_lot(mut j: Job, l: Lots, node: Plan, by: [u32], from: [u32], mut out: Stack) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    for q in 0..LOTS {
+        if l.v[q].n == 0 { continue }
+        alive()?
+        let p = l.pipe(q)
+        let r = j.in_memory { => try { p.group(node, from, j)? } }?
+        if r.is_none() && out.held > 0 { out.flush(j)?; r = j.in_memory { => try { p.group(node, from, j)? } }? }
+        // One group that is too large by itself.
+        if r.is_none() && (!l.v[q].mixed || l.level == DEEP) { r = .Some(p.group(node, from, j)?) }
+        if move r is .Some(v) { for b in move v { j.let_go(batch_bytes(b)); out.add(mut b, j)? }; continue }
+        let less = p.sift(Sift { to: Lots.new(l.types, l.level + 1, j)?, by: by.to_vec() }, false, j)?
+        j.group_lot(less, node, by, from, mut out)?
+    }
+    Data.scrap(l.file)
+}
+
+/// The aggregates that were worked out apart from each other, as one row for each group. They know each other by the place of the group.
+fn Job.side_by_side(mut j: Job, move v: Vec<Pipe>, keys: [X], fams: [Fam], totals: [Total]) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    if v.len() == 1 { return v.pop() ?? Pipe {} }
+    let place = tables.of(.I64)
+    let slots: Vec<Slot> = []
+    for k in keys { slots.push(Slot { id: PLACE + 2 + slots.len().to_u32(), type: k.type.clone() }) }
+    for t in totals { slots.push(Slot { id: PLACE + 2 + slots.len().to_u32(), type: t.f.gives.clone() }) }
+    let any: Vec<Total> = []
+    for s in slots { any.push(total_of("any_value", X.col(s))?) }
+    slots.push(Slot { id: PLACE, type: place.clone() })
+    let u = Pipe { src: .Union }
+    let k: u64 = 0
+    for p in move v {
+        let xs: Vec<X> = []
+        for i in 0..keys.len() { xs.push(at_place(i, keys[i].type)) }
+        for i in 0..totals.len() { xs.push(if fams[k].nos.find_index({ n => n == i }) is .Some(at) { at_place(keys.len() + at, totals[i].f.gives) } else { X.lit(.Null, totals[i].f.gives.clone()) }) }
+        xs.push(at_place(keys.len() + fams[k].nos.len(), place))
+        p.steps.push(quiet_project(move xs, slots.clone()))
+        u.parts += p.parts
+        u.pipes.push(move p)
+        k += 1
+    }
+    let r = j.group_lots(u, slots, [X.col(slots[slots.len() - 1])], any, PLACE, false)?
+    j.leave(u)
+    let xs: Vec<X> = []
+    for i in 0..slots.len() { xs.push(at_place(i + 1, slots[i].type)) }
+    r.steps.push(quiet_project(move xs, move slots))
+    r
+}
+
+/// DISTINCT ON: the rows as ORDER BY wants them, and of those the first of each group.
+@inline(never)
+fn Job.picked_far(mut j: Job, move q: Pipe, p: Plan, by: [Sorter], slots: [Slot]) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let lent = j.borrow()
+    let n = p.xs.len()
+    let s = Stack { by: by[n..].to_vec(), types: types_of(slots), most: j.room() / 3 }
+    q.into(mut s, 0, std.u64.MAX, j)?
+    j.leave(q)
+    let sorted = s.done(mut j)?
+    let keys: Vec<X> = []
+    for i in 0..n { keys.push(X.col(slots[by[i].col])) }
+    let own: Vec<Total> = []
+    for s in p.out { own.push(total_of("first", X.col(s))?) }
+    let more = slots.to_vec()
+    more.push(Slot { id: PLACE, type: tables.of(.I64) })
+    let width = j.width
+    j.width = 1
+    let r = try { j.group_lots(sorted, more, keys, own, PLACE, true)? }
+    j.width = width
+    let r = move r?
+    j.leave(sorted)
+    let xs: Vec<X> = []
+    for i in 0..p.out.len() { xs.push(at_place(n + i, p.out[i].type)) }
+    r.steps.push(quiet_project(move xs, p.out.clone()))
+    j.count(lent)
+    r
+}
+
+/// Window functions: rows that have the same values in what all of them have in PARTITION BY are together in a lot.
+@inline(never)
+fn Job.windows_far(mut j: Job, move q: Pipe, wins: [Win], seats: [Vec<u64>], types: [tables.Type], own: u64) -> Pipe needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    let by: Vec<u32> = []
+    for i in 0..wins[0].split.len() {
+        let all = true
+        for w in 1..wins.len() { if wins[w].split.find_index({ x => x.same(wins[0].split[i]) }).is_none() { all = false } }
+        if all { by.push(seats[0][i].to_u32()) }
+    }
+    if by.is_empty() { let v = over(q, wins, seats, types, own, [], j)?; q.scrap(); return Pipe.known(move v) }
+    let lent = j.borrow()
+    let all = types.to_vec()
+    all.push(tables.of(.I64))
+    let l = q.sift(Sift { to: Lots.new(all, 0, j)?, by: by.clone() }, true, j)?
+    j.leave(q)
+    // They come out as the last window has sorted them.
+    let last = last_of(wins)
+    let order = sorters(wins[last], seats[last])
+    let more: Vec<u64> = []
+    let kinds: Vec<tables.Type> = types[0..own].to_vec()
+    for w in wins { kinds.push(w.type.clone()) }
+    let give = kinds.len()
+    for s in mut order { more.push(s.col); kinds.push(all[s.col].clone()); s.col = kinds.len() - 1 }
+    more.push(types.len())
+    kinds.push(tables.of(.I64))
+    order.push(Sorter { col: kinds.len() - 1 })
+    let out = Stack { by: move order, types: move kinds, give: .Some(give), most: j.room() / 4 }
+    j.window_lot(l, wins, seats, by, own, more, mut out)?
+    j.count(lent)
+    out.done(mut j)?
+}
+fn Job.window_lot(mut j: Job, l: Lots, wins: [Win], seats: [Vec<u64>], by: [u32], own: u64, more: [u64], mut out: Stack) needs { Data, std.tasks.Tasks } fails { tables.Trouble } {
+    for q in 0..LOTS {
+        if l.v[q].n == 0 { continue }
+        alive()?
+        let p = l.pipe(q)
+        let r = j.in_memory { => try { over(p, wins, seats, l.types, own, more, j)? } }?
+        if r.is_none() && out.held > 0 { out.flush(j)?; r = j.in_memory { => try { over(p, wins, seats, l.types, own, more, j)? } }? }
+        if r.is_none() && (!l.v[q].mixed || l.level == DEEP) { r = .Some(over(p, wins, seats, l.types, own, more, j)?) }
+        if move r is .Some(v) { for b in move v { j.let_go(batch_bytes(b)); out.add(mut b, j)? }; continue }
+        let less = p.sift(Sift { to: Lots.new(l.types, l.level + 1, j)?, by: by.to_vec() }, false, j)?
+        j.window_lot(less, wins, seats, by, own, more, mut out)?
+    }
+    Data.scrap(l.file)
+}

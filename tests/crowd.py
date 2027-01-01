@@ -64,6 +64,7 @@ class Ear(Conn):
             except Short: self.buf = was; break
             # In the old protocol this comes to whoever has subscribed to anything, or to that channel.
             word = m[:2] if isinstance(m, list) else []
+            if m == "RESET": self.stale = False
             if word in ([b"subscribe", b"__redis__:invalidate"], [b"unsubscribe", b"__redis__:invalidate"]): self.stale = word[0] == b"subscribe"
             if word != [b"message", b"__redis__:invalidate"] or self.stale: self.got.append(m)
 
@@ -197,7 +198,7 @@ def play(steps):
 
 def unsaid(got, before, changing):
     """Without notes about stale copies that are no news: two of them are as good as one, and the second may come while the
-    next step is on already. Whoever changes its protocol right behind something it waits for may be too late for them."""
+    next step is on already. Whoever changes its protocol or asks for them right behind something it waits for may be too late for them."""
     keys, all = next((m[1:] for m in before if isinstance(m, tuple) and m[0] == "invalidate"), ([], False))
     out = []
     for m in got:
@@ -216,7 +217,7 @@ def forgotten(cmds):
 
 def act(steps, at):
     for s in SIDES: s.fresh()
-    p, behind, asked, changing = [None] * CLIENTS, [], {}, set()
+    p, behind, asked, queued, changing = [None] * CLIENTS, [], {}, {}, set()
     a = b = [(False, [])] * CLIENTS
     for n, (i, cmds) in enumerate(steps):
         at[0] = n
@@ -225,6 +226,8 @@ def act(steps, at):
         waits = [k for k in range(CLIENTS) if p[k] and "b" in p[k]["flags"]]
         behind = [k for k in behind if k in waits]
         if i in waits and (len(waits) > 1 or cmds[0][:2] == ["CLIENT", "KILL"] or ["QUIT"] in cmds): continue
+        # Whoever is thrown out in a transaction is still there for the rest of it.
+        if cmds[0][:2] == ["CLIENT", "KILL"] and p[i] and "x" in p[i]["flags"]: continue
         blocks = [j for j, c in enumerate(cmds) if c[0][0] == "B" and c[0] != "BCAST" or "BLOCK" in c]
         if behind and i not in behind:
             if blocks and cmds[0] != ["MULTI"]: continue
@@ -232,7 +235,14 @@ def act(steps, at):
         if waits and blocks and cmds[0] != ["MULTI"]: cmds = cmds[:blocks[0] + 1]
         if i in waits or blocks and blocks[0] < len(cmds) - 1: behind.append(i)
         if blocks and i not in waits: asked[i] = cmds
-        changing = {k for k in changing if k in behind} | ({i} if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") for c in cmds) else set())
+        # Who changes that behind something it waits for, and those it has its notes sent to.
+        queued = {k: v for k, v in queued.items() if k in behind}
+        if i in waits and any(c[0] in ("HELLO", "RESET", "EXEC") or c[:2] == ["CLIENT", "TRACKING"] for c in cmds):
+            queued[i] = queued.get(i, {i}) | {int(x[1:]) for c in cmds if c[:2] == ["CLIENT", "TRACKING"] for x in c if x[:1] == "@"}
+        just, changing = changing, set().union(*queued.values())
+        # Valkey keeps news for those who track by prefix until it has read all that came in. Whether a HELLO or QUIT right behind
+        # the change counts for it already is up to the network: the same commands lead to one answer or the other.
+        if any(c[0] in ("HELLO", "QUIT") for c in cmds[1:]) and any("BCAST" in c for _, v in steps[:n + 1] for c in v): changing.add(i)
         before = a, b
         # One that gives up by itself: wait until it has.
         short = 0.02 in cmds[0] and not (p[i] and "b" in p[i]["flags"])
@@ -249,8 +259,11 @@ def act(steps, at):
             quiet = not a[i][0] and not a[i][1] and p[i] and "b" not in p[i]["flags"]
             if a == b and p == q and not quiet and not (short and p[i] and "b" in p[i]["flags"]): break
             if time.time() > end:
-                if p == q and not quiet and all(x[0] == y[0] and unsaid(x[1], u[1], k in changing) == unsaid(y[1], v[1], k in changing) for k, (x, y, u, v) in enumerate(zip(a, b, *before))): break
-                if any("b" in q[k]["flags"] and "b" not in p[k]["flags"] and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
+                if p == q and not quiet and all(x[0] == y[0] and unsaid(x[1], u[1], k in changing | just) == unsaid(y[1], v[1], k in changing | just) for k, (x, y, u, v) in enumerate(zip(a, b, *before))): break
+                if any("b" in q[k]["flags"] and ("b" not in p[k]["flags"] or len(a[k][1]) > len(b[k][1])) and forgotten(asked.get(k, [])) for k in range(CLIENTS) if p[k] and q[k]): return None
+                # SWAPDB brings several keys at once. Which of them is looked at first is a matter of luck, with Valkey as well, and
+                # with it who gets what, when somebody waits for more than one.
+                if len(waits) > 1 and ["SWAPDB", 0, 1] in cmds and any(len({x for c in asked.get(k, []) for x in c[1:] if isinstance(x, str) and len(x) == 2 and x[0] in "lzx"}) > 1 for k in waits): return None
                 why = [] if not quiet else ["client %d hears nothing, and does not wait for anything" % i]
                 for k in range(CLIENTS):
                     if a[k] != b[k]:

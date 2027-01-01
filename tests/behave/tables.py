@@ -291,9 +291,13 @@ def test_making_room():
         c = s.conn(True, 60)
         ask(c, "CREATE TABLE t (a DOUBLE)"); ask(c, "CREATE TABLE u (a INT)"); ask(c, "INSERT INTO t SELECT random() FROM range(400000)"); ask(c, "INSERT INTO u VALUES (1), (2)")
         def fill():
-            for size in 1000000, 20000, 500:
-                for i in range(100000):
-                    if isinstance(c.call("SET", "x%d:%d" % (size, i), "x" * size), Err): break
+            # What is used is counted anew several times a second. A change at that very moment counts twice until the next time,
+            # so: after that, and once more.
+            for n in range(2):
+                time.sleep(0.3)
+                for size in 1000000, 20000, 500:
+                    for i in range(100000):
+                        if isinstance(c.call("SET", "x%d:%d:%d" % (n, size, i), "x" * size), Err): break
         def full(q): assert "maxmemory" in str(c.call("SQL", q)), q
         fill(); full("INSERT INTO u SELECT 3 FROM range(100000)"); full("INSERT INTO t VALUES (1)")
         n = ask(c, "SELECT count(*) FROM t WHERE a < 0.5")[0][0]
@@ -343,6 +347,18 @@ def web(s, body):
     q = urllib.request.Request("http://127.0.0.1:%d/sql" % s.port, json.dumps(body).encode(), {"Content-Type": "application/json"})
     try: return json.load(urllib.request.urlopen(q))
     except urllib.error.HTTPError as e: return json.load(e)
+
+
+def test_what_repeats():
+    """Long texts that repeat a lot become tiny when they are packed. They have to come back all the same, also after a restart."""
+    with tempfile.TemporaryDirectory(prefix="bloodkv-", ignore_cleanup_errors=True) as d:
+        with Server(dir=d) as s:
+            c = s.conn(True, 60)
+            ask(c, "CREATE TABLE t AS SELECT i, repeat('wide ', 10000) AS a, repeat(chr((97 + i % 3)::INT), 100000) AS b FROM range(20) r(i)")
+            eq(ask(c, "SELECT count(*), sum(length(a)), min(a = repeat('wide ', 10000)), sum(length(b)), min(b = repeat(chr((97 + i % 3)::INT), 100000)) FROM t"), [[20, "1000000", True, "2000000", True]])
+            ask(c, "DELETE FROM t WHERE i < 5"); ask(c, "UPDATE t SET a = 'short' WHERE i = 7")
+        with Server(dir=d) as s:
+            eq(ask(s.conn(True, 60), "SELECT count(*), sum(length(a)), sum(length(b)) FROM t"), [[15, "700005", "1500000"]])
 
 
 def test_over_http():

@@ -174,6 +174,14 @@ ESTIMATES = {
 
 
 def look(c, k, kinds):
+    try: return looked(c, k, kinds)
+    except Exception:
+        # Its time may have run out between two of the questions. Then it is a key that is not there, like any other.
+        if c.call("EXISTS", k): raise
+        return "none", -2, None
+
+
+def looked(c, k, kinds):
     t = c.call("TYPE", k)
     if t == "stream":
         f = c.call("XINFO", "STREAM", k, "FULL", "COUNT", 0)

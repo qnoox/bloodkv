@@ -110,6 +110,22 @@ def test_nothing_can_be_read():
             eq(readable(s.dir, bytes.fromhex(KEY)), []); eq(readable(s.dir, KEY.encode()), [])
 
 
+def test_what_sql_writes():
+    """It comes from other threads than the rest, and is hidden like that."""
+    s = Server("--appendonly", "yes", "--appendfsync", "always")
+    c = s.conn()
+    rows = "SELECT i AS id, 'SECRET ' || i AS name FROM range(300) t(i)"
+    eq(c.call("SQL", "COPY (%s) TO hashes('SECRET:{id}')" % rows)[-1], [[300]])
+    assert "ERR" not in str(c.call("SQL", "CREATE TABLE secrets AS " + rows))
+    s.kill()
+    assert len(files(s.dir)) > 1
+    eq(readable(s.dir), [])
+    s.start()
+    c = s.conn()
+    eq((c.call("HGET", "SECRET:299", "name"), c.call("SQL", "SELECT count(*), max(name) FROM secrets")[-1]), (b"SECRET 299", [[300, b"SECRET 99"]]))
+    s.stop()
+
+
 def test_a_disk_that_is_full():
     from full_disk import Disk
     os.environ[ENV] = KEY
@@ -353,7 +369,7 @@ def test_every_change_is_noticed():
         with open(q, "wb") as f: f.write(b)
         x = subprocess.run([BIN, "check", folder], capture_output=True, text=True, env={**os.environ, ENV: KEY})
         if bytes(b) == read(p): quiet += 1; eq(x.returncode, 0)  # the checksum was changed, and then it was right again
-        elif q.endswith("/keys"): quiet += 1; eq(x.returncode, 0)  # the other file of keys has them
+        elif os.path.basename(q) == "keys": quiet += 1; eq(x.returncode, 0)  # the other file of keys has them
         else: assert x.returncode == 1 and ("not good" in x.stdout or "damaged" in x.stdout + x.stderr) or "bytes were cut short" in x.stdout or "<-" in x.stdout, (q, i, x.stdout, x.stderr)
         shutil.rmtree(folder)
     print("     %d changes, %d of them without a meaning" % (260, quiet))
@@ -471,7 +487,7 @@ def test_backups():
     said = run("restore", to, new("no") + "/x", key=KEY, code=1); assert "does not open this backup" in said, said
     eq(back(t, OTHER), d)
     # Damage there comes out, whoever did it.
-    p = max((p for p in files(to) if "/log-" in p), key=os.path.getsize)
+    p = max((p for p in files(to) if "/log-" in p.replace("\\", "/")), key=os.path.getsize)
     keep = read(p)
     with open(p, "r+b") as x: x.seek(100); x.write(b"\0\1\2\3")
     said = run("restore", to, new("no") + "/x", key=OTHER, code=1); assert "is damaged in the backup" in said, said

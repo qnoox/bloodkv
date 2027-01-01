@@ -30,6 +30,17 @@ const file = (d) => ({ d: Buffer.from(d), get size() { return this.d.length; }, 
     eq(await ask(`SELECT count(*)::INTEGER, sum(i)::INTEGER, count(DISTINCT name)::INTEGER, sum(x)::INTEGER, max(d)::VARCHAR FROM 'back.${end}'`), [[3000, 4498500, 3000, 6747750, "2034-03-19"]], end);
     console.log("ok  ", end);
   }
+  if (!only) {
+    // The database of an app, whose newest changes are in a second file.
+    const [db, log] = require("./app.js");
+    await call("files", { add: [["app.db", file(db)]] });
+    await call("ask", { query: "ATTACH 'app.db' AS app", rows: 1 });
+    eq(await ask("SELECT * FROM app.users ORDER BY id"), [[1, "Ann"], [2, "Bo"]]);
+    await call("files", { add: [["app.db-wal", file(log)]] });
+    eq(await ask("SELECT u.name, sum(o.total) FROM app.orders o JOIN app.users u ON u.id = o.user GROUP BY ALL"), [["Bob", 3.75]]);
+    await call("ask", { query: "SELECT * FROM 'app.db'", rows: 1 }).then(() => { throw new Error("no error"); }, (e) => match(e.message, /app\.db has 2 tables: users, orders\. ATTACH it/));
+    console.log("ok   sqlite");
+  }
   await call("ask", { query: "SELECT nothing FROM t", rows: 1 }).then(() => { throw new Error("no error"); }, (e) => match(e.message, /Referenced column "nothing" not found/));
   await call("ask", { query: "SELECT * FROM hashes('user:*')", rows: 1 }).then(() => { throw new Error("no error"); }, (e) => match(e.message, /no server/));
   eq(await call("pretty", { text: "select 1 from t" }), "SELECT 1\nFROM t\n");

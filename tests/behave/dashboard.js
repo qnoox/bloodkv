@@ -48,8 +48,9 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
 
   // Job queues and locks. Each step has a time of its own, so that the timeline can be asked for it.
   const pick = async (k) => { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); }, cells = async (s = "#view tbody tr") => (await p.evaluate((s) => [...document.querySelectorAll(s)].map((e) => e.innerText), s)).map((x) => x.split("\t").map((y) => y.trim()).filter(Boolean));
-  await cmd("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await cmd("QPOP", "mail"); await cmd("QNACK", "mail", "j1"); await cmd("QPUSH", "mail", "to bob", "ID", "j2"); await cmd("QPOP", "mail", "VISIBILITY", "3500000");
-  await cmd("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await cmd("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
+  const step = async (...c) => { await cmd(...c); await p.waitForTimeout(3); };
+  await step("QPUSH", "mail", "to ann", "ID", "j1", "RETRIES", "0"); await step("QPOP", "mail"); await step("QNACK", "mail", "j1"); await step("QPUSH", "mail", "to bob", "ID", "j2"); await step("QPOP", "mail", "VISIBILITY", "3500000");
+  await step("QPUSH", "mail", "to cem", "ID", "j3", "DELAY", "7000000"); await step("QPUSH", "mail", "to dee", "ID", "j4"); const token = await cmd("LOCK", "door", "alice", "600000");
   await p.press("#pattern", "Enter"); await seen("#list-note", "10 keys");
   await pick("mail"); await seen("#view td", "to ann");
   eq(await cells(), [["ready", "to dee", "j4", "0"], ["delayed", "to cem", "j3", "0", "1.9 h"], ["active", "to bob", "j2", "1", "58 min"], ["dead", "to ann", "j1", "1", "Retry"]], "a queue shows its jobs");
@@ -58,6 +59,21 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await p.fill('input[aria-label="New job"]', "to eve"); await p.click("#view .add >> text=Add"); await seen("#view td", "to eve");
   await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view .facts", "1 ready");
   eq(await cells(), [["ready", "to ann", "j1", "0"]], "a queue as it was");
+  // Two changes in one millisecond, each with a state of its own.
+  let quick, both;
+  for (let i = 0; !both; i++) {
+    quick = "quick" + i;
+    await fetch(at + "/pipeline", { method: "POST", body: JSON.stringify([["QPUSH", quick, "to fay", "ID", "j1"], ["QPOP", quick]]), headers: { Authorization: `Bearer ${password}` } });
+    const [[a], [b]] = await cmd("HISTORY", quick); both = a === b;
+    if (!both) await cmd("DEL", quick);
+  }
+  await p.press("#pattern", "Enter"); await pick(quick); await seen("#view .facts", "1 active");
+  await p.locator(".past li button").last().click(); await seen(".then", "As it was"); await seen("#view .facts", "1 ready");
+  eq(await cells(), [["ready", "to fay", "j1", "0"]], "between two changes in one millisecond");
+  eq(await p.locator('.past li button[aria-current="true"]').allInnerTexts().then((x) => x.map((y) => /QPUSH/.test(y))), [true], "the timeline marks just that one");
+  await p.locator(".past li button").nth(1).click(); await seen("#view .facts", "1 active"); await p.locator(".past li button").last().click(); await seen("#view .facts", "1 ready");
+  await p.click("text=Bring this back"); await p.locator(".then").waitFor({ state: "detached" }); await seen("#view .facts", "1 ready");
+  eq(await cmd("QPOP", quick), [["j1", "to fay", 1]], "and it can be brought back"); await cmd("DEL", quick); await p.press("#pattern", "Enter");
   await pick("door"); await seen("#view td", "alice");
   eq(await cells(), [["Held by", "alice"], ["Token", String(token)], ["Ends", "in 10 min"]], "a lock shows who holds it");
 

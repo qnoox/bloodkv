@@ -18,6 +18,11 @@ export interface BloodKV {
   atomic(commands: readonly (readonly Word[])[]): Reply[];
   /** Bytes of the Redis protocol in, bytes of the Redis protocol out. */
   raw(request: string | Uint8Array): Uint8Array;
+  /**
+   * A question in SQL about keys and about files that are handed in: `await db.sql("SELECT * FROM hashes('user:*') WHERE age > ?", [30])`.
+   * Resolves to the rows as objects. The first one loads `bloodkv-sql.wasm`.
+   */
+  sql<T = Record<string, any>>(query: string, params?: readonly Param[] | { readonly [name: string]: Param }, options?: Question): Promise<Rows<T>>;
   /** Resolves when everything so far is kept, and throws if that does not work. */
   sync(): Promise<void>;
   /** Everything there is, to put wherever you like. */
@@ -27,6 +32,28 @@ export interface BloodKV {
   /** Gives the memory back. Resolves when everything is kept and somebody else may open it. */
   close(): Promise<void>;
 }
+
+/** A value for `?`, `$1` or `$name`. A list becomes a list, and an object JSON. */
+export type Param = string | number | bigint | boolean | null | undefined | Date | Uint8Array | readonly Param[] | { readonly [name: string]: Param };
+
+export interface Question {
+  /** The keys as they were then: `"-1h"`, a time, or the id of a change. For a database that keeps its past. */
+  asOf?: string | Date;
+  /** Milliseconds until it is stopped. */
+  timeout?: number;
+  /** Bytes that it may take. */
+  memory?: number;
+  /** Writes neither keys nor files. */
+  readonly?: boolean;
+  /** Files by their names, for `SELECT * FROM 'a.csv'`. Those that `COPY ... TO 'b.parquet'` writes are put here, too. */
+  files?: { [name: string]: Uint8Array | ArrayBuffer | Blob | string };
+}
+
+/**
+ * Integers are a `number`, and a `bigint` where that is not exact. `DATE` and `TIMESTAMP` are a `Date`, `BLOB` a `Uint8Array`, `JSON` what is
+ * in it, a list an array, `STRUCT` an object, `MAP` a `Map`. `DECIMAL`, `TIME`, `INTERVAL` and `UUID` stay the text that shows all of it.
+ */
+export type Rows<T = Record<string, any>> = T[] & { readonly columns: string[]; readonly types: string[] };
 
 /** Where the WebAssembly comes from: an address, bytes, or a module, which is what bundlers for the edge give you. */
 export type Source = string | URL | BufferSource | WebAssembly.Module;
@@ -57,6 +84,8 @@ export interface Options {
   onerror?: (e: unknown) => void;
   /** The WebAssembly, if it is not next to this file. */
   module?: Source;
+  /** The same for `bloodkv-sql.wasm`, which only `sql()` needs. */
+  sql?: Source;
 }
 
 /** Opens a database. */

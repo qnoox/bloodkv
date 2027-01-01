@@ -147,9 +147,9 @@ async function next_page(got) {
 
 const STATES = ["ready", "delayed", "active", "dead"];
 
-/** Reads a key of a known type, as it is or as it was at `at`: a value, or the first `pages` pages of its entries. */
+/** Reads a key of a known type, as it is or as `at` left it: a value, or the first `pages` pages of its entries. */
 async function read(key, type, at, pages) {
-  const how = READ[type], got = { key, type, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", String(at), ...c) : run(...c)) };
+  const how = READ[type], got = { key, type, pages: 0, shown: 0, seen: new Set(), rows: [], run: (...c) => (at ? run("ASOF", at, ...c) : run(...c)) };
   if (!how) return got;
   if (how.count) { const n = await got.run(how.count, key); got.total = Array.isArray(n) ? facts(n).totalSamples : n; }
   if (how.take) { do got.rows.push(...await next_page(got)); while (got.next !== null && got.pages < pages); return got; }
@@ -163,15 +163,15 @@ async function read(key, type, at, pages) {
   return got;
 }
 
-/** Shows a key as it is, or as it was at `at` (milliseconds since 1970). */
+/** Shows a key as it is, or as it was right after a change: `at` is what ASOF takes for that. */
 async function show(name, at, pages = 1) {
   const key = String(name);
   state.key = key; state.at = at || null;
   for (const b of $("list").querySelectorAll("button")) if (b.dataset.key === key) b.setAttribute("aria-current", "true"); else b.removeAttribute("aria-current");
-  const [kind, ttl, bytes, past] = await all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key], ["HISTORY", key, "COUNT", "50"]]);
+  const [kind, ttl, bytes, past] = await all([["TYPE", key], ["PTTL", key], ["MEMORY", "USAGE", key], ["HISTORY", key, "COUNT", "50", "WITHIDS"]]);
   const history = Array.isArray(past) ? past : [];
   // What it was then may have been another type.
-  const type = String(at ? await run("ASOF", String(at), "TYPE", key) : kind), got = await read(key, type, at, pages);
+  const type = String(at ? await run("ASOF", at, "TYPE", key) : kind), got = await read(key, type, at, pages);
   if (state.key !== key || state.at !== (at || null)) return;
   if (type === "none" && !at && !history.length) { state.key = null; nothing(); return; }
   const now = !at, value = got.value, many = got.total ?? null;
@@ -259,15 +259,19 @@ function add(names, f, then) {
   return el("form", { class: "add", onsubmit: (e) => { e.preventDefault(); safe(async () => { await f(...inputs.map((i) => i.value)); await then(); })(); } }, inputs, el("button", {}, "Add"));
 }
 
+/** Changes have names like `1798666830978-0`. One without a number is the time alone: what it left was there a millisecond later. */
+const ms_of = (id) => Number(id.split("-")[0]);
+const right_after = (id) => (id.includes("-") ? id : String(ms_of(id) + 1));
+
 function past_list(key, history, at) {
   const row = (label, sub, when) => el("li", {}, el("button", { "aria-current": (at || null) === when ? "true" : null, onclick: safe(() => show(key, when)) }, el("time", {}, label), el("span", { class: "did", title: sub }, sub)));
   return el("div", { class: "past" }, el("h2", {}, "Timeline"), el("p", {}, history.length ? "Pick a moment to see what the key was." : "No changes on record."),
-    el("ol", {}, history.length ? row("Now", "as it is", null) : null, history.map(([t, cmd]) => row(clock(t), cmd.map(String).filter((_, i) => i !== 1).join(" ").slice(0, 200), t + 1))));
+    el("ol", {}, history.length ? row("Now", "as it is", null) : null, history.map(([id, cmd]) => row(clock(ms_of(id)), cmd.map(String).filter((_, i) => i !== 1).join(" ").slice(0, 200), right_after(id)))));
 }
 
 function then_bar(key, at, type) {
-  return el("div", { class: "then" }, el("span", {}, `As it was at ${clock(at - 1)}`),
-    el("button", { class: "go", onclick: safe(async () => { await run("REVERT", key, String(at)); await load_keys(); await show(key); }) }, type === "none" ? "Delete it again" : "Bring this back"), el("button", { onclick: safe(() => show(key)) }, "Back to now"));
+  return el("div", { class: "then" }, el("span", {}, `As it was at ${clock(ms_of(at) - (at.includes("-") ? 0 : 1))}`),
+    el("button", { class: "go", onclick: safe(async () => { await run("REVERT", key, at); await load_keys(); await show(key); }) }, type === "none" ? "Delete it again" : "Bring this back"), el("button", { onclick: safe(() => show(key)) }, "Back to now"));
 }
 
 function editor(key, value, verb = "SET") {

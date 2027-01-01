@@ -24,10 +24,14 @@ const s: string = db("GET", "hello"); if (s !== "world") throw s;
 const b: Uint8Array = db.bytes("GET", "hello"); if (b[0] !== 119) throw b;
 const [n] = db.atomic([["INCR", "n"], ["LPUSH", "log", 1, 2n, new Uint8Array([0])]]); if (n !== 1) throw n;
 try { db("INCR", "hello"); throw 0; } catch (e) { if (!(e instanceof BloodError)) throw e; }
+db("HSET", "user:1", "name", "Ana", "age", 31);
+const rows = await db.sql<{ name: string; age: number }>("SELECT name, age FROM hashes('user:*') WHERE age > ?", [30]); if (rows.length !== 1 || rows[0].name !== "Ana" || rows[0].age !== 31 || rows.columns[1] !== "age") throw rows;
+const files: Record<string, Uint8Array | string> = { "a.csv": "id\n1\n2\n" }; await db.sql("COPY 'a.csv' TO 'b.parquet'", [], { files, timeout: 10000 }); if (!(files["b.parquet"] instanceof Uint8Array)) throw files;
+try { await db.sql("SELECT nope"); throw 0; } catch (e) { if (!(e instanceof BloodError)) throw e; }
 const again = (await open()).load(db.save()); if (again<string>("GET", "hello") !== "world") throw 1;
 again.close();
 X
-  sed -e 's/, type BloodKV//' -e 's/^const \([a-z]*\): [A-Za-z0-9]* =/const \1 =/' -e 's/<string>//' use.ts > use.mjs
+  sed -e 's/, type BloodKV//' -e 's/^const \([a-z]*\): [A-Za-z0-9]* =/const \1 =/' -e 's/^const files: [^=]*=/const files =/' -e 's/<string>//' -e 's/<{[^}]*}>//' use.ts > use.mjs
   node use.mjs > "$t/said" 2>&1 || bad "npm package"
   ok "npm package"
   if command -v tsc > /dev/null; then
@@ -41,7 +45,7 @@ else echo "     npm package: left out, no npm"; fi
 python3 tools/pack.py wheel "$lib" "$bin" --to "$t" > /dev/null
 python3 -m venv "$t/venv" && "$t/venv/bin/pip" install -q --no-index --disable-pip-version-check "$t"/bloodkv-*.whl > "$t/said" 2>&1 || bad "pip install"
 # A library that lies around where somebody happens to be must not be taken.
-mkdir "$t/py"; echo nonsense > "$t/py/libbloodkv.so"
+mkdir "$t/py"; echo nonsense > "$t/py/libbloodkv.so"; echo nonsense > "$t/py/libbloodkv-sql.so"
 (cd "$t/py" && "$t/venv/bin/python" - "$version") > "$t/said" 2>&1 <<'X' || bad "wheel"
 import sys, time, importlib.metadata
 from bloodkv import BloodKV
@@ -49,7 +53,9 @@ assert importlib.metadata.version("bloodkv") == sys.argv[1]
 with BloodKV("data") as db:
     db("SET", "a", "one"); time.sleep(.05); db("SET", "a", "two")
     assert [c[1][2] for c in db("HISTORY", "a")] == [b"two", b"one"]
-with BloodKV("data") as db: assert db("GET", "a") == b"two"
+with BloodKV("data") as db:
+    assert db("GET", "a") == b"two"
+    assert [tuple(r) for r in db.sql("SELECT key, value FROM strings('*') WHERE value = ?", ["two"])] == [("a", "two")]
 X
 ok "wheel"
 # The server comes with it, in the folder of the programs.

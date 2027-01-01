@@ -1,5 +1,32 @@
 # Changes
 
+## 0.1.1
+
+- **Scripts that calculate are two to ten times as fast as before.** A loop over three million numbers takes 17 ms instead of 86, and 300,000 `INCR` in one script a little over half the time. [Next to Redis and Valkey](docs/speed.md#where-it-is-slower)
+- **The embedded library answers SQL:** `db.sql("SELECT ...", [...])` in Python and JavaScript, `bkv_sql` in C, over keys, tables and files, with time travel. It is in a second file, which only the first question loads. [How](docs/embedding.md)
+- **SQL answers questions about more than fits into the memory.** Sorts, groups, `DISTINCT`, joins and windows with `PARTITION BY` go on with encrypted temporary files instead of ending with an error. `sql-temp-size` says how much a question may put there. [How](docs/sql.md#more-than-fits-into-the-memory)
+- **DuckDB files can be changed where they are.** After `ATTACH 'shop.duckdb' (READ_WRITE)`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM`, `CREATE TABLE` and `DROP TABLE` change the file in place, and a crash leaves the old state or the new one. On a server that needs `sql-write yes`. [What works and what does not](docs/formats.md#changing-one-where-it-is)
+- Fixed in SQL: `contains(...)` and `LIKE '%...%'` could miss rows when the text came from `coalesce`, `ifnull`, `if` or `CASE` and values were missing before them
+- **`now()`, `today()`, `current_date` and their kin over several rows** stopped the server, as in `WHERE created > now()`. Now they work.
+- Very deeply nested SQL stopped the server. Now it gets an answer or an error.
+- Time zones by name, like `Europe/Berlin`, did not always work in SQL
+- `sql-timeout` ends a question also while it is still being planned, and a `WITH` of some thousand queries is planned many times as fast
+- Fixed in DuckDB files: a missing value after a long text could not be read, some files that DuckDB had changed were called damaged, and `COPY ... TO` wrote some that DuckDB 0.9 to 1.0 could not open or whose `TIME WITH TIME ZONE` values it could not read
+- **SQL reads SQLite files:** `SELECT * FROM 'app.sqlite'` and `ATTACH 'app.db'`, also in the browser, on the web and in buckets, with the newest changes from the `-wal` file beside them. `COPY ... TO 'x.sqlite'` without a format is an error now; it used to write CSV into a file of that name. `ATTACH IF NOT EXISTS` of a file no longer fails the second time.
+- **SQL over many tables can take much less time and memory.** The order of joins uses what Parquet and DuckDB files say about their columns: smallest and largest value, NULLs, number of different values. A join of more than 64 tables no longer ends the program.
+- **Every change has a name.** `HISTORY key WITHIDS` gives each change an id like `1798666830978-0`, and `ASOF`, `REVERT`, `rewind --to` and `export --at` take it: what was there right after that change, also when the next one came in the same millisecond. The dashboard's timeline uses it, and it works in the library and in WebAssembly. Nothing on the disk has changed, so it works for logs from 0.1.0 as well.
+- **Charts on a board filter each other.** Click a bar, a point, a slice or a name in a legend, and every tile that reads the same column shows only that; click again to take it away. One control sets the range of time for the whole board. Both are part of the board's file, and older boards stay as they are.
+- **A config file at the end of the command line is no longer swallowed.** With `docker run ... bloodkv /my.conf`, the file became part of the setting before it: nothing in it counted, and the data went to a folder beside the volume. Now the server does not start and says why: a config file goes before all settings.
+- `HISTORY` showed a user who may only read some keys the values of all keys that the same `MSET` had set. Now it shows those that the user may read.
+- **`MIGRATE` could stop for good at a large value.** When the network took only a part of it at once, the server waited for an answer that could not come before the rest, whatever the timeout said, and every later `MIGRATE` waited behind it. How large depends on the system: a list with 800,000 items was enough on some machines. In a cluster, moving a slot uses `MIGRATE`, too.
+- **A long answer in the workbench stays where it is** when the window gets another size. It jumped back to the first row, and what was being typed into a filter was gone.
+- A client that listens to what it publishes itself, and changes the protocol with `HELLO` in the same transaction, gets what came before that in the protocol it had, as in Redis and Valkey.
+- A client that has its notes about stale copies sent to itself (`CLIENT TRACKING ON REDIRECT` with its own id) gets them, too, if a `HELLO 3` came along with that. It got none.
+- A client that waits with `XREAD` for several streams, one of which has become something else, no longer gets an error just because another was touched, by `XACK` or `EXPIRE` for example. As in Redis and Valkey, it hears of it when another is new, gets an entry or loses a group.
+- A table with long text that repeats a lot was saved, but could not be read afterwards. Now it can, also when an older version has written it.
+- **The library and the WebAssembly module give back the memory of large values that are deleted:** lists, hashes, documents, search indexes and so on from 16 KB on. Until now it was kept for as long as the program ran. And a server that starts no longer holds everything large in memory at once that was deleted since its last snapshot.
+- **Tried on Windows itself.** It is built on Windows Server 2025 and passes the tests that make sense there. Until now it had only been tried with Wine. [What is different there](docs/install.md#windows)
+
 ## 0.1.0
 
 The first release. What was there at the beginning is [further down](#the-beginning).
@@ -10,7 +37,7 @@ The first release. What was there at the beginning is [further down](#the-beginn
 - **A file becomes keys in one line:** `COPY 'users.csv' TO hashes('user:{id}')`, and the same for JSON documents, strings, sorted sets, lists, sets, streams and time series. [How](docs/sql.md#rows-that-become-keys)
 - **A workbench in the dashboard,** with an editor that knows your files and keys, a grid for millions of rows, charts, an overview of every column, boards that refresh themselves, and notebooks: plain `.sql` files with text, questions and charts. Boards and notebooks can be saved as a page that needs no server. `bloodkv open sales.csv` shows a file there right away. Files that you drop there are read in the page and stay on your computer.
 - **Windows.** The server, `bloodkv cli`, all the tools and the C library run there, on the same files, with the same commands, and as a replica or primary of servers on Linux and macOS. TLS and encrypted files work with the DLLs of OpenSSL 3. So far it has only been tried with Wine, not on Windows itself, and a few things are different. [How to get it, and what to know](docs/install.md#windows)
-- **`pip install bloodkv` brings the server.** The wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
+- **The package for `pip` brings the server.** The wheel has `bloodkv` with all its tools in it, next to the library for Python programs.
 - **Built with practice.** The programs of a release, and what `make tuned` builds, come from a compiler that has seen the server work. The usual commands take about a tenth less processor time.
 - On a Mac, `CONFIG SET bind` could fail and leave a server that nobody could reach any more, because macOS does not let go of an address the way Linux does. `make playground` made a page there on which SQL did not work.
 - A replica that keeps no files of its own, with `appendonly no` and no `save`, could throw away the copy that it had just received from a Redis or Valkey server. It stayed empty for a minute, and then tried again. This was a matter of milliseconds at the start, on every system.

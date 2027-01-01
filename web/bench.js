@@ -268,7 +268,7 @@ const tell = (g, more = "") => { if (g.peek) return void ($("b-state").textConte
 function welcome_sql() {
   const tries = [...(bench.alone ? [] : [["The keys of this server, by kind", "SELECT type, count(*) AS keys\nFROM keys()\nGROUP BY type\nORDER BY keys DESC;"], ["Hashes as a table", "SELECT *\nFROM hashes('user:*')\nLIMIT 100;"]]), ["What a day looks like", "SELECT h AS hour, round(50 + 40 * sin(h / 3.8), 1) AS visits\nFROM range(24) t(h);"]];
   return el("div", { class: "hello" }, el("h1", {}, bench.alone ? "Ask your files" : "Ask your files and your keys"),
-    el("p", {}, "Drop files or a folder anywhere on this page: CSV, TSV, JSON, Parquet, Excel, OpenDocument or DuckDB. They are read right here, and never leave your computer."),
+    el("p", {}, "Drop files or a folder anywhere on this page: CSV, TSV, JSON, Parquet, Excel, OpenDocument, SQLite or DuckDB. They are read right here, and never leave your computer."),
     el("p", {}, el("button", { class: "go", onclick: () => $("b-file").click() }, "Open files"), " ", el("button", { onclick: () => $("b-folder").click() }, "Open a folder")),
     el("h2", {}, "Or try one of these"), el("ul", {}, tries.map(([n, q]) => el("li", {}, el("button", { onclick: () => { add_tab(q, n); ask_all([q.replace(/;$/, "")]); } }, n)))));
 }
@@ -414,16 +414,18 @@ async function refresh_keys() {
 
 // ---- files ----
 
-const KNOWN = /\.(csv|tsv|txt|json|ndjson|jsonl|parquet|xlsx|xls|ods|duckdb|db)(\.(gz|zst))?$/i;
+const KNOWN = /\.(csv|tsv|txt|json|ndjson|jsonl|parquet|xlsx|xls|ods|duckdb|sqlite3?|db3?)(\.(gz|zst))?$/i, LOG = /-(wal|journal)$/i;
 async function take_files(list) {
   const board = list.find(([n]) => n.endsWith(".board.json")); if (board) return open_board(await board[1].text());
   const text = list.filter(([n]) => /\.sql$/i.test(n)); for (const [n, f] of text) new_note(await f.text(), n.split("/").at(-1).slice(0, -4).slice(0, 40)); if (text.length && text.length === list.length) return;
-  const add = list.filter(([n]) => KNOWN.test(n) && !n.split("/").some((p) => p.startsWith(".")));
+  const add = list.filter(([n]) => KNOWN.test(n.replace(LOG, "")) && !n.split("/").some((p) => p.startsWith(".")));
   if (!add.length) throw new Error(list.length ? "None of these files is one that can be read here: " + list.slice(0, 3).map((x) => x[0]).join(", ") : "Nothing was dropped.");
   await call("files", { add }); for (const [n, f] of add) { bench.files.set(n, f); bench.cols.delete(n); }
   bench.open.add("files"); show_tree();
-  const [n] = add[0], folder = n.includes("/") && add.length > 1;
-  if (/\.(duckdb|db)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); const all = `SELECT schema, name, column_names, column_types\nFROM (SHOW ALL TABLES)\nWHERE database = ${quote(as)}`; add_tab(all + ";", as); return ask_all([all]); }
+  const [n, f] = add.find(([n]) => !LOG.test(n)) || add[0], folder = n.includes("/") && add.length > 1;
+  // SQLite says here that its newest changes may be in a second file, which a page cannot look for.
+  const more = /db3?$|sqlite3?$/i.test(n) && !bench.files.has(n + "-wal") && (await f.slice(19, 20).text()) === "\x02" ? `-- If there is a file ${n}-wal beside this one, drop it here, too: the newest changes are in there.\n` : "";
+  if (/\.(duckdb|sqlite3?|db3?)$/i.test(n)) { const as = n.split("/").at(-1).replace(/\.\w+$/, ""); await sql(`ATTACH IF NOT EXISTS ${quote(n)} AS ${name_of(as)} (READ_ONLY)`); await refresh_tables(); const all = `SELECT schema, name, column_names, column_types\nFROM (SHOW ALL TABLES)\nWHERE database = ${quote(as)}`; add_tab(more + all + ";", as); return ask_all([all]); }
   const same = folder && add.every(([m]) => m.split(".").at(-1) === n.split(".").at(-1));
   await show_file(same ? n.split("/")[0] + "/" : n);
 }
@@ -497,7 +499,7 @@ function begin_bench() {
   addEventListener("dragover", (e) => { if (over(e)) { e.preventDefault(); document.body.classList.add("dropping"); } });
   addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
   addEventListener("drop", (e) => { if (!over(e)) return; e.preventDefault(); document.body.classList.remove("dropping"); const v = dropped(e.dataTransfer.items); safe(async () => { if (location.hash !== "#sql") location.hash = "#sql"; await open_bench(); await take_files(await v); })(); });
-  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview" && g.look !== "plan") { const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
+  let w; new ResizeObserver(() => { clearTimeout(w); w = setTimeout(() => { const g = tab()?.got; if (g && !tab().board && !is_note(tab()) && !g.error && g.look !== "overview" && g.look !== "plan") { const s = $("b-got").querySelector(".sheet"); if (s) return void s.dispatchEvent(new Event("scroll")); const t = $("b-state").textContent; show_got(); $("b-state").textContent = t; } }, 150); }).observe($("b-got"));
   // How much room the editor has.
   $("b-grip").addEventListener("pointerdown", (e) => { const h = $("b-code").offsetHeight, y = e.clientY, move = (x) => { $("b-code").style.height = Math.max(70, Math.min(innerHeight - 260, h + x.clientY - y)) + "px"; }; e.target.setPointerCapture(e.pointerId); e.target.addEventListener("pointermove", move); e.target.addEventListener("pointerup", () => e.target.removeEventListener("pointermove", move), { once: true }); });
 }

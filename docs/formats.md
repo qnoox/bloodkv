@@ -15,8 +15,9 @@ COPY (SELECT * FROM 'logs/**/*.json') TO 'logs.parquet';
 | `.parquet` | ✓ | ✓ |
 | `.xlsx` `.xls` `.ods` | ✓, one table for each sheet | ✓ |
 | `.duckdb` | ✓, as a database with its tables | ✓ |
+| `.sqlite` `.sqlite3` `.db` `.db3` | ✓, as a database with its tables | |
 
-Text files can be packed, too: `.csv.gz`, `.json.zst`. `folder/` is every file in it and below, patterns like `logs/2026-*.csv` or `logs/**/*.json` work as well, and all of it with `s3://bucket/…` in front. A file on the web is one, too: `SELECT * FROM 'https://example.com/sales.parquet'`. Of such files only the parts that a question needs are fetched, if the server on the other side can send parts. Where the name does not say it, or with options, call the format by its name: `read_csv('data.txt', header = false)`.
+Text files can be packed, too: `.csv.gz`, `.json.zst`. `folder/` is every file in it and below, but those of SQLite, patterns like `logs/2026-*.csv` or `logs/**/*.json` work as well, and all of it with `s3://bucket/…` in front. A file on the web is one, too: `SELECT * FROM 'https://example.com/sales.parquet'`. Of such files only the parts that a question needs are fetched, if the server on the other side can send parts. Where the name does not say it, or with options, call the format by its name: `read_csv('data.txt', header = false)`.
 
 ## CSV and TSV
 
@@ -101,7 +102,7 @@ What a cell cannot hold exactly is written as text: whole numbers from 2^53 on, 
 
 ## DuckDB
 
-Files of DuckDB 0.9 to 2.0 can be read, and written files are such that all of these versions should be able to open them (tried with 2.0.1). There are no options.
+Files of DuckDB 0.9 to 2.0 can be read, and written files can be opened by all of these versions (tried with 0.9.2, 0.10.3, 1.0.0, 1.1.3, 1.2.2, 1.3.2, 1.4.4, 1.5.0 and 2.0.1). There are no options.
 
 ```sql
 ATTACH 'shop.duckdb' AS shop;
@@ -113,3 +114,53 @@ SELECT * FROM shop.orders;
 - Encrypted files cannot be read. `VARIANT` columns cannot either, but the others of the same table can. `BIGNUM` and `GEOMETRY` become text, and generated columns are left out.
 - A written file has the tables with their columns, types and rows, and the views, but no keys, `NOT NULL`, defaults, indexes or comments.
 - It can be up to twice as large as one from DuckDB if there are many different texts or decimals. `COPY FROM DATABASE a TO b` in DuckDB packs it anew.
+
+### Changing one where it is
+
+With `READ_WRITE`, the tables of a file can be changed. Only what is new is written, however large the file is.
+
+```sql
+ATTACH 'shop.duckdb' AS shop (READ_WRITE);
+INSERT INTO shop.orders BY NAME SELECT * FROM 'more/*.csv';
+UPDATE shop.orders SET amount = amount * 1.1 WHERE land = 'de';
+CREATE TABLE shop.lands AS SELECT land, sum(amount) AS amount FROM shop.orders GROUP BY land;
+SELECT * FROM shop.lands;
+```
+
+- `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM`, `CREATE TABLE`, `CREATE OR REPLACE TABLE` and `DROP TABLE` work. Each statement is one change: whatever happens meanwhile, the file is as it was before or as it is to be after it. What is new goes to places that nobody uses, and is valid when a header of the file says so, as in DuckDB.
+- `NOT NULL`, `CHECK` and `DEFAULT` of a table hold. Everything else in the file stays as it is: views, macros, sequences, types, other tables with their keys.
+- A table with a `PRIMARY KEY`, `UNIQUE`, a foreign key or an index can only be read, as can one with columns of the types `BIGNUM`, `GEOMETRY`, `VARIANT` or with a `COLLATE`, and every table of a file with triggers. A new table can have `NOT NULL`, but no other rule and no `DEFAULT`. There is no `ALTER TABLE`: `CREATE OR REPLACE TABLE shop.orders AS SELECT ...` writes a table anew.
+- While a statement changes a file it is locked, and DuckDB cannot open it. As long as DuckDB has it open, or has left changes in `shop.duckdb.wal`, it cannot be changed here. You are told so after a second.
+- Links, permissions and the owner of the file stay. It does not get smaller when rows go, but uses the room again.
+
+## SQLite
+
+The database of an app, a browser or a phone can be read, never written:
+
+```sql
+SELECT * FROM 'notes.sqlite';                                  -- if there is one table in it
+SELECT * FROM read_sqlite('app.sqlite', sheet = 'orders');
+ATTACH 'app.db' AS app;
+SELECT u.name, sum(o.total) FROM app.orders o JOIN app.users u ON u.id = o.user GROUP BY ALL;
+```
+
+A file counts as one of SQLite by its first bytes, so `.db` works as well, and with `ATTACH` any other name. (`.db` can also be a file of DuckDB.)
+
+**Types.** In SQLite, any value can be in any column, and the declared type is only a hint. Here a column has one type, by the rules of DuckDB:
+
+| Declared as something with | Type | What fits |
+|---|---|---|
+| `INT`, `BOOL` | `BIGINT` | whole numbers; true is 1 |
+| `CHAR`, `CLOB`, `TEXT` | `VARCHAR` | text that is UTF-8 or UTF-16, and numbers, as text |
+| `BLOB`, or nothing | `BLOB` | bytes; also text and numbers, as the bytes of the text |
+| `REAL`, `FLOA`, `DOUB`, `DEC`, `NUM` | `DOUBLE` | numbers, infinity too, and whole ones that a `DOUBLE` holds exactly |
+| `DATE` alone | `DATE` | text such as `2026-01-31`, or seconds since 1970 that are midnight |
+| `TIME` alone | `TIME` | text such as `10:20:30`, also with 2000-01-01 in front, which is that for SQLite |
+| `TIME`, as in `DATETIME` and `TIMESTAMP` | `TIMESTAMP` | text such as `2026-01-31 10:20:30`, or seconds since 1970; a zone is turned to UTC |
+| anything else | `VARCHAR` | |
+
+The first line that matches counts. A value that does not fit is an error that names the table, the column and the row, for example milliseconds in a `TIMESTAMP`. Then `read_sqlite('app.db', sheet = 'orders', all_varchar = true)` reads every column as text, and `ignore_errors = true` makes such values `NULL`. Both work with `ATTACH 'app.db' (all_varchar true)`, too.
+
+**While another program uses the file.** What is only in the log `app.db-wal` yet is read along with the file: every change that is complete, and none that is not. A question sees one state of the file, and the next one sees what has changed since, also when the file is attached. If the file changes while a question reads it, that is an error, not a mixture. After a crash there can be half a change in a file, which `app.db-journal` undoes. That is left to SQLite: you are told to open the file with it once. In the browser, drop `app.db-wal` along with `app.db` if it is there. On the web and in buckets, the log has to lie beside the file, too.
+
+**What is left out.** Views are kept by SQLite as text in its own SQL, so they are not there; whoever asks for one is told its text. Virtual tables (full text search, R*Tree) have no rows in the file, only programs with the extension can answer for them. Computed columns that are not stored are left out. Encrypted files (SQLCipher) look like noise and are refused.

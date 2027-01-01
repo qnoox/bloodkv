@@ -11,9 +11,10 @@ pub struct Gate {
     spare: str = "."            // where a file is written that goes to a bucket when it is complete
     home: bool = false          // this is the server itself: its tables need no name in front
     page: bool = false          // what is not on the disk is a file that somebody has dropped into the page
+    attic: Attic = Attic {}     // for what does not fit into the memory
 }
 
-pub struct Room { s: std.sync.Shared<std.sync.Mutex<Things>>, d: Drawer }
+pub struct Room { s: std.sync.Shared<std.sync.Mutex<Things>>, d: Drawer, l: Loft }
 
 struct Things {
     gate: Gate
@@ -34,13 +35,19 @@ struct Things {
     until: i64 = 0                  // when to give up, in µs; 0 for never
     halt: bool = false
     gone: Vec<u64> = []             // cursors that are done with, whose places are free
+    edit: Vec<Edit> = []            // the file that the statement is changing
 }
 
 /// A database that is attached: a file with several tables.
-struct Book { name: str, path: str, file: u64, format: tables.Format, sheets: Vec<tables.Sheet>, ids: Vec<Option<u64>> }
+struct Book { name: str, path: str, file: u64, format: tables.Format, sheets: Vec<tables.Sheet>, ids: Vec<Option<u64>>, with: tables.Options, bad: str = "",
+    write: bool = false                             // it can be changed where it is, and this is for that:
+    rules: Vec<Option<tables.DuckRules>> = []       // of each table, if somebody has asked
+    turn: u64 = 0                                   // how often it had been changed when it was read last
+    old: bool = false                               // that was before our own last change
+}
 
 /// A table: one file, or several that look the same.
-struct Tab { fields: Vec<tables.Field>, leaves: Vec<Leaf> = [], parts: u64 = 0, rows: Option<u64> = .None, own: Vec<tables.Batch> = [], one_each: bool = false, alike: bool = false, ids: Vec<str> = [] }
+struct Tab { fields: Vec<tables.Field>, leaves: Vec<Leaf> = [], parts: u64 = 0, rows: Option<u64> = .None, own: Vec<tables.Batch> = [], one_each: bool = false, alike: bool = false, ids: Vec<str> = [], told: Vec<tables.Told> = [], places: bool = false }
 
 /// One of its files. With many of them, each is a single part, and it is looked at only when its turn comes.
 struct Leaf { path: str, format: tables.Format, o: tables.Options, first: u64 = 0, parts: u64 = 1, file: Option<u64> = .None, sheet: Option<tables.Sheet> = .None, more: Vec<(str, tables.Value)> = [], idle: Vec<tables.Reader> = [], base: u64 = 0, rows: u64 = 0 }
@@ -68,11 +75,11 @@ pub struct Wish { key: str, name: str, args: Vec<tables.Value>, with: tables.Opt
 struct Sink { w: tables.Writer, file: u64, path: str, tmp: str = "" }
 
 /// With `live`, somebody looks after `wishes`.
-pub fn Room.new(move g: Gate, live: bool) -> Room { Room { s: std.sync.Shared.new_mutex(Things { gate: move g, live }), d: Drawer.new() } }
-pub fn Room.close(move r: Room) { let Room { s, d } = move r; std.sync.Shared.release_mutex(move s); d.close() }
+pub fn Room.new(move g: Gate, live: bool) -> Room { let l = Loft.new(g.attic.clone()); Room { s: std.sync.Shared.new_mutex(Things { gate: move g, live }), d: Drawer.new(), l: move l } }
+pub fn Room.close(move r: Room) needs { std.sys.Fs } { let Room { s, d, l } = move r; std.sync.Shared.release_mutex(move s); d.close(); l.close() }
 
 /// A handle of its own, for a layer to keep.
-pub fn Room.share(r: Room) -> Room { Room { s: r.s.share(), d: r.d.share() } }
+pub fn Room.share(r: Room) -> Room { Room { s: r.s.share(), d: r.d.share(), l: r.l.share() } }
 
 /// How long whatever comes next may take, up to a moment in µs since 1970.
 pub fn Room.limit(r: Room, until: i64) { std.sync.Shared.with_mutex(r.s) { mut x => x.until = until; x.halt = false } }
@@ -158,7 +165,12 @@ fn Room.over(r: Room, paths: [str], format: Option<tables.Format>, with: tables.
         let q = r.allowed(p, false)?
         let v = files_of(q)?
         if v.len() == 0 { fail oops("IO Error: No files found that match the pattern \"$p\"") }
-        for x in v { if format.is_none() && v.len() > 1 && tables.format_of(x).is_none() { continue }; all.push(x.clone()) }
+        for x in v {
+            // Among others, a file of SQLite only counts when the pattern asks for such files.
+            let f = tables.format_of(x)
+            if format.is_none() && v.len() > 1 && (f.is_none() || (f == .Some(.Lite) && tables.format_of(p) != f)) { continue }
+            all.push(x.clone())
+        }
     }
     if all.len() == 0 { fail oops("IO Error: none of these files has a name that tells its format") }
     let t = Tab { fields: [], one_each: all.len() > FEW && !by_name, alike: !by_name }
@@ -170,7 +182,7 @@ fn Room.over(r: Room, paths: [str], format: Option<tables.Format>, with: tables.
     }
     let rows: Option<u64> = .Some(0)
     for i in 0..all.len() {
-        let f = format ?? tables.format_of(all[i]) ?? fail oops("Binder Error: \"${all[i]}\": its name does not tell the format. Use read_csv, read_parquet or another function")
+        let f = format ?? tables.format_of(all[i]) ?? r.format_at(all[i])? ?? fail oops("Binder Error: \"${all[i]}\": its name does not tell the format. Use read_csv, read_parquet or another function")
         let opts = o.clone()
         if is_text(f) { packed(all[i], mut opts) }
         let l = Leaf { path: all[i].clone(), format: f, o: move opts, first: t.parts }
@@ -190,6 +202,9 @@ fn Room.over(r: Room, paths: [str], format: Option<tables.Format>, with: tables.
     if named is .Some(n) { t.fields.push(tables.Field { name: n, type: tables.of(.Text) }) }
     for n in from_path { if place_of(t.fields, n).is_none() { t.fields.push(tables.Field { name: n.clone(), type: hive_type(t.leaves, n) }) } }
     t.rows = rows
+    let sheets: Vec<tables.Sheet> = []
+    for l in t.leaves { if l.sheet is .Some(s) { sheets.push(s.clone()) } }
+    if sheets.len() == t.leaves.len() { t.told = tables.told_by(sheets, t.fields) }
     r.keep_tab(move t)
 }
 
@@ -197,23 +212,49 @@ fn Room.keep_tab(r: Room, move t: Tab) -> u64 { std.sync.Shared.with_mutex(r.s) 
 
 /// Opens the file of a leaf, unless that has been done, and begins to read its table.
 fn Room.look_into(r: Room, mut l: Leaf, sheet: Option<str>) -> tables.Reader needs { tables.Files, std.sys.Fs, Far } fails { tables.Trouble } {
-    if l.file.is_none() { r.inside(l.path)?; l.file = .Some(r.d.open(l.path)?) }
+    if l.file.is_none() { r.inside(l.path)?; l.file = .Some(r.d.open(l.path, l.format != .Duck && l.format != .Lite)?) }
     let file = l.file ?? 0
+    // For databases, the first bytes count more than the name.
+    if l.format == .Duck || l.format == .Lite { l.format = tables.format_in(file)? ?? l.format }
     if l.sheet is .None || (l.sheet is .Some(s) && s.fields.len() == 0) {
         let name: Option<str> = if l.sheet is .Some(s) { .Some(s.name.clone()) } else { sheet }
         let all = tables.sheets(file, l.format, l.o)?
+        let open = all.filter({ s => s.closed.is_empty() })
         let hit: Option<tables.Sheet> = .None
         for s in all { if name is .Some(n) { if hit.is_none() && tables.same_word(s.name, n) { hit = .Some(s.clone()) } } }
         if name is .None {
-            if all.len() == 0 { fail oops("${l.path}: there is no table in it") }
-            if l.format == .Duck && all.len() > 1 { fail oops("Binder Error: ${l.path} has ${all.len()} tables. ATTACH it, or name one with sheet = '${all[0].name}'") }
-            hit = .Some(all[0].clone())
+            if open.len() == 0 { fail oops("${l.path}: there is no table in it${if all.len() > 0 { " that can be read: ${all[0].name} ${all[0].closed}" } else { "" }}") }
+            if l.format == .Duck && open.len() > 1 { fail oops("Binder Error: ${l.path} has ${open.len()} tables. ATTACH it, or name one with sheet = '${open[0].name}'") }
+            if l.format == .Lite && open.len() > 1 { fail oops("Binder Error: ${l.path} has ${open.len()} tables: ${few_names(open)}. ATTACH it, or name one: read_sqlite('${l.path}', sheet = '${open[0].name}')") }
+            hit = .Some(open[0].clone())
         }
         l.sheet = .Some(hit ?? fail oops("Binder Error: ${l.path}: it has no table with the name \"${name ?? ""}\""))
     }
     let .Some(s) = l.sheet else { fail oops(l.path) }
     if s.sql.len() > 0 { fail oops("Binder Error: ${l.path}: \"${s.name}\" is a view. ATTACH the file to use it") }
+    if s.closed.len() > 0 { fail oops("Binder Error: ${l.path}: \"${s.name}\" ${s.closed}") }
     tables.Reader.open(file, l.format, s, l.o)?
+}
+
+/// The names of the first tables of a file.
+fn few_names(v: [tables.Sheet]) -> str {
+    let t = ""
+    for i in 0..std.num.min(v.len(), 12) { t.push(if i > 0 { ", " } else { "" }); t.push(v[i].name) }
+    if v.len() > 12 { "$t and ${v.len() - 12} more" } else { t }
+}
+
+/// The format of a database whose name does not tell it.
+fn Room.format_at(r: Room, path: str) -> Option<tables.Format> needs { tables.Files, std.sys.Fs, Far } fails { tables.Trouble } {
+    r.inside(path)?
+    if is_there(path) { tables.format_in(r.d.open(path)?)? } else { .None }
+}
+
+fn is_there(at: str) -> bool needs { std.sys.Fs, Far } { if is_far(at) { (try Far.size(at)).is_ok() } else { (try std.sys.Fs.exists(at)) is .Ok(true) } }
+
+/// Whether there is a file `app.db`, which may be a database of one kind or another.
+fn Room.is_base(r: Room, name: str) -> bool needs { std.sys.Fs, Far } {
+    if name.len() < 4 || !tables.same_word(name[name.len() - 3..name.len()], ".db") || is_pattern(name) { return false }
+    is_there((try r.allowed(name, false)).ok() ?? return false)
 }
 
 /// What all values of a column that comes from the names of folders are.
@@ -254,11 +295,14 @@ fn Room.begin(r: Room, table: u64, part: u64, want: [u64], limits: [tables.Limit
     let one_each = false
     let alike = false
     let kept = false
+    let places = false
     std.sync.Shared.with_mutex(r.s) { mut x =>
         if table < x.tabs.len() && part < x.tabs[table].parts {
             kept = x.tabs[table].ids.len() > 0
+            places = x.tabs[table].places
             for j in want {
                 // The place of a row in a table that is a key.
+                if places && j > x.tabs[table].fields.len() { types.push(tables.of(.Bool)); names.push(""); continue }
                 if j == x.tabs[table].fields.len() { types.push(tables.of(.I64)); names.push(PLACE.clone()); continue }
                 types.push(x.tabs[table].fields[j].type.clone())
                 names.push(if kept { x.tabs[table].ids[j].clone() } else { x.tabs[table].fields[j].name.clone() })
@@ -283,14 +327,15 @@ fn Room.begin(r: Room, table: u64, part: u64, want: [u64], limits: [tables.Limit
     let l = leaf.pop() ?? fail oops("no file")
     let new = l.file.is_none()
     let reader = l.idle.pop() ?? (if kept { l.look_kept()? } else { r.look_into(mut l, .None)? })
-    if new { std.sync.Shared.with_mutex(r.s) { mut x => x.tabs[table].leaves[no].file = l.file; x.tabs[table].leaves[no].sheet = l.sheet.clone() } }
+    if new { std.sync.Shared.with_mutex(r.s) { mut x => x.tabs[table].leaves[no].file = l.file; x.tabs[table].leaves[no].sheet = l.sheet.clone(); x.tabs[table].leaves[no].format = l.format } }
     let have = reader.fields()
+    if places { reader.with_places(); have.push(tables.Field { name: PLACE, type: tables.of(.I64) }); have.push(tables.Field { name: "", type: tables.of(.Bool) }) }
     c.plain = true
     for j in 0..want.len() {
         let same: Option<tables.Value> = .None
         for m in l.more { if tables.same_word(m.0, names[j]) { same = .Some(turned(m.1, c.types[j])) } }
         if same is .Some(v) { c.from.push(.Same { v }); c.plain = false; continue }
-        let .Some(k) = place_of(have, names[j]) else {
+        let .Some(k) = if places { Option.Some(want[j]) } else { place_of(have, names[j]) } else {
             if alike { fail oops("Invalid Input Error: schema mismatch in glob: column \"${names[j]}\" was read from the original file \"$first\", but could not be found in file \"${l.path}\". If you are trying to read files with different schemas, try setting union_by_name=True") }
             c.from.push(.Nowhere)
             c.plain = false
@@ -382,8 +427,13 @@ fn Room.end(r: Room, no: u64) {
 
 /// Forgets the tables of a statement that is done.
 pub fn Room.tidy(r: Room) needs { std.sys.Fs } {
+    // Whatever is still being changed has failed.
+    let left = std.sync.Shared.with_mutex(r.s) { mut x => (try x.edit.pop()).ok() }
+    if left is .Some(e) { r.d.let_go(e.file, true) }
     let v: Vec<u64> = []
+    let bases: Vec<u64> = []
     std.sync.Shared.with_mutex(r.s) { mut x =>
+        for k in x.bases { bases.push(k.file) }
         x.tabs.clear()
         x.curs.clear()
         x.gone.clear()
@@ -399,12 +449,14 @@ pub fn Room.tidy(r: Room) needs { std.sys.Fs } {
         x.changed = .None
     }
     r.d.clear()
+    r.l.sweep()
+    r.d.forget(bases)
     for f in v { r.d.drop(f) }
 }
 
 /// One of the names that functions for reading files have.
 fn reads(name: str) -> Option<Option<tables.Format>> {
-    for x in [("read_csv", tables.Format.Csv), ("read_csv_auto", .Csv), ("read_tsv", .Tsv), ("read_json", .Json), ("read_json_auto", .Json), ("read_json_objects", .Json), ("read_ndjson", .Ndjson), ("read_ndjson_auto", .Ndjson), ("read_ndjson_objects", .Ndjson), ("read_parquet", .Parquet), ("parquet_scan", .Parquet), ("read_xlsx", .Xlsx), ("read_xls", .Xls), ("read_ods", .Ods), ("read_duckdb", .Duck)] { if tables.same_word(name, x.0) { return .Some(.Some(x.1)) } }
+    for x in [("read_csv", tables.Format.Csv), ("read_csv_auto", .Csv), ("read_tsv", .Tsv), ("read_json", .Json), ("read_json_auto", .Json), ("read_json_objects", .Json), ("read_ndjson", .Ndjson), ("read_ndjson_auto", .Ndjson), ("read_ndjson_objects", .Ndjson), ("read_parquet", .Parquet), ("parquet_scan", .Parquet), ("read_xlsx", .Xlsx), ("read_xls", .Xls), ("read_ods", .Ods), ("read_duckdb", .Duck), ("read_sqlite", .Lite)] { if tables.same_word(name, x.0) { return .Some(.Some(x.1)) } }
     if tables.same_word(name, "read_file") || tables.same_word(name, "read_files") { .Some(.None) } else { .None }
 }
 
@@ -417,7 +469,7 @@ fn paths_of(name: str, args: [tables.Value]) -> Vec<str> fails { tables.Trouble 
     v
 }
 
-fn Room.table(r: Room, id: u64) -> sql.Table { std.sync.Shared.with_mutex(r.s) { mut x => sql.Table { id, fields: x.tabs[id].fields.clone(), parts: x.tabs[id].parts, rows: x.tabs[id].rows } } }
+fn Room.table(r: Room, id: u64) -> sql.Table { std.sync.Shared.with_mutex(r.s) { mut x => sql.Table { id, fields: x.tabs[id].fields.clone(), parts: x.tabs[id].parts, rows: x.tabs[id].rows, told: x.tabs[id].told.clone() } } }
 
 /// A small table that is made up here: one row for each list of values.
 fn Room.lay(r: Room, move fields: Vec<tables.Field>, rows: [Vec<tables.Value>]) -> sql.Table {
@@ -462,14 +514,19 @@ fn say_value(x: tables.Value, mut b: std.bytes.Bytes) {
 }
 
 fn Room.by_name(r: Room, name: [str], shape: bool) -> Option<sql.Table> needs { tables.Files, std.sys.Fs, Far } fails { tables.Trouble } {
+    r.renew()
+    r.renew_duck()?
     // In a database that is attached.
     let hit: Option<(u64, u64)> = .None
     let found: Option<sql.Table> = .None
     let sheet: Vec<Leaf> = []
+    let write = false
+    let shut = ""
     std.sync.Shared.with_mutex(r.s) { mut x =>
         for i in 0..x.bases.len() {
             let k = x.bases[i].name.clone()
             let mine = tables.same_word(k, x.main)
+            if x.bases[i].bad.len() > 0 && name.len() > 1 && tables.same_word(k, name[0]) { shut = x.bases[i].bad.clone() }
             for j in 0..x.bases[i].sheets.len() {
                 let s = x.bases[i].sheets[j].clone()
                 let schema = if s.schema.is_empty() { "main".clone() } else { s.schema.clone() }
@@ -481,25 +538,31 @@ fn Room.by_name(r: Room, name: [str], shape: bool) -> Option<sql.Table> needs { 
                 }
                 if !ok || hit.is_some() { continue }
                 hit = .Some((i, j))
-                if s.sql.len() > 0 { found = .Some(sql.Table { id: 0, fields: s.fields.clone(), sql: s.sql.clone() }) }
-                else if x.bases[i].ids[j] is .Some(id) { found = .Some(sql.Table { id, fields: x.tabs[id].fields.clone(), parts: x.tabs[id].parts, rows: x.tabs[id].rows }) }
-                else { sheet.push(Leaf { path: x.bases[i].path.clone(), format: x.bases[i].format, o: tables.Options {}, file: .Some(x.bases[i].file), sheet: .Some(move s) }) }
+                if x.bases[i].bad.len() > 0 { shut = x.bases[i].bad.clone() } else if s.closed.len() > 0 { shut = "Binder Error: \"${s.name}\" ${s.closed}" }
+                else if s.sql.len() > 0 { found = .Some(sql.Table { id: 0, fields: s.fields.clone(), sql: s.sql.clone() }) }
+                else if x.bases[i].ids[j] is .Some(id) { found = .Some(sql.Table { id, fields: x.tabs[id].fields.clone(), parts: x.tabs[id].parts, rows: x.tabs[id].rows, told: x.tabs[id].told.clone() }) }
+                else { write = x.bases[i].write; sheet.push(Leaf { path: x.bases[i].path.clone(), format: x.bases[i].format, o: tables.Options {}, file: .Some(x.bases[i].file), sheet: .Some(move s) }) }
             }
         }
     }
-    if found is .Some(t) { return .Some(t) }
+    if shut.len() > 0 { fail oops(shut) }
+    if found is .Some(t) { return .Some(if t.sql.is_empty() && hit is .Some(at) { r.dressed(at, t)? } else { t }) }
     if hit is .Some(at) { for l in mut sheet {
         let reader = r.look_into(mut l, .None)?
         l.parts = reader.parts()
-        let t = Tab { fields: reader.fields(), parts: l.parts, rows: if l.sheet is .Some(s) { s.rows } else { .None } }
+        let t = Tab { fields: reader.fields(), parts: l.parts, rows: if l.sheet is .Some(s) { s.rows } else { .None }, told: if l.sheet is .Some(s) { s.told.clone() } else { [] }, places: write }
         l.idle.push(move reader)
         t.leaves.push(l.bare())
         let id = r.keep_tab(move t)
         std.sync.Shared.with_mutex(r.s) { mut x => x.bases[at.0].ids[at.1] = .Some(id) }
-        return .Some(r.table(id))
+        return .Some(r.dressed(at, r.table(id))?)
     } }
     let p = name[0].clone()
-    if name.len() != 1 || (!is_pattern(p) && !slashes(p, std.os.windows()).contains("/") && tables.format_of(p).is_none()) { return r.kept(name, shape)? }
+    if name.len() != 1 || (!is_pattern(p) && !slashes(p, std.os.windows()).contains("/") && tables.format_of(p).is_none()) {
+        // A table with such a name comes first, then a file.
+        let t = r.kept(name, shape)?
+        if t.is_some() || name.len() != 1 || !r.is_base(p) { return t }
+    }
     .Some(r.table(r.over([p], .None, tables.Options {})?))
 }
 
@@ -508,7 +571,9 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
     fn shape(name: [str]) -> Option<sql.Table> fails { tables.Trouble } { r.by_name(name, true)? }
     fn all() -> Vec<sql.Listed> fails { tables.Trouble } {
         let v = r.all_kept()?
-        std.sync.Shared.with_mutex(r.s) { mut x => for b in x.bases { for s in b.sheets { v.push(sql.Listed { db: b.name.clone(), schema: if s.schema.is_empty() { "main" } else { s.schema.clone() }, name: s.name.clone(), view: s.sql.len() > 0 }) } } }
+        r.renew()
+        r.renew_duck()?
+        std.sync.Shared.with_mutex(r.s) { mut x => for b in x.bases { for s in b.sheets { if s.closed.len() > 0 { continue }; v.push(sql.Listed { db: b.name.clone(), schema: if s.schema.is_empty() { "main" } else { s.schema.clone() }, name: s.name.clone(), view: s.sql.len() > 0 }) } } }
         v
     }
     fn call(name: str, args: [tables.Value], with: tables.Options) -> Option<sql.Table> fails { tables.Trouble } {
@@ -525,7 +590,7 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
             let v: Vec<Vec<tables.Value>> = []
             for p in paths_of(name, args)? { for x in files_of(r.allowed(p, false)?)? {
                 r.inside(x)?
-                let (f, b) = tables.parquet_about(r.d.open(x)?, about)?
+                let (f, b) = tables.parquet_about(r.d.open(x, true)?, about)?
                 fields = f
                 for i in 0..b.n { let row: Vec<tables.Value> = [text(x)]; for j in 1..b.cols.len() { row.push(b.cols[j].get(i)) }; v.push(move row) }
             } }
@@ -536,8 +601,9 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
             let v: Vec<Vec<tables.Value>> = []
             for p in paths_of(name, args)? { for x in files_of(r.allowed(p, false)?)? {
                 r.inside(x)?
-                let f = tables.format_of(x) ?? fail oops("Binder Error: \"$x\": its name does not tell the format")
-                for s in tables.sheets(r.d.open(x)?, f, with)? { v.push([text(x), text(s.name), .Int { v: s.fields.len().to_i64() }, if s.rows is .Some(k) { .Int { v: k.to_i64() } } else { .Null }]) }
+                let file = r.d.open(x)?
+                let f = r.format_in(file, x, .None)? ?? fail oops("Binder Error: \"$x\": its name does not tell the format")
+                for s in tables.sheets(file, f, with)? { if s.closed.len() > 0 { continue }; v.push([text(x), text(s.name), .Int { v: s.fields.len().to_i64() }, if s.rows is .Some(k) { .Int { v: k.to_i64() } } else { .Null }]) }
             } }
             return .Some(r.lay([text_field("file"), text_field("sheet"), tables.Field { name: "columns", type: tables.of(.I64) }, tables.Field { name: "rows", type: tables.of(.I64) }], v))
         }
@@ -581,13 +647,19 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         r.may_change(key, how == .New || how == .Anew)?
         std.sync.Shared.with_mutex(r.s) { mut x => x.sketch = [Sketch { key: key.clone(), how, head: head.clone() }] }
     }
+    fn edit(table: [str]) fails { tables.Trouble } { r.edit(table, .Rows)? }
+    fn place(name: [str]) -> Option<Vec<str>> fails { tables.Trouble } { r.place(name)? }
+    fn make(table: [str], fields: [tables.Field], full: [bool], over: bool) fails { tables.Trouble } { r.edit(table, .New { fields: std.slice.to_vec(fields), full: std.slice.to_vec(full), over })? }
+    fn wipe(table: [str]) fails { tables.Trouble } { r.edit(table, .Gone)?; r.seal()? }
     fn put(part: Option<u64>) -> u64 fails { tables.Trouble } {
+        if r.edits() { r.on_edit() { mut e => try { e.put(part)? } }?; return EDIT }
         let head: Option<str> = std.sync.Shared.with_mutex(r.s) { mut x => for s in x.sketch { return .Some(s.head.clone()) }; .None }
         let (fields, ids) = sql.head_fields(head ?? fail oops("INTERNAL Error: no table is being changed"))?
         let m = Mold.new(if part is .Some(p) { .Some((p, 1)) } else { .None }, fields, ids)
         MOLDS + std.sync.Shared.with_mutex(r.s) { mut x => x.molds.push([move m]); x.molds.len() - 1 }
     }
     fn settle() fails { tables.Trouble } {
+        if r.edits() { return r.seal()? }
         let s = std.sync.Shared.with_mutex(r.s) { mut x => (try x.sketch.pop()).ok() } ?? return
         s.cuts.sort_by { a, b => a.0.cmp(b.0) }
         let o = r.said(s)?
@@ -608,6 +680,7 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         Far.tell(o, 1)?
     }
     fn add(sink: u64, b: tables.Batch) fails { tables.Trouble } {
+        if sink == EDIT { return r.on_edit() { mut e => try { e.add(b)? } }? }
         if sink >= MOLDS {
             let m = std.sync.Shared.with_mutex(r.s) { mut x => (try x.molds[sink - MOLDS].pop()).ok() } ?? fail oops("nothing is written with the number $sink")
             let done = try { m.add(r.d, b)? }
@@ -628,6 +701,7 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         done?
     }
     fn finish(sink: u64, ok: bool) fails { tables.Trouble } {
+        if sink == EDIT { if ok { r.on_edit() { mut e => try { e.finish()? } }? }; return }
         if sink >= MOLDS {
             let m = std.sync.Shared.with_mutex(r.s) { mut x => (try x.molds[sink - MOLDS].pop()).ok() } ?? return
             if !ok { return }
@@ -666,6 +740,11 @@ pub layer sql.Data.Room(r: Room): sql.Data needs { tables.Files, std.sys.Fs, std
         }
         if !was { fail oops("Binder Error: Failed to detach database with name \"$name\": database not found") }
     }
+    fn scratch(dir: Option<str>, most: Option<u64>) -> Option<u64> fails { tables.Trouble } { r.l.scratch(dir, most)? }
+    fn stow(file: u64, d: [u8]) -> u64 fails { tables.Trouble } { r.l.stow(file, d)? }
+    fn fetch(file: u64, at: u64, n: u64) -> std.bytes.Bytes fails { tables.Trouble } { r.l.fetch(file, at, n)? }
+    fn scrap(file: u64) { r.l.scrap(file) }
+    fn sweep() { r.l.sweep() }
     fn now() -> i64 { std.sys.Clock.wall().ns / 1000 }
     fn stop() -> Option<str> {
         let (until, halt): (i64, bool) = std.sync.Shared.with_mutex(r.s) { mut x => (x.until, x.halt) }
@@ -696,25 +775,64 @@ pub fn Room.grant(r: Room, w: Wish, move fields: Vec<tables.Field>, move rows: V
 /// Opens a file as a database. The first one can be the one whose tables need no name in front.
 pub fn Room.attach(r: Room, path: str, name: str, with: tables.Options) needs { tables.Files, std.sys.Fs, Far } fails { tables.Trouble } {
     let o = with.clone()
-    for x in ["read_only", "type", "readonly"] { let _ = take_option(mut o, x) }
+    let (write, must) = take_write(mut o)?
+    let type = take_option(mut o, "type")
+    let soft = take_option(mut o, "if_not_exists").is_some()
     let p = r.allowed(path, false)?
-    r.inside(p)?
-    let f = tables.format_of(p) ?? .Duck
-    let file = r.d.open(p)?
-    let sheets = tables.sheets(file, f, o)?
     let as = if name.is_empty() { base_name(p) } else { name.clone() }
+    // The same file again is opened anew: in a page, somebody may have dropped a newer one.
+    let other = std.sync.Shared.with_mutex(r.s) { mut x => x.bases.any({ b => tables.same_word(b.name, as) && b.path != p }) }
+    if soft && other { return }
+    r.inside(p)?
+    let file = r.d.open(p)?
+    let f = r.format_in(file, p, type)? ?? .Duck
+    if write { if try { r.may_edit(path, f)? } is .Err(e) { if must { fail move e }; write = false } }
+    let sheets = tables.sheets(file, f, o)?
     let ids: Vec<Option<u64>> = []
-    for _ in sheets { ids.push(.None) }
+    let rules: Vec<Option<tables.DuckRules>> = []
+    for _ in sheets { ids.push(.None); rules.push(.None) }
+    let turn = if write { tables.duck_turn(file)? } else { 0 }
     let twice = std.sync.Shared.with_mutex(r.s) { mut x =>
-        for b in x.bases { if tables.same_word(b.name, as) { return true } }
-        x.bases.push(Book { name: as.clone(), path: move p, file, format: f, sheets: move sheets, ids: move ids })
+        if x.bases.find_index({ b => tables.same_word(b.name, as) }) is .Some(i) { if !soft { return true }; let _ = try x.bases.remove(i) }
+        x.bases.push(Book { name: as.clone(), path: move p, file, format: f, sheets: move sheets, ids: move ids, with: move o, write, rules: move rules, turn })
         false
     }
     if twice { fail oops("Binder Error: Failed to attach database: database with name \"$as\" already exists") }
 }
 
+/// The format of a file that is open. `type` is what somebody says it is, as `TYPE sqlite`.
+fn Room.format_in(r: Room, file: u64, path: str, type: Option<tables.Value>) -> Option<tables.Format> needs { tables.Files } fails { tables.Trouble } {
+    let f = tables.format_of(path)
+    if f.is_some() && f != .Some(.Duck) && f != .Some(.Lite) { return f }
+    if tables.format_in(file)? is .Some(x) { return .Some(x) }
+    if type is .Some(t) { if text_of(t) is .Some(w) { if tables.same_word(w, "sqlite") { return .Some(.Lite) } } }
+    f
+}
+
+/// Opens those databases anew that other programs may have changed since: an SQLite file is often one that is in use. Not
+/// while a statement reads from it, which shall see one state of it from beginning to end.
+fn Room.renew(r: Room) needs { tables.Files, std.sys.Fs, Far } {
+    let v: Vec<(str, str, u64, tables.Options)> = []
+    std.sync.Shared.with_mutex(r.s) { mut x => for b in x.bases { if b.format == .Lite && !b.ids.any({ i => i.is_some() }) { v.push((b.name.clone(), b.path.clone(), b.file, b.with.clone())) } } }
+    for b in v {
+        let new = try {
+            if r.d.same(b.2)? { continue }
+            let file = r.d.open(b.1)?
+            (file, tables.sheets(file, .Lite, b.3)?)
+        }
+        // Only a question to this one is told what is wrong with it.
+        std.sync.Shared.with_mutex(r.s) { mut x => for y in mut x.bases { if y.name == b.0 { match new {
+            .Ok(n) => { y.file = n.0; y.ids = []; y.rules = []; for _ in n.1 { y.ids.push(.None); y.rules.push(.None) }; y.sheets = n.1.clone(); y.bad = "" }
+            .Err(e) => y.bad = e.msg.clone()
+        } } } }
+    }
+}
+
 /// The tables of this database need no name in front.
 pub fn Room.use_base(r: Room, name: str) { std.sync.Shared.with_mutex(r.s) { mut x => x.main = name.clone() } }
+
+/// Whether a path has the name of a database. What `.db` is shows in the file.
+pub fn is_base(path: str) -> bool { match tables.format_of(path) { .Some(f) => f == .Duck || f == .Lite, .None => path.lower().ends_with(".db") } }
 
 /// `some/dir/sales.2026.duckdb` is called `sales`... or rather everything up to the first dot of its name, as DuckDB does.
 pub fn base_name(path: str) -> str {

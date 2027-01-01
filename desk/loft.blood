@@ -1,0 +1,121 @@
+/// Room on the disk for what a question cannot keep in the memory: rows that wait for their turn.
+///
+/// A file loses its name as soon as it is open. So nobody else finds it, and the system takes the room back when it is
+/// closed, whatever ends the program. What is in it is sealed with a key that is only in the memory.
+namespace desk
+
+/// Which folder that may be. Without one, or without a key, a question that needs too much memory ends with an error.
+pub struct Attic {
+    dir: str = ""
+    most: u64 = std.u64.MAX     // bytes for all files at once
+    key: Vec<u8> = []           // 32 bytes by chance
+    fixed: bool = false         // who asks cannot choose another folder, nor more bytes
+}
+
+linear struct Chest { no: u64, fd: std.os.Fd, end: u64, path: str }    // `path` where a file that is open has to keep its name
+struct Stock { v: Vec<Chest>, next: u64 = 0, used: u64 = 0, most: u64 = 0 }
+pub struct Loft { s: std.sync.Shared<std.sync.Mutex<Stock>>, a: Attic }
+
+/// What sealing adds to each piece.
+const SEAL: u64 = 16
+
+pub fn Loft.new(move a: Attic) -> Loft { Loft { s: std.sync.Shared.new_mutex(Stock { v: Vec.new_linear() }), a: move a } }
+pub fn Loft.share(l: Loft) -> Loft { Loft { s: l.s.share(), a: l.a.clone() } }
+pub fn Loft.close(move l: Loft) needs { std.sys.Fs } { let Loft { s, a: _ } = move l; std.sync.Shared.release_mutex_with(move s) { move x => let Stock { v, .. } = move x; v.drain_with { move c => c.close() } } }
+fn Chest.close(move c: Chest) needs { std.sys.Fs } {
+    let Chest { fd, path, .. } = move c
+    let _ = try std.sys.Fs.close(move fd)
+    if path.len() > 0 { let _ = try std.sys.Fs.remove(path) }
+}
+
+/// A new file. Nothing if there is no place for any. `dir` and `most` are what the one who asks has chosen.
+pub fn Loft.scratch(l: Loft, dir: Option<str>, most: Option<u64>) -> Option<u64> needs { std.sys.Fs } fails { tables.Trouble } {
+    let to = l.a.dir.clone()
+    if dir is .Some(d) { if d.is_empty() || !l.a.fixed { to = d.clone() } }
+    let limit = if most is .Some(m) { if l.a.fixed { std.num.min(m, l.a.most) } else { m } } else { l.a.most }
+    if to.is_empty() || limit == 0 || l.a.key.len() != 32 { return .None }
+    let c = try { fresh(to)? } catch { std.sys.IoError { kind, path } => fail oops("Out of Memory Error: this needs more memory than it may have, and there is no file for the rest: ${told(std.sys.IoError { kind, path })}") }
+    std.sync.Shared.with_mutex(l.s) { mut s =>
+        c.no = s.next
+        s.next += 1
+        s.most = limit
+        s.v.push_linear(move c)
+        .Some(s.next - 1)
+    }
+}
+fn fresh(dir: str) -> Chest needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 0x1c0) catch { std.sys.IoError { kind, path } => if kind != .Exists { fail std.sys.IoError { kind, path } } } }
+    let tries: u64 = 0
+    loop {
+        let (_, seed) = std.sys.Fs.temp_seed("sql")
+        let path = "$dir/bloodkv-sql-${std.text.show(seed)}.tmp"
+        match try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0x180)? } {
+            .Ok(fd) => { let gone = (try std.sys.Fs.remove(path)).is_ok(); return Chest { no: 0, fd: move fd, end: 0, path: if gone { "" } else { move path } } }
+            .Err(e) => { tries += 1; if e.kind != .Exists || tries > 100 { fail std.sys.IoError { kind: e.kind, path: move path } } }
+        }
+    }
+}
+
+/// Every piece has a number of its own as long as the key lasts: its file and its place there.
+fn nonce(file: u64, at: u64) -> Vec<u8> { let b = std.bytes.Bytes.new(); b.push_u32_le(file.to_u32()); b.push_u64_le(at); b.into_vec() }
+
+/// Puts a piece behind the others, and answers where it is.
+pub fn Loft.stow(l: Loft, file: u64, d: [u8]) -> u64 needs { std.sys.Fs } fails { tables.Trouble } {
+    let len = d.len() + SEAL
+    // First a place, so that several threads can seal at the same time.
+    let r: (Option<u64>, u64, u64) = std.sync.Shared.with_mutex(l.s) { mut s =>
+        if s.used.saturating_add(len) > s.most { return (.None, s.used, s.most) }
+        for i in 0..s.v.len() { if s.v[i].no == file { let at = s.v[i].end; s.v[i].end = at + len; s.used += len; return (.Some(at), 0, 0) } }
+        (.None, 0, 0)
+    }
+    let .Some(at) = r.0 else {
+        if r.2 == 0 { fail oops("INTERNAL Error: no temporary file has the number $file") }
+        fail oops("Out of Memory Error: failed to offload data of size ${sql.bytes_text(len)} (${sql.bytes_text(r.1)}/${sql.bytes_text(r.2)} used on the disk).\nThe limit is the setting ${if l.a.fixed { "sql-temp-size of the server" } else { "'max_temp_directory_size'" }}")
+    }
+    let o = std.bytes.Bytes.with_capacity(len)
+    try { std.crypto.AesGcmKey.new(l.a.key)?.seal(nonce(file, at), [], d, mut o)? } catch { _ => fail oops("INTERNAL Error: temporary data cannot be sealed") }
+    let done = std.sync.Shared.with_mutex(l.s) { mut s =>
+        try { for i in 0..s.v.len() { if s.v[i].no == file {
+            let n: u64 = 0
+            while n < o.len() { let k = std.sys.Fs.write_at(s.v[i].fd, at + n, o.view_range(n, o.len()))?; if k == 0 { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }; n += k }
+        } } }
+    }
+    if done is .Err(e) { fail oops(woe(e, "written")) }
+    at
+}
+
+/// The piece at `at`, which had `n` bytes.
+pub fn Loft.fetch(l: Loft, file: u64, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { tables.Trouble } {
+    let d = std.bytes.Bytes.with_capacity(n + SEAL)
+    let done = std.sync.Shared.with_mutex(l.s) { mut s =>
+        try { for i in 0..s.v.len() { if s.v[i].no == file { while d.len() < n + SEAL { let k = std.sys.Fs.read_at(s.v[i].fd, at + d.len(), n + SEAL - d.len(), mut d)?; if k == 0 { break } } } } }
+    }
+    if done is .Err(e) { fail oops(woe(e, "read")) }
+    let o = std.bytes.Bytes.with_capacity(n)
+    try { std.crypto.AesGcmKey.new(l.a.key)?.open(nonce(file, at), [], d.view_of(), mut o)? } catch { _ => fail oops("IO Error: temporary data on the disk is not what was written there") }
+    o
+}
+
+fn woe(e: std.sys.IoError, what: str) -> str {
+    let full = if e.kind is .Other { code } { if std.os.windows() { code == 112 || code == 39 || code == 28 } else { code == 28 || code == 122 || code == 69 || code == 27 } } else { false }
+    if full { "IO Error: temporary data cannot be written: there is no room left on the disk" } else { "IO Error: temporary data cannot be $what: ${std.sys.IoKind.message(e.kind)}" }
+}
+
+/// Gives the room of a file back.
+pub fn Loft.scrap(l: Loft, file: u64) needs { std.sys.Fs } { l.drop_all { no => no == file } }
+/// And that of all.
+pub fn Loft.sweep(l: Loft) needs { std.sys.Fs } { l.drop_all { _ => true } }
+fn Loft.drop_all(l: Loft, which: u64 -> bool) needs { std.sys.Fs } {
+    let out: Vec<Chest> = Vec.new_linear()
+    std.sync.Shared.with_mutex(l.s) { mut s =>
+        let old: Vec<Chest> = Vec.new_linear()
+        std.mem.swap(mut old, mut s.v)
+        old.drain_with { move c => if which(c.no) { s.used -= c.end; out.push_linear(move c) } else { s.v.push_linear(move c) } }
+    }
+    out.drain_with { move c => c.close() }
+}
+
+/// Where a file that is open cannot lose its name, one can be left after a crash. Nobody else may use the folder.
+pub fn clear_attic(dir: str) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if e.name.starts_with("bloodkv-sql-") && e.name.ends_with(".tmp") { let _ = try std.sys.Fs.remove("$dir/${e.name}") } }
+}

@@ -4,6 +4,7 @@
 #   tools/portable.sh glibc  x86_64|arm64 OUT    any Linux with glibc 2.27 or newer: Ubuntu 18.04, RHEL 8, Debian 10 and later
 #   tools/portable.sh static x86_64|arm64 OUT    any Linux at all, Alpine and empty containers too, but without TLS
 #   tools/portable.sh lib    x86_64|arm64 OUT    the C library; it needs glibc as well
+#   tools/portable.sh sql    x86_64|arm64 OUT    the one with SQL that belongs to it
 #
 # PGO=build/tuned/bloodkv.profdata, which `make tuned` leaves behind, makes a faster server.
 #
@@ -13,7 +14,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 kind=${1-} arch=${2-} out=${3-}
-usage() { sed -n '4,6s/^# *//p' "$0" >&2; exit 2; }
+usage() { sed -n '4,7s/^# *//p' "$0" >&2; exit 2; }
 [ -n "$out" ] || usage
 
 case $arch in
@@ -23,12 +24,12 @@ case $arch in
 esac
 old=https://archive.debian.org/debian/pool/main now=https://snapshot.debian.org/archive/debian/20261201T000000Z/pool/main
 case $kind-$arch in
-    glibc-x86_64 | lib-x86_64) libc=gnu packages="
+    glibc-x86_64 | lib-x86_64 | sql-x86_64) libc=gnu packages="
 $old/g/glibc/libc6_2.28-10+deb10u1_amd64.deb 0ee0f0bfcd7b59ffda1dbc76ef58fa79512913204f2a336206467bfbf45bc69f
 $old/g/glibc/libc6-dev_2.28-10+deb10u1_amd64.deb 76b8413920d91a9a4289f99839933d0d30095e0ec12b05bb4f1a7f27e5ef4a55
 $old/g/gcc-8/libgcc-8-dev_8.3.0-6_amd64.deb a52d5216858c7185bc245e52ad95a6ad515d087bc25e8556df06c5626b41a837
 $old/g/gcc-8/libgcc1_8.3.0-6_amd64.deb b1bb7611f3372732889d502cb1d09fe572b5fbb5288a4a8b1ed0363fecc3555a" ;;
-    glibc-arm64 | lib-arm64) libc=gnu packages="
+    glibc-arm64 | lib-arm64 | sql-arm64) libc=gnu packages="
 $old/g/glibc/libc6_2.28-10+deb10u1_arm64.deb 09f5e92b1527cdc06b757499bb4d97ddf1b064fc3d163f978e5de18b131cd330
 $old/g/glibc/libc6-dev_2.28-10+deb10u1_arm64.deb 04097716018288cef8b82339faa1a9847838b89f39574b5b169f4657da8bf269
 $old/g/gcc-8/libgcc-8-dev_8.3.0-6_arm64.deb d8385c0106d4ac559ada75b162aecb9d507a67da3ac8742eb32258f501d07c7e
@@ -88,5 +89,7 @@ export BLOOD_CC="$root/bin/clang" BLOOD_MUSL_SYSROOT="$root" BLOOD_CPU=$cpu
 blood=${BLOOD-$(command -v blood || echo "$HOME/.blood/bin/blood")}
 case $kind in
     lib) "$blood" build embed --target "$triple" --release --emit cdylib --emit-header "${out%/*}/bloodkv.h" --rt-prefix bkv -o "$out" ;;
+    sql) "$blood" build embedsql --target "$triple" --release --emit cdylib --emit-header "${out%/*}/bloodkv-sql.h" --rt-prefix bks -o "$out"
+        cat embedsql/ask.h >> "${out%/*}/bloodkv-sql.h" ;;
     *) "$blood" build server.main --target "$triple" --lto thin ${PGO:+--pgo "use=$PGO"} -o "$out" ;;
 esac

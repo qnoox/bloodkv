@@ -109,12 +109,17 @@ Look around and do the same. Short names, few comments, and those say why. Text 
 ## Making a release
 
 1. Write the new number into `server/state.blood`, and as a heading over what is new into `CHANGELOG.md`.
-2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`. [`release.yml`](.github/workflows/release.yml) builds and tests for Linux, macOS and Windows, tries the packages, and puts everything on the release page: archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image and brings the Homebrew formula up to date.
+2. In `main`, start [`release.yml`](.github/workflows/release.yml): *Actions → release → Run workflow*. It builds and tests for Linux and macOS, and tries the packages. If something fails on the way, there is no release, and nothing to clean up.
+3. When all of it is there, it stops and waits for a yes: *Review deployments → release → Approve and deploy*. Until then nothing has gone out, and what was built can be downloaded from the page of the run.
+4. Then it makes the release: the tag, archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image, brings the Homebrew formula and the links in `docs/install.md` up to date, gives the wheels to PyPI, and puts the same version on the [page that runs without a server](https://qnoox.github.io/bloodkv/).
+5. npm gets the package too, but keeps it back until somebody lets it out: on npmjs.com, in the settings of the account, *Staged Packages → Approve*.
+
+The yes in step 3 needs to be set up once: *Settings → Environments → release → Required reviewers*. Without it, the workflow goes on by itself.
 
 PyPI and npm have to know once that this repository may publish there. No password is kept anywhere; GitHub vouches for the workflow.
 
 - **PyPI**: *Your account → Publishing → Add a new pending publisher*: project `bloodkv`, this repository, workflow `release.yml`, environment `pypi`. Then set the variable `PYPI` to `yes` here (Settings → Secrets and variables → Actions → Variables).
-- **npm**: the first version goes there by hand, `npm publish bloodkv-0.1.0.tgz --access public`, with the file from the release page. After that: *Settings* of the package *→ Trusted publisher*: this repository, workflow `release.yml`, environment `npm`. Then set the variable `NPM` to `yes`.
+- **npm**: *Settings* of the package *→ Trusted publishing*: this repository, workflow `release.yml`, environment `npm`. `npm publish` stays unticked, so that the workflow can only stage. Then set the variable `NPM` to `yes`. npm forgets this again if nothing is published within two days.
 
 ## Something else
 
