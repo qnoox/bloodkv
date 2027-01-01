@@ -591,7 +591,7 @@ def test_agents():
         eq(tool("get", key="note"), (False, "first"))
         eq(tool("run_command", command=["HSET", "h", "f", "v"]), (False, "1"))
         eq(tool("run_command", command="HSET h g 'two words'"), (False, "1"))
-        eq(json.loads(tool("get", key="h")[1])[1], ["f", "v", "g", "two words"])
+        eq(tool("get", key="h"), (False, '{"f":"v","g":"two words"}'))
         tool("run_command", command=["FT.SUGADD", "words", "desk lamp", "5"])
         eq(json.loads(tool("get", key="words")[1])[0], "desk lamp")
         eq(tool("delete", keys=["words"]), (False, "1"))
@@ -607,6 +607,47 @@ def test_agents():
         eq(w.post("/mcp", b"{")[1]["error"]["code"], -32700)
         eq(w.post("/mcp", b"[]")[1]["error"]["code"], -32600)
         eq(Web(s.port).ask("GET", "/mcp")[0], 405)
+
+
+def test_agents_read_every_kind_of_key():
+    """A hash is an object, a set a list. Of what is large they get a part, which says so, and how to get the rest."""
+    with Server() as s:
+        w, c = Web(s.port), s.conn()
+        def tool(name, **args):
+            r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})[1]["result"]; eq(r["isError"], False); return [x["text"] for x in r["content"]]
+        get = lambda k: tool("get", key=k)
+        c.call("HSET", "rug", "price", "74.9", "name", "rug"); c.call("HSET", "odd", 'a "b"', "", "", "ä\n", "1", "{}"); c.call("HSET", "one", "f", "v"); c.call("SADD", "set", "x", "y z"); c.call("SADD", "ints", 3, 1, 2)
+        c.call("RPUSH", "list", "a", "b"); c.call("ZADD", "zset", 1, "ann", 2.5, "bob"); c.call("XADD", "log", "1-1", "f", "v"); c.call("TS.ADD", "ts", 1000, 1.5); c.call("FT.SUGADD", "words", "desk lamp", 4); c.call("JSON.SET", "doc", "$", '{"a":[1,2]}')
+        c.call("SET", "text", "0"); c.call("BF.RESERVE", "bloom", 0.01, 100); c.call("TOPK.RESERVE", "top", 3); c.call("TOPK.ADD", "top", "a", "a", "b"); c.call("VADD", "vec", "VALUES", 2, 1, 2, "el"); c.call("GEOADD", "map", 13.4, 52.5, "berlin")
+        eq(get("rug"), ['{"price":"74.9","name":"rug"}']); eq(get("odd"), ['{"a \\"b\\"":"","":"ä\\n","1":"{}"}']); eq(get("one"), ['{"f":"v"}']); eq(get("set"), ['["x","y z"]']); eq(get("ints"), ['["3","1","2"]'])
+        eq(get("list"), ['["a","b"]']); eq(get("zset"), ['["ann","1","bob","2.5"]']); eq(get("log"), ['[["1-1",["f","v"]]]']); eq(get("ts"), ['[[1000,"1.5"]]']); eq(json.loads(get("words")[0])[0], "desk lamp"); eq(get("doc"), ['{"a":[1,2]}'])
+        eq(get("text"), ["0"]); eq(get("none"), ["null"]); eq(json.loads(get("bloom")[0])[:2], ["Capacity", 100]); eq(get("top"), ['["a",2,"b",1]']); eq(json.loads(get("vec")[0])[:2], ["quant-type", "int8"]); eq(json.loads(get("map")[0])[0], "berlin")
+        # Exactly as many as are shown, one more, and very many.
+        for n in (199, 200, 201, 5000):
+            k = f":{n}"; names = [f"m{i:05}" for i in range(n)]
+            c.call("HSET", "h" + k, *[x for m in names for x in (m, "v" + m)]); c.call("SADD", "s" + k, *names); c.call("RPUSH", "l" + k, *names); c.call("ZADD", "z" + k, *[x for i, m in enumerate(names) for x in (i, m)])
+            for i, m in enumerate(names[:900]): c.send("XADD", "x" + k, f"{i + 1}-1", "f", m); c.send("TS.ADD", "t" + k, 1000 + i, i); c.send("FT.SUGADD", "w" + k, m, i + 1)
+            for _ in range(3 * min(n, 900)): c.read()
+            total = min(n, 900)
+            for t, all_of in (("h", {m: "v" + m for m in names}), ("s", names), ("l", names), ("z", [x for i, m in enumerate(names) for x in (m, str(i))]), ("x", [[f"{i + 1}-1", ["f", m]] for i, m in enumerate(names[:900])]), ("t", [[1000 + i, str(i)] for i in reversed(range(total))]), ("w", None)):
+                r = get(t + k); got = json.loads(r[0]); each = 2 if t in "zw" else 1; whole = len(got) // each >= (total if t in "xtw" else n)
+                eq((t, n, len(r)), (t, n, 1 if whole else 2)); assert not whole or len(got) // each == (total if t in "xtw" else n); assert n > 200 or whole
+                if all_of and t in "hs": assert all(m in all_of and (t == "s" or all_of[m] == got[m]) for m in got) and (not whole or sorted(got) == names), (t, n)
+                elif all_of: eq(got, all_of[:200 * each])
+                if whole: continue
+                # The remark is right: so many are shown, its first command counts them all, and the other one goes on.
+                assert f"Only {'the newest ' if t == 't' else ''}{len(got) // each} of its items are shown" in r[1], r[1]
+                count, more = [json.loads(x) for x in re.findall(r"\[.*?\]", r[1])]; eq(len(got) // each, 200); rest = c.call(*more)
+                if t != "t": eq(c.call(*count), total if t in "xw" else n)
+                else: eq(c.call(*count)[1], total)
+                if t in "hs": rest = [x.decode() for x in rest[1]]; eq((len(rest), set(rest[::2] if t == "h" else rest) & set(got)), (min(n - 200, 200) * (2 if t == "h" else 1), set()))
+                elif t in "lz": eq([x.decode() for x in rest], all_of[200 * each:400 * each])
+                elif t == "x": eq([x[0].decode() for x in rest], [x[0] for x in all_of[200:400]])
+                elif t == "t": eq([x[0] for x in rest], [x[0] for x in all_of[200:400]])
+                else: eq([x.decode() for x in rest][:400:2], got[::2]); assert len(rest) == 2 * min(total, 1000)
+        eq([len(get(t + ":5000")) for t in "hslzxtw"], [2] * 7)
+        # Turned down as before.
+        eq(w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get", "arguments": {"key": 1}}})[1]["result"]["content"][0]["text"], "null")
 
 
 def test_agents_get_the_beginning_of_what_is_long():
