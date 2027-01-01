@@ -24,6 +24,7 @@
 - **`HISTORY key PREVIEW 100` shortens long values,** and tells how long each one is. The dashboard's timeline uses it, so a key with large values opens quickly. Whoever opens a moment gets the whole value.
 - Dashboard: members of a set of vectors can be removed, like those of sets and hashes. **Run** with nothing written says what to do.
 - A link to the page without a server shows a title, a text and a picture.
+- **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 
 ## 0.1.1
 
