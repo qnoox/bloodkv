@@ -68,8 +68,8 @@ const questions = (T) => [
     await page.goto(at + "#sql"); await page.locator(".hello").waitFor();
 
     let n = 0;
-    // What a key takes in memory is not the same on a machine with 32 bits. The order of columns comes from that of the keys, which differs from one start to the next.
-    const plain = (r) => { if (!r.columns) return r; const by = r.columns.map((c, i) => [c, i]).sort((a, b) => (a[0] < b[0] ? -1 : 1)); return { columns: by.map(([c]) => c), types: by.map(([, i]) => r.types[i]), rows: r.rows.map((v) => JSON.stringify(by.map(([c, i]) => (c === "bytes" ? v[i] > 0 : v[i])))).sort() }; };
+    // What a key takes in memory is not the same on a machine with 32 bits. The order of columns comes from that of the keys, which differs from one start to the next. Each of the two began to remember at a time of its own.
+    const plain = (r) => { if (!r.columns) return r.replace(/(known from )\d\S+Z on$/, "$1then on"); const by = r.columns.map((c, i) => [c, i]).sort((a, b) => (a[0] < b[0] ? -1 : 1)); return { columns: by.map(([c]) => c), types: by.map(([, i]) => r.types[i]), rows: r.rows.map((v) => JSON.stringify(by.map(([c, i]) => (c === "bytes" ? v[i] > 0 : v[i])))).sort() }; };
     const same = async (q, more) => { const [a, b] = await Promise.all([here(q, more), there(q, more)]); try { eq(plain(a), plain(b)); n++; } catch (e) { console.error(q.slice(0, 300)); if (!process.env.ALL) throw e; console.error(e.message.slice(0, 900)); } };
     for (const q of questions(T)) await same(q);
     // `Keys as of` is about all calls that do not say something else.
