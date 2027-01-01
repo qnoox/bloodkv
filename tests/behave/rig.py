@@ -1,5 +1,5 @@
 """Starts a server of its own for a test file, and runs every function in it called test_*."""
-import atexit, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
+import atexit, calendar, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, time, traceback  # noqa
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from resp import Conn, Err, Push  # noqa: F401  (tests take them from here)
@@ -173,6 +173,18 @@ def digest(c, *keys):
     d = c.call("DEBUG", "DIGEST-VALUE", *keys) if keys else c.call("DEBUG", "DIGEST")
     assert not isinstance(d, Err), d
     return d
+
+
+def dated(path, since=0):
+    """The lines of a log file without the time that each of them has to begin with: in UTC, none earlier than the one before."""
+    t = open(path, errors="replace").read(); assert t == "" or t.endswith("\n"), t[-200:]
+    last, out = since, []
+    for x in t.split("\n")[:-1]:
+        m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.(\d{3})Z (.*)", x); assert m, "no time in front: %r" % x
+        at = calendar.timegm(time.strptime(m[1], "%Y-%m-%dT%H:%M:%S")) + int(m[2]) / 1000
+        assert last <= at <= time.time(), (x, last, time.time())
+        last = at; out.append(m[3])
+    return out
 
 
 def until(f, seconds=5):

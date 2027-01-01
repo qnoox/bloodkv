@@ -25,6 +25,7 @@
 - Dashboard: members of a set of vectors can be removed, like those of sets and hashes. **Run** with nothing written says what to do.
 - A link to the page without a server shows a title, a text and a picture.
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
+- **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
 
 ## 0.1.1
 

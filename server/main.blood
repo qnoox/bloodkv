@@ -9,15 +9,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     provide { std.Unsafe } {
         let lib = CipherLib.new()
         let keys = store.Ring.new()
+        let diary = Diary.new()
         let code = if std.os.target() is .Windows {
             provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc, Win32, System.Windows, Libssl, Crypt.Real, Gcm.Real, Relief.None } {
-                provide { store.Cipher.Real(lib) } { provide { store.Safe.Kept(keys) } { run_tool(a, first, lib, keys) } }
+                provide { store.Cipher.Real(lib) } { provide { store.Safe.Kept(keys), std.sys.Stdio.Dated(diary) } { run_tool(a, first, lib, keys, diary) } }
             }
         } else {
             provide { std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, std.os.Libc, Posix, System.Unix, Libssl, Crypt.Real, Gcm.Real, Relief.None } {
-                provide { store.Cipher.Real(lib) } { provide { store.Safe.Kept(keys) } { run_tool(a, first, lib, keys) } }
+                provide { store.Cipher.Real(lib) } { provide { store.Safe.Kept(keys), std.sys.Stdio.Dated(diary) } { run_tool(a, first, lib, keys, diary) } }
             }
         }
+        diary.close()
         keys.close()
         lib.close()
         code
@@ -25,7 +27,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
 }
 
 /// Does what the command line asks for. `first` is the first word on it.
-fn run_tool(a: Vec<str>, first: str, lib: CipherLib, keys: store.Ring) -> u8 needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } {
+fn run_tool(a: Vec<str>, first: str, lib: CipherLib, keys: store.Ring, diary: Diary) -> u8 needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } {
     let rest: Vec<str> = []
     let tool = match first { "serve" | "cli" | "sql" | "open" | "bench" | "check" | "rewind" | "export" | "backup" | "restore" | "sentinel" => first.clone(), _ => "" }
     let skip: u64 = if tool.len() > 0 { 1 } else { 0 }
@@ -38,15 +40,16 @@ fn run_tool(a: Vec<str>, first: str, lib: CipherLib, keys: store.Ring) -> u8 nee
     try {
         match tool {
             "cli" => run_cli(rest)?
-            "sql" => run_sql(rest)?
-            "open" => run_open(rest, lib, keys)?
+            // Goes to threads of its own, with layers that hold nothing.
+            "sql" => provide { std.sys.SystemStdio } { run_sql(rest)? }
+            "open" => run_open(rest, lib, keys, diary)?
             "bench" => run_bench(rest)?
             "check" => run_check(rest)?
             "rewind" => run_rewind(rest)?
             "export" => run_export(rest)?
             "backup" => run_backup(rest)?
             "restore" => run_restore(rest)?
-            _ => { serve_all(rest, tool == "sentinel", Welcome {}, lib, keys)?; 0 }
+            _ => { serve_all(rest, tool == "sentinel", Welcome {}, lib, keys, diary)?; 0 }
         }
     } catch {
         engine.Bad { msg } => { complain("bloodkv: $msg"); 1 }
@@ -358,7 +361,7 @@ fn listen_at(path: str, mode: u32) -> i32 needs { std.sys.Net, std.sys.Unix, std
     std.os.into_raw(move l)
 }
 
-fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, keys: store.Ring) needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
+fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, keys: store.Ring, diary: Diary) needs { std.sys.Host, std.sys.Threads, std.tasks.Tasks, std.os.Libc, System, Gcm, Crypt, Relief, store.Cipher, store.Safe } fails { engine.Bad, std.sys.IoError, std.os.Errno } {
     let extras = Extras { alone: welcome.link.len() > 0 }
     let table = gather(args, sentinel, mut extras)?
     if extras.ignored.len() > 0 { say("ignoring settings that do nothing here: ${std.text.join(extras.ignored, " ")}") }
@@ -482,7 +485,7 @@ fn serve_all(args: Vec<str>, sentinel: bool, welcome: Welcome, lib: CipherLib, k
     show_seal(srv)
     let why = ""
     let log_file: u64 = 0  // which one it is, to notice when somebody moves it away
-    if conf.log.len() > 0 { let path = placed(Cx.new(srv, 0), conf.log); why = log_to(path); log_file = file_at(path) }
+    if conf.log.len() > 0 { let path = placed(Cx.new(srv, 0), conf.log); why = log_to(path); log_file = file_at(path); if why.len() == 0 && is_file(path) { diary.date(); std.sync.Atomic.store(srv.sentry.dated, 1, .Relaxed) } }
     // Whoever looks for it there finds it, too.
     if conf.log.len() > 0 && why.len() == 0 { for x in extras.strays { complain(x) } }
     if why.len() == 0 { why = accounts(srv, conf, extras.users) }
@@ -531,24 +534,19 @@ fn serve_till_end(all: std.sync.Shared<Server>, srv: Server, conf: Conf, sentine
         jobs.push_linear(move t)
         let w: std.tasks.Task<(), std.tasks.NoError> = fork { scribe(srv, n + 1) }
         let l: std.tasks.Task<(), std.tasks.NoError> = fork { librarian(srv, n + 2) }
+        // Those who answer questions take turns whenever they touch the data, so one number does for all. Any other two threads need one each: see
+        // `enter`. A Sentinel has programs to run instead.
         let sages: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        // They take turns whenever they touch the data, so one number does for all. Any other two threads need one each: see `enter`.
-        for _ in 0..ANALYSTS { let q: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { study(all, n + 6, lib, keys) } }; sages.push_linear(move q) }
+        for _ in 0..(if sentinel { RUNNERS } else { ANALYSTS }) { let q: std.tasks.Task<(), std.tasks.NoError> = fork { if sentinel { runner(srv, conf.dir) } else { study(all, n + 6, lib, keys) } }; sages.push_linear(move q) }
         let h: std.tasks.Task<(), std.tasks.NoError> = fork { herald(srv, n + 3) }
         jobs.push_linear(move h)
         let f: std.tasks.Task<(), std.tasks.NoError> = fork { if sentinel { watcher(srv, n + 4) } else { follower(srv, n + 4) } }
         jobs.push_linear(move f)
-        let b: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { courier(srv, n + 5) } }
+        let b: std.tasks.Task<(), std.tasks.NoError> = fork { if sentinel { resolver(srv) } else { courier(srv, n + 5) } }
         let c: std.tasks.Task<(), std.tasks.NoError> = fork { weaver(srv, n + 8) }
         jobs.push_linear(move c)
         let m: std.tasks.Task<(), std.tasks.NoError> = fork { if !sentinel { ferry(srv, n + 7) } }
         jobs.push_linear(move m)
-        let slow: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        if sentinel {
-            for _ in 0..RUNNERS { let r: std.tasks.Task<(), std.tasks.NoError> = fork { runner(srv, conf.dir) }; slow.push_linear(move r) }
-            let r: std.tasks.Task<(), std.tasks.NoError> = fork { resolver(srv) }
-            slow.push_linear(move r)
-        }
         how = wait_for_end(srv, sigs, welcome)
         // Who closes the window of a program gives it a few seconds. Windows ends it as soon as nobody waits for that
         // any more, so there the watching goes on until all is written.
@@ -569,7 +567,6 @@ fn serve_till_end(all: std.sync.Shared<Server>, srv: Server, conf: Conf, sentine
             if conf.sock.len() > 0 { let _ = try std.sys.Fs.remove(conf.sock) }
             std.os.exit(0)
         }
-        slow.drain_with { move t => t.join_ok() }
         // Nobody changes anything any more: write the rest.
         std.sync.Atomic.store(srv.stop, 3, .Release)
         std.sync.Channel.close(srv.disk.errands)
