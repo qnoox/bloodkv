@@ -2,30 +2,30 @@
 class Bloodkv < Formula
   desc "Key-value store that speaks the Redis protocol and remembers the past"
   homepage "https://github.com/qnoox/bloodkv"
-  version "0.1.0"
+  version "0.1.1"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-macos-arm64.tar.gz"
-      sha256 "da8978f78351e97b03c01357885fc1740901e1fbf2c826648f456f7acd7049fa"
+      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-macos-arm64.tar.gz"
+      sha256 "d9b663d91ca4189a78c210e509121a535096eba4c75e87bcc12731224099c3ec"
     end
   end
   on_linux do
     on_arm do
-      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-linux-arm64.tar.gz"
-      sha256 "a83ff32ee6d49a7ff5b68fb2f1778177260f1f8ef3a633ebe6829509e4f65af0"
+      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-linux-arm64.tar.gz"
+      sha256 "86a66db1c7c3131adcd6d0d31a3c1ff654de629cd7717868ff6cd959c16a2f45"
     end
     on_intel do
-      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-linux-x86_64.tar.gz"
-      sha256 "866bac39ecfc459489707e4d28c9cc58c0b27718758f5e212a3fc52b9b2c4cf7"
+      url "https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-linux-x86_64.tar.gz"
+      sha256 "c6907059a69ed85fc5b593f7bfedf7ed613db688103676589e5326dac1c37b20"
     end
   end
 
   def install
     bin.install "bloodkv"
-    (include/"bloodkv").install "bloodkv.h"
-    lib.install Dir["libbloodkv.*"]
+    (include/"bloodkv").install "bloodkv.h", "bloodkv-sql.h"
+    lib.install Dir["libbloodkv.*", "libbloodkv-sql.*"]
   end
 
   service do
