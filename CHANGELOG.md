@@ -17,6 +17,10 @@
 - An option that does not exist is called that by every tool, with the closest one that does, instead of "needs a value". `bloodkv --help` is in order, and `bloodkv -p` names `--port`. `bloodkv sql --url` works as its help says. Commands that are only for the log are no longer in `COMMAND LIST`, `COMMAND COUNT`, `help` and the suggestions; `TDIGEST._READ_ADD` is refused for clients, and `TABLE._MAKE` does not take a table whose columns cannot be read.
 - `FT.AGGREGATE` no longer leaves out a document that was there all the time when others write while it reads.
 - A command that waits in vain (`BLPOP`, `XREAD BLOCK`, `WAIT` and so on) is counted in `INFO commandstats` before it is answered, not a moment later.
+- **The server takes its config file as `--config FILE` too,** anywhere among the settings, so the Docker image can be started with one. The command line wins over the file, and `CONFIG REWRITE` writes to it.
+- **`backup`, `restore`, `check`, `rewind` and `export` stop at a misspelt setting** in their `--config` file, with the same words as the server.
+- **`requirepass` and `masterauth` without a value are an error,** as in Redis and Valkey. `""` means no password, as there.
+- **`password`, `passwd`, `pass`, `auth` and `requirepassword` are an error that names `requirepass`,** in a config file and on the command line.
 
 ## 0.1.1
 
