@@ -53,6 +53,10 @@
 - **A high `EF_RUNTIME` takes no longer than comparing every vector,** and then misses none. The same holds for filters that leave few documents.
 - **With many equal vectors in an index or a set, far more of the nearest are found.** Which of the equal ones come first can be others than before.
 - Fixed: a vector set with more than 65,535 equal vectors was written wrongly into a snapshot, and the server could not start from that one. `VREM` of one of very many equal vectors could take seconds.
+- **Built with Blood 0.0.30.** The programs and libraries are 5 to 13 % smaller, and as fast as before. Whoever builds BloodKV needs Blood 0.0.30, which `blood` fetches by itself, and on ARM with Linux Clang 18.
+- `MEMORY USAGE` of a stream is lower, as its entries take less. That of a job queue counts a job that waits with all that it takes.
+- SQL: the last digit of `sinh`, `cosh` and `tanh` can be another one than before, mostly a better one.
+- In a web page that has run out of memory, `save()` says so. It gave back 0 bytes as if all were well. And `close()` still lets go of what is stored, so that it can be opened again.
 
 ## 0.1.1
 

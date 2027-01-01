@@ -124,7 +124,7 @@ If a Redis runs on this machine already, take another port: `bloodkv --port 7000
 
 <details><summary>Building it yourself, and on a Mac</summary>
 
-On Linux, or on a Mac with Apple silicon. [Windows](docs/install.md#windows) is new. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
+On Linux, or on a Mac with Apple silicon. [Windows](docs/install.md#windows) is new. You need the [Blood toolchain](https://github.com/anomalyco/blood#get-started), Clang 16 or newer (18 for Linux on ARM), `lld`, `make`, Python 3 and `git`: all but the first are `sudo apt install clang lld make python3 git` on Debian 13 and Ubuntu 24.04. On a Mac, Clang and `lld` come from Homebrew, and [the line with `make` is another one](docs/install.md#mac).
 
 ```sh
 git clone https://github.com/qnoox/bloodkv && cd bloodkv
