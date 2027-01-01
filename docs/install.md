@@ -131,7 +131,9 @@ With a [config file](configuration.md), here `conf/bloodkv.conf`:
 docker run -d --name kv -p 127.0.0.1:6379:6379 -v kv:/data -v "$PWD/conf:/conf" bloodkv --config /conf/bloodkv.conf
 ```
 
-- The image starts the server with `--bind 0.0.0.0 --dir /data`, and the command line wins over the file. So `bind` and `dir` in the file have no effect there: the data is always in the volume. To change them, put them behind the name of the image, where the last one counts: `bloodkv --config /conf/bloodkv.conf --dir /data/other`.
+- **`dir` and `bind` in the file do nothing there.** The image starts the server with `--bind 0.0.0.0 --dir /data`, and the command line wins over the file: the data is always in the volume. To change them, put them behind the name of the image, where the last one counts: `bloodkv --config /conf/bloodkv.conf --dir /data/other`.
+- Leave `port` in the file at 6379, and choose another one with `-p 7000:6379`. The health check of the image asks there, and so does `docker exec kv bloodkv cli`. A password in the file does not get in its way.
+- `docker exec` runs without the words of the image. So the tools that read the files take the folder on their command line: `docker exec kv bloodkv check --dir /data`.
 - The server runs as user 6379, and has to be able to read the file. `CONFIG REWRITE` needs to write to it and to its folder (`chown -R 6379 conf`), and the folder has to be mounted, not only the file. Add `:ro` if the file is not to change.
 
 `bloodkv cli --alive` is made for health checks. It ends with 0 as soon as the server answers anything, even that it wants a password or that it is still loading. Docker uses it by itself. For Kubernetes:

@@ -56,7 +56,9 @@ def test_wrong_options():
     eq(wrong("-z"), "expected --setting, got '-z'")
     eq(wrong("-pass", "x"), "expected --setting, got '-pass', did you mean --requirepass?")
     # A config file is for the server alone, it would be written to otherwise.
-    for what in ((), ("redis://127.0.0.1:1",)): eq(wrong("open", *what, "--config", "x.conf"), "there is no setting called 'config'. `bloodkv cli config get '*'` lists them all")
+    for what in ((), ("redis://127.0.0.1:1",), (__file__,)):
+        for how in (["--config", "x.conf"], ["--config=x.conf"], ["--config x.conf"], ["--hz", "20", "--config", "x.conf"]): eq(wrong("open", *what, *how), "there is no setting called 'config'. `bloodkv cli config get '*'` lists them all")
+    eq(wrong("open", tempfile.gettempdir(), "x.conf"), "expected --setting, got 'x.conf'")
 
 
 def test_a_config_file_with_misspelt_settings():
@@ -71,7 +73,8 @@ def test_a_config_file_with_misspelt_settings():
     files = lambda: {os.path.join(a, x): os.stat(os.path.join(a, x)).st_mtime_ns for a, _, b in os.walk(s.dir) for x in b}
     before = files()
     for line, why in (("maxmmory 1gb", "there is no setting called 'maxmmory', did you mean 'maxmemory'?"), ("dri '%s'" % s.dir, "there is no setting called 'dri', did you mean 'dir'?"),
-                      ("requirepass", "there is no password after 'requirepass'. To have none, write requirepass \"\""), ("password pw", "there is no setting called 'password', did you mean 'requirepass'?")):
+                      ("requirepass", "there is no password after 'requirepass'. To have none, write requirepass \"\""), ("dir", "there is nothing after 'dir'"),
+                      ("requirepass a b", "'requirepass' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own"), ("--dir '%s'" % s.dir, "a setting has no dashes in a config file. Write dir, then a space and its value"), ("password pw", "there is no setting called 'password', did you mean 'requirepass'?")):
         open(conf, "w").write("dir '%s'\nwombat 5\nbackup-kep 5\n%s\n" % (s.dir, line))
         want = ["bloodkv: %s, line 2 does nothing: there is no setting called 'wombat'" % conf, "%s, line 3: there is no setting called 'backup-kep', did you mean 'backup-keep'?" % conf, "%s, line 4: %s" % (conf, why)]
         for tool in where:
@@ -83,6 +86,23 @@ def test_a_config_file_with_misspelt_settings():
     open(conf, "w").write("dir '%s'\njemalloc-bg-thread no\nwombat 5\nport 7000\n" % s.dir)
     for tool in where:
         p = call(tool); eq((tool, p.returncode, p.stderr.decode().splitlines()[:1]), (tool, 0, ["%s, line 3 does nothing: there is no setting called 'wombat'" % conf]))
+
+
+def test_an_empty_folder():
+    """A name that is empty is no name, above all not the one of the folder that is taken without any."""
+    d = os.path.realpath(tempfile.mkdtemp(prefix="bloodkv-test-"))
+    s = Server(dir=d + "/bloodkv-data", start=False); os.mkdir(s.dir); s.start(); s.client().call("SET", "a", 1); s.stop()
+    conf = d + "/kv.conf"; open(conf, "w").write("dir ''\n"); os.mkdir(d + "/copy")
+    files = lambda: {os.path.join(a, x): os.stat(os.path.join(a, x)).st_mtime_ns for a, _, b in os.walk(d) for x in b}
+    before = files()
+    def call(*args): return subprocess.run([BIN, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=d)
+    for tool in (["check"], ["rewind", "--to", "-1s"], ["export", d + "/a.rdb"], ["backup", d + "/copy", "--once"]):
+        for how, name in ((["--dir", ""], "--dir"), (["--dir="], "--dir"), (["--config", conf], "dir"), ([""], "the folder")):
+            p = call(*tool, *how); eq((tool, how, p.returncode, p.stdout, p.stderr.decode()), (tool, how, 1, b"", "bloodkv: %s cannot be '': it takes the name of a folder\n" % name))
+    eq(files(), before)
+    p = call("check"); eq(p.returncode, 0); assert b"all good: 1 keys" in p.stdout, p
+    eq(call("backup", d + "/copy", "--once").returncode, 0)
+    eq(wrong("restore", d + "/copy", ""), "the folder cannot be '': it takes the name of a new folder")
 
 
 def test_right_options():

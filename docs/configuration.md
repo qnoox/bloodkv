@@ -70,10 +70,13 @@ kv.conf, line 20 does nothing: there is no setting called 'active-replica'
 - Close means one letter too many, missing, wrong or in the wrong place, or two of them in a name with seven letters or more.
 - `backup`, `restore`, `check`, `rewind` and `export` take the file with `--config`, and stop where the server would not start.
 
-Passwords are looked at more closely, in a file and on the command line:
+These are mistakes as well, as in Redis and Valkey, and nothing starts with them:
 
-- `requirepass` or `masterauth` with nothing after it is an error, as in Redis and Valkey. To have no password, write `""`, as there.
-- `password`, `passwd`, `pass`, `auth` and `requirepassword` are no settings. They are an error that names `requirepass`.
+- **A setting with nothing after it**, in a file and on the command line. An empty value takes quotes: `requirepass ""` for no password, `logfile ""` for the terminal. Only `save` may stand alone, and then means the same as `save ""`. `dir` cannot be empty.
+- **The dashes of the command line in a file.** There it is `requirepass secret`, not `--requirepass secret`. Lines like `--name=value`, which other programs have in their files, do nothing and are named at the start; `--requirepass=` and `--masterauth=` are mistakes, too.
+- **More than one word after `requirepass`.** A password with spaces takes quotes: `requirepass "two words"`. A comment goes on a line of its own.
+
+`password`, `passwd`, `pass`, `auth` and `requirepassword` are no settings. They are an error that names `requirepass`.
 
 ## Other ports and addresses while it runs
 
@@ -124,7 +127,7 @@ docker build -t bloodkv .
 docker run -p 127.0.0.1:6379:6379 -v kv:/data bloodkv --requirepass secret
 ```
 
-[More about containers](install.md#container), health checks and Kubernetes included.
+With a config file, its `dir` and `bind` do nothing there, as the image sets both on the command line. [More about containers](install.md#container), health checks and Kubernetes included.
 
 ## With systemd
 
