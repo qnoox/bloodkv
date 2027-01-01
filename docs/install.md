@@ -42,10 +42,10 @@ The long name in the second line has to be: Homebrew installs nothing from other
 **Debian and Ubuntu, Fedora, Rocky Linux and Amazon Linux**, for x86-64 and ARM: the `.deb` or `.rpm` of the release.
 
 ```sh
-curl -LO https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv_0.1.0_amd64.deb
-sudo apt install ./bloodkv_0.1.0_amd64.deb              # starts it, too
+curl -LO https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv_0.1.1_amd64.deb
+sudo apt install ./bloodkv_0.1.1_amd64.deb              # starts it, too
 
-sudo dnf install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-1.x86_64.rpm
+sudo dnf install https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-1.x86_64.rpm
 sudo systemctl enable --now bloodkv
 ```
 
@@ -54,10 +54,10 @@ It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its 
 **With pip**, from the release page, because it is not on PyPI yet. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. On ARM the name ends with `aarch64`, on a Mac with `macosx_15_0_arm64`:
 
 ```sh
-pip install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0-py3-none-manylinux_2_27_x86_64.whl
+pip install https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-py3-none-manylinux_2_27_x86_64.whl
 ```
 
-**Inside a JavaScript program**, on any system: `npm install https://github.com/qnoox/bloodkv/releases/download/v0.1.0/bloodkv-0.1.0.tgz`. [What that is](embedding.md)
+**Inside a JavaScript program**, on any system: `npm install https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1.tgz`. [What that is](embedding.md)
 
 ## Mac
 
