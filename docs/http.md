@@ -98,13 +98,12 @@ Most agents read a file like that; others ask for the address only.
 When there is a password, add `"headers": { "Authorization": "Bearer PASSWORD" }`. To keep an agent to its own keys, give it a user, and `Bearer agent:secret`:
 
 ```
-ACL SETUSER agent on >secret ~agent:* +@all -@admin -@dangerous +revert
+ACL SETUSER agent on >secret ~agent:* +@all -@admin -@dangerous +revert -function
 ```
 
-All of the tools work for this user, with keys that begin with `agent:`. What other keys hold, now or earlier, is refused, and so is what concerns the whole server, like `FLUSHALL`, `SWAPDB`, `KEYS`, `INFO` and `CONFIG`. `+revert` is for `undo`. What it can still do:
+All of the tools work for this user, with keys that begin with `agent:`. What other keys hold, now or earlier, is refused, and so is what concerns the whole server, like `FLUSHALL`, `SWAPDB`, `KEYS`, `INFO` and `CONFIG`. `+revert` is for `undo`. `-function` is there because [functions](commands.md#scripts) belong to everybody on a server: this user can call those that are there, with `FCALL` and for its own keys, but not replace or delete them. What it can still do:
 
 - **See the names of all keys**, and how many there are: with `find_keys`, which is a `SCAN`. So nothing secret belongs in a name.
-- **Use, replace and delete [functions](commands.md#scripts)**, which belong to everybody on a server. `-function` at the end leaves it only those that are there, with `FCALL`, and these cannot reach other keys for it either.
 - **Read files** with `sql`, and write some with `run_command`, where [the settings](sql.md#what-a-server-allows) allow that. They do not by default.
 
 ## Web pages from elsewhere
