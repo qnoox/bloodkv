@@ -52,6 +52,7 @@ def test_the_past():
     with BloodKV(d) as db:
         db("SET", "a", "one"); time.sleep(0.05); db("SET", "a", "two")
         eq([c[1] for c in db("HISTORY", "a")], [[b"SET", b"a", b"two"], [b"SET", b"a", b"one"]])
+        eq([c[1:] for c in db("HISTORY", "a", "PREVIEW", 2)], [[[b"SET", b"a", b"tw"], [3, 1, 3]], [[b"SET", b"a", b"on"], [3, 1, 3]]])
         t = db("HISTORY", "a")[1][0] + 1
         eq(db("ASOF", t, "GET", "a"), b"one"); eq(db("REVERT", "a", t), "OK"); eq(db("GET", "a"), b"one")
         objects(lambda: db("ASOF", t, "DEL", "a"), "ERR ASOF takes")

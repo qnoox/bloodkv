@@ -26,7 +26,7 @@ The number is the time of the change to 12, as `HISTORY` shows it: use the one y
 
 | | |
 |---|---|
-| `HISTORY key [COUNT n] [SINCE time] [WITHIDS]` | The changes made to a key, newest first, each with its time in milliseconds or, `WITHIDS`, with its [id](#two-changes-in-one-millisecond). |
+| `HISTORY key [COUNT n] [SINCE time] [WITHIDS] [PREVIEW bytes]` | The changes made to a key, newest first, each with its time in milliseconds or, `WITHIDS`, with its [id](#two-changes-in-one-millisecond). `PREVIEW` [shortens long values](#long-values). |
 | `ASOF time command key ...` | Any reading command, answered as it would have been back then: `ASOF -2h ZRANGE scores 0 9 REV`. Also a [question in SQL](sql.md): `ASOF -1d SQL "SELECT count(*) FROM hashes('user:*')"`. |
 | `REVERT key time` | Puts one key back. That is an ordinary change, so it can be reverted too. |
 | `bloodkv rewind --to TIME` | Puts everything back, with the server stopped. What came after stays in the history: rewind forward again if you went too far. |
@@ -87,6 +87,27 @@ The number counts the changes to **all keys** in that millisecond, in the order 
 - Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`.
 - In a cluster every server counts for itself, as the past of a key [stays where it was made](cluster.md).
 - When a machine's clock is set back and the server starts again, some milliseconds come a second time. Their ids can then mean another change, or have no number.
+
+## Long values
+
+`HISTORY` answers every change with all that was written, so 50 versions of a page of 1 MB are 50 MB. With `PREVIEW 10` each word is cut after 10 bytes, and next to the command stands how long its words were:
+
+```
+> SET page "<!doctype html><title>Hello</title>"
+OK
+> HISTORY page PREVIEW 10
+1) 1) (integer) 1798781497917
+   2) 1) "SET"
+      2) "page"
+      3) "<!doctype "
+   3) 1) (integer) 3
+      2) (integer) 4
+      3) (integer) 35
+```
+
+A word is whole when it is as long as its number says. The name of the command is never cut. `PREVIEW 0` tells only what was done and how large it was. The cut is made between bytes, so it can go through a letter that takes more than one.
+
+To see one of them whole, ask for that moment: `ASOF id GET page`, with the id of the change from `HISTORY page PREVIEW 10 WITHIDS`.
 
 ## Somebody ran FLUSHALL
 
