@@ -56,6 +56,8 @@ await rejects(open(new Uint8Array(3)));
   // A key whose time is over comes back without an end, and the answer says so. One that still has time keeps it.
   db("SET", "late", "x", "PX", 60); db("SET", "far", "x", "EX", 600); await pause(20); const early = Date.now(); await pause(70); eq(db("EXISTS", "late"), 0); const end = db("PEXPIRETIME", "far"); db("DEL", "far");
   eq(["late", "far", "none"].map((k) => db("REVERT", k, early)), ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq([db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")], ["x", -1, end]);
+  db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); await pause(10); const held = Date.now(); await pause(50);
+  eq(["h", "l"].map((k) => db("REVERT", k, held)), ["OK, 2 fields without an expiry: the old ones have passed", "OK, but the lock is not back: its time has passed"]); eq([db("HLEN", "h"), db("HPTTL", "h", "FIELDS", 2, "f", "g"), db("LOCKINFO", "l")], [2, [-1, -1], null]);
   db.load(kept); eq(db("GET", "n"), "2"); eq(db("SAVE"), "OK"); await db.sync();
   db.close();
 

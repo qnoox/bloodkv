@@ -596,6 +596,11 @@ def test_back_to_a_key_whose_time_is_over():
         eq(w.get("/revert/e/%d" % t, Upstash_Encoding="base64"), (200, {"result": base64.b64encode(said.encode()).decode()}))
         eq([(x["isError"], [y["text"] for y in x["content"]]) for x in map(undo, ("f", "far", "none"))], [(False, [said]), (False, ["OK"]), (False, ["OK"])])
         eq((c.call("MGET", *"abcdef"), {c.call("TTL", k) for k in "abcdef"}), ([b"v"] * 6, {-1}))
+        # So do fields of a hash. A lock does not come back.
+        c.call("HSET", "h", "f", 1, "g", 2); c.call("HPEXPIRE", "h", 60, "FIELDS", 1, "f"); c.call("LOCK", "l", "ann", 60); time.sleep(0.02); t = int(time.time() * 1000); time.sleep(0.08)
+        some, none = "OK, 1 field without an expiry: the old one has passed", "OK, but the lock is not back: its time has passed"
+        eq([w.get("/revert/%s/%d" % (k, t)) for k in "hl"], [(200, {"result": some}), (200, {"result": none})]); eq(w.get("/hgetall/h")[1], {"result": ["f", "1", "g", "2"]} if c.call("HKEYS", "h")[0] == b"f" else {"result": ["g", "2", "f", "1"]})
+        eq([(x["isError"], [y["text"] for y in x["content"]]) for x in map(undo, "hl")], [(False, [some]), (False, [none])]); eq(c.call("EXISTS", "l"), 0)
 
 
 def test_many_at_once():

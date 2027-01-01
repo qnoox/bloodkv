@@ -447,12 +447,13 @@ function past_list(key, past, at) {
   return box;
 }
 
+/** What REVERT says after its OK, as a sentence: "without an expiry: ...", "2 fields without one: ...", "but the lock is not back: ...". */
+const back_as = (said) => (said.startsWith("but the ") ? `The ${said.slice(8)}.` : `It is back${said.startsWith("without ") ? "" : ","} ${said}.`);
 function then_bar(key, at, type) {
   return el("div", { class: "then" }, el("span", {}, `As it was at ${clock(ms_of(at) - (at.includes("-") ? 0 : 1))}`),
     el("button", { class: "go", onclick: safe(async () => {
       const said = await run("REVERT", key, at); await load_keys(); await show(key);
-      // "OK, without an expiry: ...": what is different from then.
-      if (said !== "OK" && state.key === key && !state.at) $("view").querySelector(".split > div").prepend(el("p", { class: "back" }, `It is back ${String(said).slice(4)}.`));
+      if (said !== "OK" && state.key === key && !state.at) $("view").querySelector(".split > div").prepend(el("p", { class: "back" }, back_as(String(said).slice(4))));
     }) }, type === "none" ? "Delete it again" : "Bring this back"), el("button", { onclick: safe(() => show(key)) }, "Back to now"));
 }
 
