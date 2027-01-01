@@ -66,6 +66,34 @@ def test_users_from_a_file_of_valkey():
             s = Server(conf=conf, start=False); s.start(wait=False); eq(s.p.wait(10), 1); assert "Error in applying operation '%s': Syntax error" % x.split()[0] in s.output(), s.output()
 
 
+def test_a_rule_is_one_word():
+    """A pattern with a space in it could not be read back from a file. Redis and Valkey refuse the same in the same words."""
+    with Server() as s:
+        c = s.client(); eq(c.call("ACL", "SETUSER", "bob", "on", "nopass", "resetchannels", "~a", "+get"), "OK"); was = c.call("ACL", "LIST")
+        for x in ("~a b", "&a b", "%R~a b", "%RW~a b", "~ ", "~a ", "~a\tb", "&a\tb", "%W~a\vb", "~a\fb", "~a\0b", "(~a\tb)", "(&a\tb)", "(%R~a\tb)", "(~a\nb)", "(~a\vb)", "(~a b)", "(+get|a\tb)", "(~x +get &a\tb)"):
+            for name in ("bob", "new"): eq((x, c.call("ACL", "SETUSER", name, "+set", x, "~c")), (x, "ERR Error in ACL SETUSER modifier '%s': Syntax error" % x.replace("\n", " ")))
+        fails(c.call("ACL", "SETUSER", "bob", "(~x", "&a\tb", "+get)"), "ERR Error in ACL SETUSER modifier '(~x &a\tb +get)': Syntax error")
+        for x in ("~a\nb", "~a\rb"): fails(c.call("ACL", "SETUSER", "bob", x), "ERR Error in ACL SETUSER modifier '~a b': Syntax error")
+        eq(c.call("ACL", "LIST"), was)
+        # Between the rules of a selector may be what they like, and in a password, too.
+        eq(c.call("ACL", "SETUSER", "bob", "(~x\t+get\n%R~y)", "(~z", "+set)", ">a b\tc"), "OK"); assert c.call("ACL", "LIST")[0].endswith(b" ~a resetchannels -@all +get (~x %R~y resetchannels -@all +get) (~z resetchannels -@all +set)"), c.call("ACL", "LIST")
+        eq(s.client().call("AUTH", "bob", "a b\tc"), "OK")
+
+
+def test_files_with_patterns_of_several_words():
+    """In quotes they have always been taken from a config file. Nobody has to change one."""
+    d = tempfile.mkdtemp(prefix="bloodkv-test-"); conf, acl = os.path.join(d, "a.conf"), os.path.join(d, "users.acl")
+    open(conf, "w").write("""user bob on nopass "~a b" "%R~c d" "&e f" +@all "(~g\th +get)"\n""")
+    with Server(conf=conf) as s:
+        c = s.client(); eq(c.call("ACL", "GETUSER", "bob")[7:10:2], [b"~a b %R~c d", b"&e f"]); eq(c.call("AUTH", "bob", "x"), "OK")
+        eq(c.call("SET", "a b", 1), "OK"); eq(c.call("GET", "c d"), None); eq(c.call("GET", "g\th"), None); fails(c.call("SET", "c d", 1), "NOPERM"); fails(c.call("GET", "a"), "NOPERM"); eq(c.call("PUBLISH", "e f", 1), 0)
+    with Server("--user", "bob", "on", "nopass", "~a b", "+@all") as s: eq(s.client().call("ACL", "GETUSER", "bob")[7], b"~a b")
+    open(acl, "w").write("user\tbob on\tnopass ~a\vb (~c\t+get) +set\r\n")
+    with Server("--aclfile", acl) as s:
+        c = s.client(); was = c.call("ACL", "LIST"); eq(was[0], b"user bob on nopass sanitize-payload ~a\vb resetchannels -@all +set (~c resetchannels -@all +get)")
+        eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "SAVE"), "OK"); eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "LIST"), was)
+
+
 def test_a_key_of_another_rule():
     """Keys that a user may use with one command are not read with another, in an answer about many keys either."""
     with Server("--appendonly", "yes") as s:
