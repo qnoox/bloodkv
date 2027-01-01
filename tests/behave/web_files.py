@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Files on the web as tables: read in parts or as a whole, behind other addresses, encrypted, through a proxy, and only from hosts that are allowed."""
 import base64, http.server, os, re, shutil, socket, sqlite3, ssl, subprocess, sys, tempfile, threading, time
-from rig import P256, Server, eq, fails, main, openssl
+from rig import P256, WINDOWS, Server, eq, fails, main, openssl
 from sql import ask, tool
 
 BIG = b"id,v\n" + b"".join(b"%d,%d\n" % (i, i * 3) for i in range(300000))
@@ -129,6 +129,20 @@ def test_nothing_stays_behind():
     with Web() as w:
         go(f"SELECT count(*) FROM '{w.url}/whole/big.csv'", env={"TMPDIR": d}); eq(os.listdir(d), [])
         go(f"SELECT count(*) FROM '{w.url}/whole/none.csv'", env={"TMPDIR": d}, bad=True); eq(os.listdir(d), [])
+
+
+def test_nobody_else_reads_them():
+    """A file that is fetched as a whole lies among the temporary files for as long as the question takes."""
+    if WINDOWS: return
+    d = tempfile.mkdtemp(prefix="bloodkv-web-", dir=os.environ.get("TMPDIR")); seen = []
+    class Files(dict):
+        def get(self, name): seen.extend(oct(os.stat(os.path.join(d, n)).st_mode & 0o777) for n in os.listdir(d)); return dict.get(self, name)
+    old = os.umask(0o022)
+    try:
+        with Web() as w:
+            w.files = Files(w.files); eq(go(f"SELECT count(*) AS k FROM read_csv(['{w.url}/whole/a.csv', '{w.url}/whole/a.csv?2'])", env={"TMPDIR": d}), "k\n4\n")
+        assert seen and set(seen) == {"0o600"}, seen; eq(os.listdir(d), [])
+    finally: os.umask(old)
 
 
 def test_what_goes_wrong():
