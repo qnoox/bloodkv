@@ -26,6 +26,7 @@
 - A link to the page without a server shows a title, a text and a picture.
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
+- Fixed: on Windows, every start wrote over the beginning of the `logfile`, and servers that share one wrote over each other's lines. It goes on at its end now.
 - **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors take 0.9 ms instead of 10, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
