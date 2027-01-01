@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HISTORY, ASOF and REVERT, down to a single change: many of them happen in one millisecond."""
-import os, random, signal, subprocess, tempfile, time
-from rig import BIN, Conn, Err, Server, digest, eq, fails, main, until
+import os, random, shutil, signal, subprocess, tempfile, time
+from rig import BIN, Conn, Err, Server, digest, eq, fails, free_port, main, until
 
 DEBUG = ("--enable-debug-command", "yes")
 
@@ -194,6 +194,131 @@ def test_where_the_history_ends():
                 got = c.call("ASOF", i if "-" in i else i + "-0", "GET", "m")
                 eq(got, b"%d" % (n - j) if "-" in i else Err("ERR history does not go back that far"))
 
+
+
+GAP, SHORT = "the log has a gap before that time", "history does not go back that far"
+
+
+def keys_at(c, t): return c.call("ASOF", t if isinstance(t, str) else "%.4f" % t, "SQL", "SELECT count(*) FROM keys()")
+def some_time_later(): time.sleep(0.06); t = time.time(); time.sleep(0.06); return t
+def there(c, *times): return [x if isinstance(x, Err) else x[5][0][0] for x in (keys_at(c, t) for t in times)]
+
+
+def unknown(c, why, *times):
+    """SQL does not know what was there, and says from when on it does. So do `as_of` and, in fewer words, ASOF for a single key."""
+    for t in times:
+        got = keys_at(c, t); fails(got, "ERR %s: what was there is known from 20" % why)
+        eq(c.call("SQL", "SELECT count(*) FROM keys(as_of = '%s')" % (t if isinstance(t, str) else "%.4f" % t)), got)
+        eq(c.call("ASOF", t if isinstance(t, str) else "%.4f" % t, "EXISTS", "a"), Err("ERR " + why))
+    since = str(got).split(" known from ")[1].split(" ")[0]
+    eq([isinstance(x, int) for x in there(c, since)], [True])
+    return since
+
+
+def again(s, *more):
+    s.stop(); s.args = list(more); s.start(); return s.conn()
+
+
+def linked(c, n):
+    until(lambda: b"master_link_status:up" in c.call("INFO", "replication") and c.call("DBSIZE") == n, 20)
+
+
+def snapshot(c):
+    c.call("BGREWRITEAOF"); time.sleep(0.1); until(lambda: b"aof_rewrite_in_progress:0" in c.call("INFO", "persistence"), 10)
+
+
+def test_sql_about_a_time_before_a_copy():
+    """A copy of the data does not say what was before it. But whoever has all of the log knows that there was nothing."""
+    with Server() as x:
+        cx = x.conn(); t0 = some_time_later(); cx.call("SET", "a", 1); t1 = some_time_later()
+        with Server("--replicaof", "127.0.0.1 %d" % x.port) as y:
+            cy = y.conn(); linked(cy, 1); eq((there(cx, "-9d", t0, t1), there(cy, "-9d", t0, t1)), ([0, 0, 1],) * 2)
+        snapshot(cx); cx.call("SET", "b", 1)
+        with Server("--replicaof", "127.0.0.1 %d" % x.port) as y:
+            cy = y.conn(); linked(cy, 2); t2 = some_time_later(); cx.call("SET", "c", 1); linked(cy, 3); t3 = some_time_later()
+            eq(there(cx, "-9d", t0, t1, t2, t3), [0, 0, 1, 2, 3])
+            since = unknown(cy, SHORT, "-9d", t0, t1); eq(there(cy, t2, t3, "-0s"), [2, 3, 3])
+            cy = again(y); eq((unknown(cy, SHORT, "-9d", t1), there(cy, t2, t3)), (since, [2, 3]))
+            # A replica of its own, and the one that takes over.
+            cy.call("SET", "d", 1); eq((unknown(cy, SHORT, t1), there(cy, t3, "-0s")), (since, [3, 4]))
+
+
+def test_sql_about_a_time_before_a_replica_of_redis():
+    real = shutil.which("valkey-server") or shutil.which("redis-server")
+    if not real: return print("left out: neither valkey-server nor redis-server found")
+    port, d = free_port(), tempfile.mkdtemp()
+    r = subprocess.Popen([real, "--port", str(port), "--dir", d, "--save", "", "--repl-diskless-sync-delay", "0"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    try:
+        def up():
+            try: return Conn(port).call("PING") == "PONG"
+            except OSError: return False
+        until(up, 10); cr = Conn(port); t0 = some_time_later(); cr.call("SET", "a", 1); t1 = some_time_later()
+        with Server("--replicaof", "127.0.0.1 %d" % port) as s:
+            c = s.conn(); linked(c, 1); t2 = some_time_later(); cr.call("SET", "b", 1); linked(c, 2); t3 = some_time_later()
+            unknown(c, GAP, "-9d", t0, t1); eq(there(c, t2, t3), [1, 2])
+            c = again(s); unknown(c, GAP, "-9d", t0, t1); eq(there(c, t2, t3), [1, 2])
+        # What a server did by itself before that is its own past, and known.
+        with Server() as s:
+            c = s.conn(); t0 = some_time_later(); c.call("MSET", "own", 1, "two", 2, "three", 3); t1 = some_time_later(); c.call("REPLICAOF", "127.0.0.1", port); linked(c, 2); t2 = some_time_later()
+            eq(there(c, "-9d", t0, t1, t2), [0, 0, 3, 2])
+    finally:
+        r.kill(); r.wait(); shutil.rmtree(d)
+
+
+def test_sql_about_a_time_before_an_import():
+    """Data that came from elsewhere. What is asked about the time since then has an answer."""
+    f = tempfile.mkdtemp()
+    with Server() as s:
+        c = s.conn(); t0 = some_time_later(); c.call("MSET", "a", 1, "b", 2)
+        s.stop(); run("export", "--dir", s.dir, f + "/dump.rdb"); s.start()
+    with Server("--import", f + "/dump.rdb") as s:
+        c = s.conn(); until(lambda: c.call("DBSIZE") == 2, 10); snapshot(c); t1 = some_time_later(); c.call("SET", "c", 1); t2 = some_time_later()
+        since = unknown(c, SHORT, "-9d", t0); eq(there(c, t1, t2, "-0s"), [2, 3, 3])
+        c = again(s); eq((unknown(c, SHORT, "-9d", t0), there(c, t1, t2)), (since, [2, 3]))
+        # The tools go by the same.
+        s.stop(); run("export", "--dir", s.dir, "--at", "%.3f" % t1, f + "/then.rdb"); run("rewind", "--dir", s.dir, "--to", "%.3f" % t1); s.start(); c = s.conn()
+        eq((c.call("DBSIZE"), there(c, t1, t2)), (2, [2, 3]))
+    shutil.rmtree(f)
+
+
+def test_sql_about_a_time_without_a_log():
+    with Server("--save", "") as s:
+        c = s.conn(); t0 = some_time_later(); c.call("SET", "a", 1); t1 = some_time_later(); c.call("CONFIG", "SET", "appendonly", "no"); t2 = some_time_later(); c.call("SET", "b", 1); t3 = some_time_later()
+        for t in (t0, t3): fails(keys_at(c, t), "ERR the past is only kept with appendonly yes")
+        c.call("CONFIG", "SET", "appendonly", "yes"); until(lambda: not isinstance(there(c, "-0s")[0], Err), 10); t4 = some_time_later(); c.call("SET", "c", 1); t5 = some_time_later()
+        for _ in range(2):
+            eq(there(c, "-9d", t0, t1, t4, t5), [0, 0, 1, 2, 3]); unknown(c, GAP, t2, t3); c = again(s)
+    # The same from the beginning.
+    with Server("--appendonly", "no", "--save", "") as s:
+        c = s.conn(); t0 = some_time_later(); c.call("SET", "a", 1); t1 = some_time_later(); c.call("CONFIG", "SET", "appendonly", "yes"); snapshot(c); t2 = some_time_later(); c.call("SET", "b", 1); t3 = some_time_later()
+        for _ in range(2):
+            unknown(c, SHORT, "-9d", t0, t1); eq(there(c, t2, t3), [1, 2]); c = again(s)
+
+
+def test_sql_about_a_time_that_is_kept_no_more():
+    with Server("--history-hours", "0") as s:
+        c = s.conn(); t0 = some_time_later(); c.call("SET", "a", 1); t1 = some_time_later(); eq(there(c, "-9d", t0, t1), [0, 0, 1])
+        snapshot(c); t2 = some_time_later(); c.call("SET", "b", 1); t3 = some_time_later()
+        until(lambda: isinstance(there(c, t1)[0], Err), 10); unknown(c, SHORT, "-9d", t0, t1); eq(there(c, t2, t3), [1, 2])
+
+
+def test_sql_about_a_time_before_going_back():
+    """`rewind` leaves numbers out in the log, but nothing that has happened. So everything is known, before it and after."""
+    with Server() as s:
+        c = s.conn(); t0 = some_time_later(); c.call("SET", "a", 1); t1 = some_time_later(); c.call("SET", "b", 1); t2 = some_time_later(); s.stop(); t3 = some_time_later()
+        for to in (t1, t3, t1):  # back, forward and back
+            run("rewind", "--dir", s.dir, "--to", "%.3f" % to); t4 = some_time_later()
+        s.start(); c = s.conn(); c.call("MSET", "c", 1, "d", 1); eq(there(c, "-9d", t0, t1, t2, t3, t4, "-0s"), [0, 0, 1, 2, 2, 1, 3])
+
+
+def test_the_dashboard_says_what_it_does_not_know():
+    """In a real browser. Needs node and Playwright; says so and passes when they are missing."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if not shutil.which("node") or subprocess.run(["node", "-e", "require('playwright')"], cwd=here, capture_output=True).returncode: return print("left out: no node with Playwright")
+    with Server() as s:
+        c = s.conn(); c.call("CONFIG", "SET", "appendonly", "no"); c.call("SET", "a", 1); c.call("CONFIG", "SET", "appendonly", "yes"); snapshot(c); got = keys_at(c, "-1h"); fails(got, "ERR " + GAP)
+        r = subprocess.run(["node", here + "/past.js", str(s.port), s.dir, str(got)[4:]], capture_output=True, text=True, timeout=90)
+        assert r.returncode == 0, r.stderr[-1500:]
 
 
 def test_what_a_user_may_not_read():
