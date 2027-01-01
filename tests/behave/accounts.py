@@ -129,9 +129,11 @@ def test_passwords_in_files_and_on_the_command_line_are_text():
             open(conf, "wb").write("# gr\u00fc\u00dfe\n".encode("latin1") + b"maxmemory 5mb\n  " + name + b" " + v + b"\r\n"); assert "line 3: what comes after '%s' is not UTF-8" % name.decode().lower() in start(conf), (name, v)
     if not rig.WINDOWS:
         for a in ((b"--requirepass", ODD), (b"--requirepass=" + ODD,), (b"--requirepass " + ODD,), (b"--masterauth", ODD)): assert "is not UTF-8" in start(*a), a
-    # What is not about passwords stays as it was.
-    open(conf, "wb").write(b"# gr\xfc\xdfe\nrequirepass p\xc3\xa4ss\nuser bob on >two ~\xe4* +@all\n")
-    with Server(conf=conf) as s: eq(s.client().call("AUTH", "p\u00e4ss"), "OK"); eq(s.client().call("AUTH", "bob", "two"), "OK")
+    # The same goes for every other setting, but not for remarks, nor for what does nothing here.
+    for line in (b"dir /tmp/\xe4", b"user bob on >two ~\xe4* +@all", b"logfile \xe4.log"):
+        open(conf, "wb").write(b"\n" + line); assert "line 2: what comes after '%s' is not UTF-8" % line.split()[0].decode() in start(conf), line
+    open(conf, "wb").write(b"# gr\xfc\xdfe\nrequirepass p\xc3\xa4ss\nsyslog-ident \xe4\n\nuser bob on >two ~\xc3\xa4* +@all")
+    with Server(conf=conf) as s: eq(s.client().call("AUTH", "p\u00e4ss"), "OK"); c = s.client(); eq(c.call("AUTH", "bob", "two"), "OK"); eq(c.call("SET", "\u00e41", 1), "OK"); fails(c.call("SET", "a", 1), "NOPERM")
 
 
 def test_a_key_of_another_rule():
