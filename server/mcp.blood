@@ -12,7 +12,7 @@ const MCP_TOOLS: str = """
 {"name":"set","title":"Write a key","description":"Stores text, or any JSON value as text, under a key. Replaces what was there; key_history still shows the old value.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"value":{"description":"Text, or any JSON value"},"ttl_seconds":{"type":"integer","minimum":1,"description":"Forget the key after this long"}},"required":["key","value"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}},
 {"name":"delete","title":"Delete keys","description":"Deletes keys. undo can bring each one back while its history is kept.","inputSchema":{"type":"object","properties":{"keys":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["keys"]},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
 {"name":"find_keys","title":"Find keys","description":"Lists keys whose names match a pattern, where * stands for anything.","inputSchema":{"type":"object","properties":{"pattern":{"type":"string","default":"*"},"limit":{"type":"integer","minimum":1,"maximum":1000,"default":100}}},"annotations":{"readOnlyHint":true}},
-{"name":"key_history","title":"Past values of a key","description":"Lists the changes made to a key, newest first, each with its time.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":10},"ids":{"type":"boolean","default":false,"description":"Name each change by an id like 1798666830978-0 instead of its time. For undo and ASOF, an id is the moment right after that change"}},"required":["key"]},"annotations":{"readOnlyHint":true}},
+{"name":"key_history","title":"Past values of a key","description":"Lists the changes made to a key, newest first, each with its time. Values of more than 1000 bytes are shortened; such a change says so, and how many bytes each of its parts has in full. To get one of them whole, ask with ids: true and give the id of that change to run_command: [\\"ASOF\\", id, \\"GET\\", key]. Or ask with full: true and a small limit.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":10},"ids":{"type":"boolean","default":false,"description":"Name each change by an id like 1798666830978-0 instead of its time. For undo and ASOF, an id is the moment right after that change"},"full":{"type":"boolean","default":false,"description":"Give every value in full, however long. Together with limit, as many changes of a large value are a lot of text"}},"required":["key"]},"annotations":{"readOnlyHint":true}},
 {"name":"undo","title":"Bring back an earlier value","description":"Sets a key back to what it was at an earlier time. This is itself a change, so it can be undone too.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"when":{"type":"string","description":"How long ago, like -90s, -5m, -2h or -1d, or a time like 2026-01-31T12:00:00Z, or the id of a change: what it was right after that one"}},"required":["key","when"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
 {"name":"sql","title":"Ask in SQL","description":"Answers a question in SQL (DuckDB's dialect) about keys; nothing can be changed. Keys are tables: hashes('user:*') has a column for each field, and there are json(), strings(), zset(), list(), set(), stream(), series() and keys() with type, size and expiry. Patterns work as in KEYS, and each table has a column key. Example: SELECT country, avg(age) FROM hashes('user:*') GROUP BY ALL. Use LIMIT for lists.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"params":{"type":"array","description":"Values for $$1, $$2 and so on"}},"required":["query"]},"annotations":{"readOnlyHint":true}},
 {"name":"run_command","title":"Run any command","description":"Runs one Redis command, given as a list of words, for example [\\"ZADD\\",\\"scores\\",\\"10\\",\\"ann\\"]. JSON documents: JSON.SET key $$ value, JSON.GET key path. Vector search: VADD, VSIM. Streams: XADD, XRANGE. Reading at an earlier time: ASOF -5m GET key.","inputSchema":{"type":"object","properties":{"command":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["command"]},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
@@ -39,13 +39,76 @@ fn rpc_fault(id: [u8], code: i64, msg: str) -> std.bytes.Bytes {
 }
 
 /// What a tool found, as text for the model.
-fn tool_result(id: [u8], text: [u8], failed: bool) -> std.bytes.Bytes {
+fn tool_result(id: [u8], text: [u8], failed: bool) -> std.bytes.Bytes { tool_said(id, text, "", failed) }
+
+/// The same with a remark, as a text of its own.
+fn tool_said(id: [u8], text: [u8], more: str, failed: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_bytes(b"{\"content\":[{\"type\":\"text\",\"text\":")
     // A lone JSON string reads better without its quotes.
     if text.len() > 1 && text[0] == '"' { b.push_bytes(text) } else { engine.quote_json(mut b, text) }
+    if more.len() > 0 { b.push_bytes(b"},{\"type\":\"text\",\"text\":"); engine.quote_json(mut b, more) }
     b.push_bytes(if failed { b"}],\"isError\":true}"[..] } else { b"}],\"isError\":false}"[..] })
     rpc(id, "result", b)
+}
+
+/// So many bytes of each value `key_history` shows: ten changes are some thousand tokens then, and not a million.
+const MCP_SOME: u64 = 1000
+
+/// What `key_history` found. A change whose values are all there looks as it does in `HISTORY`. One where something was
+/// shortened tells how long each of its words is, and after all of them it says how to get the rest.
+fn past_result(id: [u8], r: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    if r.len() == 0 || r[0] != '*' { to_json(r, mut at, mut b, false, false); return tool_result(id, b, r.len() > 0 && r[0] == '-') }
+    let cut = false
+    b.push_byte('[')
+    for i in 0..amount_at(r, mut at) {
+        b.push_bytes(if i > 0 { b",["[..] } else { b"["[..] })
+        let _ = amount_at(r, mut at)
+        to_json(r, mut at, mut b, false, true)
+        b.push_bytes(b",[")
+        let words: Vec<(u64, u64)> = []
+        for _ in 0..amount_at(r, mut at) { let n = amount_at(r, mut at); words.push((at, at + n)); at += n + 2 }
+        let sizes: Vec<u64> = []
+        for _ in 0..amount_at(r, mut at) { sizes.push(amount_at(r, mut at)) }
+        let short = false
+        for j in 0..words.len() {
+            if j > 0 { b.push_byte(',') }
+            let w = r[words[j].0..words[j].1]
+            let some = w.len() < sizes[j]
+            engine.quote_json(mut b, if some { whole_letters(w) } else { w })
+            if some { short = true }
+        }
+        b.push_byte(']')
+        if short {
+            cut = true
+            b.push_bytes(b",{\"shortened\":true,\"bytes_in_full\":[")
+            for j in 0..sizes.len() { if j > 0 { b.push_byte(',') }; b.push_u64(sizes[j]) }
+            b.push_bytes(b"]}")
+        }
+        b.push_byte(']')
+    }
+    b.push_byte(']')
+    tool_said(id, b, if cut { "Where it says shortened, only the first $MCP_SOME bytes of a value are shown. key_history with \"full\": true and a small limit gives all of it. Or look for the change with \"ids\": true, and run_command [\"ASOF\", id, \"GET\", key] reads what the key was right after it." } else { "" }, false)
+}
+
+/// The number in a line of a reply, such as how many items come next.
+fn amount_at(r: [u8], mut at: u64) -> u64 {
+    let e = std.bytes.find_byte(r, at, r.len(), '\r')
+    let n = engine.parse_uint(r[at + 1..e]) ?? 0
+    at = e + 2
+    n
+}
+
+/// Without the letter at the end, if that is not all there.
+fn whole_letters(d: [u8]) -> [u8] from { d } {
+    let i = d.len()
+    while i > 0 && d.len() - i < 3 && (d[i - 1] & 0xc0) == 0x80 { i -= 1 }
+    if i == 0 { return d }
+    let c = d[i - 1]
+    let need: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else if c >= 0xc0 { 2 } else { 1 }
+    if d.len() - i + 1 < need { d[0..i - 1] } else { d }
 }
 
 fn mcp(srv: Server, mut cx: Cx, mut cn: Conn, move w: Web, body: Vec<u8>) needs { std.sys.Clock, Relief } {
@@ -147,8 +210,10 @@ fn use_tool(srv: Server, mut cx: Cx, mut cn: Conn, mut w: Web, name: str, doc: e
         "key_history" => {
             let v: Vec<Vec<u8>> = [engine.own(b"HISTORY"), must(doc, given, "key")?, engine.own(b"COUNT"), engine.own("${count_arg(doc, given, "limit", 100, 10)}")]
             if arg(doc, given, "ids") == .Some(engine.own(b"true")) { v.push(engine.own(b"WITHIDS")) }
+            let full = arg(doc, given, "full") == .Some(engine.own(b"true"))
+            if !full { v.push(engine.own(b"PREVIEW")); v.push(engine.own("$MCP_SOME")) }
             w.add(v)
-            w.shape = .Tool
+            w.shape = if full { .Tool } else { .Past }
         }
         "undo" => {
             w.add([engine.own(b"REVERT"), must(doc, given, "key")?, must(doc, given, "when")?])

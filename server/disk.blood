@@ -27,6 +27,7 @@ pub struct Disk {
     why: std.sync.Mutex<str>
     log_bytes: std.sync.Atomic<u64>
     snap_bytes: std.sync.Atomic<u64>
+    since: std.sync.Atomic<i64>      // ms: from when on the past is known, or 0
     settled: std.sync.Atomic<u64>    // changes the last snapshot covers
     syncs: std.sync.Atomic<u64>
     misses: std.sync.Atomic<u64>     // snapshots that failed
@@ -52,13 +53,13 @@ pub fn Disk.new() -> Disk {
         synced: std.sync.Atomic.new(0), whole: std.sync.Atomic.new(0), heeded: std.sync.Atomic.new(0), written: std.sync.Atomic.new(0), bell: std.sync.Semaphore.new(0), rung: std.sync.Atomic.new(0),
         turn: std.sync.Mutex.new(0), asked: std.sync.Atomic.new(0), answered: std.sync.Atomic.new(0), want_snap: std.sync.Atomic.new(0), snaps: std.sync.Atomic.new(0), covered: std.sync.Atomic.new(0), rewrite: std.sync.Atomic.new(0), snapping: std.sync.Atomic.new(0),
         last_snap: std.sync.Atomic.new(0), snap_ok: std.sync.Atomic.new(1), on: std.sync.Atomic.new(0), root: std.sync.Mutex.new(store.Root { since: 0, mark: store.NOWHERE }), broken: std.sync.Atomic.new(0), spare: std.sync.Mutex.new(store.Spare.new()), lent: std.sync.Atomic.new(0), why: std.sync.Mutex.new(""),
-        log_bytes: std.sync.Atomic.new(0), snap_bytes: std.sync.Atomic.new(0), settled: std.sync.Atomic.new(0), syncs: std.sync.Atomic.new(0), misses: std.sync.Atomic.new(0), calls: std.sync.Atomic.new(0), called: std.sync.Atomic.new(0),
+        log_bytes: std.sync.Atomic.new(0), snap_bytes: std.sync.Atomic.new(0), since: std.sync.Atomic.new(0), settled: std.sync.Atomic.new(0), syncs: std.sync.Atomic.new(0), misses: std.sync.Atomic.new(0), calls: std.sync.Atomic.new(0), called: std.sync.Atomic.new(0),
         safe: std.sync.Atomic.new(1), parting: std.sync.Atomic.new(0), unsaved: std.sync.Atomic.new(0), leaving: std.sync.Mutex.new([]), until: std.sync.Atomic.new(0), errands: std.sync.Channel.unbounded(), queries: std.sync.Channel.unbounded(), asking: std.sync.Mutex.new(Asking.new()), eye: std.sync.Mutex.new(()), knits: std.sync.Atomic.new(0)
     }
 }
 
 pub fn Disk.close(move d: Disk) {
-    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, covered, rewrite, snapping, last_snap, snap_ok, on, root, broken, spare, lent, why, log_bytes, snap_bytes, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands, queries, asking, eye } = move d
+    let Disk { synced, written, bell, rung, turn, asked, answered, want_snap, snaps, covered, rewrite, snapping, last_snap, snap_ok, on, root, broken, spare, lent, why, log_bytes, snap_bytes, since, settled, syncs, misses, calls, called, safe, parting, unsaved, leaving, until, errands, queries, asking, eye } = move d
     let _ = std.sync.Mutex.into_inner(move why)
     let _ = std.sync.Mutex.into_inner(move root)
     let _ = std.sync.Atomic.into_inner(move synced)
@@ -80,6 +81,7 @@ pub fn Disk.close(move d: Disk) {
     let _ = std.sync.Atomic.into_inner(move broken)
     let _ = std.sync.Atomic.into_inner(move log_bytes)
     let _ = std.sync.Atomic.into_inner(move snap_bytes)
+    let _ = std.sync.Atomic.into_inner(move since)
     let _ = std.sync.Atomic.into_inner(move settled)
     let _ = std.sync.Atomic.into_inner(move syncs)
     let _ = std.sync.Atomic.into_inner(move misses)
@@ -258,6 +260,7 @@ pub fn begin_log(srv: Server, cx: Cx, mut s: store.Store) needs { store.Files } 
     s.base = false
     s.start(srv.db, cx.c.us, base, cx.conf.persist)
     show_root(srv, s)
+    look_far(srv, cx, s)
     std.sync.Atomic.store(srv.disk.whole, 0, .Release)
     std.sync.Atomic.store(srv.disk.on, 1, .Release)
 }
@@ -267,6 +270,19 @@ fn show_root(srv: Server, s: store.Store) { let root = s.root; std.sync.Mutex.wi
 /// Deletes what history and the others no longer need.
 fn clear_away(srv: Server, cx: Cx) needs { store.Files } {
     let _ = try store.tidy(cx.conf.dir, cx.c.us, cx.conf.retain_ms.saturating_mul(1000), cx.conf.retain_bytes, std.num.min(floor(srv), std.sync.Atomic.load(srv.backup.floor, .Acquire)))
+}
+
+/// What has to change before the past can be known from another time on: a log file begins, a snapshot is done, a copy has
+/// come, or the first change of all. So nobody has to look into the files for every `INFO`.
+@derive(Copy, Eq) struct Sight { on: bool, seg: u64, snaps: u64, copies: u64, loose: bool, any: bool }
+
+fn sight_of(s: store.Store) -> Sight { Sight { on: s.logging, seg: s.seg_epoch, snaps: s.snaps, copies: s.copies, loose: s.loose, any: s.written > 0 } }
+
+/// Notes from when on the past is known, for `INFO`.
+fn look_far(srv: Server, cx: Cx, s: store.Store) needs { store.Files } {
+    let ms: Option<i64> = .None
+    if s.logging && !s.loose { try { ms = store.known_since(cx.conf.dir)? } catch { _ => {} } }
+    std.sync.Atomic.store(srv.disk.since, ms ?? 0, .Relaxed)
 }
 
 fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, std.sys.Clock, std.sys.Stdio } {
@@ -290,6 +306,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
     let vigil = Vigil {}
     cx.tick()
     vigil.watch(srv, cx, true) // before the first snapshot, so that it can say what that is for
+    let sight = sight_of(s)
     loop {
         let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
         if !last && !busy && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
@@ -362,13 +379,15 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
                 std.sync.Atomic.store(srv.disk.covered, taken, .Release)
                 let _ = std.sync.Atomic.fetch_add(srv.disk.snaps, 1, .AcqRel)
                 clear_away(srv, cx)
+                sight.on = !s.logging // look again
                 vigil.watch(srv, cx, true)
             }
         }
         show_busy(srv, s, taken)
         // Without changes there are no snapshots, but history gets old all the same.
-        if vigil.waits(cx) && !s.snapping() { clear_away(srv, cx) }
+        if vigil.waits(cx) && !s.snapping() { clear_away(srv, cx); sight.on = !s.logging }
         vigil.watch(srv, cx, false)
+        if sight != sight_of(s) { sight = sight_of(s); look_far(srv, cx, s) }
         if s.misses != misses {
             show_health(srv, s)
             misses = s.misses

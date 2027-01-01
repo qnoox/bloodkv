@@ -66,6 +66,8 @@ After a crash, an incomplete frame at the end of the log is cut off. Damage anyw
 
 When logging is switched on later, or begins because a replica has come, a snapshot has to bridge what was never logged. Until it is there, a small file named `loose-from` says from where on the log is of no use, and a start leaves that part out.
 
+Every frame has a number, and where numbers are missing between two files, something happened that nobody wrote down. `bloodkv rewind` leaves numbers out as well, so that no frame gets one that another had, but there nothing is missing. So the head of its snapshot says which number the log would have gone on with. The head of a snapshot that is made without a log says that it was. 0.1 reads over both. It did not write them either: in its files an empty frame at the end of a log shows that somebody turned it off.
+
 ## In a cluster
 
 As with Sentinel, the rules are a package that has neither network nor clock (`cluster/`): what a message says, who may vote for whom, when somebody counts as gone. `cluster/world_tests.blood` puts many of them into a simulated world, where messages get lost, networks fall apart, and servers crash and forget what they had not written down. At every step, no two primaries may have the same slot with the same epoch, and what clients were told is safe must be there in the end.

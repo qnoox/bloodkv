@@ -32,6 +32,11 @@
 - A setting with the dashes of the command line in a config file, like `--requirepass secret`, stops the start, and the message says how to write it. `requirepass` takes one word; a password with spaces takes quotes.
 - `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
+- **`bloodkv rewind` and `bloodkv export` refuse a time that nobody can know,** say from when on the past is known, and change nothing. The errors of `ASOF`, `REVERT` and SQL about such a time say so, too.
+- After `bloodkv rewind`, `ASOF` no longer reports a gap where nothing is missing.
+- **`INFO persistence` says since when the past is known** (`history_since`), and the dashboard shows it next to the timeline of a key. [More](docs/time-travel.md#since-when)
+- The MCP tool `key_history` shortens values of more than 1000 bytes and says how long they are, so that an agent does not get half a million characters for ten changes. `"full": true` gives all of it.
+- Fixed: SQL about a time without a log could answer with an older value after a `BGSAVE` and a restart.
 
 ## 0.1.1
 

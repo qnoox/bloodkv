@@ -77,7 +77,7 @@ A replica is sent the log, the same one that is on the disk. When the connection
 
 If it was away for longer, or has changes that the primary does not have, it gets a copy of everything. It answers with its old data until the copy has arrived. While it loads that, it answers `LOADING`, as Redis does: a few milliseconds for a small amount of data, longer for a large one. Nobody ever sees half a copy.
 
-Replicas keep their own log, so [time travel](time-travel.md) works there, too: `HISTORY` and `ASOF` need not burden the primary. A copy brings no past with it; from then on they remember.
+Replicas keep their own log, so [time travel](time-travel.md) works there, too: `HISTORY` and `ASOF` need not burden the primary. A copy brings no past with it; from then on they remember, and `history_since` in `INFO persistence` says [since when](time-travel.md#since-when).
 
 **With `appendonly no`** there is a log only while there are replicas, and it begins with a snapshot. So when such a server crashes and comes back, it still has its data. Otherwise its replicas would lose everything, too. A replica without a log keeps the last 10 MB of changes in memory. Should it take over, the others go on from there.
 
