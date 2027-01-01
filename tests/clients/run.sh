@@ -27,7 +27,7 @@ fi
 # Three servers in the folder $1, and three Sentinels that watch over them: SENTINELS says where. The name of a server's
 # port with .pid at the end is a file with its number.
 group() {
-  local d=$1 i s p=(); mkdir -p "$d"
+  local d=$1 i s p=() again=${2:-3}; mkdir -p "$d"
   for i in 0 1 2 3 4 5; do p+=("$(free)"); done
   for i in 0 1 2; do
     local of=(); [ $i = 0 ] || of=(--replicaof "127.0.0.1 ${p[0]}")
@@ -37,13 +37,16 @@ group() {
     printf 'port %s\nsentinel monitor main 127.0.0.1 %s 2\nsentinel down-after-milliseconds main 1000\nsentinel failover-timeout main 3000\n' "${p[i]}" "${p[0]}" > "$d/s$i.conf"
     "$bin" sentinel "$d/s$i.conf" > "$d/sentinel$i.txt" 2>&1 < /dev/null & echo $! > "$d/${p[i]}.pid"
   done
+  export GROUP=$d SENTINELS=${p[3]},${p[4]},${p[5]}
+  # Somebody else on this machine may have taken a port since it was free: then all of them anew.
+  for i in $(seq 200); do [ "$(find "$d" -maxdepth 1 -name "*.txt" -size +0 | wc -l)" -ge 6 ] && break; sleep 0.05; done
+  if [ "$again" -gt 0 ] && cat "$d"/*.txt | grep -q "the address is in use"; then disband; group "$d-$again" $((again - 1)); return; fi
   for i in 3 4 5; do
     for _ in $(seq 200); do
       s=$("$bin" cli -p "${p[i]}" sentinel primary main 2> /dev/null | paste -sd' ')
       [[ $s == *"num-slaves 2 num-other-sentinels 2 "* ]] && break; sleep 0.1
     done
   done
-  export GROUP=$d SENTINELS=${p[3]},${p[4]},${p[5]}
 }
 disband() { [ -z "${GROUP:-}" ] || cat "$GROUP"/*.pid | xargs -r kill 2> /dev/null; }
 # With the program that follows, a primary gets killed.
