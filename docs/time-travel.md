@@ -40,7 +40,15 @@ The dashboard shows the same as a timeline next to each key, and agents get it t
 
 ## When somebody sets the clock
 
-When the clock of the computer is set forward, a server goes along within moments: keys whose end has passed run out, and changes get the new time. When it is set back, the server goes on counting from where it was until that clock has caught up, and after a restart from the last change in the log. So the history stays in order, and keys still run out. Timeouts, pauses and failovers go by how much time has really passed, and do not notice either.
+When the clock of the computer is set forward, a server goes along within moments: keys whose end has passed run out, and changes get the new time.
+
+When it is set back, time in the server does not go back with it, so the history stays in order. It goes on at half speed until both say the same: ten hours are made up in twenty, a tenth of a second in two tenths. The same happens when a server starts or a replica takes over, and the last change in the log is ahead of the clock. Until both agree
+
+- `TIME`, `HISTORY` and `now()` in SQL are ahead of the clock,
+- keys live up to twice as long as they were told to: one with `EX 60` up to two minutes,
+- an end that is given as a date, as with `EXPIREAT`, comes early, by as much as the server is ahead. If the date is over by then, the key is gone at once.
+
+If it is about more than a second, the log file says by how much the clock was set, and when both say the same again. Timeouts, pauses and failovers go by how much time has really passed, and do not notice.
 
 ## A key that has run out
 

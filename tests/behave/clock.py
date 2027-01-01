@@ -144,37 +144,95 @@ def test_a_question_is_not_given_up_on():
         r = asks.read(); assert not isinstance(r, Err), r
 
 
+def pace(c, seconds=1.0):
+    """How fast time goes there, next to ours."""
+    a, x = time.time(), now(c); time.sleep(seconds); b, y = time.time(), now(c)
+    return (y - x) / (b - a)
+
+
 def test_it_is_set_back():
-    """Time goes on from where it is. It does not stand still either: then no key would run out for hours."""
+    """Time does not go back with it, and does not stand still either, as then no key would run out for hours. It goes at half speed."""
     k = Clock()
     with Server("--threads", "2", within=k.within) as s:
         c = s.conn()
-        c.call("SET", "price", 10); began = now(c)
-        for by in (-10 * HOUR, -9 * HOUR, -HOUR):
-            k.set(by); time.sleep(0.3)
-            assert near(now(c), time.time(), 0.5), (by, now(c) - time.time())
-        c.call("SET", "price", 12); c.call("SET", "k", 1, "PX", 400); eq(c.call("GET", "k"), b"1")
-        until(lambda: c.call("GET", "k") is None, 2)
-        t = times(c, "price"); assert began - 1 < t[1] < t[0] < began + 10, t
+        c.call("SET", "price", 10); began = last = now(c); assert near(pace(c, 0.5), 1, 0.1)
+        for by in (-10 * HOUR, -9 * HOUR, -11 * HOUR):
+            k.set(by); p = pace(c); assert near(p, 0.5, 0.1), p
+            assert last < now(c) < time.time() + 0.1; last = now(c)
+        c.call("SET", "price", 12); a = time.time(); c.call("SET", "k", 1, "PX", 400); eq(c.call("GET", "k"), b"1")
+        until(lambda: c.call("GET", "k") is None, 3); took = time.time() - a; assert 0.7 < took < 1.5, took
+        t = times(c, "price"); assert began - 1 < t[1] < t[0] <= last + 1, t
         eq(c.call("ASOF", int(t[0] * 1000), "GET", "price"), b"10")
-        r = ask(c, "SELECT epoch(now())"); assert near(float(r[0][0]), time.time()), r
-        eq(c.call("BGSAVE").split()[0], "Background"); until(lambda: near(c.call("LASTSAVE"), time.time(), 3), 10)
+        r = ask(c, "SELECT epoch(now())"); assert near(float(r[0][0]), now(c)), r
+        eq(c.call("BGSAVE").split()[0], "Background"); until(lambda: near(c.call("LASTSAVE"), now(c), 3), 10)
         # Once the clock shows more than that, it counts again.
-        k.set(HOUR); follows(c, k)
+        k.set(HOUR); follows(c, k); assert near(pace(c, 0.5), 1, 0.1)
+        # Two seconds are made up in four.
+        k.set(HOUR - 2); assert near(now(c), k.time() + 2, 0.3); time.sleep(2); assert near(now(c), k.time() + 1, 0.3)
+        time.sleep(2.2); assert near(now(c), k.time(), 0.05), now(c) - k.time()
+        assert near(pace(c, 0.5), 1, 0.1)
+        eq(s.stop(), 0); s.start(); assert near(now(s.conn()), k.time(), 0.05)
+
+
+def test_it_was_wrong_for_a_moment():
+    """Ten hours ahead, and right again. Nothing goes back, and after a start time goes on from there, slower until both agree."""
+    k = Clock()
+    with Server("--threads", "2", within=k.within) as s:
+        c = s.conn(); c.call("SET", "price", 10)
+        k.set(10 * HOUR); follows(c, k); c.call("SET", "price", 12); k.set(0); time.sleep(0.1)
+        for again in (False, True):
+            if again: eq(s.stop(), 0); s.start(); c = s.conn()
+            assert near(now(c), k.time() + 10 * HOUR, 5); p = pace(c); assert near(p, 0.5, 0.1), p
+            c.call("SET", "k", 1, "PX", 300); until(lambda: c.call("GET", "k") is None, 2)
+            # A date comes early: by the time here it is over.
+            c.call("SET", "k", 1); eq(c.call("EXPIREAT", "k", int(time.time()) + HOUR), 1); eq(c.call("EXISTS", "k"), 0)
+            c.call("SET", "price", 14); times(c, "price")
+        out = s.output(); assert out.count("clock of this computer") == 2, out
+        assert "the clock of this computer was set forward by 10 hours, or it slept, and time here goes along\n" in out, out
+        assert "the data here was last changed 10 hours later than it is by the clock of this computer. Time goes on from there, at half speed until both say the same, which is at 20" in out, out
+
+
+def test_on_many_threads():
+    """Whoever asks later gets a later time, whichever thread answers, and what is written down has times in order."""
+    import threading
+    k = Clock()
+    with Server("--threads", "4", "--timeout", "30", within=k.within) as s:
+        seen, bad, done = [0], [], []
+        def work(n):
+            c = s.conn(); i = 0
+            while not done:
+                was = seen[0]; t = now(c)
+                if t < was: bad.append((was, t))
+                if t > seen[0]: seen[0] = t  # maybe less than somebody else has just seen: that makes the test no stricter, and never wrong
+                c.call("SET", "k:%d:%d" % (n, i % 50), i); i += 1
+        all = [threading.Thread(target=work, args=(n,)) for n in range(4)]
+        for x in all: x.start()
+        for i in range(300): k.set([0, 0.3, -0.2, 0.05, -0.004, 2, 0.001, -1][i % 8] + i / 1000); time.sleep(0.01)
+        done.append(1)
+        for x in all: x.join()
+        assert seen[0] > 0 and not bad, (len(bad), bad[:5])
+        c = s.conn()
+        for n in range(4):
+            for i in range(50): times(c, "k:%d:%d" % (n, i))
+    last, n = 0, 0
+    for f in sorted(x for x in os.listdir(s.dir) if x.startswith("log-")):
+        d, at = open(os.path.join(s.dir, f), "rb").read(), 0
+        while at < len(d): size, _, us = struct.unpack_from("<QQQ", d, at + 8); assert us >= last, (f, at, us, last); last = us; at += 32 + size; n += 1
+    assert n > 20, n
 
 
 def test_small_steps():
-    """What keeps clocks right moves them by milliseconds. Time never goes back, and never further ahead than the clock was."""
+    """What keeps clocks right moves them by milliseconds. Time never goes back, and is never further off than the clock was."""
     k = Clock()
     with Server("--threads", "2", "--timeout", "5", within=k.within) as s:
         c, idle = s.conn(), s.conn()
         idle.call("PING")
-        last, most = 0, 0
+        last, least, most = 0, 0, 0
         for i in range(60):
-            by = ((i * 7) % 11 - 5) / 1000; most = max(most, by); k.set(by)
+            by = ((i * 7) % 11 - 5) / 1000; least = min(least, by); most = max(most, by); k.set(by)
             for _ in range(20):
                 before, t = time.time(), now(c)
-                assert last <= t <= time.time() + most + 0.002 and t >= before - 0.002, (i, t - before, most)
+                assert last <= t <= time.time() + most + 0.002 and t >= before + least - 0.002, (i, t - before, least, most)
                 last = t
             time.sleep(0.01)
         eq(idle.call("PING"), "PONG"); eq(c.call("SLOWLOG", "LEN"), 0)
@@ -214,11 +272,36 @@ def test_a_replica():
         assert near(now(d), b.time()) and now(d) > was
         eq(d.call("REPLICAOF", "NO", "ONE"), "OK")
         assert near(now(d), a.time(), 3), now(d) - a.time()
+        p = pace(d); assert near(p, 0.5, 0.1), p
         d.call("SET", "price", 14); d.call("SET", "k", 1, "PX", 400); eq(d.call("GET", "k"), b"1"); until(lambda: d.call("GET", "k") is None, 2)
         x = times(d, "price"); eq(len(x), 3); assert near(x[0], a.time(), 3), x
         # The one that led follows now, and its clock is put right again.
         eq(c.call("REPLICAOF", "127.0.0.1", t.port), "OK"); until(lambda: up(c), 10); a.set(0)
         eq(d.call("SET", "price", 16), "OK"); eq(d.call("WAIT", 1, 5000), 1); eq(c.call("GET", "price"), b"16"); eq(times(c, "price"), times(d, "price"))
+
+
+def test_a_replica_while_time_is_slower():
+    """The clock of the primary was wrong for a moment. Everything there comes from its time, and whoever takes over goes on from that."""
+    a, b = Clock(), Clock()
+    with Server(*DEBUG, within=a.within) as s, Server(*DEBUG, within=b.within) as t:
+        c, d = s.conn(), t.conn()
+        eq(d.call("REPLICAOF", "127.0.0.1", s.port), "OK"); until(lambda: up(d), 10); full = info(c, "sync_full", "stats")
+        def calm(seconds=1.5):
+            end = time.time() + seconds
+            while time.time() < end: assert up(d) and info(c, "connected_slaves") == "1" and info(c, "slave0").endswith("lag=0"); time.sleep(0.05)
+        def both():
+            """A key runs out on both, and both have the same past."""
+            c.call("SET", "k", 1, "PX", 300); eq(c.call("WAIT", 1, 5000), 1); eq(d.call("GET", "k"), b"1")
+            until(lambda: c.call("GET", "k") is None, 2); until(lambda: d.call("GET", "k") is None, 2); c.call("INCR", "price"); c.call("WAIT", 1, 5000); eq(times(d, "price"), times(c, "price"))
+        a.set(HOUR); follows(c, a); a.set(0); calm(); both(); p = pace(c); assert near(p, 0.5, 0.1), p
+        # The other one is ahead of its primary, and then right again, too.
+        b.set(3 * HOUR); calm(); c.call("INCR", "price"); eq(c.call("WAIT", 1, 5000), 1); eq(times(d, "price"), times(c, "price")); b.set(0); calm(); eq(info(c, "sync_full", "stats"), full)
+        last = now(c); s.kill(); eq(d.call("REPLICAOF", "NO", "ONE"), "OK")
+        assert now(d) > last - 1 and now(d) > time.time() + HOUR / 2; p = pace(d); assert near(p, 0.5, 0.1), p
+        d.call("SET", "k", 1, "PX", 300); until(lambda: d.call("GET", "k") is None, 2); d.call("INCR", "price"); eq(len(times(d, "price")), 3)
+        # The first one comes back, by a clock that is right, and follows.
+        s.start(); c = s.conn(); eq(c.call("REPLICAOF", "127.0.0.1", t.port), "OK"); until(lambda: up(c), 10)
+        d.call("INCR", "price"); eq(d.call("WAIT", 1, 5000), 1); eq(c.call("GET", "price"), d.call("GET", "price"))
 
 
 def test_no_sentinel_takes_it_for_a_failure():
@@ -250,7 +333,7 @@ def test_no_cluster_does_either():
         for by in (10 * HOUR, 20 * HOUR, -10 * HOUR):
             k.set(by); end = time.time() + 3
             while time.time() < end: eq(state(), was); time.sleep(0.1)
-        assert near(now(ms[0].conn()), time.time() + 20 * HOUR)
+        assert near(now(ms[0].conn()), time.time() + 20 * HOUR, 4)
     finally:
         for m in ms: m.close()
 
