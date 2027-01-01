@@ -212,6 +212,57 @@ def test_bodies_in_pieces():
         eq(w.h["content-length"], str(3_000_000 + len('{"result":""}')))
 
 
+def in_chunks(body, r, most=0):
+    """The same body in chunks of its own sizes, some with an extension."""
+    out, i = [], 0
+    while i < len(body):
+        n = r.randint(1, most or len(body)); x = body[i:i + n]; i += len(x)
+        out.append(b"%x%s\r\n%s\r\n" % (len(x), b";a=b" if r.randrange(3) == 0 else b"", x))
+    return b"".join(out) + b"0\r\n" + (b"Trailer: 1\r\n" if r.randrange(3) == 0 else b"") + b"\r\n"
+
+
+def test_chunks_however_they_arrive():
+    """What comes of a body does not depend on how it is sent: whole, in chunks, and the chunks cut anywhere."""
+    r = random.Random(int(os.environ.get("SEED", 1)))
+    post = lambda path, more: b"POST %s HTTP/1.1\r\nHost: localhost\r\n%s\r\n\r\n" % (path, more)
+    with Server("--client-query-buffer-limit", "4kb") as s:
+        w = Web(s.port)
+        for i in range(60):
+            path, body = r.choice(((b"/", json.dumps(["ECHO", "x\r\n0\r\n\r\n" * r.randint(1, 9)]).encode()), (b"/pipeline", b'[["SET","a","1"],["GET","a"]]'), (b"/set/k", os.urandom(r.randint(1, 60))), (b"/", b"no json"), (b"/nope", b"x")))
+            plain = Web(s.port); plain.raw(post(path, b"Content-Length: %d" % len(body)) + body)
+            d = post(path, b"Transfer-Encoding: chunked") + in_chunks(body, r, 30); want = plain.reply()
+            cuts = range(1, len(d)) if i < 6 else [sorted(r.sample(range(1, len(d)), min(len(d) - 1, r.randint(1, 8)))) for _ in range(6)]
+            for c in cuts:
+                c = [0, *([c] if isinstance(c, int) else c), len(d)]
+                for a, b in zip(c, c[1:]): w.raw(d[a:b]); time.sleep(0.0005)
+                eq((path, body, c, w.reply()), (path, body, c, want))
+                if w.h.get("connection") == "close": assert w.closed(); w = Web(s.port)
+        # Two after the other, the second one cut in the middle of a chunk. Then the last chunk alone, and its end byte by byte.
+        d = post(b"/", b"Transfer-Encoding: chunked") + b'e\r\n["ECHO","one"]\r\n0\r\n\r\n'
+        w.raw(d + d[:-20]); eq(w.reply()[1], b'{"result":"one"}'); time.sleep(0.01); w.raw(d[-20:-5]); time.sleep(0.01)
+        for i in range(5): w.raw(d[len(d) - 5 + i:len(d) - 4 + i]); time.sleep(0.002)
+        eq(w.reply()[1], b'{"result":"one"}'); eq(w.get("/ping"), (200, {"result": "PONG"}))
+        # Refused half way: more than is allowed, a chunk that is none, one that is longer than it says, and one that says how long in too many digits.
+        part = b"400\r\n" + b"x" * 1024 + b"\r\n"
+        for more, code in ((part * 3 + b"401\r\n", 413), (part + b"fff\r\n", 413), (part + b"zz\r\n", 400), (part + b"2\r\nabc\r\n", 400), (part + b"0000000001\r\n", 400), (part + b"1" + b";" * 200, 400), (part + b"\r\n", 400)):
+            w = Web(s.port); w.raw(post(b"/set/k", b"Transfer-Encoding: chunked")); time.sleep(0.005)
+            for i in range(0, len(more), 700): w.raw(more[i:i + 700]); time.sleep(0.002)
+            eq((more[-9:], w.reply()[0]), (more[-9:], code)); assert w.closed()
+        w = Web(s.port); w.raw(post(b"/set/k", b"Transfer-Encoding: chunked") + part * 3 + b"300\r\n" + b"x" * 0x300 + b"\r\n0\r\n\r\n"); eq(w.reply(), (200, b'{"result":"OK"}')); eq(s.conn().call("STRLEN", "k"), 3 * 1024 + 0x300)
+
+
+def test_long_bodies_in_chunks():
+    """Four times as much takes about four times as long."""
+    with Server() as s:
+        def took(mb):
+            x = os.urandom(1 << 16) * (16 * mb); d = b"".join(b"10000\r\n%s\r\n" % x[i:i + 65536] for i in range(0, len(x), 65536)) + b"0\r\n\r\n"; best = 99
+            for _ in range(3):
+                w = Web(s.port); at = time.time(); w.send("POST", "/set/long", d, Transfer_Encoding="chunked"); eq(w.reply(), (200, b'{"result":"OK"}')); best = min(best, time.time() - at)
+            eq(w.ask("GET", "/get/long", Accept="application/octet-stream")[1] == x, True)
+            return best
+        little = took(8); assert took(32) < 12 * little + 0.5
+
+
 def test_connections_stay_or_go():
     with Server() as s:
         w = Web(s.port)
