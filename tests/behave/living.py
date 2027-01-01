@@ -709,6 +709,28 @@ def test_the_newer_internet_protocol():
         eq(rig.subprocess.run([rig.BIN, "cli", "-h", "::1", "-p", str(s.port), "ping"], capture_output=True).stdout, b"PONG\n")
 
 
+def test_a_log_file_goes_on():
+    """After a restart, when several servers write to it, and when somebody has put it away, as logrotate does. Nothing in it gets lost."""
+    d, since = os.path.realpath(rig.tempfile.mkdtemp(prefix="bloodkv-test-")), time.time() - 0.001
+    log = os.path.join(d, "kv.log")
+    def told(path):
+        """Who started, by its port, and who was ready and left."""
+        return [int(x.split("port ")[1].split(",")[0]) if x.endswith("Server initialized") else x.split()[-1] for x in rig.dated(path, since)]
+    a = rig.Server("--logfile", log); eq(a.stop(), 0); first = open(log).read()
+    eq(told(log), [a.port, "connections", "bye..."])
+    a.start(); b = rig.Server("--logfile", log)
+    # The first writes again after the second has: each has to see where the end is by now.
+    eq((a.stop(), b.stop()), (0, 0)); both = open(log).read()
+    assert both.startswith(first), (first, both)
+    eq(told(log), [a.port, "connections", "bye...", a.port, "connections", b.port, "connections", "bye...", "bye..."])
+    a.start(); os.rename(log, log + ".1"); until(lambda: os.path.exists(log), 10); eq(a.stop(), 0)
+    assert open(log + ".1").read().startswith(both)
+    eq((told(log + ".1")[9:], told(log)), ([a.port, "connections"], ["bye..."]))
+    a.start(); eq(a.stop(), 0)
+    eq(told(log), ["bye...", a.port, "connections", "bye..."])
+    shutil.rmtree(d)
+
+
 def test_files_are_private():
     if rig.WINDOWS: return  # there a file belongs to whom the folder belongs to
     with Server("--appendfsync", "always") as s:
