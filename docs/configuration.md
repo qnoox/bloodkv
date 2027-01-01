@@ -8,6 +8,8 @@ bloodkv bloodkv.conf --port 7000            # a file, and then what differs
 bloodkv cli config set maxmemory 2gb        # while it runs; `config rewrite` keeps it
 ```
 
+The file may also come as `--config bloodkv.conf`, anywhere among the settings, as in `bloodkv --port 7000 --config bloodkv.conf`. Either way the command line wins over the file, and `config rewrite` writes to that file. There is one file; others go into it with `include other.conf`.
+
 There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`, keeps its files in `./bloodkv-data`, syncs them every second, and uses all cores.
 
 | Setting | Default | |
@@ -15,7 +17,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `port`, `bind` | `6379`, `127.0.0.1` | `port 0` listens on no network port. `bind` takes several addresses, `*` for all of IPv4 and `::*` for all of IPv6. One with a `-` in front may be missing |
 | `unixsocket`, `unixsocketperm` | none, `700` | A socket in the file system, for programs on the same machine |
 | `tls-port`, `tls-cert-file`, `tls-key-file` and others | none | See [encrypted connections](tls.md) |
-| `requirepass` | none | The password of the user `default`. Other machines are only let in with one |
+| `requirepass` | none | The password of the user `default`. Other machines are only let in with one. `requirepass ""` means that there is none |
 | `aclfile` | none | Users, as `ACL SAVE` writes them |
 | `maxclients` | `10000` | |
 | `threads` | one per core | |
@@ -65,7 +67,12 @@ kv.conf, line 20 does nothing: there is no setting called 'active-replica'
 - The first line is about settings that Redis or Valkey know and BloodKV has no use for.
 - A line like the second one is about a name that nobody knows, and that is not close to any other. It may belong to another program or a newer version. With `logfile`, it stands in the log as well.
 - Close means one letter too many, missing, wrong or in the wrong place, or two of them in a name with seven letters or more.
-- `backup`, `restore`, `check`, `rewind` and `export` read only some of the settings. With `--config` they say the same about the file, and go on.
+- `backup`, `restore`, `check`, `rewind` and `export` take the file with `--config`, and stop where the server would not start.
+
+Passwords are looked at more closely, in a file and on the command line:
+
+- `requirepass` or `masterauth` with nothing after it is an error, as in Redis and Valkey. To have no password, write `""`, as there.
+- `password`, `passwd`, `pass`, `auth` and `requirepassword` are no settings. They are an error that names `requirepass`.
 
 ## Other ports and addresses while it runs
 

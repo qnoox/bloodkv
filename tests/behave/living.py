@@ -396,6 +396,97 @@ def test_a_value_on_a_line_of_its_own():
                        "%s, line 5: there is no setting of this name, did you mean 'maxmemory'?" % path])
 
 
+def test_a_password_that_is_missing():
+    """`requirepass` alone is a mistake, as for Redis and Valkey. Whoever wants none writes two quotes, as there."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    gone = "there is no password after '%s'. To have none, write %s \"\""
+    for name in ("requirepass", "masterauth", "primaryauth"):
+        for line in (name, name + "  ", name.upper() + "\t", "'%s'" % name):
+            open(path, "w").write("# mine\n%s\n" % line)
+            eq(refused(path), ["%s, line 2: " % path + gone % (name, name)])
+        for args in (["--" + name], ["--port", "0", "--" + name], ["--" + name + "="], ["--" + name + "=", "--port", "0"], ["--%s " % name]):
+            p = subprocess.run([rig.BIN, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, cwd=os.path.dirname(path))
+            eq((args, p.returncode, p.stderr.decode().strip()), (args, 1, "bloodkv: " + gone % ("--" + name, "--" + name)))
+        # And with the quotes.
+        for text, args in (('%s ""' % name, []), ("%s ''" % name, []), ("", ["--" + name, ""]), ("", ["--%s ''" % name]), ("%s one" % name, ["--" + name, ""])):
+            open(path, "w").write(text + "\n")
+            s = rig.Server(*args, conf=path)
+            try: eq(s.client().call("CONFIG", "GET", name), [name.encode(), b""])
+            finally: s.stop()
+    # A password on the next line is not shown to anybody.
+    open(path, "w").write("requirepass\nWombat17\n")
+    eq(refused(path), ["%s, line 1: " % path + gone % ("requirepass", "requirepass"), "%s, line 2 does nothing: there is no setting of this name. A value goes on the same line as its setting" % path])
+    # One that is taken away while the server runs is written in a way that the next start understands.
+    open(path, "w").write("requirepass pw\nmasterauth pw\n")
+    for want in (b"pw", b""):
+        s = rig.Server(conf=path)
+        try:
+            c = s.client("pw" if want else None)
+            eq([c.call("CONFIG", "GET", x)[1] for x in ("requirepass", "masterauth")], [want, want])
+            eq([c.call("CONFIG", "SET", "requirepass", "", "masterauth", ""), c.call("CONFIG", "REWRITE")], ["OK", "OK"])
+        finally: s.stop()
+    assert 'requirepass ""\n' in open(path).read(), open(path).read()
+
+
+def test_other_words_for_a_password():
+    """The setting is called requirepass. Nothing starts when somebody tried to set a password and called it something else."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    for name in ("password", "pass", "auth", "passwd", "requirepassword", "require-password", "require_password"):
+        want = NONE % name + ", did you mean 'requirepass'?"
+        for line in (name + " Wombat17", name.upper() + " 'Wombat17'", name + "=Wombat17", name + ": Wombat17", name):
+            open(path, "w").write("port 0\n%s\n" % line)
+            eq(refused(path), ["%s, line 2: " % path + want])
+        open(path, "w").write("port 0\n")
+        for args in (["--" + name, "Wombat17"], ["--%s=Wombat17" % name], ["--%s Wombat17" % name.upper()]): eq(refused(path, *args), [want])
+    # No others, and none where it may be a value.
+    others = ["authors 5", "password-file /x", "auth-mode 5", "passwords 5", "pass-through yes"]
+    open(path, "w").write("\n".join(others) + "\n")
+    eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: " % (path, i + 1) + NONE % x.split()[0] for i, x in enumerate(others)])
+    open(path, "w").write("masteruser\npassword\n")
+    eq(said(path), ["%s, line 2 does nothing: there is no setting of this name. A value goes on the same line as its setting" % path])
+
+
+def test_a_config_file_by_name():
+    """`--config FILE` may stand anywhere, as behind `--bind 0.0.0.0 --dir /data`, which is how the image for Docker begins."""
+    d = os.path.realpath(rig.tempfile.mkdtemp(prefix="bloodkv-test-"))
+    path, other = os.path.join(d, "a.conf"), os.path.join(d, "b.conf")
+    def write(): open(path, "w").write("# mine\nmaxmemory 100mb\nrequirepass pw\ndir %s\nbind 127.0.0.9\nhz 20\n" % os.path.join(d, "nowhere").replace("\\", "/"))
+    for before, after in (([], []), (["--bind", "0.0.0.0"], []), (["--maxmemory", "5mb"], ["--hz", "30"]), ([], ["--maxmemory", "5mb"])):
+        for how in (["--config", path], ["--config=" + path], ["--config '%s'" % path]):
+            write()
+            s = rig.Server("--bind", "127.0.0.1", *before, *how, *after)  # and then --port and --dir
+            try:
+                c, small = s.client("pw"), "5mb" in before + after
+                get = lambda x: c.call("CONFIG", "GET", x)[1]  # noqa: B023
+                # The command line wins, whatever stands first.
+                eq([get(x) for x in ("maxmemory", "hz", "bind")], [b"5242880" if small else b"104857600", b"30" if "30" in after else b"20", b"0.0.0.0" if before[:1] == ["--bind"] else b"127.0.0.1"])
+                assert os.path.samefile(get("dir").decode(), s.dir) and not os.path.exists(os.path.join(d, "nowhere"))
+                eq([c.call("CONFIG", "SET", "maxmemory", "7mb"), c.call("CONFIG", "REWRITE")], ["OK", "OK"])
+            finally: s.stop()
+            t = open(path).read(); assert t.startswith("# mine\nmaxmemory 7340032\nrequirepass pw\n"), t
+    # The same rule as for a file that comes first.
+    write(); got = []
+    for conf, how in ((path, []), (None, ["--config", path])):
+        s = rig.Server("--hz", "30", "--bind", "127.0.0.1", *how, conf=conf)
+        try: x = s.client("pw").call("CONFIG", "GET", "*"); got.append({k: v for k, v in zip(x[::2], x[1::2]) if k not in (b"port", b"dir")})
+        finally: s.stop()
+    eq(*got)
+    # A Sentinel keeps what it finds out in there.
+    open(other, "w").write("sentinel monitor one 127.0.0.1 1 2\n")
+    s = rig.Server("--sentinel", "--config", other)
+    try: until(lambda: b"sentinel myid" in open(other, "rb").read(), 5)
+    finally: s.stop()
+    write(); open(other, "w").write("maxmmory 5\n")
+    two = "there are two config files, %s and %s. Take one of them, and let it include the other"
+    for args, want in ((["--config"], "--config needs a file after it, like --config bloodkv.conf"), (["--config", "--port", "0"], "--config needs a file after it, like --config bloodkv.conf"),
+                       (["--config="], "--config needs a file after it, like --config bloodkv.conf"), (["--config", ""], "--config needs a file after it, like --config bloodkv.conf"),
+                       (["--config", path, other], "--config takes one file, and more came. Put quotes around a name with spaces"), (["--config", path, "--config", other], two % (path, other)), ([path, "--config", other], two % (path, other)),
+                       (["--config", d + "/none.conf"], d + "/none.conf: No such file or directory"), (["--config", other], "%s, line 1: " % other + NONE % "maxmmory" + ", did you mean 'maxmemory'?"),
+                       (["--bind", "0.0.0.0", "--dir", d, path], "'dir' takes one value, and more came. Put quotes around one with spaces. A config file goes before all settings, or after --config: bloodkv --dir ... --config FILE")):
+        p = subprocess.run([rig.BIN, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, cwd=d)
+        eq((args, p.returncode, p.stdout, p.stderr.decode().strip()), (args, 1, b"", "bloodkv: " + want))
+
+
 def test_files_of_others():
     """What Redis and Valkey know is never called a mistake."""
     d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
