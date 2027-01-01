@@ -26,21 +26,33 @@
 - A link to the page without a server shows a title, a text and a picture.
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
-- **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors took 1.1 ms instead of 12.5, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
+- **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors take 0.9 ms instead of 10, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
 - **The dashes of the command line in a config file stop the start,** as in `--requirepass secret` and `--dir=/data`, and the message says how to write it. Nothing in such a file would count.
 - **`requirepass`, `masterauth` and `masteruser` take one word,** as in Redis and Valkey. One with spaces takes quotes.
-- **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. What `\x` stands for has to be UTF-8. On Windows, write paths as `'D:\data'`.
+- **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. Everything in a setting has to be UTF-8, and is an error otherwise. On Windows, write paths as `'D:\data'`.
+- Passwords are UTF-8, like all settings: `CONFIG SET` and `ACL SETUSER` say so when one is not. A user can have one of any bytes as its SHA-256: `ACL SETUSER name #...`.
+- **`ACL SETUSER` takes a pattern as one word,** as in Redis and Valkey: one with a space or a tab in it is a syntax error, in the same words. Files with users are read as before.
 - **Files of Valkey 9.1 with users start:** `alldbs` is understood. `db=...` and `resetdbs` are errors, as every user may use all databases here.
 - `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
 - **`bloodkv rewind` and `bloodkv export` refuse a time that nobody can know,** say from when on the past is known, and change nothing. The errors of `ASOF`, `REVERT` and SQL about such a time say so, too.
-- **`REVERT` brings back a key that had run out.** Its old end has passed, so it comes back without one, and the answer says so: `OK, without an expiry: the old one has passed`. The dashboard, the MCP tool `undo`, the library and WebAssembly say it, too. [More](docs/time-travel.md#a-key-that-has-run-out)
+- **`REVERT` brings back what had run out.** A key, or fields of a hash, whose end has passed come back without one, and the answer says so: `OK, without an expiry: the old one has passed`, or `OK, 2 fields without an expiry: the old ones have passed`. Until now the answer was `OK`, and they were gone. A lock whose time is over does not come back, and whoever holds it now keeps it: `OK, but the lock is not back: its time has passed`. What still has time comes back with its end, and the answer is `OK` as before. The dashboard, the MCP tool `undo`, the library and WebAssembly say the same. [More](docs/time-travel.md#a-key-that-has-run-out)
+- The guide for AI agents suggests a user that reaches only its own keys and nothing that concerns the whole server, and says what it can still do. [Which one](docs/http.md#for-ai-agents)
 - After `bloodkv rewind`, `ASOF` no longer reports a gap where nothing is missing.
 - **`INFO persistence` says since when the past is known** (`history_since`), and the dashboard shows it next to the timeline of a key. [More](docs/time-travel.md#since-when)
 - The MCP tool `key_history` shortens values of more than 1000 bytes and says how long they are, so that an agent does not get half a million characters for ten changes. `"full": true` gives all of it.
 - Fixed: SQL about a time without a log could answer with an older value after a `BGSAVE` and a restart.
+- **Large uploads over HTTP with `Transfer-Encoding: chunked`** take as long as those with a `Content-Length`: 32 MB in 0.08 s instead of 7 s.
+- **The MCP tool `get` shows a hash as an object and a set as a list,** and says so when it shows only a part of a key, with the command that reads on.
+- **SQL: `INSTALL` and `LOAD` of an extension that is not built in is an error.** It used to do nothing without a word. For what is built in (`json`, `parquet`, `icu`, `httpfs`, `excel`, `sqlite`, `encodings`, `vss`) they still do nothing, so scripts for DuckDB run.
+- The commands of a transaction can be 4 GB together. The one that would be more gets an error, and `EXEC` answers `EXECABORT`.
+- The log says when old history cannot be deleted, and when it works again.
+- **Vectors are added up to one and a half times as fast,** and searches through their graph take up to 40 % less time. [With numbers, next to Redis 8.12.2](docs/search.md#the-nearest-vectors-sooner)
+- **A high `EF_RUNTIME` takes no longer than comparing every vector,** and then misses none. The same holds for filters that leave few documents.
+- **With many equal vectors in an index or a set, far more of the nearest are found.** Which of the equal ones come first can be others than before.
+- Fixed: a vector set with more than 65,535 equal vectors was written wrongly into a snapshot, and the server could not start from that one. `VREM` of one of very many equal vectors could take seconds.
 
 ## 0.1.1
 

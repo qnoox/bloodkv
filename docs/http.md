@@ -90,12 +90,22 @@ Most agents read a file like that; others ask for the address only.
 
 | Tool | |
 |---|---|
-| `get`, `set`, `delete`, `find_keys` | Memory that outlives a conversation |
+| `get`, `set`, `delete`, `find_keys` | Memory that outlives a conversation. `get` reads a key of any type: a hash is a JSON object, a list, a set or a stream a JSON list. Of a key with very many items it shows 200, says so, and names the command that reads on |
 | `key_history`, `undo` | What a key used to be, and a way back when the agent gets it wrong. Of a long value the history shows the first 1000 bytes and says so; `"full": true` gives all of it. What had run out [comes back without an expiry](time-travel.md#a-key-that-has-run-out), and `undo` says so |
 | `sql` | [Questions in SQL](sql.md) about keys, and about files where the server allows them. It can only read |
 | `run_command` | Everything else, vector search and JSON documents included |
 
-When there is a password, add `"headers": { "Authorization": "Bearer PASSWORD" }`. To keep an agent to its own keys, give it a user: `ACL SETUSER agent on >secret ~agent:* +@all -@admin`, and `Bearer agent:secret`.
+When there is a password, add `"headers": { "Authorization": "Bearer PASSWORD" }`. To keep an agent to its own keys, give it a user, and `Bearer agent:secret`:
+
+```
+ACL SETUSER agent on >secret ~agent:* +@all -@admin -@dangerous +revert
+```
+
+All of the tools work for this user, with keys that begin with `agent:`. What other keys hold, now or earlier, is refused, and so is what concerns the whole server, like `FLUSHALL`, `SWAPDB`, `KEYS`, `INFO` and `CONFIG`. `+revert` is for `undo`. What it can still do:
+
+- **See the names of all keys**, and how many there are: with `find_keys`, which is a `SCAN`. So nothing secret belongs in a name.
+- **Use, replace and delete [functions](commands.md#scripts)**, which belong to everybody on a server. `-function` at the end leaves it only those that are there, with `FCALL`, and these cannot reach other keys for it either.
+- **Read files** with `sql`, and write some with `run_command`, where [the settings](sql.md#what-a-server-allows) allow that. They do not by default.
 
 ## Web pages from elsewhere
 

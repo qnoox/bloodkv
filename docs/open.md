@@ -93,4 +93,5 @@ The timeline needs room on the disk, in a folder of its own among the temporary 
 - **The time before is not known.** The timeline begins with the copy. A question about an earlier time is an error, not a zero.
 - **What does not exist here** is left out and named, like the data of some modules. [The list](moving.md#what-comes-along).
 - **One of a cluster** has only its part of the keys, and that is what you see.
+- **On a computer that several people use,** take `--no-browser`, and paste the link it prints into your browser. Otherwise the browser is started with that link, password included, on its command line, and others there can see it in the list of programs.
 - **To stay with BloodKV** instead of only looking: [moving over](moving.md).

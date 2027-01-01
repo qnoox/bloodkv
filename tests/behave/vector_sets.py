@@ -171,6 +171,22 @@ def test_still_finds_after_churn(r):
     eq(r.call("VCARD", "h"), 3000)
 
 
+def test_the_same_vector_many_times(r):
+    for kind in ["NOQUANT", "Q8", "BIN"]:
+        r.call("DEL", "s")
+        names = ["m%d" % i for i in range(4000)]
+        one = fp32(vec(8))
+        r.many([("VADD", "s", "FP32", one, n, kind) for n in names])
+        for n in names[:100] + names[-100:]:
+            layers = r.call("VLINKS", "s", n)
+            # No more than any other may have.
+            assert any(layers) and max(map(len, layers)) <= 32, (kind, n, [len(l) for l in layers])
+        eq(len(r.call("VSIM", "s", "FP32", one, "COUNT", 50)), 50)
+        eq(r.call("RESTORE", "t", 0, r.call("DUMP", "s"), "REPLACE"), "OK")
+        eq(sum(r.many([("VREM", "s", n) for n in names[:3900]])), 3900)
+        eq(len(r.call("VSIM", "s", "FP32", one, "COUNT", 200)), 100)
+
+
 def test_filter_on_a_big_set(r):
     vs = {"m%d" % i: vec(8) for i in range(5000)}
     r.many([("VADD", "b", "FP32", fp32(v), n, "SETATTR", '{"n":%d}' % i) for i, (n, v) in enumerate(vs.items())])

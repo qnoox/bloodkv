@@ -434,4 +434,19 @@ def test_rewind():
     run("rewind", s.dir, code=1); run("rewind", "--to", "yesterday", s.dir, code=1)
 
 
+def test_who_may_read_what_they_write():
+    """What rewind writes is for the server, and so for its owner alone. Files that people ask for are as they want files to be."""
+    if rig.WINDOWS: return
+    old = os.umask(0o022)
+    try:
+        s = Server("--appendfsync", "always"); c = s.client(); c.call("set", "a", "old"); time.sleep(1.1); then = int(time.time() * 1000); time.sleep(0.05); c.call("set", "a", "new"); s.stop()
+        def rights(d): return {n: oct(os.stat(os.path.join(d, n)).st_mode & 0o777) for n in os.listdir(d)}
+        was = rights(s.dir); run("rewind", "--to", then, s.dir); now = rights(s.dir); new = set(now) - set(was)
+        assert len(new) >= 2, now; eq({now[n] for n in new}, {"0o600"}); eq({n: now[n] for n in was if n in now}, {n: was[n] for n in was if n in now})
+        s.start(); eq(s.client().call("get", "a"), b"old"); s.stop()
+        with tempfile.TemporaryDirectory() as d:
+            run("sql", "COPY (SELECT 1 AS n) TO '%s/x.csv'" % d); run("sql", "COPY (SELECT 1 AS n) TO '%s/x.parquet'" % d); eq(set(rights(d).values()), {"0o644"})
+    finally: os.umask(old)
+
+
 if __name__ == "__main__": main(globals())

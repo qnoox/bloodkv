@@ -537,6 +537,23 @@ def test_http_and_agents():
         assert not r.get("isError") and '"n"' in r["content"][0]["text"] and "2" in r["content"][0]["text"], r
 
 
+def test_scripts_that_load_extensions():
+    """Scripts for DuckDB begin with INSTALL and LOAD. Nothing is missing when that is built in. Anything else they hear of, before they miss it."""
+    d = folder(); db = sqlite3.connect(d + "/s.db"); db.execute("CREATE TABLE t AS SELECT 7 AS n"); db.commit(); db.close()
+    with open(d + "/w.csv", "wb") as f: f.write("n\n\u20ac\n".encode("cp1252"))
+    for names, q, want in (("json", "SELECT json_extract_string('{\"n\":\"7\"}', '$.n') AS n", "7"), ("parquet", "COPY (SELECT 7 AS n) TO 'e.parquet'; SELECT n FROM 'e.parquet'", "7"), ("core_functions", "SELECT abs(-7) AS n", "7"),
+                           ("icu", "SELECT hour(TIMESTAMPTZ '2026-07-01 12:00:00+00' AT TIME ZONE 'Europe/Berlin') - 7 AS n", "7"), ("excel", "COPY (SELECT 7 AS n) TO 'e.xlsx' (FORMAT xlsx); SELECT n FROM read_xlsx('e.xlsx')", "7"),
+                           ("sqlite sqlite3 sqlite_scanner", "ATTACH 's.db' AS s (TYPE sqlite); SELECT n FROM s.t", "7"), ("encodings", "SELECT n FROM read_csv('w.csv', encoding = 'windows-1252')", "\u20ac"),
+                           ("vss", "CREATE TABLE v (n INT, e FLOAT[2]); CREATE INDEX i ON v USING HNSW (e); INSERT INTO v VALUES (1, [1, 1]), (7, [5, 5]); SELECT n FROM v ORDER BY array_distance(e, [5, 4]::FLOAT[2]) LIMIT 1", "7"), ("httpfs http https s3", "SELECT 7 AS n", "7")):
+        for x in names.split():
+            for form in ("INSTALL %s; LOAD %s", "install '%s' from core; load '%s'", 'INSTALL %s FROM \'http://extensions.example\'; LOAD "%s"'): eq((x, tool("--csv", input="%s; %s;" % (form % (x, x.upper()), q), cwd=d).splitlines()[-1]), (x, want))
+    for q, x in [(w + n, n) for n in ("spatial", "fts", "postgres", "aws", "bogus") for w in ("INSTALL ", "LOAD ", "load ")] + [("LOAD 'dir/json.duckdb_extension'", "dir/json.duckdb_extension"), ("INSTALL h3 FROM community", "h3"), ("LOAD ''", "")]:
+        # What stands in front of it is done, and what comes after it is not.
+        eq(tool("--csv", input="SELECT 1 AS a; %s; SELECT 2 AS b;" % q, bad=True, cwd=d).strip(), 'Not implemented Error: There are no extensions here, and "%s" is not built in' % x)
+    with Server() as s:
+        c = s.conn(); eq(ask(c, "LOAD httpfs"), []); fails(c.call("SQL", "LOAD spatial"), 'ERR Not implemented Error: There are no extensions here, and "spatial" is not built in')
+
+
 def test_a_plan_is_a_text():
     t = tool("EXPLAIN ANALYZE SELECT i % 3 AS k, count(*) FROM range(9) t(i) GROUP BY k")
     eq(t.startswith("Total Time: ") and "\nPROJECTION" in t or "GROUP_BY" in t, True)
@@ -698,21 +715,28 @@ def test_the_guides():
         for i in range(20): c.call("HSET", "user:%d" % i, "name", "u%d" % i, "age", 20 + i, "plan", ("free", "pro")[i % 2], "land", ("de", "fr", "se")[i % 3])
         c.call("HSET", "page:1", "title", "x"); c.call("JSON.SET", "order:1", "$", '{"id":1,"sum":3.5}'); c.call("ZADD", "scores", 1, "a"); c.call("RPUSH", "jobs", "a")
         c.call("SADD", "tags", "a"); c.call("XADD", "events", "*", "kind", "x"); c.call("TS.ADD", "temp:1", "*", 20.5); c.call("SET", "page:x", "y")
+        c.call("HSET", "stock:1", "item", "Pen", "pieces", 9)
+        for i in range(3): c.call("HSET", "bull:mail:%d" % i, "data", '{"customer":"Ann"}', *(("failedReason", "mailbox full") if i else ()))
+        for m, v in ((0, 3), (1, 9), (20, 4)): c.call("TS.ADD", "fridge:dairy", 1772320000000 + m * 60000, v)
+        for did in ("look", "basket", "pay"): c.call("XADD", "visits", "*", "who", 986, "did", did, "came", "newsletter")
         time.sleep(1.2)
-        c.call("HSET", "user:1", "plan", "free")
+        c.call("HSET", "user:1", "plan", "free"); c.call("HSET", "stock:1", "pieces", 4)
         go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
         go(f"COPY ({sale}) TO 'sales.csv'; COPY ({sale}) TO 'report.xlsx'; COPY ({sale}) TO 'sales/2026-01.parquet'; COPY ({sale}) TO 'sales/2026-02.parquet'; COPY (SELECT 1 AS a) TO 'logs/a/x.json'; COPY (SELECT i AS id, 'n' || i AS name, 'Paris' AS city FROM range(3) r(i)) TO 'users.csv'")
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
         for n in ("app.sqlite", "app.db"): app(os.path.join(d, n)).close()
         c2 = sqlite3.connect(os.path.join(d, "notes.sqlite")); c2.executescript("create table notes(id integer primary key, text); insert into notes values (1, 'x')"); c2.close()
+        go("COPY (SELECT 'rug' AS item, 3 AS pieces) TO 'south.xlsx'; COPY (SELECT 'north' AS region, 380000 AS plan) TO 'plan.xlsx'")
+        c2 = sqlite3.connect(os.path.join(d, "people.sqlite")); c2.executescript("create table visitors(shop text, people integer); insert into visitors values ('north', 5)"); c2.close()
         os.makedirs(os.path.join(d, "more"), exist_ok=True)
         go("; ".join(f"COPY (SELECT day, land, amount FROM ({sale})) TO '{x}'" for x in ("january.csv", "orders.xlsx", "more/a.csv", "plan.csv")))
         n = 0
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
         for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
             for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
-                q = q.replace("'-1h'", "'-1s'").replace("s3://shop/", "")
+                q = q.replace("'-1h'", "'-1s'").replace("'2026-03-02T00:00:00Z'", "'-1s'").replace("s3://shop/", "")
+                if guide == "README.md": q = q.replace("app.sqlite", "people.sqlite")  # one with a single table
                 # Tables of the server are made there, and one has a past.
                 if "CREATE TABLE sales" in q: assert len(ask(c, q)) > 3; time.sleep(1.2); ask(c, "DELETE FROM sales WHERE land = 'de'"); n += 1; continue
                 try: got = go(q)

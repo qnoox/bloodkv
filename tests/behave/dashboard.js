@@ -97,6 +97,11 @@ const apart = {
     await p.setViewportSize({ width: 360, height: 700 }); eq(await fits(), true, "on a phone as well"); await p.setViewportSize({ width: 1280, height: 800 });
     await p.click("#view >> text=never expires"); await p.fill("#view .expiry input", "300"); await p.click("#view .expiry >> text=Set"); await p.locator("#view .expiry").waitFor({ state: "detached" }); eq(await p.locator("#view .back").count(), 0, "with an end of its own again, that is over");
     await back(3); eq([await p.locator("#view pre").innerText(), await p.locator("#view .back").count()], ["new", 0], "one that still has time comes back with it, and nothing is said");
+    // Fields with an end of their own, a hash with one as well, and a lock.
+    for (const k of ["hash", "two"]) { await cmd("HSET", k, "f", "1", "g", "2"); await cmd("HPEXPIRE", k, "150", "FIELDS", "2", "f", "g"); } await cmd("PEXPIRE", "two", "150"); await cmd("LOCK", "door", "ann", "150"); await p.waitForTimeout(200);
+    for (const k of ["hash", "two"]) await cmd("HSET", k, "new", "3"); await cmd("LOCK", "door", "ben", "600000"); await p.reload(); await p.locator('[data-key="door"]').waitFor();
+    for (const [k, n, said, there, also] of [["hash", 2, "It is back, 2 fields without an expiry: the old ones have passed.", /f\s+1[^]*g\s+2/, "fields come back without theirs"], ["two", 2, "It is back, the key and 2 fields without an expiry: the old ones have passed.", /f\s+1[^]*g\s+2/, "both at once"],
+      ["door", 2, "The lock is not back: its time has passed.", /ben/, "a lock stays with whoever has it"]]) { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); await back(n); await seen("#view .back", said); eq([await p.locator("#view .back").innerText(), there.test(await p.locator("#view").innerText())], [said, true], also); }
   },
 
   /** Tables and sets of vectors: what is in them, now and in the past, and what their timeline says. */

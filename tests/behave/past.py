@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HISTORY, ASOF and REVERT, down to a single change: many of them happen in one millisecond."""
 import base64, calendar, hashlib, json, os, random, shutil, signal, subprocess, tempfile, time
-from rig import BIN, Conn, Err, Server, digest, eq, fails, free_port, main, until
+from rig import BIN, WINDOWS, Conn, Err, Server, digest, eq, fails, free_port, main, until
 
 DEBUG = ("--enable-debug-command", "yes")
 
@@ -452,6 +452,26 @@ def ask_everybody(d, then, want, marked):
     shutil.rmtree(copy)
 
 
+def test_old_history_that_cannot_be_deleted():
+    """It would fill the disk. So the log says it once, and once when it works again, and everything else goes on."""
+    if WINDOWS: return  # nobody there takes the place of a file that is in use
+    with Server("--history-hours", "0") as s:
+        c = s.conn(); kept = lambda: sorted(x for x in os.listdir(s.dir) if x[:4] in ("log-", "snap"))
+        def snapshot(n):
+            c.call("SET", "k", n); eq(c.call("SAVE"), "OK")
+        said = lambda: [x.split(" ", 1)[1] if x[:2] == "20" else x for x in open(s.dir + "/stderr.txt", errors="replace").read().splitlines() if "old history" in x]
+        snapshot(1); until(lambda: len(kept()) == 2); eq(said(), [])
+        for n in (1, 2):
+            # A folder with something in it has taken the place of the log file that the next snapshot makes old.
+            old = s.dir + "/" + [x for x in kept() if x.startswith("log-")][-1]; os.rename(old, s.dir + "/aside"); os.mkdir(old); open(old + "/x", "w").close()
+            snapshot(2); until(lambda: len(said()) == 2 * n - 1); snapshot(3); snapshot(4); eq(len(said()), 2 * n - 1)
+            assert said()[-1].startswith("cannot delete old history: %s: " % old) and said()[-1].endswith(". It takes up room on the disk until that works; trying again after every snapshot"), said()
+            assert os.path.isdir(old) and len(kept()) > 2; eq(c.call("GET", "k"), b"4"); eq(c.call("PING"), "PONG")
+            os.remove(old + "/x"); os.rmdir(old); os.rename(s.dir + "/aside", old); snapshot(5); until(lambda: len(said()) == 2 * n); eq(said()[-1], "deleting old history works again"); eq(len(kept()), 2); snapshot(6); eq(len(said()), 2 * n)
+        # A file that somebody else has deleted is no trouble.
+        os.remove(s.dir + "/" + [x for x in kept() if x.startswith("log-")][-1]); snapshot(7); snapshot(8); eq(len(said()), 4); until(lambda: len(kept()) == 2)
+
+
 def test_everybody_refuses_the_same_times():
     for steps, want in LIVES.items():
         with Server("--save", "") as s: then = live(s, steps); s.stop(); ask_everybody(s.dir, then, want, True); s.start()
@@ -621,13 +641,68 @@ def test_back_to_a_key_that_still_has_time():
         for how in ("call", "pcall"): fails(c.call("EVAL", "return redis.%s('REVERT', KEYS[1], ARGV[1])" % how, 1, "k", then), "ERR This command is not allowed from script")
 
 
-def test_back_to_a_hash_with_nothing_left():
-    """When all its fields had ends of their own that have passed, too, there is nothing to say that it came back."""
-    with Server() as s:
-        c = s.conn(); c.call("HSET", "all", "f", 1, "g", 2); c.call("HSET", "some", "f", 1, "g", 2); c.call("HPEXPIRE", "all", 150, "FIELDS", 2, "f", "g"); c.call("HPEXPIRE", "some", 150, "FIELDS", 1, "f")
-        for k in ("all", "some"): c.call("PEXPIRE", k, 150)
-        then = int(some_time_later() * 1000); time.sleep(0.1)
-        eq([(c.call("REVERT", k, then), c.call("HGETALL", k), c.call("PTTL", k)) for k in ("all", "some")], [("OK", [], -2), (LATE, [b"g", b"2"], -1)])
+# For each hash how many of its fields have an end that will have passed, how many one that is still to come, how many none, its own end, and what REVERT says.
+HASHES = {"one": (1, 1, 1, None, "OK, 1 field without an expiry: the old one has passed"), "some": (2, 1, 1, None, "OK, 2 fields without an expiry: the old ones have passed"), "all": (2, 0, 0, None, "OK, 2 fields without an expiry: the old ones have passed"),
+          "many": (700, 300, 9, None, "OK, 700 fields without an expiry: the old ones have passed"), "far": (2, 1, 0, 600_000, "OK, 2 fields without an expiry: the old ones have passed"), "both": (2, 1, 1, 300, "OK, the key and 2 fields without an expiry: the old ones have passed"),
+          "nothing": (1, 0, 0, 300, "OK, the key and 1 field without an expiry: the old ones have passed"), "key": (0, 2, 1, 300, LATE), "ahead": (0, 2, 1, 600_000, "OK"), "never": (0, 0, 2, None, "OK")}
+
+
+def fields(c, k):
+    """All of a hash, with the end of each field, and its own."""
+    h = c.call("HGETALL", k); v = dict(zip(h[::2], h[1::2])); return v, dict(zip(v, c.call("HPEXPIRETIME", k, "FIELDS", len(v), *v))) if v else {}, c.call("PEXPIRETIME", k)
+
+
+def back_to_fields():
+    with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
+        c, r = s.conn(), y.conn(); until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20); want = {}
+        for k, (late, far, ever, end, _) in HASHES.items():
+            names = {n: ["%s%d" % (n, i) for i in range(x)] for n, x in (("late", late), ("far", far), ("ever", ever))}; c.call("HSET", k, *(w for v in names.values() for n in v for w in (n, "the value of " + n)))
+            for n, ms in ("late", 300), ("far", 600_000):
+                if names[n]: eq(set(c.call("HPEXPIRE", k, ms, "FIELDS", len(names[n]), *names[n])), {1})
+            if end: c.call("PEXPIRE", k, end)
+            v, ends, own = fields(c, k); eq(len(v), late + far + ever); want[k] = v, {f: -1 if f.startswith(b"late") else x for f, x in ends.items()}, -1 if end == 300 else own
+        time.sleep(0.02); then = int(time.time() * 1000); named = {k: ids(c, k)[0] for k in HASHES}; looks = lambda c: {k: c.call("OBJECT", "ENCODING", k) for k in HASHES}; look = looks(c); time.sleep(0.35)
+        was = lambda c: {k: (len(c.call("ASOF", then, "HGETALL", k)), c.call("ASOF", then, "PEXPIRETIME", k)) for k in HASHES}; before = was(c); c.call("HSET", "some", "late0", "new", "more", 1); c.call("DEL", "far", "ahead"); c.call("SET", "one", "no hash")
+        for at in lambda k: then, named.get:
+            for k, x in HASHES.items(): eq((k, c.call("REVERT", k, at(k)), fields(c, k)), (k, x[-1], want[k]))
+        eq((was(c), before["nothing"][0], looks(c)), (before, 2, look))
+        # Going back to right after that is going back to just this, and nothing more needs to be said.
+        new = ids(c, "both")[0]; c.call("DEL", "both"); eq((c.call("REVERT", "both", new), fields(c, "both")), ("OK", want["both"]))
+        # So it is on a replica, and after a start from the log, from a snapshot and after going back.
+        every = lambda c: {k: fields(c, k) for k in HASHES}; d = digest(c); until(lambda: digest(r) == d); eq(every(r), want)
+        c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); c = s.conn(); eq((digest(c), every(c)), (d, want))
+        snapshot(c); c = again(s, *DEBUG); eq((digest(c), every(c)), (d, want))
+        t = some_time_later(); c.call("FLUSHALL"); s.stop(); run("rewind", "--to", int(t * 1000), "--dir", s.dir); s.start(); c = s.conn(); eq((digest(c), every(c)), (d, want))
+        # They can go again when somebody says so, and one that may do nothing else can bring them back.
+        c.call("ACL", "SETUSER", "u", "on", ">p", "~all", "+revert"); u = s.conn(); u.call("AUTH", "u", "p"); c.call("DEL", "all"); eq(u.call("REVERT", "all", then), HASHES["all"][-1]); eq(fields(c, "all"), want["all"]); fails(u.call("REVERT", "some", then), "NOPERM")
+        c.call("HPEXPIRE", "all", 1, "FIELDS", 2, "late0", "late1"); until(lambda: c.call("EXISTS", "all") == 0)
+
+
+def test_back_to_fields_whose_time_is_over():
+    """Those with an end of their own come back without it, too, and the answer says how many. The others keep theirs."""
+    back_to_fields()
+    os.environ["BLOODKV_ENCRYPTION_KEY"] = "ab" * 32
+    try: back_to_fields()
+    finally: del os.environ["BLOODKV_ENCRYPTION_KEY"]
+
+
+def test_back_to_a_lock_whose_time_is_over():
+    """Without an end nobody else would ever get it. So it stays away, whoever holds it now keeps it, and the log has nothing of it."""
+    over = "OK, but the lock is not back: its time has passed"
+    with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
+        c, r = s.conn(), y.conn(); until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20); info = lambda k="l": dict(zip(*[iter(c.call("LOCKINFO", k) or [])] * 2))
+        c.call("LOCK", "l", "ann", 100); c.call("LOCK", "far", "ann", 600_000); c.call("LOCK", "ever", "ann", 100); c.call("PERSIST", "ever"); end = c.call("PEXPIRETIME", "far"); then = int(some_time_later() * 1000); named = ids(c, "l")[0]; until(lambda: c.call("EXISTS", "l") == 0)
+        def nothing_happens(what):
+            was = digest(c), c.call("HISTORY", "l"), what()
+            for at in then, named: eq((c.call("REVERT", "l", at), (digest(c), c.call("HISTORY", "l"), what())), (over, was))
+        nothing_happens(lambda: c.call("EXISTS", "l"))
+        # Somebody else has it, then the same one again, then nobody, and the name is used for something else.
+        token = c.call("LOCK", "l", "ben", 600_000); nothing_happens(lambda: (info()[b"owner"], info()[b"token"], c.call("PEXPIRETIME", "l"))); eq((info()[b"owner"], info()[b"token"]), (b"ben", token))
+        eq(c.call("UNLOCK", "l", "ben"), 1); nothing_happens(lambda: c.call("EXISTS", "l")); token = c.call("LOCK", "l", "ann", 600_000); nothing_happens(lambda: info()[b"token"]); eq(info()[b"token"], token)
+        c.call("SET", "l", "words"); nothing_happens(lambda: c.call("GET", "l")); eq(c.call("GET", "l"), b"words")
+        # One that still has time, or that somebody had made to last, comes back as it was.
+        c.call("DEL", "ever"); c.call("UNLOCK", "far", "ann"); eq([c.call("REVERT", k, then) for k in ("far", "ever")], ["OK", "OK"]); eq([(info(k)[b"owner"], c.call("PEXPIRETIME", k), c.call("LOCK", k, "ben", 99)) for k in ("far", "ever")], [(b"ann", end, None), (b"ann", -1, None)])
+        d = digest(c); until(lambda: digest(r) == d); c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); eq(digest(s.conn()), d)
 
 
 if __name__ == "__main__":

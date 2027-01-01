@@ -11,7 +11,7 @@ BloodKV is young, and there is far more to do than one pair of hands can. Every 
 | **A machine I do not have** | Many cores: [measure it](https://github.com/qnoox/bloodkv/issues/14). Windows: [run it there](docs/install.md#windows), and `tests/windows.sh`. A Raspberry Pi, a NAS, a BSD: [how did it go](https://github.com/qnoox/bloodkv/issues/new?template=tried.yml)? |
 | **A favourite language** | An [example](examples) in it. A client library that [`tests/clients`](tests/clients) does not have yet. A binding on top of the [C library](docs/embedding.md): five functions, and the [one for Python](examples/embed/bloodkv.py) shows how |
 | **An evening** | [Good first issues](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22good+first+issue%22), or a command of Redis that you miss: [what is not there yet](docs/compatibility.md) |
-| **A weekend** | [Scripts that calculate faster](https://github.com/qnoox/bloodkv/issues/74), or one of the others that [ask for help](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22help+wanted%22) |
+| **A weekend** | One of the issues that [ask for help](https://github.com/qnoox/bloodkv/issues?q=is%3Aopen+label%3A%22help+wanted%22) |
 | **Experience with databases** | Try to make it lose data. Read [how it works](docs/internals.md) and tell me what is wrong with it. |
 
 Say in the issue that you are at it, so that nobody does the same. Something half finished is welcome: open it as a draft, and write where you are stuck.

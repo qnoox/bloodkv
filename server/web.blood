@@ -27,7 +27,7 @@ struct Ask {
 struct Fault { code: u64, msg: str }
 
 /// How an answer is put.
-@derive(Copy, Eq) enum Shape { Json, Many, Exec, Raw, Tool, Past, Meters }
+@derive(Copy, Eq) enum Shape { Json, Many, Exec, Raw, Tool, Part, Past, Meters }
 
 /// A request being worked on: the commands left to run, and the answer so far.
 pub struct Web {
@@ -144,31 +144,38 @@ fn read_head(d: [u8]) -> Ask fails { Fault } {
     a
 }
 
-/// Puts a chunked body together. Nothing while some of it is missing. `at` moves past the end.
-fn unchunk(d: [u8], mut at: u64, max: u64) -> Option<Vec<u8>> fails { Fault } {
-    let v = std.bytes.Bytes.new()
-    let p = at
+/// How much of a chunked body has been looked through: it comes in many pieces, and nothing is read twice.
+@derive(Copy) struct Chunks { at: u64, sum: u64 }
+
+/// Where the chunk at `p` has its data, and how much. Nothing while its first line is not all there.
+fn chunk_at(d: [u8], p: u64) -> Option<(u64, u64)> fails { Fault } {
+    let e = std.bytes.find(d, p, std.num.min(d.len(), p + 128), b"\r\n")
+    if e >= std.num.min(d.len(), p + 128) { if d.len() > p + 128 { fail Fault { code: 400, msg: "a chunk is broken" } }; return .None }
+    let n: u64 = 0
+    let i = p
+    while i < e && d[i] != ';' {
+        let c = d[i]
+        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+        if x == 255 || i - p > 8 { fail Fault { code: 400, msg: "a chunk is broken" } }
+        n = n * 16 + x.to_u64()
+        i += 1
+    }
+    if i == p { fail Fault { code: 400, msg: "a chunk is broken" } }
+    .Some((e + 2, n))
+}
+
+/// Puts a chunked body together, which begins at `at`. Nothing while some of it is missing. `at` moves past the end.
+fn unchunk(d: [u8], mut at: u64, max: u64, mut seen: Chunks) -> Option<Vec<u8>> fails { Fault } {
+    if seen.at < at { seen = Chunks { at, sum: 0 } }
+    let p = seen.at
     loop {
-        let e = std.bytes.find(d, p, std.num.min(d.len(), p + 128), b"\r\n")
-        if e >= std.num.min(d.len(), p + 128) { if d.len() > p + 128 { fail Fault { code: 400, msg: "a chunk is broken" } }; return .None }
-        let n: u64 = 0
-        let i = p
-        while i < e && d[i] != ';' {
-            let c = d[i]
-            let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
-            if x == 255 || i - p > 8 { fail Fault { code: 400, msg: "a chunk is broken" } }
-            n = n * 16 + x.to_u64()
-            i += 1
-        }
-        if i == p { fail Fault { code: 400, msg: "a chunk is broken" } }
-        p = e + 2
-        if n == 0 { break }
-        if v.len() + n > max { fail Fault { code: 413, msg: "the body is too large" } }
-        if d.len() < p + n + 2 { return .None }
-        v.push_bytes(d[p..p + n])
-        p += n
-        if d[p] != '\r' || d[p + 1] != '\n' { fail Fault { code: 400, msg: "a chunk is broken" } }
-        p += 2
+        let .Some((from, n)) = chunk_at(d, p)? else { return .None }
+        if n == 0 { p = from; break }
+        if seen.sum + n > max { fail Fault { code: 413, msg: "the body is too large" } }
+        if d.len() < from + n + 2 { return .None }
+        p = from + n + 2
+        if d[p - 2] != '\r' || d[p - 1] != '\n' { fail Fault { code: 400, msg: "a chunk is broken" } }
+        seen = Chunks { at: p, sum: seen.sum + n }
     }
     // Trailers, which nobody needs.
     let from = p
@@ -178,6 +185,13 @@ fn unchunk(d: [u8], mut at: u64, max: u64) -> Option<Vec<u8>> fails { Fault } {
         let done = e == p
         p = e + 2
         if done { break }
+    }
+    let v = std.bytes.Bytes.with_capacity(seen.sum)
+    let q = at
+    while q < seen.at {
+        let .Some((a, n)) = chunk_at(d, q)? else { break }
+        v.push_bytes(d[a..a + n])
+        q = a + n + 2
     }
     at = p
     .Some(std.bytes.Bytes.into_vec(move v))
@@ -435,6 +449,7 @@ pub fn Conn.web_reply(mut cn: Conn, r: [u8]) {
         }
         .Raw => { w.code = if r.starts_with(b"$-1") || r.starts_with(b"*-1") { 404 } else { error_code(r) }; to_raw(r, mut at, mut w.made) }
         .Tool => { let b = std.bytes.Bytes.new(); to_json(r, mut at, mut b, false, false); w.made = tool_result(w.id, b, r.len() > 0 && r[0] == '-') }
+        .Part => w.made = some_result(w.id, engine.Args { d: w.d, v: w.v }, r)
         .Past => w.made = past_result(w.id, r)
         .Meters => { w.code = error_code(r); if w.code == 200 { push_meters(r, mut w.made) } else { to_raw(r, mut at, mut w.made) } }
     }
@@ -527,6 +542,7 @@ fn take_request(srv: Server, mut cx: Cx, mut cn: Conn, d: [u8], mut at: u64) -> 
     if !cx.conf.http { cn.turn_away(Fault { code: 403, msg: "HTTP is turned off here; the http setting turns it on" }, "", false); return true }
     let cors = ""
     let head = false
+    let seen = std.mem.replace(mut cn.body, Chunks { at: 0, sum: 0 })
     try {
         let ask = read_head(d[0..end + 2])?
         head = ask.verb == "HEAD"
@@ -542,7 +558,8 @@ fn take_request(srv: Server, mut cx: Cx, mut cn: Conn, d: [u8], mut at: u64) -> 
         let body: Vec<u8> = []
         let next = from
         if ask.chunked {
-            match unchunk(d, mut next, cx.conf.query_max)? { .Some(b) => body = b.clone(), .None => { cn.nod(ask, d.len() == from); return false } }
+            let .Some(b) = unchunk(d, mut next, cx.conf.query_max, mut seen)? else { cn.body = seen; cn.nod(ask, d.len() == from); return false }
+            body = move b
         } else if ask.length is .Some(n) {
             if n > cx.conf.query_max { fail Fault { code: 413, msg: "the body is too large" } }
             if d.len() - from < n { cn.nod(ask, d.len() == from); return false }

@@ -1,10 +1,11 @@
 /// The language of `FT.SEARCH`: from its text to a tree.
 ///
 /// The language grew over time and has corners that no one would plan: `-a b` leaves out `a` and wants
-/// `b`, `-a b*` leaves out what has both. Such things come from how tightly each sign binds, so this
-/// is a parser that goes by the same table (`bind`): it puts operands and signs on a stack and closes
-/// what binds more tightly than what comes next. It does not call itself, so a query may be as deep as
-/// the stack is allowed to be.
+/// `b`, `-a b*` leaves out what has both. It all comes down to what a token means for the part in front
+/// of it: a word begins another part, `b*` goes on with the one that is open. `Cue` names these cases.
+/// So this is a parser with a stack of operands and of what waits for one, and before a token goes on
+/// it, `close` puts together all that is complete by then. It does not call itself, so a query may be
+/// as deep as the stack is allowed to be.
 namespace engine
 
 @derive(Copy, Eq) enum Lex {
@@ -299,24 +300,22 @@ fn param(p: [Param], name: [u8]) -> Vec<u8> fails { Bad } {
 
 struct Parser { toks: Vec<Tok>, at: u64, st: Vec<Stacked>, q: Query, fields: u64 }
 
-/// How tightly a token binds when it comes after an operand.
-fn bind(k: Lex) -> u64 {
+/// What a token that comes after an operand means for that.
+@derive(Copy, Eq) enum Cue {
+    Over   // the part ends here: with the query, with a bracket, or with what has no place here
+    Other  // `|`: what came so far is one choice
+    New    // a word, a field, a bracket or a sign: another part begins
+    About  // `=>`: something about the operand follows
+    More   // a number, an affix, a fuzzy word or a parameter: the part goes on
+}
+
+fn cue(k: Lex) -> Cue {
     match k {
-        .Or => 17
-        .IsMissing => 19
-        .Mod => 20
-        .Exact => 24
-        .Term | .As => 25
-        .Lp => 27
-        .Minus | .Tilde => 29
-        .Arrow => 32
-        .Number => 37
-        .Size => 38
-        .Prefix | .Suffix | .Infix => 43
-        .Percent => 44
-        .Attr => 45
-        .Wild => 46
-        _ => 0
+        .Or => .Other
+        .Term | .As | .Exact | .IsMissing | .Mod | .Lp | .Minus | .Tilde => .New
+        .Arrow => .About
+        .Number | .Size | .Prefix | .Suffix | .Infix | .Wild | .Percent | .Attr => .More
+        _ => .Over
     }
 }
 
@@ -364,7 +363,11 @@ fn Parser.affix(mut p: Parser, q: [u8], t: Tok) -> u32 fails { Bad } {
     i
 }
 
-/// Joins two operands. One that is such a group already takes the other in.
+/// Makes one group of two operands. A group of this kind that is there already only grows: `a b c` are
+/// three next to each other, and `$$slop` and `$$inorder` are about all of them, not about a pair in a
+/// pair. Where it is the second that grows, the first comes last in it. A text in quotes and a group that
+/// has a field of its own stay as they are, since another word in them would be held to the same. Words
+/// that are never looked for leave no operand, and then the other one is all there is.
 fn Parser.join(mut p: Parser, kind: QKind, a: u32, b: u32) -> u32 fails { Bad } {
     if a == NO_NODE { return b }
     if b == NO_NODE { return a }
@@ -386,42 +389,57 @@ fn Query.narrow(mut q: Query, root: u32, mask: u64) {
     }
 }
 
-/// Closes everything on the stack that binds more tightly than what comes next.
-fn Parser.close(mut p: Parser, q: [u8], k: Lex) fails { Bad } {
-    let next = bind(k)
-    loop {
-        let n = p.st.len()
-        if n < 2 { return }
-        let top = p.st[n - 1]
-        let under = p.st[n - 2]
-        let tight: u64 = match under.what { .Text | .Expr => 30, .Or => 17, .Minus | .Tilde => 29, .Field => 33, .Open => 0 }
-        // Words after a `|` that has a field somewhere in front of it go together first, with all that follows.
-        if under.what == .Or && k == .Or && (top.what == .Text || top.tok > 0) && p.st[n - 3].what == .Expr && p.st[n - 3].tok > 0 { return }
-        // After `a|b|` only words may come, up to the next field.
-        if tight == 0 || (next > tight && !(under.what == .Or && under.tok > 0 && k == .Mod)) { return }
-        let r = Stacked { what: top.what, node: top.node, mask: 0, tok: 0 }
-        let drop: u64 = 2
-        match under.what {
-            .Text | .Expr => { r.node = p.join(.And, under.node, top.node)?; if under.what == .Expr { r.what = .Expr } }
-            .Or => {
-                let left = p.st[n - 3]
-                r.node = p.join(.Or, left.node, top.node)?
-                if left.what == .Expr { r.what = .Expr }
-                r.tok = 1
-                if under.tok > 0 { p.fields -= 1 }
-                drop = 3
-            }
-            .Minus => if top.node != NO_NODE {
-                if p.q.nodes[top.node.to_u64()].kind == .Not { r.node = p.q.nodes[top.node.to_u64()].kids[0] }
-                else { let x = QNode.new(.Not); x.kids = [top.node]; r.node = p.add(move x)? }
-            }
-            .Tilde => if top.node != NO_NODE { let x = QNode.new(.Maybe); x.kids = [top.node]; r.node = p.add(move x)? }
-            .Field => { if under.tok > 0 { fail misfit(q, p.toks[under.tok.to_u64() - 1], "Expected a TEXT field") }; p.q.narrow(top.node, under.mask); r.what = .Expr; p.fields -= 1 }
-            .Open => {}
+/// Whether what waits below the operand on top gets nothing more, now that `k` comes.
+fn Parser.complete(p: Parser, k: Lex) -> bool {
+    let n = p.st.len()
+    if n < 2 { return false }
+    let under = p.st[n - 2]
+    let next = cue(k)
+    match under.what {
+        .Open => false // until its bracket comes, and that is not for here
+        .Field => next != .More
+        .Minus | .Tilde | .Text | .Expr => next != .More && next != .About
+        .Or => match next {
+            .Over => true
+            // Words after a `|` that has a field somewhere in front of it go together first, with all that follows.
+            .Other => !((p.st[n - 1].what == .Text || p.st[n - 1].tok > 0) && p.st[n - 3].what == .Expr && p.st[n - 3].tok > 0)
+            // After `a|b|` only words may come, up to the next field.
+            .New => k == .Mod && under.tok > 0
+            _ => false
         }
-        p.st.truncate(n - drop)
-        p.st.push(r)
     }
+}
+
+/// Puts together what is complete on the stack before `k` goes on it.
+fn Parser.close(mut p: Parser, q: [u8], k: Lex) fails { Bad } { while p.complete(k) { p.hand_over(q)? } }
+
+/// Gives the operand on top to what waits for it. Both are one operand then.
+fn Parser.hand_over(mut p: Parser, q: [u8]) fails { Bad } {
+    let n = p.st.len()
+    let top = p.st[n - 1]
+    let under = p.st[n - 2]
+    let r = Stacked { what: top.what, node: top.node, mask: 0, tok: 0 }
+    let keep = n - 2
+    match under.what {
+        .Text | .Expr => { r.node = p.join(.And, under.node, top.node)?; if under.what == .Expr { r.what = .Expr } }
+        .Or => {
+            keep = n - 3
+            let left = p.st[keep]
+            r.node = p.join(.Or, left.node, top.node)?
+            if left.what == .Expr { r.what = .Expr }
+            r.tok = 1
+            if under.tok > 0 { p.fields -= 1 }
+        }
+        .Minus => if top.node != NO_NODE {
+            if p.q.nodes[top.node.to_u64()].kind == .Not { r.node = p.q.nodes[top.node.to_u64()].kids[0] }
+            else { let x = QNode.new(.Not); x.kids = [top.node]; r.node = p.add(move x)? }
+        }
+        .Tilde => if top.node != NO_NODE { let x = QNode.new(.Maybe); x.kids = [top.node]; r.node = p.add(move x)? }
+        .Field => { if under.tok > 0 { fail misfit(q, p.toks[under.tok.to_u64() - 1], "Expected a TEXT field") }; p.q.narrow(top.node, under.mask); r.what = .Expr; p.fields -= 1 }
+        .Open => {}
+    }
+    p.st.truncate(keep)
+    p.st.push(r)
 }
 
 fn Parser.push(mut p: Parser, what: Held, node: u32) fails { Bad } {

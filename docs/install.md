@@ -51,13 +51,13 @@ sudo systemctl enable --now bloodkv
 
 It then runs as a service under an account of its own, on `127.0.0.1:6379`. Its settings are in `/etc/bloodkv/bloodkv.conf` and its data in `/var/lib/bloodkv`, which stays there when the package goes.
 
-**With pip**, from the release page, because it is not on PyPI yet. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs. On ARM the name ends with `aarch64`, on a Mac with `macosx_15_0_arm64`:
+**With pip**, for Linux with glibc 2.27 or newer, and for macOS 15 on Apple Silicon. That brings `bloodkv`, the server with all its tools, and [the library](embedding.md) for Python programs:
 
 ```sh
-pip install https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1-py3-none-manylinux_2_27_x86_64.whl
+pip install bloodkv
 ```
 
-**Inside a JavaScript program**, on any system: `npm install https://github.com/qnoox/bloodkv/releases/download/v0.1.1/bloodkv-0.1.1.tgz`. [What that is](embedding.md)
+**Inside a JavaScript program**, on any system: `npm install bloodkv`. [What that is](embedding.md)
 
 ## Mac
 
