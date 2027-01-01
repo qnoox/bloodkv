@@ -709,6 +709,10 @@ def test_back_to_a_key_whose_time_is_over():
         some, none = "OK, 1 field without an expiry: the old one has passed", "OK, but the lock is not back: its time has passed"
         eq([w.get("/revert/%s/%d" % (k, t)) for k in "hl"], [(200, {"result": some}), (200, {"result": none})]); eq(w.get("/hgetall/h")[1], {"result": ["f", "1", "g", "2"]} if c.call("HKEYS", "h")[0] == b"f" else {"result": ["g", "2", "f", "1"]})
         eq([(x["isError"], [y["text"] for y in x["content"]]) for x in map(undo, "hl")], [(False, [some]), (False, [none])]); eq(c.call("EXISTS", "l"), 0)
+        # Nor does it leave somebody who has it now. That is an error.
+        c.call("LOCK", "l", "ann", 600_000); time.sleep(0.02); t = int(time.time() * 1000); c.call("UNLOCK", "l", "ann"); mine = c.call("LOCK", "l", "ben", 600_000)
+        held = "ERR somebody holds this lock now, and REVERT does not take it from them: wait until they release it or its time is over"
+        eq((w.get("/revert/l/%d" % t), w.post("/pipeline", [["REVERT", "l", t]])), ((400, {"error": held}), (200, [{"error": held}]))); x = undo("l"); eq((x["isError"], json.loads(x["content"][0]["text"])), (True, {"error": held})); eq(c.call("LOCKINFO", "l")[3], mine)
 
 
 def test_many_at_once():

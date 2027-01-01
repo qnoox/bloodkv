@@ -102,6 +102,10 @@ const apart = {
     for (const k of ["hash", "two"]) await cmd("HSET", k, "new", "3"); await cmd("LOCK", "door", "ben", "600000"); await p.reload(); await p.locator('[data-key="door"]').waitFor();
     for (const [k, n, said, there, also] of [["hash", 2, "It is back, 2 fields without an expiry: the old ones have passed.", /f\s+1[^]*g\s+2/, "fields come back without theirs"], ["two", 2, "It is back, the key and 2 fields without an expiry: the old ones have passed.", /f\s+1[^]*g\s+2/, "both at once"],
       ["door", 2, "The lock is not back: its time has passed.", /ben/, "a lock stays with whoever has it"]]) { await p.click(`[data-key="${k}"]`); await seen("#view h1", k); await back(n); await seen("#view .back", said); eq([await p.locator("#view .back").innerText(), there.test(await p.locator("#view").innerText())], [said, true], also); }
+    // One that somebody holds now is not taken away, and the page says why.
+    await cmd("LOCK", "gate", "ann", "600000"); await cmd("UNLOCK", "gate", "ann"); await cmd("LOCK", "gate", "ben", "600000"); await p.reload(); await p.click('[data-key="gate"]'); await seen("#view td", "ben");
+    await p.locator(".past li button").nth(3).click(); await seen("#view td", "ann"); await p.click("text=Bring this back"); await seen("#trouble", "somebody holds this lock now, and REVERT does not take it from them: wait until they release it or its time is over");
+    eq([(await cmd("LOCKINFO", "gate")).result[1], await p.locator(".then").count()], ["ben", 1], "nothing has changed, and the page is still at that moment"); await p.click("text=Back to now"); await seen("#view td", "ben"); eq(await p.locator("#trouble").isVisible(), false, "and the red line goes");
   },
 
   /** Tables and sets of vectors: what is in them, now and in the past, and what their timeline says. */

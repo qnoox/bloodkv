@@ -57,6 +57,8 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await ask("SET late x PX 50", /^OK$/); await page.waitForTimeout(60); await ask("EXISTS late", /0$/);
     await ask("REVERT late " + (Date.now() - 1e7), /^OK$/); const made = await page.evaluate(async () => String((await run("HISTORY", "late", "WITHIDS"))[0][0]));
     await ask("REVERT late " + made, /^OK, without an expiry: the old one has passed$/); await ask("TTL late", /-1$/); await ask("DEL late", /1$/);
+    await ask("LOCK door ann 600000", /\d$/); const anns = await page.evaluate(async () => String((await run("HISTORY", "door", "WITHIDS"))[0][0])); await ask("UNLOCK door ann", /1$/); await ask("LOCK door ben 600000", /\d$/);
+    await ask("REVERT door " + anns, /^\(error\) ERR somebody holds this lock now, and REVERT does not take it from them/); await ask("DEL door", /1$/);
     await ask("SET mine 1", /^OK$/);
     await ask("NONSENSE", /unknown command/);
     await ask("HELP hget", /^HGET key field\n/);
