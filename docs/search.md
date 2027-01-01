@@ -117,17 +117,24 @@ All keys are spread over 64 shards, so that threads seldom wait for each other. 
 
 | `--shards` | `FT.SEARCH`, 10 nearest | `FT.HYBRID` | The true nearest among them | New documents from 4 clients | A `SET` while 2 clients add documents |
 |---|---|---|---|---|---|
-| 64 | 12.5 ms | 12.6 ms | 99.8 % | 2,700 a second | 0.07 ms |
-| 16 | 3.6 ms | 3.8 ms | 99.7 % | 1,600 a second | 0.3 ms |
-| 8 | 1.8 ms | 2.0 ms | 99.2 % | 1,000 a second | 0.3 ms |
-| 4 | 1.1 ms | 1.4 ms | 99.1 % | 800 a second | 1.3 ms |
-| 1 | 0.4 ms | 0.6 ms | 94.5 % | 450 a second | 4.4 ms |
+| 64 | 10.0 ms | 10.5 ms | 99 % | 6,000 a second | 0.05 ms |
+| 16 | 2.7 ms | 2.9 ms | 99 % | 3,100 a second | 0.2 ms |
+| 8 | 1.5 ms | 1.7 ms | 98 % | 2,500 a second | 0.4 ms |
+| 4 | 0.9 ms | 1.2 ms | 97 % | 1,300 a second | 0.9 ms |
+| 1 | 0.4 ms | 0.6 ms | 87 % | 530 a second | 3.7 ms |
+| Redis 8.12.2 | 0.4 ms | 1.9 ms | 86 % | 4,000 a second | 0.4 ms |
+
+The documents are made up, 100,000 with 768 numbers, eight words and a number each. They lie in a thousand groups of about a hundred; two of the same group are alike to 0.67 as `COSINE` counts it, and two of different ones not at all. New documents are counted from the first to the last, `EF_RUNTIME` is 10.
+
+This table had other documents up to version 0.1.1, whose vectors went in only 32 independent directions. They are easier to search, so more was found in them: 99.8 % with 64 shards, 99.1 % with 4 and 94.5 % with one. Both versions find the same in the same documents.
 
 **It costs speed of writing.** A new vector takes longer to get into a larger index, and whoever wants a key of the same shard waits for that. Without any vectors, `SET` and `GET` are as fast as ever one at a time, but 32 at a time `SET` went from 3.0 to 2.1 million a second with 4 shards, and to 1 million with one. So where much is written, leave it at 64.
 
-**It finds a little less,** as fewer vectors are looked at. A higher `EF_RUNTIME`, which is 10 unless you say otherwise, makes up for that: with 4 shards and 20, it was 99.9 % in 1.6 ms. How much is missing depends on the vectors. Here they were made up, 100,000 of 768 numbers in a thousand groups. The worst case is pure noise, where all are about as far: of 128 numbers each, 64 shards found 66 % in 4.9 ms, 4 shards only 14 %, and 75 % in 3.6 ms with `EF_RUNTIME 160`. All this was measured on a virtual machine with 4 cores, which others used as well.
+**It finds a little less,** as fewer vectors are looked at. A higher `EF_RUNTIME`, which is 10 unless you say otherwise, makes up for that: with 4 shards and 20, it was 99.8 % in 1.3 ms. How much is missing depends on the vectors. The worst case is pure noise, where all are about as far: of 100,000 with 128 numbers each, 64 shards found 65 % in 3.0 ms, 4 shards only 15 %, and 78 % in 2.7 ms with `EF_RUNTIME 160`.
 
-**A high `EF_RUNTIME` costs time, but no more than looking at all.** From where the way through the graph would take longer than that, every vector is looked at, and none is missed. With 40,000 vectors of 128 numbers each, pure noise, in 4 shards, 10 took 0.3 ms, 100 took 1.3 ms, 250 took 2.4 ms, and everything from 300 on 2.5 ms. With as many of 768 numbers each, which lay in groups, 10 took 0.8 ms, 200 took 5.2 ms, and everything from 400 on about 10 ms. So with `M 16` the turn comes at some 30 vectors in a shard for each one of `EF_RUNTIME`, and earlier with a filter, which leaves fewer. Only when a filter leaves none but vectors far away from the one asked for can it take up to twice as long, as both ways are tried.
+**A high `EF_RUNTIME` costs time, but no more than looking at all.** From where the way through the graph would take longer than that, every vector is looked at, and none is missed. With 40,000 vectors of 128 numbers each, pure noise, in 4 shards, 10 took 0.3 ms, 100 took 1.3 ms, 250 took 2.4 ms, and everything from 300 on 2.5 ms. With as many of 768 numbers each, which lay in groups, 10 took 0.8 ms, 200 took 5.2 ms, and everything from 400 on about 10 ms. So with `M 16` the turn comes at some 30 vectors in a shard for each one of `EF_RUNTIME`, and earlier with a filter, which leaves fewer. Only when a filter leaves none but vectors far away from the one asked for can it take up to three times as long, as both ways are tried.
+
+**Redis is faster at plain vector search,** as long as there is more than one shard. The last row of the table is Redis 8.12.2 with its own search module, asked in turn with BloodKV on the same machine, with the same documents and the same index. Four clients added them and one asked, each one thing at a time, and neither server wrote to the disk. With `EF_RUNTIME 20`, Redis found 98 % in 0.7 ms; here it was 99.8 % in 1.3 ms with 4 shards, and 97 % in 0.5 ms with one, which takes new documents seven times as slowly as Redis. Redis puts vectors into its graph in the background, so the time until the last one was in counts. Words and vectors together, `FT.HYBRID`, are faster here with up to 8 shards. All this was measured on a virtual machine with 4 cores, which others used as well.
 
 ## Good to know
 
