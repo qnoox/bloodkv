@@ -38,6 +38,34 @@ A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:
 
 The dashboard shows the same as a timeline next to each key, and agents get it through MCP as the tools `key_history` and `undo`.
 
+## A key that has run out
+
+`REVERT` brings it back with its value. Its old end has passed, so with that it would be gone again at once. It comes back without one, and the answer says so:
+
+```
+> SET code 4711 PX 300
+OK
+> GET code
+(nil)
+> HISTORY code WITHIDS
+1) 1) "1798834481848-0"
+   2) 1) "SET"
+      2) "code"
+      3) "4711"
+      4) "PX"
+      5) "300"
+> REVERT code 1798834481848-0
+OK, without an expiry: the old one has passed
+> GET code
+"4711"
+> TTL code
+(integer) -1
+```
+
+From then on the key stays until you delete it or give it a new end, with `EXPIRE code 60`. The dashboard says it above the value, and agents get the same words from `undo`.
+
+When the old end is still to come, the key gets it back, and the answer is `OK`. So a program that wants to know whether it worked looks at how the answer begins.
+
 ## Two changes in one millisecond
 
 A program that changes a key twice in a row does both in the same millisecond, so the time does not tell them apart. `WITHIDS` gives each change a name of its own, like the id of a stream entry: the time, and a number.

@@ -584,6 +584,20 @@ def test_agents_get_the_beginning_of_what_is_long():
         r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "key_history", "arguments": {"key": "page"}}})[1]["result"]; eq((r["isError"], "appendonly" in r["content"][0]["text"], len(r["content"])), (True, True, 1))
 
 
+def test_back_to_a_key_whose_time_is_over():
+    """It comes back without its old end. Programs and agents are told."""
+    with Server() as s:
+        w, c, said = Web(s.port), s.conn(), "OK, without an expiry: the old one has passed"
+        for k in "abcdef": c.call("SET", k, "v", "PX", 100)
+        c.call("SET", "far", "v", "EX", 600); time.sleep(0.03); t = int(time.time() * 1000); until(lambda: c.call("EXISTS", *"abcdef") == 0)
+        undo = lambda k: w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "undo", "arguments": {"key": k, "when": str(t)}}})[1]["result"]
+        eq(w.get("/revert/a/%d" % t), (200, {"result": said})); eq(w.post("/", ["REVERT", "b", t]), (200, {"result": said})); eq(w.ask("GET", "/revert/c/%d" % t, Accept="text/plain"), (200, said.encode()))
+        eq(w.post("/pipeline", [["REVERT", "d", t], ["TTL", "d"], ["REVERT", "far", t]]), (200, [{"result": said}, {"result": -1}, {"result": "OK"}]))
+        eq(w.get("/revert/e/%d" % t, Upstash_Encoding="base64"), (200, {"result": base64.b64encode(said.encode()).decode()}))
+        eq([(x["isError"], [y["text"] for y in x["content"]]) for x in map(undo, ("f", "far", "none"))], [(False, [said]), (False, ["OK"]), (False, ["OK"])])
+        eq((c.call("MGET", *"abcdef"), {c.call("TTL", k) for k in "abcdef"}), ([b"v"] * 6, {-1}))
+
+
 def test_many_at_once():
     with Server() as s:
         bad = []

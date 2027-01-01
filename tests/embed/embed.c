@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "bloodkv.h"
 
 #define TEXT(s) (const uint8_t *)(s), strlen(s)
@@ -73,6 +74,15 @@ int main(int argc, char **argv) {
     CHECK(bkv_sync(db) == 0 && bkv_close(db) == 0);
     db = bkv_open(TEXT(argv[1]), 1, &rest);
     CHECK(db && !strcmp(ask("GET kept\r\n"), "$3\r\nyes\r\n") && bkv_close(db) == 0);
+    /* a key whose time is over comes back without an end, and the answer says so */
+    snprintf((char *)out, sizeof out, "%s/late", argv[1]);
+    db = bkv_open(TEXT((char *)out), 0, &rest);
+    CHECK(db && !strcmp(ask("SET a x PX 30\r\n"), "+OK\r\n"));
+    usleep(60000);
+    CHECK(!strcmp(ask("EXISTS a\r\n"), ":0\r\n"));
+    const char *id = strchr(strchr(ask("HISTORY a WITHIDS\r\n"), '$') + 1, '\n') + 1;
+    snprintf((char *)out, sizeof out, "REVERT a %.*s\r\nPTTL a\r\nGET a\r\n", (int)strcspn(id, "\r"), id);
+    CHECK(!strcmp(ask((char *)out), "+OK, without an expiry: the old one has passed\r\n:-1\r\n$1\r\nx\r\n") && bkv_close(db) == 0);
     /* a folder in a file */
     snprintf((char *)out, sizeof out, "%s/lock/folder", argv[1]);
     CHECK(!bkv_open(TEXT((char *)out), 0, &rest) && bkv_take(rest, out, sizeof out) > 0);
