@@ -32,7 +32,10 @@ export async function ask(serve, source, query, params, { files = {}, asOf, time
     const p = m.blood_alloc(bytes.length, 16) >>> 0;
     if (!p) throw new BloodError("out of memory");
     new Uint8Array(m.memory.buffer, p, bytes.length).set(bytes);
-    try { return f(p, bytes.length); } finally { m.blood_free(p, bytes.length); }
+    // Not after an error, whose reason would get lost: the module answers nothing any more then.
+    const r = f(p, bytes.length);
+    m.blood_free(p, bytes.length);
+    return r;
   };
   const collect = (n) => {
     if (!n) return new Uint8Array(0);

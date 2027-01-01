@@ -3,7 +3,13 @@ namespace desk
 
 /// What is known by a number. Files are opened for each read and closed again: that is a small part of what a large
 /// read takes, several threads can do it at once, and nothing is left open.
-pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>>, m: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>, logs: std.sync.Shared<std.sync.Mutex<Vec<Log>>> }
+pub struct Drawer { v: std.sync.Shared<std.sync.Mutex<Vec<Paper>>>, m: std.sync.Shared<std.sync.Mutex<Vec<std.bytes.Bytes>>>, logs: std.sync.Shared<std.sync.Mutex<Vec<Log>>>, open: std.sync.Shared<std.sync.Mutex<Vec<Held>>> }
+
+/// File `file` while it is being changed where it is: open and locked.
+linear struct Held { file: u64, fd: std.sync.Shared<std.os.Fd> }
+
+/// At the end of a program. Statements let go of their files themselves, see `Room.tidy`.
+fn Held.forget(move h: Held) { let Held { file: _, fd } = move h; std.sync.Shared.release_with(move fd) { move x => let _ = std.os.into_raw(move x) } }
 
 struct Paper {
     path: str
@@ -14,7 +20,7 @@ struct Paper {
     far: bool = false // `path` is an address
     mem: Option<u64> = .None    // it is only here, in `m`
     held: Option<u64> = .None   // or a part of a table in a server
-    edit: Option<i32> = .None   // it is being changed where it is, and this is it: open and locked
+    edit: bool = false // it is being changed where it is, and is in `open`
     grows: bool = false         // a log: what is there stays, and more comes behind it
     lite: bool = false          // SQLite: other programs may be writing to it
     count: u32 = 0              // its changes
@@ -26,9 +32,9 @@ struct Paper {
 /// The log beside an SQLite file.
 struct Log { paper: Paper, l: tables.LiteLog }
 
-pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]), m: std.sync.Shared.new_mutex([]), logs: std.sync.Shared.new_mutex([]) } }
-pub fn Drawer.close(move d: Drawer) { let Drawer { v, m, logs } = move d; std.sync.Shared.release_mutex(move v); std.sync.Shared.release_mutex(move m); std.sync.Shared.release_mutex(move logs) }
-pub fn Drawer.share(d: Drawer) -> Drawer { Drawer { v: d.v.share(), m: d.m.share(), logs: d.logs.share() } }
+pub fn Drawer.new() -> Drawer { Drawer { v: std.sync.Shared.new_mutex([]), m: std.sync.Shared.new_mutex([]), logs: std.sync.Shared.new_mutex([]), open: std.sync.Shared.new_mutex(Vec.new_linear()) } }
+pub fn Drawer.close(move d: Drawer) { let Drawer { v, m, logs, open } = move d; std.sync.Shared.release_mutex(move v); std.sync.Shared.release_mutex(move m); std.sync.Shared.release_mutex(move logs); std.sync.Shared.release_mutex_with(move open) { move x => x.drain_with { move h => h.forget() } } }
+pub fn Drawer.share(d: Drawer) -> Drawer { Drawer { v: d.v.share(), m: d.m.share(), logs: d.logs.share(), open: d.open.share() } }
 
 /// Lays bytes ready as a file, or a part of a table that the server has.
 fn Drawer.lay(d: Drawer, held: Option<u64>, len: u64, move b: Vec<u8>) -> u64 {
@@ -254,12 +260,12 @@ pub layer tables.Files.Disk(d: Drawer): tables.Files needs { std.sys.Fs, Far } {
         if p.mem is .Some(i) { std.sync.Shared.with_mutex(d.m) { mut m => if at < m[i].len() { out.push_bytes(m[i].view_range(at, std.num.min(at.saturating_add(n), m[i].len()))) } }; return }
         if p.held is .Some(i) { if at < p.size { Far.held(i, at, std.num.min(n, p.size - at), mut out)? }; return }
         // Nobody else can change it now, and we leave alone what is there.
-        if p.edit is .Some(raw) { return try { with_fd(raw) { fd => try { let left = n; while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
+        if p.edit { return try { d.with_fd(file) { fd => try { let left = n; while left > 0 { let k = std.sys.Fs.read_at(fd, at + n - left, left, mut out)?; if k == 0 { break }; left -= k } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
         if p.log is .Some(i) { d.fetch_logged(p, i, at, n, mut out)? } else { d.fetch(p, at, n, mut out)? }
     }
     fn write(file: u64, at: u64, data: [u8]) fails { tables.Trouble } {
         let p = d.look(file)?
-        if p.edit is .Some(raw) { return try { with_fd(raw) { fd => try { let i: u64 = 0; while i < data.len() { i += std.sys.Fs.write_at(fd, at + i, data[i..data.len()])? } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
+        if p.edit { return try { d.with_fd(file) { fd => try { let i: u64 = 0; while i < data.len() { i += std.sys.Fs.write_at(fd, at + i, data[i..data.len()])? } } }? } catch { std.sys.IoError { kind, path } => fail tables.Trouble { msg: told(std.sys.IoError { kind, path }) } } }
         if !p.own { fail tables.Trouble { msg: "${p.path} is only open for reading" } }
         if p.mem is .Some(i) { d.write_mem(i, at, data); std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = std.num.max(v[file].size, at + data.len()) }; return }
         try {

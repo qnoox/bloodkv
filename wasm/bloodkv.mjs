@@ -38,7 +38,10 @@ export async function open(options = {}) {
     const p = m.blood_alloc(bytes.length, 16) >>> 0;
     if (!p) throw new BloodError("out of memory");
     new Uint8Array(m.memory.buffer, p, bytes.length).set(bytes);
-    try { return f(p, bytes.length); } finally { m.blood_free(p, bytes.length); }
+    // Not after an error: when memory ran out, the module answers nothing any more, and the reason would get lost.
+    const r = f(p, bytes.length);
+    m.blood_free(p, bytes.length);
+    return r;
   };
   const collect = (n) => {
     if (!n) return new Uint8Array(0);
@@ -51,7 +54,11 @@ export async function open(options = {}) {
   };
   let h = lend(crypto.getRandomValues(new Uint8Array(16)), (p, n) => m.bkv_open(p, n)), closed = false;
   const alive = () => { if (closed) throw new BloodError("the database is closed"); };
-  const end = () => { closed = true; m.bkv_close(h, Date.now()); h = 0n; };
+  const end = () => {
+    closed = true;
+    try { m.bkv_close(h, Date.now()); } catch { /* it gave up before, and whoever closes it wants to open it again */ }
+    h = 0n;
+  };
 
   // ---- what is kept ----
 

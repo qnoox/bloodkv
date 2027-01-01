@@ -2,7 +2,7 @@
 """The command line: cli, bench, check, rewind and export."""
 import os, pty, random, re, select, shutil, signal, subprocess, sys, tempfile, time
 import rig
-from rig import BIN, Server, eq, main, until
+from rig import BIN, Server, eq, freeze, main, until
 
 
 def run(*args, data=None, code=0, env=None):
@@ -154,7 +154,7 @@ def test_each_line_of_a_log_file_begins_with_the_time():
         for s in (a, b, c):
             if not s: continue
             s.client().call("REPLICAOF", "127.0.0.1", gone)
-            until(lambda: str(gone) in (open(file).read() if s is a else s.output()))
+            until(lambda: "cannot follow" in (open(file).read() if s is a else s.output()))
             s.client().call("REPLICAOF", "NO", "ONE")
             eq(s.stop(), 0)
         v = rig.dated(file, since)
@@ -208,7 +208,7 @@ def test_is_it_alive():
         with Server(*args) as s:
             eq(run("cli", "-p", s.port, "--alive"), b"")
             eq(run("cli", "-p", s.port, "-a", "wrong", "--alive"), b"")
-            os.kill(s.p.pid, signal.SIGSTOP)
+            freeze(s.p)
             try:
                 subprocess.run([BIN, "cli", "-p", str(s.port), "--alive"], capture_output=True, timeout=1)
                 raise AssertionError("it stands still, and was said to be alive")
