@@ -440,7 +440,7 @@ Made by `tools/gen_docs.py` from the tables the server itself is built from. `CO
 
 | Command | What it does |
 |---|---|
-| **HISTORY** key [COUNT n] [SINCE time] [WITHIDS] 🩸 | Returns the changes made to a key, newest first, each with its time or, WITHIDS, its id. |
+| **HISTORY** key [COUNT n] [SINCE time] [WITHIDS] [PREVIEW bytes] 🩸 | Returns the changes made to a key, newest first, each with its time or, WITHIDS, its id. PREVIEW shortens long values and tells how long they are. |
 | **ASOF** time command key [argument ...] 🩸 | Answers a reading command as it would have been answered back then. A time is -5m, -2h, 2026-01-31T12:00:00Z, Unix seconds or the id of a change. |
 | **REVERT** key time 🩸 | Puts a key back to what it was at a time or right after a change. The change is part of its history like any other. |
 

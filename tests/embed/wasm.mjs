@@ -43,6 +43,7 @@ await rejects(open(new Uint8Array(3)));
   db("SET", "price", 10); await pause(20); const then = Date.now(); await pause(20);
   db("SET", "price", 99); db.atomic([["DEL", "price"], ["SET", "other", 1]]);
   eq(db("HISTORY", "price").map(([, c]) => c.join(" ")), ["DEL price", "SET price 99", "SET price 10"]);
+  eq(db("HISTORY", "price", "PREVIEW", 1).map(([, c, n]) => [c, n]), [[["DEL", "p"], [3, 5]], [["SET", "p", "9"], [3, 5, 2]], [["SET", "p", "1"], [3, 5, 2]]]);
   eq(db("ASOF", then, "GET", "price"), "10"); eq(db("GET", "price"), null);
   db("REVERT", "price", then); eq(db("GET", "price"), "10");
   // Here the clock knows only milliseconds, so many changes share one. Each has a name.

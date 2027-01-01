@@ -225,5 +225,26 @@ def test_what_a_user_may_not_read():
         c.call("ACL", "SETUSER", "shop", "%R~secret:*", "%R~drop:*"); eq(seen("shop:m"), whole("shop:m")); eq(seen("shop:e"), whole("shop:e"))
 
 
+def test_a_preview():
+    """Long values come shortened, and one can tell. What the past is asked for stays whole."""
+    with Server() as s:
+        c = s.conn(); n = 300_000; big = [os.urandom(n) for _ in range(20)]
+        for v in big: c.call("SET", "k", v)
+        c.call("SET", "k", "short"); h = c.call("HISTORY", "k", "COUNT", 50, "WITHIDS"); eq([len(x) for x in h], [2] * 21)
+        # The same changes, the newest first, with the first bytes of each word and how long it was. The command stays whole.
+        short = lambda w, m: [w[0], *(x[:m] for x in w[1:])]
+        for m in (0, 1, 10, n - 1, n, 2**62): eq(c.call("HISTORY", "k", "COUNT", 50, "WITHIDS", "PREVIEW", m), [[i, short(w, m), [len(x) for x in w]] for i, w in h])
+        eq(c.call("HISTORY", "k", "preview", 3, "COUNT", 2, "SINCE", h[1][0]), [[int(i.split(b"-")[0]), short(w, 3), [len(x) for x in w]] for i, w in h[:2]])
+        eq(c.call("HISTORY", "none", "PREVIEW", 3), [])
+        for bad, why in (("PREVIEW",), "syntax error"), (("PREVIEW", "x"), "value is not an integer"), (("PREVIEW", -1), "value is not an integer"), (("PREVIEW", 1, 2), "syntax error"), (("COUNT", "PREVIEW", 1), "value is not an integer"):
+            fails(c.call("HISTORY", "k", *bad), "ERR " + why)
+        first = c.call("HISTORY", "k", "COUNT", 50, "WITHIDS", "PREVIEW", 1)[-1][0]
+        eq((c.call("ASOF", first, "GET", "k") == big[0], c.call("REVERT", "k", first), c.call("GET", "k") == big[0]), (True, "OK", True))
+        # Names that are longer than that are still told apart.
+        a, b = "shop:" + "a" * 50, "secret:" + "b" * 50; c.call("MSET", a, "1234567890", b, "hidden")
+        c.call("ACL", "SETUSER", "shop", "on", ">pw", "~shop:*", "+@all"); u = s.conn(); eq(u.call("AUTH", "shop", "pw"), "OK")
+        eq(u.call("HISTORY", a, "PREVIEW", 6)[0][1:], [[b"MSET", b"shop:a", b"123456"], [4, 55, 10]]); eq(c.call("HISTORY", a, "PREVIEW", 6)[0][2], [4, 55, 10, 57, 6])
+
+
 if __name__ == "__main__":
     main(globals())

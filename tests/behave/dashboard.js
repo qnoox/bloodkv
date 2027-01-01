@@ -73,11 +73,26 @@ const apart = {
     for (const s of ["keys", "console", "activity"]) { await go(s); eq(await fits(), true, `${s} of that user fits a phone`); }
   },
 
+  /** Values that are long: the timeline does without them, and whoever opens one gets all of it. */
+  async long({ p, seen, cmd }) {
+    const n = 400000, old = Array.from({ length: 30 }, (_, i) => `${i} ` + "xé".repeat(n / 2) + ` end ${i}`), sizes = [];
+    for (const v of old) eq((await cmd("SET", "page", v)).result, "OK", "a long value");
+    await cmd("SET", "page", "short");
+    p.on("response", async (r) => { if (/"HISTORY"/.test(r.request().postData() || "")) sizes.push((await r.body().catch(() => null))?.length ?? Infinity); });
+    await p.goto(at); await p.click('[data-key="page"]'); await seen("#view pre", "short"); await seen(".past .did", "SET short");
+    const did = await p.locator(".past .did").allInnerTexts(); eq([did.length, did[2].slice(0, 12), did.some((x) => x.includes("\\x")), sizes.length, sizes[0] < 60000], [32, "SET 29 xéxéx".slice(0, 12), false, 1, true], "a timeline of long values is short");
+    const whole = (v) => p.waitForFunction((v) => document.querySelector("#view pre")?.textContent === v, v);
+    for (const [k, v] of [[2, old[29]], [31, old[0]]]) { await p.locator(".past li button").nth(k).click(); await seen(".then", "As it was"); await whole(v); } checks.push("a moment that is opened shows all of it");
+    await p.click("text=Bring this back"); await p.locator(".then").waitFor({ state: "detached" }); await whole(old[0]); eq((await cmd("GET", "page")).result === old[0], true, "and comes back as a whole");
+    await p.click("#view >> text=Edit"); eq(await p.locator("#view textarea").evaluate((t) => t.value.length), old[0].length, "nor is it edited in part"); await p.click("text=Save"); await whole(old[0]); eq((await cmd("GET", "page")).result === old[0], true, "or saved so");
+    eq(sizes.every((x) => x < 60000), true, "none of this asked for the long ones");
+  },
+
   /** Tables and sets of vectors: what is in them, now and in the past, and what their timeline says. */
   async tables({ p, seen, cmd, fits }) {
     const IMG = "<img src=x onerror=document.title='broken'>", sql = async (q) => { const r = await cmd("SQL", q); eq(r.error, undefined, q.slice(0, 60)); }, name = (k) => `"${k.replaceAll('"', '""')}"`;
     const pick = async (k) => { await p.fill("#pattern", k.slice(0, 6)); await p.waitForFunction((k) => { const b = [...document.querySelectorAll("#list button")].find((b) => b.dataset.key === k); if (b) { document.getElementById("view").replaceChildren(); b.click(); } return b; }, k); await p.waitForFunction((k) => document.querySelector("#view h1")?.textContent === k && document.querySelector("#view .past"), k); };
-    const table = () => p.evaluate(() => [...document.querySelectorAll("#view .scroll tr")].map((r) => [...r.cells].map((c) => (c.children.length ? [...c.children].map((x) => x.textContent).join(" ") : c.textContent)))), line = () => p.locator(".past .did").allInnerTexts(), facts = () => p.locator("#view > .facts span").allInnerTexts().then((v) => v.filter((x) => !/memory/.test(x)));
+    const table = () => p.evaluate(() => [...document.querySelectorAll("#view .scroll tr")].map((r) => [...r.cells].filter((c) => c.className !== "act" && (c.tagName === "TD" || c.textContent)).map((c) => (c.children.length ? [...c.children].map((x) => x.textContent).join(" ") : c.textContent)))), line = () => p.locator(".past .did").allInnerTexts(), facts = () => p.locator("#view > .facts span").allInnerTexts().then((v) => v.filter((x) => !/memory/.test(x)));
     const back = async (n) => { const b = p.locator(".past li button").nth(n), t = await b.locator("time").innerText(); await b.click(); await p.waitForFunction((n) => document.querySelectorAll(".past li button")[n]?.getAttribute("aria-current"), n); if (n) await seen(".then", t); };
     await p.goto(at); await seen("#view", "This database is empty");
 
@@ -118,27 +133,32 @@ const apart = {
     p.on("response", count); await pick("deep"); await p.waitForTimeout(100); p.off("response", count);
     const [, one] = await table(); eq([one.map((x) => x.length).slice(0, 2), one[0].at(-1), one.slice(2), bytes > 10000 && bytes < 100000], [[1000, 1000], "…", ["[0, NULL]", "{'a': 'NULL', 'b': 1}", "170141183460469231731687303715884105727", "ab"], true], "of long values only the start is sent and shown");
 
-    // Changes that are large: only as many as come in time, whole ones, and the older ones when asked.
-    await sql("CREATE TABLE heavy AS SELECT random() AS x FROM range(200000)"); for (let i = 0; i < 4; i++) await sql("UPDATE heavy SET x = x + 1");
-    const some = await p.evaluate(async () => { const g = await history_of("heavy", null, 0); return [g.cut, g.list.length, told(g.list).every(([id, d]) => /^\d+-\d+$/.test(id) && d === "changed"), g.list.flat(2).every((x) => x.length <= WORD_MOST)]; });
+    // The timeline takes only the beginning of what was written, unless that is not enough to count the columns.
+    await sql("CREATE TABLE rows AS SELECT random() AS x FROM range(200000)"); for (let i = 0; i < 4; i++) await sql("UPDATE rows SET x = x + 1"); await sql(`CREATE TABLE broad AS SELECT ${Array.from({ length: 2000 }, (_, i) => `1 AS c${i}`).join(", ")}`);
+    eq(await p.evaluate(async () => { const a = await history_of("rows"), b = await history_of("broad"); return [a.size < 20000, a.cut, told(a.list).map((x) => x[1]), told(b.list).map((x) => x[1])]; }), [true, false, ["changed", "changed", "changed", "changed", "made with 1 column and 200,000 rows"], ["made with 2,000 columns and 1 row"]], "large changes of a table do not weigh on its timeline");
+
+    // Changes with very many words: only as many as come in time, whole ones, and the older ones when asked.
+    for (let i = 0; i < 5; i++) await fetch(at, { method: "POST", body: JSON.stringify(["RPUSH", "heavy"].concat(Array.from({ length: 200000 }, (_, k) => "x" + (k + i)))) });
+    const some = await p.evaluate(async () => { const g = await history_of("heavy", null, 0); return [g.cut, g.list.length, told(g.list).every(([id, d]) => /^\d+-\d+$/.test(id) && /^RPUSH x\d /.test(d)), g.list.flat(2).every((x) => x.length <= WORD_MOST)]; });
     eq([some[0], some[1] > 0 && some[1] < 5, ...some.slice(2)], [true, true, true, true], "older changes are not waited for");
     await p.evaluate(async () => document.querySelector("#view .past").replaceWith(past_list("heavy", await history_of("heavy", null, 0), null))); await seen(".past .rest", /Older changes take longer: these are \d+(\.\d)? MB already/);
     for (let i = 0; i < 9 && (await p.locator(".past .rest").count()); i++) { await p.evaluate(() => { state.past.most = 5000; }); await p.click(".past .rest button"); await p.waitForTimeout(500); }
-    eq((await line()).at(-1), "made with 1 column and 200,000 rows", "until they are asked for");
+    eq((await line()).at(-1).slice(0, 14), "RPUSH x0 x1 x2", "until they are asked for");
 
     // Vectors.
     const add = (n, ...more) => cmd("VADD", "films", "VALUES", "3", String(n), "1", "0.5", ...more);
     await add(1, "alien"); await pick("films"); eq([await table(), await facts()], [[["Member"], ["alien"]], ["vectors", "1 item"]], "a set of vectors shows its members");
     await add(2, IMG, "SETATTR", `{"by": "${IMG}"}`); await add(3, "b".repeat(3000)); await p.evaluate(() => show("films"));
     await seen("#view th", "Attributes"); eq(await table(), [["Member", "Attributes"], [IMG, `{"by": "${IMG}"}`], ["alien", ""], ["b".repeat(999) + "…", ""]], "and what is attached to them");
-    await seen("#view .facts", "vector-dim 3"); await cmd("VSETATTR", "films", IMG, '{"by": "nobody"}'); await cmd("VREM", "films", "alien"); await p.evaluate(() => show("films")); await p.locator("#view td", { hasText: "alien" }).waitFor({ state: "detached" });
-    await back(4); eq([(await table()).slice(1, 3), await facts()], [[[IMG, `{"by": "${IMG}"}`], ["alien", ""]], ["vectors", "2 items"]], "as they were, too"); await back(5); eq(await table(), [["Member"], ["alien"]], "before anything was attached");
+    await seen("#view .facts", "vector-dim 3"); await cmd("VSETATTR", "films", IMG, '{"by": "nobody"}'); await p.click('button[aria-label="Remove alien"]'); await p.locator("#view td", { hasText: "alien" }).waitFor({ state: "detached" });
+    eq([(await cmd("VRANGE", "films", "-", "+")).result, (await line())[1], await p.locator("#view td.act button").count()], [[IMG, "b".repeat(3000)], "VREM alien", 2], "each member can be removed");
+    await back(4); eq([(await table()).slice(1, 3), await facts()], [[[IMG, `{"by": "${IMG}"}`], ["alien", ""]], ["vectors", "2 items"]], "as they were, too"); eq(await p.locator("#view td.act").count(), 0, "where nothing can be removed"); await back(5); eq(await table(), [["Member"], ["alien"]], "before anything was attached");
     await cmd("DEL", "films"); await p.evaluate(async () => { const c = []; for (let i = 0; i < 1200; i++) c.push(["VADD", "films", "VALUES", "2", String(i), "1", "m" + i, ...(i % 2 ? ["SETATTR", `{"i":${i}}`] : [])]); await all(c); await show("films"); });
     const all = async () => { for (let i = 0; i < 2; i++) { const n = await p.locator("#view tbody tr").count(); await p.click("#view .rest button"); await p.waitForFunction((n) => document.querySelectorAll("#view tbody tr").length > n, n); } const v = (await table()).slice(1); return [v.length, new Set(v.map((r) => r[0])).size, v.every(([m, a]) => a === (m.slice(1) % 2 ? `{"i":${m.slice(1)}}` : "")), await p.locator("#view .rest").count()]; };
     eq(await all(), [1200, 1200, true, 0], "thousands of them a page at a time"); await back(1); eq(await all(), [1200, 1200, true, 0], "and in the past");
 
     await p.selectOption("#db", "1"); await pick("bytes"); for (const n of [500, 1000, 1150]) { await seen("#view .rest", `${n.toLocaleString("en-US")} of 1,300`); if (n < 1150) await p.click("#view .rest button"); }
-    eq([await p.locator("#view .rest").innerText(), await p.locator("#view tbody tr").count(), (await table()).at(-1)], ["1,150 of 1,300. The names of the others are no text, and cannot be asked for from here.", 1150, ["\\xff729"]], "and names that are no text as far as they go"); await p.selectOption("#db", "0"); await seen("#view", "Pick a key");
+    eq([await p.locator("#view .rest").innerText(), await p.locator("#view tbody tr").count(), (await table()).at(-1)], ["1,150 of 1,300. The names of the others are no text, and cannot be asked for from here.", 1150, ["\\xff729"]], "and names that are no text as far as they go"); eq(await p.evaluate(() => [...document.querySelectorAll("#view tbody tr")].every((r) => !r.querySelector("button") === r.cells[0].textContent.startsWith("\\x"))), true, "only what can be named can be removed"); await p.selectOption("#db", "0"); await seen("#view", "Pick a key");
 
     await p.setViewportSize({ width: 360, height: 700 }); await sql(`CREATE TABLE "${"n".repeat(300)}"(a INTEGER)`); await cmd("VADD", "vast", "VALUES", "1", "1", "v".repeat(5000), "SETATTR", `{"a":"${"w".repeat(5000)}"}`);
     for (const k of ["long", "wide", "deep", "films", "vast", "n".repeat(300)]) { await pick(k); eq([await fits(), await p.evaluate(() => { const v = document.getElementById("view"); return v.scrollWidth <= v.clientWidth; })], [true, true], `${k.slice(0, 9)} fits a phone`); }

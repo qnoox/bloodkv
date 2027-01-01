@@ -42,6 +42,12 @@ def test_rights():
     with Server("--requirepass", "sesame", "--databases", "4") as s: browse(s, "sesame", "rights")
 
 
+def test_long_values():
+    """The timeline is quick when the values are long, and nothing that it has shortened gets anywhere else."""
+    if not can_browse(): return
+    with Server() as s: browse(s, "", "long")
+
+
 def test_tables():
     """What is in tables and in sets of vectors, and what their timeline says."""
     if not can_browse(): return

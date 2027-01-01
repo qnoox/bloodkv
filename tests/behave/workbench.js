@@ -25,14 +25,21 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
 
   for (let i = 0; i < 30; i++) await cmd("HSET", "user:" + i, "land", ["de", "fr", "se"][i % 3], "age", String(20 + i));
   await p.goto(at + "/#sql"); await p.fill("#pass", password); await p.press("#pass", "Enter"); await p.locator("#b-text").waitFor();
+  eq(/og:|github\.io/.test(await (await fetch(at + "/")).text()), false, "the page of a server names no address of ours");
   await p.locator("#b-tree button", { hasText: "user:*" }).waitFor();
   checks.push("the keys of the server are there");
   eq([await p.locator("#origin").isVisible(), await p.locator("#b-kinds").isVisible(), await p.locator("#b-tabs .pick").allInnerTexts()], [false, false, ["Query 1"]], "a server that is no copy begins with an empty question");
+  // Run without a question says what to do, and what it says is gone with the first letter.
+  const say = () => p.locator("#b-state").innerText();
+  await p.click("#b-run"); eq(await say(), "Write a question first, or pick an example below.", "Run with nothing written says so"); eq(await p.locator("#b-got .hello li button").count(), 3, "and the examples are there");
+  await p.fill("#b-text", "SELECT"); eq(await say(), "", "until something is written"); await p.fill("#b-text", " \n"); await p.press("#b-text", "Control+Enter"); await state("Write a question first, or"); await p.fill("#b-text", "");
   const q = await b.newPage(); q.setDefaultTimeout(8000); let slow = 0;
   await q.route((u) => u.pathname === "/", async (r) => { if ((r.request().postData() || "").includes('"replication"')) { slow++; await q.waitForTimeout(1000); } return r.continue(); });
   await q.goto(at + "/#sql"); await q.fill("#pass", password); await q.press("#pass", "Enter"); await q.fill("#b-text", "SELECT 41 + 1 AS n"); await q.waitForTimeout(1500);
   eq([slow, await q.inputValue("#b-text"), (await q.locator("#b-dye").innerText()).trim()], [1, "SELECT 41 + 1 AS n", "SELECT 41 + 1 AS n"], "what is typed at once stays, also when the server takes its time"); await q.close();
-  await p.locator("#b-tree summary button", { hasText: "All kinds" }).click(); await p.locator("#b-kinds tr", { hasText: "user:*" }).waitFor(); eq(await p.locator("#b-kinds tbody .k-n").allInnerTexts(), ["30"], "all kinds of keys can be looked at");
+  for (let i = 0; i < 20; i++) await cmd("HSET", `shop:${i}:cart`, "sku", String(i));
+  await p.click("#b-again"); await p.locator("#b-tree li", { hasText: "shop:*:cart" }).waitFor(); checks.push("the keys of a server have the same kinds as those of a copy");
+  await p.locator("#b-tree summary button", { hasText: "All kinds" }).click(); await p.locator("#b-kinds tr", { hasText: "user:*" }).waitFor(); eq(await p.locator("#b-kinds tbody .k-n").allInnerTexts(), ["30", "20"], "all kinds of keys can be looked at");
   await p.click('#b-tabs button[aria-label="Close Kinds"]');
 
   await p.uncheck("#b-live");
@@ -45,6 +52,7 @@ const eq = (got, want, what) => { if (JSON.stringify(got) !== JSON.stringify(wan
   await run("SELECT s.land, count(*) AS n FROM 'sales.csv' s JOIN hashes('user:*') u ON u.land = s.land GROUP BY ALL ORDER BY 1", "3 rows");
   await shows(["16670", "16670", "16660"], "a file and live keys in one question", (x) => x.map((r) => r[1]));
   await run("SELECT max(age) AS oldest FROM hashes('user:*')", "1 row"); await shows( [["49"]], "keys alone");
+  await run("-- nothing", "Write a question first."); await shows([["49"]], "with an answer below there are no examples to pick"); eq(await say(), "Write a question first.", "so the line does not name them");
   await run("COPY (SELECT land, count(*) AS n, 'ü' AS t FROM 'sales.csv' GROUP BY land) TO hashes('land:{land}')", "1 row"); await shows( [["3"]], "and says how many");
   eq(await cmd("HGETALL", "land:fr"), ["n", "1667", "t", "ü"], "a file becomes keys");
   await run("COPY (SELECT 1 AS id) TO hashes('no key')"); await p.locator("#b-got", { hasText: "every row needs a key of its own" }).waitFor(); checks.push("and says why when it cannot");
