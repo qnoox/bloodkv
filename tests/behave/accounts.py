@@ -119,6 +119,21 @@ def test_passwords_are_text():
         eq(c.call("CONFIG", "SET", "requirepass", SEEN), "OK"); eq(s.client().call("AUTH", SEEN), "OK"); fails(s.client().call("AUTH", ODD), "WRONGPASS"); eq(c.call("CONFIG", "SET", "requirepass", ""), "OK")
 
 
+def test_passwords_in_files_and_on_the_command_line_are_text():
+    d = tempfile.mkdtemp(prefix="bloodkv-test-"); conf = os.path.join(d, "a.conf")
+    def start(*a):
+        p = subprocess.run([rig.BIN, *a, "--port", str(rig.free_port()), "--dir", d], capture_output=True, timeout=20)
+        assert p.returncode == 1, p; return p.stderr.decode(errors="replace")
+    for name in (b"requirepass", b"masterauth", b"PrimaryAuth"):
+        for v in (ODD, b'"' + ODD + b'"', b'"p\\xe4ss"'):
+            open(conf, "wb").write("# gr\u00fc\u00dfe\n".encode("latin1") + b"maxmemory 5mb\n  " + name + b" " + v + b"\r\n"); assert "line 3: what comes after '%s' is not UTF-8" % name.decode().lower() in start(conf), (name, v)
+    if not rig.WINDOWS:
+        for a in ((b"--requirepass", ODD), (b"--requirepass=" + ODD,), (b"--requirepass " + ODD,), (b"--masterauth", ODD)): assert "is not UTF-8" in start(*a), a
+    # What is not about passwords stays as it was.
+    open(conf, "wb").write(b"# gr\xfc\xdfe\nrequirepass p\xc3\xa4ss\nuser bob on >two ~\xe4* +@all\n")
+    with Server(conf=conf) as s: eq(s.client().call("AUTH", "p\u00e4ss"), "OK"); eq(s.client().call("AUTH", "bob", "two"), "OK")
+
+
 def test_a_key_of_another_rule():
     """Keys that a user may use with one command are not read with another, in an answer about many keys either."""
     with Server("--appendonly", "yes") as s:
