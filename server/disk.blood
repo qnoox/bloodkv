@@ -162,6 +162,13 @@ pub fn open_store(srv: Server, cx: Cx, dir: str, load: bool) -> store.Store need
     st
 }
 
+/// From here on this server gives the times. They go on from what is here, even if that is from a server whose clock is ahead, or from before
+/// the clock here was set back: otherwise time would stand still for the data until then, and no key would run out.
+pub fn take_up(srv: Server, mut cx: Cx, s: store.Store) needs { std.sys.Clock } {
+    srv.not_before(std.num.max(s.last.us, srv.db.latest() * 1000))
+    cx.tick(srv)
+}
+
 /// Whether `save` points ask for a snapshot now.
 fn save_due(cx: Cx, changes: u64, since: i64) -> bool {
     let w = words(cx.conf.save)
@@ -198,7 +205,7 @@ pub fn scribe(srv: Server, id: u64) needs { store.Files, std.sys.Clock, std.sys.
         match move got {
             .Some(s) => {
                 note_fault(srv, cx, "")
-                if stand(srv) != ALONE { s.follow(srv.db, cx.clock.us(), true); srv.db.led(true) }
+                if stand(srv) != ALONE { s.follow(srv.db, srv.us(), true); srv.db.led(true) }
                 write_on(srv, mut cx, move s)
                 return
             }
@@ -235,8 +242,8 @@ fn taped(srv: Server, cx: Cx, mut alone: i64) -> bool {
         std.sync.Atomic.store(srv.pair.tape, 1, .Release)
         alone = 0
     } else if std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0 {
-        if alone == 0 { alone = cx.c.us }
-        if cx.conf.tape_us > 0 && cx.c.us - alone > cx.conf.tape_us { std.sync.Atomic.store(srv.pair.tape, 0, .Release); alone = 0 }
+        if alone == 0 { alone = cx.us }
+        if cx.conf.tape_us > 0 && cx.us - alone > cx.conf.tape_us { std.sync.Atomic.store(srv.pair.tape, 0, .Release); alone = 0 }
     }
     std.sync.Atomic.load(srv.pair.tape, .Acquire) != 0
 }
@@ -304,16 +311,16 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
     let busy = false          // more has come from the other server
     let root = s.root
     let vigil = Vigil {}
-    cx.tick()
+    cx.tick(srv)
     vigil.watch(srv, cx, true) // before the first snapshot, so that it can say what that is for
     let sight = sight_of(s)
     loop {
         let last = std.sync.Atomic.load(srv.stop, .Acquire) >= 3
         if !last && !busy && !s.snapping() { let _ = std.sync.Semaphore.acquire_timeout(srv.disk.bell, 1, std.time.Duration { ns: 5_000_000 }) }
         std.sync.Atomic.store(srv.disk.rung, 0, .Release)
-        cx.tick()
+        cx.tick(srv)
         cx.refresh(srv)
-        let us = cx.c.us
+        let (us, at) = (cx.c.us, cx.us) // what time it is, and for how long something has been so
         let want_snap = std.sync.Atomic.load(srv.disk.want_snap, .Acquire)
         let keep = cx.conf.persist || taped(srv, cx, mut alone)
         s.tail_max = cx.conf.tail
@@ -328,8 +335,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
         // lose everything, too.
         let bare = s.loose && !s.snapping() && s.broken.len() == 0 && (cx.conf.persist || std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0)
         if s.loose && cx.conf.persist { s.vital = true }
-        cx.tick()
+        cx.tick(srv)
         us = cx.c.us
+        at = cx.us
         let beating = !s.follows && std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 && (us - reins.beat >= 100_000 || std.sync.Atomic.load(srv.pair.eager, .Relaxed) != 0)
         let changes = meter(srv, M_CHANGES)
         let always = cx.conf.fsync == "always"
@@ -344,12 +352,12 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
             missed = false
             parting = if (!s.logging || s.loose) && std.sync.Atomic.load(srv.disk.parting, .Acquire) != 0 && (changes != std.sync.Atomic.load(srv.disk.settled, .Relaxed) || s.blind) { Parting.Due } else { Parting.Done }
         }
-        let sync = last || always || need || called || (cx.conf.fsync == "everysec" && us - synced_at >= 1_000_000)
+        let sync = last || always || need || called || (cx.conf.fsync == "everysec" && at - synced_at >= 1_000_000)
         let snap = false
         if !s.snapping() && (!last || (bare && cx.conf.persist)) {
-            if s.broken.len() > 0 { if us > retry { snap = true; retry = us + again(cx, s) } }
-            else if want_snap != taken || parting == .Due || s.redo || (bare && us > retry) { snap = true }
-            else if us > retry && (s.due() || (held && s.snap_bad.len() > 0) || save_due(cx, changes.wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed)), (us - snap_at) / 1_000_000)) { snap = true }
+            if s.broken.len() > 0 { if at > retry { snap = true; retry = at + again(cx, s) } }
+            else if want_snap != taken || parting == .Due || s.redo || (bare && at > retry) { snap = true }
+            else if at > retry && (s.due() || (held && s.snap_bad.len() > 0) || save_due(cx, changes.wrapping_sub(std.sync.Atomic.load(srv.disk.settled, .Relaxed)), (at - snap_at) / 1_000_000)) { snap = true }
             if snap { taken = want_snap; snap_from = changes; if parting == .Due { parting = .Begun } }
         }
         let was = s.synced
@@ -361,7 +369,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
             s.turn(srv.db, us, sync, snap || (last && s.owes))
             whole = s.broken.len() == 0
             if whole && s.holds() { kept = changes }
-            if sync { synced_at = us }
+            if sync { synced_at = at }
             if s.synced != was { let _ = std.sync.Atomic.fetch_add(srv.disk.syncs, 1, .Relaxed) }
         }
         if s.snapping() {
@@ -370,9 +378,9 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
             let from = std.sys.Clock.now()
             while s.snapping() && std.sys.Clock.now() - from < 3_000_000 {
                 if !s.snap_step(srv.db, us, note) { continue }
-                snap_at = us
+                snap_at = at
                 std.sync.Atomic.store(srv.disk.settled, snap_from, .Relaxed)
-                std.sync.Atomic.store(srv.disk.last_snap, std.sys.Clock.wall().ns / 1_000_000_000, .Relaxed)
+                std.sync.Atomic.store(srv.disk.last_snap, srv.us() / 1_000_000, .Relaxed)
                 // First that it is over, then that it is there: whoever waits for it may ask for the next at once.
                 show_busy(srv, s, taken)
                 show_health(srv, s)
@@ -391,7 +399,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
         if s.misses != misses {
             show_health(srv, s)
             misses = s.misses
-            retry = us + if s.broken.len() > 0 { again(cx, s) } else if held { 5_000_000 } else { REST }
+            retry = at + if s.broken.len() > 0 { again(cx, s) } else if held { 5_000_000 } else { REST }
             if parting == .Begun { missed = true }
             if s.broken.len() == 0 {
                 std.sync.Mutex.with(srv.disk.why) { mut w => w = s.snap_bad.clone() }
@@ -413,7 +421,7 @@ fn write_on(srv: Server, mut cx: Cx, move s: store.Store) needs { store.Files, s
         if s.firm() != firm && s.follows { wake_follower(srv) }
         if std.sync.Atomic.load(srv.pair.count, .Relaxed) > 0 {
             if s.written != fed { fed = s.written; ring_herald(srv) }
-            if whole || s.follows { tell_time(srv, s, mut reins, us) }
+            if whole || s.follows { tell_time(srv, s, mut reins, us, at) }
         }
         let bad = s.broken.len() > 0
         if bad != (std.sync.Atomic.load(srv.disk.broken, .Relaxed) != 0) { note_fault(srv, cx, s.broken) }
@@ -613,7 +621,7 @@ pub fn librarian(srv: Server, id: u64) needs { Source, store.Safe, std.sys.Clock
     let cx = Cx.new(srv, id)
     loop {
         let .Ok(e) = (try std.sync.Channel.recv(srv.disk.errands)) else { break }
-        cx.tick()
+        cx.tick(srv)
         cx.refresh(srv)
         cx.c.epoch = 0
         settle(srv)
@@ -639,7 +647,7 @@ fn answer(srv: Server, mut cx: Cx, e: Errand, mut o: engine.Out) needs { Source,
     let then = store.look_back(dir, srv.db, e.db, cx.c.us, d, e.reads, mut o)
     if then.len() == 0 { return }
     // REVERT: what the key was then goes over what it is now, as an ordinary change.
-    cx.tick()
+    cx.tick(srv)
     cx.c.db = e.db
     cx.c.client = 0
     cx.c.nested = false

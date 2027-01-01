@@ -38,6 +38,10 @@ A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:
 
 The dashboard shows the same as a timeline next to each key, and agents get it through MCP as the tools `key_history` and `undo`.
 
+## When somebody sets the clock
+
+When the clock of the computer is set forward, a server goes along within moments: keys whose end has passed run out, and changes get the new time. When it is set back, the server goes on counting from where it was until that clock has caught up, and after a restart from the last change in the log. So the history stays in order, and keys still run out. Timeouts, pauses and failovers go by how much time has really passed, and do not notice either.
+
 ## A key that has run out
 
 `REVERT` brings it back with its value. Its old end has passed, so with that it would be gone again at once. It comes back without one, and the answer says so:
@@ -114,7 +118,7 @@ The number counts the changes to **all keys** in that millisecond, in the order 
 - The number is not written down but counted from the log. So ids work in a log from before there were any, and a change has the same id after a restart, after a crash, after `BGREWRITEAOF`, and on every replica that has it in its log.
 - Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`, and [from when on it does](#since-when).
 - In a cluster every server counts for itself, as the past of a key [stays where it was made](cluster.md).
-- When a machine's clock is set back and the server starts again, some milliseconds come a second time. Their ids can then mean another change, or have no number.
+- [Setting the clock](#when-somebody-sets-the-clock) does not disturb the ids of a server. In the log of a server before 0.2.0 or of the [library](embedding.md), some milliseconds can be there twice because the clock was set back. Their ids can then mean another change, or have no number.
 
 ## Long values
 
