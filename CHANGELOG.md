@@ -29,7 +29,10 @@
 - **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors took 1.1 ms instead of 12.5, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
-- A setting with the dashes of the command line in a config file, like `--requirepass secret`, stops the start, and the message says how to write it. `requirepass` takes one word; a password with spaces takes quotes.
+- **The dashes of the command line in a config file stop the start,** as in `--requirepass secret` and `--dir=/data`, and the message says how to write it. Nothing in such a file would count.
+- **`requirepass`, `masterauth` and `masteruser` take one word,** as in Redis and Valkey. One with spaces takes quotes.
+- **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. What `\x` stands for has to be UTF-8. On Windows, write paths as `'D:\data'`.
+- **Files of Valkey 9.1 with users start:** `alldbs` is understood. `db=...` and `resetdbs` are errors, as every user may use all databases here.
 - `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
 - **`bloodkv rewind` and `bloodkv export` refuse a time that nobody can know,** say from when on the past is known, and change nothing. The errors of `ASOF`, `REVERT` and SQL about such a time say so, too.
