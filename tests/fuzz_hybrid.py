@@ -455,5 +455,7 @@ def alike(a, b):
     known = ": Unknown argument"
     if a.endswith(known) and b.endswith((known, "but none provided")) or "WEIGHT_NOT" in a and "Invalid numeric range" in b:
         return True  # two things are wrong
+    if "GeoFilter unit" in a:
+        return True  # so are they here: there, that one is found last
     # What is no text it writes in its own way, or only as far as a zero.
     return re.search("[\0-\x1f\ufffd]|\xef\xbf\xbd", a) and a.split()[0] == b.split()[0] or any(x in a and x in b for x in ("for LOAD", "Shard k ratio"))

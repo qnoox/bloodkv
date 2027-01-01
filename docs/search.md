@@ -111,6 +111,22 @@ FT.SUGGET words dekt FUZZY MAX 1 WITHPAYLOADS
 
 A short text counts more than a long one with the same score, and one that was typed to the end the most. With `FUZZY` one letter may be missing, wrong or too many. `MAX` is 5 unless you say otherwise. `WITHPAYLOADS` returns what was put next to a text, such as the ID of what it stands for. `FT.SUGDEL` takes one away, `FT.SUGLEN` counts them. In redis-py: `ft().sugadd("words", Suggestion("desk lamp", 5))` and `ft().sugget("words", "de")`.
 
+## The nearest vectors sooner
+
+All keys are spread over 64 shards, so that threads seldom wait for each other. Each shard has an index of its own, and a search for the nearest vectors goes through all 64. If such searches are most of what a server does, over tens of thousands of vectors or more, start it with `--shards 4`. It can be another number at every start, the data stay as they are.
+
+| `--shards` | `FT.SEARCH`, 10 nearest | `FT.HYBRID` | The true nearest among them | New documents from 4 clients | A `SET` while 2 clients add documents |
+|---|---|---|---|---|---|
+| 64 | 12.5 ms | 12.6 ms | 99.8 % | 2,700 a second | 0.07 ms |
+| 16 | 3.6 ms | 3.8 ms | 99.7 % | 1,600 a second | 0.3 ms |
+| 8 | 1.8 ms | 2.0 ms | 99.2 % | 1,000 a second | 0.3 ms |
+| 4 | 1.1 ms | 1.4 ms | 99.1 % | 800 a second | 1.3 ms |
+| 1 | 0.4 ms | 0.6 ms | 94.5 % | 450 a second | 4.4 ms |
+
+**It costs speed of writing.** A new vector takes longer to get into a larger index, and whoever wants a key of the same shard waits for that. Without any vectors, `SET` and `GET` are as fast as ever one at a time, but 32 at a time `SET` went from 3.0 to 2.1 million a second with 4 shards, and to 1 million with one. So where much is written, leave it at 64.
+
+**It finds a little less,** as fewer vectors are looked at. A higher `EF_RUNTIME`, which is 10 unless you say otherwise, makes up for that: with 4 shards and 20, it was 99.9 % in 1.6 ms. How much is missing depends on the vectors. Here they were made up, 100,000 of 768 numbers in a thousand groups. The worst case is pure noise, where all are about as far: of 128 numbers each, 64 shards found 66 % in 4.9 ms, 4 shards only 14 %, and 75 % in 3.6 ms with `EF_RUNTIME 160`. All this was measured on a virtual machine with 4 cores, which others used as well.
+
 ## Good to know
 
 - **It is always up to date.** When `HSET` has answered, the next search knows. A document that is found matches at the moment it is handed over, also while others write, and what has run out is not found.

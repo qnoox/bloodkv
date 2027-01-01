@@ -19,6 +19,7 @@ There is nothing you have to set. By default BloodKV listens on `127.0.0.1:6379`
 | `aclfile` | none | Users, as `ACL SAVE` writes them |
 | `maxclients` | `10000` | |
 | `threads` | one per core | |
+| `shards` | `64` | In how many parts the keys are kept, 1 to 256. Fewer make [searches for vectors](search.md#the-nearest-vectors-sooner) faster and writing slower |
 | `io-uring` | `yes` | Falls back to `epoll` by itself where the kernel does not offer it |
 | `databases` | `16` | At most 255 |
 | `maxmemory`, `maxmemory-policy` | no limit, `noeviction` | What to do when it is full: `allkeys-lru`, `allkeys-lfu`, `volatile-ttl` and the rest of them. [On a Mac](install.md#mac), leave more room |
