@@ -89,7 +89,7 @@ FT.HYBRID notes SEARCH "tyre @kind:{car}" VSIM @look $like KNN 2 K 1 FILTER "@ki
   → total_results 2 results [text "How to change a tyre"] [text "Flat again: what to do now"]
 ```
 
-A document gets points for its place in each list, `1 / (60 + place)`, so one that is in both comes first. The 60 is `CONSTANT`: `COMBINE RRF 2 CONSTANT 10`. `COMBINE LINEAR 4 ALPHA 0.3 BETA 0.7` adds up the scores themselves instead, 0.3 times that of the words and 0.7 times that of the vector. Of each list the best 20 count, or as many as `WINDOW` says. After the vector, `KNN 2 K 10` takes the 10 nearest, which is also what happens without it, and `RANGE 2 RADIUS 0.2` all within a distance. `FILTER` is for the vectors only: words have it in their own query.
+A document gets points for its place in each list, `1 / (60 + place)`, so one that is in both comes first. The 60 is `CONSTANT`: `COMBINE RRF 2 CONSTANT 10`. `COMBINE LINEAR 4 ALPHA 0.3 BETA 0.7` adds up the scores themselves instead, 0.3 times that of the words and 0.7 times that of the vector. That of a vector is between 0 and 1, and the nearest has the most: `1 / (1 + distance)` with `L2`, `1 - distance / 2` with `COSINE` and, for vectors of length 1, just the same with `IP`. Longer ones have products of any size, which are divided by the largest that was found. Of each list the best 20 count, or as many as `WINDOW` says. After the vector, `KNN 2 K 10` takes the 10 nearest, which is also what happens without it, and `RANGE 2 RADIUS 0.2` all within a distance. `FILTER` is for the vectors only: words have it in their own query.
 
 What was found goes through the same steps as in [`FT.AGGREGATE`](#sums-and-groups): `LOAD`, `APPLY`, `FILTER`, `GROUPBY`, `SORTBY` and `LIMIT`, which is 10 unless you say otherwise. `YIELD_SCORE_AS name` behind the query, behind the vector and in `COMBINE` shows the score of each. In redis-py it is `ft().hybrid_search`, in redisvl `HybridQuery`.
 
@@ -110,6 +110,22 @@ FT.SUGGET words dekt FUZZY MAX 1 WITHPAYLOADS
 ```
 
 A short text counts more than a long one with the same score, and one that was typed to the end the most. With `FUZZY` one letter may be missing, wrong or too many. `MAX` is 5 unless you say otherwise. `WITHPAYLOADS` returns what was put next to a text, such as the ID of what it stands for. `FT.SUGDEL` takes one away, `FT.SUGLEN` counts them. In redis-py: `ft().sugadd("words", Suggestion("desk lamp", 5))` and `ft().sugget("words", "de")`.
+
+## The nearest vectors sooner
+
+All keys are spread over 64 shards, so that threads seldom wait for each other. Each shard has an index of its own, and a search for the nearest vectors goes through all 64. If such searches are most of what a server does, over tens of thousands of vectors or more, start it with `--shards 4`. It can be another number at every start, the data stay as they are.
+
+| `--shards` | `FT.SEARCH`, 10 nearest | `FT.HYBRID` | The true nearest among them | New documents from 4 clients | A `SET` while 2 clients add documents |
+|---|---|---|---|---|---|
+| 64 | 12.5 ms | 12.6 ms | 99.8 % | 2,700 a second | 0.07 ms |
+| 16 | 3.6 ms | 3.8 ms | 99.7 % | 1,600 a second | 0.3 ms |
+| 8 | 1.8 ms | 2.0 ms | 99.2 % | 1,000 a second | 0.3 ms |
+| 4 | 1.1 ms | 1.4 ms | 99.1 % | 800 a second | 1.3 ms |
+| 1 | 0.4 ms | 0.6 ms | 94.5 % | 450 a second | 4.4 ms |
+
+**It costs speed of writing.** A new vector takes longer to get into a larger index, and whoever wants a key of the same shard waits for that. Without any vectors, `SET` and `GET` are as fast as ever one at a time, but 32 at a time `SET` went from 3.0 to 2.1 million a second with 4 shards, and to 1 million with one. So where much is written, leave it at 64.
+
+**It finds a little less,** as fewer vectors are looked at. A higher `EF_RUNTIME`, which is 10 unless you say otherwise, makes up for that: with 4 shards and 20, it was 99.9 % in 1.6 ms. How much is missing depends on the vectors. Here they were made up, 100,000 of 768 numbers in a thousand groups. The worst case is pure noise, where all are about as far: of 128 numbers each, 64 shards found 66 % in 4.9 ms, 4 shards only 14 %, and 75 % in 3.6 ms with `EF_RUNTIME 160`. All this was measured on a virtual machine with 4 cores, which others used as well.
 
 ## Good to know
 
