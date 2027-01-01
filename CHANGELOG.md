@@ -1,6 +1,6 @@
 # Changes
 
-## Not released yet
+## 0.2.0
 
 - **Look into a Redis or Valkey that is there.** `bloodkv open redis://...` shows in the browser what is in it, and `bloodkv open dump.rdb` what is in a file: as a copy in memory, read only, that follows every change and is gone when you end it. [How, and what it costs](docs/open.md)
 - **The page finds the kinds of keys in their names** (`user:*`, `user:*:cart`), counts them exactly, and shows for each its type, its memory and how many run out. For a copy of a Redis this comes first, with a line that says of what it is a copy and since when.
@@ -27,6 +27,7 @@
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
 - **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors took 1.1 ms instead of 12.5, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
+- The log of the Homebrew service has the date and the time in every line, too.
 
 ## 0.1.1
 

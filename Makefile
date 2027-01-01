@@ -80,7 +80,7 @@ playground: wasm build/sql-alone.wasm
 	@cp build/bloodkv.wasm wasm/bloodkv.mjs examples/playground/play.js web/app.js web/app.css web/bench.js web/bench.css web/plot.js web/board.js web/note.js web/kinds.js web/engine.js web/logo.svg docs/images/social.png LICENSE NOTICE build/playground/
 	@python3 tools/gen_web.py --pack build/sql-alone.wasm build/playground/sql.lz
 	@sed -E -e '/<title>/r examples/playground/head.html' -e 's#"/([a-z]*\.[a-z]*)"#"./\1"#g' -e 's#<script src="./app.js">#<script type="module" src="./play.js">#' -e '/<script src="\.\/(plot|board|note|kinds|bench)\.js">/d' \
-	  -e 's#<title>BloodKV#&, in your browser#' -e 's#^  </nav>#    <a href="https://github.com/qnoox/bloodkv">What is this?</a>&#' web/index.html > build/playground/index.html
+	  -e 's#<title>BloodKV#& in your browser#' -e 's#^  </nav>#    <a href="https://github.com/qnoox/bloodkv">What is this?</a>&#' web/index.html > build/playground/index.html
 
 server/look.blood: $(wildcard web/*) tools/gen_web.py
 	python3 tools/gen_web.py

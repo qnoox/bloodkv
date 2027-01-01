@@ -106,7 +106,7 @@ cat bloodkv-data/srv.log
 ```
 
 ```
-2027-01-01T06:25:06.591Z bloodkv 0.1.1, PID: 4365, port 7000, 4 threads, 64 shards. Server initialized
+2027-01-01T06:25:06.591Z bloodkv 0.2.0, PID: 4365, port 7000, 4 threads, 64 shards. Server initialized
 2027-01-01T06:25:06.591Z Ready to accept connections
 2027-01-01T06:25:07.592Z following 127.0.0.1:7001 from now on
 2027-01-01T06:25:07.592Z cannot follow 127.0.0.1:7001 at the moment: Connection refused. Trying again until it works

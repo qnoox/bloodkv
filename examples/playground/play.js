@@ -14,7 +14,7 @@ const bytes_of = (x) => (x instanceof Uint8Array ? x : new TextEncoder().encode(
 
 const about = {
   INFO: () => {
-    const lines = ["bloodkv_version:0.1.1", "threads:1", "multiplexing_api:WebAssembly", `uptime_in_seconds:${Math.ceil((Date.now() - born) / 1000)}`,
+    const lines = ["bloodkv_version:0.2.0", "threads:1", "multiplexing_api:WebAssembly", `uptime_in_seconds:${Math.ceil((Date.now() - born) / 1000)}`,
       `used_memory:${/used_memory:(\d+)/.exec(db("INFO"))[1]}`, "connected_clients:1", `total_commands_processed:${ran}`, `total_net_output_bytes:${sent}`];
     for (let i = 0; i < 16; i++) { db("SELECT", i); const n = db("DBSIZE"); if (n) lines.push(`db${i}:keys=${n},expires=0,avg_ttl=0`); }
     for (const [name, c] of calls) lines.push(`cmdstat_${name.toLowerCase()}:calls=${c.n},usec=${c.us.toFixed(0)},usec_per_call=${(c.us / c.n).toFixed(2)},rejected_calls=0,failed_calls=${c.bad}`);

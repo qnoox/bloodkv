@@ -470,6 +470,9 @@ def social():
 <g text-anchor="middle">{"".join(dots)}</g>
 </svg>""")
         browser('const p = await see("file://" + a[0], 1280, 640, "dark", 1); await p.screenshot({ path: a[1] + "/social.png" });', page, OUT)
+    # The same pixels in less than half the bytes: some who show it leave out large pictures.
+    from PIL import Image
+    file = os.path.join(OUT, "social.png"); Image.open(file).convert("RGB").save(file, optimize=True)
 
 
 if __name__ == "__main__":

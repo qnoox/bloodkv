@@ -109,8 +109,8 @@ Look around and do the same. Short names, few comments, and those say why. Text 
 ## Making a release
 
 1. Write the new number into `server/state.blood`, and as a heading over what is new into `CHANGELOG.md`.
-2. In `main`, start [`release.yml`](.github/workflows/release.yml): *Actions → release → Run workflow*. It builds and tests for Linux and macOS, and tries the packages. If something fails on the way, there is no release, and nothing to clean up.
-3. When all of it is there, it stops and waits for a yes: *Review deployments → release → Approve and deploy*. Until then nothing has gone out, and what was built can be downloaded from the page of the run.
+2. When that comes to `main`, [`release.yml`](.github/workflows/release.yml) starts by itself, because the number is not out yet. It builds and tests for Linux and macOS, and tries the packages. If something fails on the way, there is no release, and nothing to clean up. *Actions → release → Run workflow* starts it by hand, for instance when the last commit said `[skip ci]`: GitHub starts nothing then.
+3. When all of it is there, it stops and waits for a yes: *Review deployments → release → Approve and deploy*. Until then nothing has gone out, and what was built can be downloaded from the page of the run. Look first whether the [tests](https://github.com/qnoox/bloodkv/actions/workflows/ci.yml) of the same commit are green, too.
 4. Then it makes the release: the tag, archives, `.deb`, `.rpm`, wheels, the npm package, the sums. It pushes the container image, brings the Homebrew formula and the links in `docs/install.md` up to date, gives the wheels to PyPI, and puts the same version on the [page that runs without a server](https://qnoox.github.io/bloodkv/).
 5. npm gets the package too, but keeps it back until somebody lets it out: on npmjs.com, in the settings of the account, *Staged Packages → Approve*.
 

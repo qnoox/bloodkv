@@ -111,7 +111,7 @@ const questions = (T) => [
     await page.click('#b-looks button[value="overview"]'); await page.locator("#b-got", { hasText: "xAA" }).waitFor(); await ask("SELECT * FROM keys() ORDER BY items LIMIT 100", "got you");
     await page.locator("#b-tree summary button", { hasText: "All kinds" }).click(); await page.locator("#b-kinds", { hasText: "user:*" }).waitFor(); await page.locator("#b-kinds", { hasText: "got you" }).waitFor();
     await page.click('#b-tabs button[aria-label="Close Kinds"]'); await page.locator("#b-tree li", { hasText: "user:*" }).first().locator("button.name").click(); await page.locator("#b-got", { hasText: "Ana" }).waitFor();
-    eq(await page.title(), "BloodKV, in your browser"); eq(await page.locator("#sql img, #sql script").count(), 0);
+    eq(await page.title(), "BloodKV in your browser"); eq(await page.locator("#sql img, #sql script").count(), 0);
 
     // What goes wrong is said, and the next question works. Nothing is written.
     await ask("SELECT * FROM hashes('user:*', nope = 1)", 'Binder Error: hashes() has no option "nope"'); await ask("SELECT * FROM keys(as_of = 'nonsense')", /^a time is seconds since 1970/); await ask("SELECT * FROM 'none.csv', keys()", "No files found");

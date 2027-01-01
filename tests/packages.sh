@@ -97,6 +97,14 @@ ok "install.sh"
 for k in macos-arm64 linux-arm64 linux-x86_64; do echo "$(printf %064d 7)  bloodkv-$version-$k.tar.gz"; done > "$t/sums"
 python3 tools/pack.py brew "$t/sums" --to "$t" > /dev/null
 if command -v ruby > /dev/null; then ruby -c "$t/bloodkv.rb" > "$t/said" 2>&1 || bad "formula"; ok "formula"; else echo "     formula: left out, no ruby"; fi
+# What the service of the formula starts, in a folder of ours: its log has times.
+run=$(sed -n 's/^ *run \[opt_bin\/"bloodkv", \(.*\)\]$/\1/p' "$t/bloodkv.rb" | sed "s|var/\"|\"$t/var/|g" | tr -d '",')
+p=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+"$bin" $run --port "$p" > "$t/said" 2>&1 < /dev/null & service=$!
+for _ in $(seq 100); do ! "$bin" cli -p "$p" --alive > /dev/null 2>&1 || break; sleep 0.1; done
+"$bin" cli -p "$p" shutdown > /dev/null 2>&1 || kill $service; wait $service || bad "formula: the service does not end well"
+[ -d "$t/var/bloodkv" ] && grep -q '^20[0-9-]*T[0-9:.]*Z Ready to accept connections' "$t/var/log/bloodkv.log" || bad "formula: the service"
+ok "the service of the formula"
 
 # ---- Debian, Ubuntu, Fedora, RHEL ----
 [ "$(uname)" = Linux ] || exit 0

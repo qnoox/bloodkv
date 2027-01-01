@@ -267,7 +267,7 @@ class Bloodkv < Formula
   end
 
   service do
-    run [opt_bin/"bloodkv", "--dir", var/"bloodkv"]
+    run [opt_bin/"bloodkv", "--dir", var/"bloodkv", "--logfile", var/"log/bloodkv.log"]
     keep_alive true
     working_dir var
     log_path var/"log/bloodkv.log"
