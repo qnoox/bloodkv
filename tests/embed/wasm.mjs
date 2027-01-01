@@ -53,6 +53,9 @@ await rejects(open(new Uint8Array(3)));
   names.slice(2).forEach((id, i) => { eq(db("ASOF", id, "GET", "odd"), String(20 - i)); eq(db("ASOF", id, "GET", "even") ?? "0", String(19 - i)); });
   eq(db("ASOF", names[0], "GET", "odd"), "22"); db("REVERT", "odd", names[12]); eq(db("GET", "odd"), "10");
   throws(() => db("ASOF", names[0].split("-")[0] + "-99999", "GET", "odd"), /there is no change/); throws(() => db("REVERT", "odd", names[0] + "-1"), /a change is named by/);
+  // A key whose time is over comes back without an end, and the answer says so. One that still has time keeps it.
+  db("SET", "late", "x", "PX", 60); db("SET", "far", "x", "EX", 600); await pause(20); const early = Date.now(); await pause(70); eq(db("EXISTS", "late"), 0); const end = db("PEXPIRETIME", "far"); db("DEL", "far");
+  eq(["late", "far", "none"].map((k) => db("REVERT", k, early)), ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq([db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")], ["x", -1, end]);
   db.load(kept); eq(db("GET", "n"), "2"); eq(db("SAVE"), "OK"); await db.sync();
   db.close();
 

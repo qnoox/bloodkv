@@ -88,6 +88,17 @@ const apart = {
     eq(sizes.every((x) => x < 60000), true, "none of this asked for the long ones");
   },
 
+  /** A key that had run out when somebody brings it back: it has no end then, and the page says so until one goes on. */
+  async over({ p, seen, cmd, fits }) {
+    const said = "It is back without an expiry: the old one has passed.", back = async (n) => { await p.locator(".past li button").nth(n).click(); await seen(".then", "As it was"); await p.click("text=Bring this back"); await p.locator(".then").waitFor({ state: "detached" }); };
+    await cmd("SET", "late", "old", "PX", 100); while ((await cmd("EXISTS", "late")).result) await p.waitForTimeout(20); await cmd("SET", "late", "new", "EX", 600); await cmd("SET", "other", "x");
+    await p.goto(at); await p.click('[data-key="late"]'); await seen("#view pre", "new"); eq([await p.locator("#view .back").count(), await p.locator("#view .facts").innerText().then((x) => /expires in/.test(x))], [0, true], "the key as it is now");
+    await back(2); await seen("#view .back", said); eq([await p.locator("#view pre").innerText(), await p.locator("#view .facts").innerText().then((x) => /never expires/.test(x)), await p.locator("#trouble").isVisible()], ["old", true, false], "it is back, and the page says what is different");
+    await p.setViewportSize({ width: 360, height: 700 }); eq(await fits(), true, "on a phone as well"); await p.setViewportSize({ width: 1280, height: 800 });
+    await p.click("#view >> text=never expires"); await p.fill("#view .expiry input", "300"); await p.click("#view .expiry >> text=Set"); await p.locator("#view .expiry").waitFor({ state: "detached" }); eq(await p.locator("#view .back").count(), 0, "with an end of its own again, that is over");
+    await back(3); eq([await p.locator("#view pre").innerText(), await p.locator("#view .back").count()], ["new", 0], "one that still has time comes back with it, and nothing is said");
+  },
+
   /** Tables and sets of vectors: what is in them, now and in the past, and what their timeline says. */
   async tables({ p, seen, cmd, fits }) {
     const IMG = "<img src=x onerror=document.title='broken'>", sql = async (q) => { const r = await cmd("SQL", q); eq(r.error, undefined, q.slice(0, 60)); }, name = (k) => `"${k.replaceAll('"', '""')}"`;

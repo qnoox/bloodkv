@@ -48,6 +48,12 @@ def test_long_values():
     with Server() as s: browse(s, "", "long")
 
 
+def test_a_key_whose_time_is_over():
+    """It comes back without its old end, and the page says so."""
+    if not can_browse(): return
+    with Server() as s: browse(s, "", "over")
+
+
 def test_tables():
     """What is in tables and in sets of vectors, and what their timeline says."""
     if not can_browse(): return

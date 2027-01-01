@@ -576,5 +576,59 @@ def test_a_preview():
         eq(u.call("HISTORY", a, "PREVIEW", 6)[0][1:], [[b"MSET", b"shop:a", b"123456"], [4, 55, 10]]); eq(c.call("HISTORY", a, "PREVIEW", 6)[0][2], [4, 55, 10, 57, 6])
 
 
+LATE = "OK, without an expiry: the old one has passed"
+# A key of each kind, and one that is none.
+KINDS = [("SET", "str", "v"), ("RPUSH", "list", "a", "b"), ("SADD", "set", "a", "b"), ("ZADD", "zset", 1, "a"), ("HSET", "hash", "f", "v"), ("XADD", "stream", "1-1", "f", "v"), ("JSON.SET", "json", "$", '{"a":[1]}'),
+         ("QPUSH", "jobs", "work", "ID", "j"), ("BF.ADD", "bloom", "a"), ("CMS.INITBYDIM", "grid", 9, 2), ("TS.ADD", "series", 5, 1), ("VADD", "vectors", "VALUES", 2, 1, 1, "a"), ("FT.SUGADD", "hints", "tea", 1)]
+
+
+def test_back_to_a_key_whose_time_is_over():
+    """With its old end it would be gone again at once. So it comes back without one, and the answer says so."""
+    with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
+        c, r = s.conn(), y.conn(); names = [k[1] for k in KINDS]; is_there = lambda x, k: (x.call("EXISTS", k), x.call("PTTL", k))
+        until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20)
+        for k in KINDS: got = c.call(*k); assert not isinstance(got, Err), (k, got)
+        was = [digest(c, k) for k in names]
+        for k in names: eq(c.call("PEXPIRE", k, 400), 1)
+        named = [ids(c, k)[0] for k in names]; time.sleep(0.02); then = int(time.time() * 1000)
+        until(lambda: c.call("EXISTS", *names) == 0); c.call("SET", "list", "another"); c.call("SET", "str", "next", "PX", 600_000)
+        for k, d, i in zip(names, was, named):
+            eq((k, c.call("REVERT", k, then), *is_there(c, k), digest(c, k)), (k, LATE, 1, -1, d))
+            # The change is one like any other: it has a place in the history, and can be taken back.
+            (new, did), *_ = told(c.call("HISTORY", k, "WITHIDS")); assert did.startswith("RESTORE %s 0 " % k) and did.endswith(" REPLACE ABSTTL"), did
+            eq((c.call("ASOF", new, "EXISTS", k), c.call("ASOF", new, "PTTL", k), c.call("DEL", k), c.call("REVERT", k, new), *is_there(c, k)), (1, -1, 1, "OK", 1, -1))
+            eq((c.call("REVERT", k, i), *is_there(c, k), digest(c, k)), (LATE, 1, -1, d))
+        # It is the same on a replica, and after a start from the log, from a snapshot and after going back.
+        d = digest(c); until(lambda: digest(r) == d); eq([is_there(r, k) for k in names], [(1, -1)] * len(names)); fails(r.call("REVERT", "str", then), "READONLY")
+        c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); c = s.conn(); eq((digest(c), [is_there(c, k) for k in names]), (d, [(1, -1)] * len(names)))
+        snapshot(c); c = again(s, *DEBUG); eq(digest(c), d)
+        t = some_time_later(); c.call("FLUSHALL"); s.stop(); run("rewind", "--to", int(t * 1000), "--dir", s.dir); s.start(); c = s.conn(); eq((digest(c), [is_there(c, k) for k in names]), (d, [(1, -1)] * len(names)))
+
+
+def test_back_to_a_key_that_still_has_time():
+    """There it is with its old end, whatever it has now, and nothing is said. So is a key that never had one."""
+    with Server() as s:
+        c = s.conn(); c.call("SET", "far", 1, "PX", 600_000); c.call("SET", "ever", 1); end = c.call("PEXPIRETIME", "far"); then = int(some_time_later() * 1000)
+        for after in (("DEL",), ("PERSIST",), ("PEXPIRE", 900_000), ("PEXPIRE", 1)):
+            for k in ("far", "ever"): c.call(after[0], k, *after[1:])
+            time.sleep(0.01); eq([c.call("REVERT", k, then) for k in ("far", "ever")], ["OK", "OK"]); eq([c.call("PEXPIRETIME", k) for k in ("far", "ever")], [end, -1])
+        # An end that somebody took away before that moment has nothing to do with it, nor one that passed before.
+        c.call("SET", "k", 1, "PX", 40); c.call("PERSIST", "k"); c.call("SET", "gone", 1, "PX", 1); then = int(some_time_later() * 1000)
+        for k in ("k", "gone"): c.call("SET", k, 2)
+        eq([c.call("REVERT", k, then) for k in ("k", "gone", "none")], ["OK"] * 3); eq([c.call("TTL", k) for k in ("k", "gone", "none")], [-1, -2, -2])
+        # Nobody can ask for it where the answer would have to wait.
+        eq(at_once(c, "MULTI", "REVERT k %d" % then, "EXEC")[1:], [Err("ERR Command not allowed inside a transaction"), Err("EXECABORT Transaction discarded because of previous errors.")])
+        for how in ("call", "pcall"): fails(c.call("EVAL", "return redis.%s('REVERT', KEYS[1], ARGV[1])" % how, 1, "k", then), "ERR This command is not allowed from script")
+
+
+def test_back_to_a_hash_with_nothing_left():
+    """When all its fields had ends of their own that have passed, too, there is nothing to say that it came back."""
+    with Server() as s:
+        c = s.conn(); c.call("HSET", "all", "f", 1, "g", 2); c.call("HSET", "some", "f", 1, "g", 2); c.call("HPEXPIRE", "all", 150, "FIELDS", 2, "f", "g"); c.call("HPEXPIRE", "some", 150, "FIELDS", 1, "f")
+        for k in ("all", "some"): c.call("PEXPIRE", k, 150)
+        then = int(some_time_later() * 1000); time.sleep(0.1)
+        eq([(c.call("REVERT", k, then), c.call("HGETALL", k), c.call("PTTL", k)) for k in ("all", "some")], [("OK", [], -2), (LATE, [b"g", b"2"], -1)])
+
+
 if __name__ == "__main__":
     main(globals())

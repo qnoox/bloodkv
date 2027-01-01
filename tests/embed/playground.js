@@ -54,6 +54,9 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
     await ask("FLUSHALL", /^OK$/);
     await ask("DBSIZE", /0$/);
     await ask("REVERT user:1001 " + (Date.now() - 60000), /^OK$/);
+    await ask("SET late x PX 50", /^OK$/); await page.waitForTimeout(60); await ask("EXISTS late", /0$/);
+    await ask("REVERT late " + (Date.now() - 1e7), /^OK$/); const made = await page.evaluate(async () => String((await run("HISTORY", "late", "WITHIDS"))[0][0]));
+    await ask("REVERT late " + made, /^OK, without an expiry: the old one has passed$/); await ask("TTL late", /-1$/); await ask("DEL late", /1$/);
     await ask("SET mine 1", /^OK$/);
     await ask("NONSENSE", /unknown command/);
     await ask("HELP hget", /^HGET key field\n/);

@@ -196,6 +196,9 @@ def test_one_command():
         run("cli", "-p", 1, "ping", code=1)
         run("cli", "-h", "no.such.host.invalid", "ping", code=1)
         run("cli", "--bogus", "1", code=1)
+        # A key whose time is over comes back without an end, and whoever typed it reads that.
+        run(*cli, "set", "late", "v", "px", 60); time.sleep(0.02); t = int(time.time() * 1000); until(lambda: run(*cli, "exists", "late") == b"0\n")
+        eq((run(*cli, "revert", "late", t), run(*cli, "ttl", "late")), (b"OK, without an expiry: the old one has passed\n", b"-1\n"))
 
 
 def test_is_it_alive():
