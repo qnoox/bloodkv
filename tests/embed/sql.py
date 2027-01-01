@@ -207,6 +207,15 @@ def test_the_past():
     with BloodKV(d) as db: eq(db.sql(q, as_of=then)[0][0], "free"); eq(db.sql("SELECT count(*) FROM t")[0][0], 2)
     with Server(dir=d) as s: eq(s.conn(resp3=True).call("SQL", "SELECT x FROM t ORDER BY x")[b"rows"], [[1], [2]])
     with BloodKV() as db: db("SET", "a", 1); objects(lambda: db.sql("FROM strings('a')", as_of="-1s"), "the past is only kept in files")
+    # A folder whose log began later than the data, and then was left for a while.
+    with Server("--save", "") as s:
+        c = s.conn(); at = []; on = lambda x: c.call("CONFIG", "SET", "appendonly", x); q = "SELECT count(*) FROM keys()"
+        for i, f in enumerate([lambda: on("no"), lambda: on("yes"), lambda: on("no"), lambda: on("yes"), lambda: 0]): f(); time.sleep(0.3); c.call("SET", "k%d" % i, 1); time.sleep(0.05); at.append("%.3f" % time.time()); time.sleep(0.05)
+        s.stop()
+        with BloodKV(s.dir) as db:
+            for t in "-9d", at[0], at[2]: since = objects(lambda: db.sql(q, as_of=t), "the log has a gap before that time: what was there is known from ").split(" from ")[1].split(" ")[0]; db.sql(q, as_of=since)
+            eq([db.sql(q, as_of=t)[0][0] for t in (at[1], at[3], at[4], "-0s")], [2, 4, 5, 5])
+        s.start()
 
 
 def test_files():
