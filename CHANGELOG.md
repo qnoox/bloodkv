@@ -44,6 +44,11 @@
 - **`INFO persistence` says since when the past is known** (`history_since`), and the dashboard shows it next to the timeline of a key. [More](docs/time-travel.md#since-when)
 - The MCP tool `key_history` shortens values of more than 1000 bytes and says how long they are, so that an agent does not get half a million characters for ten changes. `"full": true` gives all of it.
 - Fixed: SQL about a time without a log could answer with an older value after a `BGSAVE` and a restart.
+- **Large uploads over HTTP with `Transfer-Encoding: chunked`** take as long as those with a `Content-Length`: 32 MB in 0.08 s instead of 7 s.
+- **The MCP tool `get` shows a hash as an object and a set as a list,** and says so when it shows only a part of a key, with the command that reads on.
+- **SQL: `INSTALL` and `LOAD` of an extension that is not built in is an error.** It used to do nothing without a word. For what is built in (`json`, `parquet`, `icu`, `httpfs`, `excel`, `sqlite`, `encodings`, `vss`) they still do nothing, so scripts for DuckDB run.
+- The commands of a transaction can be 4 GB together. The one that would be more gets an error, and `EXEC` answers `EXECABORT`.
+- The log says when old history cannot be deleted, and when it works again.
 
 ## 0.1.1
 
