@@ -109,6 +109,8 @@ A word is whole when it is as long as its number says. The name of the command i
 
 To see one of them whole, ask for that moment: `ASOF id GET page`, with the id of the change from `HISTORY page PREVIEW 10 WITHIDS`.
 
+Agents that ask through MCP get at most 1000 bytes of each value from `key_history`, and are told so, with the full length. With `"full": true` they get everything.
+
 ## Since when
 
 `INFO persistence` says from when on everything is known, in milliseconds like the times in `HISTORY`:

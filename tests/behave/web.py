@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HTTP on the same port: REST in Upstash's shape, streams of events, metrics, the dashboard's files, MCP."""
 import base64, json, os, random, re, socket, tempfile, threading, time
-from rig import Server, eq, until, main, WINDOWS
+from rig import Err, Server, eq, until, main, WINDOWS
 
 
 class Web:
@@ -556,6 +556,32 @@ def test_agents():
         eq(w.post("/mcp", b"{")[1]["error"]["code"], -32700)
         eq(w.post("/mcp", b"[]")[1]["error"]["code"], -32600)
         eq(Web(s.port).ask("GET", "/mcp")[0], 405)
+
+
+def test_agents_get_the_beginning_of_what_is_long():
+    """An agent pays for every word. So long values come shortened in the history of a key, which says so, and there are ways to all of it."""
+    with Server() as s:
+        w, c = Web(s.port), s.conn(); long = "ä" * 700 + "z"  # 1401 bytes: one of the letters is cut in two
+        for v in ("x" * 1000, long, "short"): c.call("SET", "page", v)
+        c.call("HSET", "h", "f", long, "g", "y" * 1001)
+        def ask(**args):
+            r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "key_history", "arguments": args}})[1]["result"]; eq(r["isError"], False)
+            eq({x["type"] for x in r["content"]}, {"text"}); return json.loads(r["content"][0]["text"]), [x["text"] for x in r["content"][1:]]
+        plain = [[t, [x.decode() for x in a]] for t, a in c.call("HISTORY", "page")]
+        # What is short looks as it always has, next to something long as well.
+        got, more = ask(key="page"); eq((got[0], got[2]), (plain[0], plain[2])); eq(got[1], [plain[1][0], ["SET", "page", "ä" * 500], {"shortened": True, "bytes_in_full": [3, 4, 1401]}])
+        eq(len(more), 1); assert "1000 bytes" in more[0] and '"full": true' in more[0] and "ASOF" in more[0], more
+        eq(ask(key="page", limit=1), (plain[:1], [])); eq(ask(key="none"), ([], []))
+        eq(ask(key="h")[0][0][1:], [["HSET", "h", "f", "ä" * 500, "g", "y" * 1000], {"shortened": True, "bytes_in_full": [4, 1, 1, 1401, 1, 1001]}])
+        eq(ask(key="page", full=True), (plain, [])); eq(ask(key="page", full=False), (got, more))
+        named = ask(key="page", ids=True)[0]; eq([x[1:] for x in named], [x[1:] for x in got]); eq(int(named[1][0].split("-")[0]), got[1][0])
+        # As the remark says: this one change, whole.
+        eq(c.call("ASOF", named[1][0], "GET", "page").decode(), long)
+        r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[1]["result"]["tools"]; t = {x["name"]: x for x in r}["key_history"]
+        assert all(x in t["description"] for x in ("shortened", '["ASOF", id, "GET", key]', "ids", "full")) and t["inputSchema"]["properties"]["full"]["type"] == "boolean", t
+        c.call("SETBIT", "bits", 20_000, 1); c.call("SET", "bits", b"\xff\x80" * 900); got, more = ask(key="bits"); eq((got[0][2], len(more)), ({"shortened": True, "bytes_in_full": [3, 4, 1800]}, 1))
+        c.call("CONFIG", "SET", "appendonly", "no"); until(lambda: isinstance(c.call("HISTORY", "page"), Err))
+        r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "key_history", "arguments": {"key": "page"}}})[1]["result"]; eq((r["isError"], "appendonly" in r["content"][0]["text"], len(r["content"])), (True, True, 1))
 
 
 def test_many_at_once():
