@@ -1,6 +1,7 @@
 """Accounts that come and go while others log in."""
-import os, tempfile, threading, time
+import base64, hashlib, os, socket, subprocess, tempfile, threading, time
 
+import rig
 from rig import Server, eq, fails, main
 
 
@@ -86,6 +87,22 @@ def test_a_key_of_another_rule():
         for rules, want in ((("(%R~secret:* +@all)",), (True,) * 4), (("(~* +exists)",), (False,) * 4), (("(%R~secret:* +ts.mget +ts.mrange +ts.mrevrange)",), (True, False, False, False)), (("(%R~secret:* +sql)",), (False, True, True, False)),
                             (("(%R~secret:* +history)",), (False, False, False, True)), (("(%W~secret:* +@all)",), (False,) * 4), (("%R~secret:*",), (True,) * 4), (("allkeys",), (True,) * 4), ((), (False,) * 4)):
             eq((rules, sees(user("~a:*", "+@all", *rules))), (rules, want))
+
+
+def test_monitor_shows_no_passwords():
+    """Line by line what Redis and Valkey print."""
+    with Server() as s:
+        m, c = s.conn(), s.client(); eq(m.call("MONITOR"), "OK"); at = ("MIGRATE", "127.0.0.1", "1", "k", "0", "100"); many = ("MIGRATE", "127.0.0.1", "1", "", "0", "100"); no = "(redacted)"
+        want = []
+        def do(*a, shown=None): c.call(*a); want.append(shown or a)
+        do(*at, "AUTH", "pw", shown=(*at, "AUTH", no)); do(*at, "COPY", "auth2", "me", "pw", "REPLACE", shown=(*at, "COPY", "auth2", no, no, "REPLACE"))
+        do(*many, "AUTH2", "me", "auth", "KEYS", "auth", "k", shown=(*many, "AUTH2", no, no, "KEYS", "auth", "k")); do(*many, "KEYS", "auth", "auth2", "k"); do(*at, "AUTH", "keys", "AUTH", "pw", shown=(*at, "AUTH", no, "AUTH", no))
+        do(*at, "AUTH", "pw", "NOT", shown=(*at, "AUTH", no, "NOT")); do(*at, "AUTH"); do("migrate", *at[1:4], "x", "100", "AUTH", "pw", shown=("migrate", *at[1:4], "x", "100", "AUTH", no))
+        do("SET", "auth", "pw"); do("GET", "auth")
+        c.call("ACL", "SETUSER", "bob", ">pw"); c.call("CONFIG", "SET", "masterauth", "pw"); c.call("REPLICAOF", "NO", "ONE")  # never shown
+        for x in ((*at, "AUTH", "pw"), ("AUTH", "default", "pw"), ("HELLO", "2", "AUTH", "default", "pw", "SETNAME", "me")):
+            c.call("MULTI"); c.call(*x); c.call("EXEC"); want += [("MULTI",), x[:-1] + (no,) if x[-1] == "pw" and x[0] == "MIGRATE" else x[:1] + (no, no) if x[0] == "AUTH" else ("HELLO", "2", "AUTH", no, no, "SETNAME", "me"), ("EXEC",)]
+        for w in want: eq(m.read().split("] ", 1)[1], " ".join('"%s"' % x for x in w))
 
 
 main(globals())
