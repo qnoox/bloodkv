@@ -28,6 +28,10 @@
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
 - **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors took 1.1 ms instead of 12.5, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
+- **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
+- A setting with the dashes of the command line in a config file, like `--requirepass secret`, stops the start, and the message says how to write it. `requirepass` takes one word; a password with spaces takes quotes.
+- `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
+- The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
 
 ## 0.1.1
 

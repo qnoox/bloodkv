@@ -46,7 +46,7 @@ With the same arguments, replies and error texts as Redis 8.12 or, where only th
 | **Geo, JSON, vectors** | `GEOSEARCH ... BYPOLYGON`, `JSON.RESP`, `JSON.DEBUG MEMORY`, `JSON.NUMPOWBY`, vector sets |
 | **The server** | `COMMANDLOG` with its settings, the filters of `CLIENT LIST` and `CLIENT KILL` with `NOT-...` and all |
 
-Not there: arrays (`ARSET` and the others), times for members of sets (`SADDEX`, `SEXPIRE` and the others), `HIMPORT`, `BLESS`, `BACKUP`, `HOTKEYS`, and `FORMAT BSON` and `FPHA` in `JSON.SET`.
+Not there: arrays (`ARSET` and the others), times for members of sets (`SADDEX`, `SEXPIRE` and the others), `HIMPORT`, `BLESS`, `BACKUP`, `HOTKEYS`, `CLIENT IMPORT-SOURCE`, `LOLWUT`, and `FORMAT BSON` and `FPHA` in `JSON.SET`.
 
 Where the two differ from each other, BloodKV does as Redis does. Where it differs from both:
 
