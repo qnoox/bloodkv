@@ -94,6 +94,31 @@ def test_files_with_patterns_of_several_words():
         eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "SAVE"), "OK"); eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "LIST"), was)
 
 
+ODD = "p\xe4ss".encode("latin1")  # what an old program sends for päss
+SEEN = "p\ufffdss"                  # and how it would look as text
+
+
+def test_passwords_are_text():
+    """Settings are kept as text. A password in any other letters is refused, and not kept as another one."""
+    with Server() as s:
+        c = s.client()
+        for name in ("requirepass", "masterauth", "primaryauth"):
+            fails(c.call("CONFIG", "SET", "maxmemory", "5mb", name, ODD), "ERR CONFIG SET failed (possibly related to argument '%s') - the password is not UTF-8" % name)
+        eq(c.call("CONFIG", "GET", "maxmemory", "requirepass", "masterauth"), [b"requirepass", b"", b"maxmemory", b"0", b"masterauth", b""]); eq(s.client().call("PING"), "PONG")
+        eq(c.call("ACL", "SETUSER", "bob", "on", ">one", "~*", "+@all"), "OK"); was = c.call("ACL", "LIST")
+        for x in (b">", b"<"): r = c.call("ACL", "SETUSER", "bob", "off", x + ODD); fails(r, "ERR Error in ACL SETUSER modifier '%s...': the password is not UTF-8" % x.decode()); assert "ss" not in r.split("modifier")[1].split("SHA")[0].replace("password", ""), r
+        eq(c.call("ACL", "LIST"), was)
+        # A hash is one of any bytes.
+        eq(c.call("ACL", "SETUSER", "bob", "#" + hashlib.sha256(ODD).hexdigest()), "OK"); eq(c.call("ACL", "SETUSER", "ann", "on", ">" + SEEN, "~*", "+@all"), "OK")
+        eq(s.client().call("AUTH", "bob", ODD), "OK"); eq(s.client().call("HELLO", 2, "AUTH", "bob", ODD)[1], b"redis")
+        for user, p in (("bob", SEEN), ("ann", ODD)):
+            fails(s.client().call("AUTH", user, p), "WRONGPASS"); fails(s.client().call("HELLO", 3, "AUTH", user, p), "WRONGPASS")
+            for how in (b"Bearer " + user.encode() + b":" + (p if isinstance(p, bytes) else p.encode()), b"Basic " + base64.b64encode(user.encode() + b":" + (p if isinstance(p, bytes) else p.encode()))):
+                h = socket.create_connection(("127.0.0.1", s.port), 10); h.sendall(b"GET /get/x HTTP/1.1\r\nHost: localhost\r\nAuthorization: " + how + b"\r\n\r\n"); assert b" 401 " in h.recv(100), how; h.close()
+        eq(c.call("CONFIG", "SET", "requirepass", "p\u00e4ss"), "OK"); eq(s.client().call("AUTH", "p\u00e4ss"), "OK"); fails(s.client().call("AUTH", ODD), "WRONGPASS")
+        eq(c.call("CONFIG", "SET", "requirepass", SEEN), "OK"); eq(s.client().call("AUTH", SEEN), "OK"); fails(s.client().call("AUTH", ODD), "WRONGPASS"); eq(c.call("CONFIG", "SET", "requirepass", ""), "OK")
+
+
 def test_a_key_of_another_rule():
     """Keys that a user may use with one command are not read with another, in an answer about many keys either."""
     with Server("--appendonly", "yes") as s:
