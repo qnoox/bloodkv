@@ -699,6 +699,9 @@ def test_the_guides():
         c.call("HSET", "page:1", "title", "x"); c.call("JSON.SET", "order:1", "$", '{"id":1,"sum":3.5}'); c.call("ZADD", "scores", 1, "a"); c.call("RPUSH", "jobs", "a")
         c.call("SADD", "tags", "a"); c.call("XADD", "events", "*", "kind", "x"); c.call("TS.ADD", "temp:1", "*", 20.5); c.call("SET", "page:x", "y")
         c.call("HSET", "stock:1", "item", "Pen", "pieces", 9)
+        for i in range(3): c.call("HSET", "bull:mail:%d" % i, "data", '{"customer":"Ann"}', *(("failedReason", "mailbox full") if i else ()))
+        for m, v in ((0, 3), (1, 9), (20, 4)): c.call("TS.ADD", "fridge:dairy", 1772320000000 + m * 60000, v)
+        for did in ("look", "basket", "pay"): c.call("XADD", "visits", "*", "who", 986, "did", did, "came", "newsletter")
         time.sleep(1.2)
         c.call("HSET", "user:1", "plan", "free"); c.call("HSET", "stock:1", "pieces", 4)
         go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
@@ -707,6 +710,8 @@ def test_the_guides():
         go(f"COPY ({sale}) TO 'shop.duckdb' (SHEET 'orders')")
         for n in ("app.sqlite", "app.db"): app(os.path.join(d, n)).close()
         c2 = sqlite3.connect(os.path.join(d, "notes.sqlite")); c2.executescript("create table notes(id integer primary key, text); insert into notes values (1, 'x')"); c2.close()
+        go("COPY (SELECT 'rug' AS item, 3 AS pieces) TO 'south.xlsx'; COPY (SELECT 'north' AS region, 380000 AS plan) TO 'plan.xlsx'")
+        c2 = sqlite3.connect(os.path.join(d, "people.sqlite")); c2.executescript("create table visitors(shop text, people integer); insert into visitors values ('north', 5)"); c2.close()
         os.makedirs(os.path.join(d, "more"), exist_ok=True)
         go("; ".join(f"COPY (SELECT day, land, amount FROM ({sale})) TO '{x}'" for x in ("january.csv", "orders.xlsx", "more/a.csv", "plan.csv")))
         n = 0
@@ -714,6 +719,7 @@ def test_the_guides():
         for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
             for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
                 q = q.replace("'-1h'", "'-1s'").replace("'2026-03-02T00:00:00Z'", "'-1s'").replace("s3://shop/", "")
+                if guide == "README.md": q = q.replace("app.sqlite", "people.sqlite")  # one with a single table
                 # Tables of the server are made there, and one has a past.
                 if "CREATE TABLE sales" in q: assert len(ask(c, q)) > 3; time.sleep(1.2); ask(c, "DELETE FROM sales WHERE land = 'de'"); n += 1; continue
                 try: got = go(q)
