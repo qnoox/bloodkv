@@ -54,22 +54,35 @@ def test_wrong_options():
     # The server has settings, and no short names for them.
     eq(wrong("-p", 7000), "expected --setting, got '-p', did you mean --port?"); eq(wrong("-prot", 7000), "expected --setting, got '-prot', did you mean --port?"); eq(wrong("open", "-p", 7000), "expected --setting, got '-p', did you mean --port?")
     eq(wrong("-z"), "expected --setting, got '-z'")
+    eq(wrong("-pass", "x"), "expected --setting, got '-pass', did you mean --requirepass?")
+    # A config file is for the server alone, it would be written to otherwise.
+    for what in ((), ("redis://127.0.0.1:1",)): eq(wrong("open", *what, "--config", "x.conf"), "there is no setting called 'config'. `bloodkv cli config get '*'` lists them all")
 
 
 def test_a_config_file_with_misspelt_settings():
-    """The tools read only some of the settings, so they say it and go on."""
+    """The tools stop where the server would not start: the line may be the one that says where the data is."""
     with Server() as s: s.client().call("SET", "a", 1)
-    d = tempfile.mkdtemp(prefix="bloodkv-test-")
+    d = os.path.realpath(tempfile.mkdtemp(prefix="bloodkv-test-"))
     conf = os.path.join(d, "kv.conf")
-    open(conf, "w").write("dir '%s'\nmaxmmory 1gb\nwombat 5\nbackup-kep 5\njemalloc-bg-thread no\nport 7000\n" % s.dir)
     os.mkdir(d + "/copy")
     where = {"backup": [d + "/copy", "--once"], "check": [], "rewind": ["--to", "-1s"], "export": [d + "/a.rdb"]}
     where["restore"] = [d + "/copy", d + "/back"]
-    for tool, more in where.items():
-        p = subprocess.run([BIN, tool, *more, "--config", conf], capture_output=True, timeout=60)
-        eq((tool, p.returncode), (tool, 0))
-        eq(p.stderr.decode().splitlines()[:3], ["%s, line %d does nothing: there is no setting called '%s'%s" % (conf, *x) for x in (
-            (2, "maxmmory", ", did you mean 'maxmemory'?"), (3, "wombat", ""), (4, "backup-kep", ", did you mean 'backup-keep'?"))])
+    def call(tool): return subprocess.run([BIN, tool, *where[tool], "--config", conf], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=d)
+    files = lambda: {os.path.join(a, x): os.stat(os.path.join(a, x)).st_mtime_ns for a, _, b in os.walk(s.dir) for x in b}
+    before = files()
+    for line, why in (("maxmmory 1gb", "there is no setting called 'maxmmory', did you mean 'maxmemory'?"), ("dri '%s'" % s.dir, "there is no setting called 'dri', did you mean 'dir'?"),
+                      ("requirepass", "there is no password after 'requirepass'. To have none, write requirepass \"\""), ("password pw", "there is no setting called 'password', did you mean 'requirepass'?")):
+        open(conf, "w").write("dir '%s'\nwombat 5\nbackup-kep 5\n%s\n" % (s.dir, line))
+        want = ["bloodkv: %s, line 2 does nothing: there is no setting called 'wombat'" % conf, "%s, line 3: there is no setting called 'backup-kep', did you mean 'backup-keep'?" % conf, "%s, line 4: %s" % (conf, why)]
+        for tool in where:
+            p = call(tool); eq((tool, p.returncode, p.stdout, p.stderr.decode().splitlines()), (tool, 1, b"", want))
+        # The same words from the server.
+        p = subprocess.run([BIN, conf], stdin=subprocess.DEVNULL, capture_output=True, timeout=60, cwd=d); eq((p.returncode, p.stderr.decode().splitlines()), (1, want))
+    eq(files(), before); eq((sorted(os.listdir(d)), os.listdir(d + "/copy")), (["copy", "kv.conf"], []))
+    # A name that is not close to any may belong to another program.
+    open(conf, "w").write("dir '%s'\njemalloc-bg-thread no\nwombat 5\nport 7000\n" % s.dir)
+    for tool in where:
+        p = call(tool); eq((tool, p.returncode, p.stderr.decode().splitlines()[:1]), (tool, 0, ["%s, line 3 does nothing: there is no setting called 'wombat'" % conf]))
 
 
 def test_right_options():

@@ -125,6 +125,15 @@ This way only programs on your machine reach it. `-p 6379:6379` lets others in a
 
 The image is 31 MB, 15 to download: the program, the C library, OpenSSL, and the authorities that sign certificates. There is no shell and no package manager in it, and the server does not run as root. It is there for x86 and ARM.
 
+With a [config file](configuration.md), here `conf/bloodkv.conf`:
+
+```sh
+docker run -d --name kv -p 127.0.0.1:6379:6379 -v kv:/data -v "$PWD/conf:/conf" bloodkv --config /conf/bloodkv.conf
+```
+
+- The image starts the server with `--bind 0.0.0.0 --dir /data`, and the command line wins over the file. So `bind` and `dir` in the file have no effect there: the data is always in the volume. To change them, put them behind the name of the image, where the last one counts: `bloodkv --config /conf/bloodkv.conf --dir /data/other`.
+- The server runs as user 6379, and has to be able to read the file. `CONFIG REWRITE` needs to write to it and to its folder (`chown -R 6379 conf`), and the folder has to be mounted, not only the file. Add `:ro` if the file is not to change.
+
 `bloodkv cli --alive` is made for health checks. It ends with 0 as soon as the server answers anything, even that it wants a password or that it is still loading. Docker uses it by itself. For Kubernetes:
 
 ```yaml
