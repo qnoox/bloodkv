@@ -558,6 +558,22 @@ def test_agents():
         eq(Web(s.port).ask("GET", "/mcp")[0], 405)
 
 
+def test_an_agent_with_a_user_of_its_own():
+    """The user that docs/http.md suggests: every tool works, and nothing of others is read or lost."""
+    line = next(l for l in open(os.path.join(os.path.dirname(__file__), "../../docs/http.md"), encoding="utf8") if l.startswith("ACL SETUSER agent "))
+    with Server("--appendonly", "yes") as s:
+        c, w = s.client(), Web(s.port); eq(c.call("SET", "other", "theirs"), "OK"); eq(c.call(*line.split()), "OK")
+        def tool(name, **args):
+            r = w.post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}, Authorization="Bearer agent:secret")[1]["result"]
+            return r["isError"], r["content"][0]["text"]
+        eq(tool("set", key="agent:a", value="first"), (False, "OK")); time.sleep(0.05); t = str(int(time.time() * 1000)); time.sleep(0.05); eq(tool("set", key="agent:a", value="second"), (False, "OK"))
+        eq(tool("get", key="agent:a"), (False, "second")); eq(len(json.loads(tool("key_history", key="agent:a")[1])), 2); eq(tool("undo", key="agent:a", when=t)[0], False); eq(tool("get", key="agent:a"), (False, "first"))
+        eq(json.loads(tool("sql", query="SELECT * FROM strings('*')")[1])["rows"], [["agent:a", "first"]]); eq(tool("run_command", command=["APPEND", "agent:a", "!"]), (False, "6")); eq(sorted(json.loads(tool("find_keys")[1])), ["agent:a", "other"])
+        for x in (("get", dict(key="other")), ("set", dict(key="other", value="x")), ("delete", dict(keys=["other"])), ("key_history", dict(key="other")), ("undo", dict(key="other", when=t)), ("sql", dict(query="SELECT * FROM 'x.csv'"))): eq((x, tool(x[0], **x[1])[0]), (x, True))
+        for x in ("FLUSHALL", "FLUSHDB", "SWAPDB 0 1", "KEYS *", "INFO", "CONFIG GET *", "ACL LIST", "CLIENT LIST", "SHUTDOWN", "SAVE", "RENAME agent:a other", "COPY other agent:b"): assert "NOPERM" in tool("run_command", command=x.split())[1], x
+        eq(tool("delete", keys=["agent:a"]), (False, "1")); eq(c.call("GET", "other"), b"theirs")
+
+
 def test_agents_get_the_beginning_of_what_is_long():
     """An agent pays for every word. So long values come shortened in the history of a key, which says so, and there are ways to all of it."""
     with Server() as s:
