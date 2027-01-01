@@ -299,6 +299,282 @@ const db = await open({ name: "app" });   // in a browser: still there after a r
 db("ZADD", "scores", 10, "ann");
 ```
 
+## Advanced
+
+Questions that people have about their data, what to type, and what comes back. Type the SQL in the dashboard or after `bloodkv sql`, or send it from any Redis client: `SQL "..."`.
+
+### What did we have at midnight, and what went since?
+
+Every key has a past, and SQL can put it next to the present. Nobody had to plan for it: no copy at night, no extra table.
+
+```sql
+SELECT now.item, was.pieces AS midnight, now.pieces AS now
+FROM hashes('stock:*') now
+JOIN hashes('stock:*', as_of = '2026-03-02T00:00:00Z') was USING (key)
+WHERE now.pieces < was.pieces
+ORDER BY was.pieces - now.pieces DESC;
+```
+
+```text
+┌───────────┬──────────┬────────┐
+│   item    │ midnight │  now   │
+│  varchar  │  bigint  │ bigint │
+├───────────┼──────────┼────────┤
+│ oak desk  │      102 │     81 │
+│ rug       │       89 │     76 │
+│ desk lamp │      125 │    116 │
+│ chair     │       51 │     47 │
+└───────────┴──────────┴────────┘
+4 rows
+```
+
+`Z` is UTC, and `+01:00` works as well. The last 24 hours are there by themselves, and a week with `--history-hours 168`, [as long as it fits](docs/time-travel.md#what-it-costs).
+
+### What fills our Redis?
+
+```sh
+bloodkv open redis://10.0.0.5:6379
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kinds-dark.png">
+  <img src="docs/images/kinds-light.png" alt="All kinds of keys in a Redis, the largest first: 46,000 sessions take 9.1 MB, and only 32 % of them run out">
+</picture>
+
+Sessions, and two of three never run out. You look at a copy in the memory of your own computer, so no question slows your Redis down. It makes that copy once, as for a new replica, and nothing is ever written there. The copy follows every change, and is gone when you end it with Ctrl and C. [What it costs](docs/open.md#what-it-costs-your-server)
+
+### And these
+
+<details><summary><b>Every branch sends another kind of file. Who is behind the plan?</b> CSV, Excel and JSON in one question</summary>
+
+For whoever puts the month together from what others send. Packed CSV, an Excel sheet and JSON, compared with a plan in another sheet:
+
+```sh
+bloodkv sql "
+  WITH sales AS (
+    FROM 'north/*.csv.gz' UNION ALL BY NAME
+    FROM 'south.xlsx' UNION ALL BY NAME
+    FROM 'west.json')
+  SELECT region, sum(amount)::INT AS sold, plan, round(100 * sum(amount) / plan)::INT AS percent
+  FROM sales JOIN 'plan.xlsx' USING (region)
+  GROUP BY ALL ORDER BY percent"
+```
+
+```text
+┌─────────┬─────────┬────────┬─────────┐
+│ region  │  sold   │  plan  │ percent │
+│ varchar │ integer │ bigint │ integer │
+├─────────┼─────────┼────────┼─────────┤
+│ north   │  360955 │ 380000 │      95 │
+│ south   │  194146 │ 190000 │     102 │
+│ west    │  307148 │ 290000 │     106 │
+└─────────┴─────────┴────────┴─────────┘
+3 rows
+```
+
+No server, no import: the files are read where they are, and the title above the columns of `south.xlsx` is skipped by itself. One line makes something else of them:
+
+```sql
+COPY (FROM 'south.xlsx') TO 'south.parquet';              -- a sheet into Parquet
+COPY 'plan.xlsx' TO hashes('plan:{region}');              -- a sheet into keys, for your app
+SELECT shop, sum(people) FROM 'app.sqlite' GROUP BY ALL;  -- the database of an app
+```
+
+In a Python script it is the same SQL, [also without a server](docs/embedding.md#sql):
+
+```python
+from bloodkv import BloodKV
+best = "SELECT item, sum(pieces) AS sold FROM 'south.xlsx' GROUP BY ALL ORDER BY sold DESC LIMIT 2"
+for item, sold in BloodKV().sql(best): print(item, sold)
+```
+
+```text
+rug 600
+floor lamp 500
+```
+
+[Which files, and how](docs/formats.md). Iceberg, Delta Lake, maps and other extensions of DuckDB are not there.
+
+</details>
+
+<details><summary><b>Whose jobs fail, and why?</b> The queue of BullMQ, asked in SQL</summary>
+
+For whoever looks after a queue. BullMQ keeps every job as a hash, so its queue `mail` can be asked, here in the copy of the Redis above:
+
+```sql
+SELECT data->>'customer' AS customer, count(*) AS jobs,
+       count(failedReason) AS failed, mode(failedReason) AS mostly
+FROM hashes('bull:mail:*')
+GROUP BY ALL HAVING failed > 0
+ORDER BY failed DESC LIMIT 10;
+```
+
+```text
+┌─────────────────────┬────────┬────────┬────────────────────┐
+│      customer       │  jobs  │ failed │       mostly       │
+│       varchar       │ bigint │ bigint │      varchar       │
+├─────────────────────┼────────┼────────┼────────────────────┤
+│ Gull Island Ferries │     92 │     31 │ no such address    │
+│ Delta Print         │     46 │     22 │ mailbox full       │
+│ Birch & Co          │     47 │      4 │ timeout after 30 s │
+└─────────────────────┴────────┴────────┴────────────────────┘
+3 rows
+```
+
+BloodKV's own queues are not tables yet: `QLIST mail dead` lists what failed there.
+
+</details>
+
+<details><summary><b>Somebody forgot the <code>WHERE</code>. Can we have the prices back?</b> A table with an undo</summary>
+
+For whoever keeps a table that others change. A table on the server is a key, so it has a past as well:
+
+```sh
+bloodkv sql "CREATE TABLE server.prices AS FROM 'prices.csv'"
+```
+
+Ten minutes later, when only the rug was meant:
+
+```sh
+bloodkv sql "UPDATE prices SET price = price / 2"
+bloodkv sql "SELECT item, was.price AS before, now.price AS now
+  FROM prices now JOIN tables('prices', as_of = '-5m') was USING (item) ORDER BY item LIMIT 3"
+bloodkv cli REVERT prices -5m
+```
+
+```text
+┌────────┐
+│ Count  │
+│ bigint │
+├────────┤
+│      6 │
+└────────┘
+┌────────────┬────────┬────────┐
+│    item    │ before │  now   │
+│  varchar   │ double │ double │
+├────────────┼────────┼────────┤
+│ chair      │  119.0 │   59.5 │
+│ desk lamp  │   39.0 │   19.5 │
+│ floor lamp │   89.0 │   44.5 │
+└────────────┴────────┴────────┘
+3 rows
+OK
+```
+
+Such tables have no `PRIMARY KEY` and no index, and several statements cannot be one change. [What they can do](docs/sql.md#tables)
+
+</details>
+
+<details><summary><b>How long was the fridge too warm?</b> Readings of sensors, and the gaps in them</summary>
+
+For whoever has sensors, and has to show what they measured. Each fridge sends its reading with `TS.ADD fridge:dairy * 3.5`, once a minute:
+
+```sql
+SELECT split_part(key, ':', 2) AS fridge, max(value) AS warmest,
+       min(time) FILTER (value > 8) AS above_8_since, count(*) FILTER (value > 8) AS minutes
+FROM series('fridge:*')
+GROUP BY ALL ORDER BY minutes DESC, fridge;
+```
+
+```text
+┌─────────┬─────────┬──────────────────────────┬─────────┐
+│ fridge  │ warmest │      above_8_since       │ minutes │
+│ varchar │ double  │ timestamp with time zone │ bigint  │
+├─────────┼─────────┼──────────────────────────┼─────────┤
+│ dairy   │    11.0 │ 2026-02-28 23:01:00+00   │     157 │
+│ bakery  │     4.6 │ NULL                     │       0 │
+│ fish    │     2.1 │ NULL                     │       0 │
+└─────────┴─────────┴──────────────────────────┴─────────┘
+3 rows
+```
+
+And did one of them say nothing for a while?
+
+```sql
+SELECT key, time AS last_reading, next - time AS silent
+FROM (SELECT *, lead(time) OVER (PARTITION BY key ORDER BY time) AS next FROM series('fridge:*'))
+WHERE next - time > INTERVAL 5 MINUTES;
+```
+
+```text
+┌─────────────┬──────────────────────────┬──────────┐
+│     key     │       last_reading       │  silent  │
+│   varchar   │ timestamp with time zone │ interval │
+├─────────────┼──────────────────────────┼──────────┤
+│ fridge:fish │ 2026-02-27 02:59:00+00   │ 04:26:00 │
+└─────────────┴──────────────────────────┴──────────┘
+```
+
+A week of three fridges, 29,975 readings, takes 107 KB of memory. [Averages by the hour keep themselves](docs/time-series.md#keep-the-averages-for-longer). Labels are for the `TS.` commands; in SQL there are only the name of the key, the time and the value.
+
+</details>
+
+<details><summary><b>Who buys, and where do they come from?</b> Events as they happen, and a board for the team</summary>
+
+For whoever wants to know that without an analytics service. The shop writes down every step, in one line: `XADD visits * who 986 did basket came newsletter`
+
+```sql
+SELECT came, count(DISTINCT who) AS looked,
+       count(DISTINCT who) FILTER (did = 'basket') AS basket,
+       count(DISTINCT who) FILTER (did = 'pay') AS paid,
+       round(100 * paid / looked)::INT AS percent
+FROM stream('visits')
+GROUP BY came ORDER BY percent DESC;
+```
+
+```text
+┌────────────┬────────┬────────┬────────┬─────────┐
+│    came    │ looked │ basket │  paid  │ percent │
+│  varchar   │ bigint │ bigint │ bigint │ integer │
+├────────────┼────────┼────────┼────────┼─────────┤
+│ a friend   │    326 │    201 │    111 │      34 │
+│ newsletter │    515 │    215 │    130 │      25 │
+│ search     │    959 │    236 │    129 │      13 │
+└────────────┴────────┴────────┴────────┴─────────┘
+3 rows
+```
+
+*Pin* in the dashboard puts such an answer on a board, as a number or a chart. A click on *newsletter* in one chart, and all others show only that:
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/filter-dark.png">
+  <img src="docs/images/filter-light.png" alt="A board: 515 visitors, 130 paid. In the chart of where they come from, only the bar of the newsletter is in full colour; the chart of how far they get shows 515, 215 and 130">
+</picture>
+
+It asks again every few seconds, if you like. *Save as a file* makes one small file of it, which others drop on their page, and *Save as a page* one that shows the numbers as they are now, without a server. [More about boards](docs/sql.md#boards-that-filter)
+
+</details>
+
+<details><summary><b>May an agent answer questions about our data, without being able to change it?</b> MCP, and a user who can only read</summary>
+
+For whoever does not want to write every question in SQL. Make a user that can only read:
+
+```sh
+bloodkv cli ACL SETUSER analyst on '>secret' '~*' +@read +sql
+```
+
+Give it to the agent:
+
+```json
+{ "mcpServers": { "shop": {
+  "type": "http", "url": "http://localhost:6379/mcp",
+  "headers": { "Authorization": "Bearer analyst:secret" } } } }
+```
+
+Then ask it something like "do people from the newsletter buy more?". It finds the tool `sql`, which explains how keys are tables. What it must not do is refused by the server, whatever anybody talks it into:
+
+```sh
+curl localhost:6379/del/visits -H 'Authorization: Bearer analyst:secret'
+```
+
+```text
+{"error":"NOPERM User analyst has no permissions to run the 'del' command"}
+```
+
+Two things belong to it. The server needs a password (`--requirepass`), otherwise whoever leaves out the header may do everything. And the user is gone after a restart unless there is an [`aclfile`](docs/configuration.md) and `ACL SAVE`. Without a user of its own an agent can also write, and take that back: [its tools](docs/http.md#for-ai-agents).
+
+</details>
+
 ## Examples
 
 A board that several people move cards on at once, with a slider that shows it as it was. It is [one HTML file](examples/board.html) without a backend. To open it from the disk, start the server with `--http-origins null`:
