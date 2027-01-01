@@ -16,18 +16,31 @@ const ONLY_READ: str = "a file that is attached is only read. CREATE TABLE ... A
 
 fn slow(path: str) -> tables.Trouble { oops("TransactionContext Error: $path has been changed by somebody else in the meantime: ask again") }
 
-/// Does something with the open file `raw`.
-fn with_fd<T>(raw: i32, f: std.os.Fd -> Result<T, std.sys.IoError>) -> T fails { std.sys.IoError } {
-    let fd = std.os.from_raw(raw)
-    let r = f(fd)
-    let _ = std.os.into_raw(move fd)
+fn held_of(v: Vec<Held>, file: u64) -> Option<std.sync.Shared<std.os.Fd>> {
+    for h in v.view_linear() { if h.file == file { return .Some(h.fd.share()) } }
+    .None
+}
+
+fn take_held(mut v: Vec<Held>, file: u64) -> Option<Held> {
+    for i in 0..v.len() { if v[i].file == file { return .Some(v.swap_remove(i) catch { NotFound { .. } => return .None }) } }
+    .None
+}
+
+/// Does something with file `file`, which is open to be changed. Several threads can do it at once.
+fn Drawer.with_fd<T>(d: Drawer, file: u64, f: std.os.Fd -> Result<T, std.sys.IoError>) -> T needs { std.sys.Fs } fails { std.sys.IoError } {
+    let x = std.sync.Shared.with_mutex(d.open) { mut v => held_of(v, file) } ?? fail std.sys.IoError { kind: .NotFound, path: "" }
+    let r = std.sync.Shared.with(x, f)
+    shut(move x)
     r?
 }
+
+/// Whoever is the last to have it closes it.
+fn shut(move x: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } { std.sync.Shared.release_with(move x) { move fd => let _ = try std.sys.Fs.close(move fd) } }
 
 /// Opens a file to change it, and locks it. Whatever somebody else has changed until now, `Paper` knows then. The answer is whether that was something.
 fn Drawer.grab(d: Drawer, file: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { tables.Trouble } {
     let p = d.look(file)?
-    if p.edit.is_some() || p.far || p.mem.is_some() || p.held.is_some() { fail oops("${p.path} cannot be changed") }
+    if p.edit || p.far || p.mem.is_some() || p.held.is_some() { fail oops("${p.path} cannot be changed") }
     try {
         let fd = opened(p.path)?
         // Another statement needs only a moment. Whoever has it open in DuckDB may keep it for hours.
@@ -40,9 +53,12 @@ fn Drawer.grab(d: Drawer, file: u64) -> bool needs { std.sys.Fs, std.sys.Clock }
             break
         }
         let s = try { let s = std.sys.Fs.stat_fd(fd)?; (s.len, s.inode, s.modified.ns, std.sys.Fs.stat(std.sys.Fs.resolve(p.path)?)?.inode) }
-        let raw = std.os.into_raw(move fd)
-        let ok = try { d.locked(file, p, raw, locked, bad, s)? }
-        if ok.is_err() { std.sys.Fs.close(std.os.from_raw(raw))? }
+        let ok = try { d.locked(file, p, locked, bad, s)? }
+        if ok.is_err() { std.sys.Fs.close(move fd)? } else {
+            let x = std.sync.Shared.new(move fd)
+            std.sync.Shared.with_mutex(d.open) { mut v => v.push_linear(Held { file, fd: move x }) }
+            std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = true }
+        }
         ok?
     } catch { std.sys.IoError { kind, path } => fail oops(told(std.sys.IoError { kind, path })), tables.Trouble { msg } => fail oops(msg) }
 }
@@ -61,13 +77,13 @@ fn opened(path: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock } fails { st
     }
     fail oops("IO Error: $path is open in another program, or must not be changed. Close it there first")
 }
-/// `raw` is it, if it is `locked`. What somebody else has done until then is found by its size and time.
-fn Drawer.locked(d: Drawer, file: u64, p: Paper, raw: i32, locked: bool, bad: Option<std.sys.IoError>, s: Result<(u64, u64, i64, u64), std.sys.IoError>) -> bool needs { std.sys.Fs } fails { tables.Trouble } {
+/// It is `locked`, or else `bad` says why not. What somebody else has done until then is found by its size and time.
+fn Drawer.locked(d: Drawer, file: u64, p: Paper, locked: bool, bad: Option<std.sys.IoError>, s: Result<(u64, u64, i64, u64), std.sys.IoError>) -> bool needs { std.sys.Fs } fails { tables.Trouble } {
     if !locked { fail oops(if bad is .Some(e) { "${p.path} cannot be locked: ${told(e.clone())}" } else { "IO Error: ${p.path} is open in another program. Close it there first" }) }
     no_log(p.path)?
     let (len, inode, time, there) = match s { .Ok(x) => x, .Err(e) => fail oops(told(e.clone())) }
     if inode != there { fail slow(p.path) }
-    std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = .Some(raw); v[file].size = len; v[file].inode = inode; v[file].time = time }
+    std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = len; v[file].inode = inode; v[file].time = time }
     len != p.size || inode != p.inode || time != p.time
 }
 
@@ -83,28 +99,29 @@ fn no_log(path: str) needs { std.sys.Fs } fails { tables.Trouble } {
 /// Nothing comes of it: the file gets the length that it had, and is free again.
 fn Drawer.let_go(d: Drawer, file: u64, cut: bool) needs { std.sys.Fs } {
     let p = (try d.look(file)).ok() ?? return
-    let raw = p.edit ?? return
-    if cut { let _ = try { with_fd(raw) { fd => try { if std.sys.Fs.size(fd)? > p.size { std.sys.Fs.truncate(fd, p.size)? } } }? } }
+    if !p.edit { return }
+    if cut { let _ = try { d.with_fd(file) { fd => try { if std.sys.Fs.size(fd)? > p.size { std.sys.Fs.truncate(fd, p.size)? } } }? } }
     let time = p.time
-    if (try { with_fd(raw) { fd => try { std.sys.Fs.stat_fd(fd)?.modified.ns } }? }) is .Ok(t) { time = t }
-    std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = .None; v[file].time = time }
-    let _ = try std.sys.Fs.close(std.os.from_raw(raw))
+    if (try { d.with_fd(file) { fd => try { std.sys.Fs.stat_fd(fd)?.modified.ns } }? }) is .Ok(t) { time = t }
+    std.sync.Shared.with_mutex(d.v) { mut v => v[file].edit = false; v[file].time = time }
+    let x = std.sync.Shared.with_mutex(d.open) { mut v => take_held(mut v, file) }
+    match move x { .Some(h) => { let Held { file: _, fd } = move h; shut(move fd) }, .None => {} }
 }
 
 /// Makes what was written valid.
 fn Drawer.seal(d: Drawer, file: u64, s: tables.DuckSeal) needs { std.sys.Fs } fails { tables.Trouble } {
     let p = d.look(file)?
-    let raw = p.edit ?? fail oops("${p.path} is not being changed")
-    let first = try { with_fd(raw) { fd => try { std.sys.Fs.sync(fd, .Stable)? } }? }
+    if !p.edit { fail oops("${p.path} is not being changed") }
+    let first = try { d.with_fd(file) { fd => try { std.sys.Fs.sync(fd, .Stable)? } }? }
     if first is .Err(e) { d.let_go(file, true); fail oops("${told(e.clone())}. Nothing has been changed") }
     // From here on the length stays as it is: the header may be there, whatever is said.
-    let then = try { with_fd(raw) { fd => try {
+    let then = try { d.with_fd(file) { fd => try {
         let i: u64 = 0
         while i < s.head.len() { i += std.sys.Fs.write_at(fd, s.at + i, s.head.view_range(i, s.head.len()))? }
         std.sys.Fs.sync(fd, .Stable)?
     } }? }
-    if then.is_ok() { let _ = try { with_fd(raw) { fd => try { if std.sys.Fs.size(fd)? > s.size { std.sys.Fs.truncate(fd, s.size)? } } }? } }
-    if (try { with_fd(raw) { fd => try { std.sys.Fs.size(fd)? } }? }) is .Ok(n) { std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = n } }
+    if then.is_ok() { let _ = try { d.with_fd(file) { fd => try { if std.sys.Fs.size(fd)? > s.size { std.sys.Fs.truncate(fd, s.size)? } } }? } }
+    if (try { d.with_fd(file) { fd => try { std.sys.Fs.size(fd)? } }? }) is .Ok(n) { std.sync.Shared.with_mutex(d.v) { mut v => v[file].size = n } }
     d.let_go(file, false)
     if then is .Err(e) { fail oops("${told(e.clone())}. Look whether the change is there: that is not certain") }
 }

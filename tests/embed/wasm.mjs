@@ -105,6 +105,27 @@ await rejects(open(new Uint8Array(3)));
   await rejects(begin(), /no snapshot .* can be read/);
 }
 
+// When memory has run out, the module answers nothing any more. The reason is told, and whoever closes the database can open it again.
+{
+  const there = new Map(), real = WebAssembly.instantiate;
+  let next = false, gone = false, closed = 0;
+  const keeper = { read: () => [...there.values()], write(pieces) { for (const p of pieces) if (p[2]) there.set(p[0] + " " + p[1], p); }, close() { closed++; } };
+  const call = (name, f) => (...a) => {
+    if (gone) throw new WebAssembly.RuntimeError("no more answers");
+    if (next && name === "bkv_run") { gone = true; throw new WebAssembly.RuntimeError("the reason"); }
+    return f(...a);
+  };
+  WebAssembly.instantiate = async (...a) => ({ exports: Object.fromEntries(Object.entries((await real(...a)).exports).map(([k, f]) => [k, typeof f === "function" ? call(k, f) : f])) });
+  try {
+    const db = await open({ module, keeper, onerror() { } }), alone = await open({ module });
+    db("SET", "a", 1); await db.sync(); next = true;
+    throws(() => db("SET", "b", 2), /the reason/); throws(() => db("GET", "a"), /no more answers/); throws(() => db.save(), /no more answers/);
+    await rejects(db.close(), /no more answers/); eq(closed, 1); throws(() => db("PING"), /closed/); await db.close(); await alone.close();
+    next = gone = false;
+    const again = await open({ module, keeper }); eq(again("GET", "a"), "1"); await again.close(); eq(closed, 2);
+  } finally { WebAssembly.instantiate = real; }
+}
+
 // What is deleted is given back.
 {
   const db = await open({ module }), big = Array(1000).fill("x".repeat(100)), held = () => process.memoryUsage().external / 1048576;

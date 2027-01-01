@@ -652,6 +652,45 @@ def test_files_are_private():
 
 
 @both
+def test_clients_come_and_go_until_the_server_stops():
+    """Everybody gets an answer until it stops, none of the connections stays open, and nothing that was confirmed is lost."""
+    first, said, wrong, stopping = Server("--threads", "2", "--appendonly", "yes"), [0], [], threading.Event()
+    # Under wine these would be the files of wine.
+    def files(): return len(os.listdir("/proc/%d/fd" % first.p.pid)) if os.path.isdir("/proc/self/fd") and not rig.WINDOWS else 0
+    def come_and_go(s, times):
+        for _ in range(times):
+            try:
+                with socket.create_connection(("127.0.0.1", s.port), 5) as c:
+                    c.sendall(b"INCR n\r\n")
+                    d = c.recv(100)
+                    if d.startswith(b":"): said.append(int(d[1:])); continue
+            except OSError as e: d = e
+            if not stopping.wait(1): wrong.append(d)
+            return
+    def crowd(s, times): all = [threading.Thread(target=come_and_go, args=(s, times)) for _ in range(8)]; [t.start() for t in all]; return all
+    c = first.client()
+    eq(c.call("PING"), "PONG")
+    # By the second half every thread has started and has its own files.
+    for t in crowd(first, 125): t.join()
+    time.sleep(0.5); before = files()
+    for t in crowd(first, 125): t.join()
+    until(lambda: files() <= before, 10)
+    eq((wrong, max(said)), ([], 2000))
+    eq(first.stop(), 0)
+    for _ in range(8):
+        # They keep coming while it stops.
+        s = Server("--threads", "2", "--appendonly", "yes", dir=first.dir)
+        assert int(s.client().call("GET", "n")) >= max(said), "changes are lost"
+        stopping.clear()
+        all, many = crowd(s, 1 << 30), len(said)
+        until(lambda: len(said) > many + 200, 20)
+        stopping.set()
+        eq(s.stop(), 0)
+        for t in all: t.join()
+        eq(wrong, [])
+
+
+@both
 def test_a_script_is_all_or_nothing():
     """Scripts change keys in several shards, some never announced, while snapshots are taken and the server is killed."""
     s = Server("--appendfsync", "always"); done = [0] * 6
