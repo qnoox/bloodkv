@@ -31,12 +31,15 @@
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
 - **The dashes of the command line in a config file stop the start,** as in `--requirepass secret` and `--dir=/data`, and the message says how to write it. Nothing in such a file would count.
 - **`requirepass`, `masterauth` and `masteruser` take one word,** as in Redis and Valkey. One with spaces takes quotes.
-- **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. What `\x` stands for has to be UTF-8. On Windows, write paths as `'D:\data'`.
+- **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. Everything in a setting has to be UTF-8, and is an error otherwise. On Windows, write paths as `'D:\data'`.
+- Passwords are UTF-8, like all settings: `CONFIG SET` and `ACL SETUSER` say so when one is not. A user can have one of any bytes as its SHA-256: `ACL SETUSER name #...`.
+- **`ACL SETUSER` takes a pattern as one word,** as in Redis and Valkey: one with a space or a tab in it is a syntax error, in the same words. Files with users are read as before.
 - **Files of Valkey 9.1 with users start:** `alldbs` is understood. `db=...` and `resetdbs` are errors, as every user may use all databases here.
 - `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
 - **`bloodkv rewind` and `bloodkv export` refuse a time that nobody can know,** say from when on the past is known, and change nothing. The errors of `ASOF`, `REVERT` and SQL about such a time say so, too.
 - **`REVERT` brings back a key that had run out.** Its old end has passed, so it comes back without one, and the answer says so: `OK, without an expiry: the old one has passed`. The dashboard, the MCP tool `undo`, the library and WebAssembly say it, too. [More](docs/time-travel.md#a-key-that-has-run-out)
+- The guide for AI agents suggests a user that reaches only its own keys and nothing that concerns the whole server, and says what it can still do. [Which one](docs/http.md#for-ai-agents)
 - After `bloodkv rewind`, `ASOF` no longer reports a gap where nothing is missing.
 - **`INFO persistence` says since when the past is known** (`history_since`), and the dashboard shows it next to the timeline of a key. [More](docs/time-travel.md#since-when)
 - The MCP tool `key_history` shortens values of more than 1000 bytes and says how long they are, so that an agent does not get half a million characters for ten changes. `"full": true` gives all of it.
