@@ -83,10 +83,12 @@ The config file may also come as --config FILE, anywhere among them. What the co
 fn say(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$t\n") }
 fn complain(t: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_err_bytes("$t\n") }
 
-/// Splits a config line, honoring quotes.
-fn split_line(t: str) -> Vec<str> {
+/// Splits a config line, honoring quotes, and answers whether all of it is text: `"\xff"` is none. Where Redis would refuse a line for
+/// its quotes, as in `"a"b`, the word goes as far as the next quote. Inside of a word a quote is a letter like any other.
+fn split_line(t: str) -> (Vec<str>, bool) {
     let v: Vec<str> = []
-    let cur = std.bytes.Bytes.new()
+    let text = true
+    let cur: Vec<u8> = []
     let d: [u8] = t
     let i: u64 = 0
     while i < d.len() {
@@ -96,19 +98,26 @@ fn split_line(t: str) -> Vec<str> {
         cur.clear()
         if c == '"' || c == '\'' {
             i += 1
-            while i < d.len() && d[i] != c {
-                if d[i] == '\\' && c == '"' && i + 1 < d.len() { i += 1; cur.push_byte(match d[i] { 'n' => '\n', 'r' => '\r', 't' => '\t', x => x }) } else { cur.push_byte(d[i]) }
+            let from = i
+            if !in_quotes(d, c, mut i, mut cur) || (i < d.len() && d[i] != ' ' && d[i] != '\t' && d[i] != '\r') {
+                cur.clear()
+                i = from
+                while i < d.len() && d[i] != c {
+                    if d[i] == '\\' && c == '"' && i + 1 < d.len() { i += 1; cur.push(match d[i] { 'n' => '\n', 'r' => '\r', 't' => '\t', x => x }) } else { cur.push(d[i]) }
+                    i += 1
+                }
                 i += 1
             }
-            i += 1
-        } else { while i < d.len() && d[i] != ' ' && d[i] != '\t' && d[i] != '\r' { cur.push_byte(d[i]); i += 1 } }
-        v.push(std.text.from_utf8_lossy(cur))
+        } else { while i < d.len() && d[i] != ' ' && d[i] != '\t' && d[i] != '\r' { cur.push(d[i]); i += 1 } }
+        let w = std.text.from_utf8_lossy(cur)
+        if !cur.view_of().eq(w) { text = false }
+        v.push(move w)
     }
-    v
+    (v, text)
 }
 
 /// A line of a config file, or a setting from the command line.
-struct ConfLine { words: Vec<str>, file: str = "", at: u64 = 0 }
+struct ConfLine { words: Vec<str>, file: str = "", at: u64 = 0, text: bool = true }
 
 /// Reads a config file, and those it includes, into words by line.
 fn read_conf(path: str, depth: u64, mut lines: Vec<ConfLine>) needs { std.sys.Fs } fails { engine.Bad, std.sys.IoError } {
@@ -116,9 +125,9 @@ fn read_conf(path: str, depth: u64, mut lines: Vec<ConfLine>) needs { std.sys.Fs
     let t = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
     let at: u64 = 0
     for l in t.split("\n") {
-        let w = split_line(l)
+        let (w, text) = split_line(l)
         at += 1
-        if w.len() == 2 && engine.lower(w[0]) == "include" { read_conf(w[1], depth + 1, mut lines)? } else if w.len() > 0 { lines.push(ConfLine { words: move w, file: path.clone(), at }) }
+        if w.len() == 2 && engine.lower(w[0]) == "include" { read_conf(w[1], depth + 1, mut lines)? } else if w.len() > 0 { lines.push(ConfLine { words: move w, file: path.clone(), at, text }) }
     }
 }
 
@@ -145,6 +154,12 @@ fn means_password(name: str) -> bool { let x = name.replace("-", "").replace("_"
 
 /// Whether the setting is a password.
 fn wants_password(name: str) -> bool { let x = alias(name); x == "requirepass" || x == "masterauth" }
+
+/// Says that more than one word follows `requirepass`, `masterauth` or `masteruser`, or nothing if that is fine.
+fn too_many(name: str, words: u64) -> str {
+    if words <= 2 || !(wants_password(name) || alias(name) == "masteruser") { return "" }
+    "'$name' takes one ${if wants_password(name) { "password" } else { "name" }}, and more came. Put quotes around one with spaces"
+}
 
 /// What a config file may have with nothing after it. Only `save` is meant that way, as in Redis and Valkey. The other two are like this
 /// in files that `CONFIG REWRITE` of BloodKV 0.1 wrote.
@@ -177,8 +192,10 @@ fn odd_lines(v: Vec<Param>, others: Vec<str>, lines: Vec<ConfLine>) -> OddLines 
         open = ""
         let blank = single && name != "sentinel" && name != "include" && known.contains(name) && !BARE.any({ x => x == name })
         let lacks = blank || name == "include" || (name == "sentinel" && single)
-        let more = name == "requirepass" && l.words.len() > 2
-        if known.contains(name) && !lacks && !more { if single { open = l.file.clone() }; continue }
+        let more = too_many(name, l.words.len())
+        // What does nothing here may be anything.
+        let odd = !l.text && known.contains(name) && !others.contains(name)
+        if known.contains(name) && !lacks && more.len() == 0 && !odd { if single { open = l.file.clone() }; continue }
         n += 1
         // With so many this is no config file at all.
         if n > 1000 { break }
@@ -189,21 +206,21 @@ fn odd_lines(v: Vec<Param>, others: Vec<str>, lines: Vec<ConfLine>) -> OddLines 
         let dashes = name.starts_with("--")
         let word = if dashes { name[2..end].clone() } else { bare.clone() }
         let plain = word.replace("_", "-")
-        // Some programs have files with `--name=value`, and with `--name` for what is on or off.
-        let eq = dashes && end < d.len() && d[end] == '='
-        let flag = eq || (dashes && single)
-        let typed = dashes && (if eq { wants_password(word) } else { known.contains(word) })
+        // Some programs have files with `--name` for what is on or off.
+        let flag = dashes && single && !(end < d.len() && d[end] == '=')
+        let typed = dashes && known.contains(word)
         let pass = !(single && after) && means_password(plain) && !flag
         let near = if pass { "requirepass" } else if end >= 100 || (single && after) { "" } else { nearest(known, plain) }
-        let bad = lacks || more || typed || pass || near.len() > 0 && !flag && apart(plain, near) <= (if plain.len() < 7 { 1 } else { 2 })
+        let bad = lacks || more.len() > 0 || odd || typed || pass || near.len() > 0 && !flag && apart(plain, near) <= (if plain.len() < 7 { 1 } else { 2 })
         if bad && single && end + 1 >= d.len() { open = l.file.clone() }
         let why = if end == 0 || end >= 100 { "it does not begin with the name of a setting" }
             else if blank { nothing_after(v, bare) }
             else if lacks { "wrong number of words after '$bare'" }
-            else if more { "'$bare' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own" }
+            else if more.len() > 0 { "$more. A comment goes on a line of its own" }
+            else if odd { "what comes after '$bare' is not UTF-8, and nothing else is taken here" }
             else if typed { "a setting has no dashes in a config file. Write $word, then a space and its value" }
-            else if bare == near && !flag { "a space has to follow '$bare'" }
-            else if !bad && (after || (single && !flag)) { "there is no setting of this name. A value goes on the same line as its setting" }
+            else if bare == near { "a space has to follow '$bare'" }
+            else if !bad && (after || (single && !dashes)) { "there is no setting of this name. A value goes on the same line as its setting" }
             else { "there is no setting ${if after { "of this name" } else { "called '$bare'" }}${if near.len() > 0 && (bad || !near.starts_with("search-")) { ", did you mean '$near'?" } else { "" }}" }
         if bad { s.stop = true }
         if s.told.len() < 20 || (bad && s.told.len() < 40) { s.told.push("${l.file}, line ${l.at}${if bad { "" } else { " does nothing" }}: $why") }
@@ -240,7 +257,11 @@ fn gather(args: Vec<str>, sentinel: bool, mut x: Extras) -> Vec<Param> needs { s
             if std.bytes.find_byte_opt(t, ' ').is_none() { w.push(t[0..eq].clone()); w.push(t[eq + 1..t.len()].clone()) }
         }
         let blank = w.len() > 0 && w[1].len() == 0
-        if w.len() == 0 { w = split_line(t) }
+        if w.len() == 0 {
+            let (x, text) = split_line(t)
+            if !text { fail engine.Bad { msg: "what comes after '--${engine.lower(x[0])}' is not UTF-8, and nothing else is taken here" } }
+            w = move x
+        }
         if w.len() == 0 { fail engine.Bad { msg: "a setting has no name" } }
         if engine.lower(w[0]) == "config" && !x.alone {
             if w.len() == 1 && i < args.len() && !args[i].starts_with("--") { w.push(args[i].clone()); i += 1 }
@@ -255,7 +276,8 @@ fn gather(args: Vec<str>, sentinel: bool, mut x: Extras) -> Vec<Param> needs { s
         let name = engine.lower(w[0])
         if (w.len() == 1 && name != "save" && (name == "user" || find(v, name).is_some())) || (blank && wants_password(name)) { fail engine.Bad { msg: nothing_after(v, "--$name") } }
         // `"--requirepass a b"` is one word for the shell, and has one too many in it.
-        if name == "requirepass" && w.len() > 2 { fail engine.Bad { msg: "'$name' takes one password, and more came. Put quotes around one with spaces" } }
+        let more = too_many(name, w.len())
+        if more.len() > 0 { fail engine.Bad { msg: more } }
         // One more is a mistake for most, above all a config file after the settings: it would become part of the folder or the password.
         if w.len() > 1 && i < args.len() && !args[i].starts_with("--") && ONE_WORD.any({ n => n == alias(name) }) { fail engine.Bad { msg: "'$name' takes one value, and more came. Put quotes around one with spaces. A config file goes before all settings, or after --config: bloodkv --$name ... --config FILE" } }
         while i < args.len() && !args[i].starts_with("--") { w.push(args[i].clone()); i += 1 }

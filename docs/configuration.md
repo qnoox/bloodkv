@@ -73,10 +73,12 @@ kv.conf, line 20 does nothing: there is no setting called 'active-replica'
 These are mistakes as well, as in Redis and Valkey, and nothing starts with them:
 
 - **A setting with nothing after it**, in a file and on the command line. An empty value takes quotes: `requirepass ""` for no password, `logfile ""` for the terminal. Only `save` may stand alone, and then means the same as `save ""`. `dir` cannot be empty.
-- **The dashes of the command line in a file.** There it is `requirepass secret`, not `--requirepass secret`. Lines like `--name=value`, which other programs have in their files, do nothing and are named at the start; `--requirepass=` and `--masterauth=` are mistakes, too.
-- **More than one word after `requirepass`.** A password with spaces takes quotes: `requirepass "two words"`. A comment goes on a line of its own.
+- **The dashes of the command line in a file.** There it is `requirepass secret`, not `--requirepass secret`. The same goes for `--dir=/data`, which other programs have in their files.
+- **More than one word after `requirepass`, `masterauth` or `masteruser`.** One with spaces takes quotes: `requirepass "two words"`. A comment goes on a line of its own.
 
 `password`, `passwd`, `pass`, `auth` and `requirepassword` are no settings. They are an error that names `requirepass`.
+
+A word in quotes is read as Redis reads it. `"..."` knows `\"`, `\\`, `\n`, `\r`, `\t`, `\a`, `\b`, and `\xc3\xa9`, which is how Redis writes an `é`. In `'...'` everything stands for itself, and `\'` for a quote, so paths on Windows are best written there: `dir 'D:\data'`. The file is UTF-8, and so is what `\x` stands for: something else, like `"\xff"`, is a mistake.
 
 ## Other ports and addresses while it runs
 

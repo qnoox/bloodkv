@@ -74,7 +74,8 @@ def test_a_config_file_with_misspelt_settings():
     before = files()
     for line, why in (("maxmmory 1gb", "there is no setting called 'maxmmory', did you mean 'maxmemory'?"), ("dri '%s'" % s.dir, "there is no setting called 'dri', did you mean 'dir'?"),
                       ("requirepass", "there is no password after 'requirepass'. To have none, write requirepass \"\""), ("dir", "there is nothing after 'dir'"),
-                      ("requirepass a b", "'requirepass' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own"), ("--dir '%s'" % s.dir, "a setting has no dashes in a config file. Write dir, then a space and its value"), ("password pw", "there is no setting called 'password', did you mean 'requirepass'?")):
+                      ("requirepass a b", "'requirepass' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own"),
+                      ("masterauth a b", "'masterauth' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own"), ("--dir='%s'" % s.dir, "a setting has no dashes in a config file. Write dir, then a space and its value"), ("--dir '%s'" % s.dir, "a setting has no dashes in a config file. Write dir, then a space and its value"), ("password pw", "there is no setting called 'password', did you mean 'requirepass'?")):
         open(conf, "w").write("dir '%s'\nwombat 5\nbackup-kep 5\n%s\n" % (s.dir, line))
         want = ["bloodkv: %s, line 2 does nothing: there is no setting called 'wombat'" % conf, "%s, line 3: there is no setting called 'backup-kep', did you mean 'backup-keep'?" % conf, "%s, line 4: %s" % (conf, why)]
         for tool in where:

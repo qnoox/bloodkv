@@ -318,6 +318,7 @@ def refused(conf, *args):
 
 NONE = "there is no setting called '%s'"
 EMPTY = "there is nothing after '%s'. To have none, write %s \"\""
+DASHES = "a setting has no dashes in a config file. Write %s, then a space and its value"
 
 
 def test_a_file_with_misspelt_settings():
@@ -341,7 +342,7 @@ def test_a_file_with_misspelt_settings():
         (path, 13, " does nothing", "it does not begin with the name of a setting"),
         (path, 14, "", NONE % "hash_max_listpack_value" + ", did you mean 'hash-max-listpack-value'?"),
         (path, 15, "", "wrong number of words after 'include'"),
-        (path, 16, " does nothing", NONE % "--maxmemory" + ", did you mean 'maxmemory'?"))])
+        (path, 16, "", DASHES % "maxmemory"))])
 
 
 def test_any_misspelt_setting():
@@ -374,9 +375,9 @@ def test_settings_from_elsewhere():
     for i in range(0, len(names), 20):
         open(path, "w").write("".join(x + " 1\n" for x in names[i:i + 20]))
         eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: %s" % (path, n + 1, NONE % x) for n, x in enumerate(names[i:i + 20])])
-    # And this is how a file of Dragonfly looks.
-    open(path, "w").write("--pidfile=/x\n--log_dir=/x\n--dir=/x\n--max_log_size=20\njemalloc-bg-thread yes\n")
-    want = ["%s, line %d does nothing: " % (path, i) + NONE % x for i, x in ((1, "--pidfile"), (2, "--log_dir"), (3, "--dir"), (4, "--max_log_size"))]
+    # Some have files with dashes.
+    open(path, "w").write("--wombat=/x\n--log_dir=/x\n--nologtostderr\n--max_log_size=20\njemalloc-bg-thread yes\n")
+    want = ["%s, line %d does nothing: " % (path, i) + NONE % x for i, x in ((1, "--wombat"), (2, "--log_dir"), (3, "--nologtostderr"), (4, "--max_log_size"))]
     got = said(path); eq((got[0], [x.split(", did you")[0] for x in got[1:]]), ("ignoring settings that do nothing here: jemalloc-bg-thread", want))
     # Once more in the log, for those who look there.
     eq(said(path, "--logfile", log), got); eq(rig.dated(log)[:4], got[1:])
@@ -452,16 +453,19 @@ def test_empty_settings_written_by_the_server():
 def test_dashes_in_a_config_file():
     """`--requirepass secret` is how the command line has it. Nothing starts with that in a file."""
     path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
-    dashes = "a setting has no dashes in a config file. Write %s, then a space and its value"
+    dashes = DASHES
     lines = [("--requirepass Wombat17", dashes % "requirepass"), ("--REQUIREPASS=Wombat17", dashes % "requirepass"), ("--masterauth=Wombat17", dashes % "masterauth"), ("--primaryauth Wombat17", dashes % "primaryauth"), ("--requirepass", dashes % "requirepass"),
              ("--port 7000", dashes % "port"), ("--dir /x", dashes % "dir"), ("--save 60 1", dashes % "save"), ("--include b.conf", dashes % "include"), ("--user a on", dashes % "user"), ("--slaveof 1.2.3.4 5", dashes % "slaveof"), ("--syslog-enabled no", dashes % "syslog-enabled"),
+             # Files of other programs have it like this, and nothing in them would count.
+             ("--dir=/x", dashes % "dir"), ("--PORT=7000", dashes % "port"), ("--maxmemory=", dashes % "maxmemory"), ("--dir = /x", dashes % "dir"), ("--logfile='/a b'", dashes % "logfile"), ("--include=b.conf", dashes % "include"), ("--syslog-enabled=no", dashes % "syslog-enabled"),
              # As bad as without them.
-             ("--maxmmory 5mb", NONE % "--maxmmory" + ", did you mean 'maxmemory'?"), ("--password Wombat17", NONE % "--password" + ", did you mean 'requirepass'?")]
+             ("--maxmmory 5mb", NONE % "--maxmmory" + ", did you mean 'maxmemory'?"), ("--password Wombat17", NONE % "--password" + ", did you mean 'requirepass'?"), ("--maxmmory=5mb", NONE % "--maxmmory" + ", did you mean 'maxmemory'?"),
+             ("--tls_cert_file=/x", NONE % "--tls_cert_file" + ", did you mean 'tls-cert-file'?"), ("--password=Wombat17", NONE % "--password" + ", did you mean 'requirepass'?")]
     for line, why in lines:
         open(path, "w").write("port 0\n%s\n" % line); eq((line, refused(path)), (line, ["%s, line 2: " % path + why]))
     open(path, "w").write("".join(x + "\n" for x, _ in lines)); eq(refused(path), ["%s, line %d: " % (path, i + 1) + why for i, (_, why) in enumerate(lines)])
     # These may belong to another program.
-    others = ["--wombat 5", "--dir=/x", "--tls_replication", "--nologtostderr"]
+    others = ["--wombat 5", "--wombat=5", "--tls_replication", "--nologtostderr"]
     open(path, "w").write("\n".join(others) + "\n")
     eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: " % (path, i + 1) + NONE % re.split("[ =]", x)[0] for i, x in enumerate(others)])
 
@@ -469,17 +473,81 @@ def test_dashes_in_a_config_file():
 def test_a_password_with_spaces():
     """It takes quotes, as in Redis and Valkey."""
     path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
-    for line in ("requirepass Wombat17 two", "RequirePass 'Wombat17' two", "requirepass Wombat17 # mine", "requirepass '' Wombat17"):
-        open(path, "w").write("hz 20\n%s\n" % line)
-        eq((line, refused(path)), (line, ["%s, line 2: 'requirepass' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own" % path]))
-    open(path, "w").write("hz 20\n")
-    for args in (["--requirepass", "Wombat17", "two"], ["--requirepass Wombat17 two"], ["--requirepass Wombat17", "two"], ["--hz", "30", "--requirepass 'Wombat17' two"]):
-        got = refused(path, *args); assert len(got) == 1 and got[0].startswith("'requirepass' takes one ") and "Wombat17" not in got[0], (args, got)
+    for name in ("requirepass", "masterauth", "masteruser", "primaryauth", "primaryuser"):
+        word = "name" if name.endswith("user") else "password"
+        for line in ("%s Wombat17 two", "%s 'Wombat17' two", "%s Wombat17 # mine", "%s '' Wombat17"):
+            line = line % random.choice((name, name.upper()))
+            open(path, "w").write("hz 20\n%s\n" % line)
+            eq((line, refused(path)), (line, ["%s, line 2: '%s' takes one %s, and more came. Put quotes around one with spaces. A comment goes on a line of its own" % (path, name, word)]))
+        open(path, "w").write("hz 20\n")
+        for args in (["--" + name, "Wombat17", "two"], ["--%s Wombat17 two" % name], ["--%s Wombat17" % name, "two"], ["--hz", "30", "--%s 'Wombat17' two" % name]):
+            got = refused(path, *args); assert len(got) == 1 and got[0].startswith("'%s' takes one " % name) and "Wombat17" not in got[0], (args, got)
     for line, args in (('requirepass "a b"', []), ("requirepass 'a b'", []), ("", ["--requirepass", "a b"]), ("", ["--requirepass 'a b'"])):
         open(path, "w").write(line + "\n")
         s = rig.Server(*args, conf=path)
         try: fails(s.client().call("GET", "a"), "NOAUTH"); eq(s.client("a b").call("CONFIG", "GET", "requirepass"), [b"requirepass", b"a b"])
         finally: s.stop()
+    for lines, args in ((["masterauth 'a b'", 'masteruser "c d"'], []), ([], ["--masterauth", "a b", "--masteruser 'c d'"])):
+        open(path, "w").write("\n".join(lines) + "\n")
+        s = rig.Server(*args, conf=path)
+        try:
+            c = s.client(); eq(c.call("CONFIG", "GET", "master*"), [b"masterauth", b"a b", b"masteruser", b"c d"])
+            fails(c.call("CONFIG", "SET", "masterauth", "e", "f"), "ERR"); eq(c.call("CONFIG", "SET", "masterauth", "e f", "masteruser", "g h"), "OK")
+            eq(c.call("CONFIG", "GET", "master*"), [b"masterauth", b"e f", b"masteruser", b"g h"])
+        finally: s.stop()
+
+
+# A line of a config file, and the word that Redis and Valkey read there.
+QUOTED = [(rb'"Br\xc3\xbccke"', "Brücke"), (rb'"\xC3\xA9\xf0\x9f\x98\x80"', "é😀"), ('"é"'.encode(), "é"), ("é".encode(), "é"), ("'é'".encode(), "é"), (rb'"\a\b\n\r\t\"\\\q"', '\a\b\n\r\t"\\q'), (rb'"a\x00b"', "a\0b"),
+          # Two digits belong to it, no more and no less.
+          (rb'"\x414"', "A4"), (rb'"\x4"', "x4"), (rb'"\x4g"', "x4g"), (rb'"\xg4"', "xg4"), (rb'"\x"', "x"), (rb'"\x+4"', "x+4"), (rb'"\X41"', "X41"), (rb'"\\x41"', "\\x41"), (rb'"\x5cx41"', "\\x41"), (rb'"\x22"', '"'),
+          # Nothing of that without quotes or with the others, which have only one thing of their own.
+          (rb"\xc3\xa9", r"\xc3\xa9"), (rb"'\xc3\xa9\n'", r"\xc3\xa9\n"), (rb"'it\'s'", "it's"), (rb"'a\' b'", "a' b"), (rb"' \' '", " ' "), (b"' '\t", " "), (b'" a "  \r', " a ")]
+
+
+def test_words_in_quotes():
+    """They are read as Redis reads them."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    for raw, want in QUOTED:
+        open(path, "wb").write(b"masterauth %s\nuser bob on ~* +@all %s\n" % (raw, b">x"))
+        s = rig.Server(conf=path)
+        try: eq((raw, s.client().call("CONFIG", "GET", "masterauth")[1]), (raw, want.encode()))
+        finally: s.stop()
+    # As a password, in both places, and on the command line in the form that has quotes there as well.
+    for text, args in ((rb'requirepass "\xc3\xa9 1"', []), (b"", ['--requirepass "\\xc3\\xa9 1"'])):
+        open(path, "wb").write(text + b'\nuser bob on "~*" +@all ">\\xc3\\xa9 2"\n')
+        s = rig.Server(*args, conf=path)
+        try:
+            c = s.client("é 1"); eq(c.call("ACL", "WHOAMI"), b"default"); eq(c.call("AUTH", "bob", "é 2"), "OK")
+            fails(c.call("AUTH", "xc3xa9 1"), "WRONGPASS"); eq(c.call("AUTH", "é 1"), "OK")
+            # And back again, for as long as anybody likes.
+            for p in ("é 1", "\\xc3\\xa9", "a\0\x01\x7f", "it's \"é\"\\", "\t\r\n\a\b ", "'", "\\"):
+                eq(c.call("CONFIG", "SET", "requirepass", p, "masterauth", p), "OK"); eq(c.call("CONFIG", "REWRITE"), "OK")
+                s.stop(); s = rig.Server(conf=path)
+                fails(s.client().call("PING"), "NOAUTH"); c = s.client(p); eq(c.call("CONFIG", "GET", "masterauth"), [b"masterauth", p.encode()])
+                eq(c.call("AUTH", "bob", "é 2"), "OK"); eq(c.call("AUTH", p), "OK")
+        finally: s.stop()
+    # A setting is text. What is none, and would be another password, stops the start.
+    none = "what comes after '%s' is not UTF-8, and nothing else is taken here"
+    open(path, "wb").write(b'requirepass "a\\xe9"\nhz 20\nuser bob on ">\\xff"\nsyslog-ident "\\xe9"\nmaxmmory 5\nwombat "\\xe9"\n')
+    eq(refused(path), ["%s, line 1: " % path + none % "requirepass", "%s, line 3: " % path + none % "user", "%s, line 5: %s, did you mean 'maxmemory'?" % (path, NONE % "maxmmory"), "%s, line 6 does nothing: " % path + NONE % "wombat"])
+    open(path, "w").write("hz 20\n"); eq(refused(path, '--requirepass "a\\xe9"'), [none % "--requirepass"])
+
+
+def test_quotes_that_redis_would_not_take():
+    """These lines do here what they always did."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    for raw, want in ((b'"abc', b"abc"), (b"'abc", b"abc"), (b"it's", b"it's"), (b'5"', b'5"'), (b'a"b"', b'a"b"'), (b"a'b'c", b"a'b'c"), (rb"'C:\a b" + b"\\'", rb"C:\a b" + b"\\"), (rb"'\\'", rb"\\"), (rb'"\xc3\xa9', b"xc3xa9")):
+        open(path, "wb").write(b"masterauth %s\n" % raw)
+        s = rig.Server(conf=path)
+        try: eq((raw, s.client().call("CONFIG", "GET", "masterauth")[1]), (raw, want))
+        finally: s.stop()
+    # A rule is written down as it is, so the next start has to read it like this.
+    s = rig.Server(conf=path)
+    try:
+        c = s.client(); eq(c.call("ACL", "SETUSER", "bob", "on", "nopass", "~it's*", '~a"b"', "+@all"), "OK"); eq(c.call("CONFIG", "REWRITE"), "OK")
+        was = c.call("ACL", "LIST"); s.stop(); s = rig.Server(conf=path); eq(s.client().call("ACL", "LIST"), was)
+    finally: s.stop()
 
 
 def test_a_password_that_is_missing():

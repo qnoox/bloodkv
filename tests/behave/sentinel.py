@@ -302,7 +302,7 @@ def test_what_does_not_start():
     port = str(s.port)
     assert "it needs one" in says("", "--sentinel", "--port", port)
     assert "start it with --sentinel" in says("sentinel monitor a 127.0.0.1 1 1\n", file, "--port", port)
-    for line, why in (("sentinel monitor a 127.0.0.1 1", "it takes a name, an address"), ("sentinel monitor a 127.0.0.1 1 0", "more than 0"), ("sentinel down-after-milliseconds b 5", "no primary with that name"), ("sentinel nonsense a", "no such setting"),
+    for line, why in (("sentinel monitor a 127.0.0.1 1", "it takes a name, an address"), ("sentinel monitor a 127.0.0.1 1 0", "more than 0"), ("sentinel down-after-milliseconds b 5", "no primary with that name"), ("sentinel nonsense a", "no such setting"), ("--dir=/x\nsentinel monitor a 127.0.0.1 1 1", "line 1: a setting has no dashes in a config file. write dir,"),
                       ("sentinel monitor a no.such.host.invalid 1 1", "is no IP address"), ("bind 0.0.0.0\nsentinel monitor a 127.0.0.1 1 1", "without a password")):
         out = says(line + "\n", file, "--sentinel", "--port", port)
         assert why.lower() in out.lower(), (line, out)

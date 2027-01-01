@@ -76,6 +76,7 @@ Where the two differ from each other, BloodKV does as Redis does. Where it diffe
 | **Persistence** | BloodKV's own log and snapshots, under the same settings: `appendonly`, `appendfsync`, `save`. The log is on unless you turn it off. |
 | **Order between keys** | Commands run on several threads. Each command, transaction and script is atomic, and each connection sees its own commands in order, just as with Redis. But two connections working on different keys do so at the same time. |
 | **`CONFIG SET`** | `dir`, `databases`, `logfile` and `unixsocket` can only be given at start. `bind` never opens a server without a password to other machines, unless `protected-mode` is `no`. |
+| **Databases of a user** | Every user may use all of them. `alldbs`, which Valkey 9.1 writes into every line about a user, says just that and is read, but not written or shown. `db=...` and `resetdbs` are errors. |
 | **Signals** | `SIGTERM` and `SIGINT` write everything down and stop, or go on if that fails, as Redis does. `shutdown-on-sigterm` and `shutdown-on-sigint` work. On Windows, Ctrl+C is the second of them, Ctrl+Break and closing the window are the first. |
 | **Debugging** | `DEBUG` is off unless `--enable-debug-command yes`, as in Redis 7. |
 
