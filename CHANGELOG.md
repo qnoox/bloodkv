@@ -26,7 +26,7 @@
 - A link to the page without a server shows a title, a text and a picture.
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
-- **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors took 1.1 ms instead of 12.5, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
+- **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors take 0.9 ms instead of 10, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
 - **The dashes of the command line in a config file stop the start,** as in `--requirepass secret` and `--dir=/data`, and the message says how to write it. Nothing in such a file would count.
@@ -49,6 +49,10 @@
 - **SQL: `INSTALL` and `LOAD` of an extension that is not built in is an error.** It used to do nothing without a word. For what is built in (`json`, `parquet`, `icu`, `httpfs`, `excel`, `sqlite`, `encodings`, `vss`) they still do nothing, so scripts for DuckDB run.
 - The commands of a transaction can be 4 GB together. The one that would be more gets an error, and `EXEC` answers `EXECABORT`.
 - The log says when old history cannot be deleted, and when it works again.
+- **Vectors are added up to one and a half times as fast,** and searches through their graph take up to 40 % less time. [With numbers, next to Redis 8.12.2](docs/search.md#the-nearest-vectors-sooner)
+- **A high `EF_RUNTIME` takes no longer than comparing every vector,** and then misses none. The same holds for filters that leave few documents.
+- **With many equal vectors in an index or a set, far more of the nearest are found.** Which of the equal ones come first can be others than before.
+- Fixed: a vector set with more than 65,535 equal vectors was written wrongly into a snapshot, and the server could not start from that one. `VREM` of one of very many equal vectors could take seconds.
 
 ## 0.1.1
 
