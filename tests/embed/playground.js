@@ -27,6 +27,13 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
   page.on("pageerror", (e) => wrong.push(e.message)); page.on("console", (m) => m.type() === "error" && wrong.push(m.text()));
   try {
     const at = `http://127.0.0.1:${files.address().port}/kv/`; // not at the root, as on GitHub Pages
+    // What others see when somebody shares the link: all of it in the page as it comes, with whole addresses.
+    const html = await (await fetch(at)).text(), here = "https://qnoox.github.io/bloodkv/", text = "A Redis-compatible store with time travel and SQL, running in this page. Nothing to install.";
+    const tag = (name) => new RegExp(`<meta (?:name|property)="${name}" content="([^"]*)">`).exec(html)?.[1];
+    eq(JSON.stringify(["description", "og:title", "og:description", "og:url", "og:image", "og:image:width", "og:image:height", "twitter:card"].map(tag)), JSON.stringify([text, "BloodKV in your browser", text, here, here + "social.png", "1280", "640", "summary_large_image"]));
+    const picture = Buffer.from(await (await fetch(at + tag("og:image").slice(here.length))).arrayBuffer());
+    eq([picture.toString("latin1", 1, 4), picture.readUInt32BE(16), picture.readUInt32BE(20), picture.length < 1e6].join(), "PNG,1280,640,true");
+
     await page.goto(at);
     await page.click('button[data-key="user:1001"]');
     await page.click(".past li:nth-child(3) button");
@@ -74,6 +81,7 @@ const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript"
 
     // Files are asked by the engine in the page.
     await page.click('a[href="#sql"]');
+    await page.click("#b-run"); await page.locator("#b-state", { hasText: /^Write a question first, or pick an example below\.$/ }).waitFor(); await page.locator("#b-got .hello li button").first().waitFor();
     await page.setInputFiles("#b-file", { name: "people.csv", mimeType: "text/csv", buffer: Buffer.from("name,age\nAna,41\nBo,1\n") });
     await page.locator("#b-tree", { hasText: "people.csv" }).waitFor();
     await page.click('#b-tabs button[aria-label="New query"]');

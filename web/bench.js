@@ -138,11 +138,19 @@ function accept() { const p = picks[pick]; hide_picks(); type_in(p.t, pick_from,
 /** The statements to run: what is selected, everything, or the one the cursor stands in. */
 async function chosen(all) {
   const a = $("b-text"), t = a.value;
+  if (!t.trim()) return [];
   if (a.selectionStart !== a.selectionEnd) return (await cut_up(t.slice(a.selectionStart, a.selectionEnd)));
   const v = await call("split", { text: t });
   if (all) return v.map(([x, y]) => t.slice(x, y).trim());
   const at = a.selectionStart, hit = v.find(([, y]) => at <= y + 1) || v.at(-1);
   return hit ? [t.slice(...hit).trim()] : [];
+}
+/** Runs them. Where there are none, a line says what to do. */
+const NONE = "Write a question first";
+async function run_chosen(all) {
+  const v = await chosen(all);
+  if (v.length || bench.busy) return ask_all(v);
+  $("b-state").textContent = NONE + ($("b-got").querySelector(".hello") ? ", or pick an example below." : ".");
 }
 const cut_up = async (t) => (await call("split", { text: t })).map(([x, y]) => t.slice(x, y).trim());
 
@@ -660,13 +668,13 @@ async function open_bench() {
 }
 function begin_bench() {
   const a = $("b-text"), menu = (id, list, f) => fill($(id), el("option", { value: "" }, $(id).dataset.title), list.map(([v, t]) => el("option", { value: v }, t))).addEventListener("change", (e) => { const v = e.target.value; e.target.value = ""; safe(f)(v); });
-  a.addEventListener("input", () => { tab().text = a.value; if (MARK.test(a.value)) tab().flat = true; $("b-cells").hidden = !tab().flat || !MARK.test(a.value); save_tabs(); paint(); suggest(); peek(); });
+  a.addEventListener("input", () => { if ($("b-state").textContent.startsWith(NONE)) $("b-state").textContent = ""; tab().text = a.value; if (MARK.test(a.value)) tab().flat = true; $("b-cells").hidden = !tab().flat || !MARK.test(a.value); save_tabs(); paint(); suggest(); peek(); });
   $("b-cells").addEventListener("click", () => { delete tab().flat; tab().cells = null; save_tabs(); show_tab(); });
   a.addEventListener("scroll", () => { follow(); hide_picks(); });
   a.addEventListener("blur", hide_picks);
   a.addEventListener("keydown", (e) => {
     const cmd = e.ctrlKey || e.metaKey;
-    if (cmd && e.key === "Enter") { e.preventDefault(); hide_picks(); return safe(async () => ask_all(await chosen(e.shiftKey)))(); }
+    if (cmd && e.key === "Enter") { e.preventDefault(); hide_picks(); return safe(run_chosen)(e.shiftKey); }
     if (e.altKey && e.shiftKey && e.code === "KeyF") { e.preventDefault(); return safe(tidy_up)(); }
     if (cmd && e.key === " ") { e.preventDefault(); return suggest(true); }
     if (cmd && e.key === "/") {
@@ -682,7 +690,7 @@ function begin_bench() {
     if (e.key === "Tab" && !e.shiftKey && !cmd) { e.preventDefault(); type_in("  "); }
     if (e.key === "Enter" && !cmd) { const pad = a.value.slice(a.value.lastIndexOf("\n", a.selectionStart - 1) + 1, a.selectionStart).match(/^\s*/)[0]; if (pad) { e.preventDefault(); type_in("\n" + pad); } }
   });
-  $("b-run").addEventListener("click", safe(async () => ask_all(await chosen(false))));
+  $("b-run").addEventListener("click", () => safe(run_chosen)(false));
   $("b-stop").addEventListener("click", stop_it);
   $("b-tidy").addEventListener("click", safe(tidy_up));
   for (const e of ["pointerdown", "focus", "keydown"]) $("b-then").addEventListener(e, thens);
