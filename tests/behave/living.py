@@ -317,6 +317,7 @@ def refused(conf, *args):
 
 
 NONE = "there is no setting called '%s'"
+EMPTY = "there is nothing after '%s'. To have none, write %s \"\""
 
 
 def test_a_file_with_misspelt_settings():
@@ -388,12 +389,97 @@ def test_a_value_on_a_line_of_its_own():
     """Nobody knows what it is, so nobody gets to read it in the log."""
     path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
     lost = "%s, line %d does nothing: there is no setting of this name. A value goes on the same line as its setting"
-    for text in ("cluster-announce-hostname\nWombat17\n", "masteruser\n# here\n\nWombat17 and more\n", "masteruser\ndatabase\n", "masteruser \\\nV29tYmF0MTc=\n", "wombat17\n"):
+    for text in ("masteruser \\\nV29tYmF0MTc=\n", "save\nwombat17\n", "wombat17\n"):
         open(path, "w").write(text)
         eq(said(path), [lost % (path, text.count("\n"))])
+    for text in ("cluster-announce-hostname\nWombat17\n", "masteruser\n# here\n\nWombat17 and more\n", "masteruser\ndatabase\n"):
+        open(path, "w").write(text)
+        eq(refused(path), ["%s, line 1: " % path + EMPTY % ((text.split("\n")[0],) * 2), lost % (path, text.count("\n"))])
     open(path, "w").write("masterusr:\nWombat17\nmaxmmory=100mb\nmasteruser\nmaxmmory 5\n")
     eq(refused(path), ["%s, line 1: %s, did you mean 'masteruser'?" % (path, NONE % "masterusr"), lost % (path, 2), "%s, line 3: %s, did you mean 'maxmemory'?" % (path, NONE % "maxmmory"),
-                       "%s, line 5: there is no setting of this name, did you mean 'maxmemory'?" % path])
+                       "%s, line 4: " % path + EMPTY % ("masteruser", "masteruser"), "%s, line 5: there is no setting of this name, did you mean 'maxmemory'?" % path])
+
+
+def test_a_setting_with_nothing_after_it():
+    """As in Redis and Valkey: an error, and an empty value takes quotes. Only `save` may stand alone."""
+    d = os.path.realpath(rig.tempfile.mkdtemp(prefix="bloodkv-test-"))
+    path = os.path.join(d, "a.conf")
+    def typed(*args): p = subprocess.run([rig.BIN, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10, cwd=d); return p.returncode, p.stdout, p.stderr.decode().strip()
+    with rig.Server() as s: table = dict(zip(*[iter(x.decode() for x in s.client().call("CONFIG", "GET", "*"))] * 2))
+    # All of them, those of Redis and Valkey that do nothing here, and what else a line may begin with.
+    names = sorted({*table, "slaveof", "lua-time-limit", "primaryuser", "syslog-ident", "jemalloc-bg-thread", "search-timeout", "user", "rename-command", "loadmodule"} - {"save", "bind", "latency-tracking-info-percentiles"})
+    for i in range(0, len(names), 30):
+        part = names[i:i + 30]
+        open(path, "w").write("".join(x + " \n" for x in part))
+        got = refused(path)
+        eq([x.split(". To have none")[0] for x in got], ["%s, line %d: there is no%s after '%s'" % (path, n + 1, " password" if x in ("requirepass", "masterauth", "primaryauth") else "thing", x) for n, x in enumerate(part)])
+        # What can be empty says how that is written.
+        for x, y in zip(part, got): eq((x, y.endswith("write %s \"\"" % x)), (x, x in table and (table[x] == "" or x in ("dbfilename", "unixsocket", "proc-title-template"))))
+    for x in ("port", "maxmemory", "appendonly", "logfile", "DIR", "user", "replicaof", "latency-tracking-info-percentiles"):
+        for args in (["--" + x], ["--hz", "20", "--" + x], ["--" + x + " "]):
+            code, out, err = typed(*args); eq((args, code, out, err.split(". To have")[0]), (args, 1, b"", "bloodkv: there is nothing after '--%s'" % x.lower()))
+    eq(typed("--nonsense")[2], "bloodkv: " + NONE % "nonsense" + ". `bloodkv cli config get '*'` lists them all")
+    # With quotes it is a value, and an empty folder is none.
+    empty = "logfile pidfile masteruser requirepass http-hosts replicaof notify-keyspace-events latency-tracking-info-percentiles syslog-ident".split()
+    typed_in = [y for x in empty[:-1] for y in ("--" + x, "")]
+    for text, args, names in (("".join("%s \"\"\n" % x for x in empty), [], empty[:-1]), ("".join("%s ''\n" % x for x in empty), [], empty[:-1]), ("", typed_in, empty[:-1]),
+                              ("save\n", [], ["save"]), ("save 60 1\nsave ''\n", [], ["save"]), ("save 60 1\n", ["--save"], ["save"])):
+        open(path, "w").write(text)
+        s = rig.Server(*args, conf=path)
+        try: eq([(x, s.client().call("CONFIG", "GET", x)[1]) for x in names], [(x, b"") for x in names])
+        finally: s.stop()
+    open(path, "w").write("dir ''\n")
+    for args in (["--dir", ""], ["--dir="], [path]): eq((args, *typed(*args)), (args, 1, b"", "bloodkv: dir cannot be '': it takes the name of a folder"))
+    eq(sorted(os.listdir(d)), ["a.conf"])
+
+
+def test_empty_settings_written_by_the_server():
+    """`config rewrite` puts quotes there. In older files two settings have nothing after them, and these go on working."""
+    d = rig.tempfile.mkdtemp(prefix="bloodkv-test-")
+    path, door = os.path.join(d, "a.conf"), [] if rig.WINDOWS else ["--unixsocket", os.path.join(d, "s")]
+    open(path, "w").write("# mine\nlatency-tracking-info-percentiles \nbind \n")
+    for _ in range(2):
+        s = rig.Server(*door, *([] if door else ["--bind", "127.0.0.1"]), conf=path, start=False)
+        s.start(wait=False)
+        try:
+            c = until(lambda: os.path.exists(door[1]) and rig.Conn(door[1]), 10) if door else until(lambda: s.p.poll() is None and "Ready" in s.output() and s.client(), 10)  # noqa: B023
+            eq([c.call("CONFIG", "GET", x)[1] for x in ("latency-tracking-info-percentiles", "bind")], [b"", b"" if door else b"127.0.0.1"])
+            eq(c.call("CONFIG", "REWRITE"), "OK")
+        finally: s.stop()
+        t = open(path).read(); assert t.startswith('# mine\nlatency-tracking-info-percentiles ""\n' + ('bind ""\n' if door else "bind 127.0.0.1\n")), t
+
+
+def test_dashes_in_a_config_file():
+    """`--requirepass secret` is how the command line has it. Nothing starts with that in a file."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    dashes = "a setting has no dashes in a config file. Write %s, then a space and its value"
+    lines = [("--requirepass Wombat17", dashes % "requirepass"), ("--REQUIREPASS=Wombat17", dashes % "requirepass"), ("--masterauth=Wombat17", dashes % "masterauth"), ("--primaryauth Wombat17", dashes % "primaryauth"), ("--requirepass", dashes % "requirepass"),
+             ("--port 7000", dashes % "port"), ("--dir /x", dashes % "dir"), ("--save 60 1", dashes % "save"), ("--include b.conf", dashes % "include"), ("--user a on", dashes % "user"), ("--slaveof 1.2.3.4 5", dashes % "slaveof"), ("--syslog-enabled no", dashes % "syslog-enabled"),
+             # As bad as without them.
+             ("--maxmmory 5mb", NONE % "--maxmmory" + ", did you mean 'maxmemory'?"), ("--password Wombat17", NONE % "--password" + ", did you mean 'requirepass'?")]
+    for line, why in lines:
+        open(path, "w").write("port 0\n%s\n" % line); eq((line, refused(path)), (line, ["%s, line 2: " % path + why]))
+    open(path, "w").write("".join(x + "\n" for x, _ in lines)); eq(refused(path), ["%s, line %d: " % (path, i + 1) + why for i, (_, why) in enumerate(lines)])
+    # These may belong to another program.
+    others = ["--wombat 5", "--dir=/x", "--tls_replication", "--nologtostderr"]
+    open(path, "w").write("\n".join(others) + "\n")
+    eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: " % (path, i + 1) + NONE % re.split("[ =]", x)[0] for i, x in enumerate(others)])
+
+
+def test_a_password_with_spaces():
+    """It takes quotes, as in Redis and Valkey."""
+    path = os.path.join(rig.tempfile.mkdtemp(prefix="bloodkv-test-"), "a.conf")
+    for line in ("requirepass Wombat17 two", "RequirePass 'Wombat17' two", "requirepass Wombat17 # mine", "requirepass '' Wombat17"):
+        open(path, "w").write("hz 20\n%s\n" % line)
+        eq((line, refused(path)), (line, ["%s, line 2: 'requirepass' takes one password, and more came. Put quotes around one with spaces. A comment goes on a line of its own" % path]))
+    open(path, "w").write("hz 20\n")
+    for args in (["--requirepass", "Wombat17", "two"], ["--requirepass Wombat17 two"], ["--requirepass Wombat17", "two"], ["--hz", "30", "--requirepass 'Wombat17' two"]):
+        got = refused(path, *args); assert len(got) == 1 and got[0].startswith("'requirepass' takes one ") and "Wombat17" not in got[0], (args, got)
+    for line, args in (('requirepass "a b"', []), ("requirepass 'a b'", []), ("", ["--requirepass", "a b"]), ("", ["--requirepass 'a b'"])):
+        open(path, "w").write(line + "\n")
+        s = rig.Server(*args, conf=path)
+        try: fails(s.client().call("GET", "a"), "NOAUTH"); eq(s.client("a b").call("CONFIG", "GET", "requirepass"), [b"requirepass", b"a b"])
+        finally: s.stop()
 
 
 def test_a_password_that_is_missing():
@@ -443,7 +529,7 @@ def test_other_words_for_a_password():
     open(path, "w").write("\n".join(others) + "\n")
     eq([x.split(", did you")[0] for x in said(path)], ["%s, line %d does nothing: " % (path, i + 1) + NONE % x.split()[0] for i, x in enumerate(others)])
     open(path, "w").write("masteruser\npassword\n")
-    eq(said(path), ["%s, line 2 does nothing: there is no setting of this name. A value goes on the same line as its setting" % path])
+    eq(refused(path), ["%s, line 1: " % path + EMPTY % ("masteruser", "masteruser"), "%s, line 2 does nothing: there is no setting of this name. A value goes on the same line as its setting" % path])
 
 
 def test_a_config_file_by_name():
