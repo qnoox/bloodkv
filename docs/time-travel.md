@@ -219,6 +219,8 @@ How far back it goes is up to you:
 | `history-hours` | `24` | Files older than this are deleted, once they are not needed to start either |
 | `history-bytes` | `1gb` | Whatever its age, no more than this is kept |
 
+Old files are deleted after each snapshot. When that does not work, the log of the server says so once, with the reason, and once more when it works again.
+
 With `appendonly no` there is no log, and so no past.
 
 ## What it is not

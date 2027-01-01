@@ -245,7 +245,7 @@ Filters and the range are part of the board: they are there after a reload, in *
 - A `TIMESTAMPTZ` in an answer is in UTC. As a text it is in the zone of `SET TimeZone`.
 - Collations are `NOCASE` and `NOACCENT`. What has to be unique is compared without them.
 - `UPDATE ... FROM ... RETURNING` gives one row for each row that was changed. The order of rows after an `UPDATE` can differ, as long as nobody asks for one.
-- There are no `VARIANT`, `GEOMETRY` and `BIGNUM`, no triggers, no secrets, and no extensions.
+- There are no `VARIANT`, `GEOMETRY` and `BIGNUM`, no triggers, no secrets, and no extensions. Scripts may say `INSTALL` and `LOAD` all the same for what is built in, as a whole or in good part: `json`, `parquet`, `icu`, `httpfs`, `excel`, `sqlite`, `encodings` and `vss`. For every other extension that is an error.
 - `damerau_levenshtein` refuses texts whose lengths multiply to more than 100 million.
 - Also not there: `VARIANT`, `GEOMETRY`, collations by language, and `pg_sleep`, with which a question could hold a thread for nothing.
 - Not there, and said so: triggers, secure views, extensions, `PARTITIONED BY` and `SORTED BY` for tables, `ALTER SEQUENCE`, `ALTER SCHEMA`, `DROP CONSTRAINT`, `ASOF SEMI` and `ASOF ANTI` joins.

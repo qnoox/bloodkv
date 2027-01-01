@@ -537,6 +537,23 @@ def test_http_and_agents():
         assert not r.get("isError") and '"n"' in r["content"][0]["text"] and "2" in r["content"][0]["text"], r
 
 
+def test_scripts_that_load_extensions():
+    """Scripts for DuckDB begin with INSTALL and LOAD. Nothing is missing when that is built in. Anything else they hear of, before they miss it."""
+    d = folder(); db = sqlite3.connect(d + "/s.db"); db.execute("CREATE TABLE t AS SELECT 7 AS n"); db.commit(); db.close()
+    with open(d + "/w.csv", "wb") as f: f.write("n\n\u20ac\n".encode("cp1252"))
+    for names, q, want in (("json", "SELECT json_extract_string('{\"n\":\"7\"}', '$.n') AS n", "7"), ("parquet", "COPY (SELECT 7 AS n) TO 'e.parquet'; SELECT n FROM 'e.parquet'", "7"), ("core_functions", "SELECT abs(-7) AS n", "7"),
+                           ("icu", "SELECT hour(TIMESTAMPTZ '2026-07-01 12:00:00+00' AT TIME ZONE 'Europe/Berlin') - 7 AS n", "7"), ("excel", "COPY (SELECT 7 AS n) TO 'e.xlsx' (FORMAT xlsx); SELECT n FROM read_xlsx('e.xlsx')", "7"),
+                           ("sqlite sqlite3 sqlite_scanner", "ATTACH 's.db' AS s (TYPE sqlite); SELECT n FROM s.t", "7"), ("encodings", "SELECT n FROM read_csv('w.csv', encoding = 'windows-1252')", "\u20ac"),
+                           ("vss", "CREATE TABLE v (n INT, e FLOAT[2]); CREATE INDEX i ON v USING HNSW (e); INSERT INTO v VALUES (1, [1, 1]), (7, [5, 5]); SELECT n FROM v ORDER BY array_distance(e, [5, 4]::FLOAT[2]) LIMIT 1", "7"), ("httpfs http https s3", "SELECT 7 AS n", "7")):
+        for x in names.split():
+            for form in ("INSTALL %s; LOAD %s", "install '%s' from core; load '%s'", 'INSTALL %s FROM \'http://extensions.example\'; LOAD "%s"'): eq((x, tool("--csv", input="%s; %s;" % (form % (x, x.upper()), q), cwd=d).splitlines()[-1]), (x, want))
+    for q, x in [(w + n, n) for n in ("spatial", "fts", "postgres", "aws", "bogus") for w in ("INSTALL ", "LOAD ", "load ")] + [("LOAD 'dir/json.duckdb_extension'", "dir/json.duckdb_extension"), ("INSTALL h3 FROM community", "h3"), ("LOAD ''", "")]:
+        # What stands in front of it is done, and what comes after it is not.
+        eq(tool("--csv", input="SELECT 1 AS a; %s; SELECT 2 AS b;" % q, bad=True, cwd=d).strip(), 'Not implemented Error: There are no extensions here, and "%s" is not built in' % x)
+    with Server() as s:
+        c = s.conn(); eq(ask(c, "LOAD httpfs"), []); fails(c.call("SQL", "LOAD spatial"), 'ERR Not implemented Error: There are no extensions here, and "spatial" is not built in')
+
+
 def test_a_plan_is_a_text():
     t = tool("EXPLAIN ANALYZE SELECT i % 3 AS k, count(*) FROM range(9) t(i) GROUP BY k")
     eq(t.startswith("Total Time: ") and "\nPROJECTION" in t or "GROUP_BY" in t, True)
