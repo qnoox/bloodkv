@@ -97,7 +97,7 @@ OK, but the lock is not back: its time has passed
 "ttl" => (integer) 29985
 ```
 
-**`REVERT` takes a lock from nobody who holds it now.** Otherwise two would work on the same thing, and only one of them would know. To go back to when somebody else had it, or nobody, or the key was something else, is an error, and nothing changes:
+**`REVERT` does not take a lock from whoever holds it now.** Otherwise two would work on the same thing, and only one of them would know. To go back to when somebody else had it, or nobody, or the key was something else, is an error, and nothing changes:
 
 ```
 > LOCK backup ann 600000
