@@ -294,7 +294,7 @@ GROUP BY ALL ORDER BY sold DESC;
 
 **[Encrypted files.](docs/encryption.md)** `--encryption-key-file main.key`, and whoever gets hold of the disk or a backup can read nothing in there, and change nothing unnoticed. The key can come from any vault, and be changed while the server runs.
 
-**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.9 MB, 1 MB compressed) for browsers, Node and the edge. `make playground` makes a static page of the whole dashboard, for any web server.
+**[Without a server, too.](docs/embedding.md)** The same engine is a C library that writes the same files, and a WebAssembly module (2.7 MB, 1 MB compressed) for browsers, Node and the edge. `make playground` makes a static page of the whole dashboard, for any web server.
 
 ```js
 import { open } from "./bloodkv.mjs";
