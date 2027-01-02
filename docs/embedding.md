@@ -10,8 +10,8 @@ The server is one way to use the engine. It also comes without: as a C library t
 | `HISTORY`, `ASOF`, `REVERT` | ✓ | ✓ | ✓ |
 | [SQL](#sql) | ✓ | ✓, a second file | ✓, a second file |
 | Several programs at once, pub/sub, scripts, users, HTTP | ✓ | | |
-| Size | 18 MB, dashboard and SQL included | 3.5 MB | 2.7 MB, 1 MB compressed |
-| What SQL adds | | 8.6 MB, 4.1 MB compressed | 6.6 MB, 2.4 MB compressed |
+| Size | 19 MB, dashboard and SQL included | 3.6 MB | 2.7 MB, 1 MB compressed |
+| What SQL adds | | 8.7 MB, 4.2 MB compressed | 6.3 MB, 2.4 MB compressed |
 
 ## The C library
 
