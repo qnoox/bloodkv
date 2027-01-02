@@ -70,8 +70,10 @@ def read(p):
 
 
 def readable(folder, word=HIDDEN):
-    """Which files show something."""
-    return sorted(os.path.relpath(p, folder) for p in files(folder) if word in read(p))
+    """Which files show something. When one gets its right name meanwhile, all are looked at again."""
+    while True:
+        try: return sorted(os.path.relpath(p, folder) for p in files(folder) if word in read(p))
+        except FileNotFoundError: pass
 
 
 def some(c, n, r=random.Random(1)):
@@ -454,7 +456,9 @@ def test_a_copy_from_redis():
             x, seen = s.conn(), 0
             def there():
                 nonlocal seen
-                if os.path.exists(s.dir + "/copy.tmp"): seen += len(read(s.dir + "/copy.tmp")) > 0; eq(readable(s.dir), [])
+                try: seen += len(read(s.dir + "/copy.tmp")) > 0
+                except FileNotFoundError: return x.call("dbsize") == 6000
+                eq(readable(s.dir), [])
                 return x.call("dbsize") == 6000
             until(there, 40)
             assert seen > 0

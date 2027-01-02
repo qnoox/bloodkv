@@ -540,9 +540,10 @@ def test_http_and_agents():
 def test_scripts_that_load_extensions():
     """Scripts for DuckDB begin with INSTALL and LOAD. Nothing is missing when that is built in. Anything else they hear of, before they miss it."""
     d = folder(); db = sqlite3.connect(d + "/s.db"); db.execute("CREATE TABLE t AS SELECT 7 AS n"); db.commit(); db.close()
+    zone = "Europe/Berlin" if os.path.exists("/usr/share/zoneinfo/Europe/Berlin") else "Etc/GMT-2"  # Windows has no files of zones
     with open(d + "/w.csv", "wb") as f: f.write("n\n\u20ac\n".encode("cp1252"))
     for names, q, want in (("json", "SELECT json_extract_string('{\"n\":\"7\"}', '$.n') AS n", "7"), ("parquet", "COPY (SELECT 7 AS n) TO 'e.parquet'; SELECT n FROM 'e.parquet'", "7"), ("core_functions", "SELECT abs(-7) AS n", "7"),
-                           ("icu", "SELECT hour(TIMESTAMPTZ '2026-07-01 12:00:00+00' AT TIME ZONE 'Europe/Berlin') - 7 AS n", "7"), ("excel", "COPY (SELECT 7 AS n) TO 'e.xlsx' (FORMAT xlsx); SELECT n FROM read_xlsx('e.xlsx')", "7"),
+                           ("icu", "SELECT hour(TIMESTAMPTZ '2026-07-01 12:00:00+00' AT TIME ZONE '%s') - 7 AS n" % zone, "7"), ("excel", "COPY (SELECT 7 AS n) TO 'e.xlsx' (FORMAT xlsx); SELECT n FROM read_xlsx('e.xlsx')", "7"),
                            ("sqlite sqlite3 sqlite_scanner", "ATTACH 's.db' AS s (TYPE sqlite); SELECT n FROM s.t", "7"), ("encodings", "SELECT n FROM read_csv('w.csv', encoding = 'windows-1252')", "\u20ac"),
                            ("vss", "CREATE TABLE v (n INT, e FLOAT[2]); CREATE INDEX i ON v USING HNSW (e); INSERT INTO v VALUES (1, [1, 1]), (7, [5, 5]); SELECT n FROM v ORDER BY array_distance(e, [5, 4]::FLOAT[2]) LIMIT 1", "7"), ("httpfs http https s3", "SELECT 7 AS n", "7")):
         for x in names.split():
