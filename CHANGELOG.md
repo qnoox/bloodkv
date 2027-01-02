@@ -35,6 +35,8 @@
 - **Words in quotes are read as Redis reads them:** `"\xc3\xa9"`, which its `CONFIG REWRITE` writes, is an é. Everything in a setting has to be UTF-8, and is an error otherwise. On Windows, write paths as `'D:\data'`.
 - Passwords are UTF-8, like all settings: `CONFIG SET` and `ACL SETUSER` say so when one is not. A user can have one of any bytes as its SHA-256: `ACL SETUSER name #...`.
 - **`ACL SETUSER` takes a pattern as one word,** as in Redis and Valkey: one with a space or a tab in it is a syntax error, in the same words. Files with users are read as before.
+- `ACL SETUSER` refuses `+command|argument` with a space or the end of a line in it, and a new user with an empty name.
+- `CONFIG REWRITE` writes the name and the rules of a user in quotes where the file needs them, such as `"~two words:*"`.
 - **Files of Valkey 9.1 with users start:** `alldbs` is understood. `db=...` and `resetdbs` are errors, as every user may use all databases here.
 - `check`, `rewind`, `export`, `backup` and `restore` refuse an empty folder name.
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.

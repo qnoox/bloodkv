@@ -80,7 +80,7 @@ These are mistakes as well, as in Redis and Valkey, and nothing starts with them
 
 A word in quotes is read as Redis reads it. `"..."` knows `\"`, `\\`, `\n`, `\r`, `\t`, `\a`, `\b`, and `\xc3\xa9`, which is how Redis writes an `é`. In `'...'` everything stands for itself, and `\'` for a quote, so paths on Windows are best written there: `dir 'D:\data'`. The file is UTF-8, and so is what `\x` stands for: anything else in a setting, like `"\xff"`, is a mistake, and only remarks may hold it. The same goes for a password in `CONFIG SET` and `ACL SETUSER`. A user can still have one of any bytes: `ACL SETUSER` takes its SHA-256, `#` and 64 hexadecimal digits.
 
-A rule of a user with a space in it goes in quotes as well, `user bob on nopass "~two words:*" +get`, and `CONFIG REWRITE` writes it back like that. An ACL file knows no quotes, and `ACL SETUSER` takes no such rule, nor a new user whose name is empty or starts with a quote.
+A rule of a user with a space in it goes in quotes as well, `user bob on nopass "~two words:*" +get`, and `CONFIG REWRITE` writes it back like that. An ACL file knows no quotes, and `ACL SETUSER` takes no such rule, nor a new user with an empty name.
 
 ## Other ports and addresses while it runs
 
