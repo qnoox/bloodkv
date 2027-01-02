@@ -1,8 +1,8 @@
-/// Searches while others write.
+/// Searches that go through a shard in several turns.
 namespace engine
 
-/// Asks like `Db.pursue`, in RESP3. After each turn `w` writes.
-fn Rig.in_turns(mut r: Rig, line: str, mut turns: u64, mut w: Crowd) -> Vec<str> fails { Bad } {
+/// Asks like `Db.pursue`, in RESP3. A shard is held for `held` steps at most, and after each turn the crowd writes.
+fn Rig.in_turns(mut r: Rig, line: str, held: i64, mut turns: u64, mut w: Crowd) -> Vec<str> fails { Bad } {
     let d = std.bytes.Bytes.new()
     let v: Vec<Span> = []
     for w in line.split(" ") { note_arg(mut d, mut v, own(w.replace("~", " "))) }
@@ -12,13 +12,19 @@ fn Rig.in_turns(mut r: Rig, line: str, mut turns: u64, mut w: Crowd) -> Vec<str>
     let c = r.c.clone()
     c.v3 = true
     let q = Quest.new(if a.is(0, b"ft.search") { .FtSearch } else if a.is(0, b"ft.hybrid") { .FtHybrid } else { .FtAggregate }, move def, a, c, r.db.shards(), r.db.sk.key)?
+    for h in mut q.hunt { h.held = held }
+    for t in mut q.tour { t.h.held = held; for p in mut t.pair { p.near.held = held } }
     while q.next() is .Some(j) {
         turns += 1
         assert turns < 100_000
+        let had = q.left()
         c.now = r.c.now
         c.us = r.c.us
         r.db.on(j) { mut s => q.visit(mut s, mut c, j) }
+        // Vectors are paid for 256 at a time, and what is sorted by for all that were found.
+        assert had - q.left() <= held + 45_000
         r.stir(mut w)
+        if turns == 3 { for x in w.orders { let _ = r.tell(x) } }
     }
     let o = Out.new(true)
     q.answer(c, mut o)?
@@ -27,31 +33,183 @@ fn Rig.in_turns(mut r: Rig, line: str, mut turns: u64, mut w: Crowd) -> Vec<str>
     l
 }
 
-/// Somebody who writes: up to `busy` of the documents after each turn.
-struct Crowd { rng: std.rand.Rng, busy: u64, docs: Vec<str> }
+/// What the searches may still do, without what it takes to read.
+fn Quest.left(q: Quest) -> i64 {
+    let n: i64 = 0
+    for h in q.hunt { n += h.work }
+    for t in q.tour { for p in t.pair { n += t.h.work / 4 + p.near.work / 4 } }
+    n
+}
 
+fn letters(mut r: std.rand.Rng, n: u64) -> str { let b = std.bytes.Bytes.new(); for _ in 0..n { b.push_byte((97 + r.below(26)).to_u8()) }; shown(b) }
+
+/// Somebody who writes while others search: up to `busy` documents at a time. `docs` is what there is, `were` all that there ever was. `orders` are sent once, after the third turn.
+struct Crowd { rng: std.rand.Rng, busy: u64, docs: Vec<str>, were: Vec<str>, orders: Vec<str> }
+
+/// Changes documents at random. The first half of them stay and keep what they can be found by.
 fn Rig.stir(mut r: Rig, mut w: Crowd) {
     if w.busy == 0 { return }
     for _ in 0..w.rng.below(w.busy + 1) {
         let i = w.rng.below(w.docs.len())
-        w.docs[i] = if w.rng.below(4) == 0 { "" } else { "t ${["red~shoe", "shoe~red"][w.rng.below(2)]} n ${w.rng.below(1000)}" }
-        let _ = if w.docs[i] == "" { r.tell("DEL d$i") } else { r.tell("HSET d$i ${w.docs[i]}") }
+        if i * 2 < w.docs.len() { let _ = r.tell("HSET d$i o ${w.rng.below(1000)}"); continue }
+        if w.rng.below(3) == 0 { let _ = r.tell("DEL d$i"); w.docs[i] = ""; continue }
+        if w.rng.below(3) == 0 { let _ = r.tell("DEL d$i") }
+        w.docs[i] = some_shoe(mut w.rng)
+        w.were.push("d$i ${w.docs[i]}")
+        let _ = r.tell("HSET d$i ${w.docs[i]}")
     }
+}
+
+/// A document about shoes, or about something else.
+fn some_shoe(mut r: std.rand.Rng) -> str { let x = letters(mut r, 4); "t ${["red~shoe", "shoe~red"][r.below(2)]} n ${r.below(1000)} x $x v $x h $x" }
+
+fn fields_of(kind: str) -> str { "t TEXT g TAG n NUMERIC SORTABLE o NUMERIC p GEO v VECTOR FLAT 6 TYPE $kind DIM 4 DISTANCE_METRIC L2 h VECTOR HNSW 6 TYPE $kind DIM 4 DISTANCE_METRIC L2" }
+
+test "a search that takes several turns finds what it would have found in one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let r = Rig.new([1u64, 3][rng.below(2)])
+    let _ = r.tell("FT.CREATE i SCHEMA ${fields_of("FLOAT16")}")
+    for i in 0..3000 {
+        let x = letters(mut rng, 8)
+        let _ = r.tell("HSET d$i t ${["red~shoe", "shoe~red~red", "red~big~shoe~w$i", "lamp"][rng.below(4)]} g ${["a", "b", "c"][rng.below(3)]} n ${rng.below(500)} o $i p ${rng.below(90)},${rng.below(50)} v $x h $x")
+    }
+    // Some rows are free.
+    for _ in 0..300 { let _ = r.tell("DEL d${rng.below(3000)}") }
+    let nobody = Crowd { rng: std.rand.seeded(0), busy: 0, docs: [], were: [], orders: [] }
+    let (q, all) = (letters(mut rng, 8), 0u64)
+    for ask in [
+        "SEARCH i *=>[KNN~10~@v~$$q~AS~far] SORTBY far PARAMS 2 q $q", "SEARCH i *=>[KNN~10~@h~$$q~EF_RUNTIME~5000~AS~far] SORTBY far PARAMS 2 q $q", "SEARCH i *=>[KNN~2500~@v~$$q] NOCONTENT LIMIT 0 2500 PARAMS 2 q $q",
+        "SEARCH i (red~@g:{a|b})=>[KNN~40~@v~$$q~AS~far] WITHSCORES LIMIT 0 40 PARAMS 2 q $q", "SEARCH i (-lamp)=>[KNN~5~@h~$$q~EF_RUNTIME~5000] NOCONTENT PARAMS 2 q $q", "SEARCH i @n:[100~400]=>[KNN~40~@v~$$q~AS~far] SORTBY n LIMIT 5 9 PARAMS 2 q $q",
+        "AGGREGATE i -@g:{a}=>[KNN~30~@v~$$q~AS~far] LOAD 1 @__key PARAMS 2 q $q", "AGGREGATE i *=>[KNN~300~@h~$$q~EF_RUNTIME~5000~AS~far] GROUPBY 1 @g REDUCE COUNT 0 AS k SORTBY 2 @g ASC PARAMS 2 q $q", "HYBRID i SEARCH lamp VSIM @v $$q KNN 2 K 20 LOAD 2 @__key @n LIMIT 0 30 PARAMS 2 q $q"
+    ] {
+        let (one, many): (u64, u64) = (0, 0)
+        let want = r.in_turns("FT.$ask TIMEOUT 0", WORK_HELD, mut one, mut nobody) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+        let got = r.in_turns("FT.$ask TIMEOUT 0", 15_000 + rng.below(8_000).to_i64(), mut many, mut nobody) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+        assert "$ask: ${std.text.join(got, " ")}" == "$ask: ${std.text.join(want, " ")}"
+        assert !got.contains("+Timeout limit was reached")
+        if many > one + 1 { all += 1 }
+    }
+    assert all >= 5
+    Db.close(move r.db)
+}
+
+fn gap_of(a: str, b: str) -> f64 { let n: f64 = 0.0; for i in 0..4 { let d = a.byte(i).to_f64() - b.byte(i).to_f64(); n += d * d }; n }
+
+/// One document of an answer.
+struct Shoe { key: str, t: str, n: str, x: str, far: f64 }
+
+fn shoes(l: [str]) -> Vec<Shoe> {
+    let v: Vec<Shoe> = []
+    let i: u64 = 0
+    while i + 1 < l.len() {
+        let y = l[i + 1].clone()
+        if l[i] == "+id" || l[i] == "__key" { v.push(Shoe { key: move y, t: "", n: "", x: "", far: -1.0 }); i += 2; continue }
+        if v.len() == 0 { i += 1; continue }
+        let k = v.len() - 1
+        match l[i] { "t" => v[k].t = move y, "n" => v[k].n = move y, "x" => v[k].x = move y, "far" => v[k].far = parse_float(y) ?? -1.0, _ => { i += 1; continue } }
+        i += 2
+    }
+    v
+}
+
+test "others may write between the turns of a search" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let r = Rig.new([1u64, 2][rng.below(2)])
+    let _ = r.tell("FT.CREATE i SCHEMA ${fields_of("INT8")}")
+    let w = Crowd { rng: std.rand.seeded(seed + 100), busy: 1 + rng.below(8), docs: [], were: [], orders: [] }
+    for i in 0..2400 {
+        w.docs.push(some_shoe(mut rng))
+        w.were.push("d$i ${w.docs[i]}")
+        let _ = r.tell("HSET d$i ${w.docs[i]}")
+    }
+    let (many, full): (u64, u64) = (0, 0)
+    for round in 0..24 {
+        let q = letters(mut rng, 4)
+        let most = [1u64, 10, 60, 1000][rng.below(4)]
+        let ask = [
+            "SEARCH i *=>[KNN~$most~@v~$$q~AS~far] SORTBY far LIMIT 0 $most RETURN 4 far t n x PARAMS 2 q $q", "SEARCH i red=>[KNN~$most~@h~$$q~EF_RUNTIME~9999~AS~far] SORTBY far LIMIT 0 $most RETURN 4 far t n x PARAMS 2 q $q",
+            "AGGREGATE i shoe=>[KNN~$most~@v~$$q~AS~far] LOAD 4 @__key @t @n @x PARAMS 2 q $q", "HYBRID i SEARCH lamp VSIM @v $$q KNN 2 K $most COMBINE RRF 2 WINDOW 2000 LOAD 4 @__key @t @n @x LIMIT 0 2000 PARAMS 2 q $q"
+        ][round % 4]
+        let l = r.in_turns("FT.$ask TIMEOUT 0", 35_000 + rng.below(15_000).to_i64(), mut many, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+        if l.contains("+Timeout limit was reached") { assert "$ask: ${std.text.join(l, " ")}" == "" }
+        let found = shoes(l)
+        let keys: std.Set<str> = Set.new()
+        let last: f64 = -1.0
+        for y in found {
+            if !keys.insert(y.key.clone()) { assert "$ask: ${y.key} is there twice: ${std.text.join(l, " ")}" == "" }
+            // All of it was so at one time.
+            assert w.were.contains("${y.key} t ${y.t.replace(" ", "~")} n ${y.n} x ${y.x} v ${y.x} h ${y.x}")
+            let by = gap_of(y.x, q)
+            if round % 4 < 2 { assert by >= last && y.far == by }
+            last = std.num.max(last, by)
+        }
+        if found.len() == most { full += 1 }
+        // Those that stay are all there, if they are near enough. But when one of the nearest in a shard is none any more,
+        // the next one of that shard takes its place, though another may have one that is nearer.
+        if r.db.shards() > 1 { continue }
+        for i in 0..1200 {
+            if keys.contains("d$i") { continue }
+            let by = gap_of(w.docs[i].split(" ")[5], q)
+            if (round % 4 < 2 && found.len() < most) || by < last { assert "$ask: d$i is missing, $by, found ${found.len()} up to $last, ${std.text.join(l, " ")}" == "" }
+        }
+    }
+    assert many > 200 && full > 5
+    Db.close(move r.db)
 }
 
 test "what has changed is left out when the time is up" (seed: u64) {
     let rng = std.rand.seeded(seed)
     let r = Rig.new([1u64, 3][rng.below(2)])
     let _ = r.tell("FT.CREATE i SCHEMA t TEXT n NUMERIC SORTABLE")
-    let w = Crowd { rng: std.rand.seeded(seed + 100), busy: 40, docs: [] }
-    for i in 0..4000 { w.docs.push("t red~shoe n $i"); let _ = r.tell("HSET d$i ${w.docs[i]}") }
+    let w = Crowd { rng: std.rand.seeded(seed + 100), busy: 40, docs: [], were: [], orders: [] }
+    for i in 0..4000 { w.docs.push(some_shoe(mut rng)); let _ = r.tell("HSET d$i ${w.docs[i]}") }
     let (late, turns): (u64, u64) = (0, 0)
     for _ in 0..10 {
-        let l = r.in_turns("FT.SEARCH i \"red~shoe\" SORTBY n LIMIT 0 ${[10u64, 3000][rng.below(2)]} RETURN 1 t TIMEOUT 1", mut turns, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+        let l = r.in_turns("FT.SEARCH i \"red~shoe\" SORTBY n LIMIT 0 ${[10u64, 3000][rng.below(2)]} RETURN 1 t TIMEOUT 1", WORK_HELD, mut turns, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
         if l.contains("+Timeout limit was reached") { late += 1 }
         let keys: std.Set<str> = Set.new()
         for i in 0..l.len() { if l[i] == "+id" { assert keys.insert(l[i + 1].clone()) }; if l[i] == "t" { assert l[i + 1] == "red shoe" } }
     }
     assert late > 5 && turns < 1000
+    Db.close(move r.db)
+}
+
+test "an index may go between the turns of a search" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let make = "FT.CREATE i SCHEMA ${fields_of("INT8")}"
+    let all = "DEL"
+    for i in 0..1500 { all.push(" d$i") }
+    let few = "HSET d7 ${some_shoe(mut rng)}"
+    for (orders, left) in [("FT.DROPINDEX i", 0u64), ("FT.DROPINDEX i;$make", 0), ("FLUSHALL", 0), ("FLUSHALL;$make;$few", 0), ("$all", 0), ("$all;$few", 1)] {
+        let r = Rig.new(1)
+        let _ = r.tell(make)
+        for i in 0..1500 { let _ = r.tell("HSET d$i ${some_shoe(mut rng)}") }
+        let w = Crowd { rng: std.rand.seeded(seed), busy: 0, docs: [], were: [], orders: [] }
+        for x in orders.split(";") { w.orders.push(x.clone()) }
+        let ask = ["SEARCH i *=>[KNN~9~@v~$$q~AS~far] SORTBY far", "SEARCH i red=>[KNN~9~@h~$$q~EF_RUNTIME~9999] LIMIT 0 9", "AGGREGATE i *=>[KNN~9~@v~$$q] LOAD 1 @__key"][rng.below(3)]
+        let n: u64 = 0
+        let l = r.in_turns("FT.$ask PARAMS 2 q abcd TIMEOUT 0", 15_000, mut n, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+        assert n > 3
+        // One that is made anew is another one. What came back after its row was passed need not be found.
+        if orders.starts_with("DEL") { assert shoes(l).len() <= left } else { assert l == ["SEARCH_INDEX_NOT_FOUND Index not found: i"] }
+        Db.close(move r.db)
+    }
+}
+
+test "a filter that takes a whole turn leaves none for the vectors" {
+    let r = Rig.new(1)
+    let _ = r.tell("FT.CREATE i SCHEMA ${fields_of("INT8")}")
+    let rng = std.rand.seeded(1)
+    for i in 0..1500 { let _ = r.tell("HSET d$i ${some_shoe(mut rng)}") }
+    let w = Crowd { rng: std.rand.seeded(1), busy: 0, docs: [], were: [], orders: [] }
+    let ask = "FT.SEARCH i (red|shoe|red|shoe|red|shoe|red|shoe|red)=>[KNN~9~@v~$$q~AS~far] SORTBY far PARAMS 2 q abcd TIMEOUT 0"
+    // First there is a little left for them in each turn, and then there is not.
+    let n: u64 = 0
+    let l = r.in_turns(ask, 24_000, mut n, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+    assert n > 20 && !l.contains("+Timeout limit was reached") && shoes(l).len() == 9
+    for i in 1500..2800 { w.orders.push("HSET d$i ${some_shoe(mut rng)}") }
+    n = 0
+    l = r.in_turns(ask, 24_000, mut n, mut w) catch { Bad { msg } => { let v: Vec<str> = [msg]; v } }
+    assert n < 20 && l.contains("+Timeout limit was reached")
     Db.close(move r.db)
 }

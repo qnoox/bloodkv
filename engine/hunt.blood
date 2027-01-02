@@ -11,6 +11,7 @@ namespace engine
 
 const WORK_PER_MS: i64 = 350_000  // steps of a search, roughly what a processor does
 const WORK_HELD: i64 = 10_000_000 // and as many at most with the lock of a shard held
+const SPARE: u64 = 1000           // as many more of the nearest are kept as may change before the end
 const FOUND_MAX: u64 = 1_000_000
 const READ_DOCS: u64 = 1000       // documents read, and bytes, before others get at the shard
 const READ_BYTES: u64 = 4_194_304
@@ -52,6 +53,9 @@ struct Quarry {
 /// A document that may be among the best.
 struct Catch { has: bool, null: bool, num: f64, text: Vec<u8>, score: f64, seq: u64, shard: u32, row: u32, cut: u64, body: Option<Vec<u8>>, dist: Vec<f32> }
 
+/// How far the vectors of a shard have been looked at: the rows before `at` are done, and `size` more come next.
+@derive(Copy) struct Lap { shard: u64, at: u64, size: u64, end: u64 }
+
 /// Where a search is.
 @derive(Copy, Eq) enum Stage { Count, Near, Match, Read, Done }
 
@@ -68,12 +72,18 @@ struct Hunt {
     tally: Corpus
     avg: f64
     close: Vec<Close>   // the nearest vectors
+    edge: f32           // how far away the last of them is, if others were left out
+    spare: u64
+    far: Vec<bool>      // shards that took several turns to find them
+    part: Option<Lap>
     best: Vec<Catch>
     totals: Vec<u64>
     tops: Vec<f64>      // the best score in each shard
     sure: Vec<bool>     // shards that have answered with everything
     todo: Vec<u64>      // shards to read from
     work: i64
+    held: i64           // as much of it at a time
+    alone: bool         // all locks are held anyway
     late: bool
     gone: bool          // the index was dropped meanwhile
     bytes: u64          // of the documents read
@@ -90,8 +100,8 @@ fn Hunt.new(move ask: Quarry, move q: Query, name: [u8], id: u32, v3: bool, shar
     let work = if ask.ms <= 0 { std.i64.MAX / 4 } else { ask.ms.saturating_mul(WORK_PER_MS) }
     Hunt {
         step: if need { .Count } else if q.knn.is_some() { .Near } else { .Match }, ask: move ask, q: move q, name: own(name), id, v3, shards, at: 0, counts: need,
-        tally: Corpus { docs: 0, words: 0, df: Map.new() }, avg: 1.0, close: [], best: [], totals: Vec.filled(shards, 0), tops: Vec.filled(shards, 0.0), sure: Vec.filled(shards, false), todo: [],
-        work, late: false, gone: false, bytes: 0, ordered: false
+        tally: Corpus { docs: 0, words: 0, df: Map.new() }, avg: 1.0, close: [], edge: std.f32.INFINITY, spare: 0, far: Vec.filled(shards, false), part: .None, best: [], totals: Vec.filled(shards, 0), tops: Vec.filled(shards, 0.0), sure: Vec.filled(shards, false), todo: [],
+        work, held: WORK_HELD, alone: false, late: false, gone: false, bytes: 0, ordered: false
     }
 }
 
@@ -105,6 +115,7 @@ fn Hunt.next(mut h: Hunt) -> Option<u64> {
         h.at = 0
     }
     if h.step == .Near {
+        if h.part is .Some(p) { return .Some(p.shard) }
         if h.q.root != NO_NODE && h.at < h.shards { h.at += 1; return .Some(h.at - 1) }
         h.choose()
         h.step = .Match
@@ -169,12 +180,12 @@ fn Hunt.visit(mut h: Hunt, mut s: Shard, mut c: Call, j: u64) {
     if k == s.finder.list.len() || s.finder.list[k].def.id != h.id { h.gone = true; return }
     let _ = s.follow_time(mut c, k, std.u64.MAX)
     if h.step == .Read && h.still_there(s, k, j) { h.read(s, k, j); return }
-    let can = std.num.min(h.work, WORK_HELD)
+    let can = std.num.min(h.work, h.held)
     if can <= 0 { h.late = true; if h.step == .Read { h.leave_out(s, k, j) }; return }
     let v = s.finder.list[k].view_of(s.sk.key, h.q, can)
     match h.step {
         .Count => s.finder.list[k].tally(v, mut h.tally)
-        .Near => h.approach(mut s, k, j, mut v)
+        .Near => h.approach(mut s, k, j, h.work, mut v)
         _ => { h.named_rows(s, mut v); h.ring_in(mut s, k, j, mut v); h.search(s, k, j, mut v) }
     }
     h.work -= can - v.work
