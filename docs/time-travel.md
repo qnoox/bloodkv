@@ -50,7 +50,7 @@ When it is set back, time in the server does not go back with it, so the history
 
 If it is about more than a second, the log file says by how much the clock was set, and when both say the same again. Timeouts, pauses and failovers go by how much time has really passed, and do not notice.
 
-If the server is ahead by more than a day, half speed takes long. Then stop it, and `bloodkv rewind --to TIME` with a time right before the clock was wrong goes back to that moment: keys that have run out because of it are there again, and what was changed after it is gone from the data, but still in `HISTORY`.
+If the server is ahead by more than a day, half speed takes long. Then stop it, and `bloodkv rewind --to TIME` with a time right before the clock was wrong goes back to that moment: keys that have run out because of it are there again, and what was changed after it is gone from the data, but still in `HISTORY`. Do not wait long: at half speed, the 24 hours of `history-hours` are over after two days, and sooner if `history-bytes` is full.
 
 ## A key that has run out
 
