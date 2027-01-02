@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Somebody sets the clock of the computer under a running server. What is a point in time goes along: TIME, the ends of keys, the history.
 How long something takes, or is waited for, does not notice. A library between the server and the system plays that, so nothing is set here."""
-import os, shutil, struct, subprocess, sys, tempfile, time
+import atexit, os, shutil, struct, subprocess, sys, tempfile, time
 from rig import BIN, WINDOWS, Err, Server, eq, main, until
 from copies import DEBUG, info, up
 from sql import ask
 
 HOUR = 3600
 FILES = tempfile.mkdtemp(prefix="bloodkv-clock-") if __name__ == "__main__" else None
+if FILES: atexit.register(shutil.rmtree, FILES, ignore_errors=True)
 # Only the time of day is moved. What counts evenly is the system's own, as on a real computer.
 LIB = rb"""
 #define _GNU_SOURCE
@@ -192,6 +193,29 @@ def test_it_was_wrong_for_a_moment():
         assert "the data here was last changed 10 hours later than it is by the clock of this computer. Time goes on from there, at half speed until both say the same, which is at 20" in out, out
 
 
+def test_it_was_days_ahead():
+    """Half speed takes long then. The log file names another way, and that leads back to before it happened."""
+    k = Clock()
+    with Server("--threads", "2", within=k.within) as s:
+        c = s.conn(); c.call("SET", "first", 1)
+        def snap():
+            """One more, as there is now and then."""
+            last = lambda: max([x for x in os.listdir(s.dir) if x.startswith("snap-") and not x.endswith(".tmp")], default="")
+            was = last(); eq(c.call("BGSAVE").split()[0], "Background"); until(lambda: last() > was, 10)
+        snap()
+        c.call("SET", "session", 1, "EX", 2 * HOUR); c.call("SET", "price", 10); time.sleep(1.1); good = time.time(); time.sleep(1.1)
+        k.set(72 * HOUR); follows(c, k); eq(c.call("GET", "session"), None); c.call("SET", "price", 12); k.set(0)
+        for _ in range(2): c.call("SET", "price", 14); snap()
+        eq(s.stop(), 0); s.start(); c = s.conn(); assert near(now(c), k.time() + 72 * HOUR, 30)
+        assert "To get out of that sooner, stop the server: `bloodkv rewind --to TIME` goes back" in s.output(), s.output()
+        eq(s.stop(), 0)
+        p = subprocess.run([BIN, "rewind", "--dir", s.dir, "--to", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(good))], capture_output=True); eq(p.returncode, 0)
+        s.start(); c = s.conn(); assert near(now(c), k.time()); assert near(pace(c, 0.5), 1, 0.1)
+        eq([c.call("GET", x) for x in ("first", "session", "price")], [b"1", b"1", b"10"]); assert near(c.call("TTL", "session"), 2 * HOUR, 60)
+        eq([x[1][2] for x in c.call("HISTORY", "price")], [b"14", b"14", b"12", b"10"])
+        c.call("SET", "k", 1, "PX", 300); time.sleep(0.5); eq(c.call("GET", "k"), None)
+
+
 def test_on_many_threads():
     """Whoever asks later gets a later time, whichever thread answers, and what is written down has times in order."""
     import threading
@@ -342,4 +366,3 @@ if __name__ == "__main__":
     why = no_way()
     if why: print("     left out: " + why)
     else: main(globals())
-    shutil.rmtree(FILES, ignore_errors=True)
