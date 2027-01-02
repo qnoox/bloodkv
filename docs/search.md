@@ -143,7 +143,8 @@ This table had other documents up to version 0.1.1, whose vectors went in only 3
 - **It costs memory and some speed of writing.** About 280 bytes for a document with eight words, a tag and a number, on top of the document. It counts towards `maxmemory`.
 - **After a restart it is made again** from the documents; only its definition is on the disk. Replicas have it as well.
 - **Suggestions are small and quick.** A text takes some 25 bytes more than its letters. Among a million, the best five for what was typed take between 0.02 and 0.2 ms to find, with `FUZZY` up to 0.3 ms.
-- **A search ends.** After 500 ms, or `TIMEOUT`, it hands over what it has by then.
+- **A search ends.** After 500 ms, or as many as `TIMEOUT` says, it hands over what it has by then. `TIMEOUT 0` is no limit. Whether anything may be missing is in the answer to a RESP3 client, as `Timeout limit was reached` under `warning`, and for `FT.HYBRID` under `warnings` with both protocols. RESP2 has no place for it in `FT.SEARCH` and `FT.AGGREGATE`.
+- **Large shards are searched in turns.** A search keeps others from a shard for about 30 ms at most. `KNN` then lets them in and goes on, so it looks at all vectors while there is time. Everything else has one such turn in each shard, and says so as above when that was not enough. It is enough for any words and numbers in millions of documents, but a phrase, `SLOP` or `INORDER` gets through some 30,000 to 50,000 documents that have its words, and `VECTOR_RANGE` through nearly 70,000 vectors of 768 numbers, in each of the 64 shards. In `MULTI` and in scripts that is so for `KNN` as well, as nobody else can be let in.
 - **Rights.** Who may not read all of an index's prefixes cannot search it.
 
 [What is different from RediSearch](compatibility.md#search)

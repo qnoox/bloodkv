@@ -57,6 +57,9 @@
 - **Vectors are added up to one and a half times as fast,** and searches through their graph take up to 40 % less time. [With numbers, next to Redis 8.12.2](docs/search.md#the-nearest-vectors-sooner)
 - **A high `EF_RUNTIME` takes no longer than comparing every vector,** and then misses none. The same holds for filters that leave few documents.
 - **With many equal vectors in an index or a set, far more of the nearest are found.** Which of the equal ones come first can be others than before.
+- **`KNN` finds the nearest in very large shards, too.** A search used to stop in each shard after about 30 ms, also with time left, and so missed some where a shard has 70,000 vectors of 768 numbers, for instance. Now it lets others in and goes on. [What a search does when its time is up](docs/search.md#good-to-know)
+- A search whose time is up leaves out the documents that have changed since it found them, and hands over the others.
+- `RESTORE` of a large vector set takes less than half the time.
 - Fixed: a vector set with more than 65,535 equal vectors was written wrongly into a snapshot, and the server could not start from that one. `VREM` of one of very many equal vectors could take seconds.
 - **Built with Blood 0.0.30.** The programs and libraries are 5 to 13 % smaller, and as fast as before. Whoever builds BloodKV needs Blood 0.0.30, which `blood` fetches by itself, and on ARM with Linux Clang 18.
 - `MEMORY USAGE` of a stream is lower, as its entries take less. That of a job queue counts a job that waits with all that it takes.
