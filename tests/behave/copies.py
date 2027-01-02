@@ -699,6 +699,23 @@ def test_functions_come_and_go():
             fails(cy.call("FUNCTION", *bad), "READONLY")
 
 
+def test_a_function_is_there_before_what_it_writes():
+    """What the function wrote and the function itself come in one go. Whoever sees the one has the other, and with it what is true of it: that it writes."""
+    x, y, cx, cy = pair()
+    with x, y:
+        lib = "#!lua name=lib\nredis.register_function{function_name='one', callback=function(k) return %s end%s}"
+        for i in range(60):
+            cx.call("FUNCTION", "LOAD", "REPLACE", lib % ("'reads'", ", flags={'no-writes'}")); until(lambda: cy.call("FCALL", "one", 1, "x") == b"reads")
+            cx.many([("FUNCTION", "LOAD", "REPLACE", lib % ("redis.call('SET', k[1], %d)" % i, "")), ("FCALL", "one", 1, "x"), *(("SET", "k%d" % n, i) for n in range(300))])
+            while True:
+                seen, said = cy.many([("GET", "x"), ("FCALL", "one", 1, "x")])
+                if seen == b"%d" % i: break
+            eq(str(said), "READONLY You can't write against a read only replica.")
+        # Many at once, and none at all.
+        cx.many([("FUNCTION", "LOAD", "#!lua name=l%d\nredis.register_function('f%d', function() return %d end)" % (n, n, n)) for n in range(50)]); cx.call("SET", "x", "fifty"); until(lambda: cy.call("GET", "x") == b"fifty"); eq(len(cy.call("FUNCTION", "LIST")), 51)
+        cx.many([("FUNCTION", "FLUSH"), ("SET", "x", "none")]); until(lambda: cy.call("GET", "x") == b"none"); eq(cy.call("FUNCTION", "LIST"), [])
+
+
 def test_reload_on_a_replica():
     x, y, cx, cy = pair()
     with x, y:

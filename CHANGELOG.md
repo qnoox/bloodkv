@@ -65,6 +65,7 @@
 - `MEMORY USAGE` of a stream is lower, as its entries take less. That of a job queue counts a job that waits with all that it takes.
 - SQL: the last digit of `sinh`, `cosh` and `tanh` can be another one than before, mostly a better one.
 - In a web page that has run out of memory, `save()` says so. It gave back 0 bytes as if all were well. And `close()` still lets go of what is stored, so that it can be opened again.
+- On a replica, a function is there before what it wrote, in the same order as on the primary. For a moment, the error for a function that may not write there could be worded differently.
 
 ## 0.1.1
 
