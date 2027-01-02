@@ -218,7 +218,7 @@ def run(ours, theirs, seed, seconds, most, out):
                 a, b = ours.call(*c), theirs.call(*c)
                 n += 1
                 if not isinstance(a, list) or not isinstance(b, list):
-                    if a != b:
+                    if str(a).upper() != str(b).upper() or type(a) is not type(b):  # next door the name of the command is in capitals when there are too many words
                         differs("error", c, a, b)
                     continue
                 x, y = rows(c, a), rows(c, b)
