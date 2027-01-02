@@ -32,6 +32,8 @@ class Old:
     def __init__(self, copy=None, id="a" * 40, mark=True, bits=None, password=None, port=None):
         self.copy, self.id, self.mark, self.bits, self.password = copy or rdb(), id, mark, bits, password
         self.asked, self.history, self.conns, self.acks, self.refuse, self.renamed, self.silent = [], b"", [], [], None, None, False
+        # What is said goes to a connection once: with the history when it joins, or after that.
+        self.turn = threading.Lock()
         self.s = socket.socket()
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.s.bind(("127.0.0.1", port or 0)); self.s.listen(8)
@@ -57,9 +59,7 @@ class Old:
                     n = int(f.readline()[1:]); a.append(f.read(n)); f.read(2)
                 if a[:2] == [b"REPLCONF", b"ACK"]:
                     self.acks.append(int(a[2]))
-                    if c not in self.conns:
-                        # Only now does it begin to say what changes.
-                        self.conns.append(c); self.put(c, self.history[0:])
+                    if c not in self.conns: self.join(c, 0)  # only now does it begin to say what changes
                     continue
                 self.asked.append(a)
                 if a[0] == b"AUTH": known = a[-1] == self.password; c.sendall(b"+OK\r\n" if known else b"-WRONGPASS no\r\n")
@@ -70,16 +70,12 @@ class Old:
                 elif a[0] == b"PSYNC" and a[1].decode() == self.id:
                     c.sendall(b"+CONTINUE%s\r\n" % (b" " + self.renamed.encode() if self.renamed else b""))
                     if self.renamed: self.id, self.renamed = self.renamed, None
-                    at = int(a[2]) - 101
-                    self.conns.append(c); self.put(c, self.history[at:])
+                    self.join(c, int(a[2]) - 101)
                 elif a[0] == b"PSYNC":
-                    self.put(c, b"\n+FULLRESYNC %s %d\r\n\n" % (self.id.encode(), 100 + len(self.history)))
-                    self.gone = len(self.history)
+                    at = len(self.history)
+                    self.put(c, b"\n+FULLRESYNC %s %d\r\n\n" % (self.id.encode(), 100 + at))
                     self.put(c, (b"$EOF:" + MARK + b"\r\n" + self.copy + MARK) if self.mark else b"$%d\r\n" % len(self.copy) + self.copy)
-                    rest, self.history = self.history, b""
-                    self.history = rest
-                    c_from = len(rest)
-                    self.wait_ack(c, f, c_from)
+                    self.wait_ack(c, f, at)
         except (OSError, ValueError):
             pass
 
@@ -90,8 +86,7 @@ class Old:
             a = []
             for _ in range(int(l[1:])):
                 n = int(f.readline()[1:]); a.append(f.read(n)); f.read(2)
-            if c not in self.conns:
-                self.conns.append(c); self.put(c, self.history[at:])
+            if c not in self.conns: self.join(c, at)
             self.acks.append(int(a[2]))
 
     def put(self, c, d):
@@ -99,11 +94,16 @@ class Old:
         c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         for i in range(0, len(d), self.bits): c.sendall(d[i:i + self.bits])
 
+    def join(self, c, at):
+        """Tells a connection all there is from `at` on, and from now on all that comes."""
+        with self.turn: self.conns.append(c); self.put(c, self.history[at:])
+
     def raw(self, d):
-        self.history += d
-        for c in self.conns:
-            try: self.put(c, d)
-            except OSError: pass
+        with self.turn:
+            self.history += d
+            for c in self.conns:
+                try: self.put(c, d)
+                except OSError: pass
 
     def say(self, *cmds):
         for x in cmds: self.raw(pack(*x))

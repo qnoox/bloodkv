@@ -26,6 +26,7 @@
 - A link to the page without a server shows a title, a text and a picture.
 - **SQL says when it cannot know what was there.** A question about a time before a replica of Redis or Valkey copied its data, or about a time without a log, is an error that says from when on it is known, instead of an empty or an old answer. After an import, or once the log is turned on, questions about the time since then work.
 - **With `logfile`, every line in the file begins with the date and the time in UTC,** like `2026-12-31T06:18:28.316Z`, for servers and Sentinels. What goes to the terminal, systemd or Docker stays as it was.
+- Fixed: on Windows, every start wrote over the beginning of the `logfile`, and servers that share one wrote over each other's lines. It goes on at its end now.
 - **The docs say when fewer shards pay off:** with `--shards 4`, searches among 100,000 vectors take 0.9 ms instead of 10, and what that costs in writing. [How](docs/search.md#the-nearest-vectors-sooner)
 - The log of the Homebrew service has the date and the time in every line, too.
 - **A setting with nothing after it is an error,** in a config file and on the command line, as in Redis and Valkey. An empty value takes quotes: `logfile ""`. Only `save` may stand alone.
@@ -39,6 +40,7 @@
 - The guide for containers says what in a config file does nothing there (`dir` and `bind`), and why `port` should stay 6379.
 - **`bloodkv rewind` and `bloodkv export` refuse a time that nobody can know,** say from when on the past is known, and change nothing. The errors of `ASOF`, `REVERT` and SQL about such a time say so, too.
 - **`REVERT` brings back what had run out.** A key, or fields of a hash, whose end has passed come back without one, and the answer says so: `OK, without an expiry: the old one has passed`, or `OK, 2 fields without an expiry: the old ones have passed`. Until now the answer was `OK`, and they were gone. A lock whose time is over does not come back, and whoever holds it now keeps it: `OK, but the lock is not back: its time has passed`. What still has time comes back with its end, and the answer is `OK` as before. The dashboard, the MCP tool `undo`, the library and WebAssembly say the same. [More](docs/time-travel.md#a-key-that-has-run-out)
+- **`REVERT` does not take a lock from whoever holds it now:** it answers with an error and changes nothing. Once the lock is released or its time is over, it works as before. [More](docs/time-travel.md#a-key-that-has-run-out)
 - The guide for AI agents suggests a user that reaches only its own keys and nothing that concerns the whole server, and says what it can still do. [Which one](docs/http.md#for-ai-agents)
 - After `bloodkv rewind`, `ASOF` no longer reports a gap where nothing is missing.
 - **`INFO persistence` says since when the past is known** (`history_since`), and the dashboard shows it next to the timeline of a key. [More](docs/time-travel.md#since-when)

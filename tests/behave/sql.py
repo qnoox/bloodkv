@@ -706,6 +706,25 @@ def test_tool_with_a_server():
     assert "connect" in tool("-p", "1", "SELECT * FROM keys()", bad=True).lower()
 
 
+def between():
+    """The time now, apart from what came before and from what comes next. However long a busy machine takes after that, it stays the same."""
+    time.sleep(0.05); t = time.time(); time.sleep(0.05)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % (t % 1 * 1000)
+
+
+def test_a_time_that_counts_back():
+    """`as_of = '-1s'` is a second ago, for keys and for tables of the server."""
+    with Server("--appendonly", "yes") as s:
+        c = s.conn(); ask(c, "CREATE TABLE sums(n INTEGER)"); ask(c, "INSERT INTO sums VALUES (0)")
+        for i in range(1, 30):
+            time.sleep(1.1); t = time.time()
+            c.call("HSET", "stock:1", "pieces", i); ask(c, f"UPDATE sums SET n = {i}")
+            if i == 1: continue
+            got = [ask(c, "SELECT now.pieces::INT, was.pieces::INT FROM hashes('stock:*') now JOIN hashes('stock:*', as_of = '-1s') was USING (key)"), ask(c, "SELECT * FROM tables('sums', as_of = '-1s')")]
+            if time.time() - t < 0.9: return eq(got, [[[i, i - 1]], [[i - 1]]])  # or the machine was so busy that this says nothing
+        raise AssertionError("never fast enough to tell")
+
+
 def test_the_guides():
     """Every question in the guides gets an answer."""
     d = folder()
@@ -719,7 +738,7 @@ def test_the_guides():
         for i in range(3): c.call("HSET", "bull:mail:%d" % i, "data", '{"customer":"Ann"}', *(("failedReason", "mailbox full") if i else ()))
         for m, v in ((0, 3), (1, 9), (20, 4)): c.call("TS.ADD", "fridge:dairy", 1772320000000 + m * 60000, v)
         for did in ("look", "basket", "pay"): c.call("XADD", "visits", "*", "who", 986, "did", did, "came", "newsletter")
-        time.sleep(1.2)
+        then = between()
         c.call("HSET", "user:1", "plan", "free"); c.call("HSET", "stock:1", "pieces", 4)
         go = lambda q, *a, **k: tool("-p", str(s.port), "--csv", *a, q, cwd=d, **k)
         sale = "SELECT i AS id, i % 20 AS customer, (i * 1.5)::DOUBLE AS amount, DATE '2026-01-01' + (i % 300)::INTEGER AS day, ['de','fr','se'][i % 3 + 1] AS land FROM range(1000) r(i)"
@@ -735,10 +754,10 @@ def test_the_guides():
         root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../..")
         for guide in ("README.md", "docs/sql.md", "docs/formats.md"):
             for q in re.findall(r"```sql\n(.*?)```", open(os.path.join(root, guide)).read(), re.S):
-                q = q.replace("'-1h'", "'-1s'").replace("'2026-03-02T00:00:00Z'", "'-1s'").replace("s3://shop/", "")
+                q = q.replace("'-1h'", f"'{then}'").replace("'2026-03-02T00:00:00Z'", f"'{then}'").replace("s3://shop/", "")
                 if guide == "README.md": q = q.replace("app.sqlite", "people.sqlite")  # one with a single table
                 # Tables of the server are made there, and one has a past.
-                if "CREATE TABLE sales" in q: assert len(ask(c, q)) > 3; time.sleep(1.2); ask(c, "DELETE FROM sales WHERE land = 'de'"); n += 1; continue
+                if "CREATE TABLE sales" in q: assert len(ask(c, q)) > 3; then = between(); ask(c, "DELETE FROM sales WHERE land = 'de'"); n += 1; continue
                 try: got = go(q)
                 except AssertionError as e: raise AssertionError(f"{guide}: {q}\n{e}")
                 assert "COPY" in q or len(got.splitlines()) > 1, (guide, q, got); n += 1

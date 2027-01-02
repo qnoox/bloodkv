@@ -68,6 +68,9 @@ def test_the_past():
         eq([db("REVERT", k, t) for k in ("late", "far", "none")], ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq((db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")), (b"x", -1, end))
         db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); time.sleep(0.01); t = int(time.time() * 1000); time.sleep(0.05)
         eq([db("REVERT", k, t) for k in "hl"], ["OK, 2 fields without an expiry: the old ones have passed", "OK, but the lock is not back: its time has passed"]); eq((db("HLEN", "h"), db("HPTTL", "h", "FIELDS", 2, "f", "g"), db("LOCKINFO", "l")), (2, [-1, -1], None))
+        t = db("LOCK", "l", "ann", 600_000); time.sleep(0.01); now = int(time.time() * 1000); db("UNLOCK", "l", "ann"); mine = db("LOCK", "l", "ben", 600_000); eq(mine > t, True)
+        for x in (now, now - 300_000): objects(lambda: db("REVERT", "l", x), "ERR somebody holds this lock now, and REVERT does not take it from them"); eq(db("LOCKINFO", "l")[1:4:2], [b"ben", mine])
+        db("UNLOCK", "l", "ben"); eq((db("REVERT", "l", now), db("LOCKINFO", "l")[1:4:2]), ("OK", [b"ann", t])); db("DEL", "l"); t = now
         r = db.all([["MULTI"], ["REVERT", "late", t], ["EXEC"]]); assert str(r[-1][0]).startswith("ERR"), r
         objects(lambda: db("ASOF", v["r"][0] + "9", "GET", "r"), "ERR there is no change"); objects(lambda: db("REVERT", "r", v["r"][0] + "x"), "ERR a change is named by")
     # The same names after the folder was closed and opened, here or by the server.

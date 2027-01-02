@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """HISTORY, ASOF and REVERT, down to a single change: many of them happen in one millisecond."""
-import base64, calendar, hashlib, json, os, random, shutil, signal, subprocess, tempfile, time
+import base64, calendar, hashlib, json, os, random, shutil, signal, subprocess, tempfile, threading, time
 from rig import BIN, WINDOWS, Conn, Err, Server, digest, eq, fails, free_port, main, until
 
 DEBUG = ("--enable-debug-command", "yes")
@@ -703,6 +703,73 @@ def test_back_to_a_lock_whose_time_is_over():
         # One that still has time, or that somebody had made to last, comes back as it was.
         c.call("DEL", "ever"); c.call("UNLOCK", "far", "ann"); eq([c.call("REVERT", k, then) for k in ("far", "ever")], ["OK", "OK"]); eq([(info(k)[b"owner"], c.call("PEXPIRETIME", k), c.call("LOCK", k, "ben", 99)) for k in ("far", "ever")], [(b"ann", end, None), (b"ann", -1, None)])
         d = digest(c); until(lambda: digest(r) == d); c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); eq(digest(s.conn()), d)
+
+
+HELD = "ERR somebody holds this lock now, and REVERT does not take it from them: wait until they release it or its time is over"
+
+
+def test_a_lock_stays_with_whoever_holds_it():
+    """Going back to when it was somebody else's, or nobody's, or no lock at all changes nothing. Otherwise two would work on the same thing."""
+    with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
+        c, r, w = s.conn(), y.conn(), s.conn(); until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20); at = {}
+        def moment(name): at[name] = int(some_time_later() * 1000)
+        def held(k="l"): return dict(zip(*[iter(c.call("LOCKINFO", k) or [])] * 2))
+        def stays(*names):
+            as_it_is = lambda: (held().get(b"owner"), held().get(b"token"), c.call("PEXPIRETIME", "l"), c.call("HISTORY", "l"), digest(c)); was = as_it_is()
+            for n in names: eq((n, c.call("REVERT", "l", at[n]), as_it_is()), (n, Err(HELD), was))
+        moment("nothing"); c.call("SET", "l", "words"); moment("words"); c.call("DEL", "l")
+        first = c.call("LOCK", "l", "ann", 600_000); moment("ann"); mine = ids(c, "l")[0]; at["by id"] = mine; c.call("UNLOCK", "l", "ann")
+        c.call("LOCK", "l", "ann", 70); moment("short"); until(lambda: c.call("EXISTS", "l") == 0)
+        # Somebody else has it, for some time or for good.
+        ben = c.call("LOCK", "l", "ben", 600_000); stays("nothing", "words", "ann", "by id"); eq(held()[b"owner"], b"ben"); eq(c.call("REVERT", "l", at["short"]), "OK, but the lock is not back: its time has passed"); eq(held()[b"token"], ben)
+        # Whoever waits for it goes on waiting, and is the next one.
+        w.s.sendall(w.pack(("LOCK", "l", "cat", 600_000, "WAIT", 20_000))); until(lambda: b"blocked_clients:1" in c.call("INFO", "clients")); stays("nothing", "ann"); eq(c.call("UNLOCK", "l", "ben"), 1); cat = w.read(); eq((held()[b"owner"], held()[b"token"]), (b"cat", cat))
+        c.call("PERSIST", "l"); stays("nothing", "words", "ann", "by id"); moment("cat"); c.call("UNLOCK", "l", "cat")
+        # The same name is not enough: that is another time that it was given, and the program that has it knows it by its token.
+        again = c.call("LOCK", "l", "ann", 600_000); stays("nothing", "words", "ann", "by id", "cat"); eq((held()[b"token"], first < ben < cat < again), (again, True))
+        # Whoever has had it all the time still has it. Only the end is as it was.
+        moment("ann again"); end = c.call("PEXPIRETIME", "l"); c.call("RENEW", "l", "ann", 900_000); eq((c.call("REVERT", "l", at["ann again"]), held()[b"token"], c.call("PEXPIRETIME", "l")), ("OK", again, end))
+        # Nobody has it: then it comes back, or goes, as everything else does.
+        c.call("UNLOCK", "l", "ann"); eq((c.call("REVERT", "l", at["ann"]), held()[b"owner"], held()[b"token"]), ("OK", b"ann", first)); stays("nothing", "ann again", "cat"); c.call("UNLOCK", "l", "ann")
+        eq((c.call("REVERT", "l", at["nothing"]), c.call("EXISTS", "l")), ("OK", 0)); eq((c.call("REVERT", "l", at["words"]), c.call("GET", "l")), ("OK", b"words")); eq((c.call("REVERT", "l", at["ann"]), held()[b"token"]), ("OK", first)); c.call("UNLOCK", "l", "ann")
+        c.call("LOCK", "l", "ben", 30); time.sleep(0.05); eq((c.call("REVERT", "l", at["ann"]), held()[b"owner"]), ("OK", b"ann"))
+        d = digest(c); until(lambda: digest(r) == d); c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); eq(digest(s.conn()), d)
+
+
+def test_tokens_grow_after_going_back():
+    """Whatever a lock was guarding refuses smaller ones than it has seen. So the next one that is given is larger than all before, also after a start from the log or from a snapshot, and on a replica that takes over."""
+    with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
+        c, r = s.conn(), y.conn(); until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20); given = []
+        def grant(c, who):
+            t = c.call("LOCK", "l", who, 600_000); assert isinstance(t, int) and t > max(given, default=0), (t, given); given.append(t); return t
+        def back(c, t):  # to the lock that somebody had at that time, which is let go of again
+            eq(c.call("REVERT", "l", t), "OK"); eq(c.call("LOCKINFO", "l")[1], b"ann"); eq(c.call("LOCK", "l", "ben", 9), None); eq(c.call("UNLOCK", "l", "ann"), 1)
+        grant(c, "ann"); then = int(some_time_later() * 1000); c.call("UNLOCK", "l", "ann")
+        for i in range(50): grant(c, "ben%d" % i); c.call("UNLOCK", "l", "ben%d" % i)
+        for _ in range(3): back(c, then); grant(c, "ben"); c.call("UNLOCK", "l", "ben")
+        back(c, then); c.call("WAITAOF", 1, 0, 0); s.p.kill(); s.p.wait(); s.start(); c = s.conn(); grant(c, "ben"); c.call("UNLOCK", "l", "ben")
+        back(c, then); snapshot(c); c = again(s, *DEBUG); grant(c, "ben"); c.call("UNLOCK", "l", "ben"); back(c, then)
+        c.call("SET", "last", 1); until(lambda: r.call("EXISTS", "last"), 20); r.call("REPLICAOF", "NO", "ONE"); grant(r, "ben")
+
+
+def test_nobody_loses_a_lock_while_somebody_goes_back():
+    """Many take and release it while others bring an old one back. Nothing can get in between the look at who has it and the change."""
+    with Server() as s:
+        c = s.conn(); c.call("LOCK", "l", "ann", 600_000); then = int(some_time_later() * 1000); c.call("UNLOCK", "l", "ann"); end, lost, got, said, tokens = time.time() + 3, [], [], [], []
+        def work(me):
+            c = s.conn()
+            while time.time() < end:
+                t = c.call("LOCK", "l", me, 600_000)
+                if t is None: c.call("UNLOCK", "l", "ann"); continue
+                a = c.call("LOCKINFO", "l"); b = c.call("UNLOCK", "l", me); got.append(t); tokens.append(t)
+                if (a[1], a[3], b) != (me.encode(), t, 1): lost.append((me, t, a, b))
+        def go_back():
+            c = s.conn()
+            while time.time() < end: said.append(str(c.call("REVERT", "l", then)))
+        v = [threading.Thread(target=work, args=("w%d" % i,)) for i in range(4)] + [threading.Thread(target=go_back) for _ in range(2)]
+        for t in v: t.start()
+        for t in v: t.join()
+        eq((lost[:3], len(lost), set(said) == {"OK", HELD}, len(set(tokens)) == len(got) > 100), ([], 0, True, True))
 
 
 if __name__ == "__main__":

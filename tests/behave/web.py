@@ -622,6 +622,12 @@ def test_an_agent_with_a_user_of_its_own():
         eq(json.loads(tool("sql", query="SELECT * FROM strings('*')")[1])["rows"], [["agent:a", "first"]]); eq(tool("run_command", command=["APPEND", "agent:a", "!"]), (False, "6")); eq(sorted(json.loads(tool("find_keys")[1])), ["agent:a", "other"])
         for x in (("get", dict(key="other")), ("set", dict(key="other", value="x")), ("delete", dict(keys=["other"])), ("key_history", dict(key="other")), ("undo", dict(key="other", when=t)), ("sql", dict(query="SELECT * FROM 'x.csv'"))): eq((x, tool(x[0], **x[1])[0]), (x, True))
         for x in ("FLUSHALL", "FLUSHDB", "SWAPDB 0 1", "KEYS *", "INFO", "CONFIG GET *", "ACL LIST", "CLIENT LIST", "SHUTDOWN", "SAVE", "RENAME agent:a other", "COPY other agent:b"): assert "NOPERM" in tool("run_command", command=x.split())[1], x
+        # Functions belong to everybody: it calls what is there, for its own keys, and changes none.
+        lib = "#!lua name=lib\nredis.register_function('put', function(k, a) return redis.call('SET', k[1], a[1]) end)\nredis.register_function('sly', function(k, a) return redis.call('SET', a[1], 'x') end)"
+        eq(c.call("FUNCTION", "LOAD", lib), b"lib"); had = c.call("FUNCTION", "LIST", "WITHCODE")
+        for x in (["LOAD", "REPLACE", lib + " "], ["DELETE", "lib"], ["FLUSH"], ["RESTORE", "x", "FLUSH"]): assert "NOPERM" in tool("run_command", command=["FUNCTION", *x])[1], x
+        eq(tool("run_command", command=["FCALL", "put", "1", "agent:b", "1"]), (False, "OK")); eq(tool("run_command", command=["FCALL", "put", "1", "other", "x"])[0], True); eq(tool("run_command", command=["FCALL", "sly", "0", "other"])[0], True)
+        eq(c.call("FUNCTION", "LIST", "WITHCODE"), had); eq(c.call("GET", "agent:b"), b"1")
         eq(tool("delete", keys=["agent:a"]), (False, "1")); eq(c.call("GET", "other"), b"theirs")
 
 
@@ -709,6 +715,10 @@ def test_back_to_a_key_whose_time_is_over():
         some, none = "OK, 1 field without an expiry: the old one has passed", "OK, but the lock is not back: its time has passed"
         eq([w.get("/revert/%s/%d" % (k, t)) for k in "hl"], [(200, {"result": some}), (200, {"result": none})]); eq(w.get("/hgetall/h")[1], {"result": ["f", "1", "g", "2"]} if c.call("HKEYS", "h")[0] == b"f" else {"result": ["g", "2", "f", "1"]})
         eq([(x["isError"], [y["text"] for y in x["content"]]) for x in map(undo, "hl")], [(False, [some]), (False, [none])]); eq(c.call("EXISTS", "l"), 0)
+        # Nor does it leave somebody who has it now. That is an error.
+        c.call("LOCK", "l", "ann", 600_000); time.sleep(0.02); t = int(time.time() * 1000); c.call("UNLOCK", "l", "ann"); mine = c.call("LOCK", "l", "ben", 600_000)
+        held = "ERR somebody holds this lock now, and REVERT does not take it from them: wait until they release it or its time is over"
+        eq((w.get("/revert/l/%d" % t), w.post("/pipeline", [["REVERT", "l", t]])), ((400, {"error": held}), (200, [{"error": held}]))); x = undo("l"); eq((x["isError"], json.loads(x["content"][0]["text"])), (True, {"error": held})); eq(c.call("LOCKINFO", "l")[3], mine)
 
 
 def test_many_at_once():
