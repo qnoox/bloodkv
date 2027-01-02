@@ -202,6 +202,11 @@ GAP, SHORT = "the log has a gap before that time", "history does not go back tha
 
 def keys_at(c, t): return c.call("ASOF", t if isinstance(t, str) else "%.4f" % t, "SQL", "SELECT count(*) FROM keys()")
 def some_time_later(): time.sleep(0.06); t = time.time(); time.sleep(0.06); return t
+def just_after(c, *keys):
+    """A moment when the last change of these keys was made, in milliseconds, as the server has it. An end that is near may have passed when a slow computer wakes up from some_time_later."""
+    return max(c.call("HISTORY", k)[0][0] for k in keys) + 1
+
+
 def there(c, *times): return [x if isinstance(x, Err) else x[5][0][0] for x in (keys_at(c, t) for t in times)]
 
 
@@ -610,7 +615,7 @@ def test_back_to_a_key_whose_time_is_over():
         for k in KINDS: got = c.call(*k); assert not isinstance(got, Err), (k, got)
         was = [digest(c, k) for k in names]
         for k in names: eq(c.call("PEXPIRE", k, 400), 1)
-        named = [ids(c, k)[0] for k in names]; time.sleep(0.02); then = int(time.time() * 1000)
+        named = [ids(c, k)[0] for k in names]; then = just_after(c, *names)
         until(lambda: c.call("EXISTS", *names) == 0); c.call("SET", "list", "another"); c.call("SET", "str", "next", "PX", 600_000)
         for k, d, i in zip(names, was, named):
             eq((k, c.call("REVERT", k, then), *is_there(c, k), digest(c, k)), (k, LATE, 1, -1, d))
@@ -661,7 +666,7 @@ def back_to_fields():
                 if names[n]: eq(set(c.call("HPEXPIRE", k, ms, "FIELDS", len(names[n]), *names[n])), {1})
             if end: c.call("PEXPIRE", k, end)
             v, ends, own = fields(c, k); eq(len(v), late + far + ever); want[k] = v, {f: -1 if f.startswith(b"late") else x for f, x in ends.items()}, -1 if end == 300 else own
-        time.sleep(0.02); then = int(time.time() * 1000); named = {k: ids(c, k)[0] for k in HASHES}; looks = lambda c: {k: c.call("OBJECT", "ENCODING", k) for k in HASHES}; look = looks(c); time.sleep(0.35)
+        then = just_after(c, *HASHES); named = {k: ids(c, k)[0] for k in HASHES}; looks = lambda c: {k: c.call("OBJECT", "ENCODING", k) for k in HASHES}; look = looks(c); time.sleep(0.35)
         was = lambda c: {k: (len(c.call("ASOF", then, "HGETALL", k)), c.call("ASOF", then, "PEXPIRETIME", k)) for k in HASHES}; before = was(c); c.call("HSET", "some", "late0", "new", "more", 1); c.call("DEL", "far", "ahead"); c.call("SET", "one", "no hash")
         for at in lambda k: then, named.get:
             for k, x in HASHES.items(): eq((k, c.call("REVERT", k, at(k)), fields(c, k)), (k, x[-1], want[k]))
@@ -691,7 +696,7 @@ def test_back_to_a_lock_whose_time_is_over():
     over = "OK, but the lock is not back: its time has passed"
     with Server(*DEBUG) as s, Server(*DEBUG, "--replicaof", "127.0.0.1 %d" % s.port) as y:
         c, r = s.conn(), y.conn(); until(lambda: b"master_link_status:up" in r.call("INFO", "replication"), 20); info = lambda k="l": dict(zip(*[iter(c.call("LOCKINFO", k) or [])] * 2))
-        c.call("LOCK", "l", "ann", 100); c.call("LOCK", "far", "ann", 600_000); c.call("LOCK", "ever", "ann", 100); c.call("PERSIST", "ever"); end = c.call("PEXPIRETIME", "far"); then = int(some_time_later() * 1000); named = ids(c, "l")[0]; until(lambda: c.call("EXISTS", "l") == 0)
+        c.call("LOCK", "far", "ann", 600_000); c.call("LOCK", "ever", "ann", 100); c.call("PERSIST", "ever"); end = c.call("PEXPIRETIME", "far"); c.call("LOCK", "l", "ann", 100); then = just_after(c, "l"); named = ids(c, "l")[0]; until(lambda: c.call("EXISTS", "l") == 0)
         def nothing_happens(what):
             was = digest(c), c.call("HISTORY", "l"), what()
             for at in then, named: eq((c.call("REVERT", "l", at), (digest(c), c.call("HISTORY", "l"), what())), (over, was))
@@ -719,7 +724,7 @@ def test_a_lock_stays_with_whoever_holds_it():
             for n in names: eq((n, c.call("REVERT", "l", at[n]), as_it_is()), (n, Err(HELD), was))
         moment("nothing"); c.call("SET", "l", "words"); moment("words"); c.call("DEL", "l")
         first = c.call("LOCK", "l", "ann", 600_000); moment("ann"); mine = ids(c, "l")[0]; at["by id"] = mine; c.call("UNLOCK", "l", "ann")
-        c.call("LOCK", "l", "ann", 70); moment("short"); until(lambda: c.call("EXISTS", "l") == 0)
+        c.call("LOCK", "l", "ann", 70); at["short"] = just_after(c, "l"); until(lambda: c.call("EXISTS", "l") == 0)
         # Somebody else has it, for some time or for good.
         ben = c.call("LOCK", "l", "ben", 600_000); stays("nothing", "words", "ann", "by id"); eq(held()[b"owner"], b"ben"); eq(c.call("REVERT", "l", at["short"]), "OK, but the lock is not back: its time has passed"); eq(held()[b"token"], ben)
         # Whoever waits for it goes on waiting, and is the next one.

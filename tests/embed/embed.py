@@ -64,9 +64,9 @@ def test_the_past():
         ready = lambda i: db("ASOF", i, "QINFO", "q")[1]
         eq((ready(v["q"][3]), ready(v["q"][2])), (1, 0)); eq(db("REVERT", "r", v["r"][3]), "OK"); eq(db("QINFO", "r")[1], 1)
         # A key whose time is over comes back without an end, and the answer says so. One that still has time keeps it.
-        db("SET", "late", "x", "PX", 60); db("SET", "far", "x", "EX", 600); time.sleep(0.02); t = int(time.time() * 1000); time.sleep(0.07); eq(db("EXISTS", "late"), 0); end = db("PEXPIRETIME", "far"); db("DEL", "far")
+        db("SET", "late", "x", "PX", 60); db("SET", "far", "x", "EX", 600); t = db("HISTORY", "far")[0][0] + 1; time.sleep(0.07); eq(db("EXISTS", "late"), 0); end = db("PEXPIRETIME", "far"); db("DEL", "far")
         eq([db("REVERT", k, t) for k in ("late", "far", "none")], ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq((db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")), (b"x", -1, end))
-        db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); time.sleep(0.01); t = int(time.time() * 1000); time.sleep(0.05)
+        db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); t = db("HISTORY", "l")[0][0] + 1; time.sleep(0.05)
         eq([db("REVERT", k, t) for k in "hl"], ["OK, 2 fields without an expiry: the old ones have passed", "OK, but the lock is not back: its time has passed"]); eq((db("HLEN", "h"), db("HPTTL", "h", "FIELDS", 2, "f", "g"), db("LOCKINFO", "l")), (2, [-1, -1], None))
         t = db("LOCK", "l", "ann", 600_000); time.sleep(0.01); now = int(time.time() * 1000); db("UNLOCK", "l", "ann"); mine = db("LOCK", "l", "ben", 600_000); eq(mine > t, True)
         for x in (now, now - 300_000): objects(lambda: db("REVERT", "l", x), "ERR somebody holds this lock now, and REVERT does not take it from them"); eq(db("LOCKINFO", "l")[1:4:2], [b"ben", mine])

@@ -404,7 +404,7 @@ def test_the_past_and_queues():
 
 def test_back_to_a_key_whose_time_is_over():
     with cluster(2, 1) as (a, b, c):
-        x, k = a.conn(), LOW + "k"; x.call("SET", k, "v", "PX", 100); time.sleep(0.03); t = int(time.time() * 1000); until(lambda: x.call("EXISTS", k) == 0)
+        x, k = a.conn(), LOW + "k"; x.call("SET", k, "v", "PX", 100); t = x.call("HISTORY", k)[0][0] + 1; until(lambda: x.call("EXISTS", k) == 0)
         fails(b.call("REVERT", k, t), "MOVED"); eq((x.call("REVERT", k, t), x.call("GET", k), x.call("PTTL", k)), ("OK, without an expiry: the old one has passed", b"v", -1))
         y = c.conn(); y.call("READONLY"); until(lambda: y.call("GET", k) == b"v"); eq(y.call("PTTL", k), -1)
         l = LOW + "l"; x.call("LOCK", l, "ann", 600_000); time.sleep(0.03); t = int(time.time() * 1000); x.call("UNLOCK", l, "ann"); mine = x.call("LOCK", l, "ben", 600_000); fails(x.call("REVERT", l, t), "ERR somebody holds this lock now"); eq(x.call("LOCKINFO", l)[3], mine)

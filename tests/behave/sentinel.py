@@ -361,7 +361,7 @@ def test_the_log_file_of_a_sentinel():
         eq(g.stop(), 0)
         v = rig.dated(log, since)
         eq(len([x for x in v if x.startswith("+sdown master m")]), n + 1)
-        for x in v: assert x.startswith(("bloodkv ", "other Sentinels ", "Ready ", "+", "-", "cannot run %s: " % tell)) and x.count("cannot run") < 2, x
+        for x in v: assert x.startswith(("bloodkv ", "other Sentinels ", "Ready ", "+", "-", "master mine ", "cannot run %s: " % tell)) and x.count("cannot run") < 2, x
     finally:
         close(g); shutil.rmtree(d)
 
