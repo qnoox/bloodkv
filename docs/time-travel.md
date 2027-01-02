@@ -97,9 +97,28 @@ OK, but the lock is not back: its time has passed
 "ttl" => (integer) 29985
 ```
 
-That is so for `LOCK`. A lock that a program makes with `SET lock me NX PX 300` is a text like any other, and comes back without an expiry: delete it then.
+**`REVERT` does not take a lock from whoever holds it now.** Otherwise two would work on the same thing, and only one of them would know. To go back to when somebody else had it, or nobody, or the key was something else, is an error, and nothing changes:
 
-The dashboard says the same above the value, and agents get these answers from `undo`. A program that looks at the answer should expect more than `OK`: what begins with `OK, but` has changed nothing, and everything else that begins with `OK` has worked.
+```
+> LOCK backup ann 600000
+(integer) 1798847052135000
+> UNLOCK backup ann
+(integer) 1
+> LOCK backup bob 600000
+(integer) 1798847054351000
+> REVERT backup 1798847052135-0
+(error) ERR somebody holds this lock now, and REVERT does not take it from them: wait until they release it or its time is over
+> LOCKINFO backup
+"owner" => "bob"
+"token" => (integer) 1798847054351000
+"ttl" => (integer) 599277
+```
+
+Wait until the lock is released or its time is over, then `REVERT` works. `LOCKINFO` tells who has it and for how long. The same name is not enough either: whoever released a lock and took it again has a new token, and the old one does not come back over it. Only when it has been the same lock all the time does `REVERT` go through, and gives it the end that it had then.
+
+All of that is so for `LOCK`. A lock that a program makes with `SET lock me NX PX 300` is a text like any other. It comes back whoever holds it now, and without an expiry when that has passed: delete it then.
+
+The dashboard says the same above the value, errors at the top of the page, and agents get these answers from `undo`. A program that looks at the answer should expect more than `OK`: what begins with `OK, but` has changed nothing, and everything else that begins with `OK` has worked. An error has changed nothing, either.
 
 ## Two changes in one millisecond
 

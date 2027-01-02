@@ -28,7 +28,7 @@ LOCKINFO deploy                      → owner, token, and the milliseconds left
 UNLOCK deploy alice
 ```
 
-`LOCK` returns a **fencing token**, a number that grows with every grant. Send it along with whatever the lock protects, and have that refuse smaller numbers than it has seen: then a holder that was paused for longer than its lock lasted cannot do harm. Only the owner can renew or unlock.
+`LOCK` returns a **fencing token**, a number that grows with every grant. Send it along with whatever the lock protects, and have that refuse smaller numbers than it has seen: then a holder that was paused for longer than its lock lasted cannot do harm. Only the owner can renew or unlock. [`REVERT`](time-travel.md#a-key-that-has-run-out) does not take a lock from whoever holds it, and after it the next token is still larger than all before. Other commands that replace or delete a key do so with a lock, too: `DEL`, `SET`, `RENAME`, `COPY ... REPLACE` and `RESTORE ... REPLACE`.
 
 ## Rate limits
 

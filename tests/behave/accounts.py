@@ -94,6 +94,51 @@ def test_files_with_patterns_of_several_words():
         eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "SAVE"), "OK"); eq(c.call("ACL", "LOAD"), "OK"); eq(c.call("ACL", "LIST"), was)
 
 
+def test_users_come_back_the_same():
+    """Whoever is taken is the same after saving and a new start, by a config file as by an ACL file."""
+    d = tempfile.mkdtemp(prefix="bloodkv-test-"); conf, acl = os.path.join(d, "a.conf"), os.path.join(d, "users.acl")
+    names = ["#bob", "\\bob", "bob\\", "bo'b", 'bob"', "(bob", "bob)", "~*", ">x", "user", "off"]
+    rules = ["~'x", '~"x"', "~#x", "~\\x", "~x\\", "~x)", "~(x", "~", "&'x", "&", "%R~", "%W~x\x1f", "+get|'x", '+get|"x"', "+get|x)", "+get|#", "()", "(~'x +get)", '(~"x" +get)', "(~( +get)",
+             "(~x) +get)", "(+get ~x))", "(&x) +get)", "(%R~x) ~y +get +set|y)", "(+set +get|x))", "(+get|x) ~y)"]
+    no = [(x, "A rule can't contain spaces, tabs, line ends or null characters") for x in ("+get|a b", "-get|a b", "+select|0 1", "+get| ", "+get|a\tb", "+get|a\rb", "+get|a\nb", "+get|a\0b")]
+    no += [(x, "In a selector only the last rule can end with ')'") for x in ("(~x) ~y) +get)", "(~x) &y))", "(+get|x) +set)", "(~x +get|x) -@write)")]
+    with Server() as s:
+        c = s.client(); eq(c.call("ACL", "SETUSER", "ann", "on", "nopass", "~a", "+get"), "OK"); was = c.call("ACL", "LIST")
+        eq(c.call("ACL", "SETUSER", "", "on", "nopass"), "ERR Usernames can't be empty")
+        for x, why in no:
+            for name in ("ann", "new"): fails(c.call("ACL", "SETUSER", name, "+set", x, "~c"), "ERR Error in ACL SETUSER modifier '"); eq((x, c.call("ACL", "SETUSER", name, "+set", x, "~c").split("': ")[1]), (x, why))
+        eq(c.call("ACL", "LIST"), was)
+    def same(text, *users):
+        """Starts, saves, and starts again. Answers what was written."""
+        file = acl if "aclfile" in text else conf; open(conf, "wb").write(text.encode())
+        with Server(conf=conf) as s:
+            c = s.client()
+            for name, *x in users: eq((name, x, c.call("ACL", "SETUSER", name, *x)), (name, x, "OK"))
+            was = c.call("ACL", "LIST"); eq(c.call(*(("ACL", "SAVE") if file == acl else ("CONFIG", "REWRITE"))), "OK")
+        with Server(conf=conf) as s: eq(s.client().call("ACL", "LIST"), was)
+        return was, open(file, "rb").read().decode().splitlines()
+    open(acl, "w").write("")
+    for text in ("# mine\n", "aclfile '%s'\n" % acl):
+        was, now = same(text, *[(x, "on", "nopass") for x in names], *[("u%d" % i, x) for i, x in enumerate(rules)], ("all", *[x for x in rules]))
+        eq(len(was), len(names) + len(rules) + 2); assert all(x.decode() in now for x in was), now  # none of them needs quotes
+        # Names that look like something in quotes.
+        open(acl, "w").write(""); quotes = ["'bob", '"bob"', "'", '"', "''", '""', "'a'b", '"\\x41"']
+        was, _ = same(text, *[(x, "on", "nopass", "~" + x, "+get") for x in quotes]); eq(sorted(x.decode().split()[1] for x in was), sorted([*quotes, "default"]))
+    # What somebody wrote in quotes needs them, and the rest does without.
+    was, now = same("""user "bob smith" on nopass "~a b" "%R~c\\td" "&e\\nf" "+get|a b" +set "(~g\th +get)" "(~x) ~y) +get)"\nuser "'ann" on nopass ~it's* +get\nuser "" on\nuser eve on nopass ~x +get (~y +set)\n""")
+    eq(was[2].decode(), "user bob smith on nopass sanitize-payload ~a b %R~c\td resetchannels &e\nf -@all +get|a b +set (~g\th resetchannels -@all +get) (resetchannels -@all +get ~x) ~y))")
+    eq([x for x in now if x.startswith("user ")][:4], ["""user "bob smith" on nopass sanitize-payload "~a b" "%R~c\\td" resetchannels "&e\\nf" -@all "+get|a b" +set "(~g\\th resetchannels -@all +get)" "(resetchannels -@all +get ~x) ~y))\"""", """user "'ann" on nopass sanitize-payload ~it's* resetchannels -@all +get""",
+                 'user "" on sanitize-payload resetchannels -@all', "user eve on nopass sanitize-payload ~x resetchannels -@all +get (~y resetchannels -@all +set)"])
+    # In an ACL file quotes are letters. A user who is there can be changed.
+    open(acl, "w").write("user 'ann on nopass (+get ~x))\nuser \"bob\" on nopass ~\"x\" +get\n")
+    was, now = same("aclfile '%s'\n" % acl, ("'ann", "+get"), ('"bob"', "+set"))
+    eq(was[:2], [b'user "bob" on nopass sanitize-payload ~"x" resetchannels -@all +get +set', b"user 'ann on nopass sanitize-payload resetchannels -@all +get (resetchannels -@all +get ~x))"])
+    # A Sentinel writes its config file by itself.
+    open(conf, "w").write("protected-mode no\nsentinel monitor mine 127.0.0.1 %d 1\nuser bob on nopass \"~a b\" +get\n" % rig.free_port())
+    with Server("--sentinel", conf=conf) as s: c = s.client(); was = c.call("ACL", "LIST"); eq(c.call("SENTINEL", "SET", "mine", "quorum", 2), "OK"); rig.until(lambda: "sentinel monitor mine 127.0.0.1" in open(conf).read() and "user default" in open(conf).read())
+    with Server("--sentinel", conf=conf) as s: eq(s.client().call("ACL", "LIST"), was); assert b'user bob on nopass sanitize-payload ~a b resetchannels -@all +get' in was, was
+
+
 ODD = "p\xe4ss".encode("latin1")  # what an old program sends for päss
 SEEN = "p\ufffdss"                  # and how it would look as text
 

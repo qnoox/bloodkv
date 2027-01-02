@@ -58,6 +58,9 @@ await rejects(open(new Uint8Array(3)));
   eq(["late", "far", "none"].map((k) => db("REVERT", k, early)), ["OK, without an expiry: the old one has passed", "OK", "OK"]); eq([db("GET", "late"), db("PTTL", "late"), db("PEXPIRETIME", "far")], ["x", -1, end]);
   db("HSET", "h", "f", 1, "g", 2); db("HPEXPIRE", "h", 40, "FIELDS", 2, "f", "g"); db("LOCK", "l", "ann", 40); await pause(10); const held = Date.now(); await pause(50);
   eq(["h", "l"].map((k) => db("REVERT", k, held)), ["OK, 2 fields without an expiry: the old ones have passed", "OK, but the lock is not back: its time has passed"]); eq([db("HLEN", "h"), db("HPTTL", "h", "FIELDS", 2, "f", "g"), db("LOCKINFO", "l")], [2, [-1, -1], null]);
+  // One that somebody holds now stays with them.
+  const ann = db("LOCK", "l", "ann", 6e5); await pause(10); const hers = Date.now(); await pause(10); db("UNLOCK", "l", "ann"); const ben = db("LOCK", "l", "ben", 6e5); eq(ben > ann, true);
+  throws(() => db("REVERT", "l", hers), /^(BloodError: |Error: )?ERR somebody holds this lock now, and REVERT does not take it from them/); eq(db("LOCKINFO", "l").slice(0, 4), ["owner", "ben", "token", ben]); db("UNLOCK", "l", "ben"); eq(db("REVERT", "l", hers), "OK"); eq(db("LOCKINFO", "l")[3], ann);
   db.load(kept); eq(db("GET", "n"), "2"); eq(db("SAVE"), "OK"); await db.sync();
   db.close();
 
