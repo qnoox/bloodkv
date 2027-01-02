@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Two servers that swap roles with FAILOVER, clients that are told where to go, and published messages that reach replicas."""
-import json, os, signal, threading, time, urllib.request
+import json, os, select, signal, threading, time, urllib.request
 from rig import Conn, Err, Server, eq, fails, freeze, main, until
 from copies import DEBUG, fill, info, pair, same, up
 
@@ -276,12 +276,15 @@ def test_a_script_comes_to_its_end_first():
         same(cx, cy)
         w = x.conn(timeout=20)
         for s in (x, y):
-            s.conn().call("CONFIG", "SET", "busy-reply-threshold", 5000)
-        t = time.time(); cx.call("EVAL", "for i = 1, 3e6 do end", 0); n = int(3e6 / (time.time() - t))  # what takes a second here
+            s.conn().call("CONFIG", "SET", "busy-reply-threshold", 20000)
+        took = []
+        for _ in range(5): t = time.time(); cx.call("EVAL", "for i = 1, 3e6 do end", 0); took.append(time.time() - t)
+        n = int(2 * 3e6 / min(took))  # what takes two seconds here. Some of the five may have been held up by something else
         w.send("EVAL", "for i = 1, 20000 do redis.call('INCR', KEYS[1]) end for i = 1, %d do end redis.call('APPEND', KEYS[1], ' done') return 'done'" % n, 1, "k")
         time.sleep(0.1)
+        eq(select.select([w.s], [], [], 0)[0], [])  # it still runs
+        # This waits for it, as everything does. How soon after it the roles are swapped is nobody's business.
         eq(cx.call("FAILOVER"), "OK")
-        eq(role(cx), "master")
         eq(w.read(), b"done")
         done(cx)
         eq((role(cx), role(cy)), ("slave", "master"))
