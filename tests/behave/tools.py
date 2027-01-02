@@ -154,7 +154,8 @@ def test_each_line_of_a_log_file_begins_with_the_time():
         for s in (a, b, c):
             if not s: continue
             s.client().call("REPLICAOF", "127.0.0.1", gone)
-            until(lambda: "cannot follow" in (open(file).read() if s is a else s.output()))
+            # Two lines: that it follows, and a moment later, by another thread, that nobody is there.
+            until(lambda: "cannot follow 127.0.0.1:%d" % gone in (open(file).read() if s is a else s.output()))
             s.client().call("REPLICAOF", "NO", "ONE")
             eq(s.stop(), 0)
         v = rig.dated(file, since)

@@ -211,7 +211,8 @@ pub struct Cx {
     sha: str = ""   // the name of the script about to run, if it has been worked out already
     stays: bool = false // it runs next to others, see reach.blood
     flushed: u8 = 0 // FLUSHALL or FLUSHDB in a transaction or script: whoever has copies hears of it once that is over; at 1 not its own client, which had none
-    skew: i64 = 0   // how far the clock was put back for the command at hand, µs
+    us: i64 = 0     // `c.us` by the clock that nobody can set, see `Watch`
+    ms: i64 = 0     // and `c.now`
 }
 
 /// Stands in while the real one is lent out.
@@ -451,7 +452,7 @@ fn feed_other(srv: Server, mut cx: Cx, mut cn: Conn) -> bool needs { std.sys.Clo
     if cn.talk == .Stream { cn.rx.clear(); return false }
     if cn.rx.len() > cx.conf.query_max { cn.quit = true; cn.rx = std.bytes.Bytes.new(); bump(srv.meters.view_linear()[cx.id], M_QFULL, 1); return false }
     feed_web(srv, mut cx, mut cn)
-    cn.now.last = cx.c.now
+    cn.now.last = cx.ms
     cn.publish_info(srv, cx)
     false
 }
@@ -469,8 +470,8 @@ pub fn feed(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
 fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief } {
     cx.refresh(srv)
     let paused = std.sync.Atomic.load(srv.paused, .Relaxed)
-    cx.tick()
-    cx.c.frozen = (paused != 0 && paused > cx.c.now) || std.sync.Atomic.load(srv.closing, .SeqCst) != 0 || swapping(srv) != 0
+    cx.tick(srv)
+    cx.c.frozen = (paused != 0 && paused > cx.ms) || std.sync.Atomic.load(srv.closing, .SeqCst) != 0 || swapping(srv) != 0
     cn.now.held = false
     if cn.talk != .Resp && !feed_other(srv, mut cx, mut cn) { return }
     if cn.rx.len() > cx.conf.query_max { cn.quit = true; cn.rx = std.bytes.Bytes.new(); bump(srv.meters.view_linear()[cx.id], M_QFULL, 1); return }
@@ -500,7 +501,7 @@ fn feed_all(srv: Server, mut cx: Cx, mut cn: Conn) needs { std.sys.Clock, Relief
     if rx.len() == 0 && rx.cap() > 1_048_576 { rx = std.bytes.Bytes.new() }
     cn.rx = move rx
     cx.argv = move v
-    cn.now.last = cx.c.now
+    cn.now.last = cx.ms
     cn.publish_info(srv, cx)
 }
 
@@ -572,7 +573,7 @@ fn feed_row(srv: Server, mut cx: Cx, mut cn: Conn, rx: std.bytes.Bytes, mut at: 
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }
     if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
     cn.owe(srv, cx.c.epoch, mark)
-    cx.tick()
+    cx.tick(srv)
     cx.row = move all
     true
 }
@@ -596,7 +597,7 @@ fn held_back(srv: Server, cx: Cx, cn: Conn, a: engine.Args) -> bool {
     let .Some(i) = srv.db.lookup(a.get(0)) else { return false }
     let sp = engine.spec(i)
     if !engine.arity_ok(sp, a.n()) || (sp.id == .Client && a.is(1, b"unpause")) { return false }
-    if std.sync.Atomic.load(srv.pause_all, .Relaxed) > cx.c.now { return true }
+    if std.sync.Atomic.load(srv.pause_all, .Relaxed) > cx.ms { return true }
     // While two servers swap roles, nobody can say yet where to go.
     if cn.sends && swapping(srv) == HANDS && goes_elsewhere(srv, cn, sp, a) { return true }
     if sp.id != .Exec { return !cn.multi && may_change(srv, sp, a) }
@@ -630,8 +631,10 @@ fn goes_elsewhere(srv: Server, cn: Conn, sp: engine.Spec, a: engine.Args) -> boo
 
 /// Reads the clock for the next command.
 @inline
-pub fn Cx.tick(mut cx: Cx) needs { std.sys.Clock } {
-    let us = cx.clock.us()
+pub fn Cx.tick(mut cx: Cx, srv: Server) needs { std.sys.Clock } {
+    let (us, s) = srv.day.look(cx.clock)
+    cx.us = s
+    cx.ms = s / 1000
     cx.c.us = us
     cx.c.now = us / 1000
 }
@@ -688,7 +691,7 @@ fn count_error(srv: Server, mut cx: Cx, a: engine.Args, d: [u8]) {
 @inline
 fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) needs { std.sys.Clock, Relief } {
     let m = srv.meters.view_linear()
-    let started = cx.c.us
+    let (at, began) = (cx.c.us, cx.us)
     let .Some(row) = srv.db.lookup(a.get(0)) else {
         // A web page that found this server and has to pretend that it sends HTTP: what comes next may be real commands.
         if engine.ieq(a.get(0), b"host:") || engine.ieq(a.get(0), b"post") { cn.o.err("ERR this is a part of an HTTP request, and none that can be understood"); cn.quit = true; return }
@@ -728,7 +731,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         return
     }
     if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 && sp.id != .Auth && sp.id != .Hello && sp.id != .Exec {
-        if !cn.multi || runs_in_multi(sp.id) { show_monitors(srv, started, cn.db, cn.now.addr, sp, a) }
+        if !cn.multi || runs_in_multi(sp.id) { show_monitors(srv, at, cn.db, cn.now.addr, sp, a) }
     }
     // Whether its keys are here at all comes first. Most commands find that out when they have them.
     if cx.conf.cluster && !(cn.multi && never_in_multi(sp.id)) && (sp.scope == .Server || cn.multi || stand(srv) != ALONE || cx.conf.min_copies > 0 || cx.conf.maxmemory > 0 || no_room(srv, cx)) {
@@ -786,7 +789,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         note_reads(mut cx, cn, row, a)
         if cx.conf.cluster { cx.c.gate = cn.pass(cx, sp.id); cx.c.fate = .Serve }
         if (sp.flags & engine.BLK) != 0 {
-            if run_waiting(srv, mut cx.c, row, cn.now, cluster.Facts { v3: cn.o.v3, tls: cn.veiled, v6: cn.now.addr.starts_with("[") }, a, mut cn.o) { cn.blocked = true }
+            if run_waiting(srv, mut cx.c, cx.ms, row, cn.now, cluster.Facts { v3: cn.o.v3, tls: cn.veiled, v6: cn.now.addr.starts_with("[") }, a, mut cn.o) { cn.blocked = true }
         } else { srv.db.run(mut cx.c, sp, a, mut cn.o) }
         if cx.c.gate != 0 {
             cx.c.gate = 0
@@ -797,7 +800,7 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         if cx.c.ready.len() > 0 { serve(srv, mut cx) }
         if cx.c.events.len() > 0 || cx.c.stale.len() > 0 { spread(srv, mut cx.c, cx.conf.engine.notify) }
         // Even one that waits may have done something: found a key expired, or made a consumer.
-        if cn.blocked { cx.tick(); return }
+        if cn.blocked { cx.tick(srv); return }
     } else {
         let w = engine.World.none(srv.db)
         let o = std.mem.replace(mut cn.o, engine.Out.new(cn.o.v3))
@@ -808,14 +811,14 @@ fn handle_one(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mark: u64) 
         cn.o = move o
         if script { release(srv, cx.id) }
         if cn.now.held { return }
-        if sp.id == .Exec && std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 { show_monitors(srv, started, cn.db, cn.now.addr, sp, a) }
+        if sp.id == .Exec && std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 { show_monitors(srv, at, cn.db, cn.now.addr, sp, a) }
         if cx.libs_new { cx.libs_new = false; note_libs(srv, mut cx) }
     }
     cn.owe(srv, cx.c.epoch, mark)
     let failed = cn.o.b.len() > start && cn.o.b.view_of()[start] == '-'
-    cx.tick()
+    cx.tick(srv)
     if away { bump(m[cx.id], each + 2, 1); return }
-    ran(srv, cx, cn, full, sp, cx.c.us - started - cx.skew, failed, a, cn.o.b.len() - std.num.min(start, cn.o.b.len()))
+    ran(srv, cx, cn, full, sp, cx.us - began, failed, a, cn.o.b.len() - std.num.min(start, cn.o.b.len()))
 }
 
 /// Honors CLIENT REPLY OFF and SKIP.
@@ -1050,10 +1053,10 @@ fn cmd_exec(srv: Server, mut cx: Cx, mut cn: Conn, mut o: engine.Out) needs { st
         o.err(why)
         return
     }
-    for x in std.mem.take(mut cx.frees) { if set_free(srv, x.id, x.error, cx.c.now) { o.b.set(x.at + 1, '1') } }
+    for x in std.mem.take(mut cx.frees) { if set_free(srv, x.id, x.error, cx.ms) { o.b.set(x.at + 1, '1') } }
     wrote(srv, mut cx)
     cx.c.nested = false
-    cx.tick()
+    cx.tick(srv)
     if cx.c.ready.len() > 0 { serve(srv, mut cx) }
     spread(srv, mut cx.c, cx.conf.engine.notify)
     tell_flushed(srv, mut cx)
@@ -1084,7 +1087,7 @@ pub fn run_held(srv: Server, mut cx: Cx, mut cn: Conn, a: engine.Args, mut w: en
     cx.c.still = cn.now.no_touch && sp.id != .Touch
     if !cn.free && !allowed_held(srv, cx, cn, row, a, mut o) { return }
     if sp.topic == .Search { cx.gate(cn, row, a) }
-    if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 { show_monitors(srv, from, cn.db, if cx.in_script { "lua" } else { cn.now.addr }, sp, a) }
+    if std.sync.Atomic.load(srv.monitors, .Relaxed) > 0 && (sp.flags & engine.ADM) == 0 { show_monitors(srv, srv.us(), cn.db, if cx.in_script { "lua" } else { cn.now.addr }, sp, a) }
     if sp.scope != .Server {
         note_reads(mut cx, cn, row, a)
         srv.db.run_in(mut w, mut cx.c, sp, a, mut o)

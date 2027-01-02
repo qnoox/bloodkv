@@ -1,0 +1,133 @@
+/// What time it is. There are two clocks, both in µs since 1970: one for how long something takes, and one for when something was.
+namespace server
+
+/// A clock that nobody can set. It begins with the time of day and goes on evenly from there, whatever becomes of the clock of the computer,
+/// and stands still where the system's own does while that sleeps. This is for how long something takes or is to be waited for.
+@derive(Copy) pub struct Watch { base: i64 }
+
+pub fn Watch.start() -> Watch needs { std.sys.Clock } {
+    Watch { base: std.sys.Clock.wall().ns / 1000 - (std.sys.Clock.now() / 1000).to_i64() }
+}
+
+@inline
+pub fn Watch.us(w: Watch) -> i64 needs { std.sys.Clock } { w.base + (std.sys.Clock.now() / 1000).to_i64() }
+
+/// The time of day, for when something was and when a key ends. It is what the clock of the computer says, `real` ahead of the watch. When
+/// that is set back, this does not go back with it, as the log relies on: it was `lead` ahead of the watch, and from `from` on, by the watch,
+/// it goes at half speed until both say the same.
+@derive(Copy) pub struct Tide { real: i64, lead: i64, from: i64 }
+
+/// Whoever looks at the clock while it is being set may go by what was before, for this long.
+const GRACE: i64 = 1000
+
+/// What time of day it is when the watch says `s`.
+@inline
+fn Tide.at(t: Tide, s: i64) -> i64 { std.num.max(s + t.real, t.lead + std.num.min(s, (s + t.from) / 2)) }
+/// How far that is from what the clock of the computer says.
+fn Tide.gap(t: Tide, s: i64) -> i64 { t.at(s) - s - t.real }
+/// What that clock says when both say the same again.
+fn Tide.met(t: Tide) -> i64 { 2 * (t.lead - t.real) + t.from + t.real }
+
+/// The clock of the computer is `real` ahead of the watch now. Nobody who looks later gets an earlier time for it.
+fn Tide.with(t: Tide, real: i64, s: i64) -> Tide {
+    if real >= t.real || t.gap(s + GRACE) > 0 { Tide { real, ..t } } else { Tide { real, lead: t.at(s) - s, from: s + GRACE } }
+}
+
+/// It is `us` at least.
+fn Tide.rise(t: Tide, us: i64, s: i64) -> Tide { if us > t.at(s) { Tide { lead: us - s, from: s + GRACE, ..t } } else { t } }
+
+/// What the clock of the computer did since somebody was told, in µs: how far it was set, and how far the data that came was ahead of it.
+@derive(Copy) struct News { set: i64 = 0, data: i64 = 0 }
+
+/// The tide for all threads. `turn` is odd while it is being written, and another number afterwards: three numbers only count together.
+pub struct Day { turn: std.sync.Atomic<u64>, real: std.sync.Atomic<i64>, lead: std.sync.Atomic<i64>, from: std.sync.Atomic<i64>, news: std.sync.Mutex<News> }
+
+pub fn Day.new() -> Day { Day { turn: std.sync.Atomic.new(0), real: std.sync.Atomic.new(0), lead: std.sync.Atomic.new(0), from: std.sync.Atomic.new(0), news: std.sync.Mutex.new(News {}) } }
+fn Day.close(move d: Day) { let Day { news, .. } = move d; let _ = std.sync.Mutex.into_inner(move news) }
+
+@inline
+fn Day.tide(d: Day) -> Tide { Tide { real: std.sync.Atomic.load(d.real, .Acquire), lead: std.sync.Atomic.load(d.lead, .Acquire), from: std.sync.Atomic.load(d.from, .Acquire) } }
+
+/// The time of day, and what the watch said then. What came later has a later time, whichever thread looked: a tide that has changed while
+/// somebody looked at the watch does not count.
+@inline
+pub fn Day.look(d: Day, w: Watch) -> (i64, i64) needs { std.sys.Clock } {
+    loop {
+        let n = std.sync.Atomic.load(d.turn, .Acquire)
+        let t = d.tide()
+        let s = w.us()
+        if n % 2 == 0 && std.sync.Atomic.load(d.turn, .Acquire) == n { return (t.at(s), s) }
+        std.sys.Clock.sleep(std.time.Duration { ns: 10_000 })
+    }
+}
+
+/// Changes the tide to what `f` makes of it and of what the watch says, which counts from when everybody can see that this is going on.
+/// One thread at a time, with the lock of `news`.
+fn Day.turn_to(d: Day, w: Watch, f: (Tide, i64) -> Tide) needs { std.sys.Clock } {
+    let _ = std.sync.Atomic.fetch_add(d.turn, 1, .AcqRel)
+    let t = f(d.tide(), w.us())
+    std.sync.Atomic.store(d.real, t.real, .Release)
+    std.sync.Atomic.store(d.lead, t.lead, .Release)
+    std.sync.Atomic.store(d.from, t.from, .Release)
+    let _ = std.sync.Atomic.fetch_add(d.turn, 1, .AcqRel)
+}
+
+/// Less than this is not worth a word, and more than that is more than half speed makes up for soon.
+const WORTH: i64 = 1_000_000
+const LONG: i64 = 86_400_000_000
+
+/// Makes the time of day no earlier than `us`, which is from the data. So far away from where numbers end it can still go on.
+fn Day.not_before(d: Day, w: Watch, us: i64) needs { std.sys.Clock } {
+    let us = std.num.min(us, 4_000_000_000_000_000_000)
+    std.sync.Mutex.with(d.news) { mut n =>
+        if us > d.look(w).0 {
+            d.turn_to(w, { t, s => t.rise(us, s) })
+            n.data = d.tide().gap(w.us())
+        }
+    }
+}
+
+/// Looks at the clock of the computer, for which the time between two looks at the watch is as exact as it gets. Only what lies outside of
+/// that is a change: somebody has set it, or the computer slept.
+fn Day.go_along(d: Day, w: Watch) needs { std.sys.Clock } {
+    let a = w.us()
+    let us = std.sys.Clock.wall().ns / 1000
+    let b = w.us()
+    let (low, high) = (us - b - 1, us - a + 1)
+    let was = std.sync.Atomic.load(d.real, .Relaxed)
+    if was >= low && was <= high { return }
+    let real = if was < low { low } else { high }
+    std.sync.Mutex.with(d.news) { mut n =>
+        d.turn_to(w, { t, s => t.with(real, s) })
+        if real - was > WORTH || was - real > WORTH { n.set += real - was }
+    }
+}
+
+/// What there is to say about the clock, if anything. `own` is whether the data is this server's own, and there is a log of it.
+fn Day.tell(d: Day, w: Watch, own: bool) -> Option<str> needs { std.sys.Clock } {
+    let n = std.sync.Mutex.with(d.news) { mut n => std.mem.replace(mut n, News {}) }
+    told_of(n, d.tide(), w.us(), own)
+}
+
+fn told_of(n: News, t: Tide, s: i64, own: bool) -> Option<str> {
+    let gap = t.gap(s)
+    let slow = "at half speed until both say the same, which is ${if t.met() > FAR { "in ${lasting(t.met() - s - t.real)}" } else { "at ${clock_text(t.met())}" }}${if own && gap > LONG { ". To get out of that sooner, stop the server: `bloodkv rewind --to TIME` goes back to before it happened, and drops what was changed after TIME" } else { "" }}"
+    if n.set > WORTH {
+        return .Some("the clock of this computer was set forward by ${lasting(n.set)}, or it slept${if gap > WORTH { ". Time here is still ${lasting(gap)} ahead of it, and goes on $slow" } else { ", and time here goes along" }}")
+    }
+    if n.set < -WORTH { return .Some("the clock of this computer was set back by ${lasting(-n.set)}${if gap > 0 { ". Time here never goes back: it goes on $slow" } else { ", and time here agrees with it again" }}") }
+    if n.data > WORTH && gap > 0 { return .Some("the data here was last changed ${lasting(n.data)} later than it is by the clock of this computer. Time goes on from there, $slow") }
+    .None
+}
+
+/// The last day that the system can write down.
+const FAR: i64 = 9_000_000_000_000_000
+
+/// A span of time as people would say it.
+fn lasting(us: i64) -> str {
+    let s = (us + 500_000) / 1_000_000
+    if s < 120 { "$s ${if s == 1 { "second" } else { "seconds" }}" } else if s < 7200 { "${(s + 30) / 60} minutes" } else if s < 172_800 { "${(s + 1800) / 3600} hours" } else { "${(s + 43_200) / 86_400} days" }
+}
+
+/// The time of day in µs.
+pub fn Server.us(srv: Server) -> i64 needs { std.sys.Clock } { srv.day.look(srv.clock).0 }
