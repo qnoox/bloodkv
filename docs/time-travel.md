@@ -38,6 +38,20 @@ A time is how long ago (`-90s`, `-5m`, `-2h`, `-1d`), a date (`2026-01-31T12:00:
 
 The dashboard shows the same as a timeline next to each key, and agents get it through MCP as the tools `key_history` and `undo`.
 
+## When somebody sets the clock
+
+When the clock of the computer is set forward, a server goes along within moments: keys whose end has passed run out, and changes get the new time.
+
+When it is set back, time in the server does not go back with it, so the history stays in order. It goes on at half speed until both say the same: ten hours are made up in twenty, a tenth of a second in two tenths. The same happens when a server starts or a replica takes over, and the last change in the log is ahead of the clock. Until both agree
+
+- `TIME`, `HISTORY` and `now()` in SQL are ahead of the clock,
+- keys live up to twice as long as they were told to: one with `EX 60` up to two minutes,
+- an end that is given as a date, as with `EXPIREAT`, comes early, by as much as the server is ahead. If the date is over by then, the key is gone at once.
+
+If it is about more than a second, the log file says by how much the clock was set, and when both say the same again. Timeouts, pauses and failovers go by how much time has really passed, and do not notice.
+
+If the server is ahead by more than a day, half speed takes long. Then stop it, and `bloodkv rewind --to TIME` with a time right before the clock was wrong goes back to that moment: keys that have run out because of it are there again, and what was changed after it is gone from the data, but still in `HISTORY`.
+
 ## A key that has run out
 
 `REVERT` brings it back with its value. Its old end has passed, so with that it would be gone again at once. It comes back without one, and the answer says so:
@@ -168,7 +182,7 @@ The number counts the changes to **all keys** in that millisecond, in the order 
 - The number is not written down but counted from the log. So ids work in a log from before there were any, and a change has the same id after a restart, after a crash, after `BGREWRITEAOF`, and on every replica that has it in its log.
 - Where the log begins, counting is not possible: once older files are deleted, and on a replica that got a copy of the data, nobody knows how many changes there were before in that one millisecond. `HISTORY` then gives the time without a number. An id from before gets the answer `history does not go back that far`, and [from when on it does](#since-when).
 - In a cluster every server counts for itself, as the past of a key [stays where it was made](cluster.md).
-- When a machine's clock is set back and the server starts again, some milliseconds come a second time. Their ids can then mean another change, or have no number.
+- [Setting the clock](#when-somebody-sets-the-clock) does not disturb the ids of a server. In the log of a server before 0.2.0 or of the [library](embedding.md), some milliseconds can be there twice because the clock was set back. Their ids can then mean another change, or have no number.
 
 ## Long values
 
